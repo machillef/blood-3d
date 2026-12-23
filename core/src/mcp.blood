@@ -3,8 +3,9 @@ namespace b3d
 
 const WELCOME: str = "blood-3d builds, checks and renders 3D scenes kept in JSON files. Call guide once before your first scene. Then open, edit in batches, look with render, and validate."
 
-pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Fs, Gpu } {
+pub fn serve() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Gpu } {
     let session = Session.new()
+    session.log = Log.here()
     let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 33554432 })
     try {
         while lines.next_line_bytes()? is .Some(raw) {
@@ -21,7 +22,7 @@ priv fn refusal(id: std.json.Value, code: i64, says: str) -> Option<std.json.Val
 }
 
 /// The answer to one message. Notifications get none.
-pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs, Gpu } {
+pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, Gpu } {
     if !v.is_object() { return refusal(.Null, -32700, "this line is not a JSON-RPC message") }
     let id = at(v, "id")
     if id.is_null() { return .None }
@@ -36,7 +37,7 @@ pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> need
         m if m == "tools/list" => {
             let all: Vec<std.json.Value> = []
             for t in tools() {
-                let reads = t.name == "guide" || t.name == "inspect" || t.name == "validate"
+                let reads = t.name == "guide" || t.name == "inspect" || t.name == "validate" || t.name == "usage"
                 all.push(obj().put("name", text(t.name)).put("description", text(t.says)).put("inputSchema", schema(t))
                     .put("annotations", obj().put("readOnlyHint", flag(reads)).put("destructiveHint", flag(!reads)).put("openWorldHint", flag(false)).done()).done())
             }
@@ -52,8 +53,9 @@ pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> need
 }
 
 priv fn words(says: str) -> std.json.Value { obj().put("type", text("text")).put("text", text(says)).done() }
-priv fn call(mut s: Session, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, Gpu } {
-    try {
+priv fn call(mut s: Session, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Gpu } {
+    let (began, err) = (std.sys.Clock.now(), "")
+    let answer = try {
         let reply = run(mut s, name, args)?
         let blocks: Vec<std.json.Value> = [words(if name == "guide" { word(reply.data, "guide") } else { reply.data.encode() })]
         if reply.picture is .Some(shot) {
@@ -62,7 +64,9 @@ priv fn call(mut s: Session, name: str, args: std.json.Value) -> std.json.Value 
             blocks.push(obj().put("type", text("image")).put("data", text(std.enc.base64_str(small, std.enc.Base64.Standard))).put("mimeType", text("image/jpeg")).done())
         }
         obj().put("content", list(blocks)).done()
-    } catch { Fault { code, says, hint } => obj().put("content", list([words(problem(code, says, hint).encode())])).put("isError", flag(true)).done() }
+    } catch { Fault { code, says, hint } => { err = code.clone(); obj().put("content", list([words(problem(code, says, hint).encode())])).put("isError", flag(true)).done() } }
+    s.log.note("mcp", name, began, err)
+    answer
 }
 pub fn problem(code: str, says: str, hint: str) -> std.json.Value {
     let o = obj().put("code", text(code)).put("says", text(says))

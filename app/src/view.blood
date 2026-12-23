@@ -9,17 +9,20 @@ pub extern service Window {
 
 const KEYS: str = "Drag to turn, right drag to slide, wheel to zoom. Space plays and pauses, R starts over, F fits the scene, C prints the camera, Esc closes."
 
-pub fn view(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Card, Window } {
-    if args.len() < 2 { return b3d.sorry("bad_argument", "view needs a scene", KEYS) }
+/// The usage log gets one line, with the time to the first picture.
+pub fn view(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Card, Window } {
+    let (began, log) = (std.sys.Clock.now(), b3d.Log.here())
+    if args.len() < 2 { log.note("cli", "view", began, "bad_argument"); return b3d.sorry("bad_argument", "view needs a scene", KEYS) }
     // A number after --frames closes the window by itself, for tests.
     let frames = if args.len() == 4 && args[2] == "--frames" { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
-    if Window.open("blood-3d ${args[1]}", 1280, 720) == 0 { return b3d.sorry("no_display", "there is no X11 display for a window", "Use render or watch instead.") }
+    if Window.open("blood-3d ${args[1]}", 1280, 720) == 0 { log.note("cli", "view", began, "no_display"); return b3d.sorry("no_display", "there is no X11 display for a window", "Use render or watch instead.") }
     provide { Wgpu(1) } {
-        try { live(args[1], frames)?; 0 } catch { b3d.Fault { code, says, hint } => b3d.sorry(code, says, hint) }
+        let shown: u64 = 0
+        try { live(args[1], frames, log, began, mut shown)?; 0 } catch { b3d.Fault { code, says, hint } => { if shown == 0 { log.note("cli", "view", began, code) }; b3d.sorry(code, says, hint) } }
     }
 }
 
-priv fn live(path: str, frames: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, b3d.Gpu, Window } fails { b3d.Fault } {
+priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, b3d.Gpu, Window } fails { b3d.Fault } {
     let s = b3d.Session.new()
     let scene = b3d.load(path)?
     let start = scene.clone()
@@ -29,7 +32,7 @@ priv fn live(path: str, frames: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.
     let input: [f32; 8] = [0.0; 8]
     let (wide, tall) = (0.0f32, 0.0f32)
     let nobody: [u8; 0] = []
-    let (playing, still, shown) = (true, 0u32, 0u64)
+    let (playing, still) = (true, 0u32)
     let (before, looked, debt) = (std.perf.now_ns(), std.perf.now_ns(), 0u64)
     b3d.say("$KEYS\n", 0)
     while Window.events(mut input) != 0 {
@@ -72,6 +75,7 @@ priv fn live(path: str, frames: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.
         still = if playing || key != 0 { 0 } else { still + 1 }
         if still < 3 { let _ = b3d.draw(scene, s.lib, posed, whole, mut s.sent, shot, mut nobody)? } else { std.sys.Clock.sleep(std.time.Duration { ns: 16000000 }) }
         shown += 1
+        if shown == 1 { log.note("cli", "view", began, "") }
         if shown == frames { b3d.say("{\"frames\":$shown,\"tick\":${scene.tick},\"hash\":\"${posed.hash}\"}\n", 0); return }
     }
 }

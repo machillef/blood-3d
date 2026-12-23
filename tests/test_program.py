@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 PROGRAM = os.environ.get("B3D", str(ROOT / "build" / "blood-3d"))
 ART = ROOT / "examples" / "observatory" / "art"
 BLENDER = os.environ.get("BLENDER") or shutil.which("blender")
+os.environ["BLOOD_3D_NO_LOG"] = "1"  # keeps test calls out of the usage log of whoever runs them
 
 
 def cli(*args, ok=True, **more):
@@ -29,10 +30,10 @@ def cli(*args, ok=True, **more):
     return json.loads(r.stdout)
 
 
-def mcp(calls):
+def mcp(calls, **more):
     lines = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}, {"jsonrpc": "2.0", "method": "notifications/initialized"}]
     lines += [{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": n, "arguments": a}} for i, (n, a) in enumerate(calls)]
-    r = subprocess.run([PROGRAM, "mcp"], input="".join(json.dumps(x) + "\n" for x in lines), capture_output=True, text=True, timeout=120)
+    r = subprocess.run([PROGRAM, "mcp"], input="".join(json.dumps(x) + "\n" for x in lines), capture_output=True, text=True, timeout=120, **more)
     answers = [json.loads(x) for x in r.stdout.splitlines()]
     assert [a["id"] for a in answers] == list(range(len(calls) + 1)), r.stdout[:2000]
     return [a["result"] for a in answers[1:]]
@@ -208,7 +209,94 @@ class Doors(Program):
         listed = json.loads(subprocess.run([PROGRAM, "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True).stdout)["result"]["tools"]
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
-        self.assertEqual(len(listed), 17)
+        self.assertEqual(len(listed), 18)
+
+
+class Usage(Program):
+    def setUp(self):
+        super().setUp()
+        self.log = self.dir / "state" / "blood-3d" / "usage.jsonl"
+        self.env = {k: v for k, v in os.environ.items() if not k.startswith("BLOOD_3D_")} | {"XDG_STATE_HOME": str(self.dir / "state")}
+
+    def lines(self):
+        return [json.loads(x) for x in self.log.read_text().splitlines()]
+
+    def test_both_doors_write_the_same_private_lines(self):
+        steps = [("open", {"new": True}, ""), ("validate", {}, ""), ("add", {"nope": "1"}, "bad_argument"), ("open", {"new": True}, "scene_exists"), ("private words", {}, "bad_command"), ("guide", {}, "")]
+        start = time.time() * 1000
+        for name, args, err in steps:
+            words = [name] + ([] if name == "guide" else [self.scene]) + [w for k, v in args.items() for w in ([f"--{k}"] if v is True else [f"--{k}", v])]
+            r = subprocess.run([PROGRAM, *map(str, words)], capture_output=True, text=True, env=self.env)
+            self.assertEqual(r.returncode, 1 if err else 0, r.stdout)
+        self.scene.unlink()
+        mcp([(n, a if n == "guide" else {"scene": str(self.scene), **a}) for n, a, _ in steps], env=self.env)
+        rows = self.lines()
+        self.assertEqual([(r["surface"], r["cmd"], r["ok"], r["err"]) for r in rows], [(s, "unknown" if e == "bad_command" else n, not e, e) for s in ("cli", "mcp") for n, _, e in steps])
+        for r in rows:
+            self.assertEqual(list(r), ["ts", "tool", "surface", "cmd", "ms", "ok", "err"])
+            self.assertTrue(start - 1 <= r["ts"] <= time.time() * 1000 and type(r["ms"]) is int and r["ms"] < 60000, r)
+        self.assertNotIn("private", self.log.read_text())
+        self.assertNotIn(str(self.dir), self.log.read_text())
+        self.assertEqual([p.stat().st_mode & 0o777 for p in (self.log.parent, self.log)], [0o700, 0o600])
+
+    def test_it_can_be_turned_off_or_moved(self):
+        for more in ({"BLOOD_3D_NO_LOG": "1"}, {"BLOOD_3D_NO_LOG": "1", "BLOOD_3D_LOG_FILE": str(self.dir / "x" / "u.jsonl")}):
+            cli("open", self.dir / "none.json", ok=False, env=self.env | more)
+            mcp([("guide", {})], env=self.env | more)
+        self.assertEqual(list(self.dir.iterdir()), [])
+        moved = self.dir / "x" / "u.jsonl"
+        cli("open", self.scene, "--new", env=self.env | {"BLOOD_3D_LOG_FILE": str(moved)})
+        self.assertEqual((json.loads(moved.read_text())["cmd"], self.log.exists()), ("open", False))
+
+    def test_a_log_that_cannot_be_written_changes_nothing(self):
+        cli("open", self.scene, "--new")
+        want = cli("validate", self.scene)
+        os.mkfifo(self.dir / "pipe")
+        (self.dir / "closed").mkdir(mode=0o500)
+        for bad in (self.dir, self.scene / "u.jsonl", self.dir / "pipe", self.dir / "closed" / "u.jsonl", Path("/dev/full")):
+            r = subprocess.run([PROGRAM, "validate", self.scene], capture_output=True, text=True, timeout=10, env=self.env | {"BLOOD_3D_LOG_FILE": str(bad)})
+            self.assertEqual((r.returncode, json.loads(r.stdout), r.stderr), (0, want, ""), bad)
+
+    def test_calls_at_the_same_time_all_get_a_whole_line(self):
+        def one(i):
+            if i % 2:
+                mcp([("guide", {})] * 100, env=self.env)
+            else:
+                for _ in range(20):
+                    cli("open", self.dir / "none.json", ok=False, env=self.env)
+        many = [threading.Thread(target=one, args=(i,)) for i in range(12)]
+        for t in many:
+            t.start()
+        for t in many:
+            t.join()
+        rows = self.lines()
+        self.assertEqual((len(rows), sum(r["surface"] == "mcp" for r in rows)), (720, 600))
+        got = cli("usage", env=self.env)
+        self.assertEqual((got["calls"], got["mcp"], got["errors"]), (720, 600, {"no_file": 120}))
+
+    def test_usage_is_the_same_through_both_doors(self):
+        self.log.parent.mkdir(parents=True)
+        now = int(time.time() * 1000)
+        rows = [{"ts": now - d * 86400000 - 1000, "tool": "blood-3d", "surface": s, "cmd": c, "ms": ms, "ok": not e, "err": e} for d, s, c, ms, e in
+                [(0, "cli", "render", 900, ""), (0, "mcp", "render", 100, ""), (1, "mcp", "add", 1, "id_taken"), (5, "mcp", "add", 3, ""), (40, "cli", "open", 2, "")]]
+        # Older than the newest 16 MB, so it is not counted. The part of it that is still read is cut off at the end of the line.
+        self.log.write_text("#" * (1 << 24) + "\n" + "".join(json.dumps(r) + "\n" for r in rows))
+        env = self.env | {"BLOOD_3D_NO_LOG": "1"}
+        for args, calls in ({}, 5), ({"days": 7}, 4), ({"days": 0.5}, 2):
+            a = cli("usage", *[x for k, v in args.items() for x in (f"--{k}", v)], env=env)
+            self.assertEqual(a, json.loads(mcp([("usage", args)], env=env)[0]["content"][0]["text"]))
+            self.assertEqual(a["calls"], calls)
+        self.assertEqual(a["commands"], [{"cmd": "render", "calls": 2, "failed": 0, "errors": {}, "median_ms": 100, "p95_ms": 900}])
+
+    def test_watch_and_view_write_one_line(self):
+        self.start(BALL)
+        subprocess.run([PROGRAM, "watch", self.scene, "--out", self.dir / "w.png", "--width", "32", "--height", "32", "--passes", "1", "--times", "1"], env=self.env, check=True, capture_output=True)
+        cli("view", self.scene, ok=False, env={k: v for k, v in self.env.items() if k != "DISPLAY"})
+        rows = [(r["cmd"], r["err"]) for r in self.lines()]
+        if shutil.which("xvfb-run"):
+            subprocess.run(["xvfb-run", "-a", PROGRAM, "view", self.scene, "--frames", "5"], env=self.env, check=True, capture_output=True, timeout=60)
+            self.assertEqual([(r["cmd"], r["err"]) for r in self.lines()[2:]], [("view", "")])
+        self.assertEqual(rows, [("watch", ""), ("view", "no_display")])
 
 
 class Live(Program):

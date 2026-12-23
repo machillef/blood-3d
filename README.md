@@ -1,6 +1,6 @@
 # blood-3d
 
-A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 17 commands edit, check and draw it from the **command line** and over **MCP**, without a window.
+A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 18 commands edit, check and draw it from the **command line** and over **MCP**, without a window.
 
 > Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
 
@@ -50,6 +50,9 @@ As an MCP server, for any client that takes this form:
 - **`validate`** finds broken numbers, missing or damaged GLB files, things that float, sink or run into each other, and a camera that sees nothing.
 - **`step`** moves animation and simple motion by ticks of 1/60 second. The same scene and ticks give the same hash.
 - **`inspect`** also reads a GLB file, and lists what in it will not be drawn.
+- **`usage`** sums up the local usage log, described below.
+
+[`docs/SKILL.md`](docs/SKILL.md) is a skill for agents. Copy it to `.claude/skills/blood-3d/SKILL.md` in a project that uses the program, or to where your agent looks for skills.
 
 ## Blender
 
@@ -71,6 +74,20 @@ blood-3d open observatory.json --new --name "The little observatory"
 blood-3d edit observatory.json --changes @scene.changes.json
 ```
 
+## Usage log
+
+Each command adds one line to `$XDG_STATE_HOME/blood-3d/usage.jsonl` (by default `~/.local/state/blood-3d/usage.jsonl`), so that `blood-3d usage --days 7` can tell how agents use the program and which errors they meet. Nothing is sent anywhere.
+
+```json
+{"ts":1790000000000,"tool":"blood-3d","surface":"mcp","cmd":"render","ms":240,"ok":false,"err":"no_file"}
+```
+
+- That is all it holds: no arguments, paths, names or messages. A command that does not exist is logged as `unknown`.
+- `BLOOD_3D_NO_LOG=1` turns it off. `BLOOD_3D_LOG_FILE=path` moves it.
+- The folder is made with mode 0700 and the file with 0600. A log that cannot be written never fails a command.
+- `watch` and `view` add one line, with the time to the first picture. A command that is killed adds none.
+- The file is never shortened. Delete it whenever you like. `usage` reads the newest 16 MB of it.
+
 ## How it draws
 
 Each picture is the average of many passes. Every pass moves the sun a little across its disc, picks one direction of the sky with its own shadow map, and shifts the camera by part of a pixel. That gives soft shadows, contact shade and clean edges from plain rasterising with 4x MSAA. One pass is the live view.
@@ -79,7 +96,7 @@ Measured with `tools/bench.py` on an Intel UHD Graphics 630, with the 165,000-tr
 
 | What | Median |
 |---|---|
-| Program | 2.3 MB |
+| Program | 2.4 MB |
 | wgpu-native library | 9.3 MB |
 | First picture on a machine (empty shader cache), 1 pass, whole process | 330 ms |
 | 1280x720, 1 pass, whole process | 232 ms, 103 MB peak |

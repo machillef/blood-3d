@@ -20,7 +20,7 @@ Answers are JSON on stdout. A failure is {\"error\": {code, says, hint}} with ex
 pub fn say(words: str, code: u8) -> u8 needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(words)?; code } catch { std.sys.IoError { .. } => 1 } }
 pub fn sorry(code: str, says: str, hint: str) -> u8 needs { std.sys.Stdio } { say(pretty(problem(code, says, hint)), 1) }
 
-pub fn command(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Gpu } {
+pub fn command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, Gpu } {
     if args.len() == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
         if args.len() > 1 { return about_one(args[1]) }
         let out = USAGE.clone()
@@ -35,13 +35,15 @@ pub fn command(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clo
     if args[0] == "--version" { return say("blood-3d $VERSION\n", 0) }
     if args[0] == "mcp" { return serve() }
     for a in args { if a == "--help" || a == "-h" { return about_one(args[0]) } }
+    let began = std.sys.Clock.now()
     let s = Session.new()
+    s.log = Log.here()
     try {
-        if args[0] == "watch" { return watch(mut s, args)? }
-        if args[0] == "guide" { return say(guide(), 0) }
-        let given = with_picture(args[0], read_args(tool(args[0])?, args)?)
-        say(pretty(run(mut s, args[0], given)?.data), 0)
-    } catch { Fault { code, says, hint } => sorry(code, says, hint) }
+        if args[0] == "watch" { return watch(mut s, args, began)? }
+        let out = if args[0] == "guide" { guide() } else { pretty(run(mut s, args[0], with_picture(args[0], read_args(tool(args[0])?, args)?))?.data) }
+        s.log.note("cli", args[0], began, "")
+        say(out, 0)
+    } catch { Fault { code, says, hint } => { s.log.note("cli", args[0], began, code); sorry(code, says, hint) } }
 }
 priv fn about_one(name: str) -> u8 needs { std.sys.Stdio } { try { say(help(tool(name)?), 0) } catch { Fault { code, says, hint } => sorry(code, says, hint) } }
 
@@ -86,7 +88,8 @@ priv fn read_value(v: str, kind: str, name: str) -> std.json.Value needs { std.s
 }
 
 /// Draws the scene again each time it or one of its GLB files changes. A broken save is reported and waited out.
-priv fn watch(mut s: Session, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Gpu } fails { Fault } {
+/// The usage log gets one line for all of it, with the time to the first picture.
+priv fn watch(mut s: Session, args: [str], began: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Gpu } fails { Fault } {
     let t = tool("render")?
     t.args.push(Arg { name: "times", kind: "number", needed: false, says: "Stop after this many pictures." })
     let given = with_picture("render", read_args(t, args)?)
@@ -98,7 +101,9 @@ priv fn watch(mut s: Session, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.
         let now = marks(word(given, "scene"))
         if now != seen {
             seen = now
-            let line = try { run(mut s, "render", given)?.data } catch { Fault { code, says, hint } => problem(code, says, hint) }
+            let err = ""
+            let line = try { run(mut s, "render", given)?.data } catch { Fault { code, says, hint } => { err = code.clone(); problem(code, says, hint) } }
+            if done == 0 { s.log.note("cli", "watch", began, err) }
             if say("${line.encode()}\n", 0) != 0 { return 1 }
             done += 1
             if done == times { return 0 }
