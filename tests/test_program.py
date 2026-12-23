@@ -67,6 +67,33 @@ def pixels(path):
     return rows
 
 
+def png(w, h, pixel):
+    """An 8-bit PNG whose colours come from pixel(x, y)."""
+    chunk = lambda kind, body: struct.pack(">I", len(body)) + kind + body + struct.pack(">I", zlib.crc32(kind + body))
+    rows = b"".join(b"\0" + bytes(v for x in range(w) for v in pixel(x, y)) for y in range(h))
+    return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
+
+
+def board(path, images=(), tangent=None, **material):
+    """A GLB with one upright board of 2 x 2 metres that faces +z, with one picture over all of it."""
+    corners = [(-1, 0), (1, 0), (1, 2), (-1, 2)]
+    parts = [struct.pack("<12f", *[v for x, y in corners for v in (x, y, 0)]), struct.pack("<12f", *[0, 0, 1] * 4), struct.pack("<8f", 0, 1, 1, 1, 1, 0, 0, 0), struct.pack("<6I", 0, 1, 2, 0, 2, 3), *images, struct.pack("<16f", *(tangent or (1, 0, 0, 1)) * 4)]
+    views, blob = [], b""
+    for p in parts:
+        views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(p)})
+        blob += p + b"\0" * (-len(p) % 4)
+    form = lambda i, kind, n, component=5126: {"bufferView": i, "componentType": component, "count": n, "type": kind}
+    doc = {
+        "asset": {"version": "2.0"}, "buffers": [{"byteLength": len(blob)}], "bufferViews": views, "nodes": [{"mesh": 0}], "materials": [material],
+        "accessors": [form(0, "VEC3", 4), form(1, "VEC3", 4), form(2, "VEC2", 4), form(3, "SCALAR", 6, 5125), form(4 + len(images), "VEC4", 4)],
+        "images": [{"bufferView": 4 + i, "mimeType": "image/png"} for i in range(len(images))], "textures": [{"source": i} for i in range(len(images))],
+        "meshes": [{"primitives": [{"material": 0, "indices": 3, "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, **({"TANGENT": 4} if tangent else {})}}]}],
+    }
+    text = json.dumps(doc).encode()
+    text += b" " * (-len(text) % 4)
+    Path(path).write_bytes(struct.pack("<5I", 0x46546C67, 2, 28 + len(text) + len(blob), len(text), 0x4E4F534A) + text + struct.pack("<2I", len(blob), 0x004E4942) + blob)
+
+
 def screen(display):
     """Tells whether a pixel of an X11 screen is anything but black."""
     x = ctypes.CDLL("libX11.so.6")
@@ -124,6 +151,72 @@ class Pictures(Program):
         self.assertGreater(max(pixels(self.draw())[90][80]), 60)
         cli("update", self.scene, "--id", "ball", "--material", '{"opacity":0.3,"glow":null}')
         self.assertLess(pixels(self.draw())[48][80][1], 150)
+
+    def test_each_texture_map_changes_what_it_should(self):
+        """The left half of every map is neutral, so the left half of the board must look as if there was none."""
+        half = lambda left, right: png(8, 8, lambda x, y: left if x < 4 else right)
+        plain = {"baseColorFactor": [0.5, 0.5, 0.5, 1], "metallicFactor": 0, "roughnessFactor": 1}
+        looks = {
+            "none": ([], {"pbrMetallicRoughness": plain}),
+            # Leans to the right by 45 degrees, or up.
+            "right": ([half((128, 128, 255), (218, 128, 218))], {"pbrMetallicRoughness": plain, "normalTexture": {"index": 0}}),
+            "up": ([half((128, 128, 255), (128, 218, 218))], {"pbrMetallicRoughness": plain, "normalTexture": {"index": 0}}),
+            "down": ([half((128, 128, 255), (128, 38, 218))], {"pbrMetallicRoughness": plain, "normalTexture": {"index": 0}}),
+            "less": ([half((128, 128, 255), (218, 128, 218))], {"pbrMetallicRoughness": plain, "normalTexture": {"index": 0, "scale": 0.3}}),
+            "metal": ([half((0, 255, 0), (0, 60, 255))], {"pbrMetallicRoughness": {**plain, "metallicFactor": 1, "metallicRoughnessTexture": {"index": 0}}}),
+            "glow": ([half((0, 0, 0), (0, 255, 0))], {"pbrMetallicRoughness": plain, "emissiveTexture": {"index": 0}, "emissiveFactor": [1, 1, 1]}),
+        }
+        self.start({"do": "add", "id": "board", "shape": {"kind": "model", "file": "b.glb"}}, {"do": "camera", "eye": [0, 1, 6], "target": [0, 1, 0], "fov": 20}, {"do": "light", "id": "sun", "azimuth": 60, "elevation": 30, "size": 0}, {"do": "environment", "floor": {"show": False}})
+        got = {}
+        for name, (images, material) in looks.items():
+            board(self.dir / "b.glb", images, **material)
+            self.assertEqual(cli("inspect", self.dir / "b.glb")["not_drawn"], [], name)
+            p = pixels(self.draw(name + ".png"))
+            got[name] = p[48][60], p[48][100]
+        plain = got["none"][0]
+        for name, (left, right) in got.items():
+            self.assertLessEqual(max(abs(a - b) for a, b in zip(left, plain)), 2, (name, got))
+        light = {k: sum(v[1]) for k, v in got.items()}
+        # The sun stands to the right and above, so leaning to it catches more light. A weaker map leans less.
+        self.assertGreater(light["right"], light["less"] + 15, got)
+        self.assertGreater(light["less"], light["none"] + 10, got)
+        self.assertGreater(light["up"], light["none"] + 10, got)
+        self.assertLess(light["down"], light["none"] - 10, got)
+        # The tangents Blender writes for this board, and the ones made without them, give the same picture.
+        for name in "right", "up", "down":
+            board(self.dir / "b.glb", looks[name][0], (1, 0, 0, 1), **looks[name][1])
+            self.assertEqual(self.draw("given.png").read_bytes(), (self.dir / f"{name}.png").read_bytes(), name)
+        self.assertGreater(max(abs(a - b) for a, b in zip(got["metal"][1], plain)), 20, got)
+        self.assertTrue(got["glow"][1][1] > plain[1] + 60 and got["glow"][1][0] <= plain[0] + 40, got)
+
+    def test_things_block_the_light_of_a_lamp(self):
+        wall = {"do": "add", "id": "wall", "position": [0, 0, -1], "shape": {"kind": "box", "size": [6, 4, 0.2]}, "material": {"color": "#c0c0c0", "roughness": 1}}
+        post = {"do": "add", "id": "post", "position": [0, 0, 0.5], "shape": {"kind": "box", "size": [0.3, 3, 0.1]}}
+        lamp = {"do": "light", "id": "lamp", "position": [0, 1.5, 1.5], "color": "#ffffff", "intensity": 30, "range": 9, "size": 0}
+        dark = [{"do": "light", "id": "sun", "intensity": 0}, {"do": "environment", "ambient": 0, "floor": {"show": False}}]
+        # From the side, so that the post does not stand before its own shadow.
+        self.start(wall, lamp, *dark, {"do": "camera", "eye": [5, 1.5, 6], "target": [0, 1.5, -0.9], "fov": 30})
+        spot = lambda **size: pixels(self.draw(**size))[48][80][0]
+        lit = spot()
+        self.assertGreater(lit, 90)
+        cli("edit", self.scene, "--changes", "-", input=json.dumps([post]))
+        self.assertLess(spot(), 4)
+        self.assertLess(spot(passes=1), 4, "a quick look has the shadow too")
+        cli("update", self.scene, "--id", "post", "--material", '{"glow":"#ffffff"}')
+        self.assertGreater(spot(), lit - 4, "what glows blocks no lamp")
+        cli("update", self.scene, "--id", "post", "--material", "null", "--position", "0,0,2")
+        self.assertGreater(spot(), lit - 4, "nothing behind the lamp blocks it")
+        # A post a hand's width from the lamp, which may reach far.
+        cli("update", self.scene, "--id", "post", "--position", "0,0,1.4")
+        for far in 9, 100, 100000:
+            cli("light", self.scene, "--id", "lamp", "--range", far)
+            self.assertLess(spot(), 4, f"range {far}")
+        cli("light", self.scene, "--id", "lamp", "--range", 9)
+        cli("update", self.scene, "--id", "post", "--position", "0,0,0.5")
+        cli("light", self.scene, "--id", "lamp", "--size", 1.5)
+        self.assertTrue(4 < spot() < lit - 20, "a large bulb makes a soft shadow")
+        cli("light", self.scene, "--id", "other", "--position", "2,1.5,1.5", "--intensity", 30, "--size", 0)
+        self.assertGreater(spot(), 60, "each lamp has its own shadows")
 
     def test_one_session_draws_scene_after_scene_like_new_ones(self):
         shutil.copy(ART / "plinth.glb", self.dir)
@@ -210,6 +303,12 @@ class Doors(Program):
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
         self.assertEqual(len(listed), 18)
+        for name, words in (("watch", ["times number", "passes number"]), ("view", ["frames number", "Drag to turn"])):
+            for flag in ("--help", "-h"):
+                r = subprocess.run([PROGRAM, name, flag], capture_output=True, text=True, timeout=10)
+                self.assertEqual((r.returncode, r.stdout.startswith(f"blood-3d {name} SCENE")), (0, True), r.stdout)
+                for w in words:
+                    self.assertIn(w, r.stdout)
 
 
 class Usage(Program):

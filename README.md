@@ -11,6 +11,10 @@ A 3D scene runtime and renderer for agents, written in [Blood](https://github.co
 ![Four views](docs/renders/observatory-sheet.png)
 </details>
 
+![The lamplighter's yard](docs/renders/yard.png)
+
+Every surface of the yard has a normal map and a roughness-metallic map, the clock and the window have glow maps, and both lanterns cast shadows.
+
 ## Build
 
 Linux with a Vulkan driver, Blood 0.0.20, clang, the X11 development files, `curl` and `unzip`.
@@ -22,7 +26,8 @@ python3 -m unittest discover -s tests     # the built program from outside
 python3 tools/bench.py  # the measurements below
 ```
 
-- The first build downloads a pinned [wgpu-native](https://github.com/gfx-rs/wgpu-native) release and checks its SHA-256.
+- The first build downloads a pinned [wgpu-native](https://github.com/gfx-rs/wgpu-native) release and checks its SHA-256. It also fetches Blood's own packages.
+- GitHub runs `tools/build.sh check` and `tools/build.sh test` on every pull request. The tests that draw need a card, so run those yourself.
 - `BLOOD_ENV=file` names a shell file that puts Blood and its C compiler in the environment. `BLOOD_MEMORY` changes the 6 GB cap on the compiler.
 - `BLENDER=path` lets the tests find a Blender that is not on `PATH`. Tests that need Blender, Xvfb or a card say so when they skip.
 - `B3D_SOFTWARE=1` draws with the software Vulkan driver, if one is installed.
@@ -65,7 +70,7 @@ blood-3d view room.json                                          # look around i
 
 `view` and `watch` reload when the scene or one of its GLB files changes. `blood-3d export` writes a posed scene back out as one GLB.
 
-The showcase is made this way: [`model.py`](examples/observatory/model.py) builds every model in Blender, and [`scene.changes.json`](examples/observatory/scene.changes.json) places them.
+Both showcases are made this way. For the observatory, [`model.py`](examples/observatory/model.py) builds every model in Blender, and [`scene.changes.json`](examples/observatory/scene.changes.json) places them. The [yard](examples/yard) has the same two files.
 
 ```bash
 blender -b --factory-startup -P examples/observatory/model.py
@@ -92,26 +97,32 @@ Each command adds one line to `$XDG_STATE_HOME/blood-3d/usage.jsonl` (by default
 
 Each picture is the average of many passes. Every pass moves the sun a little across its disc, picks one direction of the sky with its own shadow map, and shifts the camera by part of a pixel. That gives soft shadows, contact shade and clean edges from plain rasterising with 4x MSAA. One pass is the live view.
 
-Measured with `tools/bench.py` on an Intel UHD Graphics 630, with the 165,000-triangle showcase:
+A point light has a cube of six 512x512 shadow maps. The first pass draws the cubes of all lamps. Each later pass redraws one lamp from another spot inside its bulb, so more lamps do not make a pass slower, and `size` sets how soft their shadows are. Cube sides that nothing in range can reach are skipped. Surfaces that glow let the light through, so a lamp can sit inside its own glass.
+
+Measured with `tools/bench.py` on an Intel UHD Graphics 630, with the 165,000-triangle observatory and its two lamps unless the row says otherwise:
 
 | What | Median |
 |---|---|
-| Program | 2.4 MB |
+| Program | 2.5 MB |
 | wgpu-native library | 9.3 MB |
-| First picture on a machine (empty shader cache), 1 pass, whole process | 330 ms |
-| 1280x720, 1 pass, whole process | 232 ms, 103 MB peak |
-| 1280x720, 64 passes, whole process | 1334 ms, 134 MB peak |
-| 1280x720, 128 passes, whole process | 2357 ms, 134 MB peak |
-| 4 views of 640x480, 64 passes, whole process | 3080 ms, 137 MB peak |
-| `validate`, whole process | 927 ms |
-| 1280x720, 1 pass, in a running MCP session | 55 ms |
-| 1280x720, 64 passes, in a running MCP session | 1093 ms |
+| First picture on a machine (empty shader cache), 1 pass, whole process | 348 ms |
+| 1280x720, 1 pass, whole process | 229 ms, 109 MB peak |
+| 1280x720, 64 passes, whole process | 1540 ms, 157 MB peak |
+| 1280x720, 128 passes, whole process | 2855 ms, 157 MB peak |
+| The yard, 1280x720, 64 passes, whole process | 2022 ms, 205 MB peak |
+| 4 views of 640x480, 64 passes, whole process | 3809 ms, 161 MB peak |
+| `validate`, whole process | 39 ms |
+| 1280x720, 1 pass, in a running MCP session | 63 ms |
+| 1280x720, 64 passes, in a running MCP session | 1341 ms |
+
+Lamp shadows cost the observatory about 20% at 64 passes (1265 ms and 137 MB without them). A scene without point lights pays nothing.
 
 ## Limits
 
 - Linux only. The window needs X11 or XWayland, and the program links to `libX11` even when it draws without a window.
-- GLB only, with PNG or JPEG textures inside. Drawn: colour textures, vertex colours, skins and clips. Not drawn: normal, roughness and glow textures, shape keys, Draco and meshopt compression.
-- Point lights cast no shadow.
+- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness and glow textures, vertex colours, skins and clips. Not drawn: occlusion textures, second UV maps, shape keys, Draco and meshopt compression. `KHR_texture_transform` is ignored. `inspect` lists what a file has of these.
+- Metal and wet surfaces mirror the sky, the ground and the lights, not other objects.
+- At most 8 point lights.
 - Hashes and scene files are exact. Pictures are the same on one card and driver, not across cards.
 - `validate` compares boxes and rays, not exact surfaces, so mark intended contact with `allow`.
 

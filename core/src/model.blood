@@ -1,8 +1,8 @@
 /// Geometry in memory. GLB files and built-in shapes both end up as a `Model`.
 namespace b3d
 
-/// Words of one vertex: position 3, normal 3, uv 2 as float bits, then colour, joints and weights as four bytes each.
-pub const STRIDE: u64 = 11
+/// Words of one vertex: position 3, normal 3, uv 2 as float bits, then colour, joints, weights and tangent as four bytes each.
+pub const STRIDE: u64 = 12
 pub const WHITE: u32 = 0xffffffff
 
 pub struct Part { pub verts: Vec<u32>, pub index: Vec<u32>, pub material: u64, pub skinned: bool = false }
@@ -16,6 +16,69 @@ pub fn Part.vertex(mut p: Part, at: math.Vec3, normal: math.Vec3, u: f32, v: f32
     p.verts.push(color)
     p.verts.push(joints)
     p.verts.push(weights)
+    p.verts.push(0)
+}
+priv fn Part.normal(p: Part, i: u64) -> math.Vec3 { let o = i * STRIDE + 3; math.Vec3.new(std.f32.from_bits(p.verts[o]), std.f32.from_bits(p.verts[o + 1]), std.f32.from_bits(p.verts[o + 2])) }
+
+/// The direction in which u grows, and on which side of it the picture's up is: 1 or -1. Four signed bytes, all zero when it is not known.
+priv fn pack_tangent(t: math.Vec3, side: f32) -> u32 {
+    let out: u32 = 0
+    for (k, x) in [(0u32, t.x), (8, t.y), (16, t.z), (24, side)] { out = out | ((((x * 127.0).round().to_i32() + 256) & 255).to_u32() << k) }
+    out
+}
+/// The same, unpacked.
+pub fn Part.tangent(p: Part, i: u64) -> math.Vec4 {
+    let w = p.verts[i * STRIDE + 11]
+    let out: [f32; 4] = [0.0; 4]
+    for k in 0u32..4 { let b = (w >> (k * 8)) & 255; out[k.to_u64()] = (if b > 127 { b.to_f32() - 256.0 } else { b.to_f32() }) / 127.0 }
+    math.Vec4.new(out[0], out[1], out[2], out[3])
+}
+/// Works out the tangents a normal map needs. A corner where a picture meets its mirror image is split in two. False when that takes more than `room` new vertices.
+/// The picture's up is where v gets smaller, so the signs are the ones that glTF exporters write.
+pub fn Part.lean(mut p: Part, room: u64) -> bool {
+    let most = p.count() + room
+    let sums: Vec<math.Vec3> = Vec.filled(p.count(), math.Vec3.ZERO)
+    let sides: Vec<f32> = Vec.filled(p.count(), 0.0f32)
+    let twins: Vec<u32> = Vec.filled(p.count(), 0u32)
+    for t in 0..p.index.len() / 3 {
+        let at: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+        let uv: [math.Vec2; 3] = [math.Vec2.ZERO; 3]
+        for c in 0u64..3 {
+            let v = p.index[t * 3 + c].to_u64()
+            at[c] = p.point(v)
+            uv[c] = math.Vec2.new(std.f32.from_bits(p.verts[v * STRIDE + 6]), std.f32.from_bits(p.verts[v * STRIDE + 7]))
+        }
+        let (a, b, q, r) = (at[1].sub(at[0]), at[2].sub(at[0]), uv[1].sub(uv[0]), uv[2].sub(uv[0]))
+        let area = q.x * r.y - r.x * q.y
+        if area == 0.0 { continue }
+        let side: f32 = if area > 0.0 { -1.0 } else { 1.0 }
+        let along = a.scale(r.y).sub(b.scale(q.y)).scale(-side).normalize_or_zero()
+        for c in 0u64..3 {
+            let v = p.index[t * 3 + c].to_u64()
+            if sides[v] == -side {
+                if twins[v] == 0 {
+                    if p.count() == most { return false }
+                    twins[v] = p.count().to_u32()
+                    for h in 0..STRIDE { let x = p.verts[v * STRIDE + h]; p.verts.push(x) }
+                    sums.push(math.Vec3.ZERO)
+                    sides.push(side)
+                }
+                v = twins[v].to_u64()
+                p.index[t * 3 + c] = v.to_u32()
+            }
+            sides[v] = side
+            // A wide corner of a triangle counts for more than a narrow one.
+            let (e, f) = (at[(c + 1) % 3].sub(at[c]).normalize_or_zero(), at[(c + 2) % 3].sub(at[c]).normalize_or_zero())
+            sums[v] = sums[v].add(along.scale(std.f32.acos(e.dot(f).max(-1.0).min(1.0))))
+        }
+    }
+    for v in 0..p.count() {
+        if sides[v] == 0.0 { continue }
+        let n = p.normal(v)
+        let t = sums[v].sub(n.scale(n.dot(sums[v]))).try_normalize() ?? n.cross(if n.x.abs() < 0.7 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
+        p.verts[v * STRIDE + 11] = pack_tangent(t, sides[v])
+    }
+    true
 }
 
 pub struct Material {
@@ -26,6 +89,12 @@ pub struct Material {
     pub roughness: f32 = 0.7
     pub glow: math.Vec3 = math.Vec3.ZERO
     pub image: Option<u64> = .None
+    pub normal_map: Option<u64> = .None
+    /// How deep the normal map looks.
+    pub relief: f32 = 1.0
+    /// Green multiplies the roughness, blue the metallic.
+    pub rough_map: Option<u64> = .None
+    pub glow_map: Option<u64> = .None
     /// Pixels with less opacity than this are holes. Zero for none.
     pub cutoff: f32 = 0.0
     pub blend: bool = false

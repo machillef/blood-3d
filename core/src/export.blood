@@ -1,7 +1,7 @@
 /// Writes a scene as one GLB file, posed at its tick, for Blender or any other program.
 namespace b3d
 
-priv struct Writer3 { bin: std.bytes.Bytes, views: Vec<std.json.Value>, accessors: Vec<std.json.Value> }
+priv struct Writer3 { bin: std.bytes.Bytes, views: Vec<std.json.Value>, accessors: Vec<std.json.Value>, images: Vec<std.json.Value>, places: Map<str, u64> }
 priv fn Writer3.view(mut w: Writer3, bytes: [u8]) -> u64 {
     while w.bin.len() % 4 != 0 { w.bin.push_byte(0) }
     w.views.push(obj().put("buffer", count(0)).put("byteOffset", count(w.bin.len())).put("byteLength", count(bytes.len())).done())
@@ -14,13 +14,24 @@ priv fn Writer3.numbers(mut w: Writer3, bytes: [u8], n: u64, component: u64, for
     w.accessors.push((move o).done())
     w.accessors.len() - 1
 }
+/// Refers to image `i` of a model, and writes it the first time.
+priv fn Writer3.texture(mut w: Writer3, lib: Library, model: u64, i: u64) -> Obj fails { Fault } {
+    let name = "$model $i"
+    if w.places.lookup(name).is_none() {
+        let png = try { image.png_encode(lib.models[model].images[i])? } catch { _ => fail Fault { code: "bad_image", says: "a texture cannot be encoded" } }
+        let view = w.view(png)
+        w.images.push(obj().put("bufferView", count(view)).put("mimeType", text("image/png")).done())
+        w.places.insert(name.clone(), w.images.len() - 1)
+    }
+    obj().put("index", count(w.places.lookup(name) ?? 0))
+}
 priv fn matrix_json(t: math.Transform) -> std.json.Value {
     list([exact(x) for x in [t.x_axis.x, t.x_axis.y, t.x_axis.z, 0.0f32, t.y_axis.x, t.y_axis.y, t.y_axis.z, 0.0f32, t.z_axis.x, t.z_axis.y, t.z_axis.z, 0.0f32, t.translation.x, t.translation.y, t.translation.z, 1.0f32]])
 }
 
 pub fn write_glb(s: Scene, lib: Library, posed: Posed) -> Vec<u8> fails { Fault } {
-    let w = Writer3 { bin: std.bytes.Bytes.new(), views: [], accessors: [] }
-    let (nodes, meshes, materials, images, textures): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [], [], [])
+    let w = Writer3 { bin: std.bytes.Bytes.new(), views: [], accessors: [], images: [], places: Map.new<str, u64>() }
+    let (nodes, meshes, materials): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [])
     let shared: Map<str, u64> = Map.new<str, u64>()
     let children: Vec<Vec<u64>> = [[] for _ in s.nodes]
     let roots: Vec<u64> = []
@@ -37,17 +48,11 @@ pub fn write_glb(s: Scene, lib: Library, posed: Posed) -> Vec<u8> fails { Fault 
         let look = "look ${d.node} ${d.model} ${p.material}"
         if shared.lookup(look).is_none() {
             let pbr = obj().put("baseColorFactor", list([exact(k.color.x), exact(k.color.y), exact(k.color.z), exact(k.color.w)])).put("metallicFactor", exact(k.metallic)).put("roughnessFactor", exact(k.roughness))
-            if k.image is .Some(i) {
-                let name = "image ${d.model} $i"
-                if shared.lookup(name).is_none() {
-                    let png = try { image.png_encode(m.images[i])? } catch { _ => fail Fault { code: "bad_image", says: "a texture cannot be encoded" } }
-                    images.push(obj().put("bufferView", count(w.view(png))).put("mimeType", text("image/png")).done())
-                    textures.push(obj().put("source", count(images.len() - 1)).done())
-                    shared.insert(name.clone(), textures.len() - 1)
-                }
-                pbr = (move pbr).put("baseColorTexture", obj().put("index", count(shared.lookup(name) ?? 0)).done())
-            }
+            if k.image is .Some(i) { pbr = (move pbr).put("baseColorTexture", w.texture(lib, d.model, i)?.done()) }
+            if k.rough_map is .Some(i) { pbr = (move pbr).put("metallicRoughnessTexture", w.texture(lib, d.model, i)?.done()) }
             let o = obj().put("name", text(k.name)).put("pbrMetallicRoughness", (move pbr).done()).put("doubleSided", flag(k.double_sided))
+            if k.normal_map is .Some(i) { o = (move o).put("normalTexture", w.texture(lib, d.model, i)?.put("scale", exact(k.relief)).done()) }
+            if k.glow_map is .Some(i) { o = (move o).put("emissiveTexture", w.texture(lib, d.model, i)?.done()) }
             let peak = k.glow.x.max(k.glow.y).max(k.glow.z)
             if peak > 0.0 {
                 o = (move o).put("emissiveFactor", exact3(k.glow.scale(1.0 / peak.max(1.0))))
@@ -59,13 +64,16 @@ pub fn write_glb(s: Scene, lib: Library, posed: Posed) -> Vec<u8> fails { Fault 
         }
         let form = if skin { "skinned ${parts.len()}" } else { "mesh ${d.model} ${d.mesh} ${d.part} ${shared.lookup(look) ?? 0}" }
         if shared.lookup(form).is_none() {
-            let (at, normal, uv, color, index) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            let (at, normal, tangent, uv, color, index) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
             let range = nothing()
             for i in 0..p.count() {
                 let v = if skin { spot(d, p, posed.joints, i) } else { p.point(i) }
                 range = math.Aabb.new(range.min.min(v), range.max.max(v))
                 for x in [v.x, v.y, v.z] { at.push_u32_le(x.to_bits()) }
                 if skin { let n = facing(d, p, posed.joints, i); for x in [n.x, n.y, n.z] { normal.push_u32_le(x.to_bits()) } } else { for h in 3u64..6 { normal.push_u32_le(p.verts[i * STRIDE + h]) } }
+                let t = if skin { heading(d, p, posed.joints, i) } else { p.tangent(i) }
+                let along = t.truncate().normalize_or_zero()
+                for x in [along.x, along.y, along.z, t.w] { tangent.push_u32_le(x.to_bits()) }
                 for h in 6u64..8 { uv.push_u32_le(p.verts[i * STRIDE + h]) }
                 for h in 0u32..4 { let c = ((p.verts[i * STRIDE + 8] >> (h * 8)) & 255).to_f32() / 255.0; color.push_u32_le((c * c).to_bits()) }
             }
@@ -73,6 +81,7 @@ pub fn write_glb(s: Scene, lib: Library, posed: Posed) -> Vec<u8> fails { Fault 
             let a = obj().put("POSITION", count(w.numbers(at, p.count(), 5126, "VEC3", .Some(range)))).put("NORMAL", count(w.numbers(normal, p.count(), 5126, "VEC3", .None)))
                 .put("TEXCOORD_0", count(w.numbers(uv, p.count(), 5126, "VEC2", .None)))
             if (for i in 0..p.count() { if p.verts[i * STRIDE + 8] != WHITE { break true } } else { false }) { a = (move a).put("COLOR_0", count(w.numbers(color, p.count(), 5126, "VEC4", .None))) }
+            if k.normal_map.is_some() && (for i in 0..p.count() { if p.verts[i * STRIDE + 11] == 0 { break false } } else { true }) { a = (move a).put("TANGENT", count(w.numbers(tangent, p.count(), 5126, "VEC4", .None))) }
             meshes.push(obj().put("name", text(m.meshes[d.mesh].name)).put("primitives", list([obj().put("attributes", (move a).done()).put("indices", count(w.numbers(index, p.index.len(), 5125, "SCALAR", .None))).put("material", count(shared.lookup(look) ?? 0)).done()])).done())
             shared.insert(form.clone(), meshes.len() - 1)
         }
@@ -90,7 +99,7 @@ pub fn write_glb(s: Scene, lib: Library, posed: Posed) -> Vec<u8> fails { Fault 
     while w.bin.len() % 4 != 0 { w.bin.push_byte(0) }
     let o = obj().put("asset", obj().put("version", text("2.0")).put("generator", text("blood-3d")).done()).put("scene", count(0)).put("scenes", list([obj().put("nodes", list([count(r) for r in roots])).done()]))
         .put("extensionsUsed", list([text("KHR_materials_emissive_strength")])).put("nodes", list(nodes)).put("meshes", list(meshes)).put("materials", list(materials))
-    if images.len() > 0 { o = (move o).put("images", list(images)).put("textures", list(textures)) }
+    if w.images.len() > 0 { o = (move o).put("textures", list([obj().put("source", count(i)).done() for i in 0..w.images.len()])).put("images", list(w.images)) }
     let size = w.bin.len()
     let json = (move o).put("buffers", list([obj().put("byteLength", count(size)).done()])).put("bufferViews", list(w.views)).put("accessors", list(w.accessors)).done()
     pack_glb(json.encode(), w.bin)

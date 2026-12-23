@@ -71,7 +71,7 @@ light: Set the sun, or add or change a point light. Take one away with remove.
   id text! 'sun', or the name of a point light.
   azimuth number Sun: where it stands. 0 is +z, 90 is +x.
   elevation number Sun: degrees above the horizon. Low suns give long shadows.
-  size number Sun: width in degrees. A larger one softens shadows. Defaults to 2.
+  size number A larger one softens shadows. Sun: width in degrees, 2 by default. Point light: width of the bulb in metres, 0.1 by default.
   position vec Point light: its place, relative to its parent.
   parent text Point light: the node it moves with.
   range number Point light: metres after which it is gone.
@@ -121,6 +121,15 @@ export: Write the whole scene, posed at its tick, as one GLB file for Blender an
 usage: How often each command ran on this machine, how long it took and which errors came back, from the local usage log.
   days number Only the last days. Leave it out for everything.
 "
+/// The two commands that stay open. Only the command line has them, and watch also takes every argument of render.
+const OPEN: str = "
+watch: Draw the scene as a PNG again whenever it or one of its GLB files changes. It runs until it is stopped.
+  times number Stop after this many pictures.
+view: Look around in a window, with the same live reload. It never writes to the scene. $KEYS
+  scene text! Path of the scene file.
+  frames number Close by itself after this many pictures.
+"
+pub const KEYS: str = "Drag to turn, right drag to slide, wheel to zoom. Space plays and pauses, R starts over, F fits the scene, C prints the camera, Esc closes."
 pub const CHANGES: [str; 7] = ["add", "update", "remove", "transform", "camera", "light", "environment"]
 pub fn is_change(name: str) -> bool { for c in CHANGES { if c == name { break true } } else { false } }
 
@@ -141,9 +150,9 @@ Example changes:
  {'do': 'camera', 'fit': 'scene', 'azimuth': 30, 'elevation': 25},
  {'do': 'light', 'id': 'sun', 'azimuth': 60, 'elevation': 35, 'intensity': 4}]
 
-Light: a warm sun (#ffe2b8) with a cool sky looks natural. Lower ambient for contrast. Point lights cast no shadow.
-GLB files: export from Blender as glTF Binary with +Y up. Colour textures, vertex colours, skins and clips are drawn.
-Normal maps, other textures and shape keys are not, and inspect says so. A changed file is read again by itself.
+Light: a warm sun (#ffe2b8) with a cool sky looks natural. Lower ambient for contrast. Glowing surfaces let point lights through, so a light can sit inside a lamp.
+GLB files: export from Blender as glTF Binary with +Y up. Colour, normal, metallic-roughness and glow textures, vertex colours, skins and clips are drawn.
+Shape keys and occlusion textures are not, and inspect says so. A changed file is read again by itself.
 "
 /// The tables quote with ' to stay readable. One after a letter and before a letter is an apostrophe.
 priv fn plain(words: str) -> str {
@@ -162,9 +171,19 @@ priv fn letter(part: str, last: bool) -> bool {
 }
 pub fn guide() -> str { plain(GUIDE) }
 
-pub fn tools() -> Vec<Tool> {
+pub fn tools() -> Vec<Tool> { table(TOOLS) }
+/// A command of the command line, which has all tools and two more.
+pub fn door(name: str) -> Tool fails { Fault } {
+    for t in move table(OPEN) {
+        if t.name != name { continue }
+        if name == "watch" { let all = tool("render")?.args; for a in move t.args { all.push(a) }; t.args = all }
+        return t
+    }
+    tool(name)?
+}
+priv fn table(rows: str) -> Vec<Tool> {
     let out: Vec<Tool> = []
-    for line in TOOLS.lines() {
+    for line in rows.lines() {
         if line == "" { continue }
         if !line.starts_with("  ") {
             let cut = line.find(":") ?? 0
