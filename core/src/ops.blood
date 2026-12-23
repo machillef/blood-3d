@@ -2,8 +2,9 @@
 namespace b3d
 
 /// What stays in memory between calls: models and what the graphics card holds. Scene files are read fresh each time.
-pub struct Session { pub lib: Library, pub sent: Sent }
-pub fn Session.new() -> Session { Session { lib: Library.new(), sent: Sent.new() } }
+/// A new one writes no usage log. The doors give it one.
+pub struct Session { pub lib: Library, pub sent: Sent, pub log: Log }
+pub fn Session.new() -> Session { Session { lib: Library.new(), sent: Sent.new(), log: Log {} } }
 
 pub struct Reply { pub data: std.json.Value, pub picture: Option<image.Image> = .None }
 
@@ -27,10 +28,11 @@ priv fn store(path: str, s: Scene) needs { std.sys.Fs } fails { Fault } { write_
 
 const WIDE: f32 = 16.0 / 9.0
 
-pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, Gpu } fails { Fault } {
+pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, Gpu } fails { Fault } {
     fits(args, tool(name)?, "")?
     let path = word(args, "scene")
     if name == "guide" { return Reply { data: obj().put("guide", text(guide())).done() } }
+    if name == "usage" { return Reply { data: s.log.sum(at(args, "days").as_f64())? } }
     if name == "inspect" && path.ends_with(".glb") { return Reply { data: inside_model(path, s.lib.models[s.lib.file(path)?]) } }
     if name == "open" && at(args, "new").as_bool() == .Some(true) {
         if (try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) { fail Fault { code: "scene_exists", says: "$path already exists", hint: "Leave out new to open it, or pick another file name." } }

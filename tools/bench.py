@@ -10,6 +10,7 @@ import subprocess
 import tempfile
 import time
 
+os.environ["BLOOD_3D_NO_LOG"] = "1"
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAM, SCENE = ROOT / "build" / "blood-3d", ROOT / "examples" / "observatory" / "observatory.json"
 

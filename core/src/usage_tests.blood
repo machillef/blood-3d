@@ -1,0 +1,61 @@
+/// The usage log: where it goes, what it holds and what is made of it.
+namespace b3d
+
+fn place(home: str, name: str, value: str) -> str fails { std.Malformed } {
+    provide { std.sys.Env.Fixed(std.sys.EnvMap.from([("HOME", home.clone()), (name.clone(), value.clone())])?) } { let l = Log.here(); "${l.path} ${l.on}" }
+}
+test "the log goes where the environment says, or nowhere" {
+    assert place("/home/me", "PATH", "/bin")? == "/home/me/.local/state/blood-3d/usage.jsonl true"
+    assert place("/home/me", "XDG_STATE_HOME", "/state")? == "/state/blood-3d/usage.jsonl true"
+    assert place("/home/me", "XDG_STATE_HOME", "state")? == "/home/me/.local/state/blood-3d/usage.jsonl true"
+    assert place("/home/me", "BLOOD_3D_LOG_FILE", "mine.jsonl")? == "mine.jsonl true"
+    assert place("/home/me", "BLOOD_3D_NO_LOG", "1")? == "/home/me/.local/state/blood-3d/usage.jsonl false"
+    assert place("/home/me", "BLOOD_3D_NO_LOG", "0")? == "/home/me/.local/state/blood-3d/usage.jsonl true"
+    assert place("", "PATH", "/bin")? == " false"
+}
+
+test "both doors write one line for each command and none of its words" {
+    let vars = std.sys.EnvMap.from([("BLOOD_3D_LOG_FILE", "/new/deep/u.jsonl")])?
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, std.sys.Env.Fixed(move vars), NoGpu } {
+        // Every look at the clock takes 2 ms, so a command seems to take that long.
+        std.sys.Clock.Test.set_step(std.time.Duration { ns: 2000000 })
+        let s = Session.new()
+        s.log = Log.here()
+        assert command(["open", "/secret.json", "--new"]) == 0 && command(["guide"]) == 0 && command(["add", "/secret.json", "--secret", "1"]) == 1 && command(["secret"]) == 1
+        let _ = send(mut s, "open", "{\"scene\":\"/secret.json\"}")
+        let _ = send(mut s, "render", "{\"scene\":\"/secret.json\"}")
+        let _ = send(mut s, "secret", "{}")
+        // Help and questions about the protocol are no commands.
+        let _ = command(["add", "--help"])
+        let _ = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+        let body = std.sys.Fs.read_text("/new/deep/u.jsonl")?
+        assert !body.contains("secret")
+        let got = ["${word(v, "surface")} ${word(v, "cmd")} ${at(v, "ok").encode()} ${word(v, "err")}" for v in [js(line) for line in body.lines() if line != ""]]
+        assert std.text.join(got, "|") == "cli open true |cli guide true |cli add false bad_argument|cli unknown false bad_command|mcp open true |mcp render false no_gpu|mcp unknown false bad_command"
+        assert body.starts_with("{\"ts\":4,\"tool\":\"blood-3d\",\"surface\":\"cli\",\"cmd\":\"open\",\"ms\":2,\"ok\":true,\"err\":\"\"}\n")
+        // A log that cannot be written changes nothing.
+        s.log = Log { path: "/secret.json/u.jsonl", on: true }
+        assert at(send(mut s, "validate", "{\"scene\":\"/secret.json\"}"), "errors").as_u64() == .Some(0)
+    }
+}
+
+fn row(ts: u64, surface: str, cmd: str, ms: u64, err: str) -> str { "{\"ts\":$ts,\"tool\":\"blood-3d\",\"surface\":\"$surface\",\"cmd\":\"$cmd\",\"ms\":$ms,\"ok\":${err == ""},\"err\":\"$err\"}\n" }
+test "usage counts calls, errors and times, for all days or the last ones" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, NoGpu } {
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 864000000000000 })
+        let s = Session.new()
+        s.log = Log { path: "/u.jsonl" }
+        assert send(mut s, "usage", "{}").encode() == "{\"log\":\"/u.jsonl\",\"logging\":false,\"calls\":0,\"failed\":0,\"errors\":{},\"median_ms\":null,\"p95_ms\":null,\"cli\":0,\"mcp\":0,\"commands\":[]}"
+        let body = row(1000, "cli", "render", 5000, "")
+        for i in 1u64..=20 { body.push(row(800000000, "mcp", "add", i, if i > 17 { "bad_argument" } else if i == 1 { "id_taken" } else { "" })) }
+        body.push("half a li\n\n[1]\n{\"ts\":1,\"surface\":\"cli\",\"cmd\":\"add\"}\n")
+        std.sys.Fs.write_atomic("/u.jsonl", body)?
+        let adds = "\"calls\":20,\"failed\":4,\"errors\":{\"bad_argument\":3,\"id_taken\":1},\"median_ms\":10,\"p95_ms\":19"
+        let all = send(mut s, "usage", "{}").encode()
+        assert all == "{\"log\":\"/u.jsonl\",\"logging\":false,\"calls\":21,\"failed\":4,\"errors\":{\"bad_argument\":3,\"id_taken\":1},\"median_ms\":11,\"p95_ms\":20,\"cli\":1,\"mcp\":20,\"commands\":[{\"cmd\":\"add\",$adds},{\"cmd\":\"render\",\"calls\":1,\"failed\":0,\"errors\":{},\"median_ms\":5000,\"p95_ms\":5000}],\"unreadable_lines\":3}"
+        // The clock stands at day 10, the calls to add are from day 9.26.
+        assert send(mut s, "usage", "{\"days\":1}").encode() == "{\"log\":\"/u.jsonl\",\"logging\":false,\"days\":1,$adds,\"cli\":0,\"mcp\":20,\"commands\":[{\"cmd\":\"add\",$adds}],\"unreadable_lines\":3}"
+        assert at(send(mut s, "usage", "{\"days\":0.5}"), "calls").as_u64() == .Some(0) && at(send(mut s, "usage", "{\"days\":1e300}"), "calls").as_u64() == .Some(21)
+        assert code(mut s, "usage", "{\"days\":0}") == "bad_argument" && code(mut s, "usage", "{\"scene\":\"x\"}") == "bad_argument"
+    }
+}

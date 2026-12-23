@@ -1,12 +1,12 @@
 /// Commands through both doors, in a file system kept in memory.
 namespace b3d
 
-fn send(mut s: Session, name: str, args: str) -> std.json.Value needs { std.sys.Fs, Gpu } {
+fn send(mut s: Session, name: str, args: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Gpu } {
     let answer = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")) ?? .Null
     let result = at(answer, "result")
     js(word(at(result, "content").at(0) ?? .Null, "text"))
 }
-fn code(mut s: Session, name: str, args: str) -> str needs { std.sys.Fs, Gpu } { try { run(mut s, name, js(args))?; "" } catch { Fault { code, .. } => code } }
+fn code(mut s: Session, name: str, args: str) -> str needs { std.sys.Fs, std.sys.Clock, Gpu } { try { run(mut s, name, js(args))?; "" } catch { Fault { code, .. } => code } }
 
 const STEPS: [(str, str); 11] = [
     ("open", "{\"scene\":\"D/s.json\",\"new\":true,\"name\":\"yard\"}")
@@ -20,7 +20,7 @@ const STEPS: [(str, str); 11] = [
     ("export", "{\"scene\":\"D/s.json\",\"out\":\"D/s.glb\"}"), ("inspect", "{\"scene\":\"D/s.glb\"}")
 ]
 test "MCP and the command line give the same answers and the same files" {
-    provide { std.sys.MemFs, NoGpu } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
         let session = Session.new()
         for (name, args) in STEPS {
             let mine = run(mut Session.new(), name, js(args.replace("D/", "/a/")))?.data.encode()
@@ -48,7 +48,7 @@ test "words on the command line become the same arguments" {
 }
 
 test "changes land together or not at all" {
-    provide { std.sys.MemFs, NoGpu } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
         let s = Session.new()
         let _ = run(mut s, "open", js("{\"scene\":\"/s.json\",\"new\":true}"))?
         let _ = run(mut s, "edit", js("{\"scene\":\"/s.json\",\"changes\":[{\"do\":\"add\",\"id\":\"a\",\"shape\":{\"kind\":\"box\"}},{\"do\":\"add\",\"id\":\"b\",\"parent\":\"a\",\"position\":[0,1,0],\"shape\":{\"kind\":\"sphere\"}},{\"do\":\"light\",\"id\":\"l\",\"parent\":\"b\"}]}"))?
@@ -73,7 +73,7 @@ test "changes land together or not at all" {
 }
 
 test "a changed GLB is read again, and a skinned one is posed and exported" {
-    provide { std.sys.MemFs, NoGpu } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
         let s = Session.new()
         std.sys.Fs.make_dir_all("/art")?
         std.sys.Fs.write("/art/strip.glb", bending_strip())?
@@ -94,10 +94,10 @@ test "a changed GLB is read again, and a skinned one is posed and exported" {
 }
 
 test "the tool table is sound" {
-    provide { std.sys.MemFs, NoGpu } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
         let s = Session.new()
         let listed = at(at(respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")) ?? .Null, "result"), "tools")
-        assert listed.len() == tools().len() && listed.len() == 17
+        assert listed.len() == tools().len() && listed.len() == 18
         for t in tools() {
             assert t.says.len() > 10 && !t.says.contains("'do'")
             for a in t.args { let k = a.kind; assert a.says.len() > 4 && (k == "text" || k == "number" || k == "flag" || k == "vec" || k == "list" || k == "object") }
@@ -109,7 +109,7 @@ test "the tool table is sound" {
 }
 
 test "falling bodies are never shown at the wrong moment" {
-    provide { std.sys.MemFs, NoGpu } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
         let s = Session.new()
         let _ = run(mut s, "open", js("{\"scene\":\"/s.json\",\"new\":true}"))?
         let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"ball\",\"position\":[0,5,0],\"shape\":{\"kind\":\"sphere\"}}"))?
@@ -123,7 +123,7 @@ test "falling bodies are never shown at the wrong moment" {
 
 fn boxed(more: str) -> str { "\"nodes\":[{\"id\":\"it\",\"shape\":{\"kind\":\"box\"},$more}]" }
 test "validate names every number that is not finite, also after a save" {
-    provide { std.sys.MemFs, NoGpu } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
         let s = Session.new()
         for (part, item, words) in [
             (boxed("\"position\":[0,-1e39,0]"), "it", "position"), (boxed("\"rotation\":[1e39,0,0]"), "it", "rotation"), (boxed("\"scale\":[1,1,1e39]"), "it", "scale")
@@ -166,7 +166,7 @@ test "the card forgets the textures of the scene before" {
     let slots = std.sync.Shared.new_mutex<Vec<u32>>([])
     defer std.sync.Shared.release_mutex<Vec<u32>>(move slots)
     let given = slots.share()
-    provide { std.sys.MemFs, Shelf(move given) } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shelf(move given) } {
         let s = Session.new()
         for name in ["a", "b", "c"] { std.sys.Fs.write_atomic("/$name.glb", bending_strip())? }
         for (file, nodes, want) in [("/many.json", "${placed("a")},${placed("b")},${placed("c")}", 3u64), ("/one.json", placed("b"), 1), ("/none.json", "{\"id\":\"box\",\"shape\":{\"kind\":\"box\"}}", 0), ("/many.json", "${placed("a")},${placed("b")},${placed("c")}", 3)] {
