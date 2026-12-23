@@ -1,0 +1,355 @@
+/// The scene file: its types, how it is read, and how it is written back.
+/// Y is up, one unit is one metre, angles are degrees, colours are "#rrggbb" as seen on screen.
+namespace b3d
+
+pub const TICKS: f64 = 60.0
+
+pub enum Shape {
+    Empty
+    Box { size: math.Vec3, bevel: f32 }
+    Sphere { radius: f32 }
+    Cylinder { radius: f32, top: f32, height: f32, bevel: f32 }
+    Capsule { radius: f32, height: f32 }
+    Torus { radius: f32, tube: f32 }
+    Plane { size: math.Vec2 }
+    Model { file: str, clip: str, speed: f32 }
+}
+/// What a node changes about the material its shape brings along.
+@derive(Copy)
+pub struct Paint { pub color: Option<u32> = .None, pub metallic: Option<f32> = .None, pub roughness: Option<f32> = .None, pub glow: Option<u32> = .None, pub strength: f32 = 1.0, pub opacity: Option<f32> = .None }
+@derive(Copy, Eq)
+pub enum Move { Spin, Bob, Sway }
+/// Movement that depends on nothing but the tick.
+@derive(Copy)
+pub struct Motion { pub kind: Move, pub axis: math.Vec3, pub amount: f32, pub period: f32, pub phase: f32 }
+/// A falling body. Its position and velocity change with every tick.
+@derive(Copy)
+pub struct Body { pub velocity: math.Vec3, pub gravity: f32, pub bounce: f32 }
+pub struct Node {
+    pub id: str
+    pub parent: str = ""
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub rotation: math.Vec3 = math.Vec3.ZERO
+    pub scale: math.Vec3 = math.Vec3.ONE
+    pub shape: Shape = Shape.Empty
+    pub paint: Paint = Paint {}
+    pub motion: Vec<Motion> = []
+    pub body: Option<Body> = .None
+    pub hidden: bool = false
+    /// Findings the author accepts for this node.
+    pub allow: Vec<str> = []
+}
+@derive(Copy)
+pub struct Camera { pub eye: math.Vec3 = math.Vec3 { x: 6.0, y: 4.0, z: 8.0 }, pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, pub fov: f32 = 35.0 }
+@derive(Copy)
+pub struct Sun { pub azimuth: f32 = 40.0, pub elevation: f32 = 42.0, pub color: u32 = 0xfff1dc, pub intensity: f32 = 3.0, pub size: f32 = 2.0 }
+pub struct Lamp { pub id: str, pub parent: str = "", pub position: math.Vec3 = math.Vec3.ZERO, pub color: u32 = 0xffd9a0, pub intensity: f32 = 10.0, pub range: f32 = 10.0 }
+@derive(Copy)
+pub struct Floor { pub show: bool = true, pub height: f32 = 0.0, pub color: u32 = 0xb9b4aa, pub roughness: f32 = 0.9 }
+@derive(Copy)
+pub struct Air {
+    pub zenith: u32 = 0x8fb4d9, pub horizon: u32 = 0xe4e6e6, pub ground: u32 = 0x9a8f80
+    pub ambient: f32 = 1.0, pub exposure: f32 = 1.0
+    /// Distances from the camera where fog starts and where it hides everything. Zero for no fog.
+    pub fog: math.Vec2 = math.Vec2.ZERO
+}
+pub struct Scene {
+    pub name: str
+    pub tick: u64 = 0
+    pub camera: Camera = Camera {}
+    pub sun: Sun = Sun {}
+    pub air: Air = Air {}
+    pub floor: Floor = Floor {}
+    pub lamps: Vec<Lamp> = []
+    pub nodes: Vec<Node> = []
+}
+
+pub fn Scene.find(s: Scene, id: str) -> Option<u64> { for i in 0..s.nodes.len() { if s.nodes[i].id == id { break .Some(i) } } else { .None } }
+pub fn Scene.lamp(s: Scene, id: str) -> Option<u64> { for i in 0..s.lamps.len() { if s.lamps[i].id == id { break .Some(i) } } else { .None } }
+
+priv fn wrong(where: str, says: str) -> Fault { Fault { code: "bad_scene", says: "$where: $says" } }
+
+/// Refuse keys nobody reads, since a misspelled one would be ignored in silence.
+pub fn known(v: std.json.Value, where: str, names: str) fails { Fault } {
+    let .Object { keys, .. } = v else { fail wrong(where, "expected an object, not ${v.encode()}") }
+    let all = names.split(" ")
+    for i in 0..keys.len() {
+        if !all.contains(keys.get(i)) { fail Fault { code: "bad_scene", says: "$where: unknown key \"${keys.get(i)}\"", hint: "Known keys: ${names.replace(" ", ", ")}" } }
+    }
+}
+/// A number, if `key` is there. A number too large for a float stays infinite, so that validate can name it.
+priv fn maybe(v: std.json.Value, key: str, where: str) -> Option<f32> fails { Fault } {
+    let x = at(v, key)
+    if x.is_null() { return .None }
+    let .Some(n) = x.as_f64() else { fail wrong(where, "\"$key\" must be a number, not ${x.encode()}") }
+    .Some(n.to_f32())
+}
+priv fn number(v: std.json.Value, key: str, where: str, or: f32) -> f32 fails { Fault } { maybe(v, key, where)? ?? or }
+priv fn above(v: std.json.Value, key: str, where: str, or: f32) -> f32 fails { Fault } {
+    let x = number(v, key, where, or)?
+    if !(x > 0.0 && x < 1.0e6) { fail wrong(where, "\"$key\" must be above 0, not ${at(v, key).encode()}") }
+    x
+}
+priv fn unit(v: std.json.Value, key: str, where: str) -> Option<f32> fails { Fault } {
+    let x = maybe(v, key, where)?
+    if x is .Some(n) && !(n >= 0.0 && n <= 1.0) { fail wrong(where, "\"$key\" must be between 0 and 1") }
+    x
+}
+pub fn triple(v: std.json.Value, key: str, where: str, or: math.Vec3) -> math.Vec3 fails { Fault } {
+    let x = at(v, key)
+    if x.is_null() { return or }
+    if x.as_f64() is .Some(n) && key == "scale" { return math.Vec3.splat(n.to_f32()) }
+    if x.is_array() && x.len() == 3 && (x.at(0) ?? .Null).as_f64() is .Some(a) && (x.at(1) ?? .Null).as_f64() is .Some(b) && (x.at(2) ?? .Null).as_f64() is .Some(c) {
+        return math.Vec3.new(a.to_f32(), b.to_f32(), c.to_f32())
+    }
+    fail wrong(where, "\"$key\" must be three numbers [x, y, z], not ${x.encode()}")
+}
+priv fn pair(v: std.json.Value, key: str, where: str, or: math.Vec2) -> math.Vec2 fails { Fault } {
+    let x = at(v, key)
+    if x.is_null() { return or }
+    if x.is_array() && x.len() == 2 && (x.at(0) ?? .Null).as_f64() is .Some(a) && (x.at(1) ?? .Null).as_f64() is .Some(b) { return math.Vec2.new(a.to_f32(), b.to_f32()) }
+    fail wrong(where, "\"$key\" must be two numbers, not ${x.encode()}")
+}
+priv fn tint(v: std.json.Value, key: str, where: str) -> Option<u32> fails { Fault } {
+    let x = at(v, key)
+    if x.is_null() { return .None }
+    let s = x.as_str() ?? ""
+    let n: u32 = 0
+    let good = s.len() == 7 && s.starts_with("#")
+    for i in 1..s.len() {
+        let c = s.byte(i)
+        let low = c | 32
+        if c >= '0' && c <= '9' { n = (n & 0xfffffff) * 16 + (c - '0').to_u32() }
+        else if low >= 'a' && low <= 'f' { n = (n & 0xfffffff) * 16 + (low - 'a').to_u32() + 10 }
+        else { good = false }
+    }
+    if !good { fail wrong(where, "\"$key\" must be a colour such as \"#d08040\", not ${x.encode()}") }
+    .Some(n)
+}
+priv fn name_of(v: std.json.Value, where: str) -> str fails { Fault } {
+    let id = word(v, "id")
+    if id == "" || id.len() > 100 { fail wrong(where, "needs an \"id\"") }
+    id
+}
+
+const SHAPES: str = "box, sphere, cylinder, capsule, torus, plane, model"
+priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
+    if v.is_null() { return .Empty }
+    let kind = word(v, "kind")
+    let keys = match kind {
+        k if k == "box" => "kind size bevel", k if k == "sphere" => "kind radius", k if k == "cylinder" => "kind radius top height bevel",
+        k if k == "capsule" => "kind radius height", k if k == "torus" => "kind radius tube", k if k == "plane" => "kind size", k if k == "model" => "kind file clip speed",
+        _ => fail Fault { code: "bad_scene", says: "$where: unknown shape ${v.encode()}", hint: "Shapes: $SHAPES. Example: {\"kind\":\"box\",\"size\":[1,2,1]}" },
+    }
+    known(v, "$where shape", keys)?
+    if kind == "box" {
+        let size = triple(v, "size", where, math.Vec3.ONE)?
+        if !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0 && size.is_finite()) { fail wrong(where, "a box needs a size above 0") }
+        let least = size.x.min(size.y).min(size.z)
+        return .Box { size, bevel: number(v, "bevel", where, 0.0)?.max(0.0).min(least * 0.5) }
+    }
+    if kind == "plane" {
+        let size = pair(v, "size", where, math.Vec2.ONE)?
+        if !(size.x > 0.0 && size.y > 0.0 && size.is_finite()) { fail wrong(where, "a plane needs a size above 0") }
+        return .Plane(size)
+    }
+    if kind == "model" {
+        if word(v, "file") == "" { fail wrong(where, "a model needs a \"file\"") }
+        return .Model { file: word(v, "file"), clip: word(v, "clip"), speed: number(v, "speed", where, 1.0)? }
+    }
+    let radius = above(v, "radius", where, 0.5)?
+    if kind == "sphere" { return .Sphere(radius) }
+    if kind == "torus" { return .Torus { radius, tube: above(v, "tube", where, radius * 0.25)? } }
+    let height = above(v, "height", where, 1.0)?
+    if kind == "capsule" { return .Capsule { radius, height: height.max(radius * 2.0) } }
+    let top = number(v, "top", where, radius)?
+    if !(top >= 0.0 && top < 1.0e6) { fail wrong(where, "\"top\" must not be negative") }
+    .Cylinder { radius, top, height, bevel: number(v, "bevel", where, 0.0)?.max(0.0).min(height * 0.5).min(radius) }
+}
+pub fn hex(c: u32) -> std.json.Value {
+    let bytes: [u8; 3] = [(c >> 16).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8()]
+    text("#${std.enc.hex_str(bytes)}")
+}
+priv fn shape_json(s: Shape) -> std.json.Value {
+    match s {
+        .Empty => .Null
+        .Box { size, bevel } => { let o = obj().put("kind", text("box")).put("size", exact3(size)); if bevel > 0.0 { o = (move o).put("bevel", exact(bevel)) }; (move o).done() }
+        .Sphere { radius } => obj().put("kind", text("sphere")).put("radius", exact(radius)).done()
+        .Cylinder { radius, top, height, bevel } => {
+            let o = obj().put("kind", text("cylinder")).put("radius", exact(radius))
+            if top != radius { o = (move o).put("top", exact(top)) }
+            o = (move o).put("height", exact(height))
+            if bevel > 0.0 { o = (move o).put("bevel", exact(bevel)) }
+            (move o).done()
+        }
+        .Capsule { radius, height } => obj().put("kind", text("capsule")).put("radius", exact(radius)).put("height", exact(height)).done()
+        .Torus { radius, tube } => obj().put("kind", text("torus")).put("radius", exact(radius)).put("tube", exact(tube)).done()
+        .Plane { size } => obj().put("kind", text("plane")).put("size", list([exact(size.x), exact(size.y)])).done()
+        .Model { file, clip, speed } => {
+            let o = obj().put("kind", text("model")).put("file", text(file))
+            if clip != "" { o = (move o).put("clip", text(clip)) }
+            if speed != 1.0 { o = (move o).put("speed", exact(speed)) }
+            (move o).done()
+        }
+    }
+}
+
+priv fn read_paint(v: std.json.Value, where: str) -> Paint fails { Fault } {
+    if v.is_null() { return Paint {} }
+    known(v, "$where material", "color metallic roughness glow strength opacity")?
+    Paint { color: tint(v, "color", where)?, metallic: unit(v, "metallic", where)?, roughness: unit(v, "roughness", where)?, glow: tint(v, "glow", where)?, strength: number(v, "strength", where, 1.0)?, opacity: unit(v, "opacity", where)? }
+}
+priv fn paint_json(p: Paint) -> std.json.Value {
+    let o = obj()
+    if p.color is .Some(c) { o = (move o).put("color", hex(c)) }
+    if p.metallic is .Some(x) { o = (move o).put("metallic", exact(x)) }
+    if p.roughness is .Some(x) { o = (move o).put("roughness", exact(x)) }
+    if p.glow is .Some(c) { o = (move o).put("glow", hex(c)) }
+    if p.strength != 1.0 { o = (move o).put("strength", exact(p.strength)) }
+    if p.opacity is .Some(x) { o = (move o).put("opacity", exact(x)) }
+    (move o).done()
+}
+
+const WORDS: [(Move, str); 3] = [(Move.Spin, "spin"), (Move.Bob, "bob"), (Move.Sway, "sway")]
+priv fn read_motion(v: std.json.Value, where: str) -> Motion fails { Fault } {
+    known(v, "$where motion", "kind axis amount period phase")?
+    let name = word(v, "kind")
+    let kind = for (k, w) in WORDS { if w == name { break k } } else {
+        fail Fault { code: "bad_scene", says: "$where: unknown motion ${v.encode()}", hint: "spin turns by amount degrees per second. bob moves by amount metres, sway turns by amount degrees, both back and forth once per period." }
+    }
+    let axis = triple(v, "axis", where, math.Vec3.Y)?.try_normalize() ?? math.Vec3.ZERO
+    if axis.length_sq() == 0.0 { fail wrong(where, "the axis of a motion must have a direction") }
+    Motion { kind, axis, amount: number(v, "amount", where, 45.0)?, period: above(v, "period", where, 2.0)?, phase: number(v, "phase", where, 0.0)? }
+}
+priv fn motion_json(m: Motion) -> std.json.Value {
+    let o = obj()
+    for (k, w) in WORDS { if k == m.kind { o = (move o).put("kind", text(w)) } }
+    o = (move o).put("axis", exact3(m.axis)).put("amount", exact(m.amount))
+    if m.kind != .Spin { o = (move o).put("period", exact(m.period)) }
+    if m.phase != 0.0 { o = (move o).put("phase", exact(m.phase)) }
+    (move o).done()
+}
+
+pub const NODE_KEYS: str = "id parent position rotation scale shape material motion body hidden allow"
+pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
+    let id = name_of(v, "node")?
+    let where = "node $id"
+    known(v, where, NODE_KEYS)?
+    let body: Option<Body> = .None
+    let b = at(v, "body")
+    if !b.is_null() {
+        known(b, "$where body", "velocity gravity bounce")?
+        body = .Some(Body { velocity: triple(b, "velocity", where, math.Vec3.ZERO)?, gravity: number(b, "gravity", where, 9.81)?, bounce: unit(b, "bounce", where)? ?? 0.4 })
+    }
+    if body.is_some() && word(v, "parent") != "" { fail wrong(where, "a body moves freely, so it cannot have a parent") }
+    Node {
+        id, parent: word(v, "parent")
+        position: triple(v, "position", where, math.Vec3.ZERO)?, rotation: triple(v, "rotation", where, math.Vec3.ZERO)?, scale: triple(v, "scale", where, math.Vec3.ONE)?
+        shape: read_shape(at(v, "shape"), where)?, paint: read_paint(at(v, "material"), where)?
+        motion: [read_motion(m, where)? for m in items(at(v, "motion"))]
+        body, hidden: at(v, "hidden").as_bool() ?? false, allow: [a.as_str() ?? "" for a in items(at(v, "allow"))]
+    }
+}
+pub fn node_json(n: Node) -> std.json.Value {
+    let o = obj().put("id", text(n.id))
+    if n.parent != "" { o = (move o).put("parent", text(n.parent)) }
+    if n.position != math.Vec3.ZERO { o = (move o).put("position", exact3(n.position)) }
+    if n.rotation != math.Vec3.ZERO { o = (move o).put("rotation", exact3(n.rotation)) }
+    if n.scale != math.Vec3.ONE { o = (move o).put("scale", exact3(n.scale)) }
+    let shape = shape_json(n.shape)
+    if !shape.is_null() { o = (move o).put("shape", shape) }
+    let paint = paint_json(n.paint)
+    if paint.len() > 0 { o = (move o).put("material", paint) }
+    if n.motion.len() > 0 { o = (move o).put("motion", list([motion_json(m) for m in n.motion])) }
+    if n.body is .Some(b) { o = (move o).put("body", obj().put("velocity", exact3(b.velocity)).put("gravity", exact(b.gravity)).put("bounce", exact(b.bounce)).done()) }
+    if n.hidden { o = (move o).put("hidden", flag(true)) }
+    if n.allow.len() > 0 { o = (move o).put("allow", list([text(a) for a in n.allow])) }
+    (move o).done()
+}
+
+pub fn read_camera(v: std.json.Value) -> Camera fails { Fault } {
+    if v.is_null() { return Camera {} }
+    known(v, "camera", "eye target fov")?
+    let or = Camera {}
+    let fov = number(v, "fov", "camera", or.fov)?
+    if !(fov >= 1.0 && fov <= 150.0) { fail wrong("camera", "\"fov\" must be between 1 and 150 degrees") }
+    Camera { eye: triple(v, "eye", "camera", or.eye)?, target: triple(v, "target", "camera", or.target)?, fov }
+}
+pub fn camera_json(c: Camera) -> std.json.Value { obj().put("eye", exact3(c.eye)).put("target", exact3(c.target)).put("fov", exact(c.fov)).done() }
+
+pub fn read_sun(v: std.json.Value) -> Sun fails { Fault } {
+    if v.is_null() { return Sun {} }
+    known(v, "sun", "azimuth elevation color intensity size")?
+    let or = Sun {}
+    Sun { azimuth: number(v, "azimuth", "sun", or.azimuth)?, elevation: number(v, "elevation", "sun", or.elevation)?.max(2.0).min(90.0), color: tint(v, "color", "sun")? ?? or.color, intensity: number(v, "intensity", "sun", or.intensity)?.max(0.0), size: number(v, "size", "sun", or.size)?.max(0.0).min(30.0) }
+}
+pub fn sun_json(s: Sun) -> std.json.Value { obj().put("azimuth", exact(s.azimuth)).put("elevation", exact(s.elevation)).put("color", hex(s.color)).put("intensity", exact(s.intensity)).put("size", exact(s.size)).done() }
+
+pub fn read_lamp(v: std.json.Value) -> Lamp fails { Fault } {
+    let id = name_of(v, "light")?
+    let where = "light $id"
+    known(v, where, "id parent position color intensity range")?
+    Lamp { id, parent: word(v, "parent"), position: triple(v, "position", where, math.Vec3.ZERO)?, color: tint(v, "color", where)? ?? 0xffd9a0, intensity: number(v, "intensity", where, 10.0)?.max(0.0), range: above(v, "range", where, 10.0)? }
+}
+pub fn lamp_json(l: Lamp) -> std.json.Value {
+    let o = obj().put("id", text(l.id))
+    if l.parent != "" { o = (move o).put("parent", text(l.parent)) }
+    (move o).put("position", exact3(l.position)).put("color", hex(l.color)).put("intensity", exact(l.intensity)).put("range", exact(l.range)).done()
+}
+
+pub fn read_air(v: std.json.Value) -> Air fails { Fault } {
+    if v.is_null() { return Air {} }
+    known(v, "environment", "zenith horizon ground ambient exposure fog")?
+    let or = Air {}
+    let fog = pair(v, "fog", "environment", or.fog)?
+    if fog != math.Vec2.ZERO && !(fog.x >= 0.0 && fog.y > fog.x) { fail wrong("environment", "\"fog\" needs two rising distances [start, end], or [0, 0] for none") }
+    Air { zenith: tint(v, "zenith", "environment")? ?? or.zenith, horizon: tint(v, "horizon", "environment")? ?? or.horizon, ground: tint(v, "ground", "environment")? ?? or.ground, ambient: number(v, "ambient", "environment", or.ambient)?.max(0.0), exposure: above(v, "exposure", "environment", or.exposure)?, fog }
+}
+pub fn air_json(a: Air) -> std.json.Value {
+    let o = obj().put("zenith", hex(a.zenith)).put("horizon", hex(a.horizon)).put("ground", hex(a.ground)).put("ambient", exact(a.ambient)).put("exposure", exact(a.exposure))
+    if a.fog != math.Vec2.ZERO { o = (move o).put("fog", list([exact(a.fog.x), exact(a.fog.y)])) }
+    (move o).done()
+}
+pub fn read_floor(v: std.json.Value) -> Floor fails { Fault } {
+    if v.is_null() { return Floor {} }
+    known(v, "floor", "show height color roughness")?
+    let or = Floor {}
+    Floor { show: at(v, "show").as_bool() ?? true, height: number(v, "height", "floor", 0.0)?, color: tint(v, "color", "floor")? ?? or.color, roughness: unit(v, "roughness", "floor")? ?? or.roughness }
+}
+pub fn floor_json(f: Floor) -> std.json.Value { obj().put("show", flag(f.show)).put("height", exact(f.height)).put("color", hex(f.color)).put("roughness", exact(f.roughness)).done() }
+
+pub fn read_scene(v: std.json.Value) -> Scene fails { Fault } {
+    known(v, "scene", "blood3d name tick camera sun environment floor lights nodes")?
+    if at(v, "blood3d").as_u64() != .Some(1) { fail wrong("scene", "expected \"blood3d\": 1 at the top. This does not look like a scene file") }
+    let s = Scene {
+        name: word(v, "name"), tick: whole(v, "tick", 0), camera: read_camera(at(v, "camera"))?, sun: read_sun(at(v, "sun"))?, air: read_air(at(v, "environment"))?, floor: read_floor(at(v, "floor"))?
+        lamps: [read_lamp(x)? for x in items(at(v, "lights"))], nodes: [read_node(x)? for x in items(at(v, "nodes"))]
+    }
+    sound(s)?
+    s
+}
+/// The rules between nodes: every id once, every parent there, and no loops.
+pub fn sound(s: Scene) fails { Fault } {
+    let seen: Set<str> = Set.new<str>()
+    for n in s.nodes { if !seen.insert(n.id.clone()) { fail wrong("node ${n.id}", "this id is used twice") } }
+    for l in s.lamps {
+        if !seen.insert(l.id.clone()) || l.id == "sun" { fail wrong("light ${l.id}", "this id is used twice") }
+        if l.parent != "" && s.find(l.parent).is_none() { fail wrong("light ${l.id}", "there is no node \"${l.parent}\"") }
+    }
+    if s.lamps.len() > 8 { fail wrong("scene", "at most 8 point lights, not ${s.lamps.len()}") }
+    let up: Vec<u64> = []
+    for n in s.nodes {
+        if n.parent == "" { up.push(s.nodes.len()); continue }
+        let .Some(p) = s.find(n.parent) else { fail wrong("node ${n.id}", "there is no node \"${n.parent}\" to be its parent") }
+        up.push(p)
+    }
+    for i in 0..up.len() {
+        let at = up[i]
+        for _ in 0..up.len() { if at < up.len() { at = up[at] } }
+        if at < up.len() { fail wrong("node ${s.nodes[i].id}", "its parents form a loop") }
+    }
+}
+pub fn scene_json(s: Scene) -> std.json.Value {
+    obj().put("blood3d", count(1)).put("name", text(s.name)).put("tick", count(s.tick)).put("camera", camera_json(s.camera)).put("sun", sun_json(s.sun))
+        .put("environment", air_json(s.air)).put("floor", floor_json(s.floor)).put("lights", list([lamp_json(l) for l in s.lamps])).put("nodes", list([node_json(n) for n in s.nodes])).done()
+}

@@ -1,0 +1,346 @@
+/// Every command, once. The CLI and the MCP server both call `run` and add nothing of their own.
+namespace b3d
+
+/// What stays in memory between calls: models and what the graphics card holds. Scene files are read fresh each time.
+pub struct Session { pub lib: Library, pub sent: Sent }
+pub fn Session.new() -> Session { Session { lib: Library.new(), sent: Sent.new() } }
+
+pub struct Reply { pub data: std.json.Value, pub picture: Option<image.Image> = .None }
+
+pub fn folder(path: str) -> str { std.path.parent(path) ?? "" }
+
+pub fn load(path: str) -> Scene needs { std.sys.Fs } fails { Fault } {
+    let body = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail Fault { code: "no_file", says: "cannot read $path", hint: "Start a new scene with open and new." }
+        std.Malformed { .. } => fail Fault { code: "bad_scene", says: "$path is not a text file" }
+    }
+    let v = try { std.json.Value.parse(body)? } catch { std.json.Bad { at, .. } => fail Fault { code: "bad_scene", says: "$path is not valid JSON near byte $at" } }
+    read_scene(v)?
+}
+pub fn write_file(path: str, body: [u8]) needs { std.sys.Fs } fails { Fault } {
+    try {
+        if folder(path) != "" { std.sys.Fs.make_dir_all(folder(path))? }
+        std.sys.Fs.write_atomic(path, body)?
+    } catch { std.sys.IoError { .. } => fail Fault { code: "no_write", says: "cannot write $path" } }
+}
+priv fn store(path: str, s: Scene) needs { std.sys.Fs } fails { Fault } { write_file(path, pretty(scene_json(s)))? }
+
+const WIDE: f32 = 16.0 / 9.0
+
+pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, Gpu } fails { Fault } {
+    fits(args, tool(name)?, "")?
+    let path = word(args, "scene")
+    if name == "guide" { return Reply { data: obj().put("guide", text(guide())).done() } }
+    if name == "inspect" && path.ends_with(".glb") { return Reply { data: inside_model(path, s.lib.models[s.lib.file(path)?]) } }
+    if name == "open" && at(args, "new").as_bool() == .Some(true) {
+        if (try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) { fail Fault { code: "scene_exists", says: "$path already exists", hint: "Leave out new to open it, or pick another file name." } }
+        store(path, Scene { name: if word(args, "name") == "" { "scene" } else { word(args, "name") } })?
+    }
+    let scene = load(path)?
+    let dir = folder(path)
+    if is_change(name) {
+        let one = merged(args, obj().put("scene", .Null).put("do", text(name)).done())
+        return change(mut s, path, scene, [one], false)?
+    }
+    if name == "edit" { return change(mut s, path, scene, items(at(args, "changes")), at(args, "dry").as_bool() ?? false)? }
+    let cast = s.lib.cast(scene, dir)
+    match name {
+        n if n == "open" => Reply { data: summary(path, scene, s.lib, cast) }
+        n if n == "inspect" => Reply { data: inside_scene(scene, s.lib, cast, word(args, "node"))? }
+        n if n == "validate" => {
+            let found = check(scene, s.lib, cast, WIDE)
+            Reply { data: tally(obj().put("scene", text(path)), found).put("findings", list([f.json() for f in found])).done() }
+        }
+        n if n == "step" => {
+            let ticks = at(args, "ticks").as_u64() ?? 100001
+            if ticks > 100000 { fail bad("step: \"ticks\" must be a whole number up to 100000") }
+            advance(mut scene, s.lib, cast, ticks)
+            store(path, scene)?
+            let posed = pose(scene, s.lib, cast)
+            Reply { data: obj().put("scene", text(path)).put("tick", count(scene.tick)).put("hash", text(posed.hash)).done() }
+        }
+        n if n == "save" => {
+            let to = word(args, "to")
+            for i in 0..scene.nodes.len() {
+                if scene.nodes[i].shape is .Model { file, clip, speed } && !file.starts_with("/") { scene.nodes[i].shape = .Model { file: std.path.relative(folder(to), beside(dir, file)), clip: clip.clone(), speed } }
+            }
+            store(to, scene)?
+            Reply { data: obj().put("scene", text(to)).put("hash", text(pose(scene, s.lib, cast).hash)).done() }
+        }
+        n if n == "export" => {
+            for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: t.fault.says.clone(), hint: t.fault.hint.clone() } }
+            let file = write_glb(scene, s.lib, pose(scene, s.lib, cast))?
+            write_file(word(args, "out"), file)?
+            Reply { data: obj().put("file", text(word(args, "out"))).put("bytes", count(file.len())).done() }
+        }
+        _ => picture(mut s, scene, cast, name, args)?
+    }
+}
+
+priv fn tally(move o: Obj, found: [Finding]) -> Obj {
+    let (e, w) = (0u64, 0u64)
+    for f in found { if f.level == "error" { e += 1 } else { w += 1 } }
+    (move o).put("errors", count(e)).put("warnings", count(w))
+}
+priv fn extent(b: math.Aabb) -> std.json.Value { if some(b) { obj().put("min", about3(b.min)).put("max", about3(b.max)).put("size", about3(size(b))).done() } else { .Null } }
+
+priv fn summary(path: str, s: Scene, lib: Library, cast: Cast) -> std.json.Value {
+    let posed = pose(s, lib, cast)
+    let all = boxes(posed, lib)
+    let triangles: u64 = 0
+    for d in posed.draws { triangles += lib.models[d.model].meshes[d.mesh].parts[d.part].index.len() / 3 }
+    let o = obj().put("scene", text(path)).put("name", text(s.name)).put("tick", count(s.tick)).put("hash", text(posed.hash)).put("camera", camera_json(s.camera)).put("sun", sun_json(s.sun))
+        .put("environment", air_json(s.air)).put("floor", floor_json(s.floor)).put("lights", list([lamp_json(l) for l in s.lamps])).put("nodes", list([text(n.id) for n in s.nodes]))
+        .put("triangles", count(triangles)).put("bounds", extent(around(s, posed, all, .None)))
+    tally(o, check(s, lib, cast, WIDE)).done()
+}
+
+priv fn inside_scene(s: Scene, lib: Library, cast: Cast, only: str) -> std.json.Value fails { Fault } {
+    let top = if only == "" { Option<u64>.None } else { Option.Some(node_at(s, only)?) }
+    let posed = pose(s, lib, cast)
+    let all = boxes(posed, lib)
+    let rows: Vec<std.json.Value> = []
+    let total: u64 = 0
+    for i in 0..s.nodes.len() {
+        if top is .Some(t) && !s.under(i, t) { continue }
+        let triangles: u64 = 0
+        for d in posed.draws { if d.node == i { triangles += lib.models[d.model].meshes[d.mesh].parts[d.part].index.len() / 3 } }
+        total += triangles
+        rows.push(merged(node_json(s.nodes[i]), obj().put("world_position", about3(posed.worlds[i].translation)).put("bounds", extent(around(s, posed, all, .Some(i)))).put("triangles", count(triangles)).done()))
+    }
+    obj().put("tick", count(s.tick)).put("hash", text(posed.hash)).put("triangles", count(total)).put("bounds", extent(around(s, posed, all, top))).put("nodes", list(rows)).done()
+}
+priv fn inside_model(path: str, m: Model) -> std.json.Value {
+    let bones: Vec<std.json.Value> = []
+    let places = m.pose(.None, 0.0)
+    let whole = nothing()
+    for i in 0..m.bones.len() {
+        let b = m.bones[i]
+        let o = obj().put("name", text(b.name))
+        if b.parent is .Some(p) { o = (move o).put("parent", text(m.bones[p].name)) }
+        o = (move o).put("position", about3(places[i].translation))
+        if b.mesh is .Some(k) {
+            let (triangles, vertices) = (0u64, 0u64)
+            let box = nothing()
+            for p in m.meshes[k].parts {
+                triangles += p.index.len() / 3
+                vertices += p.count()
+                for v in 0..p.count() { let at = places[i].transform_point3(p.point(v)); box = math.Aabb.new(box.min.min(at), box.max.max(at)) }
+            }
+            if some(box) { whole = join(whole, box) }
+            o = (move o).put("mesh", text(m.meshes[k].name)).put("parts", count(m.meshes[k].parts.len())).put("triangles", count(triangles)).put("vertices", count(vertices)).put("skinned", flag(b.skin.is_some())).put("bounds", extent(box))
+        }
+        bones.push((move o).done())
+    }
+    let last = m.materials.len() - 1
+    let looks = [obj().put("name", text(m.materials[i].name)).put("texture", flag(m.materials[i].image.is_some())).put("metallic", about(m.materials[i].metallic)).put("roughness", about(m.materials[i].roughness)).done() for i in 0..last]
+    obj().put("file", text(path)).put("triangles", count(m.triangles())).put("vertices", count(m.vertices())).put("bounds", extent(whole)).put("nodes", list(bones)).put("materials", list(looks))
+        .put("textures", list([list([count(i.w.to_u64()), count(i.h.to_u64())]) for i in m.images])).put("clips", list([obj().put("name", text(c.name)).put("seconds", about(c.length)).done() for c in m.clips]))
+        .put("not_drawn", list([text(w) for w in m.warnings])).done()
+}
+
+priv fn node_at(s: Scene, id: str) -> u64 fails { Fault } {
+    let .Some(i) = s.find(id) else { fail Fault { code: "no_node", says: "there is no node \"$id\"", hint: "Nodes: ${std.text.join([n.id.clone() for n in s.nodes], ", ")}" } }
+    i
+}
+
+/// Does the changes in order. The file is written once, when all of them are done.
+priv fn change(mut s: Session, path: str, move scene: Scene, changes: [std.json.Value], dry: bool) -> Reply needs { std.sys.Fs } fails { Fault } {
+    let dir = folder(path)
+    let old_cast = s.lib.cast(scene, dir)
+    let before = [f.json().encode() for f in check(scene, s.lib, old_cast, WIDE)]
+    for i in 0..changes.len() {
+        try { one_change(mut s, mut scene, dir, changes[i])? } catch { Fault { code, says, hint } => fail Fault { code, says: if changes.len() > 1 { "change ${i + 1} of ${changes.len()}: $says. Nothing was changed" } else { says }, hint } }
+    }
+    let cast = s.lib.cast(scene, dir)
+    let found = check(scene, s.lib, cast, WIDE)
+    let now = [f.json().encode() for f in found]
+    if !dry { store(path, scene)? }
+    let fixed: Vec<std.json.Value> = []
+    for b in before { if !now.contains(b) { fixed.push(std.json.Value.parse(b) ?? .Null) } }
+    let o = tally(obj().put("scene", text(path)).put("hash", text(pose(scene, s.lib, cast).hash)), found)
+    Reply { data: (move o).put("new_findings", list([f.json() for f in found if !before.contains(f.json().encode())])).put("fixed_findings", list(fixed)).done() }
+}
+
+/// The members of `v` without those named.
+priv fn without(v: std.json.Value, names: [str]) -> std.json.Value { let o = obj(); for n in names { o = (move o).put(n, .Null) }; merged(v, (move o).done()) }
+
+priv fn one_change(mut s: Session, mut scene: Scene, dir: str, c: std.json.Value) needs { std.sys.Fs } fails { Fault } {
+    let name = word(c, "do")
+    if !is_change(name) { fail Fault { code: "bad_argument", says: "unknown change ${c.encode()}", hint: "\"do\" must be one of: ${std.text.join([x.clone() for x in CHANGES], ", ")}" } }
+    // Null means "take this away", so keep it and check the rest.
+    fits(without(c, ["do"]), tool(name)?, "scene")?
+    let id = word(c, "id")
+    match name {
+        n if n == "add" => {
+            if scene.find(id).is_some() || scene.lamp(id).is_some() { fail Fault { code: "id_taken", says: "there already is a \"$id\"", hint: "Use update to change it." } }
+            scene.nodes.push(read_node(without(c, ["do", "on"]))?)
+        }
+        n if n == "update" => {
+            let i = node_at(scene, id)?
+            let old = node_json(scene.nodes[i])
+            let kind = word(at(c, "shape"), "kind")
+            if kind != "" && kind != word(at(old, "shape"), "kind") { old = without(old, ["shape"]) }
+            scene.nodes[i] = read_node(merged(merged(old, c), obj().put("do", .Null).put("on", .Null).done()))?
+        }
+        n if n == "remove" => {
+            if scene.lamp(id) is .Some(i) { scene.lamps = [l.clone() for l in scene.lamps if l.id != scene.lamps[i].id]; return }
+            let top = node_at(scene, id)?
+            let gone = [scene.nodes[i].id.clone() for i in 0..scene.nodes.len() if scene.under(i, top)]
+            scene.nodes = [n.clone() for n in scene.nodes if !gone.contains(n.id)]
+            scene.lamps = [l.clone() for l in scene.lamps if !gone.contains(l.parent)]
+        }
+        n if n == "transform" => {
+            let i = node_at(scene, id)?
+            let grow = at(c, "grow")
+            let by = if grow.as_f64() is .Some(x) { math.Vec3.splat(x.to_f32()) } else { triple(c, "grow", "transform", math.Vec3.ONE)? }
+            scene.nodes[i].position = scene.nodes[i].position.add(triple(c, "move", "transform", math.Vec3.ZERO)?)
+            scene.nodes[i].rotation = scene.nodes[i].rotation.add(triple(c, "turn", "transform", math.Vec3.ZERO)?)
+            scene.nodes[i].scale = scene.nodes[i].scale.mul(by)
+        }
+        n if n == "camera" => aim(mut s, mut scene, dir, c)?
+        n if n == "light" => {
+            if id == "sun" { scene.sun = read_sun(merged(sun_json(scene.sun), without(c, ["do", "id"])))? }
+            else if scene.lamp(id) is .Some(i) { scene.lamps[i] = read_lamp(without(merged(lamp_json(scene.lamps[i]), c), ["do"]))? }
+            else { scene.lamps.push(read_lamp(without(c, ["do"]))?) }
+        }
+        _ => {
+            scene.air = read_air(merged(air_json(scene.air), without(c, ["do", "floor"])))?
+            if !at(c, "floor").is_null() { scene.floor = read_floor(merged(floor_json(scene.floor), at(c, "floor")))? }
+        }
+    }
+    sound(scene)?
+    if word(c, "on") != "" { rest(mut s, mut scene, dir, id, word(c, "on"))? }
+}
+/// Lowers or raises a node until it touches the floor or another node.
+priv fn rest(mut s: Session, mut scene: Scene, dir: str, id: str, on: str) needs { std.sys.Fs } fails { Fault } {
+    let i = node_at(scene, id)?
+    let cast = s.lib.cast(scene, dir)
+    let posed = pose(scene, s.lib, cast)
+    let all = solids(posed, s.lib)
+    let bounds: Vec<math.Aabb> = [a.bound for a in all]
+    let own = around(scene, posed, bounds, .Some(i))
+    let low = if some(own) { own.min.y } else { posed.worlds[i].translation.y }
+    let height = scene.floor.height
+    if on != "floor" {
+        let k = node_at(scene, on)?
+        if scene.under(k, i) { fail bad("\"$id\" cannot rest on \"$on\", which moves with it") }
+        let at = posed.worlds[i].translation
+        let others = [a.clone() for a in all if !scene.under(a.node, i)]
+        let .Some(y) = below(others, math.Vec3.new(at.x, 1.0e9, at.z), scene, .Some(k)) else { fail Fault { code: "not_above", says: "\"$on\" is not under \"$id\"", hint: "Move it over \"$on\" first. Its position must be above or below the surface." } }
+        height = y
+    }
+    let shift = math.Vec3.new(0.0, height - low, 0.0)
+    if scene.find(scene.nodes[i].parent) is .Some(p) { shift = (posed.worlds[p].try_inverse() ?? math.Transform.IDENTITY).transform_vector3(shift) }
+    scene.nodes[i].position = scene.nodes[i].position.add(shift)
+}
+
+priv fn given(v: std.json.Value, key: str, or: f32) -> f32 { (at(v, key).as_f64() ?? or.to_f64()).to_f32() }
+priv fn view_of(scene: Scene, posed: Posed, lib: Library, node: str) -> Vec<math.Vec3> fails { Fault } {
+    let points = corners(scene, posed, lib, if node == "" { Option<u64>.None } else { Option.Some(node_at(scene, node)?) })
+    if points.len() == 0 { fail Fault { code: "empty", says: "there is nothing to look at" } }
+    points
+}
+priv fn aim(mut s: Session, mut scene: Scene, dir: str, c: std.json.Value) needs { std.sys.Fs } fails { Fault } {
+    let fov = at(c, "fov")
+    let old = merged(camera_json(scene.camera), if fov.is_null() { obj().done() } else { obj().put("fov", fov).done() })
+    let fit = word(c, "fit")
+    let turns = !at(c, "azimuth").is_null() || !at(c, "elevation").is_null() || !at(c, "distance").is_null()
+    if fit != "" {
+        let cast = s.lib.cast(scene, dir)
+        scene.camera = fitted(view_of(scene, pose(scene, s.lib, cast), s.lib, if fit == "scene" { "" } else { fit })?, given(c, "azimuth", 30.0), given(c, "elevation", 20.0), read_camera(old)?.fov, WIDE)
+        return
+    }
+    let next = read_camera(merged(old, without(c, ["do", "fit", "azimuth", "elevation", "distance", "fov"])))?
+    if turns {
+        let from = next.eye.sub(next.target)
+        let far = given(c, "distance", from.length()).max(0.001)
+        let azimuth = given(c, "azimuth", std.f32.atan2(from.x, from.z) * 180.0 / PI)
+        let elevation = given(c, "elevation", std.f32.atan2(from.y, (from.x * from.x + from.z * from.z).sqrt()) * 180.0 / PI).max(-89.0).min(89.0)
+        next.eye = next.target.add(sun_dir(Sun { azimuth, elevation }).scale(far))
+    }
+    scene.camera = next
+}
+
+priv fn sized(args: std.json.Value, key: str, or: u64, low: u64, high: u64) -> u32 fails { Fault } {
+    if at(args, key).is_null() { return or.to_u32() }
+    let x = at(args, key).as_u64() ?? 0
+    if x < low || x > high { fail bad("\"$key\" must be a whole number from $low to $high") }
+    x.to_u32()
+}
+/// The most memory this program has used, in megabytes.
+priv fn peak() -> std.json.Value needs { std.sys.Fs } {
+    let status = try { std.sys.Fs.read_text("/proc/self/status")? } catch { _ => return .Null }
+    for line in status.lines() { if line.starts_with("VmHWM:") { return about((std.num.parse_u64(line.clone().replace("VmHWM:", "").replace("kB", "").trim()) ?? 0).to_f32() / 1024.0) } }
+    .Null
+}
+priv fn millis(from: u64) -> std.json.Value { about((std.perf.now_ns() - from).to_f32() / 1000000.0) }
+
+priv fn picture(mut s: Session, move scene: Scene, cast: Cast, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, Gpu } fails { Fault } {
+    let start = std.perf.now_ns()
+    for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: "node \"${t.node}\": ${t.fault.says}", hint: t.fault.hint.clone() } }
+    let sheet = name == "turnaround"
+    let (w, h) = (sized(args, "width", if sheet { 640 } else { 1280 }, 16, 4096)?, sized(args, "height", if sheet { 480 } else { 720 }, 16, 4096)?)
+    let passes = sized(args, "passes", 64, 1, 1024)?
+    if !at(args, "tick").is_null() {
+        let to = sized(args, "tick", 0, 0, 100000000)?.to_u64()
+        let falls = for n in scene.nodes { if n.body.is_some() { break true } } else { false }
+        if falls && (to < scene.tick || to - scene.tick > 100000) {
+            fail Fault { code: "bad_argument", says: "tick $to cannot be shown, since falling bodies are only known from the saved tick ${scene.tick} on", hint: "Ask for a tick from ${scene.tick} to ${scene.tick + 100000}, or step and save the scene first." }
+        }
+        // Everything else depends on nothing but the tick.
+        if falls { advance(mut scene, s.lib, cast, to - scene.tick) } else { scene.tick = to }
+    }
+    let views = if sheet { sized(args, "views", 4, 1, 16)? } else { 1 }
+    let columns = std.num.min(views, if sheet { sized(args, "columns", if views <= 4 { 2 } else { 4 }, 1, 16)? } else { 1 })
+    let rows = (views + columns - 1) / columns
+    if w * columns > 16384 || h * rows > 16384 { fail bad("the sheet would be larger than 16384 pixels") }
+    let posed = pose(scene, s.lib, cast)
+    let all = boxes(posed, s.lib)
+    let whole = around(scene, posed, all, .None)
+    if (for d in posed.draws { if !d.world.is_finite() { break true } } else { false }) { fail Fault { code: "bad_number", says: "a node's place is not a finite number", hint: "validate names it." } }
+    let cameras: Vec<Camera> = [scene.camera]
+    let angles: Vec<f32> = []
+    let node = word(args, "node")
+    if sheet || node != "" || !at(args, "azimuth").is_null() || !at(args, "elevation").is_null() {
+        let points = view_of(scene, posed, s.lib, node)?
+        angles = [given(args, "azimuth", 30.0) + 360.0 * i.to_f32() / views.to_f32() for i in 0..views]
+        cameras = [fitted(points, a, given(args, "elevation", 20.0), scene.camera.fov, w.to_f32() / h.to_f32()) for a in angles]
+        // One distance for the whole sheet, so that sizes can be compared.
+        let far: f32 = 0.0
+        for c in cameras { far = far.max(c.eye.distance(c.target)) }
+        for i in 0..cameras.len() { let c = cameras[i]; cameras[i] = Camera { eye: c.target.add(c.eye.sub(c.target).normalize_or_zero().scale(far)), ..c } }
+    }
+    // Views sit two pixels apart.
+    let gap: u32 = 2
+    let full = image.Image { w: w * columns + gap * (columns - 1), h: h * rows + gap * (rows - 1), pixels: [] }
+    let one: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8)
+    if sheet { full.pixels = Vec.filled(full.w.to_u64() * full.h.to_u64() * 4, 255u8) }
+    let card: str = ""
+    let ready = std.perf.now_ns()
+    let first: std.json.Value = .Null
+    for i in 0..cameras.len() {
+        card = draw(scene, s.lib, posed, whole, mut s.sent, Shot { w, h, passes, camera: cameras[i] }, mut one)?
+        if i == 0 { first = millis(ready) }
+        if !sheet { continue }
+        let (left, top) = ((i.to_u32() % columns * (w + gap)).to_u64(), (i.to_u32() / columns * (h + gap)).to_u64())
+        for y in 0..h.to_u64() {
+            let to = ((top + y) * full.w.to_u64() + left) * 4
+            let from = y * w.to_u64() * 4
+            for k in 0..w.to_u64() * 4 { full.pixels[to + k] = one[from + k] }
+        }
+    }
+    if !sheet { full.pixels = one }
+    let drawn = millis(ready)
+    let shot = obj().put("width", count(full.w.to_u64())).put("height", count(full.h.to_u64())).put("tick", count(scene.tick)).put("hash", text(posed.hash))
+    if sheet { shot = (move shot).put("azimuths", list([about(a) for a in angles])) }
+    let out = word(args, "out")
+    let encoding = std.perf.now_ns()
+    if out != "" {
+        let png = try { image.png_encode(full)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
+        write_file(out, png)?
+        shot = (move shot).put("picture", text(out))
+    }
+    let stats = obj().put("card", text(card)).put("prepare_ms", about((ready - start).to_f32() / 1000000.0)).put("first_view_ms", first).put("draw_ms", drawn).put("png_ms", millis(encoding)).put("peak_mb", peak()).done()
+    Reply { data: (move shot).put("stats", stats).done(), picture: .Some(full) }
+}

@@ -1,0 +1,238 @@
+/// The one description of every command. CLI help, MCP schemas and argument checks all come from this table.
+namespace b3d
+
+pub struct Arg { pub name: str, pub kind: str, pub needed: bool, pub says: str }
+pub struct Tool { pub name: str, pub says: str, pub args: Vec<Arg> }
+
+/// A command starts at the margin. Its arguments follow: name, type, text. "!" marks a required one.
+/// The commands from add to environment are also the changes that edit takes, named by "do".
+const TOOLS: str = "
+guide: How scenes work, with an example. Read it once before the first scene.
+open: Open a scene file, or start a new one. Returns the camera, light, nodes and findings.
+  scene text! Path of the scene file, such as scenes/yard.json.
+  new flag Start a new scene at this path. It refuses to replace a file.
+  name text Name of a new scene.
+inspect: The nodes of a scene, or the inside of a GLB file: hierarchy, sizes, triangles, materials, clips and what is not drawn.
+  scene text! Path of a scene file or of a .glb file.
+  node text Only this node of the scene and what is below it.
+edit: Do several changes at once. They all land, or none does. Returns the new and the fixed findings.
+  scene text! Path of the scene file.
+  changes list! Changes in order: [{'do': 'add', 'id': 'post', 'shape': {'kind': 'box', 'size': [0.2, 2, 0.2]}}, {'do': 'transform', 'id': 'post', 'move': [1, 0, 0]}, ...]. Do is add, update, remove, transform, camera, light or environment, with the arguments of that command.
+  dry flag Try it and report, but leave the file as it was.
+add: Add a node.
+  scene text! Path of the scene file.
+  id text! A new name for it.
+  parent text The node it moves with. Its place is then relative to that node.
+  position vec [x, y, z] in metres. Y is up. Built-in shapes stand on their position.
+  rotation vec Degrees around x, y and z. It turns around z first, then x, then y.
+  scale vec Three factors, or one number for all.
+  shape object {'kind': 'box', 'size': [x, y, z], 'bevel': 0.02}, {'kind': 'sphere', 'radius'}, {'kind': 'cylinder', 'radius', 'top', 'height', 'bevel'} (top 0 makes a cone), {'kind': 'capsule', 'radius', 'height'}, {'kind': 'torus', 'radius', 'tube'}, {'kind': 'plane', 'size': [x, z]} or {'kind': 'model', 'file': 'robot.glb', 'clip': 'Walk', 'speed': 1}. Leave it out for an empty group.
+  material object {'color': '#d08040', 'metallic': 0 to 1, 'roughness': 0 to 1, 'glow': '#ffcc88', 'strength': 4, 'opacity': 0 to 1}. On a model it changes every material of the file.
+  motion list [{'kind': 'spin', 'axis': [0, 1, 0], 'amount': 45}], in degrees per second. bob (metres) and sway (degrees) swing by amount once per period seconds.
+  body object {'velocity': [0, 0, 0], 'gravity': 9.81, 'bounce': 0.4} makes it fall when the scene steps.
+  hidden flag Leave it and everything below it out of the picture.
+  allow list Findings to accept for it: overlap, floating, below_floor.
+  on text Rest it on 'floor' or on another node, straight below its position.
+update: Change some fields of a node. Objects merge, null takes a field away.
+  scene text! Path of the scene file.
+  id text! The node.
+  parent text As in add.
+  position vec As in add.
+  rotation vec As in add.
+  scale vec As in add.
+  shape object As in add. With another kind it replaces the old shape.
+  material object As in add.
+  motion list As in add.
+  body object As in add.
+  hidden flag As in add.
+  allow list As in add.
+  on text As in add.
+remove: Remove a node with everything below it, or a point light.
+  scene text! Path of the scene file.
+  id text! The node or light.
+transform: Move, turn or grow a node from where it is now.
+  scene text! Path of the scene file.
+  id text! The node.
+  move vec Metres to add to its position.
+  turn vec Degrees to add to its rotation.
+  grow vec Factors to multiply its scale with, or one number.
+  on text Then rest it on 'floor' or on another node.
+camera: Aim the camera. Give eye and target, or let it fit the scene or a node from an angle.
+  scene text! Path of the scene file.
+  eye vec Where it stands.
+  target vec What it looks at.
+  fov number Height of the view in degrees. A small one looks calmer and flatter. Defaults to 35.
+  fit text Stand back until 'scene' or this node just fits.
+  azimuth number Angle for fit: 0 looks from +z, 90 from +x. Without fit, it circles around the target.
+  elevation number Angle for fit above the horizon.
+  distance number Without fit: how far to stand from the target.
+light: Set the sun, or add or change a point light. Take one away with remove.
+  scene text! Path of the scene file.
+  id text! 'sun', or the name of a point light.
+  azimuth number Sun: where it stands. 0 is +z, 90 is +x.
+  elevation number Sun: degrees above the horizon. Low suns give long shadows.
+  size number Sun: width in degrees. A larger one softens shadows. Defaults to 2.
+  position vec Point light: its place, relative to its parent.
+  parent text Point light: the node it moves with.
+  range number Point light: metres after which it is gone.
+  color text Colour such as '#ffd9a0'.
+  intensity number The sun defaults to 3, a point light to 10.
+environment: Set the sky, the fill light, the fog and the floor.
+  scene text! Path of the scene file.
+  zenith text Colour of the sky overhead.
+  horizon text Colour of the sky at the horizon, of the background and of the fog.
+  ground text Light thrown back from below.
+  ambient number Strength of the light from the sky. Defaults to 1.
+  exposure number Brightness of the picture. Defaults to 1.
+  fog list [start, end] in metres from the camera, [0, 0] for none.
+  floor object {'show': true, 'height': 0, 'color': '#b9b4aa', 'roughness': 0.9}.
+step: Move the scene on by ticks of 1/60 second and save it. The same scene and ticks always give the same hash.
+  scene text! Path of the scene file.
+  ticks number! How many ticks, up to 100000.
+validate: Find broken numbers and files, things that float, sink or run into each other, and a camera that sees nothing.
+  scene text! Path of the scene file.
+render: Draw the scene as a PNG without a window.
+  scene text! Path of the scene file.
+  out text Where to save the PNG. The CLI defaults to the scene's name.
+  width number Defaults to 1280.
+  height number Defaults to 720.
+  passes number Quality: 1 is a quick look, 64 has soft shadows and contact shade, 256 is the finest. Defaults to 64.
+  node text Look at this node instead of using the scene's camera.
+  azimuth number Look from this angle and fit everything in.
+  elevation number The same, above the horizon. Defaults to 20.
+  tick number Draw another moment without saving it. With falling bodies, from the saved tick up to 100000 ticks later.
+turnaround: Draw the scene from all around on one sheet.
+  scene text! Path of the scene file.
+  out text Where to save the PNG. The CLI defaults to the scene's name with -sheet.
+  views number How many views, 1 to 16. Defaults to 4.
+  columns number Defaults to 2 for up to 4 views, else 4.
+  width number Of one view. Defaults to 640.
+  height number Of one view. Defaults to 480.
+  passes number As in render. Defaults to 64.
+  node text Only look at this node.
+  azimuth number Angle of the first view. Defaults to 30.
+  elevation number Defaults to 20.
+save: Write the scene to another file. Paths to GLB files still lead to the same files.
+  scene text! Path of the scene file.
+  to text! The new file. It is replaced if it exists.
+export: Write the whole scene, posed at its tick, as one GLB file for Blender and others.
+  scene text! Path of the scene file.
+  out text! The .glb file.
+"
+pub const CHANGES: [str; 7] = ["add", "update", "remove", "transform", "camera", "light", "environment"]
+pub fn is_change(name: str) -> bool { for c in CHANGES { if c == name { break true } } else { false } }
+
+const GUIDE: str = "A scene is one JSON file. Y is up, one unit is a metre, angles are degrees, colours are '#rrggbb'.
+Nodes hang in a tree. A node has a position, rotation, scale and maybe a shape: a built-in one or a GLB file.
+Every shape stands on its position, so position [0, 0, 0] puts it on the floor.
+
+1. open with new. Then edit with a list of changes. It returns what became wrong and what got fixed.
+2. Give things that belong together one parent with a shape. validate treats them as one thing.
+3. on 'floor' or on another node saves working out heights.
+4. camera with fit 'scene', then render with passes 1 for a quick look, and turnaround to see all sides.
+5. validate. Fix errors. Look at warnings: move things, or list them in allow.
+6. render with 128 passes or more for the final picture.
+
+Example changes:
+[{'do': 'add', 'id': 'table', 'shape': {'kind': 'cylinder', 'radius': 0.6, 'height': 0.7, 'bevel': 0.02}, 'material': {'color': '#8a5a3c'}},
+ {'do': 'add', 'id': 'ball', 'position': [0.2, 0, 0], 'shape': {'kind': 'sphere', 'radius': 0.15}, 'material': {'color': '#d04030', 'roughness': 0.3}, 'on': 'table'},
+ {'do': 'camera', 'fit': 'scene', 'azimuth': 30, 'elevation': 25},
+ {'do': 'light', 'id': 'sun', 'azimuth': 60, 'elevation': 35, 'intensity': 4}]
+
+Light: a warm sun (#ffe2b8) with a cool sky looks natural. Lower ambient for contrast. Point lights cast no shadow.
+GLB files: export from Blender as glTF Binary with +Y up. Colour textures, vertex colours, skins and clips are drawn.
+Normal maps, other textures and shape keys are not, and inspect says so. A changed file is read again by itself.
+"
+/// The tables quote with ' to stay readable. One after a letter and before a letter is an apostrophe.
+priv fn plain(words: str) -> str {
+    let out: str = ""
+    let parts = words.split("'")
+    for i in 0..parts.len() {
+        if i > 0 { out.push(if letter(parts[i - 1], true) && letter(parts[i], false) { "'" } else { "\"" }) }
+        out.push(parts[i])
+    }
+    out
+}
+priv fn letter(part: str, last: bool) -> bool {
+    if part.len() == 0 { return false }
+    let c = part.byte(if last { part.len() - 1 } else { 0 }) | 32
+    c >= 'a' && c <= 'z'
+}
+pub fn guide() -> str { plain(GUIDE) }
+
+pub fn tools() -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    for line in TOOLS.lines() {
+        if line == "" { continue }
+        if !line.starts_with("  ") {
+            let cut = line.find(":") ?? 0
+            out.push(Tool { name: line[0..cut].clone(), says: plain(line[cut + 2..]), args: [] })
+            continue
+        }
+        let words = line.clone().trim().split(" ")
+        let from = 4 + words[0].len() + words[1].len()
+        let last = out.len() - 1
+        out[last].args.push(Arg { name: words[0].clone(), kind: words[1].replace("!", ""), needed: words[1].ends_with("!"), says: plain(line[from..]) })
+    }
+    out
+}
+pub fn tool(name: str) -> Tool fails { Fault } {
+    for t in move tools() { if t.name == name { return t } }
+    fail Fault { code: "bad_command", says: "there is no command \"$name\"", hint: "Commands: ${std.text.join([t.name.clone() for t in tools()], ", ")}" }
+}
+
+pub fn schema(t: Tool) -> std.json.Value {
+    let props = obj()
+    let must: Vec<std.json.Value> = []
+    for a in t.args {
+        if a.needed { must.push(text(a.name)) }
+        let number = obj().put("type", text("number")).done()
+        let o = obj()
+        match a.kind {
+            k if k == "vec" => {
+                let three = obj().put("type", text("array")).put("items", number.clone()).put("minItems", count(3)).put("maxItems", count(3)).done()
+                o = if a.name == "scale" || a.name == "grow" { (move o).put("anyOf", list([three, number])) } else { obj().put("type", text("array")).put("items", number).put("minItems", count(3)).put("maxItems", count(3)) }
+            }
+            k if k == "text" => { o = (move o).put("type", text("string")) }
+            k if k == "flag" => { o = (move o).put("type", text("boolean")) }
+            k if k == "list" => { o = (move o).put("type", text("array")).put("items", obj().done()) }
+            _ => { o = (move o).put("type", text(a.kind)) }
+        }
+        props = (move props).put(a.name, (move o).put("description", text(a.says)).done())
+    }
+    obj().put("type", text("object")).put("properties", (move props).done()).put("required", list(must)).put("additionalProperties", flag(false)).done()
+}
+
+/// Refuse arguments nobody reads and those of the wrong type. `skip` names one that is given elsewhere.
+pub fn fits(v: std.json.Value, t: Tool, skip: str) fails { Fault } {
+    let .Object { keys, .. } = v else { fail bad("${t.name}: expected an object with arguments, not ${v.encode()}") }
+    let names = [a.name.clone() for a in t.args if a.name != skip]
+    for i in 0..keys.len() {
+        if !names.contains(keys.get(i)) { fail Fault { code: "bad_argument", says: "${t.name}: unknown argument \"${keys.get(i)}\"", hint: "Arguments: ${std.text.join(names, ", ")}" } }
+    }
+    for a in t.args {
+        if a.name == skip { continue }
+        let x = at(v, a.name)
+        if x.is_null() {
+            if a.needed { fail Fault { code: "bad_argument", says: "${t.name}: \"${a.name}\" is missing", hint: a.says.clone() } }
+            continue
+        }
+        let good = match a.kind {
+            k if k == "text" => x.is_str(), k if k == "number" => x.is_number(), k if k == "flag" => x.is_bool(), k if k == "object" => x.is_object()
+            k if k == "vec" => x.is_array() && x.len() == 3 || x.is_number() && (a.name == "scale" || a.name == "grow"), _ => x.is_array()
+        }
+        if !good { fail Fault { code: "bad_argument", says: "${t.name}: \"${a.name}\" must be a ${if a.kind == "vec" { "list of three numbers" } else { a.kind.clone() }}, not ${x.encode()}", hint: a.says.clone() } }
+    }
+}
+
+pub fn help(t: Tool) -> str {
+    let out = "blood-3d ${t.name}${if t.args.len() > 0 { " SCENE [--argument value ...]" } else { "" }}\n\n${t.says}\n"
+    if t.args.len() > 0 { out.push("\nArguments, ! means required:\n") }
+    for a in t.args {
+        let head = "  ${a.name} ${a.kind}${if a.needed { "!" } else { "" }}"
+        out.push(head)
+        for _ in head.len()..20 { out.push(" ") }
+        out.push(" ${a.says}\n")
+    }
+    out
+}

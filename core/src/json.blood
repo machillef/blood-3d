@@ -1,0 +1,98 @@
+/// JSON building and reading, and the one kind of failure every command reports.
+namespace b3d
+
+/// What went wrong, in words an agent can act on.
+pub struct Fault { pub code: str, pub says: str, pub hint: str = "" }
+pub fn bad(says: str) -> Fault { Fault { code: "bad_argument", says: says.clone() } }
+
+pub struct Obj { keys: buf<str>, values: buf<std.json.Value> }
+pub fn obj() -> Obj { Obj { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+pub fn Obj.put(move o: Obj, key: str, move v: std.json.Value) -> Obj {
+    o.keys.push(key.clone())
+    o.values.push(move v)
+    o
+}
+pub fn Obj.done(move o: Obj) -> std.json.Value { .Object { keys: o.keys, values: o.values } }
+
+pub fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+pub fn flag(b: bool) -> std.json.Value { .Bool { value: b } }
+pub fn count(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+pub fn list(move xs: Vec<std.json.Value>) -> std.json.Value {
+    let items = std.buf.new<std.json.Value>()
+    for x in move xs { items.push(x) }
+    .List { items }
+}
+/// The shortest decimal that reads back as exactly this number. JSON has no infinity, so that becomes a number too large for a float.
+pub fn exact(x: f32) -> std.json.Value {
+    if !(x - x == 0.0) { return std.json.Value.from_f64(if x < 0.0 { -1.0e39 } else { 1.0e39 }) }
+    if x == x.round() && x.abs() < 1.0e7 { return std.json.Value.from_i64(x.to_i64()) }
+    let short = (try std.json.Value.parse(std.json.encode<f32>(x))).ok() ?? .Null
+    if short.as_f64() is .Some(d) && d.to_f32() == x { short } else { std.json.Value.from_f64(x.to_f64()) }
+}
+pub fn exact3(v: math.Vec3) -> std.json.Value { list([exact(v.x), exact(v.y), exact(v.z)]) }
+/// A measurement, rounded to a thousandth. Something that is not a number becomes null.
+pub fn about(x: f32) -> std.json.Value {
+    if !((x - x) == 0.0) { return .Null }
+    if x.abs() > 1.0e6 { exact(x) } else { exact((x * 1000.0).round() / 1000.0) }
+}
+pub fn about3(v: math.Vec3) -> std.json.Value { list([about(v.x), about(v.y), about(v.z)]) }
+
+/// The member `key`, or null.
+pub fn at(v: std.json.Value, key: str) -> std.json.Value { v.get(key) ?? .Null }
+pub fn items(v: std.json.Value) -> Vec<std.json.Value> { [v.at(i) ?? .Null for i in 0..v.len()] }
+pub fn word(v: std.json.Value, key: str) -> str { at(v, key).as_str() ?? "" }
+pub fn whole(v: std.json.Value, key: str, or: u64) -> u64 { at(v, key).as_u64() ?? or }
+
+/// `v` with the members of `patch` set. Objects merge, and null takes a member away.
+pub fn merged(v: std.json.Value, patch: std.json.Value) -> std.json.Value {
+    let o = obj()
+    let .Object { keys, values } = v else { return patch.clone() }
+    let .Object { keys: new_keys, values: new_values } = patch else { return patch.clone() }
+    for i in 0..keys.len() {
+        let key = keys.get(i)
+        let fresh = patch.get(key)  ?? .Null
+        if !(for k in 0..new_keys.len() { if new_keys.get(k) == key { break true } } else { false }) { o = (move o).put(key, values.get(i).clone()) }
+        else if !fresh.is_null() { o = (move o).put(key, if fresh.is_object() { merged(values.get(i), fresh) } else { fresh }) }
+    }
+    for i in 0..new_keys.len() {
+        if v.get_view(new_keys.get(i)).is_none() && !new_values.get(i).is_null() { o = (move o).put(new_keys.get(i), new_values.get(i).clone()) }
+    }
+    (move o).done()
+}
+
+/// The text of a scene file: one line for each short item, so that diffs read well.
+pub fn pretty(v: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    lay(v, 0, mut out)
+    out.push_byte('\n')
+    out.to_str() ?? ""
+}
+priv fn lay(v: std.json.Value, depth: u64, mut out: std.bytes.Bytes) {
+    let line = v.encode()
+    if line.len() + depth * 2 <= 130 && depth > 0 { out.push_str(line); return }
+    match v {
+        .Object { keys, values } => {
+            out.push_str("{\n")
+            for i in 0..keys.len() {
+                for _ in 0..depth + 1 { out.push_str("  ") }
+                std.json.push_str(mut out, keys.get(i))
+                out.push_str(": ")
+                lay(values.get(i), depth + 1, mut out)
+                out.push_str(if i + 1 < keys.len() { ",\n" } else { "\n" })
+            }
+            for _ in 0..depth { out.push_str("  ") }
+            out.push_byte('}')
+        }
+        .List { items } => {
+            out.push_str("[\n")
+            for i in 0..items.len() {
+                for _ in 0..depth + 1 { out.push_str("  ") }
+                lay(items.get(i), depth + 1, mut out)
+                out.push_str(if i + 1 < items.len() { ",\n" } else { "\n" })
+            }
+            for _ in 0..depth { out.push_str("  ") }
+            out.push_byte(']')
+        }
+        _ => out.push_str(line),
+    }
+}

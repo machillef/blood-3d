@@ -1,0 +1,241 @@
+/// Loaded models, and where everything in a scene is at its tick.
+namespace b3d
+
+/// Models by key. A key is a file path or the JSON of a built-in shape.
+pub struct Library { pub models: Vec<Model>, places: Map<str, u64>, stamps: Vec<str>, pub loads: u64 }
+pub fn Library.new() -> Library { Library { models: [], places: Map.new<str, u64>(), stamps: [], loads: 0 } }
+
+pub struct Trouble { pub node: str, pub fault: Fault }
+/// The model of each node, and the files that could not be used.
+pub struct Cast { pub models: Vec<Option<u64>>, pub troubles: Vec<Trouble> }
+
+priv fn stamp_of(path: str) -> str needs { std.sys.Fs } { try { let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?; "${s.modified.ns} ${s.len} ${s.inode}" } catch { std.sys.IoError { .. } => "" } }
+
+/// Read a GLB, or take it from memory when the file is unchanged.
+pub fn Library.file(mut lib: Library, path: str) -> u64 needs { std.sys.Fs } fails { Fault } {
+    let stamp = stamp_of(path)
+    if stamp == "" { fail Fault { code: "no_file", says: "there is no file $path" } }
+    let old = lib.places.lookup("file $path")
+    if old is .Some(i) && lib.stamps[i] == stamp { return i }
+    let bytes = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => fail Fault { code: "no_file", says: "cannot read $path" } }
+    let model = try { read_glb(bytes)? } catch { Fault { code, says, hint } => fail Fault { code, says: "$path: $says", hint } }
+    lib.loads += 1
+    if old is .Some(i) { lib.models[i] = model; lib.stamps[i] = stamp; return i }
+    lib.add("file $path", model, stamp)
+}
+priv fn Library.add(mut lib: Library, key: str, move m: Model, stamp: str) -> u64 {
+    lib.models.push(m)
+    lib.stamps.push(stamp.clone())
+    lib.places.insert(key.clone(), lib.models.len() - 1)
+    lib.models.len() - 1
+}
+pub fn beside(dir: str, file: str) -> str { if file.starts_with("/") || dir == "" { file.clone() } else { std.path.join(dir, file) } }
+
+pub fn Library.cast(mut lib: Library, s: Scene, dir: str) -> Cast needs { std.sys.Fs } {
+    // A long session edits many shapes. Start over before the old ones pile up.
+    if lib.models.len() > 2000 { let n = lib.loads + 1; lib = Library { loads: n, ..Library.new() } }
+    let out = Cast { models: [], troubles: [] }
+    for n in s.nodes {
+        if n.shape is .Model { file, .. } {
+            let got = try { Option.Some(lib.file(beside(dir, file))?) } catch { Fault { code, says, hint } => {
+                out.troubles.push(Trouble { node: n.id.clone(), fault: Fault { code, says, hint } })
+                Option<u64>.None
+            } }
+            out.models.push(got)
+            continue
+        }
+        let key = at(node_json(n), "shape").encode()
+        if lib.places.lookup(key) is .Some(i) { out.models.push(.Some(i)); continue }
+        if build_shape(n.shape) is .Some(m) { lib.loads += 1; out.models.push(.Some(lib.add(key, m, ""))) } else { out.models.push(.None) }
+    }
+    out
+}
+
+/// One mesh part to draw. `joints` is where its skin starts in the list of joints.
+@derive(Copy)
+pub struct Draw { pub node: u64, pub model: u64, pub mesh: u64, pub part: u64, pub world: math.Transform, pub joints: Option<u64> }
+pub struct Posed { pub worlds: Vec<math.Transform>, pub draws: Vec<Draw>, pub joints: Vec<math.Transform>, pub hash: str }
+
+priv fn radians(d: math.Vec3) -> math.Vec3 { d.scale(PI / 180.0) }
+/// A full turn is 360. Taken in double precision, so that it stays exact after hours of ticks.
+priv fn turned(per_second: f32, tick: u64, phase: f32) -> f32 {
+    let d = (per_second.to_f64() * tick.to_f64() / TICKS + phase.to_f64()) % 360.0
+    d.to_f32() * PI / 180.0
+}
+priv fn local(n: Node, tick: u64) -> math.Transform {
+    let e = radians(n.rotation)
+    let at = n.position
+    let turn = math.Quat.from_euler(.Yxz, e.y, e.x, e.z)
+    for m in n.motion {
+        let wave = std.f32.sin(turned(360.0 / m.period, tick, m.phase))
+        match m.kind {
+            .Spin => { turn = turn.mul(math.Quat.from_axis_angle(m.axis, turned(m.amount, tick, m.phase))) }
+            .Sway => { turn = turn.mul(math.Quat.from_axis_angle(m.axis, wave * m.amount * PI / 180.0)) }
+            .Bob => { at = at.add(m.axis.scale(wave * m.amount)) }
+        }
+    }
+    math.Transform.from_scale_rotation_translation(n.scale, turn, at)
+}
+
+/// FNV-1a over the exact bits of a state.
+@derive(Copy) priv struct Digest { h: u64 = 0xcbf29ce484222325 }
+@overflow(wrap) priv fn Digest.word(mut d: Digest, x: u64) { for k in 0u64..8 { d.h = (d.h ^ ((x >> (k * 8)) & 255)) * 0x100000001b3 } }
+priv fn Digest.float(mut d: Digest, x: f32) { d.word(if x == 0.0 { 0 } else { x.to_bits().to_u64() }) }
+priv fn Digest.vec(mut d: Digest, v: math.Vec3) { d.float(v.x); d.float(v.y); d.float(v.z) }
+priv fn Digest.place(mut d: Digest, t: math.Transform) { d.vec(t.x_axis); d.vec(t.y_axis); d.vec(t.z_axis); d.vec(t.translation) }
+
+/// Everything at the scene's tick. The hash covers the tick, every node and bone, and every body.
+pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
+    let out = Posed { worlds: [], draws: [], joints: [], hash: "" }
+    let d = Digest {}
+    d.word(s.tick)
+    let ready: Vec<bool> = [false for _ in s.nodes]
+    let shown: Vec<bool> = [true for _ in s.nodes]
+    out.worlds = [math.Transform.IDENTITY for _ in s.nodes]
+    // Nodes may come in any order in the file, so walk up from each one to the first that is done.
+    for i in 0..s.nodes.len() {
+        let chain: Vec<u64> = []
+        let at: Option<u64> = .Some(i)
+        while at is .Some(k) && !ready[k] { chain.push(k); at = if s.nodes[k].parent == "" { .None } else { s.find(s.nodes[k].parent) } }
+        chain.reverse()
+        for k in chain {
+            let own = local(s.nodes[k], s.tick)
+            let up = if s.nodes[k].parent == "" { Option<u64>.None } else { s.find(s.nodes[k].parent) }
+            out.worlds[k] = if up is .Some(p) { out.worlds[p].mul(own) } else { own }
+            shown[k] = !s.nodes[k].hidden && (if up is .Some(p) { shown[p] } else { true })
+            ready[k] = true
+        }
+    }
+    for i in 0..s.nodes.len() {
+        for b in 0..s.nodes[i].id.len() { d.word(s.nodes[i].id.byte(b).to_u64()) }
+        d.place(out.worlds[i])
+        if s.nodes[i].body is .Some(b) { d.vec(b.velocity) }
+        let .Some(k) = cast.models[i] else { continue }
+        let m = lib.models[k]
+        let clip: Option<u64> = .None
+        let time: f32 = 0.0
+        if s.nodes[i].shape is .Model { clip: name, speed, .. } && name != "" {
+            clip = for c in 0..m.clips.len() { if m.clips[c].name == name { break .Some(c) } } else { .None }
+            if clip is .Some(c) && m.clips[c].length > 0.0 {
+                let long = m.clips[c].length.to_f64()
+                let t = (s.tick.to_f64() / TICKS * speed.to_f64()) % long
+                time = (if t < 0.0 { t + long } else { t }).to_f32()
+            }
+        }
+        let bones = m.pose(clip, time)
+        if clip.is_some() { for b in bones { d.place(b) } }
+        if !shown[i] { continue }
+        for b in 0..bones.len() {
+            let .Some(mesh) = m.bones[b].mesh else { continue }
+            let joints: Option<u64> = .None
+            if m.bones[b].skin is .Some(k) {
+                joints = .Some(out.joints.len())
+                for j in 0..m.skins[k].joints.len() { out.joints.push(out.worlds[i].mul(bones[m.skins[k].joints[j]]).mul(m.skins[k].inverse[j])) }
+            }
+            for p in 0..m.meshes[mesh].parts.len() { out.draws.push(Draw { node: i, model: k, mesh, part: p, world: out.worlds[i].mul(bones[b]), joints: if m.meshes[mesh].parts[p].skinned { joints } else { .None } }) }
+        }
+    }
+    let bytes: [u8; 8] = [0; 8]
+    for k in 0u64..8 { bytes[k] = ((d.h >> (56 - k * 8)) & 255).to_u8() }
+    out.hash = std.enc.hex_str(bytes)
+    out
+}
+
+/// A box that grows. It starts empty.
+pub fn nothing() -> math.Aabb { math.Aabb.new(math.Vec3.splat(1.0e30), math.Vec3.splat(-1.0e30)) }
+pub fn some(b: math.Aabb) -> bool { b.max.x >= b.min.x }
+pub fn join(a: math.Aabb, b: math.Aabb) -> math.Aabb { math.Aabb.new(a.min.min(b.min), a.max.max(b.max)) }
+pub fn size(b: math.Aabb) -> math.Vec3 { b.max.sub(b.min) }
+
+/// What moves a vertex of a drawn part into the scene.
+priv fn carrier(d: Draw, p: Part, joints: [math.Transform], i: u64) -> math.Transform {
+    let .Some(base) = d.joints else { return d.world }
+    let (j, w) = (p.verts[i * STRIDE + 9], p.verts[i * STRIDE + 10])
+    let sum = math.Transform.from_cols(math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO)
+    let total: f32 = 0.0
+    for h in 0u32..4 {
+        let part = ((w >> (h * 8)) & 255).to_f32()
+        if part == 0.0 { continue }
+        let t = joints[base + ((j >> (h * 8)) & 255).to_u64()]
+        sum = math.Transform.from_cols(sum.x_axis.add(t.x_axis.scale(part)), sum.y_axis.add(t.y_axis.scale(part)), sum.z_axis.add(t.z_axis.scale(part)), sum.translation.add(t.translation.scale(part)))
+        total += part
+    }
+    if total == 0.0 { return d.world }
+    let by = 1.0 / total
+    math.Transform.from_cols(sum.x_axis.scale(by), sum.y_axis.scale(by), sum.z_axis.scale(by), sum.translation.scale(by))
+}
+/// A vertex of a drawn part, in the scene.
+pub fn spot(d: Draw, p: Part, joints: [math.Transform], i: u64) -> math.Vec3 { carrier(d, p, joints, i).transform_point3(p.point(i)) }
+/// Its normal, turned with the cofactors of the matrix like in the shader.
+pub fn facing(d: Draw, p: Part, joints: [math.Transform], i: u64) -> math.Vec3 {
+    let (t, o) = (carrier(d, p, joints, i), i * STRIDE + 3)
+    let (x, y, z) = (t.y_axis.cross(t.z_axis), t.z_axis.cross(t.x_axis), t.x_axis.cross(t.y_axis))
+    let n = x.scale(std.f32.from_bits(p.verts[o])).add(y.scale(std.f32.from_bits(p.verts[o + 1]))).add(z.scale(std.f32.from_bits(p.verts[o + 2])))
+    (if t.x_axis.dot(x) < 0.0 { n.scale(-1.0) } else { n }).normalize_or_zero()
+}
+/// The exact box around every drawn part, in the order of `draws`.
+pub fn boxes(posed: Posed, lib: Library) -> Vec<math.Aabb> {
+    let out: Vec<math.Aabb> = []
+    for d in posed.draws {
+        let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
+        let b = nothing()
+        for i in 0..p.count() { let at = spot(d, p, posed.joints, i); b = math.Aabb.new(b.min.min(at), b.max.max(at)) }
+        out.push(b)
+    }
+    out
+}
+/// Whether node `i` is `top` or sits somewhere below it.
+pub fn Scene.under(s: Scene, i: u64, top: u64) -> bool {
+    let at = i
+    for _ in 0..=s.nodes.len() {
+        if at == top { return true }
+        let .Some(up) = s.find(s.nodes[at].parent) else { return false }
+        at = up
+    }
+    false
+}
+pub fn around(s: Scene, posed: Posed, all: [math.Aabb], top: Option<u64>) -> math.Aabb {
+    let b = nothing()
+    for i in 0..all.len() { if (if top is .Some(t) { s.under(posed.draws[i].node, t) } else { true }) && some(all[i]) { b = join(b, all[i]) } }
+    b
+}
+
+/// Every corner of what is drawn at or below `top`.
+pub fn corners(s: Scene, posed: Posed, lib: Library, top: Option<u64>) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for d in posed.draws {
+        if top is .Some(t) && !s.under(d.node, t) { continue }
+        let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
+        for i in 0..p.count() { out.push(spot(d, p, posed.joints, i)) }
+    }
+    out
+}
+
+/// Moves the scene on. Bodies fall, bounce on the floor and come to rest. Splitting a run changes nothing.
+pub fn advance(mut s: Scene, lib: Library, cast: Cast, ticks: u64) {
+    let feet: Vec<f32> = [0.0f32 for _ in s.nodes]
+    if (for n in s.nodes { if n.body.is_some() { break true } } else { false }) {
+        // How far each body reaches below its origin, measured at the origin and without motion.
+        let still = Scene { tick: 0, ..s.clone() }
+        for i in 0..still.nodes.len() { still.nodes[i].motion = []; if still.nodes[i].body.is_some() { still.nodes[i].position = math.Vec3.ZERO } }
+        let posed = pose(still, lib, cast)
+        let all = boxes(posed, lib)
+        for i in 0..still.nodes.len() { if still.nodes[i].body.is_some() { let b = around(still, posed, all, .Some(i)); if some(b) { feet[i] = -b.min.y } } }
+    }
+    let dt: f32 = 1.0 / 60.0
+    for _ in 0..ticks {
+        for i in 0..s.nodes.len() {
+            let .Some(b) = s.nodes[i].body else { continue }
+            let v = b.velocity.sub(math.Vec3.new(0.0, b.gravity * dt, 0.0))
+            let at = s.nodes[i].position.add(v.scale(dt))
+            let low = s.floor.height + feet[i]
+            if at.y <= low && v.y <= 0.0 {
+                at = math.Vec3.new(at.x, low, at.z)
+                v = if -v.y * b.bounce < 0.25 { math.Vec3.ZERO } else { math.Vec3.new(v.x * 0.9, -v.y * b.bounce, v.z * 0.9) }
+            }
+            s.nodes[i].position = at
+            s.nodes[i].body = .Some(Body { velocity: v, ..b })
+        }
+        s.tick += 1
+    }
+}

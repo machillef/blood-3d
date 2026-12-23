@@ -1,0 +1,134 @@
+/// Scene files, ticks, findings and shapes.
+namespace b3d
+
+fn js(body: str) -> std.json.Value { (try std.json.Value.parse(body)).ok() ?? .Null }
+fn scene_of(nodes: str) -> Scene fails { Fault } { read_scene(js("{\"blood3d\":1,\"name\":\"t\",\"nodes\":[$nodes]}"))? }
+fn refused(body: str) -> str { try { read_scene(js(body))?; "" } catch { Fault { says, .. } => says } }
+fn codes(s: Scene) -> str needs { std.sys.Fs } {
+    let lib = Library.new()
+    let cast = lib.cast(s, "")
+    std.text.join(["${f.item}:${f.code}" for f in check(s, lib, cast, 1.5)], " ")
+}
+
+test "every shape is closed, faces outwards and stands on its origin" {
+    let all: Vec<Shape> = [.Box { size: math.Vec3.new(1.0, 2.0, 3.0), bevel: 0.0 }, .Box { size: math.Vec3.ONE, bevel: 0.1 }, .Sphere(0.5), .Cylinder { radius: 0.5, top: 0.5, height: 1.0, bevel: 0.0 }
+        .Cylinder { radius: 0.5, top: 0.0, height: 1.0, bevel: 0.0 }, .Cylinder { radius: 0.5, top: 0.3, height: 1.0, bevel: 0.05 }, .Capsule { radius: 0.3, height: 1.5 }, .Torus { radius: 1.0, tube: 0.2 }]
+    for s in all {
+        let .Some(m) = build_shape(s) else { assert false; return }
+        let p = m.meshes[0].parts[0]
+        let (volume, low) = (0.0f32, 9.0f32)
+        for t in 0..p.index.len() / 3 {
+            let (a, b, c) = (p.point(p.index[t * 3].to_u64()), p.point(p.index[t * 3 + 1].to_u64()), p.point(p.index[t * 3 + 2].to_u64()))
+            volume += a.dot(b.cross(c)) / 6.0
+            low = low.min(a.y).min(b.y).min(c.y)
+            let o = p.index[t * 3].to_u64() * STRIDE
+            let normal = math.Vec3.new(std.f32.from_bits(p.verts[o + 3]), std.f32.from_bits(p.verts[o + 4]), std.f32.from_bits(p.verts[o + 5]))
+            let face = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+            assert face.length_sq() == 0.0 || face.dot(normal) > 0.5
+        }
+        // Only a closed surface that faces outwards has the right volume.
+        let want: f32 = match s { .Box { size, bevel } => if bevel == 0.0 { size.x * size.y * size.z } else { 0.98 }, .Sphere(r) => 4.18879 * r * r * r, .Torus { radius, tube } => 19.7392 * radius * tube * tube
+            .Capsule { radius, height } => 3.14159 * radius * radius * (height - radius * 2.0) + 4.18879 * radius * radius * radius, .Cylinder { radius, top, height, .. } => 1.0472 * height * (radius * radius + radius * top + top * top), _ => 0.0 }
+        assert (volume / want - 1.0).abs() < 0.02 && low.abs() < 0.0001
+    }
+}
+
+test "a scene file keeps every value through reading and writing" {
+    let body = "{\"blood3d\":1,\"name\":\"all\",\"tick\":7,\"camera\":{\"eye\":[1.1,2.2,3.3],\"target\":[0.1,0,0],\"fov\":40},\"sun\":{\"azimuth\":10,\"elevation\":20,\"color\":\"#112233\",\"intensity\":2,\"size\":1},\"environment\":{\"zenith\":\"#010203\",\"horizon\":\"#ffffff\",\"ground\":\"#000000\",\"ambient\":0.7,\"exposure\":1.3,\"fog\":[5,50]},\"floor\":{\"show\":false,\"height\":-1,\"color\":\"#abcdef\",\"roughness\":0.5},\"lights\":[{\"id\":\"lamp\",\"parent\":\"a\",\"position\":[0,1,0],\"color\":\"#ff0000\",\"intensity\":3,\"range\":4}],\"nodes\":[{\"id\":\"a\",\"position\":[0.1,0.2,0.3],\"rotation\":[10,20,30],\"scale\":[1,2,3],\"shape\":{\"kind\":\"cylinder\",\"radius\":0.3,\"top\":0.1,\"height\":2,\"bevel\":0.01},\"material\":{\"color\":\"#d08040\",\"metallic\":0.1,\"roughness\":0.2,\"glow\":\"#ffcc88\",\"strength\":4,\"opacity\":0.5},\"motion\":[{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":33.3},{\"kind\":\"bob\",\"axis\":[1,0,0],\"amount\":0.1,\"period\":3,\"phase\":90}],\"allow\":[\"floating\"]},{\"id\":\"b\",\"shape\":{\"kind\":\"model\",\"file\":\"x.glb\",\"clip\":\"Walk\",\"speed\":2},\"body\":{\"velocity\":[1,2,3],\"gravity\":9.81,\"bounce\":0.4},\"hidden\":true}]}"
+    let out = scene_json(read_scene(js(body))?).encode()
+    if out != body { dbg(out.clone()) }
+    assert out == body
+}
+
+test "wrong scene files are refused by name" {
+    for (body, words) in [("[]", "expected an object"), ("{\"nodes\":[]}", "blood3d"), ("{\"blood3d\":1,\"nodse\":[]}", "nodse"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\"},{\"id\":\"a\"}]}", "used twice"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"parent\":\"b\"},{\"id\":\"b\",\"parent\":\"a\"}]}", "loop"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"parent\":\"c\"}]}", "no node \"c\"")
+        ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"position\":[1,2]}]}", "three numbers"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"shape\":{\"kind\":\"cube\"}}]}", "unknown shape"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"material\":{\"color\":\"red\"}}]}", "colour"), ("{\"blood3d\":1,\"camera\":{\"fov\":0}}", "fov")] {
+        let says = refused(body)
+        if !says.contains(words) { dbg((says.clone(), words.clone())) }
+        assert says.contains(words)
+    }
+}
+
+const TOYS: str = "{\"id\":\"ball\",\"position\":[0,3,0],\"shape\":{\"kind\":\"sphere\",\"radius\":0.25},\"body\":{\"velocity\":[0.4,0,0.1],\"gravity\":9.81,\"bounce\":0.6}},{\"id\":\"mill\",\"position\":[2,0,0],\"motion\":[{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":50}]},{\"id\":\"arm\",\"parent\":\"mill\",\"position\":[1,0,0],\"motion\":[{\"kind\":\"sway\",\"axis\":[1,0,0],\"amount\":20,\"period\":1.5},{\"kind\":\"bob\",\"axis\":[0,1,0],\"amount\":0.2,\"period\":2}]}"
+test "the same ticks give the same hash, however they are split" {
+    provide { std.sys.MemFs } {
+        let lib = Library.new()
+        let whole = scene_of(TOYS)?
+        let cast = lib.cast(whole, "")
+        let start = pose(whole, lib, cast).hash
+        let split = whole.clone()
+        advance(mut whole, lib, cast, 500)
+        for n in [1u64, 99, 150, 250] {
+            advance(mut split, lib, cast, n)
+            // Between runs the scene lives in its file.
+            split = read_scene(js(pretty(scene_json(split))))?
+        }
+        let hash = pose(whole, lib, cast).hash
+        assert hash == pose(split, lib, cast).hash && hash != start && whole.tick == 500
+        // A change here means that old recordings no longer replay.
+        if hash != "3e10b73d44b4ddc1" { dbg(hash.clone()) }
+        assert hash == "3e10b73d44b4ddc1"
+        advance(mut whole, lib, cast, 1)
+        assert pose(whole, lib, cast).hash != hash
+        // The ball came to rest on the floor.
+        assert whole.nodes[0].position.y == 0.0 && whole.nodes[0].body is .Some(b) && b.velocity == math.Vec3.ZERO
+    }
+}
+
+test "motion turns, swings and carries children along" {
+    provide { std.sys.MemFs } {
+        let lib = Library.new()
+        let s = scene_of("{\"id\":\"a\",\"motion\":[{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":90}]},{\"id\":\"b\",\"parent\":\"a\",\"position\":[1,0,0],\"motion\":[{\"kind\":\"bob\",\"axis\":[0,1,0],\"amount\":0.5,\"period\":4}]}")?
+        s.tick = 60
+        let cast = lib.cast(s, "")
+        assert pose(s, lib, cast).worlds[1].translation.distance(math.Vec3.new(0.0, 0.5, -1.0)) < 0.0001
+        // After a day the angle is still exact.
+        s.tick = 60 + 240 * 21600
+        assert pose(s, lib, cast).worlds[1].translation.distance(math.Vec3.new(0.0, 0.5, -1.0)) < 0.0001
+    }
+}
+
+test "findings name what is wrong, and only that" {
+    provide { std.sys.MemFs } {
+        let box = "\"shape\":{\"kind\":\"box\"}"
+        let ground = "{\"id\":\"ground\",$box,\"scale\":[4,1,4]}"
+        for (nodes, want) in [
+            ("$ground,{\"id\":\"b\",$box,\"position\":[0,1,0]},{\"id\":\"c\",$box,\"position\":[0.2,2,0]}", "")
+            ("{\"id\":\"a\",$box,\"position\":[0,0.5,0]}", "a:floating"), ("{\"id\":\"a\",$box,\"position\":[0,0.5,0],\"allow\":[\"floating\"]}", "")
+            ("$ground,{\"id\":\"b\",$box,\"position\":[0,0.6,0]}", "ground:overlap"), ("$ground,{\"id\":\"b\",$box,\"position\":[0,0.6,0],\"allow\":[\"overlap\"]}", "")
+            ("$ground,{\"id\":\"b\",$box,\"parent\":\"ground\",\"position\":[0,0.6,0]}", ""), ("{\"id\":\"a\",$box,\"position\":[0,-0.4,0]}", "a:below_floor"), ("{\"id\":\"a\",$box,\"position\":[0,-3,0]}", "a:below_floor")
+            ("$ground,{\"id\":\"g\",\"shape\":{\"kind\":\"model\",\"file\":\"gone.glb\"}}", "g:no_file"), ("$ground,{\"id\":\"f\",$box,\"position\":[0,1,0],\"scale\":[1,0,1]}", "f:flat_scale"), ("$ground,{\"id\":\"far\",$box,\"position\":[2000,0,0]}", "far:far_away")
+            // Turned by 45 degrees the boxes around these two overlap, but the things do not.
+            ("{\"id\":\"a\",$box,\"rotation\":[0,45,0]},{\"id\":\"b\",$box,\"rotation\":[0,45,0],\"position\":[0.8,0,0.8]}", "")] {
+            let got = codes(scene_of(nodes)?)
+            if got != want { dbg((nodes.clone(), got.clone(), want.clone())) }
+            assert got == want
+        }
+        let s = scene_of(ground)?
+        s.camera.eye = math.Vec3.new(0.0, 0.5, 0.0)
+        assert codes(s) == "camera:camera"
+        s.camera = Camera { eye: math.Vec3.new(0.0, 2.0, 20.0), target: math.Vec3.new(0.0, 2.0, 40.0), fov: 30.0 }
+        assert codes(s) == "camera:camera"
+        // Numbers that JSON cannot hold, but a calculation can produce.
+        s.nodes[0].rotation.x = 0.0f32 / (s.nodes[0].position.x)
+        assert codes(s) == "ground:bad_number"
+        assert codes(scene_of("$ground,{\"id\":\"b\",\"position\":[1e39,0,0]}")?) == "b:bad_number"
+    }
+}
+
+test "a fitted camera sees every corner and fills the picture" {
+    let points: Vec<math.Vec3> = []
+    for x in [-1.0f32, 2.0] { for y in [0.0f32, 3.0] { for z in [-4.0f32, 1.0] { points.push(math.Vec3.new(x, y, z)) } } }
+    for a in [0.0f32, 37.0, 90.0, 200.0] { for e in [-20.0f32, 0.0, 45.0, 89.0] {
+        let c = fitted(points, a, e, 35.0, 1.5)
+        let (right, up, ahead) = axes(c)
+        let edge: f32 = 0.0
+        for q in points {
+            let p = q.sub(c.eye)
+            let tall = std.f32.tan(35.0f32 * PI / 360.0) * p.dot(ahead)
+            assert p.dot(ahead) > 0.0
+            edge = edge.max(p.dot(up).abs() / tall).max(p.dot(right).abs() / (tall * 1.5))
+        }
+        assert edge <= 0.9201 && edge > 0.9199
+    } }
+}

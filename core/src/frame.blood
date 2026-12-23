@@ -1,0 +1,243 @@
+/// Turns a posed scene into numbers for the graphics card. The card itself sits behind the `Gpu` service.
+namespace b3d
+
+/// What a renderer has to do. The core never sees how.
+pub service Gpu {
+    /// Starts the graphics card if needed, and returns its name.
+    fn open(shader: str) -> str fails { Fault }
+    fn geometry(verts: [u32], index: [u32]) fails { Fault }
+    /// Lets go of the geometry and of every texture but slot 0.
+    fn forget() fails { Fault }
+    /// Textures arrive with all their smaller versions, one after the other. Slot 0 is plain white.
+    fn texture(slot: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault }
+    /// Starts a picture. A part is 24 numbers, a joint 12, and a draw is (first index, count, first vertex, texture).
+    fn begin(w: u32, h: u32, parts: [f32], joints: [f32], draws: [u32]) fails { Fault }
+    fn shade(globals: [f32]) fails { Fault }
+    /// Copies the finished picture into `pixels`, four bytes each. An empty `pixels` shows it in the window.
+    fn finish(mut pixels: [u8]) fails { Fault }
+}
+/// For machines and tests without a renderer.
+pub layer NoGpu: Gpu {
+    fn open(shader: str) -> str fails { Fault } { let _ = shader; fail Fault { code: "no_gpu", says: "this build has no renderer" } }
+    fn geometry(verts: [u32], index: [u32]) fails { Fault } { let _ = (verts.len(), index.len()) }
+    fn forget() fails { Fault } {}
+    fn texture(slot: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault } { let _ = (slot, w, h, levels, pixels.len()) }
+    fn begin(w: u32, h: u32, parts: [f32], joints: [f32], draws: [u32]) fails { Fault } { let _ = (w, h, parts.len(), joints.len(), draws.len()) }
+    fn shade(globals: [f32]) fails { Fault } { let _ = globals.len() }
+    fn finish(mut pixels: [u8]) fails { Fault } { let _ = pixels.len() }
+}
+
+pub const SHADOW_SIZE: f32 = 2048.0
+
+/// What was sent to the card last, so that an unchanged model is not sent again.
+pub struct Sent { key: str, first: Vec<(u32, u32)>, slots: Vec<u32>, starts: Vec<u64>, images: Vec<u64> }
+pub fn Sent.new() -> Sent { Sent { key: "", first: [], slots: [], starts: [], images: [] } }
+
+/// Sends the models the scene uses. `first` has one entry for each part of each used model.
+priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed) needs { Gpu } fails { Fault } {
+    let used: Vec<bool> = [false for _ in lib.models]
+    for d in posed.draws { used[d.model] = true }
+    let key = "${lib.loads}"
+    for i in 0..used.len() { if used[i] { key.push(" $i") } }
+    if key == u.key { return }
+    u.key = ""
+    Gpu.forget()?
+    u.first.clear(); u.slots.clear(); u.starts.clear(); u.images.clear()
+    let verts: Vec<u32> = []
+    let index: Vec<u32> = []
+    let slot: u32 = 1
+    for i in 0..used.len() {
+        u.starts.push(u.first.len())
+        u.images.push(u.slots.len())
+        if !used[i] { continue }
+        for m in lib.models[i].meshes { for p in m.parts {
+            u.first.push((index.len().to_u32(), (verts.len() / STRIDE).to_u32()))
+            std.Vec.append_copy(mut verts, p.verts)
+            std.Vec.append_copy(mut index, p.index)
+        } }
+        for img in lib.models[i].images {
+            let (levels, pixels) = shrunk(img)
+            Gpu.texture(slot, img.w, img.h, levels, pixels)?
+            u.slots.push(slot)
+            slot += 1
+        }
+    }
+    if index.len() > 0 { Gpu.geometry(verts, index)? }
+    u.key = key
+}
+
+/// The image followed by its half-size versions down to a single pixel.
+priv fn shrunk(img: image.Image) -> (u32, Vec<u8>) {
+    let out = img.pixels.clone()
+    let (w, h, from, levels) = (img.w.to_u64(), img.h.to_u64(), 0u64, 1u32)
+    while w > 1 || h > 1 {
+        let (nw, nh) = (std.num.max(w / 2, 1), std.num.max(h / 2, 1))
+        for y in 0..nh { for x in 0..nw { for c in 0u64..4 {
+            let (x1, y1) = (std.num.min(x * 2 + 1, w - 1), std.num.min(y * 2 + 1, h - 1))
+            let sum = out[from + (y * 2 * w + x * 2) * 4 + c].to_u32() + out[from + (y * 2 * w + x1) * 4 + c].to_u32() + out[from + (y1 * w + x * 2) * 4 + c].to_u32() + out[from + (y1 * w + x1) * 4 + c].to_u32()
+            out.push(((sum + 2) / 4).to_u8())
+        } } }
+        from += w * h * 4
+        w = nw
+        h = nh
+        levels += 1
+    }
+    (levels, out)
+}
+
+priv fn put3(mut out: Vec<f32>, v: math.Vec3, w: f32) { out.push(v.x); out.push(v.y); out.push(v.z); out.push(w) }
+priv fn put_rows(mut out: Vec<f32>, t: math.Transform) {
+    put3(mut out, math.Vec3.new(t.x_axis.x, t.y_axis.x, t.z_axis.x), t.translation.x)
+    put3(mut out, math.Vec3.new(t.x_axis.y, t.y_axis.y, t.z_axis.y), t.translation.y)
+    put3(mut out, math.Vec3.new(t.x_axis.z, t.y_axis.z, t.z_axis.z), t.translation.z)
+}
+priv fn put_mat(mut out: Vec<f32>, m: math.Mat4) { for c in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { put3(mut out, c.truncate(), c.w) } }
+
+/// A model's material with the node's changes on top.
+pub fn painted(m: Material, p: Paint) -> Material {
+    let out = m.clone()
+    if p.color is .Some(c) { out.color = linear(c).extend(out.color.w) }
+    if p.metallic is .Some(x) { out.metallic = x }
+    if p.roughness is .Some(x) { out.roughness = x }
+    if p.glow is .Some(c) { out.glow = linear(c) }
+    out.glow = out.glow.scale(p.strength)
+    if p.opacity is .Some(x) { out.color.w = out.color.w * x; out.blend = out.blend || x < 1.0 }
+    out
+}
+
+/// One view of the scene.
+@derive(Copy) pub struct Shot { pub w: u32, pub h: u32, pub passes: u32, pub camera: Camera }
+
+/// The camera directions right, up and forward.
+pub fn axes(c: Camera) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let ahead = c.target.sub(c.eye).try_normalize() ?? math.Vec3.NEG_Z
+    let up = if ahead.y.abs() > 0.999 { math.Vec3.NEG_Z } else { math.Vec3.Y }
+    let right = ahead.cross(up).normalize_or_zero()
+    (right, right.cross(ahead), ahead)
+}
+pub fn sun_dir(s: Sun) -> math.Vec3 {
+    let (a, e) = (s.azimuth * PI / 180.0, s.elevation * PI / 180.0)
+    math.Vec3.new(std.f32.sin(a) * std.f32.cos(e), std.f32.sin(e), std.f32.cos(a) * std.f32.cos(e))
+}
+/// A parallel light that sees the whole ball around the scene.
+priv fn light_view(dir: math.Vec3, center: math.Vec3, r: f32) -> math.Mat4 {
+    let up = if dir.y.abs() > 0.99 { math.Vec3.X } else { math.Vec3.Y }
+    math.Mat4.orthographic_rh_zo(-r, r, -r, r, 0.0, r * 4.0).mul(math.Mat4.look_at_rh(center.add(dir.scale(r * 2.0)), center, up))
+}
+
+/// Draws one picture. With no room in `pixels` it goes to the window.
+pub fn draw(s: Scene, lib: Library, posed: Posed, whole: math.Aabb, mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
+    let card = Gpu.open(SHADER)?
+    sent.upload(lib, posed)?
+    let parts: Vec<f32> = []
+    let draws: Vec<u32> = []
+    for d in posed.draws {
+        let m = lib.models[d.model]
+        let p = m.meshes[d.mesh].parts[d.part]
+        let k = painted(m.materials[p.material], s.nodes[d.node].paint)
+        put_rows(mut parts, d.world)
+        put3(mut parts, k.color.truncate(), k.color.w)
+        put3(mut parts, k.glow, k.roughness)
+        // Kind: 1 for both sides, 2 for one side, 3 and 4 the same but see-through. Negative when mirrored.
+        let kind: f32 = (if k.double_sided { 1.0 } else { 2.0 }) + (if k.blend { 2.0 } else { 0.0 })
+        let mirrored = d.world.matrix3().determinant() < 0.0
+        for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }] { parts.push(x) }
+        let at = sent.starts[d.model] + d.part
+        for i in 0..d.mesh { at += m.meshes[i].parts.len() }
+        let (index, vertex) = sent.first[at]
+        draws.push(index)
+        draws.push(p.index.len().to_u32())
+        draws.push(vertex)
+        draws.push(if k.image is .Some(i) { sent.slots[sent.images[d.model] + i] } else { 0 })
+    }
+    let joints: Vec<f32> = []
+    for j in posed.joints { put_rows(mut joints, j) }
+    Gpu.begin(shot.w, shot.h, parts, joints, draws)?
+    for i in 0..shot.passes { Gpu.shade(globals(s, posed, whole, shot, i))? }
+    Gpu.finish(mut pixels)?
+    card
+}
+
+/// The part of `offset + i * step` behind the point: an even spread at any count.
+priv fn spread(i: u32, step: f32) -> f32 { let x = 0.5 + i.to_f32() * step; x - x.floor() }
+
+/// Everything the shader reads for pass `i`, in the order of its `Globals`.
+priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32) -> Vec<f32> {
+    let center = if some(whole) { whole.min.add(whole.max).scale(0.5) } else { math.Vec3.ZERO }
+    let r = if some(whole) { (size(whole).length() * 0.51).max(0.01) } else { 1.0 }
+    let many = shot.passes > 1
+    let c = shot.camera
+    let (right, up, ahead) = axes(c)
+    let gap = c.eye.distance(center)
+    // Close to the eye, since the floor reaches further forward than the scene.
+    let near = (c.eye.distance(c.target) * 0.02).max(0.001)
+    let wide = shot.w.to_f32() / shot.h.to_f32()
+    let tall = std.f32.tan(c.fov * PI / 360.0)
+    let lens = math.Mat4.perspective_rh_zo(c.fov * PI / 180.0, wide, near, near.max(gap + r * 40.0))
+    if many {
+        lens.z_axis.x += (spread(i, 0.7548777) - 0.5) * 2.0 / shot.w.to_f32()
+        lens.z_axis.y += (spread(i, 0.5698403) - 0.5) * 2.0 / shot.h.to_f32()
+    }
+    // The sun is a disc, so every pass takes another point of it.
+    let sun = sun_dir(s.sun)
+    if many && s.sun.size > 0.0 {
+        let side = (if sun.y > 0.99 { math.Vec3.X } else { math.Vec3.Y }).cross(sun).normalize_or_zero()
+        let far = std.f32.tan(s.sun.size * PI / 360.0) * spread(i, 0.8191725).sqrt()
+        let (a, b) = std.f32.sin_cos(spread(i, 0.6710436) * PI * 2.0)
+        sun = sun.add(side.scale(a * far)).add(sun.cross(side).scale(b * far)).normalize_or_zero()
+    }
+    let high = ((i.to_f32() + 0.5) / shot.passes.to_f32()).max(0.04)
+    let (a, b) = std.f32.sin_cos(spread(i, 0.618034) * PI * 2.0)
+    let flat = (1.0 - high * high).max(0.0).sqrt()
+    let overhead = math.Vec3.new(a * flat, high, b * flat)
+    let (zenith, horizon) = (linear(s.air.zenith).scale(s.air.ambient), linear(s.air.horizon).scale(s.air.ambient))
+    let t = (high / 0.7).min(1.0)
+    let out = Vec.with_capacity<f32>(168)
+    put_mat(mut out, lens.mul(math.Mat4.look_to_rh(c.eye, ahead, up)))
+    put_mat(mut out, light_view(sun, center, r))
+    put_mat(mut out, light_view(overhead, center, r))
+    put3(mut out, c.eye, i.to_f32())
+    put3(mut out, sun, r * 2.0 / SHADOW_SIZE)
+    put3(mut out, linear(s.sun.color).scale(s.sun.intensity), if many { 0.0 } else { 1.0 })
+    put3(mut out, overhead, if many { 1.0 } else { 0.0 })
+    put3(mut out, horizon.lerp(zenith, t * t * (3.0 - 2.0 * t)), 0.0)
+    put3(mut out, zenith, s.lamps.len().to_f32())
+    put3(mut out, horizon, s.floor.height)
+    put3(mut out, linear(s.air.ground).scale(s.air.ambient), s.air.exposure)
+    put3(mut out, linear(s.floor.color), if s.floor.show { s.floor.roughness } else { -1.0 })
+    put3(mut out, center, r)
+    for x in [s.air.fog.x, s.air.fog.y, shot.passes.to_f32(), 0.0] { out.push(x) }
+    put3(mut out, right.scale(tall * wide), 0.0)
+    put3(mut out, up.scale(tall), 0.0)
+    put3(mut out, ahead, 0.0)
+    for l in s.lamps {
+        let at = if s.find(l.parent) is .Some(k) { posed.worlds[k].transform_point3(l.position) } else { l.position }
+        put3(mut out, at, l.range)
+        put3(mut out, linear(l.color).scale(l.intensity), 0.0)
+    }
+    while out.len() < 168 { out.push(0.0) }
+    out
+}
+
+/// A camera at the given angles that just fits the points. Azimuth 0 looks from +Z, 90 from +X.
+pub fn fitted(points: [math.Vec3], azimuth: f32, elevation: f32, fov: f32, wide: f32) -> Camera {
+    let dir = sun_dir(Sun { azimuth, elevation: elevation.max(-89.0).min(89.0) })
+    let b = nothing()
+    for p in points { b = math.Aabb.new(b.min.min(p), b.max.max(p)) }
+    let center = b.min.add(b.max).scale(0.5)
+    let (right, up, ahead) = axes(Camera { eye: center.add(dir), target: center, fov })
+    let tall = std.f32.tan(fov * PI / 360.0) * 0.92
+    // The nearest place from which each side of the view still holds every point. It may look a little beside the middle.
+    let (left, east, low, high) = (-1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32)
+    for q in points {
+        let p = q.sub(center)
+        let (x, y, z) = (p.dot(right), p.dot(up), p.dot(ahead))
+        left = left.max(-x - z * tall * wide)
+        east = east.max(x - z * tall * wide)
+        low = low.max(-y - z * tall)
+        high = high.max(y - z * tall)
+    }
+    let far = ((left + east) / (2.0 * tall * wide)).max((low + high) / (2.0 * tall)).max(0.01)
+    let target = center.add(right.scale((east - left) * 0.5)).add(up.scale((high - low) * 0.5))
+    Camera { eye: target.add(dir.scale(far)), target, fov }
+}

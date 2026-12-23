@@ -1,0 +1,116 @@
+/// The command line: turns words into the arguments of a command, runs it, and prints its JSON.
+namespace b3d
+
+pub const VERSION: str = "0.1.0"
+const USAGE: str = "blood-3d builds, checks and renders 3D scenes kept in JSON files.
+
+  blood-3d COMMAND SCENE [--argument value ...]
+  blood-3d COMMAND --help            every argument of a command
+  blood-3d mcp                       the same commands as an MCP server on stdin and stdout
+  blood-3d watch SCENE [render arguments] [--times N]
+                                     draw again whenever the scene or one of its GLB files changes
+  blood-3d view SCENE                look around in a window, with the same live reload
+
+"
+const NOTES: str = "
+Values: three numbers as 1,2,3 or [1,2,3], objects and lists as JSON, or @file.json, or - for stdin.
+Answers are JSON on stdout. A failure is {\"error\": {code, says, hint}} with exit code 1.
+"
+
+pub fn say(words: str, code: u8) -> u8 needs { std.sys.Stdio } { try { std.sys.Stdio.write_out(words)?; code } catch { std.sys.IoError { .. } => 1 } }
+pub fn sorry(code: str, says: str, hint: str) -> u8 needs { std.sys.Stdio } { say(pretty(problem(code, says, hint)), 1) }
+
+pub fn command(args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Gpu } {
+    if args.len() == 0 || args[0] == "help" || args[0] == "--help" || args[0] == "-h" {
+        if args.len() > 1 { return about_one(args[1]) }
+        let out = USAGE.clone()
+        for t in tools() {
+            out.push("  ${t.name}")
+            for _ in t.name.len()..12 { out.push(" ") }
+            out.push("${t.says}\n")
+        }
+        out.push(NOTES)
+        return say(out, 0)
+    }
+    if args[0] == "--version" { return say("blood-3d $VERSION\n", 0) }
+    if args[0] == "mcp" { return serve() }
+    for a in args { if a == "--help" || a == "-h" { return about_one(args[0]) } }
+    let s = Session.new()
+    try {
+        if args[0] == "watch" { return watch(mut s, args)? }
+        if args[0] == "guide" { return say(guide(), 0) }
+        let given = with_picture(args[0], read_args(tool(args[0])?, args)?)
+        say(pretty(run(mut s, args[0], given)?.data), 0)
+    } catch { Fault { code, says, hint } => sorry(code, says, hint) }
+}
+priv fn about_one(name: str) -> u8 needs { std.sys.Stdio } { try { say(help(tool(name)?), 0) } catch { Fault { code, says, hint } => sorry(code, says, hint) } }
+
+/// On the command line a picture always goes to a file.
+priv fn with_picture(name: str, args: std.json.Value) -> std.json.Value {
+    if (name != "render" && name != "turnaround") || word(args, "out") != "" { return args.clone() }
+    let path = word(args, "scene")
+    let stem = if path.ends_with(".json") { path[0..path.len() - 5].clone() } else { path }
+    merged(args, obj().put("out", text(if name == "render" { "$stem.png" } else { "$stem-sheet.png" })).done())
+}
+
+pub fn read_args(t: Tool, args: [str]) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs } fails { Fault } {
+    let o = obj()
+    let i: u64 = 1
+    while i < args.len() {
+        let one = args[i].clone()
+        i += 1
+        if !one.starts_with("--") {
+            if i != 2 { fail Fault { code: "bad_argument", says: "unexpected word \"$one\"", hint: "Only the scene comes without a name. Everything else is --argument value." } }
+            o = (move o).put("scene", text(one))
+            continue
+        }
+        let name = one[2..].clone()
+        let kind = for a in t.args { if a.name == name { break a.kind.clone() } } else { fail Fault { code: "bad_argument", says: "${t.name}: unknown argument --$name", hint: "Arguments: ${std.text.join(["--${a.name}" for a in t.args], ", ")}" } }
+        if kind == "flag" && (i >= args.len() || (args[i] != "true" && args[i] != "false" && args[i] != "null")) { o = (move o).put(name, flag(true)); continue }
+        if i >= args.len() { fail bad("${t.name}: --$name needs a value") }
+        o = (move o).put(name, read_value(args[i], kind, name)?)
+        i += 1
+    }
+    (move o).done()
+}
+priv fn read_value(v: str, kind: str, name: str) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs } fails { Fault } {
+    if kind == "text" { return text(v) }
+    let body = v.clone()
+    if v == "-" { body = try { std.sys.Stdio.read_all_bytes(33554432)?.to_str() ?? "" } catch { std.sys.IoError { .. } => fail bad("cannot read stdin") } }
+    else if v.starts_with("@") { let file = v[1..].clone(); body = try { std.sys.Fs.read_text(file)? } catch { _ => fail Fault { code: "no_file", says: "cannot read $file" } } }
+    if (try std.json.Value.parse(body)).ok() is .Some(p) { return p }
+    if kind == "vec" || kind == "list" { if (try std.json.Value.parse("[$body]")).ok() is .Some(p) { return p } }
+    // A bare list of words, such as --allow overlap,floating.
+    if kind == "list" && !body.contains("{") && !body.contains("[") { return list([text(w.trim()) for w in body.split(",")]) }
+    fail bad("--$name is not valid JSON: $body")
+}
+
+/// Draws the scene again each time it or one of its GLB files changes. A broken save is reported and waited out.
+priv fn watch(mut s: Session, args: [str]) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Gpu } fails { Fault } {
+    let t = tool("render")?
+    t.args.push(Arg { name: "times", kind: "number", needed: false, says: "Stop after this many pictures." })
+    let given = with_picture("render", read_args(t, args)?)
+    let times = whole(given, "times", 0)
+    given = merged(given, obj().put("times", .Null).done())
+    let seen: str = ""
+    let done: u64 = 0
+    while true {
+        let now = marks(word(given, "scene"))
+        if now != seen {
+            seen = now
+            let line = try { run(mut s, "render", given)?.data } catch { Fault { code, says, hint } => problem(code, says, hint) }
+            if say("${line.encode()}\n", 0) != 0 { return 1 }
+            done += 1
+            if done == times { return 0 }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200000000 })
+    }
+    0
+}
+/// Changes whenever the scene file or a file it uses does.
+pub fn marks(path: str) -> str needs { std.sys.Fs } {
+    let out = stamp_of(path)
+    let s = try { load(path)? } catch { Fault { .. } => return out }
+    for n in s.nodes { if n.shape is .Model { file, .. } { out.push(" "); out.push(stamp_of(beside(folder(path), file))) } }
+    out
+}
