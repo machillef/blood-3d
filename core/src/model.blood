@@ -33,8 +33,10 @@ pub fn Part.tangent(p: Part, i: u64) -> math.Vec4 {
     for k in 0u32..4 { let b = (w >> (k * 8)) & 255; out[k.to_u64()] = (if b > 127 { b.to_f32() - 256.0 } else { b.to_f32() }) / 127.0 }
     math.Vec4.new(out[0], out[1], out[2], out[3])
 }
-/// Works out the tangents a normal map needs. A corner where a picture meets its mirror image is split in two.
-pub fn Part.lean(mut p: Part) {
+/// Works out the tangents a normal map needs. A corner where a picture meets its mirror image is split in two. False when that takes more than `room` new vertices.
+/// The picture's up is where v gets smaller, so the signs are the ones that glTF exporters write.
+pub fn Part.lean(mut p: Part, room: u64) -> bool {
+    let most = p.count() + room
     let sums: Vec<math.Vec3> = Vec.filled(p.count(), math.Vec3.ZERO)
     let sides: Vec<f32> = Vec.filled(p.count(), 0.0f32)
     let twins: Vec<u32> = Vec.filled(p.count(), 0u32)
@@ -55,6 +57,7 @@ pub fn Part.lean(mut p: Part) {
             let v = p.index[t * 3 + c].to_u64()
             if sides[v] == -side {
                 if twins[v] == 0 {
+                    if p.count() == most { return false }
                     twins[v] = p.count().to_u32()
                     for h in 0..STRIDE { let x = p.verts[v * STRIDE + h]; p.verts.push(x) }
                     sums.push(math.Vec3.ZERO)
@@ -75,6 +78,7 @@ pub fn Part.lean(mut p: Part) {
         let t = sums[v].sub(n.scale(n.dot(sums[v]))).try_normalize() ?? n.cross(if n.x.abs() < 0.7 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
         p.verts[v * STRIDE + 11] = pack_tangent(t, sides[v])
     }
+    true
 }
 
 pub struct Material {

@@ -285,7 +285,7 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, looks: [Material], 
         let made = if mode == 4 { listed } else if listed < 3 { 0 } else { (listed - 2) * 3 }
         corners += made
         vertices += std.num.max(n, if normal_id.is_none() { made } else { 0 })
-        if vertices > VERTEX_LIMIT { fail broken("it has more than $VERTEX_LIMIT vertices") }
+        if vertices > VERTEX_LIMIT { fail crowded() }
         if corners > CORNER_LIMIT { fail broken("it has more than ${CORNER_LIMIT / 3} triangles") }
         let pos = floats(root, bin, pos_id, [3], "positions")?
         let normal: Vec<f32> = if normal_id is .Some(id) { floats(root, bin, id, [3], "normals")? } else { [] }
@@ -333,12 +333,17 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, looks: [Material], 
             if !flat && index_in(a, "TANGENT", what, many)? is .Some(id) {
                 let along = floats(root, bin, id, [4], "tangents")?
                 for v in 0..n { part.verts[v * STRIDE + 11] = pack_tangent(at3([along[v * 4], along[v * 4 + 1], along[v * 4 + 2]], 0).normalize_or_zero(), if along[v * 4 + 3] < 0.0 { -1.0 } else { 1.0 }) }
-            } else { part.lean() }
+            } else {
+                let before = part.count()
+                if !part.lean(VERTEX_LIMIT - vertices) { fail crowded() }
+                vertices += part.count() - before
+            }
         }
         if part.index.len() > 0 { out.parts.push(part) }
     }
     out
 }
+priv fn crowded() -> Fault { broken("it has more than $VERTEX_LIMIT vertices") }
 priv fn at3(v: [f32], i: u64) -> math.Vec3 { math.Vec3.new(v[i * 3], v[i * 3 + 1], v[i * 3 + 2]) }
 priv fn widen(c: [f32]) -> Vec<f32> {
     let out = Vec.with_capacity<f32>(c.len() / 3 * 4)

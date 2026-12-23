@@ -74,7 +74,7 @@ static uint32_t look_of(const uint32_t *slots) {
   return look_count++;
 }
 
-typedef struct { const char *vs, *fs; WGPUTextureFormat color, depth; uint32_t samples; int mesh, add, no_write; WGPUPipelineLayout layout; } Pipe;
+typedef struct { const char *vs, *fs; WGPUTextureFormat color, depth; uint32_t samples; int mesh, add, no_write, far_is_zero; WGPUPipelineLayout layout; } Pipe;
 static WGPURenderPipeline pipeline(WGPUShaderModule module, Pipe p) {
   static const WGPUVertexAttribute attrs[] = {
       {.format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0}, {.format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1},
@@ -85,7 +85,7 @@ static WGPURenderPipeline pipeline(WGPUShaderModule module, Pipe p) {
   WGPUBlendState blend = {.color = {WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One}, .alpha = {WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One}};
   WGPUColorTargetState ct = {.format = p.color, .writeMask = WGPUColorWriteMask_All, .blend = p.add ? &blend : NULL};
   WGPUFragmentState fs = {.module = module, .entryPoint = STR(p.fs), .targetCount = p.color ? 1 : 0, .targets = &ct};
-  WGPUDepthStencilState ds = {.format = p.depth, .depthWriteEnabled = p.no_write ? WGPUOptionalBool_False : WGPUOptionalBool_True, .depthCompare = p.no_write ? WGPUCompareFunction_Always : WGPUCompareFunction_Less};
+  WGPUDepthStencilState ds = {.format = p.depth, .depthWriteEnabled = p.no_write ? WGPUOptionalBool_False : WGPUOptionalBool_True, .depthCompare = p.no_write ? WGPUCompareFunction_Always : p.far_is_zero ? WGPUCompareFunction_Greater : WGPUCompareFunction_Less};
   return wgpuDeviceCreateRenderPipeline(device, &(WGPURenderPipelineDescriptor){.layout = p.layout, .vertex = {.module = module, .entryPoint = STR(p.vs), .bufferCount = p.mesh, .buffers = &layout}, .primitive = {.topology = WGPUPrimitiveTopology_TriangleList}, .multisample = {.count = p.samples, .mask = ~0u}, .depthStencil = p.depth ? &ds : NULL, .fragment = &fs});
 }
 
@@ -148,7 +148,7 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
     if (error[0]) return 0;
     shadow_pipes[0] = pipeline(m, (Pipe){"sun_vs", "shadow_fs", 0, DEPTH, 1, 1, .layout = lights});
     shadow_pipes[1] = pipeline(m, (Pipe){"sky_vs", "shadow_fs", 0, DEPTH, 1, 1, .layout = lights});
-    lamp_pipe = pipeline(m, (Pipe){"lamp_vs", "lamp_fs", 0, DEPTH, 1, 1, .layout = lights});
+    lamp_pipe = pipeline(m, (Pipe){"lamp_vs", "lamp_fs", 0, DEPTH, 1, 1, .far_is_zero = 1, .layout = lights});
     part_pipe = pipeline(m, (Pipe){"part_vs", "part_fs", HDR, DEPTH, 4, 1, .layout = scene});
     floor_pipe = pipeline(m, (Pipe){"floor_vs", "floor_fs", HDR, DEPTH, 4, .layout = scene});
     sky_pipe = pipeline(m, (Pipe){"screen_vs", "sky_fs", HDR, DEPTH, 4, .no_write = 1, .layout = scene});
@@ -253,9 +253,9 @@ uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, const float *p, size_
   return !error[0];
 }
 
-static WGPURenderPassEncoder pass(WGPUCommandEncoder enc, WGPUTextureView to, WGPUTextureView resolve, WGPUTextureView z, int keep) {
+static WGPURenderPassEncoder pass(WGPUCommandEncoder enc, WGPUTextureView to, WGPUTextureView resolve, WGPUTextureView z, float far, int keep) {
   WGPURenderPassColorAttachment ca = {.view = to, .resolveTarget = resolve, .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED, .loadOp = keep ? WGPULoadOp_Load : WGPULoadOp_Clear, .storeOp = resolve ? WGPUStoreOp_Discard : WGPUStoreOp_Store};
-  WGPURenderPassDepthStencilAttachment da = {.view = z, .depthLoadOp = WGPULoadOp_Clear, .depthStoreOp = to ? WGPUStoreOp_Discard : WGPUStoreOp_Store, .depthClearValue = 1};
+  WGPURenderPassDepthStencilAttachment da = {.view = z, .depthLoadOp = WGPULoadOp_Clear, .depthStoreOp = to ? WGPUStoreOp_Discard : WGPUStoreOp_Store, .depthClearValue = far};
   return wgpuCommandEncoderBeginRenderPass(enc, &(WGPURenderPassDescriptor){.colorAttachmentCount = to ? 1 : 0, .colorAttachments = &ca, .depthStencilAttachment = z ? &da : NULL});
 }
 static void end(WGPURenderPassEncoder p) { wgpuRenderPassEncoderEnd(p), wgpuRenderPassEncoderRelease(p); }
@@ -290,7 +290,7 @@ uint32_t b3d_shade(const float *g, size_t n, const uint32_t *casts, size_t nc) {
   wgpuQueueWriteBuffer(queue, globals, 0, g, GLOBALS);
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, NULL);
   for (int i = 0; i < 2; i++) {
-    WGPURenderPassEncoder p = pass(enc, NULL, NULL, maps[i], 0);
+    WGPURenderPassEncoder p = pass(enc, NULL, NULL, maps[i], 1, 0);
     draw_parts(p, shadow_pipes[i], light_group, NULL, draw_count, 0);
     end(p);
   }
@@ -298,16 +298,16 @@ uint32_t b3d_shade(const float *g, size_t n, const uint32_t *casts, size_t nc) {
     // A side that is clear and stays clear needs no work.
     if (!casts[i + 1] && lamp_empty[casts[i]]) continue;
     lamp_empty[casts[i]] = !casts[i + 1];
-    WGPURenderPassEncoder p = pass(enc, NULL, NULL, lamp_sides[casts[i]], 0);
+    WGPURenderPassEncoder p = pass(enc, NULL, NULL, lamp_sides[casts[i]], 0, 0);
     draw_parts(p, lamp_pipe, light_group, casts + i + 2, casts[i + 1], casts[i]);
     end(p);
   }
-  WGPURenderPassEncoder p = pass(enc, color, hdr, depth, 0);
+  WGPURenderPassEncoder p = pass(enc, color, hdr, depth, 1, 0);
   draw_screen(p, sky_pipe, plain_group, 3);
   draw_parts(p, part_pipe, scene_group, NULL, draw_count, 0);
   draw_screen(p, floor_pipe, plain_group, 6);
   end(p);
-  p = pass(enc, sum, NULL, NULL, passes > 0);
+  p = pass(enc, sum, NULL, NULL, 1, passes > 0);
   draw_screen(p, add_pipe, hdr_group, 3);
   end(p);
   send(enc);
@@ -333,7 +333,7 @@ uint32_t b3d_finish(uint8_t *out, size_t n) {
     return fail("the picture has another size than its buffer");
   WGPUTextureView v = wgpuTextureCreateView(to, NULL);
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, NULL);
-  WGPURenderPassEncoder p = pass(enc, v, NULL, NULL, 0);
+  WGPURenderPassEncoder p = pass(enc, v, NULL, NULL, 1, 0);
   draw_screen(p, finish_pipe, sum_group, 3);
   end(p);
   wgpuTextureViewRelease(v);

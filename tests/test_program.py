@@ -74,10 +74,10 @@ def png(w, h, pixel):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def board(path, images=(), **material):
+def board(path, images=(), tangent=None, **material):
     """A GLB with one upright board of 2 x 2 metres that faces +z, with one picture over all of it."""
     corners = [(-1, 0), (1, 0), (1, 2), (-1, 2)]
-    parts = [struct.pack("<12f", *[v for x, y in corners for v in (x, y, 0)]), struct.pack("<12f", *[0, 0, 1] * 4), struct.pack("<8f", 0, 1, 1, 1, 1, 0, 0, 0), struct.pack("<6I", 0, 1, 2, 0, 2, 3), *images]
+    parts = [struct.pack("<12f", *[v for x, y in corners for v in (x, y, 0)]), struct.pack("<12f", *[0, 0, 1] * 4), struct.pack("<8f", 0, 1, 1, 1, 1, 0, 0, 0), struct.pack("<6I", 0, 1, 2, 0, 2, 3), *images, struct.pack("<16f", *(tangent or (1, 0, 0, 1)) * 4)]
     views, blob = [], b""
     for p in parts:
         views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(p)})
@@ -85,9 +85,9 @@ def board(path, images=(), **material):
     form = lambda i, kind, n, component=5126: {"bufferView": i, "componentType": component, "count": n, "type": kind}
     doc = {
         "asset": {"version": "2.0"}, "buffers": [{"byteLength": len(blob)}], "bufferViews": views, "nodes": [{"mesh": 0}], "materials": [material],
-        "accessors": [form(0, "VEC3", 4), form(1, "VEC3", 4), form(2, "VEC2", 4), form(3, "SCALAR", 6, 5125)],
+        "accessors": [form(0, "VEC3", 4), form(1, "VEC3", 4), form(2, "VEC2", 4), form(3, "SCALAR", 6, 5125), form(4 + len(images), "VEC4", 4)],
         "images": [{"bufferView": 4 + i, "mimeType": "image/png"} for i in range(len(images))], "textures": [{"source": i} for i in range(len(images))],
-        "meshes": [{"primitives": [{"material": 0, "indices": 3, "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2}}]}],
+        "meshes": [{"primitives": [{"material": 0, "indices": 3, "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, **({"TANGENT": 4} if tangent else {})}}]}],
     }
     text = json.dumps(doc).encode()
     text += b" " * (-len(text) % 4)
@@ -161,6 +161,7 @@ class Pictures(Program):
             # Leans to the right by 45 degrees, or up.
             "right": ([half((128, 128, 255), (218, 128, 218))], {"pbrMetallicRoughness": plain, "normalTexture": {"index": 0}}),
             "up": ([half((128, 128, 255), (128, 218, 218))], {"pbrMetallicRoughness": plain, "normalTexture": {"index": 0}}),
+            "down": ([half((128, 128, 255), (128, 38, 218))], {"pbrMetallicRoughness": plain, "normalTexture": {"index": 0}}),
             "less": ([half((128, 128, 255), (218, 128, 218))], {"pbrMetallicRoughness": plain, "normalTexture": {"index": 0, "scale": 0.3}}),
             "metal": ([half((0, 255, 0), (0, 60, 255))], {"pbrMetallicRoughness": {**plain, "metallicFactor": 1, "metallicRoughnessTexture": {"index": 0}}}),
             "glow": ([half((0, 0, 0), (0, 255, 0))], {"pbrMetallicRoughness": plain, "emissiveTexture": {"index": 0}, "emissiveFactor": [1, 1, 1]}),
@@ -180,6 +181,11 @@ class Pictures(Program):
         self.assertGreater(light["right"], light["less"] + 15, got)
         self.assertGreater(light["less"], light["none"] + 10, got)
         self.assertGreater(light["up"], light["none"] + 10, got)
+        self.assertLess(light["down"], light["none"] - 10, got)
+        # The tangents Blender writes for this board, and the ones made without them, give the same picture.
+        for name in "right", "up", "down":
+            board(self.dir / "b.glb", looks[name][0], (1, 0, 0, 1), **looks[name][1])
+            self.assertEqual(self.draw("given.png").read_bytes(), (self.dir / f"{name}.png").read_bytes(), name)
         self.assertGreater(max(abs(a - b) for a, b in zip(got["metal"][1], plain)), 20, got)
         self.assertTrue(got["glow"][1][1] > plain[1] + 60 and got["glow"][1][0] <= plain[0] + 40, got)
 
@@ -200,6 +206,12 @@ class Pictures(Program):
         self.assertGreater(spot(), lit - 4, "what glows blocks no lamp")
         cli("update", self.scene, "--id", "post", "--material", "null", "--position", "0,0,2")
         self.assertGreater(spot(), lit - 4, "nothing behind the lamp blocks it")
+        # A post a hand's width from the lamp, which may reach far.
+        cli("update", self.scene, "--id", "post", "--position", "0,0,1.4")
+        for far in 9, 100, 100000:
+            cli("light", self.scene, "--id", "lamp", "--range", far)
+            self.assertLess(spot(), 4, f"range {far}")
+        cli("light", self.scene, "--id", "lamp", "--range", 9)
         cli("update", self.scene, "--id", "post", "--position", "0,0,0.5")
         cli("light", self.scene, "--id", "lamp", "--size", 1.5)
         self.assertTrue(4 < spot() < lit - 20, "a large bulb makes a soft shadow")

@@ -88,7 +88,8 @@ fn place(v: Vertex, part: u32) -> Point {
   return out;
 }
 // One side of the shadow cube of a lamp. The instance holds the side and the part.
-fn lamp_near(far: f32) -> f32 { return far * .002; }
+// Depth is LAMP_NEAR over the distance: 1 close to the lamp and 0 far away, which stays exact at any distance.
+const LAMP_NEAR = .001;
 @vertex fn lamp_vs(v: Vertex, @builtin(instance_index) both: u32) -> Point {
   var out = place(v, both & 0xfffffu);
   let side = both >> 20u;
@@ -103,8 +104,7 @@ fn lamp_near(far: f32) -> f32 { return far * .002; }
     case 5u: { p = vec3f(-q.x, q.y, -q.z); }
     default: {}
   }
-  let near = lamp_near(lamp.w);
-  out.clip = vec4f(p.xy, (p.z - near) * lamp.w / (lamp.w - near), p.z);
+  out.clip = vec4f(p.xy, LAMP_NEAR, p.z);
   return out;
 }
 
@@ -152,15 +152,14 @@ fn lamp_at(i: u32, lamp: vec4f, at: vec3f, flat: vec3f) -> f32 {
   let texel = 2. * far / f32(textureDimensions(lamp_maps).x);
   let q = at + flat * texel * (1. + 1.5 * min(sqrt(1. - nl * nl) / nl, 3.)) - lamp.xyz;
   let m = max(abs(q.x), max(abs(q.y), abs(q.z)));
-  let near = lamp_near(lamp.w);
-  let depth = (m - near) * lamp.w / ((lamp.w - near) * m);
   let side = normalize(cross(q, select(vec3f(0, 1, 0), vec3f(1, 0, 0), abs(q.y) > .9 * length(q)))) * texel * .75;
   let up = normalize(cross(q, side)) * texel * .75;
   var sum = 0.;
   for (var k = 0; k < 4; k++) {
-    sum += textureSampleCompareLevel(lamp_maps, near_enough, q + side * (f32(k & 1) * 2. - 1.) + up * (f32(k >> 1) * 2. - 1.), i, depth);
+    sum += textureSampleCompareLevel(lamp_maps, near_enough, q + side * (f32(k & 1) * 2. - 1.) + up * (f32(k >> 1) * 2. - 1.), i, LAMP_NEAR / m);
   }
-  return sum * .25;
+  // The sampler asks for the smaller depth, which here is the farther one.
+  return 1. - sum * .25;
 }
 
 fn shine(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f) -> vec3f {
