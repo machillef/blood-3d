@@ -148,8 +148,16 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
   return error[0] ? 0 : n;
 }
 
-uint32_t b3d_geometry(const uint32_t *v, size_t nv, const uint32_t *i, size_t ni) {
+void b3d_forget(void) {
   if (verts) wgpuBufferRelease(verts), wgpuBufferRelease(indices);
+  verts = indices = NULL;
+  for (int i = 1; i < SLOTS; i++) {
+    if (tiles[i]) wgpuTextureRelease(tiles[i]);
+    if (tile_groups[i]) wgpuBindGroupRelease(tile_groups[i]);
+    tiles[i] = NULL, tile_groups[i] = NULL;
+  }
+}
+uint32_t b3d_geometry(const uint32_t *v, size_t nv, const uint32_t *i, size_t ni) {
   verts = buffer(nv * 4, WGPUBufferUsage_Vertex);
   indices = buffer(ni * 4, WGPUBufferUsage_Index);
   wgpuQueueWriteBuffer(queue, verts, 0, v, nv * 4);
@@ -159,7 +167,6 @@ uint32_t b3d_geometry(const uint32_t *v, size_t nv, const uint32_t *i, size_t ni
 
 uint32_t b3d_texture(uint32_t slot, uint32_t w, uint32_t h, uint32_t levels, const uint8_t *px, size_t n) {
   if (slot >= SLOTS) return fail("too many textures");
-  if (tiles[slot]) wgpuTextureRelease(tiles[slot]), wgpuBindGroupRelease(tile_groups[slot]);
   tiles[slot] = texture(w, h, WGPUTextureFormat_RGBA8UnormSrgb, 1, levels, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
   for (uint32_t l = 0; l < levels; l++) {
     size_t size = (size_t)w * h * 4;

@@ -65,15 +65,13 @@ pub fn write_glb(s: Scene, lib: Library, posed: Posed) -> Vec<u8> fails { Fault 
                 let v = if skin { spot(d, p, posed.joints, i) } else { p.point(i) }
                 range = math.Aabb.new(range.min.min(v), range.max.max(v))
                 for x in [v.x, v.y, v.z] { at.push_u32_le(x.to_bits()) }
-                for h in 3u64..6 { normal.push_u32_le(p.verts[i * STRIDE + h]) }
+                if skin { let n = facing(d, p, posed.joints, i); for x in [n.x, n.y, n.z] { normal.push_u32_le(x.to_bits()) } } else { for h in 3u64..6 { normal.push_u32_le(p.verts[i * STRIDE + h]) } }
                 for h in 6u64..8 { uv.push_u32_le(p.verts[i * STRIDE + h]) }
                 for h in 0u32..4 { let c = ((p.verts[i * STRIDE + 8] >> (h * 8)) & 255).to_f32() / 255.0; color.push_u32_le((c * c).to_bits()) }
             }
             for x in p.index { index.push_u32_le(x) }
-            let a = obj().put("POSITION", count(w.numbers(at, p.count(), 5126, "VEC3", .Some(range))))
-            // The normals of a bent skin would be wrong, so the reader works them out.
-            if !skin { a = (move a).put("NORMAL", count(w.numbers(normal, p.count(), 5126, "VEC3", .None))) }
-            a = (move a).put("TEXCOORD_0", count(w.numbers(uv, p.count(), 5126, "VEC2", .None)))
+            let a = obj().put("POSITION", count(w.numbers(at, p.count(), 5126, "VEC3", .Some(range)))).put("NORMAL", count(w.numbers(normal, p.count(), 5126, "VEC3", .None)))
+                .put("TEXCOORD_0", count(w.numbers(uv, p.count(), 5126, "VEC2", .None)))
             if (for i in 0..p.count() { if p.verts[i * STRIDE + 8] != WHITE { break true } } else { false }) { a = (move a).put("COLOR_0", count(w.numbers(color, p.count(), 5126, "VEC4", .None))) }
             meshes.push(obj().put("name", text(m.meshes[d.mesh].name)).put("primitives", list([obj().put("attributes", (move a).done()).put("indices", count(w.numbers(index, p.index.len(), 5125, "SCALAR", .None))).put("material", count(shared.lookup(look) ?? 0)).done()])).done())
             shared.insert(form.clone(), meshes.len() - 1)

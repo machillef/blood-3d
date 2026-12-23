@@ -4,6 +4,7 @@
 
 B3D names another binary. Tests that need a graphics card, Xvfb or Blender say so when they skip.
 """
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 import zlib
@@ -64,6 +66,16 @@ def pixels(path):
     return rows
 
 
+def screen(display):
+    """Tells whether a pixel of an X11 screen is anything but black."""
+    x = ctypes.CDLL("libX11.so.6")
+    p, n, i = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int
+    for name, out, takes in [("XOpenDisplay", p, [ctypes.c_char_p]), ("XDefaultRootWindow", n, [p]), ("XGetImage", p, [p, n, i, i, i, i, n, i]), ("XGetPixel", n, [p, i, i])]:
+        getattr(x, name).restype, getattr(x, name).argtypes = out, takes
+    d = x.XOpenDisplay(display.encode())
+    return lambda a, b: x.XGetPixel(x.XGetImage(d, x.XDefaultRootWindow(d), a, b, 1, 1, 0xFFFFFFFF, 2), 0, 0) & 0xFFFFFF != 0
+
+
 class Program(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp())
@@ -111,6 +123,27 @@ class Pictures(Program):
         self.assertGreater(max(pixels(self.draw())[90][80]), 60)
         cli("update", self.scene, "--id", "ball", "--material", '{"opacity":0.3,"glow":null}')
         self.assertLess(pixels(self.draw())[48][80][1], 150)
+
+    def test_one_session_draws_scene_after_scene_like_new_ones(self):
+        shutil.copy(ART / "plinth.glb", self.dir)
+        self.start(BALL, LOOK)
+        rich = self.dir / "rich.json"
+        cli("open", rich, "--new")
+        cli("edit", rich, "--changes", "-", input=json.dumps([{"do": "add", "id": "p", "shape": {"kind": "model", "file": "plinth.glb"}}, {"do": "camera", "fit": "p"}]))
+        size = {"width": 96, "height": 64, "passes": 4}
+        order = [rich, self.scene, rich]
+        mcp([("render", {"scene": str(s), "out": str(self.dir / f"m{i}.png"), **size}) for i, s in enumerate(order)])
+        for i, s in enumerate(order):
+            cli("render", s, "--out", self.dir / "alone.png", *[x for k, v in size.items() for x in (f"--{k}", v)])
+            self.assertEqual((self.dir / f"m{i}.png").read_bytes(), (self.dir / "alone.png").read_bytes(), i)
+
+    def test_a_falling_body_is_shown_at_the_tick_asked_for(self):
+        self.start({**BALL, "position": [0, 5, 0], "body": {"velocity": [1, 0, 0]}}, LOOK)
+        cli("step", self.scene, "--ticks", 10)
+        look = ("render", self.scene, "--out", self.dir / "t.png", "--width", 32, "--height", 32, "--passes", 1, "--tick")
+        ahead = cli(*look, 40)
+        self.assertIn("saved tick 10", cli(*look, 9, ok=False)["error"]["says"])
+        self.assertEqual(cli("step", self.scene, "--ticks", 30)["hash"], ahead["hash"])
 
     def test_a_skin_moves_and_a_sheet_shows_all_sides(self):
         shutil.copy(ART / "flag.glb", self.dir)
@@ -202,6 +235,55 @@ class Live(Program):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(json.loads(r.stdout.splitlines()[-1])["frames"], 20)
         self.assertEqual(before, self.scene.read_bytes(), "the window never writes")
+
+    @unittest.skipUnless(shutil.which("Xvfb") and shutil.which("xdotool"), "needs Xvfb and xdotool")
+    def test_a_paused_window_follows_its_size_and_the_saved_lens(self):
+        self.start(BALL, LOOK)
+        server = subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0", "800x600x24", "-nolisten", "tcp"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        self.addCleanup(server.stdout.close)
+        self.addCleanup(server.wait)
+        self.addCleanup(server.kill)
+        env = {**os.environ, "DISPLAY": ":" + server.stdout.readline().strip()}
+        do = lambda *words: subprocess.run(["xdotool", *map(str, words)], env=env, check=True, timeout=10)
+        p = subprocess.Popen([PROGRAM, "view", self.scene], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, env=env)
+        self.addCleanup(p.stdout.close)
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        # Reading a line must not wait forever.
+        limit = threading.Timer(80, p.kill)
+        limit.start()
+        self.addCleanup(limit.cancel)
+        self.assertIn("Drag to turn", p.stdout.readline())
+
+        def rest():
+            """Waits until the window only sleeps, which means that its picture is finished."""
+            used = lambda: sum(map(int, Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[1].split()[11:13]))
+            before = -100
+            while (now := used()) - before > 5:
+                before = now
+                time.sleep(0.5)
+
+        size = lambda w, h: do("search", "--sync", "--name", "blood-3d", "windowsize", w, h)
+        lit = screen(env["DISPLAY"])
+        size(120, 90)
+        # The window handles one key in each picture, so give it time between them.
+        for words in [("mousemove", 60, 45, "mousedown", 1, "mousemove", 90, 45, "mouseup", 1), ("key", "c"), ("key", "space")]:
+            do(*words)
+            time.sleep(0.5)
+        turned = json.loads(p.stdout.readline())
+        self.assertLess(turned["eye"][0], -0.5)
+        rest()
+        size(300, 200)
+        end = time.monotonic() + 15
+        while not lit(280, 180) and time.monotonic() < end:
+            time.sleep(0.05)
+        self.assertTrue(lit(280, 180), "the new corner of the window is drawn")
+        cli("camera", self.scene, "--fov", 60)
+        time.sleep(1)
+        do("key", "c")
+        self.assertEqual(json.loads(p.stdout.readline()), {**turned, "fov": 60}, "the lens changes, the view stays")
+        do("key", "Escape")
+        self.assertEqual(p.wait(10), 0)
 
     def test_without_a_display_the_window_says_so(self):
         self.start(BALL)

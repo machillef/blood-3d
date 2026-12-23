@@ -284,7 +284,12 @@ priv fn picture(mut s: Session, move scene: Scene, cast: Cast, name: str, args: 
     let passes = sized(args, "passes", 64, 1, 1024)?
     if !at(args, "tick").is_null() {
         let to = sized(args, "tick", 0, 0, 100000000)?.to_u64()
-        if to > scene.tick && to - scene.tick <= 100000 { advance(mut scene, s.lib, cast, to - scene.tick) } else { scene.tick = to }
+        let falls = for n in scene.nodes { if n.body.is_some() { break true } } else { false }
+        if falls && (to < scene.tick || to - scene.tick > 100000) {
+            fail Fault { code: "bad_argument", says: "tick $to cannot be shown, since falling bodies are only known from the saved tick ${scene.tick} on", hint: "Ask for a tick from ${scene.tick} to ${scene.tick + 100000}, or step and save the scene first." }
+        }
+        // Everything else depends on nothing but the tick.
+        if falls { advance(mut scene, s.lib, cast, to - scene.tick) } else { scene.tick = to }
     }
     let views = if sheet { sized(args, "views", 4, 1, 16)? } else { 1 }
     let columns = std.num.min(views, if sheet { sized(args, "columns", if views <= 4 { 2 } else { 4 }, 1, 16)? } else { 1 })

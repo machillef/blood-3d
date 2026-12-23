@@ -83,17 +83,27 @@ priv fn stands(a: Solid, b: Solid) -> bool {
     false
 }
 
-priv fn finite(v: math.Vec3) -> bool { v.is_finite() }
+/// One finding for each number that is not finite. The reader already refuses or limits the numbers not named here.
+priv fn numbers(mut out: Vec<Finding>, item: str, all: [(str, f32)]) {
+    for (name, x) in all { if !(x - x == 0.0) { out.push(Finding { level: "error", code: "bad_number", item: item.clone(), says: "its $name is not a finite number" }) } }
+}
+/// 0 when all three are finite. Anything else spoils the sum.
+priv fn flaw(v: math.Vec3) -> f32 { (v.x - v.x) + (v.y - v.y) + (v.z - v.z) }
 
 pub fn check(s: Scene, lib: Library, cast: Cast, wide: f32) -> Vec<Finding> {
     let out: Vec<Finding> = []
     for n in s.nodes {
-        let bad = if !finite(n.position) { "position" } else if !finite(n.rotation) { "rotation" } else if !finite(n.scale) { "scale" } else { "" }
-        if bad != "" { out.push(Finding { level: "error", code: "bad_number", item: n.id.clone(), says: "its $bad is not a finite number" }) }
-        else if n.scale.x.abs().min(n.scale.y.abs()).min(n.scale.z.abs()) < 1.0e-6 { out.push(Finding { level: "error", code: "flat_scale", item: n.id.clone(), says: "a scale of 0 makes it vanish. Use hidden instead" }) }
+        numbers(mut out, n.id, [("position", flaw(n.position)), ("rotation", flaw(n.rotation)), ("scale", flaw(n.scale)), ("material strength", n.paint.strength)])
+        if n.shape is .Model { speed, .. } { numbers(mut out, n.id, [("clip speed", speed)]) }
+        if n.body is .Some(b) { numbers(mut out, n.id, [("body velocity", flaw(b.velocity)), ("body gravity", b.gravity)]) }
+        for m in n.motion { numbers(mut out, n.id, [("motion amount", m.amount), ("motion phase", m.phase)]) }
+        if n.scale.x.abs().min(n.scale.y.abs()).min(n.scale.z.abs()) < 1.0e-6 { out.push(Finding { level: "error", code: "flat_scale", item: n.id.clone(), says: "a scale of 0 makes it vanish. Use hidden instead" }) }
     }
-    for l in s.lamps { if !finite(l.position) { out.push(Finding { level: "error", code: "bad_number", item: l.id.clone(), says: "its position is not a finite number" }) } }
-    if !finite(s.camera.eye) || !finite(s.camera.target) { out.push(Finding { level: "error", code: "bad_number", item: "camera", says: "its eye or target is not a finite number" }) }
+    for l in s.lamps { numbers(mut out, l.id, [("position", flaw(l.position)), ("intensity", l.intensity)]) }
+    numbers(mut out, "camera", [("eye", flaw(s.camera.eye)), ("target", flaw(s.camera.target))])
+    numbers(mut out, "sun", [("azimuth", s.sun.azimuth), ("intensity", s.sun.intensity)])
+    numbers(mut out, "environment", [("ambient", s.air.ambient), ("fog", s.air.fog.y)])
+    numbers(mut out, "floor", [("height", s.floor.height)])
     for t in cast.troubles { out.push(Finding { level: "error", code: t.fault.code.clone(), item: t.node.clone(), says: t.fault.says.clone() }) }
     for i in 0..s.nodes.len() {
         if s.nodes[i].shape is .Model { clip, .. } && clip != "" && cast.models[i] is .Some(k) {

@@ -147,20 +147,31 @@ pub fn some(b: math.Aabb) -> bool { b.max.x >= b.min.x }
 pub fn join(a: math.Aabb, b: math.Aabb) -> math.Aabb { math.Aabb.new(a.min.min(b.min), a.max.max(b.max)) }
 pub fn size(b: math.Aabb) -> math.Vec3 { b.max.sub(b.min) }
 
-/// A vertex of a drawn part, in the scene.
-pub fn spot(d: Draw, p: Part, joints: [math.Transform], i: u64) -> math.Vec3 {
-    let at = p.point(i)
-    let .Some(base) = d.joints else { return d.world.transform_point3(at) }
+/// What moves a vertex of a drawn part into the scene.
+priv fn carrier(d: Draw, p: Part, joints: [math.Transform], i: u64) -> math.Transform {
+    let .Some(base) = d.joints else { return d.world }
     let (j, w) = (p.verts[i * STRIDE + 9], p.verts[i * STRIDE + 10])
-    let sum = math.Vec3.ZERO
+    let sum = math.Transform.from_cols(math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.ZERO)
     let total: f32 = 0.0
     for h in 0u32..4 {
         let part = ((w >> (h * 8)) & 255).to_f32()
         if part == 0.0 { continue }
-        sum = sum.add(joints[base + ((j >> (h * 8)) & 255).to_u64()].transform_point3(at).scale(part))
+        let t = joints[base + ((j >> (h * 8)) & 255).to_u64()]
+        sum = math.Transform.from_cols(sum.x_axis.add(t.x_axis.scale(part)), sum.y_axis.add(t.y_axis.scale(part)), sum.z_axis.add(t.z_axis.scale(part)), sum.translation.add(t.translation.scale(part)))
         total += part
     }
-    if total > 0.0 { sum.scale(1.0 / total) } else { d.world.transform_point3(at) }
+    if total == 0.0 { return d.world }
+    let by = 1.0 / total
+    math.Transform.from_cols(sum.x_axis.scale(by), sum.y_axis.scale(by), sum.z_axis.scale(by), sum.translation.scale(by))
+}
+/// A vertex of a drawn part, in the scene.
+pub fn spot(d: Draw, p: Part, joints: [math.Transform], i: u64) -> math.Vec3 { carrier(d, p, joints, i).transform_point3(p.point(i)) }
+/// Its normal, turned with the cofactors of the matrix like in the shader.
+pub fn facing(d: Draw, p: Part, joints: [math.Transform], i: u64) -> math.Vec3 {
+    let (t, o) = (carrier(d, p, joints, i), i * STRIDE + 3)
+    let (x, y, z) = (t.y_axis.cross(t.z_axis), t.z_axis.cross(t.x_axis), t.x_axis.cross(t.y_axis))
+    let n = x.scale(std.f32.from_bits(p.verts[o])).add(y.scale(std.f32.from_bits(p.verts[o + 1]))).add(z.scale(std.f32.from_bits(p.verts[o + 2])))
+    (if t.x_axis.dot(x) < 0.0 { n.scale(-1.0) } else { n }).normalize_or_zero()
 }
 /// The exact box around every drawn part, in the order of `draws`.
 pub fn boxes(posed: Posed, lib: Library) -> Vec<math.Aabb> {

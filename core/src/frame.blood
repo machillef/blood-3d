@@ -6,6 +6,8 @@ pub service Gpu {
     /// Starts the graphics card if needed, and returns its name.
     fn open(shader: str) -> str fails { Fault }
     fn geometry(verts: [u32], index: [u32]) fails { Fault }
+    /// Lets go of the geometry and of every texture but slot 0.
+    fn forget() fails { Fault }
     /// Textures arrive with all their smaller versions, one after the other. Slot 0 is plain white.
     fn texture(slot: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault }
     /// Starts a picture. A part is 24 numbers, a joint 12, and a draw is (first index, count, first vertex, texture).
@@ -18,6 +20,7 @@ pub service Gpu {
 pub layer NoGpu: Gpu {
     fn open(shader: str) -> str fails { Fault } { let _ = shader; fail Fault { code: "no_gpu", says: "this build has no renderer" } }
     fn geometry(verts: [u32], index: [u32]) fails { Fault } { let _ = (verts.len(), index.len()) }
+    fn forget() fails { Fault } {}
     fn texture(slot: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault } { let _ = (slot, w, h, levels, pixels.len()) }
     fn begin(w: u32, h: u32, parts: [f32], joints: [f32], draws: [u32]) fails { Fault } { let _ = (w, h, parts.len(), joints.len(), draws.len()) }
     fn shade(globals: [f32]) fails { Fault } { let _ = globals.len() }
@@ -38,6 +41,7 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed) needs { Gpu } fails
     for i in 0..used.len() { if used[i] { key.push(" $i") } }
     if key == u.key { return }
     u.key = ""
+    Gpu.forget()?
     u.first.clear(); u.slots.clear(); u.starts.clear(); u.images.clear()
     let verts: Vec<u32> = []
     let index: Vec<u32> = []

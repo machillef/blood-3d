@@ -3,6 +3,7 @@ namespace b3d
 
 const FILE_LIMIT: u64 = 536870912
 const VERTEX_LIMIT: u64 = 4000000
+const CORNER_LIMIT: u64 = 24000000
 
 priv fn broken(says: str) -> Fault { Fault { code: "bad_glb", says: says.clone(), hint: "Export the file again as glTF Binary (.glb), without compression and with its images inside." } }
 
@@ -159,11 +160,9 @@ priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
     }
     // Used by parts that name no material.
     m.materials.push(Material { name: "default", roughness: 0.8 })
-    let total: u64 = 0
+    let (vertices, corners) = (0u64, 0u64)
     for i in 0..size_of(root, "meshes") {
-        let one = read_mesh(root, bin, i, mut m.warnings)?
-        for p in one.parts { total += p.count() }
-        if total > VERTEX_LIMIT { fail broken("it has more than $VERTEX_LIMIT vertices") }
+        let one = read_mesh(root, bin, i, mut vertices, mut corners, mut m.warnings)?
         m.meshes.push(one)
     }
     let order = read_bones(root, mut m)?
@@ -246,7 +245,11 @@ priv fn pack4(v: [f32], i: u64, by: f32) -> u32 {
     out
 }
 
-priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut warnings: Vec<str>) -> Mesh fails { Fault } {
+/// How many values an accessor claims to have.
+priv fn count_of(root: std.json.DocNode, id: u64) -> u64 fails { Fault } { natural(element(member(root, "accessors")?, id)?, "count", "accessor $id", .None)? }
+
+/// `vertices` and `corners` count what the whole file has made so far.
+priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut vertices: u64, mut corners: u64, mut warnings: Vec<str>) -> Mesh fails { Fault } {
     let v = element(member(root, "meshes")?, i)?
     let out = Mesh { name: label(v, "mesh $i"), parts: [] }
     let .Some(all) = v.get("primitives") else { fail broken("mesh $i has no primitives") }
@@ -260,10 +263,19 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut warnings: Vec<s
         let .Some(a) = p.get("attributes") else { fail broken("$what has no attributes") }
         let many = size_of(root, "accessors")
         let .Some(pos_id) = index_in(a, "POSITION", what, many)? else { fail broken("$what has no positions") }
-        let pos = floats(root, bin, pos_id, [3], "positions")?
-        let n = pos.len() / 3
-        if n > VERTEX_LIMIT { fail broken("$what has too many vertices") }
+        let n = count_of(root, pos_id)?
+        for key in ["NORMAL", "TEXCOORD_0", "COLOR_0", "JOINTS_0", "WEIGHTS_0"] {
+            if index_in(a, key, what, many)? is .Some(id) && count_of(root, id)? != n { fail broken("$what: its attributes have different lengths") }
+        }
         let normal_id = index_in(a, "NORMAL", what, many)?
+        // Check what this part will become before reading it, since a small file can repeat a few corners without end.
+        let listed = if index_in(p, "indices", what, many)? is .Some(id) { count_of(root, id)? } else { n }
+        let made = if mode == 4 { listed } else if listed < 3 { 0 } else { (listed - 2) * 3 }
+        corners += made
+        vertices += std.num.max(n, if normal_id.is_none() { made } else { 0 })
+        if vertices > VERTEX_LIMIT { fail broken("it has more than $VERTEX_LIMIT vertices") }
+        if corners > CORNER_LIMIT { fail broken("it has more than ${CORNER_LIMIT / 3} triangles") }
+        let pos = floats(root, bin, pos_id, [3], "positions")?
         let normal: Vec<f32> = if normal_id is .Some(id) { floats(root, bin, id, [3], "normals")? } else { [] }
         let uv: Vec<f32> = if index_in(a, "TEXCOORD_0", what, many)? is .Some(id) { floats(root, bin, id, [2], "uvs")? } else { [] }
         let color: Vec<f32> = []
@@ -273,9 +285,6 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut warnings: Vec<s
         }
         let joints: Vec<u32> = if index_in(a, "JOINTS_0", what, many)? is .Some(id) { wholes(root, bin, id, [4], "joints")? } else { [] }
         let weights: Vec<f32> = if index_in(a, "WEIGHTS_0", what, many)? is .Some(id) { floats(root, bin, id, [4], "weights")? } else { [] }
-        for (have, need) in [(normal.len(), n * 3), (uv.len(), n * 2), (color.len(), n * 4), (joints.len(), n * 4), (weights.len(), n * 4)] {
-            if have != 0 && have != need { fail broken("$what: its attributes have different lengths") }
-        }
         if joints.len() != weights.len() { fail broken("$what has joints without weights, or weights without joints") }
         if a.get("JOINTS_1") is .Some(_) { note(mut warnings, "$what: only four joints per vertex are used") }
         let raw: Vec<u32> = if index_in(p, "indices", what, many)? is .Some(id) { wholes(root, bin, id, [1], "indices")? } else { [x.to_u32() for x in 0..n] }

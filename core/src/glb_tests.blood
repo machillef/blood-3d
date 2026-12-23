@@ -140,3 +140,42 @@ test "damaged files never trap" (seed: u64) {
         if (try read_glb(file)).ok() is .Some(m) { for c in 0..m.clips.len() { let _ = m.pose(.Some(c), 0.3) } }
     }
 }
+
+/// What the reader says about one triangle whose first index list repeats a corner that does not exist.
+fn repeated(corners: u64, parts: str) -> str {
+    let k = Kit.new()
+    k.floats([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], "VEC3", 3)
+    k.bytes(Vec.filled(corners, 77u8), "SCALAR", 1, "")
+    k.bytes([0, 1, 2], "SCALAR", 1, "")
+    complaint(k.pack("\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[$parts]}]"))
+}
+test "a few corners repeated without end are refused before anything is built" {
+    // An answer about index 77 would mean that the list was read before it was counted.
+    assert repeated(4000002, "{\"attributes\":{\"POSITION\":0},\"indices\":1}").contains("more than 4000000 vertices")
+    // A strip grows threefold, and all parts count together.
+    assert repeated(1400000, "{\"mode\":5,\"attributes\":{\"POSITION\":0},\"indices\":1}").contains("more than 4000000 vertices")
+    assert repeated(3999999, "{\"attributes\":{\"POSITION\":0},\"indices\":2},{\"attributes\":{\"POSITION\":0},\"indices\":1}").contains("more than 4000000 vertices")
+    // With normals the corners share vertices, so the triangles are what counts.
+    assert repeated(8000003, "{\"mode\":5,\"attributes\":{\"POSITION\":0,\"NORMAL\":0},\"indices\":1}").contains("more than 8000000 triangles")
+    assert repeated(3, "{\"attributes\":{\"POSITION\":0},\"indices\":1}").contains("index 77")
+}
+
+test "an exported skin keeps its smooth normals" {
+    let m = read_glb(bending_strip())?
+    // Lean every normal to the side, which no flat triangle of the strip would do.
+    for i in 0..m.meshes[0].parts[0].count() { for (h, x) in [(3u64, 0.6f32), (4, 0.0), (5, 0.8)] { m.meshes[0].parts[0].verts[i * STRIDE + h] = x.to_bits() } }
+    let source = m.meshes[0].parts[0].verts.clone()
+    let lib = Library.new()
+    lib.models.push(m)
+    // Halfway, the upper joint has turned a quarter about z.
+    let s = Scene { name: "bent", tick: 30, nodes: [Node { id: "strip", scale: math.Vec3.new(2.0, 1.0, 1.0), shape: Shape.Model { file: "strip.glb", clip: "Bend", speed: 1.0 } }] }
+    let back = read_glb(write_glb(s, lib, pose(s, lib, Cast { models: [Option.Some(0u64)], troubles: [] }))?)?
+    let p = back.meshes[0].parts[0]
+    assert p.count() == source.len() / STRIDE
+    for i in 0..p.count() {
+        let n = math.Vec3.new(std.f32.from_bits(p.verts[i * STRIDE + 3]), std.f32.from_bits(p.verts[i * STRIDE + 4]), std.f32.from_bits(p.verts[i * STRIDE + 5]))
+        let height = std.f32.from_bits(source[i * STRIDE + 1])
+        if height == 0.0 { assert n.distance(math.Vec3.new(0.3, 0.0, 0.8).normalize_or_zero()) < 0.001 }
+        if height == 2.0 { assert n.distance(math.Vec3.new(0.0, 0.6, 0.8)) < 0.001 }
+    }
+}
