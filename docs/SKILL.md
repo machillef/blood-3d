@@ -45,6 +45,7 @@ blood-3d render room.json --out room.png --passes 128
 - `on` with `"floor"` or a node id rests a thing on it. Do not work out heights yourself.
 - `camera` with `fit` frames the scene or one node. Do not guess eye positions.
 - Give parts of one object a common parent that has a shape. `validate` then treats them as one thing.
+- `environment` holds the look: `look` `"filmic"` for softer highlights, `bloom` (1 by default, 0 for none) for the glow around bright things, and `reflections` `false` for faster pictures.
 - `edit` with `dry` tells what would happen and leaves the file alone.
 - A failure is `{"error": {"code", "says", "hint"}}`. Read `hint` before you try again.
 
@@ -63,9 +64,9 @@ blood-3d watch room.json --passes 16                             # draw again af
 ## Limits
 
 - Linux. Drawing needs a Vulkan driver. `B3D_SOFTWARE=1` uses the software one, if installed. `view` needs X11, everything else works without a display.
-- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness and glow textures. Not drawn: occlusion textures, second UV maps, shape keys, Draco and meshopt compression. `inspect` lists them.
+- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness, occlusion and glow textures. Not drawn: second UV maps, shape keys, Draco and meshopt compression. `inspect` lists them.
 - At most 8 point lights. They cast shadows, and `size` softens those. A glowing surface lets their light through, any other shape around a light blocks it.
-- Metal mirrors the sky and the lights, not other objects.
+- Only surfaces with a roughness below 0.5 mirror other objects. A mirror inside a mirror shows the sky, and what is mirrored has coarser textures.
 - `validate` compares boxes and rays, not exact surfaces.
 - With falling bodies, `render` can show only the saved tick and later ones.
 - Hashes are the same everywhere. Pictures are the same on one card and driver only.

@@ -1,0 +1,57 @@
+/// The trees that rays walk through, checked against looking at every triangle.
+namespace b3d
+
+fn corner_at(t: [u32], i: u64) -> math.Vec3 { math.Vec3.new(std.f32.from_bits(t[i]), std.f32.from_bits(t[i + 1]), std.f32.from_bits(t[i + 2])) }
+fn box_at(t: [u32], n: u64) -> math.Aabb { math.Aabb.new(corner_at(t, n * 8), corner_at(t, n * 8 + 4)) }
+fn holds(a: math.Aabb, b: math.Aabb) -> bool { a.min.min(b.min) == a.min && a.max.max(b.max) == a.max }
+
+test "a tree holds every item once, inside all boxes above it, and is not deep" {
+    // Boxes along a curve, some of them in the very same place.
+    let all: Vec<math.Aabb> = []
+    for i in 0u64..3000 {
+        let x = (i - i % 3).to_f32()
+        let at = math.Vec3.new(std.f32.sin(x * 0.37) * x * 0.01, x * 0.002, std.f32.cos(x * 0.11) * 4.0)
+        all.push(math.Aabb.new(at, at.add(math.Vec3.splat(0.05))))
+    }
+    for most in [1u64, 4] {
+        let (nodes, order) = grown(all, most)
+        let seen: Vec<bool> = [false for _ in all]
+        let work: Vec<(u64, u64)> = [(0, 0)]
+        let deep: u64 = 0
+        while (try work.pop()).ok() is .Some((n, depth)) {
+            deep = std.num.max(deep, depth)
+            let (first, many) = (nodes[n * 8 + 3].to_u64(), nodes[n * 8 + 7].to_u64())
+            if many == 0 {
+                for c in [first / 2, first / 2 + 1] { assert holds(box_at(nodes, n), box_at(nodes, c)); work.push((c, depth + 1)) }
+                continue
+            }
+            // Three boxes in one place cannot be told apart.
+            assert many <= std.num.max(most, 3)
+            for i in first..first + many { let k = order[i].to_u64(); assert !seen[k] && holds(box_at(nodes, n), all[k]); seen[k] = true }
+        }
+        assert !seen.contains(false) && deep < 24
+    }
+}
+
+fn four_balls(floor: str, air: str, rough: str) -> Scene fails { Fault } {
+    let ball = "\"shape\":{\"kind\":\"sphere\",\"radius\":0.5}"
+    read_scene(js("{\"blood3d\":1,\"floor\":{\"roughness\":$floor},\"environment\":{$air},\"nodes\":[{\"id\":\"a\",$ball},{\"id\":\"b\",$ball},{\"id\":\"c\",$ball},{\"id\":\"d\",$ball,\"material\":{\"roughness\":$rough}}]}"))?
+}
+test "only smooth things ask for rays, and copies in one place get a leaf each" {
+    provide { std.sys.MemFs } {
+        for (floor, air, rough, want) in [("0.9", "", "0.6", 0u64), ("0.9", "", "0.1", 1), ("0.1", "", "0.6", 1), ("0.1", "\"reflections\":false", "0.1", 0)] {
+            let s = four_balls(floor, air, rough)?
+            let lib = Library.new()
+            let posed = pose(s, lib, lib.cast(s, ""))
+            let u = Sent { starts: [0], images: [0], roots: [0], first: [(0, 0)], ..Sent.new() }
+            assert (mirrors(s, lib, posed, u).len() > 0) == (want == 1)
+            let roots: Vec<f32> = []
+            let tree = canopy(lib, posed, boxes(posed, lib), u, mut roots)
+            let found = [tree[n * 8 + 3] for n in 0..tree.len() / 8 if tree[n * 8 + 7] == 1]
+            assert roots.len() == 4 && found.len() == 4 && (for d in 0u32..4 { if !found.contains(d) { break false } } else { true })
+        }
+    }
+}
+test "passes with rays are spread over the picture" {
+    for (passes, want) in [(1u32, 1u32), (16, 16), (31, 31), (32, 11), (64, 13), (128, 26)] { assert (passes + ray_step(passes) - 1) / ray_step(passes) == want }
+}

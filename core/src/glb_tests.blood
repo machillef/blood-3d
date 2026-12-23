@@ -111,28 +111,28 @@ test "tangents come from the file, or from how the picture lies" {
     assert read_glb(square_glb(true, "", "\"doubleSided\":true"))?.meshes[0].parts[0].count() == 4
 }
 test "the report names what is not drawn and nothing else" {
-    let all = "\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicRoughnessTexture\":{\"index\":0}},\"emissiveFactor\":[1,0.5,0],\"emissiveTexture\":{\"index\":0},$BUMPY"
+    let all = "\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicRoughnessTexture\":{\"index\":0}},\"emissiveFactor\":[1,0.5,0],\"emissiveTexture\":{\"index\":0},\"occlusionTexture\":{\"index\":0,\"strength\":0.4},$BUMPY"
     let m = read_glb(square_glb(false, "", all))?
     let k = m.materials[0].clone()
-    assert m.warnings.len() == 0 && m.images.len() == 1 && k.image == .Some(0) && k.normal_map == .Some(0) && k.rough_map == .Some(0) && k.glow_map == .Some(0)
+    assert m.warnings.len() == 0 && m.images.len() == 1 && k.image == .Some(0) && k.normal_map == .Some(0) && k.rough_map == .Some(0) && k.glow_map == .Some(0) && k.shade_map == .Some(0) && k.shade == 0.4
     // The numbers of the material stay, since the pictures multiply them.
     assert k.metallic == 1.0 && k.roughness == 1.0 && k.glow == math.Vec3.new(1.0, 0.5, 0.0)
-    let odd = read_glb(square_glb(false, "", "\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":0,\"texCoord\":1}},\"emissiveFactor\":[1,1,1],\"emissiveTexture\":{\"index\":0,\"texCoord\":1},\"normalTexture\":{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"scale\":[2,2]}}},\"occlusionTexture\":{\"index\":0}"))?
+    let odd = read_glb(square_glb(false, "", "\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":0,\"texCoord\":1}},\"emissiveFactor\":[1,1,1],\"emissiveTexture\":{\"index\":0,\"texCoord\":1},\"normalTexture\":{\"index\":0,\"extensions\":{\"KHR_texture_transform\":{\"scale\":[2,2]}}},\"occlusionTexture\":{\"index\":0,\"texCoord\":1}"))?
     let says = std.text.join(odd.warnings, "|")
-    for word in ["metallic-roughness texture uses a second UV map", "glow texture uses a second UV map", "normal texture is drawn without its KHR_texture_transform", "occlusion texture is not drawn"] { assert says.contains(word) }
+    for word in ["metallic-roughness texture uses a second UV map", "glow texture uses a second UV map", "normal texture is drawn without its KHR_texture_transform", "occlusion texture uses a second UV map"] { assert says.contains(word) }
     // A missing map must not turn everything into metal or light.
-    assert odd.warnings.len() == 4 && odd.materials[0].metallic == 0.0 && odd.materials[0].glow == math.Vec3.ZERO
+    assert odd.warnings.len() == 4 && odd.materials[0].metallic == 0.0 && odd.materials[0].glow == math.Vec3.ZERO && odd.materials[0].shade_map.is_none()
     let shaped = read_glb(triangle("{\"attributes\":{\"POSITION\":0},\"indices\":1,\"targets\":[{\"POSITION\":0}]}", "[{\"mesh\":0}]"))?
     assert shaped.warnings.len() == 1 && shaped.warnings[0].contains("shape keys are not drawn")
     assert complaint(triangle(PLAIN, "[{\"mesh\":0}],\"extensionsRequired\":[\"EXT_meshopt_compression\"]")).contains("EXT_meshopt_compression")
 }
 test "an exported scene keeps every texture and its tangents" {
     let lib = Library.new()
-    lib.models.push(read_glb(square_glb(false, ",\"TANGENT\":3", "\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":0}},\"emissiveFactor\":[1,1,1],\"emissiveTexture\":{\"index\":0},$BUMPY"))?)
+    lib.models.push(read_glb(square_glb(false, ",\"TANGENT\":3", "\"pbrMetallicRoughness\":{\"metallicRoughnessTexture\":{\"index\":0}},\"emissiveFactor\":[1,1,1],\"emissiveTexture\":{\"index\":0},\"occlusionTexture\":{\"index\":0,\"strength\":0.25},$BUMPY"))?)
     let s = Scene { name: "one", nodes: [Node { id: "square", shape: Shape.Model { file: "a.glb", clip: "", speed: 1.0 } }] }
     let back = read_glb(write_glb(s, lib, pose(s, lib, Cast { models: [Option.Some(0u64)], troubles: [] }))?)?
     let k = back.materials[0].clone()
-    assert back.images.len() == 1 && back.warnings.len() == 0 && k.normal_map == .Some(0) && k.relief == 0.5 && k.rough_map == .Some(0) && k.glow_map == .Some(0) && k.image.is_none()
+    assert back.images.len() == 1 && back.warnings.len() == 0 && k.normal_map == .Some(0) && k.relief == 0.5 && k.rough_map == .Some(0) && k.glow_map == .Some(0) && k.shade_map == .Some(0) && k.shade == 0.25 && k.image.is_none()
     for i in 0u64..4 { assert back.meshes[0].parts[0].tangent(i) == math.Vec4.new(0.0, 1.0, 0.0, -1.0) }
 }
 

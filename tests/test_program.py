@@ -143,7 +143,7 @@ class Pictures(Program):
 
     def test_light_and_material_reach_the_picture(self):
         glow = {**BALL, "material": {"color": "#000000", "glow": "#20ff20", "strength": 2}}
-        self.start(glow, LOOK, {"do": "light", "id": "sun", "intensity": 0}, {"do": "environment", "ambient": 0})
+        self.start(glow, LOOK, {"do": "light", "id": "sun", "intensity": 0}, {"do": "environment", "ambient": 0, "bloom": 0})
         p = pixels(self.draw())
         self.assertTrue(p[48][80][1] > 180 and p[48][80][0] < 150, p[48][80])
         self.assertLess(max(p[90][5]), 12, "without light the floor is black")
@@ -166,7 +166,7 @@ class Pictures(Program):
             "metal": ([half((0, 255, 0), (0, 60, 255))], {"pbrMetallicRoughness": {**plain, "metallicFactor": 1, "metallicRoughnessTexture": {"index": 0}}}),
             "glow": ([half((0, 0, 0), (0, 255, 0))], {"pbrMetallicRoughness": plain, "emissiveTexture": {"index": 0}, "emissiveFactor": [1, 1, 1]}),
         }
-        self.start({"do": "add", "id": "board", "shape": {"kind": "model", "file": "b.glb"}}, {"do": "camera", "eye": [0, 1, 6], "target": [0, 1, 0], "fov": 20}, {"do": "light", "id": "sun", "azimuth": 60, "elevation": 30, "size": 0}, {"do": "environment", "floor": {"show": False}})
+        self.start({"do": "add", "id": "board", "shape": {"kind": "model", "file": "b.glb"}}, {"do": "camera", "eye": [0, 1, 6], "target": [0, 1, 0], "fov": 20}, {"do": "light", "id": "sun", "azimuth": 60, "elevation": 30, "size": 0}, {"do": "environment", "bloom": 0, "floor": {"show": False}})
         got = {}
         for name, (images, material) in looks.items():
             board(self.dir / "b.glb", images, **material)
@@ -189,11 +189,132 @@ class Pictures(Program):
         self.assertGreater(max(abs(a - b) for a, b in zip(got["metal"][1], plain)), 20, got)
         self.assertTrue(got["glow"][1][1] > plain[1] + 60 and got["glow"][1][0] <= plain[0] + 40, got)
 
+    def test_an_occlusion_map_dims_only_the_light_from_all_around(self):
+        plain = {"baseColorFactor": [0.5, 0.5, 0.5, 1], "metallicFactor": 0, "roughnessFactor": 1}
+        # Red counts. Green and blue belong to other maps that often share the picture.
+        half = png(8, 8, lambda x, y: (255, 90, 200) if x < 4 else (60, 255, 255))
+        shade = lambda strength: ([half], {"pbrMetallicRoughness": plain, "occlusionTexture": {"index": 0, "strength": strength}})
+        cases = {"none": ([], {"pbrMetallicRoughness": plain}), "full": shade(1), "less": shade(0.5), "off": shade(0)}
+        self.start({"do": "add", "id": "board", "shape": {"kind": "model", "file": "b.glb"}}, {"do": "camera", "eye": [0, 1, 6], "target": [0, 1, 0], "fov": 20}, {"do": "environment", "floor": {"show": False}})
+        lights = {
+            "sky": [{"do": "light", "id": "sun", "intensity": 0}],
+            "sun": [{"do": "light", "id": "sun", "azimuth": 20, "elevation": 30, "size": 0, "intensity": 2}, {"do": "environment", "ambient": 0}],
+            "lamp": [{"do": "light", "id": "sun", "intensity": 0}, {"do": "light", "id": "lamp", "position": [0, 1, 3], "intensity": 20}],
+        }
+        for light, changes in lights.items():
+            cli("edit", self.scene, "--changes", "-", input=json.dumps(changes))
+            got = {}
+            for name, (images, material) in cases.items():
+                board(self.dir / "b.glb", images, **material)
+                self.assertEqual(cli("inspect", self.dir / "b.glb")["not_drawn"], [])
+                p = pixels(self.draw())
+                got[name] = sum(p[48][60]), sum(p[48][100])
+            for name in cases:
+                self.assertAlmostEqual(got[name][0], got["none"][0], delta=4, msg=(light, got))
+            if light == "sky":
+                self.assertTrue(got["full"][1] < got["less"][1] - 30 < got["off"][1] - 60, got)
+                self.assertAlmostEqual(got["off"][1], got["none"][1], delta=4)
+            else:
+                self.assertGreater(got["none"][1], 150)
+                for name in cases:
+                    self.assertAlmostEqual(got[name][1], got["none"][1], delta=4, msg=(light, got))
+        # And it survives an export.
+        cli("export", self.scene, "--out", self.dir / "out.glb")
+        self.assertIn(b"occlusionTexture", (self.dir / "out.glb").read_bytes())
+
+    def test_a_mirror_shows_what_is_in_front_of_it(self):
+        """Also things the camera cannot see, with their texture, where they stand now, and never those the scene hides."""
+        shutil.copy(ART / "flag.glb", self.dir)
+        board(self.dir / "b.glb", [png(8, 8, lambda x, y: (255, 0, 0) if x < 4 else (0, 0, 255))], emissiveTexture={"index": 0}, emissiveFactor=[1, 1, 1], pbrMetallicRoughness={"baseColorFactor": [0, 0, 0, 1], "metallicFactor": 0})
+        mirror = {"do": "add", "id": "mirror", "position": [0, 0, -1], "shape": {"kind": "box", "size": [6, 4, 0.2]}, "material": {"color": "#ffffff", "metallic": 1, "roughness": 0}}
+        # Behind the camera, facing the mirror.
+        sign = {"do": "add", "id": "sign", "position": [0, 0, 6], "rotation": [0, 180, 0], "scale": 2, "shape": {"kind": "model", "file": "b.glb"}}
+        self.start(mirror, sign, {"do": "camera", "eye": [0, 2, 4], "target": [0, 2, 0], "fov": 40}, {"do": "light", "id": "sun", "intensity": 0}, {"do": "environment", "bloom": 0, "floor": {"show": False}})
+        look = lambda **size: [pixels(self.draw(**size))[48][x] for x in (60, 100)]
+        red, blue = lambda c: c[0] > 180 and c[2] < 60, lambda c: c[2] > 180 and c[0] < 60
+        for passes in 1, 16, 70:
+            left, right = look(passes=passes)
+            # From behind the camera the sign's own left is on the other side, and a mirror keeps the sides.
+            self.assertTrue(blue(left) and red(right), (passes, left, right))
+        cli("update", self.scene, "--id", "sign", "--position", "2.5,0,6")
+        self.assertTrue(blue(look()[1]), "the picture moves with the thing")
+        cli("environment", self.scene, "--reflections", "false")
+        off = look()
+        self.assertFalse(blue(off[1]), off)
+        cli("environment", self.scene, "--reflections", "true")
+        cli("update", self.scene, "--id", "sign", "--hidden")
+        hidden = look()
+        cli("remove", self.scene, "--id", "sign")
+        self.assertEqual(look(), hidden, "what is hidden is in no mirror")
+        # A skin is mirrored in its pose of the moment.
+        cli("add", self.scene, "--id", "flag", "--position", "-0.6,0.8,6", "--scale", 2, "--shape", '{"kind":"model","file":"flag.glb","clip":"Wave"}')
+        cli("light", self.scene, "--id", "sun", "--intensity", 3, "--azimuth", 200)
+        first = self.draw(tick=0)
+        self.assertTrue(any(c[0] > c[1] + 60 for row in pixels(first) for c in row), "the red flag is in the mirror")
+        self.assertNotEqual(first.read_bytes(), self.draw("b.png", tick=30).read_bytes())
+        # A rough one mirrors nothing, whatever stands before it.
+        cli("update", self.scene, "--id", "mirror", "--material", '{"roughness":0.6}')
+        rough = self.draw().read_bytes()
+        cli("environment", self.scene, "--reflections", "false")
+        self.assertEqual(rough, self.draw().read_bytes())
+
+    def test_a_see_through_mirror_is_neither_grainy_nor_too_bright(self):
+        """Reflections come in one of five passes here, see-through things in a share of all. Both together must still add up."""
+        glass = {"do": "add", "id": "glass", "position": [0, 0, 0], "shape": {"kind": "box", "size": [9, 9, 0.1]}, "material": {"color": "#000000", "metallic": 0, "roughness": 0, "opacity": 0.5}}
+        self.start(glass, {"do": "camera", "eye": [3, 4, 5], "target": [0, 4, 0], "fov": 20}, {"do": "light", "id": "sun", "intensity": 0}, {"do": "environment", "zenith": "#ffffff", "horizon": "#ffffff", "ground": "#ffffff", "ambient": 6, "bloom": 0, "floor": {"show": False}}, {"do": "add", "id": "back", "position": [0, 0, -3], "shape": {"kind": "box", "size": [30, 20, 0.1]}, "material": {"color": "#000000", "roughness": 1}})
+        def spot(**more):
+            p = pixels(self.draw(**more))
+            return [p[y][x][1] for y in range(30, 66) for x in range(50, 110)]
+        every, some = spot(passes=31), spot(passes=130)
+        mean = lambda v: sum(v) / len(v)
+        self.assertGreater(mean(every), 60)
+        self.assertAlmostEqual(mean(every), mean(some), delta=3)
+        self.assertLess(max(some) - min(some), 8, "no grain")
+
+    def test_a_smooth_floor_mirrors_what_stands_on_it(self):
+        self.start({**BALL, "material": {"color": "#000000", "glow": "#ff0000"}}, {"do": "camera", "eye": [0, 0.6, 5], "target": [0, 0.3, 0], "fov": 35}, {"do": "environment", "bloom": 0, "floor": {"color": "#000000", "roughness": 0.02}})
+        # The mirrored ball stands as deep below the floor as the real one above it.
+        redness = lambda y: (lambda c: c[0] - c[1])(pixels(self.draw())[y][80])
+        self.assertGreater(redness(72), 25)
+        cli("environment", self.scene, "--floor", '{"roughness":0.8}')
+        self.assertLess(redness(72), 5)
+
+    def test_bright_things_bloom_and_the_rest_stays_as_it_was(self):
+        lamp = {**BALL, "material": {"color": "#000000", "glow": "#ffd080", "strength": 12}}
+        self.start(lamp, LOOK, {"do": "light", "id": "sun", "intensity": 0}, {"do": "environment", "ambient": 0, "floor": {"show": False}})
+        beside = lambda: sum(pixels(self.draw())[48][106])
+        some = beside()
+        cli("environment", self.scene, "--bloom", 4)
+        more = beside()
+        cli("environment", self.scene, "--bloom", 0)
+        self.assertEqual(json.loads(self.scene.read_text())["environment"]["bloom"], 0)
+        none = beside()
+        self.assertTrue(none < 6 and none + 8 < some < more - 30, (none, some, more))
+        # Nothing here is brighter than white, so there is nothing to bloom.
+        cli("update", self.scene, "--id", "ball", "--material", '{"color":"#808080","glow":null,"strength":null}')
+        cli("environment", self.scene, "--ambient", 0.8)
+        plain = self.draw().read_bytes()
+        cli("environment", self.scene, "--bloom", 10)
+        self.assertEqual(plain, self.draw().read_bytes())
+        self.assertIn("between 0 and 10", cli("environment", self.scene, "--bloom", 11, ok=False)["error"]["says"])
+
+    def test_the_filmic_look_is_a_choice(self):
+        self.start(BALL, LOOK)
+        before, plain = self.scene.read_text(), self.draw().read_bytes()
+        self.assertNotIn("look", json.loads(before)["environment"])
+        cli("environment", self.scene, "--look", "filmic")
+        p = pixels(self.draw())
+        self.assertNotEqual(plain, self.draw().read_bytes())
+        self.assertTrue(p[48][80][0] > 1.5 * p[48][80][1], "red stays red")
+        cli("environment", self.scene, "--look", "neutral")
+        self.assertEqual((before, plain), (self.scene.read_text(), self.draw().read_bytes()))
+        self.assertIn("neutral", cli("environment", self.scene, "--look", "noir", ok=False)["error"]["says"])
+
     def test_things_block_the_light_of_a_lamp(self):
         wall = {"do": "add", "id": "wall", "position": [0, 0, -1], "shape": {"kind": "box", "size": [6, 4, 0.2]}, "material": {"color": "#c0c0c0", "roughness": 1}}
         post = {"do": "add", "id": "post", "position": [0, 0, 0.5], "shape": {"kind": "box", "size": [0.3, 3, 0.1]}}
         lamp = {"do": "light", "id": "lamp", "position": [0, 1.5, 1.5], "color": "#ffffff", "intensity": 30, "range": 9, "size": 0}
-        dark = [{"do": "light", "id": "sun", "intensity": 0}, {"do": "environment", "ambient": 0, "floor": {"show": False}}]
+        dark = [{"do": "light", "id": "sun", "intensity": 0}, {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}}]
         # From the side, so that the post does not stand before its own shadow.
         self.start(wall, lamp, *dark, {"do": "camera", "eye": [5, 1.5, 6], "target": [0, 1.5, -0.9], "fov": 30})
         spot = lambda **size: pixels(self.draw(**size))[48][80][0]
@@ -269,7 +390,7 @@ class Doors(Program):
             ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2}),
             ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "motion": [{"kind": "spin", "amount": 90}]}),
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]}, {"do": "update", "id": "rock", "material": {"color": "#667788"}}, BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]}]}),
-            ("camera", {"fit": "scene", "azimuth": 40}), ("light", {"id": "sun", "elevation": 25}), ("environment", {"fog": [8, 40]}),
+            ("camera", {"fit": "scene", "azimuth": 40}), ("light", {"id": "sun", "elevation": 25}), ("environment", {"fog": [8, 40], "look": "filmic", "bloom": 2, "floor": {"roughness": 0.2}}),
             ("step", {"ticks": 45}), ("validate", {}), ("inspect", {}), ("remove", {"id": "ball"}),
             ("render", {"width": 200, "height": 120, "passes": 8}), ("turnaround", {"width": 80, "height": 60, "passes": 4}), ("add", {"id": "top"}),
         ]
@@ -453,12 +574,21 @@ class Live(Program):
         size = lambda w, h: do("search", "--sync", "--name", "blood-3d", "windowsize", w, h)
         lit = screen(env["DISPLAY"])
         size(120, 90)
-        # The window handles one key in each picture, so give it time between them.
-        for words in [("mousemove", 60, 45, "mousedown", 1, "mousemove", 90, 45, "mouseup", 1), ("key", "c"), ("key", "space")]:
-            do(*words)
-            time.sleep(0.5)
-        turned = json.loads(p.stdout.readline())
+
+        def camera(good):
+            """Presses C until the window prints a camera that is `good`. How long it takes to get there depends on the machine."""
+            end = time.monotonic() + 20
+            while True:
+                do("key", "c")
+                now = json.loads(p.stdout.readline())
+                if good(now) or time.monotonic() > end:
+                    return now
+                time.sleep(0.05)
+
+        do("mousemove", 60, 45, "mousedown", 1, "mousemove", 90, 45, "mouseup", 1)
+        turned = camera(lambda c: c["eye"][0] < -0.5)
         self.assertLess(turned["eye"][0], -0.5)
+        do("key", "space")
         rest()
         size(300, 200)
         end = time.monotonic() + 15
@@ -466,9 +596,7 @@ class Live(Program):
             time.sleep(0.05)
         self.assertTrue(lit(280, 180), "the new corner of the window is drawn")
         cli("camera", self.scene, "--fov", 60)
-        time.sleep(1)
-        do("key", "c")
-        self.assertEqual(json.loads(p.stdout.readline()), {**turned, "fov": 60}, "the lens changes, the view stays")
+        self.assertEqual(camera(lambda c: c["fov"] == 60), {**turned, "fov": 60}, "the lens changes, the view stays")
         do("key", "Escape")
         self.assertEqual(p.wait(10), 0)
 

@@ -1,6 +1,6 @@
 """Models every GLB of the lamplighter's yard from scratch: blender -b --factory-startup -P examples/yard/model.py
 
-Every surface has a colour, a normal and a roughness-metallic picture, all made here by code. Blender's Z is up.
+Every surface has a colour, a normal and an occlusion-roughness-metallic picture, all made here by code. Blender's Z is up.
 """
 import math
 import os
@@ -15,59 +15,7 @@ from mathutils import Euler, Matrix, Vector
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "observatory"))
 import model as base  # noqa: E402
-from model import TAU, clear, export, material, picture, smooth_noise  # noqa: E402
-
-N = 512
-
-
-def rgb(code):
-    return np.array([int(code[i : i + 2], 16) / 255 for i in (1, 3, 5)])
-
-
-def mix(a, b, t):
-    return a * (1 - t[..., None]) + b * t[..., None]
-
-
-def step(a, b, x):
-    t = np.clip((x - a) / (b - a), 0, 1)
-    return t * t * (3 - 2 * t)
-
-
-def rough_noise(seed, *cells):
-    """Several sizes of noise on top of each other, from 0 to 1."""
-    out = sum(smooth_noise(N, N, *(c if isinstance(c, tuple) else (c, c)), seed + i) / 2**i for i, c in enumerate(cells))
-    return out / sum(1 / 2**i for i in range(len(cells)))
-
-
-def surface(name, color, height, rough, metal=0.0, deep=1.0, glow=None, strength=1.0):
-    """A material from pictures. The normals come from the height, whose edges must fit together."""
-    dx = (np.roll(height, -1, 1) - np.roll(height, 1, 1)) * N / 2 * deep
-    dy = (np.roll(height, -1, 0) - np.roll(height, 1, 0)) * N / 2 * deep
-    n = np.stack([-dx, -dy, np.ones_like(dx)], 2)
-    n = n / np.linalg.norm(n, axis=2, keepdims=True) * 0.5 + 0.5
-    grid = lambda x: np.broadcast_to(np.asarray(x, float), (N, N))
-    m = material(name, "#ffffff", 1, 1, image=picture(name + " colour", color))
-    tree = m.node_tree
-    b = tree.nodes["Principled BSDF"]
-
-    def add(kind, pixels):
-        t = tree.nodes.new("ShaderNodeTexImage")
-        t.image = picture(f"{name} {kind}", pixels)
-        if kind != "glow":
-            t.image.colorspace_settings.name = "Non-Color"
-        return t.outputs["Color"]
-
-    bump = tree.nodes.new("ShaderNodeNormalMap")
-    tree.links.new(add("normals", n), bump.inputs["Color"])
-    tree.links.new(bump.outputs["Normal"], b.inputs["Normal"])
-    parts = tree.nodes.new("ShaderNodeSeparateColor")
-    tree.links.new(add("roughness", np.stack([np.ones((N, N)), grid(rough), grid(metal)], 2)), parts.inputs["Color"])
-    tree.links.new(parts.outputs["Green"], b.inputs["Roughness"])
-    tree.links.new(parts.outputs["Blue"], b.inputs["Metallic"])
-    if glow is not None:
-        tree.links.new(add("glow", glow), b.inputs["Emission Color"])
-        b.inputs["Emission Strength"].default_value = strength
-    return m
+from model import N, TAU, brass, cells, clear, export, iron, material, mix, planks, rgb, rough_noise, step, surface  # noqa: E402
 
 
 def bricks():
@@ -92,67 +40,36 @@ def bricks():
     return surface("bricks", color, height, 0.95 - 0.2 * solid * worn)
 
 
+GROUND = 5.0  # metres that the picture of the cobbles covers
+
+
 def cobbles():
-    """Round stones with water in the low places."""
-    rnd = np.random.default_rng(5)
-    y, x = np.mgrid[0:N, 0:N] / N
-    n = 7
-    best, second, who = np.full((N, N), 9.0), np.full((N, N), 9.0), np.zeros((N, N), int)
-    for j in range(n):
-        for i in range(n):
-            cx, cy = (i + 0.5 * (j % 2) + 0.5 + rnd.uniform(-0.2, 0.2)) / n, (j + 0.5 + rnd.uniform(-0.17, 0.17)) / n
-            dx, dy = (x - cx + 0.5) % 1 - 0.5, (y - cy + 0.5) % 1 - 0.5
-            d = np.hypot(dx, dy) * n
-            closer = d < best
-            second = np.where(closer, best, np.minimum(second, d))
-            who = np.where(closer, j * n + i, who)
-            best = np.where(closer, d, best)
-    gap = second - best
-    dome = step(0.03, 0.55, gap) ** 0.6 * (1 - 0.35 * np.clip(best, 0, 1) ** 2)
-    pick = rnd.random((n * n, 2))[who]
+    """The whole ground in one picture: round stones, with puddles where they mirror the lantern and the window."""
+    many = 3
+    size = N * many
+    stones = lambda a: np.tile(a, (many, many))
+    best, gap, who = cells(7, 5)
+    pick = np.random.default_rng(6).random((49, 2))[who]
     fine = rough_noise(60, 20, 60, 120)
-    height = dome * (0.022 + 0.008 * pick[..., 0]) + fine * 0.003
+    dome = step(0.03, 0.55, gap) ** 0.6 * (1 - 0.35 * np.clip(best, 0, 1) ** 2)
+    height = stones(dome * (0.022 + 0.008 * pick[..., 0]) + fine * 0.003)
     color = mix(rgb("#5d5a5b"), rgb("#918678"), pick[..., 1]) * (0.7 + 0.5 * fine)[..., None]
-    color = mix(rgb("#2f2a26"), color, step(0.05, 0.3, gap))
-    wet = step(0.42, 0.62, rough_noise(80, 2, 5)) * 0.024
-    water = step(-0.001, 0.002, wet - height)
-    damp = step(-0.012, 0.0, wet - height)
+    color = np.tile(mix(rgb("#2f2a26"), color, step(0.05, 0.3, gap)), (many, many, 1))
+    # Dirt that does not repeat with the stones.
+    color = color * (0.8 + 0.4 * rough_noise(90, 4, 9, 31, n=size))[..., None]
+    x, y = np.mgrid[0:size, 0:size] / size * GROUND - GROUND / 2  # to the right, and away from the viewer
+    away = np.full((size, size), 9.0)
+    for a, b, wide, long in [(1.5, -1.1, 0.95, 0.5), (0.3, -0.72, 0.85, 0.36), (-1.3, -1.15, 0.6, 0.35), (-0.5, 0.35, 0.5, 0.2)]:
+        away = np.minimum(away, np.hypot((x - a) / wide, (y - b) / long))
+    ragged = rough_noise(80, 6, 14, 33, n=size) - 0.5
+    wet = 0.012 + 0.026 * (1 - step(0.55, 1.15, away + ragged * 0.9))
+    water = step(-0.001, 0.001, wet - height)
+    damp = step(-0.014, 0.0, wet - height)
     height = np.where(wet > height, wet, height)
-    color = color * (1 - 0.45 * damp)[..., None]
-    return surface("cobbles", color, height, 0.85 - 0.45 * damp - 0.23 * water, deep=0.9)
-
-
-def planks(name="planks", dark="#4a2f1f", light="#8d6241", count=5):
-    """Boards along v, with grain, knots and gaps."""
-    y, x = np.mgrid[0:N, 0:N] / N
-    board = (x * count).astype(int)
-    pick = np.random.default_rng(8).random((count, 2))[board]
-    shift = (pick[..., 0] * N).astype(int)
-    grain = rough_noise(100, (26, 3), (70, 6), (150, 12))
-    grain = grain[(np.arange(N)[:, None] + shift) % N, np.arange(N)[None, :]]
-    lines = 0.5 + 0.5 * np.sin((x * 60 + grain * 9 + smooth_noise(N, N, 4, 3, 130) * 6) * TAU / 2)
-    edge = np.minimum(x * count % 1, 1 - x * count % 1)
-    gap = step(0.02, 0.07, edge)
-    height = gap * 0.008 + 0.0022 * lines * grain + 0.0025 * grain
-    color = mix(rgb(dark), rgb(light), np.clip(grain * 0.75 + lines * 0.2 + (pick[..., 1] - 0.5) * 0.45, 0, 1))
-    color = color * (0.25 + 0.75 * gap)[..., None]
-    return surface(name, color, height, 0.86 - 0.3 * grain * gap)
-
-
-def iron():
-    """Hammered black iron with rust, which is no metal."""
-    dents = rough_noise(140, 16, 27)
-    rust = step(0.6, 0.8, rough_noise(150, 5, 13, 40, 90))
-    fine = rough_noise(160, 60, 120)
-    color = mix(rgb("#6a6b70") * (0.85 + 0.3 * dents)[..., None], mix(rgb("#5a2c18"), rgb("#a8592a"), fine), rust)
-    return surface("iron", color, dents * 0.012 + rust * fine * 0.004, 0.34 + 0.12 * fine + 0.45 * rust, 1 - rust, 0.5)
-
-
-def brass():
-    dents = rough_noise(170, 14, 31)
-    dull = step(0.45, 0.8, rough_noise(180, 4, 11, 30))
-    color = mix(rgb("#e0b25a"), rgb("#7c5a2a"), dull)
-    return surface("brass", color, dents * 0.01, 0.2 + 0.35 * dull, 1.0, 0.5)
+    color = color * (1 - 0.5 * damp)[..., None]
+    # Only puddles are smooth enough to mirror the yard. In the narrow joints that would be nothing but bright specks.
+    puddle = water * step(0.016, 0.026, wet)
+    return surface("cobbles", color, height, 0.85 - 0.27 * damp - 0.53 * puddle, deep=1.4 / GROUND)
 
 
 def leaded():
@@ -198,31 +115,6 @@ def dial():
 
 
 class Build(base.Build):
-    """Boxes get their picture from all six sides, in metres, with the grain along their longest side or along `up`."""
-
-    def box(self, mat, size, at, turn=(0, 0, 0), bevel=0.015, per_metre=1.0, shift=None, up=None):
-        part = bmesh.new()
-        bmesh.ops.create_cube(part, size=1)
-        bmesh.ops.scale(part, vec=size, verts=part.verts)
-        if bevel:
-            bmesh.ops.bevel(part, geom=part.edges[:], offset=min(bevel, min(size) * 0.45), segments=2, affect="EDGES", profile=0.6)
-        self.wrap(part, per_metre, shift, up)
-        self.join(part, mat, Matrix.LocRotScale(at, Euler(turn), None), True)
-
-    def wrap(self, part, per_metre=1.0, shift=None, long=None):
-        uv = part.loops.layers.uv.new("UVMap")
-        low = [min(v.co[k] for v in part.verts) for k in range(3)]
-        high = [max(v.co[k] for v in part.verts) for k in range(3)]
-        if long is None:
-            long = max(range(3), key=lambda k: high[k] - low[k])
-        shift = Vector((random.random(), random.random())) if shift is None else Vector(shift)
-        for f in part.faces:
-            axis = max(range(3), key=lambda k: abs(f.normal[k]))
-            v = long if long != axis else max((k for k in range(3) if k != axis), key=lambda k: high[k] - low[k])
-            u = 3 - axis - v
-            for l in f.loops:
-                l[uv].uv = Vector((l.vert.co[u], l.vert.co[v])) * per_metre + shift
-
     def slab(self, mat, outline, thick, at, turn=(0, 0, 0), bevel=0.01, per_metre=1.0, shift=(0, 0)):
         """A flat shape in x and z, `thick` along y."""
         part = bmesh.new()
@@ -256,7 +148,7 @@ def yard():
     cap = surface("capstone", mix(rgb("#6f6a66"), rgb("#a39a8d"), rough_noise(210, 6, 17, 50)), rough_noise(220, 9, 25, 70, 120) * 0.012, 0.9)
     b = Build(brick, stone, wood, metal, gold, glass, clock, cap)
     # The ground, on a slab of dressed stone.
-    b.box(stone, (5.0, 3.5, 0.12), (0, 0.35, -0.06), bevel=0.02, per_metre=0.62, shift=(0.1, 0.35))
+    b.box(stone, (5.0, 3.5, 0.12), (0, 0.35, -0.06), bevel=0.02, per_metre=1 / GROUND, shift=(0.5, 0.5))
     b.box(cap, (5.2, 3.7, 0.28), (0, 0.35, -0.165), bevel=0.03)
     for side in (-1, 1):
         b.box(wood, (5.36, 0.2, 0.16), (0, 0.35 + side * 1.83, -0.38), bevel=0.02)
@@ -405,4 +297,5 @@ def goods():
 
 
 if __name__ == "__main__":
-    yard(), lantern(), bracket(), goods()
+    for name in base.chosen("yard", "lantern", "bracket", "goods"):
+        globals()[name]()

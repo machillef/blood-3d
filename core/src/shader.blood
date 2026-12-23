@@ -9,14 +9,15 @@ struct Globals {
   sun_dir: vec4f,    // w: size of a shadow texel
   sun_color: vec4f,  // w: 1 when this is the only pass
   sky_dir: vec4f,    // w: 1 when the sky is sampled from sky_dir
-  sky_color: vec4f,  // the light from sky_dir
+  sky_color: vec4f,  // the light from sky_dir, w: strength of the bloom
   zenith: vec4f,     // w: number of lamps
   horizon: vec4f,    // w: height of the floor
   ground: vec4f,     // w: exposure
   floor: vec4f,      // w: roughness
   center: vec4f,     // of the scene, w: radius
-  fog: vec4f,        // start, end, number of passes
-  ray_x: vec4f, ray_y: vec4f, ray_z: vec4f,
+  fog: vec4f,        // start, end, number of passes, 1 for the filmic look
+  ray_x: vec4f,      // w: in a pass with rays how many passes it stands for, in the others the same below zero
+  ray_y: vec4f, ray_z: vec4f,
   lamps: array<vec4f, 16>,  // position and range, colour
 }
 @group(0) @binding(0) var<uniform> g: Globals;
@@ -26,11 +27,18 @@ struct Globals {
 @group(0) @binding(4) var sky_map: texture_depth_2d;
 @group(0) @binding(5) var near_enough: sampler_comparison;
 @group(0) @binding(6) var lamp_maps: texture_depth_cube_array;
+@group(0) @binding(7) var<storage, read> still: array<vec4u>;   // trees and triangles of parts, see rays.blood
+@group(0) @binding(8) var<storage, read> moving: array<vec4u>;  // the tree over all draws, and skinned parts
+@group(0) @binding(9) var swatches: texture_2d_array<f32>;
 @group(1) @binding(0) var paint: texture_2d<f32>;
 @group(1) @binding(1) var smooth_repeat: sampler;
 @group(1) @binding(2) var normal_map: texture_2d<f32>;
 @group(1) @binding(3) var rough_map: texture_2d<f32>;
 @group(1) @binding(4) var glow_map: texture_2d<f32>;
+@group(1) @binding(5) var shade_map: texture_2d<f32>;
+// Of `parts` for each draw: its place, colour, glow and roughness, (metallic, cutoff, skin, kind),
+// (relief, occlusion, swatches of colour and glow), the way back into the part, and in the last w its tree.
+const ROWS = 11u;
 
 struct Vertex {
   @location(0) at: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
@@ -46,7 +54,7 @@ struct Point {
 struct Rows { x: vec4f, y: vec4f, z: vec4f }
 
 fn place(v: Vertex, part: u32) -> Point {
-  let o = part * 7u;
+  let o = part * ROWS;
   var m = Rows(parts[o], parts[o + 1u], parts[o + 2u]);
   let skin = u32(parts[o + 5u].z);
   let total = dot(v.weights, vec4f(1));
@@ -109,21 +117,28 @@ const LAMP_NEAR = .001;
 }
 
 fn base(p: Point) -> vec4f {
-  return parts[p.part * 7u + 3u] * p.color * textureSample(paint, smooth_repeat, p.uv);
+  return parts[p.part * ROWS + 3u] * p.color * textureSample(paint, smooth_repeat, p.uv);
 }
 // See-through surfaces drop a share of their pixels, a different one in each pass. Together they blend in any order.
 // The step must differ from the ones that pick the sun and sky directions, or the grain shows.
 fn dropped(alpha: f32, part: u32, clip: vec4f, step: f32) -> bool {
-  let extra = parts[part * 7u + 5u];
+  let extra = parts[part * ROWS + 5u];
   if (extra.y > 0.) { return alpha < extra.y; }
   if (abs(extra.w) < 2.5) { return false; }
   let grain = fract(52.9829189 * fract(dot(floor(clip.xy) + f32(part) * 7.3, vec2f(.06711056, .00583715))));
   return alpha < fract(grain + g.eye.w * step) + .001;
 }
+// The same for the picture itself, where a surface shows its reflections only in the passes with rays. So it is seen in as many of
+// those as its opacity allows, or they would come out grainy, and in the others so often that it is right on the whole.
+fn showing(alpha: f32) -> f32 {
+  let many = abs(g.ray_x.w);
+  if (g.ray_x.w > 0.) { return min(alpha * many, 1.); }
+  return max(alpha * many - 1., 0.) / (many - 1.);
+}
 @fragment fn shadow_fs(p: Point) {
   if (dropped(base(p).a, p.part, p.clip, .41421356)) { discard; }
 }
-fn glow_of(p: Point) -> vec3f { return parts[p.part * 7u + 4u].rgb * textureSample(glow_map, smooth_repeat, p.uv).rgb; }
+fn glow_of(p: Point) -> vec3f { return parts[p.part * ROWS + 4u].rgb * textureSample(glow_map, smooth_repeat, p.uv).rgb; }
 // What glows lets the light of lamps through, or a bulb would keep its own light inside.
 @fragment fn lamp_fs(p: Point) {
   let glow = glow_of(p);
@@ -175,9 +190,16 @@ fn shine(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f) -> vec3f {
   return f * min(a * a / (3.14159 * d * d) * vis * nl, 60.);
 }
 
-// `n` includes the normal map, `flat` does not.
-fn light(at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, rough: f32) -> vec3f {
-  let v = normalize(g.eye.xyz - at);
+// The sky and the ground as a surface sees them in direction `r`, blurred by its roughness.
+fn around(r: vec3f, rough: f32) -> vec3f {
+  let blur = .04 + rough * .9;
+  let far = mix(g.ground.rgb, sky(normalize(vec3f(r.x, max(r.y, 0.) + rough * .3, r.z))), smoothstep(-blur, blur, r.y));
+  // The bright air around the sun gives metal something to show.
+  return far + g.sun_color.rgb * .22 * pow(max(dot(r, g.sun_dir.xyz), 0.), mix(20., 3., rough));
+}
+// `v` leads to the eye. `n` includes the normal map, `flat` does not. `shade` is the occlusion map, which dims only the light from all around.
+// `mirror` is what a ray found, and its w how much of the reflection that makes up.
+fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, rough: f32, shade: f32, mirror: vec4f) -> vec3f {
   let diffuse = albedo * (1. - metal);
   let f0 = mix(vec3f(.04), albedo, metal);
   let sun = g.sun_dir.xyz;
@@ -198,23 +220,20 @@ fn light(at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, rough: f32
     let slope = min(sqrt(1. - side * side) / side, 3.);
     let seen = lit_at(sky_map, g.sky_vp * vec4f(at + flat * g.sun_dir.w * (1.5 + slope), 1.), 4.);
     open = seen * 2. * up;
-    sum += diffuse * g.sky_color.rgb * open;
+    sum += diffuse * g.sky_color.rgb * open * shade;
     open = mix(seen, 1., .25);
   } else {
-    sum += diffuse * mix(g.horizon.rgb, g.zenith.rgb, .4) * (.5 + .5 * n.y);
+    sum += diffuse * mix(g.horizon.rgb, g.zenith.rgb, .4) * (.5 + .5 * n.y) * shade;
   }
   // Light thrown back up by the ground.
-  sum += diffuse * g.ground.rgb * (.5 - .5 * n.y) * mix(open, 1., .3);
-  // Reflections of the sky and the ground, blurred by roughness.
-  let r = reflect(-v, n);
-  let blur = .04 + rough * .9;
-  var mirror = mix(g.ground.rgb, sky(normalize(vec3f(r.x, max(r.y, 0.) + rough * .3, r.z))), smoothstep(-blur, blur, r.y));
-  // The bright air around the sun gives metal something to show.
-  mirror += g.sun_color.rgb * .22 * pow(max(dot(r, sun), 0.), mix(20., 3., rough));
+  sum += diffuse * g.ground.rgb * (.5 - .5 * n.y) * mix(open, 1., .3) * shade;
+  // Smooth surfaces look out of a dent in one direction, rough ones in all.
   let nv = max(dot(n, v), 0.);
+  let out = saturate(pow(nv + shade, exp2(-16. * rough - 1.)) - 1. + shade);
   let q = rough * vec4f(-1., -.0275, -.572, .022) + vec4f(1., .0425, 1.04, -.04);
   let e = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
-  sum += mirror * open * (f0 * (-1.04 * e + q.z) + (1.04 * e + q.w));
+  let far = mix(around(reflect(-v, n), rough) * open, mirror.rgb, mirror.w);
+  sum += far * out * (f0 * (-1.04 * e + q.z) + (1.04 * e + q.w));
   for (var i = 0u; i < u32(g.zenith.w); i++) {
     let lamp = g.lamps[i * 2u];
     let to = lamp.xyz - at;
@@ -232,28 +251,179 @@ fn misty(c: vec3f, at: vec3f) -> vec3f {
   return mix(c, g.horizon.rgb, smoothstep(g.fog.x, g.fog.y, distance(at, g.eye.xyz)));
 }
 
-@fragment fn part_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-  let o = p.part * 7u;
+// A place in `moving` has this bit, a place in `still` does not.
+const MOVING = 0x80000000u;
+const NOTHING = 0xffffffffu;
+fn fetch(i: u32) -> vec4u {
+  if ((i & MOVING) != 0u) { return moving[i & 0x7fffffffu]; }
+  return still[i];
+}
+// How far along the ray a box begins, or 1e30 when the ray misses it or already has something closer.
+fn enters(node: u32, o: vec3f, inv: vec3f, best: f32) -> f32 {
+  let a = (bitcast<vec3f>(fetch(node).xyz) - o) * inv;
+  let b = (bitcast<vec3f>(fetch(node + 1u).xyz) - o) * inv;
+  let near = max(max(min(a.x, b.x), min(a.y, b.y)), max(min(a.z, b.z), 0.));
+  let far = min(min(max(a.x, b.x), max(a.y, b.y)), min(max(a.z, b.z), best));
+  return select(1e30, near, near <= far * 1.000001);
+}
+struct Hit { far: f32, row: u32, part: u32, side: vec2f }
+// Colour and opacity of a hit, or its glow.
+fn hit_paint(h: Hit, glow: bool) -> vec4f {
+  let a = bitcast<vec4f>(fetch(h.row + 3u));
+  let b = fetch(h.row + 4u);
+  let uv = a.xy * (1. - h.side.x - h.side.y) + a.zw * h.side.x + bitcast<vec2f>(b.xy) * h.side.y;
+  let extra = parts[h.part * ROWS + 6u];
+  let pixel = textureSampleLevel(swatches, smooth_repeat, uv, u32(select(extra.z, extra.w, glow)), 0.);
+  if (glow) { return pixel * vec4f(parts[h.part * ROWS + 4u].rgb, 0.); }
+  let own = unpack4x8unorm(b.z);
+  return parts[h.part * ROWS + 3u] * own * own * pixel;
+}
+fn slow(d: vec3f) -> vec3f { return 1. / select(d, vec3f(1e-9), abs(d) < vec3f(1e-9)); }
+// The nearest thing a ray meets before `far`. `clip` picks which see-through things it passes.
+fn meet(start: vec3f, dir: vec3f, far: f32, clip: vec4f) -> Hit {
+  var hit = Hit(far, NOTHING, NOTHING, vec2f(0));
+  var o = start;
+  var d = dir;
+  var inv = slow(d);
+  var tree = MOVING;   // where the nodes of the tree at hand begin
+  var node = 0u;
+  var part = NOTHING;  // the part whose tree it is
+  var bottom = 0u;     // how much of the list belongs to the tree over all parts
+  var n = 0u;
+  var list: array<u32, 24>;
+  loop {
+    let at = tree + node;
+    let many = fetch(at + 1u).w;
+    let first = fetch(at).w;
+    if (many == 0u) {
+      let l = enters(tree + first, o, inv, hit.far);
+      let r = enters(tree + first + 2u, o, inv, hit.far);
+      if (min(l, r) < 1e30) {
+        if (max(l, r) < 1e30 && n < 24u) { list[n] = first + select(0u, 2u, l <= r); n++; }
+        node = first + select(2u, 0u, l <= r);
+        continue;
+      }
+    } else if (part == NOTHING) {
+      let p = first * ROWS + 7u;
+      let place = parts[p + 3u].w;
+      part = first;
+      bottom = n;
+      o = vec3f(dot(parts[p], vec4f(start, 1.)), dot(parts[p + 1u], vec4f(start, 1.)), dot(parts[p + 2u], vec4f(start, 1.)));
+      d = vec3f(dot(parts[p].xyz, dir), dot(parts[p + 1u].xyz, dir), dot(parts[p + 2u].xyz, dir));
+      inv = slow(d);
+      tree = select(u32(place), u32(-1. - place) | MOVING, place < 0.);
+      node = 0u;
+      continue;
+    } else {
+      let kind = abs(parts[part * ROWS + 5u].w);
+      let holes = kind > 2.5 || parts[part * ROWS + 5u].y > 0.;
+      for (var i = 0u; i < many; i++) {
+        let row = tree + first + i * 5u;
+        let a = bitcast<vec3f>(fetch(row).xyz);
+        let e = bitcast<vec3f>(fetch(row + 1u).xyz) - a;
+        let f = bitcast<vec3f>(fetch(row + 2u).xyz) - a;
+        let q = cross(d, f);
+        let det = dot(e, q);
+        // Negative from behind.
+        if (det == 0. || (kind % 2. == 0. && det < 0.)) { continue; }
+        let s = o - a;
+        let u = dot(s, q) / det;
+        let w = cross(s, e);
+        let v = dot(d, w) / det;
+        let t = dot(f, w) / det;
+        // A smooth surface of flat triangles must not meet its own back at the edge.
+        if (u < 0. || v < 0. || u + v > 1. || t <= 0. || t >= hit.far || (det < 0. && t < g.center.w * .01)) { continue; }
+        let next = Hit(t, row, part, vec2f(u, v));
+        if (holes && dropped(hit_paint(next, false).a, part, clip, .41421356)) { continue; }
+        hit = next;
+      }
+    }
+    if (part != NOTHING && n == bottom) { part = NOTHING; tree = MOVING; o = start; d = dir; inv = slow(d); }
+    if (n == 0u) { break; }
+    n--;
+    node = list[n];
+  }
+  return hit;
+}
+fn floor_light(v: vec3f, at: vec3f, mirror: vec4f) -> vec3f {
+  let c = light(v, at, vec3f(0, 1, 0), vec3f(0, 1, 0), g.floor.rgb, 0., max(g.floor.w, .04), 1., mirror);
+  return mix(misty(c, at), g.horizon.rgb, smoothstep(1.6, 12., distance(at.xz, g.center.xz) / g.center.w));
+}
+// How much a surface mirrors the scene instead of only the sky.
+fn mirroring(rough: f32) -> f32 { return 1. - smoothstep(.35, .5, rough); }
+// What a smooth surface shows of the scene, and how much of its reflection that is. A rough one looks a little elsewhere in each pass.
+fn mirrored(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, rough: f32, alpha: f32, clip: vec4f) -> vec4f {
+  let some = mirroring(rough);
+  let weight = max(alpha * g.ray_x.w, 1.);
+  if (some == 0.) { return vec4f(0); }
+  let grain = fract(52.9829189 * fract(dot(floor(clip.xy), vec2f(.06711056, .00583715))));
+  var m = n;
+  if (g.sun_color.w == 0.) {
+    // Counts only the passes that send out rays.
+    let turn = floor(g.eye.w / round(g.ray_x.w));
+    let a = rough * rough;
+    let x = fract(grain + turn * .7548777) * .98;
+    let way = 6.2831853 * fract(52.9829189 * fract(dot(floor(clip.yx) + 17., vec2f(.06711056, .00583715))) + turn * .5698403);
+    let high = sqrt((1. - x) / (1. + (a * a - 1.) * x));
+    let s = normalize(cross(n, select(vec3f(0, 1, 0), vec3f(1, 0, 0), abs(n.y) > .9)));
+    m = n * high + (s * cos(way) + cross(n, s) * sin(way)) * sqrt(max(1. - high * high, 0.));
+  }
+  var r = reflect(-v, m);
+  // Below its own surface a ray would only find the dark.
+  let up = dot(r, flat);
+  if (up < .02) { r = normalize(r + flat * (.02 - 2. * min(up, 0.))); }
+  let start = at + flat * g.center.w * 2e-4;
+  let down = (g.horizon.w - start.y) / r.y;
+  let floored = g.floor.w >= 0. && r.y < 0. && down > 0.;
+  let hit = meet(start, r, select(1e29, down, floored), clip);
+  let place = start + r * hit.far;
+  if (hit.part == NOTHING) {
+    if (floored) { return vec4f(floor_light(-r, place, vec4f(0)) * weight, some); }
+    return vec4f(around(r, rough) * weight, some);
+  }
+  let o = hit.part * ROWS;
+  let side = vec3f(1. - hit.side.x - hit.side.y, hit.side);
+  let k = unpack4x8snorm(fetch(hit.row).w).xyz * side.x + unpack4x8snorm(fetch(hit.row + 1u).w).xyz * side.y + unpack4x8snorm(fetch(hit.row + 2u).w).xyz * side.z;
+  var face = normalize(parts[o + 7u].xyz * k.x + parts[o + 8u].xyz * k.y + parts[o + 9u].xyz * k.z);
+  if (dot(face, r) > 0.) { face = -face; }
+  let c = light(-r, place, face, face, hit_paint(hit, false).rgb, parts[o + 5u].x, max(parts[o + 4u].w, .3), 1., vec4f(0)) + hit_paint(hit, true).rgb;
+  // A single pixel must not outshine the average of all passes.
+  return vec4f(min(misty(c, place), vec3f(8)) * weight, some);
+}
+
+fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
+  let o = p.part * ROWS;
   let glow = parts[o + 4u];
   let extra = parts[o + 5u];
   let c = base(p);
   let bump = textureSample(normal_map, smooth_repeat, p.uv).xyz * (255. / 127.) - 128. / 127.;
   let grit = textureSample(rough_map, smooth_repeat, p.uv);
+  let crease = textureSample(shade_map, smooth_repeat, p.uv).r;
   let shining = glow_of(p);
-  if (dropped(c.a, p.part, p.clip, .73205081)) { discard; }
+  if (dropped(select(c.a, showing(c.a), extra.y == 0.), p.part, p.clip, .635)) { discard; }
   var flat = normalize(p.normal);
   var n = flat;
   let relief = parts[o + 6u].x;
+  var rough = max(glow.w * grit.g, .04);
   if (relief != 0. && dot(p.tangent.xyz, p.tangent.xyz) > 0.) {
     let t = normalize(p.tangent.xyz - flat * dot(flat, p.tangent.xyz));
     n = normalize(t * bump.x * relief + cross(flat, t) * sign(p.tangent.w) * bump.y * relief + flat * max(bump.z, .01));
+    // Dents too small to be seen shorten the average of their normals. They still scatter light, so they count as roughness.
+    let wild = max(.98 - length(bump), 0.) * relief * relief;
+    rough = min(pow(pow(rough, 4.) + min(wild, .3), .25), 1.);
   }
   // A negative kind marks a mirrored part, whose triangles run the other way round.
   let outside = front == (extra.w > 0.);
   let both = abs(extra.w) % 2. == 1.;
   if (!outside) { if (!both) { discard; } n = -n; flat = -flat; }
-  return vec4f(misty(light(p.at, n, flat, c.rgb, extra.x * grit.b, max(glow.w * grit.g, .04)) + shining, p.at), 1.);
+  let v = normalize(g.eye.xyz - p.at);
+  var mirror = vec4f(0, 0, 0, select(0., mirroring(rough), g.ray_x.w < 0.));
+  if (smooth_one) { mirror = mirrored(v, p.at, n, flat, rough, select(1., c.a, extra.y == 0. && abs(extra.w) > 2.5), p.clip); }
+  return vec4f(misty(light(v, p.at, n, flat, c.rgb, extra.x * grit.b, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror) + shining, p.at), 1.);
 }
+// Two of each, so that surfaces which mirror nothing do not pay for the others.
+@fragment fn part_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, false); }
+@fragment fn mirror_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, true); }
 
 struct Ground { @builtin(position) clip: vec4f, @location(0) at: vec3f }
 @vertex fn floor_vs(@builtin(vertex_index) i: u32) -> Ground {
@@ -261,10 +431,10 @@ struct Ground { @builtin(position) clip: vec4f, @location(0) at: vec3f }
   let at = vec3f(g.center.x + corner.x * g.center.w * 24., g.horizon.w, g.center.z + corner.y * g.center.w * 24.);
   return Ground(select(g.view_proj * vec4f(at, 1.), vec4f(0), g.floor.w < 0.), at);
 }
-@fragment fn floor_fs(p: Ground) -> @location(0) vec4f {
-  let c = light(p.at, vec3f(0, 1, 0), vec3f(0, 1, 0), g.floor.rgb, 0., max(g.floor.w, .04));
-  let far = distance(p.at.xz, g.center.xz) / g.center.w;
-  return vec4f(mix(misty(c, p.at), g.horizon.rgb, smoothstep(1.6, 12., far)), 1.);
+@fragment fn floor_fs(p: Ground) -> @location(0) vec4f { return vec4f(floor_light(normalize(g.eye.xyz - p.at), p.at, vec4f(0, 0, 0, select(0., mirroring(g.floor.w), g.ray_x.w < 0.))), 1.); }
+@fragment fn mirror_floor_fs(p: Ground) -> @location(0) vec4f {
+  let v = normalize(g.eye.xyz - p.at);
+  return vec4f(floor_light(v, p.at, mirrored(v, p.at, vec3f(0, 1, 0), vec3f(0, 1, 0), max(g.floor.w, .04), 1., p.clip)), 1.);
 }
 
 struct Screen { @builtin(position) clip: vec4f, @location(0) at: vec2f }
@@ -289,8 +459,48 @@ fn develop(light: vec3f) -> vec3f {
   c *= top / peak;
   return mix(c, vec3f(top), 1. - 1. / (.15 * (peak - top) + 1.));
 }
+// AgX by Troy Sobotka, with the curve fitted by Benjamin Wrensch and a little of the colour put back.
+fn film(light: vec3f) -> vec3f {
+  let into = mat3x3f(.842479062253094, .0423282422610123, .0423756549057051, .0784335999999992, .878468636469772, .0784336, .0792237451477643, .0791661274605434, .879142973793104);
+  let back = mat3x3f(1.19687900512017, -.0528968517574562, -.0529716355144438, -.0980208811401368, 1.15190312990417, -.0980434501171241, -.0990297440797205, -.0989611768448433, 1.15107367264116);
+  let x = saturate((log2(max(into * light, vec3f(1e-10))) + 12.47393) / 16.5);
+  let x2 = x * x;
+  let x4 = x2 * x2;
+  var c = 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + .4298 * x2 + .1191 * x - .00232;
+  c = pow(max(c, vec3f(0)), vec3f(1.2));
+  c = mix(vec3f(dot(c, vec3f(.2126, .7152, .0722))), c, 1.3);
+  return pow(max(back * c, vec3f(0)), vec3f(2.2));
+}
+
+// Bloom: what is brighter than white, in pictures that halve in size. On the way back up each adds the blurred one below it.
+fn dab(uv: vec2f) -> vec3f {
+  let edge = .5 / vec2f(textureDimensions(paint));
+  return textureSampleLevel(paint, smooth_repeat, clamp(uv, edge, 1. - edge), 0.).rgb;
+}
+fn dabs(p: Screen, wide: f32) -> vec3f {
+  let uv = p.at * vec2f(.5, -.5) + .5;
+  let o = wide / vec2f(textureDimensions(paint));
+  return (dab(uv + o) + dab(uv - o) + dab(uv + vec2f(o.x, -o.y)) + dab(uv + vec2f(-o.x, o.y))) * .25;
+}
+@fragment fn bright_fs(p: Screen) -> @location(0) vec4f {
+  let c = dabs(p, .5) / g.fog.z * g.ground.w;
+  let peak = max(c.r, max(c.g, c.b));
+  let over = max(peak - 1., 0.);
+  return vec4f(c * min(over, 8.) / max(peak, 1e-4), 1.);
+}
+@fragment fn down_fs(p: Screen) -> @location(0) vec4f { return vec4f(dabs(p, 1.), 1.); }
+@fragment fn up_fs(p: Screen) -> @location(0) vec4f {
+  return vec4f((dabs(p, 1.) + dabs(p, .5)) * .35, 1.);
+}
+
 @fragment fn finish_fs(p: Screen) -> @location(0) vec4f {
-  let c = saturate(develop(textureLoad(paint, vec2i(p.clip.xy), 0).rgb / g.fog.z * g.ground.w));
+  var light = textureLoad(paint, vec2i(p.clip.xy), 0).rgb / g.fog.z * g.ground.w;
+  if (g.sky_color.w > 0.) {
+    let edge = .5 / vec2f(textureDimensions(normal_map));
+    light += textureSampleLevel(normal_map, smooth_repeat, clamp(p.at * vec2f(.5, -.5) + .5, edge, 1. - edge), 0.).rgb * g.sky_color.w * .14;
+  }
+  var c = vec3f(0);
+  if (g.fog.w > 0.) { c = saturate(film(light)); } else { c = saturate(develop(light)); }
   let s = select(1.055 * pow(c, vec3f(1. / 2.4)) - .055, c * 12.92, c <= vec3f(.0031308));
   // A fixed grain hides the steps between eight-bit colours in soft gradients.
   let grain = fract(52.9829189 * fract(dot(floor(p.clip.xy), vec2f(.06711056, .00583715)))) - .5;
