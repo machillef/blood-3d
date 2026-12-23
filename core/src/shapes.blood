@@ -1,0 +1,110 @@
+/// Built-in shapes. Each one stands on its node's origin, so a height of 0 puts it on the floor.
+namespace b3d
+
+const PI: f32 = 3.1415927
+
+pub fn build_shape(s: Shape) -> Option<Model> {
+    let part = Part { verts: [], index: [], material: 0 }
+    match s {
+        .Empty | .Model { .. } => return .None
+        .Box { size, bevel } => box_into(size, bevel, mut part)
+        .Sphere { radius } => {
+            let ring: Vec<[f32; 4]> = []
+            for i in 0..33u64 { let (a, b) = std.f32.sin_cos(PI * i.to_f32() / 32.0); ring.push([a * radius, radius - b * radius, a, -b]) }
+            lathe(ring, 64, mut part)
+        }
+        .Cylinder { radius, top, height, bevel } => {
+            let side = math.Vec2.new(height, radius - top).normalize_or_zero()
+            let ring: Vec<[f32; 4]> = [[0.0, 0.0, 0.0, -1.0]]
+            let steps: u64 = if bevel > 0.0 { 6 } else { 1 }
+            // How far the outward direction turns between a flat end and the side.
+            let tilt = std.f32.atan2(side.y, side.x)
+            for i in 0..=steps { corner(-PI / 2.0 + (PI / 2.0 + tilt) * i.to_f32() / steps.to_f32(), (radius - bevel).max(0.0), bevel, bevel, mut ring) }
+            for i in 0..=steps { corner(tilt + (PI / 2.0 - tilt) * i.to_f32() / steps.to_f32(), (top - bevel).max(0.0), height - bevel, bevel, mut ring) }
+            ring.push([0.0, height, 0.0, 1.0])
+            lathe(ring, 64, mut part)
+        }
+        .Capsule { radius, height } => {
+            let ring: Vec<[f32; 4]> = []
+            for i in 0..=16u64 { corner(-PI / 2.0 + PI / 2.0 * i.to_f32() / 16.0, 0.0, radius, radius, mut ring) }
+            for i in 0..=16u64 { corner(PI / 2.0 * i.to_f32() / 16.0, 0.0, height - radius, radius, mut ring) }
+            lathe(ring, 48, mut part)
+        }
+        .Torus { radius, tube } => {
+            let ring: Vec<[f32; 4]> = []
+            for i in 0..=32u64 { corner(PI * 2.0 * i.to_f32() / 32.0, radius, tube, tube, mut ring) }
+            lathe(ring, 96, mut part)
+        }
+        .Plane { size } => {
+            let (x, z) = (size.x * 0.5, size.y * 0.5)
+            for (a, b) in [(-x, -z), (-x, z), (x, z), (x, -z)] { part.vertex(math.Vec3.new(a, 0.0, b), math.Vec3.Y, a, b, WHITE, 0, 0) }
+            part.index = [0, 1, 2, 0, 2, 3]
+        }
+    }
+    let both = s is .Plane(_)
+    .Some(Model { bones: [Bone { name: "shape", mesh: .Some(0) }], meshes: [Mesh { name: "shape", parts: [part] }], materials: [Material { name: "plain", double_sided: both }] })
+}
+
+/// One profile point on a circle: distance from the axis, height, and the outward direction.
+priv fn corner(angle: f32, x: f32, y: f32, r: f32, mut ring: Vec<[f32; 4]>) {
+    let (s, c) = std.f32.sin_cos(angle)
+    ring.push([(x + c * r).max(0.0), y + s * r, c, s])
+}
+
+/// Turns a profile around the Y axis. The profile runs from the bottom, up the outside, to the top.
+priv fn lathe(ring: Vec<[f32; 4]>, around: u64, mut part: Part) {
+    let up: f32 = 0.0
+    for i in 0..ring.len() {
+        let p = ring[i]
+        if i > 0 { let q = ring[i - 1]; up += ((p[0] - q[0]) * (p[0] - q[0]) + (p[1] - q[1]) * (p[1] - q[1])).sqrt() }
+        for k in 0..=around {
+            let turn = k.to_f32() / around.to_f32()
+            let (s, c) = if k == around { (0.0f32, 1.0f32) } else { std.f32.sin_cos(turn * PI * 2.0) }
+            part.vertex(math.Vec3.new(p[0] * c, p[1], p[0] * s), math.Vec3.new(p[2] * c, p[3], p[2] * s), turn, up, WHITE, 0, 0)
+        }
+    }
+    for i in 1..ring.len() {
+        let (q, p) = (ring[i - 1], ring[i])
+        if (p[0] - q[0]).abs() + (p[1] - q[1]).abs() < 1.0e-6 { continue }
+        for k in 0..around {
+            let a = ((i - 1) * (around + 1) + k).to_u32()
+            let b = a + around.to_u32() + 1
+            if q[0] > 1.0e-6 { part.index.push(a); part.index.push(b); part.index.push(a + 1) }
+            if p[0] > 1.0e-6 { part.index.push(a + 1); part.index.push(b); part.index.push(b + 1) }
+        }
+    }
+}
+
+priv fn box_into(size: math.Vec3, bevel: f32, mut part: Part) {
+    let half = size.scale(0.5)
+    let inner = half.sub(math.Vec3.splat(bevel))
+    let steps: u64 = if bevel > 0.0 { 4 } else { 0 }
+    let n = (steps + 1) * 2
+    // Each face is a grid: a rounded edge, the flat middle, a rounded edge.
+    let faces: [(math.Vec3, math.Vec3, math.Vec3); 6] = [
+        (math.Vec3.X, math.Vec3.NEG_Z, math.Vec3.Y), (math.Vec3.NEG_X, math.Vec3.Z, math.Vec3.Y),
+        (math.Vec3.Y, math.Vec3.X, math.Vec3.NEG_Z), (math.Vec3.NEG_Y, math.Vec3.X, math.Vec3.Z),
+        (math.Vec3.Z, math.Vec3.X, math.Vec3.Y), (math.Vec3.NEG_Z, math.Vec3.NEG_X, math.Vec3.Y)]
+    for (out, right, up) in faces {
+        let base = part.count().to_u32()
+        for j in 0..n {
+            for i in 0..n {
+                let normal = out.add(right.scale(lean(i, steps))).add(up.scale(lean(j, steps))).normalize_or_zero()
+                let sign = out.add(right.scale(if i <= steps { -1.0 } else { 1.0 })).add(up.scale(if j <= steps { -1.0 } else { 1.0 }))
+                let at = inner.mul(sign).add(normal.scale(bevel))
+                part.vertex(at.add(math.Vec3.new(0.0, half.y, 0.0)), normal, at.dot(right), at.dot(up), WHITE, 0, 0)
+            }
+        }
+        for j in 0..n - 1 {
+            for i in 0..n - 1 {
+                let a = base + (j * n + i).to_u32()
+                let b = a + n.to_u32()
+                for x in [a, a + 1, b + 1, a, b + 1, b] { part.index.push(x) }
+            }
+        }
+    }
+}
+priv fn lean(i: u64, steps: u64) -> f32 {
+    if steps == 0 { return 0.0 }
+    if i <= steps { -std.f32.tan(PI / 4.0 * (1.0 - i.to_f32() / steps.to_f32())) } else { std.f32.tan(PI / 4.0 * (i - steps - 1).to_f32() / steps.to_f32()) }
+}

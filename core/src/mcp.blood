@@ -1,0 +1,71 @@
+/// The MCP server: JSON-RPC on stdin and stdout, one message on each line.
+namespace b3d
+
+const WELCOME: str = "blood-3d builds, checks and renders 3D scenes kept in JSON files. Call guide once before your first scene. Then open, edit in batches, look with render, and validate."
+
+pub fn serve() -> u8 needs { std.sys.Stdio, std.sys.Fs, Gpu } {
+    let session = Session.new()
+    let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 33554432 })
+    try {
+        while lines.next_line_bytes()? is .Some(raw) {
+            if raw.len() == 0 { continue }
+            let v = (try std.json.Value.parse(std.text.from_utf8_lossy(raw))).ok() ?? .Null
+            if respond(mut session, v) is .Some(a) { std.sys.Stdio.write_out("${a.encode()}\n")? }
+        }
+        0
+    } catch { _ => 1 }
+}
+
+priv fn refusal(id: std.json.Value, code: i64, says: str) -> Option<std.json.Value> {
+    .Some(obj().put("jsonrpc", text("2.0")).put("id", id.clone()).put("error", obj().put("code", std.json.Value.from_i64(code)).put("message", text(says)).done()).done())
+}
+
+/// The answer to one message. Notifications get none.
+pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs, Gpu } {
+    if !v.is_object() { return refusal(.Null, -32700, "this line is not a JSON-RPC message") }
+    let id = at(v, "id")
+    if id.is_null() { return .None }
+    let params = at(v, "params")
+    let result = match word(v, "method") {
+        m if m == "initialize" => {
+            let asked = word(params, "protocolVersion")
+            obj().put("protocolVersion", text(if asked == "" { "2025-06-18" } else { asked })).put("capabilities", obj().put("tools", obj().done()).done())
+                .put("serverInfo", obj().put("name", text("blood-3d")).put("version", text(VERSION)).done()).put("instructions", text(WELCOME)).done()
+        }
+        m if m == "ping" => obj().done()
+        m if m == "tools/list" => {
+            let all: Vec<std.json.Value> = []
+            for t in tools() {
+                let reads = t.name == "guide" || t.name == "inspect" || t.name == "validate"
+                all.push(obj().put("name", text(t.name)).put("description", text(t.says)).put("inputSchema", schema(t))
+                    .put("annotations", obj().put("readOnlyHint", flag(reads)).put("destructiveHint", flag(!reads)).put("openWorldHint", flag(false)).done()).done())
+            }
+            obj().put("tools", list(all)).done()
+        }
+        m if m == "tools/call" => {
+            let args = at(params, "arguments")
+            call(mut s, word(params, "name"), if args.is_null() { obj().done() } else { args })
+        }
+        m => return refusal(id, -32601, "unknown method $m")
+    }
+    .Some(obj().put("jsonrpc", text("2.0")).put("id", id).put("result", result).done())
+}
+
+priv fn words(says: str) -> std.json.Value { obj().put("type", text("text")).put("text", text(says)).done() }
+priv fn call(mut s: Session, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, Gpu } {
+    try {
+        let reply = run(mut s, name, args)?
+        let blocks: Vec<std.json.Value> = [words(if name == "guide" { word(reply.data, "guide") } else { reply.data.encode() })]
+        if reply.picture is .Some(shot) {
+            // The model sees a JPEG, which is much smaller. A file asked for with "out" is a PNG.
+            let small = try { image.jpeg_encode(shot, 88)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
+            blocks.push(obj().put("type", text("image")).put("data", text(std.enc.base64_str(small, std.enc.Base64.Standard))).put("mimeType", text("image/jpeg")).done())
+        }
+        obj().put("content", list(blocks)).done()
+    } catch { Fault { code, says, hint } => obj().put("content", list([words(problem(code, says, hint).encode())])).put("isError", flag(true)).done() }
+}
+pub fn problem(code: str, says: str, hint: str) -> std.json.Value {
+    let o = obj().put("code", text(code)).put("says", text(says))
+    if hint != "" { o = (move o).put("hint", text(hint)) }
+    obj().put("error", (move o).done()).done()
+}

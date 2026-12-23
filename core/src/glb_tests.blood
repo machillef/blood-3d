@@ -1,0 +1,142 @@
+/// GLB files: sound ones of many shapes, and broken ones, which must be refused in words and never trap.
+namespace b3d
+
+/// Builds a binary chunk and the JSON that describes it.
+struct Kit { bin: std.bytes.Bytes, views: Vec<str>, accessors: Vec<str> }
+fn Kit.new() -> Kit { Kit { bin: std.bytes.Bytes.new(), views: [], accessors: [] } }
+fn Kit.floats(mut k: Kit, xs: [f32], form: str, width: u64) {
+    k.views.push("{\"buffer\":0,\"byteOffset\":${k.bin.len()},\"byteLength\":${xs.len() * 4}}")
+    k.accessors.push("{\"bufferView\":${k.views.len() - 1},\"componentType\":5126,\"count\":${xs.len() / width},\"type\":\"$form\"}")
+    for x in xs { k.bin.push_u32_le(x.to_bits()) }
+}
+fn Kit.bytes(mut k: Kit, xs: [u8], form: str, width: u64, more: str) {
+    k.views.push("{\"buffer\":0,\"byteOffset\":${k.bin.len()},\"byteLength\":${xs.len()}}")
+    k.accessors.push("{\"bufferView\":${k.views.len() - 1},\"componentType\":5121,\"count\":${xs.len() / width},\"type\":\"$form\"$more}")
+    k.bin.push_bytes(xs)
+    while k.bin.len() % 4 != 0 { k.bin.push_byte(0) }
+}
+fn Kit.pack(k: Kit, rest: str) -> Vec<u8> {
+    pack_glb("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"byteLength\":${k.bin.len()}}],\"bufferViews\":[${std.text.join(k.views.clone(), ",")}],\"accessors\":[${std.text.join(k.accessors.clone(), ",")}],$rest}", k.bin)
+}
+
+/// A strip of two joints that bends half a turn over one second, with an embedded picture.
+pub fn bending_strip() -> Vec<u8> {
+    let k = Kit.new()
+    k.floats([-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, -0.5, 1.0, 0.0, 0.5, 1.0, 0.0, -0.5, 2.0, 0.0, 0.5, 2.0, 0.0], "VEC3", 3)
+    k.bytes([0, 0, 255, 0, 0, 128, 255, 128, 0, 255, 255, 255], "VEC2", 2, ",\"normalized\":true")
+    k.bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], "VEC4", 4, "")
+    k.bytes([255, 0, 0, 0, 255, 0, 0, 0, 128, 127, 0, 0, 128, 127, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0], "VEC4", 4, ",\"normalized\":true")
+    k.bytes([0, 1, 2, 3, 4, 5], "SCALAR", 1, "")
+    k.floats([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0], "MAT4", 16)
+    k.floats([0.0, 1.0], "SCALAR", 1)
+    k.floats([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0], "VEC4", 4)
+    let png = (try image.png_encode(image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255] })).ok() ?? []
+    k.bytes(png, "SCALAR", 1, "")
+    k.pack("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"rig\",\"children\":[1,3]},{\"name\":\"low\",\"children\":[2]},{\"name\":\"high\",\"translation\":[0,1,0]},{\"name\":\"strip\",\"mesh\":0,\"skin\":0}],
+        \"skins\":[{\"joints\":[1,2],\"inverseBindMatrices\":5}],\"images\":[{\"bufferView\":8,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0}],
+        \"materials\":[{\"name\":\"cloth\",\"doubleSided\":true,\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0},\"metallicFactor\":0},\"normalTexture\":{\"index\":0}}],
+        \"meshes\":[{\"name\":\"strip\",\"primitives\":[{\"mode\":5,\"material\":0,\"indices\":4,\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3}}]}],
+        \"animations\":[{\"name\":\"Bend\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":6,\"output\":7}]}]")
+}
+/// One triangle, with room to add or change parts of the file.
+fn triangle(mesh: str, nodes: str) -> Vec<u8> {
+    let k = Kit.new()
+    k.floats([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], "VEC3", 3)
+    k.bytes([0, 1, 2], "SCALAR", 1, "")
+    k.pack("\"nodes\":$nodes,\"meshes\":[{\"primitives\":[$mesh]}]")
+}
+const PLAIN: str = "{\"attributes\":{\"POSITION\":0},\"indices\":1}"
+
+fn complaint(file: [u8]) -> str { try { read_glb(file)?; "" } catch { Fault { code, says, .. } => { assert code == "bad_glb"; says } } }
+fn swapped(file: [u8], old: str, new: str) -> Vec<u8> {
+    // Keep the length, so that only the content is wrong.
+    assert old.len() == new.len()
+    let out = file.to_vec()
+    let at = std.bytes.find(file, 0, file.len(), old)
+    assert at < file.len()
+    for i in 0..new.len() { out[at + i] = new.byte(i) }
+    out
+}
+
+test "a skinned, textured and animated strip is read whole" {
+    let m = read_glb(bending_strip())?
+    assert m.bones.len() == 4 && m.triangles() == 4
+    assert m.bones[0].name == "rig" && m.bones[0].parent.is_none()
+    assert m.images.len() == 1 && m.images[0].w == 2 && m.images[0].pixels[0] == 255
+    assert m.materials[0].image == .Some(0) && m.materials[0].double_sided && m.materials[0].metallic == 0.0
+    assert m.clips.len() == 1 && m.clips[0].name == "Bend" && m.clips[0].length == 1.0
+    assert m.warnings.len() == 1 && m.warnings[0].contains("normalTexture")
+    // No normals in the file, so the flat ones face the viewer.
+    let p = m.meshes[0].parts[0]
+    assert p.skinned && p.count() == 12
+    for i in 0..p.count() { assert std.f32.from_bits(p.verts[i * STRIDE + 5]) > 0.99 }
+    // Halfway through, the upper joint has turned a quarter about z.
+    let half = m.pose(.Some(0), 0.5)
+    let high = for i in 0..m.bones.len() { if m.bones[i].name == "high" { break i } } else { 0 }
+    let tip = half[high].transform_point3(math.Vec3.new(0.0, 1.0, 0.0))
+    assert tip.distance(math.Vec3.new(-1.0, 1.0, 0.0)) < 0.001
+}
+
+test "steps, splines, matrices, strides and fans are read" {
+    let k = Kit.new()
+    // Positions and normals share one view.
+    k.views.push("{\"buffer\":0,\"byteLength\":96,\"byteStride\":24}")
+    for (x, y) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] { for v in [x, y, 0.0, 0.0, 0.0, 1.0] { k.bin.push_u32_le(v.to_bits()) } }
+    k.accessors.push("{\"bufferView\":0,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"}")
+    k.accessors.push("{\"bufferView\":0,\"byteOffset\":12,\"componentType\":5126,\"count\":4,\"type\":\"VEC3\"}")
+    k.floats([0.0, 2.0], "SCALAR", 1)
+    k.floats([0.0, 0.0, 0.0, 4.0, 0.0, 0.0], "VEC3", 3)
+    k.floats([0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 3.0, 3.0, 3.0, 0.0, 0.0, 0.0], "VEC3", 3)
+    let m = read_glb(k.pack("\"nodes\":[{\"mesh\":0},{\"mesh\":0,\"matrix\":[2,0,0,0,0,2,0,0,0,0,2,0,5,6,7,1]}],\"meshes\":[{\"primitives\":[{\"mode\":6,\"attributes\":{\"POSITION\":0,\"NORMAL\":1}},{\"mode\":1,\"attributes\":{\"POSITION\":0}}]}],
+        \"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}},{\"sampler\":1,\"target\":{\"node\":0,\"path\":\"scale\"}}],\"samplers\":[{\"input\":2,\"output\":3,\"interpolation\":\"STEP\"},{\"input\":2,\"output\":4,\"interpolation\":\"CUBICSPLINE\"}]}]"))?
+    assert m.triangles() == 4 && m.meshes[0].parts.len() == 1 && m.warnings.len() == 1
+    let p = m.pose(.Some(0), 1.0)
+    assert p[0].translation == math.Vec3.ZERO && (p[0].x_axis.x - 2.0).abs() < 0.001
+    assert p[1].transform_point3(math.Vec3.X) == math.Vec3.new(7.0, 6.0, 7.0)
+}
+
+test "broken files are refused in words" {
+    let good = triangle(PLAIN, "[{\"mesh\":0}]")
+    assert complaint(good) == ""
+    let strip = bending_strip()
+    let cases: Vec<(Vec<u8>, str)> = [
+        ([], "too few"), (b"{\"asset\":{}}   ".to_vec(), ".gltf text"), (b"PK00000000000000".to_vec(), "not a GLB"),
+        (good[0..good.len() - 4].to_vec(), "cut short"), (swapped(good, "JSON", "JUNK"), "not JSON"), (swapped(good, "\"asset\"", "\"asset\\"), "cannot be read"),
+        (swapped(good, "\"count\":3", "\"count\":9"), "past the end"), (swapped(good, "\"count\":3", "\"count\":-"), "cannot be read"), (swapped(good, "VEC3", "VEC2"), "wrong type"), (swapped(good, "5126", "5127"), "component type"),
+        (swapped(good, "\"buffer\":0", "\"buffer\":1"), "second buffer"), (triangle("{\"attributes\":{\"POSITION\":7}}", "[{\"mesh\":0}]"), "only 2"),
+        (triangle("{\"attributes\":{}}", "[{\"mesh\":0}]"), "no positions"), (triangle("{}", "[{\"mesh\":0}]"), "no attributes"), (triangle("{\"attributes\":{\"POSITION\":0},\"mode\":9}", "[{\"mesh\":0}]"), "unknown mode"),
+        (triangle(PLAIN, "[{\"mesh\":3}]"), "\"mesh\" is 3"), (triangle(PLAIN, "[{\"children\":[0]}]"), "no triangles"), (triangle(PLAIN, "[{\"children\":[5]}]"), "does not exist"), (triangle(PLAIN, "[{\"children\":[2]},{\"children\":[2]},{\"mesh\":0}]"), "two parents"),
+        (triangle(PLAIN, "[{\"mesh\":0,\"scale\":[1,1e99,1]}]"), "finite"), (triangle(PLAIN, "[{\"mesh\":0}],\"extensionsRequired\":[\"KHR_draco_mesh_compression\"]"), "KHR_draco"),
+        (swapped(strip, "\"joints\":[1,2]", "\"joints\":[1,9]"), "does not exist"), (swapped(strip, "PNG", "BAD"), "cannot be decoded"), (swapped(strip, "\"output\":7", "\"output\":0"), "wrong type"), (swapped(strip, "\"input\":6", "\"input\":4"), "6 times"),
+    ]
+    for (file, words) in cases {
+        let says = complaint(file)
+        if !says.contains(words) { dbg((says.clone(), words.clone())) }
+        assert says.contains(words)
+    }
+    let bad_index = good.clone()
+    bad_index[bad_index.len() - 2] = 77
+    assert complaint(bad_index).contains("index 77")
+    let nan = good.clone()
+    let at = nan.len() - 40
+    for (i, b) in [(0u64, 0u8), (1, 0), (2, 192), (3, 127)] { nan[at + i] = b }
+    assert complaint(nan).contains("finite")
+}
+
+/// Whatever bytes are damaged, the reader answers. A trap would fail the test.
+test "damaged files never trap" (seed: u64) {
+    let good = bending_strip()
+    let x = seed.wrapping_mul(0x9e3779b97f4a7c15) | 1
+    for _ in 0..150 {
+        let file = good.clone()
+        for _ in 0..3 {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            // Mostly the JSON, where a changed digit does the most harm.
+            let at = if x & 3 == 0 { (x >> 20) % file.len() } else { 20 + (x >> 20) % (file.len() * 3 / 4) }
+            file[at] = if x & 4 == 0 { '0' + ((x >> 9) % 10).to_u8() } else { ((x >> 9) & 255).to_u8() }
+        }
+        if (try read_glb(file)).ok() is .Some(m) { for c in 0..m.clips.len() { let _ = m.pose(.Some(c), 0.3) } }
+    }
+}

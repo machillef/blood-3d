@@ -1,0 +1,192 @@
+/// Finds what is wrong with a scene: numbers, files, things that float, sink or run into each other, and the camera.
+namespace b3d
+
+pub struct Finding { pub level: str, pub code: str, pub item: str, pub says: str }
+pub fn Finding.json(f: Finding) -> std.json.Value { obj().put("level", text(f.level)).put("code", text(f.code)).put("item", text(f.item)).put("says", text(f.says)).done() }
+
+/// Gaps and overlaps up to this many metres count as touching.
+const SLACK: f32 = 0.02
+const FAR: f32 = 1000.0
+
+/// The corners of one drawn part in the scene.
+pub struct Solid { pub node: u64, pub points: Vec<math.Vec3>, pub index: Vec<u32>, pub bound: math.Aabb }
+pub fn solids(posed: Posed, lib: Library) -> Vec<Solid> {
+    let out: Vec<Solid> = []
+    for d in posed.draws {
+        let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
+        let s = Solid { node: d.node, points: [spot(d, p, posed.joints, i) for i in 0..p.count()], index: p.index.clone(), bound: nothing() }
+        for at in s.points { s.bound = math.Aabb.new(s.bound.min.min(at), s.bound.max.max(at)) }
+        out.push(s)
+    }
+    out
+}
+/// Every height at which the surface crosses the vertical line through (x, z).
+priv fn crossings(s: Solid, x: f32, z: f32, mut out: Vec<f32>) {
+    out.clear()
+    if x < s.bound.min.x || x > s.bound.max.x || z < s.bound.min.z || z > s.bound.max.z { return }
+    for t in 0..s.index.len() / 3 {
+        let (a, b, c) = (s.points[s.index[t * 3].to_u64()], s.points[s.index[t * 3 + 1].to_u64()], s.points[s.index[t * 3 + 2].to_u64()])
+        let area = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)
+        if area == 0.0 { continue }
+        let v = ((x - a.x) * (c.z - a.z) - (c.x - a.x) * (z - a.z)) / area
+        let w = ((b.x - a.x) * (z - a.z) - (x - a.x) * (b.z - a.z)) / area
+        if v < 0.0 || w < 0.0 || v + w > 1.0 { continue }
+        out.push(a.y + (b.y - a.y) * v + (c.y - a.y) * w)
+    }
+}
+/// The highest surface at or below `from`, straight down.
+pub fn below(all: [Solid], from: math.Vec3, scene: Scene, only: Option<u64>) -> Option<f32> {
+    let best: Option<f32> = .None
+    let ys: Vec<f32> = []
+    for s in all {
+        if only is .Some(k) && !scene.under(s.node, k) { continue }
+        crossings(s, from.x, from.z, mut ys)
+        for y in ys { if y <= from.y && y > (best ?? -1.0e30) { best = .Some(y) } }
+    }
+    best
+}
+/// Whether a point lies more than the slack inside a closed surface, judged up and down.
+priv fn inside(s: Solid, at: math.Vec3, mut ys: Vec<f32>) -> bool {
+    if at.y <= s.bound.min.y || at.y >= s.bound.max.y { return false }
+    // A little to the side, since a line exactly through a shared edge would count both triangles.
+    crossings(s, at.x + 0.000137, at.z + 0.000071, mut ys)
+    let above: u64 = 0
+    let close = false
+    for y in ys { if y > at.y { above += 1 }; if (y - at.y).abs() < SLACK { close = true } }
+    above % 2 == 1 && !close
+}
+/// Whether part of `a` is inside `b`: its corners and the middles of its triangles, up to a few hundred of them.
+priv fn enters(a: Solid, b: Solid) -> bool {
+    let ys: Vec<f32> = []
+    let box = math.Aabb.new(b.bound.min.add(math.Vec3.splat(SLACK)), b.bound.max.sub(math.Vec3.splat(SLACK)))
+    let near = [i for i in 0..a.index.len() / 3 if box.contains(middle(a, i)) || box.contains(a.points[a.index[i * 3].to_u64()])]
+    let step = near.len() / 300 + 1
+    let i: u64 = 0
+    while i < near.len() {
+        if inside(b, middle(a, near[i]), mut ys) || inside(b, a.points[a.index[near[i] * 3].to_u64()], mut ys) { return true }
+        i += step
+    }
+    false
+}
+priv fn middle(s: Solid, t: u64) -> math.Vec3 { s.points[s.index[t * 3].to_u64()].add(s.points[s.index[t * 3 + 1].to_u64()]).add(s.points[s.index[t * 3 + 2].to_u64()]).scale(1.0 / 3.0) }
+/// Whether `a` stands on `b`: one of its lowest corners has the surface of `b` right under it.
+priv fn stands(a: Solid, b: Solid) -> bool {
+    let ys: Vec<f32> = []
+    let tries: u64 = 0
+    for p in a.points {
+        if p.y > a.bound.min.y + SLACK { continue }
+        tries += 1
+        if tries > 40 { break }
+        crossings(b, p.x, p.z, mut ys)
+        for y in ys { if (y - p.y).abs() <= SLACK { return true } }
+    }
+    false
+}
+
+priv fn finite(v: math.Vec3) -> bool { v.is_finite() }
+
+pub fn check(s: Scene, lib: Library, cast: Cast, wide: f32) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    for n in s.nodes {
+        let bad = if !finite(n.position) { "position" } else if !finite(n.rotation) { "rotation" } else if !finite(n.scale) { "scale" } else { "" }
+        if bad != "" { out.push(Finding { level: "error", code: "bad_number", item: n.id.clone(), says: "its $bad is not a finite number" }) }
+        else if n.scale.x.abs().min(n.scale.y.abs()).min(n.scale.z.abs()) < 1.0e-6 { out.push(Finding { level: "error", code: "flat_scale", item: n.id.clone(), says: "a scale of 0 makes it vanish. Use hidden instead" }) }
+    }
+    for l in s.lamps { if !finite(l.position) { out.push(Finding { level: "error", code: "bad_number", item: l.id.clone(), says: "its position is not a finite number" }) } }
+    if !finite(s.camera.eye) || !finite(s.camera.target) { out.push(Finding { level: "error", code: "bad_number", item: "camera", says: "its eye or target is not a finite number" }) }
+    for t in cast.troubles { out.push(Finding { level: "error", code: t.fault.code.clone(), item: t.node.clone(), says: t.fault.says.clone() }) }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].shape is .Model { clip, .. } && clip != "" && cast.models[i] is .Some(k) {
+            let names = [c.name.clone() for c in lib.models[k].clips]
+            if !names.contains(clip) { out.push(Finding { level: "error", code: "no_clip", item: s.nodes[i].id.clone(), says: "the file has no clip \"$clip\". ${if names.len() == 0 { "It has none at all" } else { "It has: ${std.text.join(names, ", ")}" }}" }) }
+        }
+    }
+    // Nothing below makes sense with numbers that are not numbers.
+    if (for f in out { if f.code == "bad_number" { break true } } else { false }) { return out }
+
+    let posed = pose(s, lib, cast)
+    let all = solids(posed, lib)
+    // A thing is a node with a shape together with everything below it.
+    let owner = [thing_of(s, i) for i in 0..s.nodes.len()]
+    let tops: Vec<u64> = []
+    for a in all { if !tops.contains(owner[a.node]) { tops.push(owner[a.node]) } }
+    let bounds: Vec<math.Aabb> = []
+    for t in tops { let b = nothing(); for a in all { if owner[a.node] == t && some(a.bound) { b = join(b, a.bound) } }; bounds.push(b) }
+    let floor = s.floor.height
+    // Which things reach the floor, directly or over others.
+    let held = [s.floor.show && b.min.y <= floor + SLACK for b in bounds]
+    let touch: Vec<(u64, u64)> = []
+    for i in 0..tops.len() {
+        for j in i + 1..tops.len() {
+            let near = math.Aabb.new(bounds[i].min.sub(math.Vec3.splat(SLACK)), bounds[i].max.add(math.Vec3.splat(SLACK)))
+            if !near.intersects(bounds[j]) { continue }
+            let (hit, rest) = (false, false)
+            for a in all {
+                if owner[a.node] != tops[i] || hit { continue }
+                let reach = math.Aabb.new(a.bound.min.sub(math.Vec3.splat(SLACK)), a.bound.max.add(math.Vec3.splat(SLACK)))
+                for b in all {
+                    if owner[b.node] != tops[j] || hit || !reach.intersects(b.bound) { continue }
+                    hit = enters(a, b) || enters(b, a)
+                    rest = rest || hit || stands(a, b) || stands(b, a)
+                }
+            }
+            if rest { touch.push((i, j)) }
+            if hit && !allowed(s, tops[i], "overlap") && !allowed(s, tops[j], "overlap") {
+                out.push(Finding { level: "warning", code: "overlap", item: s.nodes[tops[i]].id.clone(), says: "it runs into \"${s.nodes[tops[j]].id}\". Move one of them, or allow overlap" })
+            }
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for (i, j) in touch { if held[i] != held[j] { held[i] = true; held[j] = true; changed = true } }
+    }
+    for i in 0..tops.len() {
+        let n = s.nodes[tops[i]]
+        let b = bounds[i]
+        if !some(b) { continue }
+        if b.min.x < -FAR || b.min.y < -FAR || b.min.z < -FAR || b.max.x > FAR || b.max.y > FAR || b.max.z > FAR { out.push(Finding { level: "warning", code: "far_away", item: n.id.clone(), says: "it reaches more than 1000 m from the origin" }) }
+        if s.floor.show && b.max.y < floor && !allowed(s, tops[i], "below_floor") { out.push(Finding { level: "error", code: "below_floor", item: n.id.clone(), says: "all of it is under the floor" }) }
+        else if s.floor.show && b.min.y < floor - SLACK && !allowed(s, tops[i], "below_floor") { out.push(Finding { level: "warning", code: "below_floor", item: n.id.clone(), says: "it sinks ${about(floor - b.min.y).encode()} m into the floor" }) }
+        if s.floor.show && !held[i] && n.body.is_none() && !allowed(s, tops[i], "floating") {
+            let gap = below(all, math.Vec3.new((b.min.x + b.max.x) * 0.5, b.min.y, (b.min.z + b.max.z) * 0.5), s, .None) ?? floor
+            out.push(Finding { level: "warning", code: "floating", item: n.id.clone(), says: "nothing holds it up. What is under it is ${about(b.min.y - gap).encode()} m lower" })
+        }
+    }
+    let c = s.camera
+    if c.eye.distance(c.target) < 1.0e-5 { out.push(Finding { level: "error", code: "camera", item: "camera", says: "its eye and target are the same point" }) }
+    else if all.len() > 0 {
+        let ys: Vec<f32> = []
+        for a in all { if a.bound.contains(c.eye) && inside(a, c.eye, mut ys) { out.push(Finding { level: "warning", code: "camera", item: "camera", says: "it is inside \"${s.nodes[a.node].id}\"" }); break } }
+        let (right, up, ahead) = axes(c)
+        let tall = std.f32.tan(c.fov * PI / 360.0)
+        let seen = for a in all {
+            let mid = a.bound.min.add(a.bound.max).scale(0.5).sub(c.eye)
+            let r = size(a.bound).length() * 0.5
+            let z = mid.dot(ahead)
+            if z > -r && mid.dot(right).abs() < z.max(0.0) * tall * wide + r && mid.dot(up).abs() < z.max(0.0) * tall + r { break true }
+        } else { false }
+        if !seen { out.push(Finding { level: "error", code: "camera", item: "camera", says: "it sees nothing of the scene" }) }
+    } else { out.push(Finding { level: "warning", code: "empty", item: "scene", says: "there is nothing to draw yet" }) }
+    if s.floor.show && c.eye.y < floor { out.push(Finding { level: "warning", code: "camera", item: "camera", says: "it is under the floor" }) }
+    if s.sun.intensity == 0.0 && s.air.ambient == 0.0 && s.lamps.len() == 0 { out.push(Finding { level: "warning", code: "dark", item: "sun", says: "no light reaches the scene" }) }
+    out
+}
+priv fn thing_of(s: Scene, i: u64) -> u64 {
+    let (at, top) = (i, i)
+    for _ in 0..s.nodes.len() {
+        let .Some(up) = s.find(s.nodes[at].parent) else { break }
+        if !(s.nodes[up].shape is .Empty) { top = up }
+        at = up
+    }
+    top
+}
+priv fn allowed(s: Scene, i: u64, code: str) -> bool {
+    let at = i
+    for _ in 0..=s.nodes.len() {
+        if s.nodes[at].allow.contains(code) { return true }
+        let .Some(up) = s.find(s.nodes[at].parent) else { return false }
+        at = up
+    }
+    false
+}

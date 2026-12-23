@@ -1,0 +1,234 @@
+/// The WGSL of every pass. Still pictures add up many passes, each with its own sun and sky direction, which gives
+/// soft shadows and real contact shade. A single pass is enough for a live window.
+namespace b3d
+
+pub const SHADER: str = r#"
+struct Globals {
+  view_proj: mat4x4f, sun_vp: mat4x4f, sky_vp: mat4x4f,
+  eye: vec4f,        // w: number of this pass
+  sun_dir: vec4f,    // w: size of a shadow texel
+  sun_color: vec4f,  // w: 1 when this is the only pass
+  sky_dir: vec4f,    // w: 1 when the sky is sampled from sky_dir
+  sky_color: vec4f,  // the light from sky_dir
+  zenith: vec4f,     // w: number of lamps
+  horizon: vec4f,    // w: height of the floor
+  ground: vec4f,     // w: exposure
+  floor: vec4f,      // w: roughness
+  center: vec4f,     // of the scene, w: radius
+  fog: vec4f,        // start, end, number of passes
+  ray_x: vec4f, ray_y: vec4f, ray_z: vec4f,
+  lamps: array<vec4f, 16>,  // position and range, colour
+}
+@group(0) @binding(0) var<uniform> g: Globals;
+@group(0) @binding(1) var<storage, read> parts: array<vec4f>;
+@group(0) @binding(2) var<storage, read> joints: array<vec4f>;
+@group(0) @binding(3) var sun_map: texture_depth_2d;
+@group(0) @binding(4) var sky_map: texture_depth_2d;
+@group(0) @binding(5) var near_enough: sampler_comparison;
+@group(1) @binding(0) var paint: texture_2d<f32>;
+@group(1) @binding(1) var smooth_repeat: sampler;
+
+struct Vertex {
+  @location(0) at: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
+  @location(3) color: vec4f, @location(4) joints: vec4u, @location(5) weights: vec4f,
+}
+struct Point {
+  @builtin(position) clip: vec4f,
+  @location(0) at: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f, @location(3) color: vec4f,
+  @location(4) @interpolate(flat) part: u32,
+}
+struct Rows { x: vec4f, y: vec4f, z: vec4f }
+
+fn place(v: Vertex, part: u32) -> Point {
+  let o = part * 6u;
+  var m = Rows(parts[o], parts[o + 1u], parts[o + 2u]);
+  let skin = u32(parts[o + 5u].z);
+  let total = dot(v.weights, vec4f(1));
+  if (skin > 0u && total > 0.) {
+    m = Rows(vec4f(0), vec4f(0), vec4f(0));
+    for (var i = 0; i < 4; i++) {
+      let k = (skin - 1u + v.joints[i]) * 3u;
+      let w = v.weights[i] / total;
+      m.x += joints[k] * w; m.y += joints[k + 1u] * w; m.z += joints[k + 2u] * w;
+    }
+  }
+  let p = vec4f(v.at, 1.);
+  let at = vec3f(dot(m.x, p), dot(m.y, p), dot(m.z, p));
+  // Normals turn with the cofactors of the matrix, which also copes with uneven and mirrored scales.
+  let c = mat3x3f(cross(m.y.xyz, m.z.xyz), cross(m.z.xyz, m.x.xyz), cross(m.x.xyz, m.y.xyz));
+  let flip = sign(dot(m.x.xyz, c[0]));
+  var out: Point;
+  out.at = at;
+  out.normal = vec3f(dot(c[0], v.normal), dot(c[1], v.normal), dot(c[2], v.normal)) * flip;
+  out.uv = v.uv;
+  out.color = vec4f(v.color.rgb * v.color.rgb, v.color.a * v.color.a);
+  out.part = part;
+  return out;
+}
+@vertex fn part_vs(v: Vertex, @builtin(instance_index) part: u32) -> Point {
+  var out = place(v, part);
+  out.clip = g.view_proj * vec4f(out.at, 1.);
+  return out;
+}
+@vertex fn sun_vs(v: Vertex, @builtin(instance_index) part: u32) -> Point {
+  var out = place(v, part);
+  out.clip = g.sun_vp * vec4f(out.at, 1.);
+  return out;
+}
+@vertex fn sky_vs(v: Vertex, @builtin(instance_index) part: u32) -> Point {
+  var out = place(v, part);
+  out.clip = g.sky_vp * vec4f(out.at, 1.);
+  return out;
+}
+
+fn base(p: Point) -> vec4f {
+  return parts[p.part * 6u + 3u] * p.color * textureSample(paint, smooth_repeat, p.uv);
+}
+// See-through surfaces drop a share of their pixels, a different one in each pass. Together they blend in any order.
+// The step must differ from the ones that pick the sun and sky directions, or the grain shows.
+fn dropped(alpha: f32, part: u32, clip: vec4f, step: f32) -> bool {
+  let extra = parts[part * 6u + 5u];
+  if (extra.y > 0.) { return alpha < extra.y; }
+  if (abs(extra.w) < 2.5) { return false; }
+  let grain = fract(52.9829189 * fract(dot(floor(clip.xy) + f32(part) * 7.3, vec2f(.06711056, .00583715))));
+  return alpha < fract(grain + g.eye.w * step) + .001;
+}
+@fragment fn shadow_fs(p: Point) {
+  if (dropped(base(p).a, p.part, p.clip, .41421356)) { discard; }
+}
+
+fn sky(dir: vec3f) -> vec3f { return mix(g.horizon.rgb, g.zenith.rgb, smoothstep(0., .7, dir.y)); }
+
+fn lit_at(map: texture_depth_2d, clip: vec4f, wide: f32) -> f32 {
+  let uv = clip.xy * vec2f(.5, -.5) + .5;
+  let texel = wide / f32(textureDimensions(map).x);
+  var sum = 0.;
+  for (var i = 0; i < 4; i++) {
+    let o = vec2f(f32(i & 1) - .5, f32(i >> 1) - .5) * texel;
+    sum += textureSampleCompareLevel(map, near_enough, uv + o, clip.z);
+  }
+  let out = any(abs(clip.xy) > vec2f(.999)) || clip.z > 1.;
+  return select(sum * .25, 1., out);
+}
+
+fn shine(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f) -> vec3f {
+  let h = normalize(v + l);
+  let nl = max(dot(n, l), 0.);
+  let nv = max(dot(n, v), 1e-3);
+  let nh = max(dot(n, h), 0.);
+  let a = max(rough * rough, .003);
+  let d = nh * nh * (a * a - 1.) + 1.;
+  let k = a * .5;
+  let vis = .25 / ((nl * (1. - k) + k) * (nv * (1. - k) + k));
+  let f = f0 + (1. - f0) * pow(1. - max(dot(v, h), 0.), 5.);
+  return f * min(a * a / (3.14159 * d * d) * vis * nl, 60.);
+}
+
+fn light(at: vec3f, n: vec3f, albedo: vec3f, metal: f32, rough: f32) -> vec3f {
+  let v = normalize(g.eye.xyz - at);
+  let diffuse = albedo * (1. - metal);
+  let f0 = mix(vec3f(.04), albedo, metal);
+  let sun = g.sun_dir.xyz;
+  var sum = vec3f(0);
+  let nl = max(dot(n, sun), 0.);
+  if (nl > 0.) {
+    let slope = clamp(sqrt(1. - nl * nl) / nl, 0., 3.);
+    let above = at + n * g.sun_dir.w * (1. + slope);
+    let seen = lit_at(sun_map, g.sun_vp * vec4f(above, 1.), select(1.5, 3., g.sun_color.w > 0.));
+    sum += seen * g.sun_color.rgb * (diffuse / 3.14159 * nl + shine(n, v, sun, rough, f0));
+  }
+  // Light from the sky: one direction of many, or the average of all when there is only this pass.
+  var open = 1.;
+  if (g.sky_dir.w > 0.) {
+    let up = max(dot(n, g.sky_dir.xyz), 0.);
+    let slope = clamp(sqrt(1. - up * up) / max(up, .01), 0., 3.);
+    let seen = lit_at(sky_map, g.sky_vp * vec4f(at + n * g.sun_dir.w * (1.5 + slope), 1.), 4.);
+    open = seen * 2. * up;
+    sum += diffuse * g.sky_color.rgb * open;
+    open = mix(seen, 1., .25);
+  } else {
+    sum += diffuse * mix(g.horizon.rgb, g.zenith.rgb, .4) * (.5 + .5 * n.y);
+  }
+  // Light thrown back up by the ground.
+  sum += diffuse * g.ground.rgb * (.5 - .5 * n.y) * mix(open, 1., .3);
+  // Reflections of the sky and the ground, blurred by roughness.
+  let r = reflect(-v, n);
+  let blur = .04 + rough * .9;
+  var mirror = mix(g.ground.rgb, sky(normalize(vec3f(r.x, max(r.y, 0.) + rough * .3, r.z))), smoothstep(-blur, blur, r.y));
+  // The bright air around the sun gives metal something to show.
+  mirror += g.sun_color.rgb * .22 * pow(max(dot(r, sun), 0.), mix(20., 3., rough));
+  let nv = max(dot(n, v), 0.);
+  let q = rough * vec4f(-1., -.0275, -.572, .022) + vec4f(1., .0425, 1.04, -.04);
+  let e = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
+  sum += mirror * open * (f0 * (-1.04 * e + q.z) + (1.04 * e + q.w));
+  for (var i = 0u; i < u32(g.zenith.w); i++) {
+    let lamp = g.lamps[i * 2u];
+    let to = lamp.xyz - at;
+    let d2 = max(dot(to, to), 1e-4);
+    let l = to / sqrt(d2);
+    let fade = pow(saturate(1. - pow(d2 / (lamp.w * lamp.w), 2.)), 2.);
+    sum += g.lamps[i * 2u + 1u].rgb * fade / max(d2, .01) * (diffuse / 3.14159 * max(dot(n, l), 0.) + shine(n, v, l, rough, f0));
+  }
+  return sum;
+}
+fn misty(c: vec3f, at: vec3f) -> vec3f {
+  if (g.fog.y <= 0.) { return c; }
+  return mix(c, g.horizon.rgb, smoothstep(g.fog.x, g.fog.y, distance(at, g.eye.xyz)));
+}
+
+@fragment fn part_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  let o = p.part * 6u;
+  let glow = parts[o + 4u];
+  let extra = parts[o + 5u];
+  let c = base(p);
+  if (dropped(c.a, p.part, p.clip, .73205081)) { discard; }
+  var n = normalize(p.normal);
+  // A negative kind marks a mirrored part, whose triangles run the other way round.
+  let outside = front == (extra.w > 0.);
+  let both = abs(extra.w) % 2. == 1.;
+  if (!outside) { if (!both) { discard; } n = -n; }
+  return vec4f(misty(light(p.at, n, c.rgb, extra.x, max(glow.w, .04)) + glow.rgb, p.at), 1.);
+}
+
+struct Ground { @builtin(position) clip: vec4f, @location(0) at: vec3f }
+@vertex fn floor_vs(@builtin(vertex_index) i: u32) -> Ground {
+  let corner = array(vec2f(-1, -1), vec2f(-1, 1), vec2f(1, 1), vec2f(-1, -1), vec2f(1, 1), vec2f(1, -1))[i];
+  let at = vec3f(g.center.x + corner.x * g.center.w * 24., g.horizon.w, g.center.z + corner.y * g.center.w * 24.);
+  return Ground(select(g.view_proj * vec4f(at, 1.), vec4f(0), g.floor.w < 0.), at);
+}
+@fragment fn floor_fs(p: Ground) -> @location(0) vec4f {
+  let c = light(p.at, vec3f(0, 1, 0), g.floor.rgb, 0., max(g.floor.w, .04));
+  let far = distance(p.at.xz, g.center.xz) / g.center.w;
+  return vec4f(mix(misty(c, p.at), g.horizon.rgb, smoothstep(1.6, 12., far)), 1.);
+}
+
+struct Screen { @builtin(position) clip: vec4f, @location(0) at: vec2f }
+@vertex fn screen_vs(@builtin(vertex_index) i: u32) -> Screen {
+  let at = vec2f(f32(i & 1u) * 4. - 1., f32(i >> 1u) * 4. - 1.);
+  return Screen(vec4f(at, 1., 1.), at);
+}
+@fragment fn sky_fs(p: Screen) -> @location(0) vec4f {
+  return vec4f(sky(normalize(g.ray_x.xyz * p.at.x + g.ray_y.xyz * p.at.y + g.ray_z.xyz)), 1.);
+}
+@fragment fn add_fs(p: Screen) -> @location(0) vec4f { return textureLoad(paint, vec2i(p.clip.xy), 0); }
+
+// Khronos PBR Neutral: keeps colours as chosen and only rolls off the highlights.
+fn develop(light: vec3f) -> vec3f {
+  let low = min(light.r, min(light.g, light.b));
+  let offset = select(.04, low - 6.25 * low * low, low < .08);
+  var c = light - offset;
+  let peak = max(c.r, max(c.g, c.b));
+  if (peak < .76) { return c; }
+  let d = 1. - .76;
+  let top = 1. - d * d / (peak + d - .76);
+  c *= top / peak;
+  return mix(c, vec3f(top), 1. - 1. / (.15 * (peak - top) + 1.));
+}
+@fragment fn finish_fs(p: Screen) -> @location(0) vec4f {
+  let c = saturate(develop(textureLoad(paint, vec2i(p.clip.xy), 0).rgb / g.fog.z * g.ground.w));
+  let s = select(1.055 * pow(c, vec3f(1. / 2.4)) - .055, c * 12.92, c <= vec3f(.0031308));
+  // A fixed grain hides the steps between eight-bit colours in soft gradients.
+  let grain = fract(52.9829189 * fract(dot(floor(p.clip.xy), vec2f(.06711056, .00583715)))) - .5;
+  return vec4f(s + grain / 255., 1.);
+}
+"#

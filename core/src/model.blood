@@ -1,0 +1,134 @@
+/// Geometry in memory. GLB files and built-in shapes both end up as a `Model`.
+namespace b3d
+
+/// Words of one vertex: position 3, normal 3, uv 2 as float bits, then colour, joints and weights as four bytes each.
+pub const STRIDE: u64 = 11
+pub const WHITE: u32 = 0xffffffff
+
+pub struct Part { pub verts: Vec<u32>, pub index: Vec<u32>, pub material: u64, pub skinned: bool = false }
+pub fn Part.point(p: Part, i: u64) -> math.Vec3 {
+    let o = i * STRIDE
+    math.Vec3.new(std.f32.from_bits(p.verts[o]), std.f32.from_bits(p.verts[o + 1]), std.f32.from_bits(p.verts[o + 2]))
+}
+pub fn Part.count(p: Part) -> u64 { p.verts.len() / STRIDE }
+pub fn Part.vertex(mut p: Part, at: math.Vec3, normal: math.Vec3, u: f32, v: f32, color: u32, joints: u32, weights: u32) {
+    for x in [at.x, at.y, at.z, normal.x, normal.y, normal.z, u, v] { p.verts.push(x.to_bits()) }
+    p.verts.push(color)
+    p.verts.push(joints)
+    p.verts.push(weights)
+}
+
+pub struct Material {
+    pub name: str = ""
+    /// Linear colour and opacity.
+    pub color: math.Vec4 = math.Vec4.ONE
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 0.7
+    pub glow: math.Vec3 = math.Vec3.ZERO
+    pub image: Option<u64> = .None
+    /// Pixels with less opacity than this are holes. Zero for none.
+    pub cutoff: f32 = 0.0
+    pub blend: bool = false
+    pub double_sided: bool = false
+}
+pub struct Bone {
+    pub name: str
+    pub parent: Option<u64> = .None
+    pub move_by: math.Vec3 = math.Vec3.ZERO
+    pub turn: math.Quat = math.Quat.IDENTITY
+    pub scale: math.Vec3 = math.Vec3.ONE
+    /// Set when the file gives a matrix, which animation cannot change.
+    pub fixed: Option<math.Transform> = .None
+    pub mesh: Option<u64> = .None
+    pub skin: Option<u64> = .None
+}
+pub struct Skin { pub joints: Vec<u64>, pub inverse: Vec<math.Transform> }
+@derive(Copy, Eq) pub enum Channel { Move, Turn, Scale }
+@derive(Copy, Eq) pub enum Blend { Linear, Step, Cubic }
+pub struct Track { pub bone: u64, pub channel: Channel, pub blend: Blend, pub times: Vec<f32>, pub values: Vec<f32> }
+pub struct Clip { pub name: str, pub length: f32, pub tracks: Vec<Track> }
+pub struct Mesh { pub name: str, pub parts: Vec<Part> }
+pub struct Model {
+    /// Parents always come before their children.
+    pub bones: Vec<Bone> = []
+    pub meshes: Vec<Mesh> = []
+    pub materials: Vec<Material> = []
+    pub images: Vec<image.Image> = []
+    pub skins: Vec<Skin> = []
+    pub clips: Vec<Clip> = []
+    /// What the file holds that is not drawn.
+    pub warnings: Vec<str> = []
+}
+pub fn Model.vertices(m: Model) -> u64 { let n: u64 = 0; for b in m.bones { if b.mesh is .Some(k) { for p in m.meshes[k].parts { n += p.count() } } }; n }
+pub fn Model.triangles(m: Model) -> u64 { let n: u64 = 0; for b in m.bones { if b.mesh is .Some(k) { for p in m.meshes[k].parts { n += p.index.len() / 3 } } }; n }
+
+/// The colour a screen shows for "#rrggbb", as linear light.
+pub fn linear(c: u32) -> math.Vec3 {
+    math.Vec3.new(ramp((c >> 16) & 255), ramp((c >> 8) & 255), ramp(c & 255))
+}
+priv fn ramp(b: u32) -> f32 {
+    let x = b.to_f32() / 255.0
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+priv fn cubic(a: f32, out: f32, into: f32, b: f32, s: f32, gap: f32) -> f32 {
+    let (s2, s3) = (s * s, s * s * s)
+    (2.0 * s3 - 3.0 * s2 + 1.0) * a + (s3 - 2.0 * s2 + s) * gap * out + (3.0 * s2 - 2.0 * s3) * b + (s3 - s2) * gap * into
+}
+/// The four numbers of a track at `time`. The last one is unused except for turns.
+priv fn Track.sample(t: Track, time: f32) -> [f32; 4] {
+    let w: u64 = if t.channel == .Turn { 4 } else { 3 }
+    let last = t.times.len() - 1
+    let step: u64 = if t.blend == .Cubic { 3 } else { 1 }
+    let mid: u64 = if t.blend == .Cubic { w } else { 0 }
+    let k: u64 = 0
+    // The last key at or before `time`.
+    let high = last
+    while k < high {
+        let m = (k + high + 1) / 2
+        if t.times[m] <= time { k = m } else { high = m - 1 }
+    }
+    let out: [f32; 4] = [0.0; 4]
+    let a = k * step * w + mid
+    if time <= t.times[0] || k == last || t.blend == .Step {
+        for h in 0..w { out[h] = t.values[a + h] }
+        return out
+    }
+    let b = (k + 1) * step * w + mid
+    let gap = t.times[k + 1] - t.times[k]
+    let s = (time - t.times[k]) / gap
+    if t.blend == .Cubic {
+        for h in 0..w { out[h] = cubic(t.values[a + h], t.values[a + w + h], t.values[b - w + h], t.values[b + h], s, gap) }
+        return out
+    }
+    if t.channel == .Turn {
+        let q = quat_at(t.values, a).slerp(quat_at(t.values, b), s)
+        return [q.x, q.y, q.z, q.w]
+    }
+    for h in 0..w { out[h] = t.values[a + h] + (t.values[b + h] - t.values[a + h]) * s }
+    out
+}
+priv fn quat_at(v: [f32], i: u64) -> math.Quat { math.Quat.from_xyzw(v[i], v[i + 1], v[i + 2], v[i + 3]).normalize_or_identity() }
+
+/// Where every bone is, `time` seconds into a clip, in the model's own space.
+pub fn Model.pose(m: Model, clip: Option<u64>, time: f32) -> Vec<math.Transform> {
+    let moves = [b.move_by for b in m.bones]
+    let turns = [b.turn for b in m.bones]
+    let scales = [b.scale for b in m.bones]
+    if clip is .Some(c) {
+        for t in m.clips[c].tracks {
+            let v = t.sample(time)
+            match t.channel {
+                .Move => { moves[t.bone] = math.Vec3.new(v[0], v[1], v[2]) }
+                .Scale => { scales[t.bone] = math.Vec3.new(v[0], v[1], v[2]) }
+                .Turn => { turns[t.bone] = math.Quat.from_xyzw(v[0], v[1], v[2], v[3]).normalize_or_identity() }
+            }
+        }
+    }
+    let out: Vec<math.Transform> = []
+    for i in 0..m.bones.len() {
+        let own = m.bones[i].fixed ?? math.Transform.from_scale_rotation_translation(scales[i], turns[i], moves[i])
+        out.push(if m.bones[i].parent is .Some(p) { out[p].mul(own) } else { own })
+    }
+    out
+}

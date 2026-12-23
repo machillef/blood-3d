@@ -1,0 +1,109 @@
+/// Commands through both doors, in a file system kept in memory.
+namespace b3d
+
+fn send(mut s: Session, name: str, args: str) -> std.json.Value needs { std.sys.Fs, Gpu } {
+    let answer = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")) ?? .Null
+    let result = at(answer, "result")
+    js(word(at(result, "content").at(0) ?? .Null, "text"))
+}
+fn code(mut s: Session, name: str, args: str) -> str needs { std.sys.Fs, Gpu } { try { run(mut s, name, js(args))?; "" } catch { Fault { code, .. } => code } }
+
+const STEPS: [(str, str); 11] = [
+    ("open", "{\"scene\":\"D/s.json\",\"new\":true,\"name\":\"yard\"}")
+    ("add", "{\"scene\":\"D/s.json\",\"id\":\"table\",\"shape\":{\"kind\":\"box\",\"size\":[2,0.8,1],\"bevel\":0.05}}")
+    ("add", "{\"scene\":\"D/s.json\",\"id\":\"cup\",\"position\":[0.4,9,0.1],\"shape\":{\"kind\":\"cylinder\",\"radius\":0.1,\"height\":0.2},\"on\":\"table\"}")
+    ("edit", "{\"scene\":\"D/s.json\",\"changes\":[{\"do\":\"update\",\"id\":\"cup\",\"material\":{\"color\":\"#336699\"}},{\"do\":\"transform\",\"id\":\"cup\",\"move\":[0.1,0,0],\"turn\":[0,30,0],\"grow\":1.5},{\"do\":\"light\",\"id\":\"lamp\",\"position\":[0,3,0]},{\"do\":\"light\",\"id\":\"sun\",\"elevation\":30}]}")
+    ("camera", "{\"scene\":\"D/s.json\",\"fit\":\"scene\",\"azimuth\":40,\"fov\":30}")
+    ("environment", "{\"scene\":\"D/s.json\",\"fog\":[10,60],\"floor\":{\"color\":\"#808080\"}}")
+    ("step", "{\"scene\":\"D/s.json\",\"ticks\":30}")
+    ("inspect", "{\"scene\":\"D/s.json\"}"), ("validate", "{\"scene\":\"D/s.json\"}")
+    ("export", "{\"scene\":\"D/s.json\",\"out\":\"D/s.glb\"}"), ("inspect", "{\"scene\":\"D/s.glb\"}")
+]
+test "MCP and the command line give the same answers and the same files" {
+    provide { std.sys.MemFs, NoGpu } {
+        let session = Session.new()
+        for (name, args) in STEPS {
+            let mine = run(mut Session.new(), name, js(args.replace("D/", "/a/")))?.data.encode()
+            let theirs = send(mut session, name, args.replace("D/", "/b/")).encode()
+            if mine.replace("/a/", "") != theirs.replace("/b/", "") { dbg((mine.clone(), theirs.clone())) }
+            assert mine.replace("/a/", "") == theirs.replace("/b/", "")
+            assert std.sys.Fs.read("/a/s.json")? == std.sys.Fs.read("/b/s.json")?
+        }
+        assert std.sys.Fs.read("/a/s.glb")? == std.sys.Fs.read("/b/s.glb")?
+        let s = load("/a/s.json")?
+        // The cup stands on the table top, moved and grown from there.
+        assert s.nodes[1].position.distance(math.Vec3.new(0.5, 0.8, 0.1)) < 0.00001 && s.nodes[1].scale == math.Vec3.splat(1.5) && s.nodes[1].paint.color == .Some(0x336699)
+        assert s.lamps.len() == 1 && s.sun.elevation == 30.0 && s.tick == 30
+        // An exported scene comes back with the same size and triangles.
+        let (scene, file) = (run(mut Session.new(), "inspect", js("{\"scene\":\"/a/s.json\"}"))?.data, run(mut Session.new(), "inspect", js("{\"scene\":\"/a/s.glb\"}"))?.data)
+        assert at(scene, "triangles").encode() == at(file, "triangles").encode() && at(scene, "bounds").encode() == at(file, "bounds").encode()
+    }
+}
+
+test "words on the command line become the same arguments" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let got = read_args(tool("add")?, ["add", "s.json", "--id", "post", "--position", "1,-2,0.5", "--scale", "2", "--hidden", "--shape", "{\"kind\":\"box\"}", "--allow", "overlap, floating"])?
+        assert got.encode() == "{\"scene\":\"s.json\",\"id\":\"post\",\"position\":[1,-2,0.5],\"scale\":2,\"hidden\":true,\"shape\":{\"kind\":\"box\"},\"allow\":[\"overlap\",\"floating\"]}"
+    }
+}
+
+test "changes land together or not at all" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = Session.new()
+        let _ = run(mut s, "open", js("{\"scene\":\"/s.json\",\"new\":true}"))?
+        let _ = run(mut s, "edit", js("{\"scene\":\"/s.json\",\"changes\":[{\"do\":\"add\",\"id\":\"a\",\"shape\":{\"kind\":\"box\"}},{\"do\":\"add\",\"id\":\"b\",\"parent\":\"a\",\"position\":[0,1,0],\"shape\":{\"kind\":\"sphere\"}},{\"do\":\"light\",\"id\":\"l\",\"parent\":\"b\"}]}"))?
+        let before = std.sys.Fs.read_text("/s.json")?
+        for (name, args, want) in [
+            ("edit", "{\"scene\":\"/s.json\",\"changes\":[{\"do\":\"remove\",\"id\":\"a\"},{\"do\":\"remove\",\"id\":\"zzz\"}]}", "no_node"), ("edit", "{\"scene\":\"/s.json\",\"changes\":[{\"do\":\"explode\"}]}", "bad_argument")
+            ("add", "{\"scene\":\"/s.json\",\"id\":\"a\"}", "id_taken"), ("update", "{\"scene\":\"/s.json\",\"id\":\"a\",\"parent\":\"b\"}", "bad_scene"), ("update", "{\"scene\":\"/s.json\",\"id\":\"a\",\"colour\":\"#ffffff\"}", "bad_argument")
+            ("transform", "{\"scene\":\"/s.json\",\"id\":\"a\",\"move\":\"up\"}", "bad_argument"), ("open", "{\"scene\":\"/s.json\",\"new\":true}", "scene_exists"), ("open", "{\"scene\":\"/none.json\"}", "no_file")
+            ("step", "{\"scene\":\"/s.json\",\"ticks\":-1}", "bad_argument"), ("fly", "{}", "bad_command"), ("render", "{\"scene\":\"/s.json\"}", "no_gpu"), ("render", "{\"scene\":\"/s.json\",\"width\":5}", "bad_argument")] {
+            let got = code(mut s, name, args)
+            if got != want { dbg((args.clone(), got.clone(), want.clone())) }
+            assert got == want && std.sys.Fs.read_text("/s.json")? == before
+        }
+        let dry = run(mut s, "edit", js("{\"scene\":\"/s.json\",\"dry\":true,\"changes\":[{\"do\":\"transform\",\"id\":\"a\",\"move\":[0,3,0]}]}"))?.data
+        assert dry.encode().contains("floating") && std.sys.Fs.read_text("/s.json")? == before
+        // Another kind of shape replaces the old one, null takes a field away, and children leave with their parent.
+        let _ = run(mut s, "edit", js("{\"scene\":\"/s.json\",\"changes\":[{\"do\":\"update\",\"id\":\"b\",\"shape\":{\"kind\":\"torus\"},\"position\":null}]}"))?
+        assert load("/s.json")?.nodes[1].shape is .Torus { .. } && load("/s.json")?.nodes[1].position == math.Vec3.ZERO
+        let _ = run(mut s, "remove", js("{\"scene\":\"/s.json\",\"id\":\"a\"}"))?
+        assert load("/s.json")?.nodes.len() == 0 && load("/s.json")?.lamps.len() == 0
+    }
+}
+
+test "a changed GLB is read again, and a skinned one is posed and exported" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = Session.new()
+        std.sys.Fs.make_dir_all("/art")?
+        std.sys.Fs.write("/art/strip.glb", bending_strip())?
+        let _ = run(mut s, "open", js("{\"scene\":\"/s.json\",\"new\":true}"))?
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"strip\",\"shape\":{\"kind\":\"model\",\"file\":\"art/strip.glb\",\"clip\":\"Bend\"}}"))?
+        let rest = run(mut s, "inspect", js("{\"scene\":\"/s.json\"}"))?.data
+        let _ = run(mut s, "step", js("{\"scene\":\"/s.json\",\"ticks\":30}"))?
+        let bent = run(mut s, "inspect", js("{\"scene\":\"/s.json\"}"))?.data
+        assert word(rest, "hash") != word(bent, "hash") && at(rest, "bounds").encode() != at(bent, "bounds").encode()
+        let _ = run(mut s, "export", js("{\"scene\":\"/s.json\",\"out\":\"/bent.glb\"}"))?
+        assert at(run(mut s, "inspect", js("{\"scene\":\"/bent.glb\"}"))?.data, "bounds").encode() == at(bent, "bounds").encode()
+        // Saved elsewhere, the scene still finds its model.
+        let _ = run(mut s, "save", js("{\"scene\":\"/s.json\",\"to\":\"/deep/er/t.json\"}"))?
+        assert at(run(mut s, "validate", js("{\"scene\":\"/deep/er/t.json\"}"))?.data, "errors").as_u64() == .Some(0)
+        std.sys.Fs.write("/art/strip.glb", b"not a model at all".to_vec())?
+        assert run(mut s, "validate", js("{\"scene\":\"/s.json\"}"))?.data.encode().contains("bad_glb")
+    }
+}
+
+test "the tool table is sound" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = Session.new()
+        let listed = at(at(respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")) ?? .Null, "result"), "tools")
+        assert listed.len() == tools().len() && listed.len() == 17
+        for t in tools() {
+            assert t.says.len() > 10 && !t.says.contains("'do'")
+            for a in t.args { let k = a.kind; assert a.says.len() > 4 && (k == "text" || k == "number" || k == "flag" || k == "vec" || k == "list" || k == "object") }
+        }
+        assert respond(mut s, js("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")).is_none()
+        assert at(respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}")) ?? .Null, "error").is_object()
+        assert at(respond(mut s, .Null) ?? .Null, "error").is_object()
+    }
+}

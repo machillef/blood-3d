@@ -1,0 +1,111 @@
+/// Writes a scene as one GLB file, posed at its tick, for Blender or any other program.
+namespace b3d
+
+priv struct Writer3 { bin: std.bytes.Bytes, views: Vec<std.json.Value>, accessors: Vec<std.json.Value> }
+priv fn Writer3.view(mut w: Writer3, bytes: [u8]) -> u64 {
+    while w.bin.len() % 4 != 0 { w.bin.push_byte(0) }
+    w.views.push(obj().put("buffer", count(0)).put("byteOffset", count(w.bin.len())).put("byteLength", count(bytes.len())).done())
+    w.bin.push_bytes(bytes)
+    w.views.len() - 1
+}
+priv fn Writer3.numbers(mut w: Writer3, bytes: [u8], n: u64, component: u64, form: str, range: Option<math.Aabb>) -> u64 {
+    let o = obj().put("bufferView", count(w.view(bytes))).put("componentType", count(component)).put("count", count(n)).put("type", text(form))
+    if range is .Some(b) { o = (move o).put("min", exact3(b.min)).put("max", exact3(b.max)) }
+    w.accessors.push((move o).done())
+    w.accessors.len() - 1
+}
+priv fn matrix_json(t: math.Transform) -> std.json.Value {
+    list([exact(x) for x in [t.x_axis.x, t.x_axis.y, t.x_axis.z, 0.0f32, t.y_axis.x, t.y_axis.y, t.y_axis.z, 0.0f32, t.z_axis.x, t.z_axis.y, t.z_axis.z, 0.0f32, t.translation.x, t.translation.y, t.translation.z, 1.0f32]])
+}
+
+pub fn write_glb(s: Scene, lib: Library, posed: Posed) -> Vec<u8> fails { Fault } {
+    let w = Writer3 { bin: std.bytes.Bytes.new(), views: [], accessors: [] }
+    let (nodes, meshes, materials, images, textures): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [], [], [])
+    let shared: Map<str, u64> = Map.new<str, u64>()
+    let children: Vec<Vec<u64>> = [[] for _ in s.nodes]
+    let roots: Vec<u64> = []
+    for i in 0..s.nodes.len() { if s.find(s.nodes[i].parent) is .Some(p) { children[p].push(i) } else { roots.push(i) } }
+    let parts: Vec<std.json.Value> = []
+    for d in posed.draws {
+        let m = lib.models[d.model]
+        let p = m.meshes[d.mesh].parts[d.part]
+        let k = painted(m.materials[p.material], s.nodes[d.node].paint)
+        let skin = d.joints.is_some()
+        // A skinned part is written as it stands, in scene space.
+        let inverse = posed.worlds[d.node].try_inverse() ?? math.Transform.IDENTITY
+        let place = if skin { inverse } else { inverse.mul(d.world) }
+        let look = "look ${d.node} ${d.model} ${p.material}"
+        if shared.lookup(look).is_none() {
+            let pbr = obj().put("baseColorFactor", list([exact(k.color.x), exact(k.color.y), exact(k.color.z), exact(k.color.w)])).put("metallicFactor", exact(k.metallic)).put("roughnessFactor", exact(k.roughness))
+            if k.image is .Some(i) {
+                let name = "image ${d.model} $i"
+                if shared.lookup(name).is_none() {
+                    let png = try { image.png_encode(m.images[i])? } catch { _ => fail Fault { code: "bad_image", says: "a texture cannot be encoded" } }
+                    images.push(obj().put("bufferView", count(w.view(png))).put("mimeType", text("image/png")).done())
+                    textures.push(obj().put("source", count(images.len() - 1)).done())
+                    shared.insert(name.clone(), textures.len() - 1)
+                }
+                pbr = (move pbr).put("baseColorTexture", obj().put("index", count(shared.lookup(name) ?? 0)).done())
+            }
+            let o = obj().put("name", text(k.name)).put("pbrMetallicRoughness", (move pbr).done()).put("doubleSided", flag(k.double_sided))
+            let peak = k.glow.x.max(k.glow.y).max(k.glow.z)
+            if peak > 0.0 {
+                o = (move o).put("emissiveFactor", exact3(k.glow.scale(1.0 / peak.max(1.0))))
+                if peak > 1.0 { o = (move o).put("extensions", obj().put("KHR_materials_emissive_strength", obj().put("emissiveStrength", exact(peak)).done()).done()) }
+            }
+            if k.cutoff > 0.0 { o = (move o).put("alphaMode", text("MASK")).put("alphaCutoff", exact(k.cutoff)) } else if k.blend { o = (move o).put("alphaMode", text("BLEND")) }
+            materials.push((move o).done())
+            shared.insert(look.clone(), materials.len() - 1)
+        }
+        let form = if skin { "skinned ${parts.len()}" } else { "mesh ${d.model} ${d.mesh} ${d.part} ${shared.lookup(look) ?? 0}" }
+        if shared.lookup(form).is_none() {
+            let (at, normal, uv, color, index) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+            let range = nothing()
+            for i in 0..p.count() {
+                let v = if skin { spot(d, p, posed.joints, i) } else { p.point(i) }
+                range = math.Aabb.new(range.min.min(v), range.max.max(v))
+                for x in [v.x, v.y, v.z] { at.push_u32_le(x.to_bits()) }
+                for h in 3u64..6 { normal.push_u32_le(p.verts[i * STRIDE + h]) }
+                for h in 6u64..8 { uv.push_u32_le(p.verts[i * STRIDE + h]) }
+                for h in 0u32..4 { let c = ((p.verts[i * STRIDE + 8] >> (h * 8)) & 255).to_f32() / 255.0; color.push_u32_le((c * c).to_bits()) }
+            }
+            for x in p.index { index.push_u32_le(x) }
+            let a = obj().put("POSITION", count(w.numbers(at, p.count(), 5126, "VEC3", .Some(range))))
+            // The normals of a bent skin would be wrong, so the reader works them out.
+            if !skin { a = (move a).put("NORMAL", count(w.numbers(normal, p.count(), 5126, "VEC3", .None))) }
+            a = (move a).put("TEXCOORD_0", count(w.numbers(uv, p.count(), 5126, "VEC2", .None)))
+            if (for i in 0..p.count() { if p.verts[i * STRIDE + 8] != WHITE { break true } } else { false }) { a = (move a).put("COLOR_0", count(w.numbers(color, p.count(), 5126, "VEC4", .None))) }
+            meshes.push(obj().put("name", text(m.meshes[d.mesh].name)).put("primitives", list([obj().put("attributes", (move a).done()).put("indices", count(w.numbers(index, p.index.len(), 5125, "SCALAR", .None))).put("material", count(shared.lookup(look) ?? 0)).done()])).done())
+            shared.insert(form.clone(), meshes.len() - 1)
+        }
+        children[d.node].push(s.nodes.len() + parts.len())
+        parts.push(obj().put("name", text("${s.nodes[d.node].id} part")).put("matrix", matrix_json(place)).put("mesh", count(shared.lookup(form) ?? 0)).done())
+    }
+    for i in 0..s.nodes.len() {
+        let up = if s.find(s.nodes[i].parent) is .Some(p) { posed.worlds[p].try_inverse() ?? math.Transform.IDENTITY } else { math.Transform.IDENTITY }
+        let o = obj().put("name", text(s.nodes[i].id)).put("matrix", matrix_json(if s.nodes[i].parent == "" { posed.worlds[i] } else { up.mul(posed.worlds[i]) }))
+        if children[i].len() > 0 { o = (move o).put("children", list([count(c) for c in children[i]])) }
+        nodes.push((move o).done())
+    }
+    for p in move parts { nodes.push(p) }
+    if meshes.len() == 0 { fail Fault { code: "empty", says: "there is nothing to export" } }
+    while w.bin.len() % 4 != 0 { w.bin.push_byte(0) }
+    let o = obj().put("asset", obj().put("version", text("2.0")).put("generator", text("blood-3d")).done()).put("scene", count(0)).put("scenes", list([obj().put("nodes", list([count(r) for r in roots])).done()]))
+        .put("extensionsUsed", list([text("KHR_materials_emissive_strength")])).put("nodes", list(nodes)).put("meshes", list(meshes)).put("materials", list(materials))
+    if images.len() > 0 { o = (move o).put("images", list(images)).put("textures", list(textures)) }
+    let size = w.bin.len()
+    let json = (move o).put("buffers", list([obj().put("byteLength", count(size)).done()])).put("bufferViews", list(w.views)).put("accessors", list(w.accessors)).done()
+    pack_glb(json.encode(), w.bin)
+}
+pub fn pack_glb(json: str, bin: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let (a, b) = ((json.len() + 3) / 4 * 4, (bin.len() + 3) / 4 * 4)
+    for x in [0x46546c67u32, 2, (28 + a + b).to_u32(), a.to_u32(), 0x4e4f534a] { out.push_u32_le(x) }
+    out.push_str(json)
+    for _ in json.len()..a { out.push_byte(' ') }
+    out.push_u32_le(b.to_u32())
+    out.push_u32_le(0x004e4942)
+    out.push_bytes(bin)
+    for _ in bin.len()..b { out.push_byte(0) }
+    out.into_vec()
+}
