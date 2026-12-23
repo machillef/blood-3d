@@ -11,6 +11,7 @@ if systemd-run --user --scope -q true 2>/dev/null; then
   cap=(systemd-run --user --scope -q -p "MemoryMax=${BLOOD_MEMORY:-6G}" -p MemorySwapMax=0 nice)
 fi
 tools/fetch-wgpu.sh
+blood pkg fetch >/dev/null
 if (( $# )); then exec "${cap[@]}" blood "$@"; fi
 mkdir -p build
 "${cap[@]}" blood build b3d_app.main -o build/blood-3d

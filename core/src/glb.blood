@@ -4,6 +4,7 @@ namespace b3d
 const FILE_LIMIT: u64 = 536870912
 const VERTEX_LIMIT: u64 = 4000000
 const CORNER_LIMIT: u64 = 24000000
+const PIXEL_LIMIT: u64 = 268435456
 
 priv fn broken(says: str) -> Fault { Fault { code: "bad_glb", says: says.clone(), hint: "Export the file again as glTF Binary (.glb), without compression and with its images inside." } }
 
@@ -162,7 +163,7 @@ priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
     m.materials.push(Material { name: "default", roughness: 0.8 })
     let (vertices, corners) = (0u64, 0u64)
     for i in 0..size_of(root, "meshes") {
-        let one = read_mesh(root, bin, i, mut vertices, mut corners, mut m.warnings)?
+        let one = read_mesh(root, bin, i, m.materials, mut vertices, mut corners, mut m.warnings)?
         m.meshes.push(one)
     }
     let order = read_bones(root, mut m)?
@@ -201,12 +202,11 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
         out.color = math.Vec4.new(c[0], c[1], c[2], c[3])
         out.metallic = real(pbr, "metallicFactor", 1.0).max(0.0).min(1.0)
         out.roughness = real(pbr, "roughnessFactor", 1.0).max(0.0).min(1.0)
-        if pbr.get("baseColorTexture") is .Some(t) { out.image = read_image(root, bin, t, what, mut m, mut places)? }
-        if pbr.get("metallicRoughnessTexture") is .Some(_) {
+        if pbr.get("baseColorTexture") is .Some(t) { out.image = read_image(root, bin, t, "$what: its colour texture", mut m, mut places)? }
+        if pbr.get("metallicRoughnessTexture") is .Some(t) {
+            out.rough_map = read_image(root, bin, t, "$what: its metallic-roughness texture", mut m, mut places)?
             // Without the texture the factors alone would turn most surfaces into metal.
-            out.metallic = 0.0
-            out.roughness = 0.6
-            note(mut m.warnings, "$what: its metallic-roughness texture is not drawn")
+            if out.rough_map.is_none() { out.metallic = 0.0; out.roughness = 0.6 }
         }
     }
     let glow: [f32; 3] = [0.0; 3]
@@ -214,7 +214,16 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
     let strength: f32 = 1.0
     if v.get("extensions") is .Some(all) { if all.get("KHR_materials_emissive_strength") is .Some(e) { strength = real(e, "emissiveStrength", 1.0) } }
     out.glow = math.Vec3.new(glow[0], glow[1], glow[2]).scale(strength)
-    for key in ["normalTexture", "emissiveTexture", "occlusionTexture"] { if v.get(key) is .Some(_) { note(mut m.warnings, "$what: its $key is not drawn") } }
+    if v.get("normalTexture") is .Some(t) {
+        out.normal_map = read_image(root, bin, t, "$what: its normal texture", mut m, mut places)?
+        out.relief = real(t, "scale", 1.0)
+    }
+    if v.get("emissiveTexture") is .Some(t) {
+        out.glow_map = read_image(root, bin, t, "$what: its glow texture", mut m, mut places)?
+        // The factor alone would light up all of it.
+        if out.glow_map.is_none() { out.glow = math.Vec3.ZERO }
+    }
+    if v.get("occlusionTexture") is .Some(_) { note(mut m.warnings, "$what: its occlusion texture is not drawn. Contact shade comes from the shapes") }
     let mode = if v.get("alphaMode") is .Some(a) { a.as_str() ?? "" } else { "OPAQUE" }
     if mode == "MASK" { out.cutoff = real(v, "alphaCutoff", 0.5).max(0.001) } else if mode == "BLEND" { out.blend = true }
     out.double_sided = if v.get("doubleSided") is .Some(d) { d.as_bool() ?? false } else { false }
@@ -222,15 +231,18 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
 }
 
 priv fn read_image(root: std.json.DocNode, bin: [u8], t: std.json.DocNode, what: str, mut m: Model, mut places: Vec<Option<u64>>) -> Option<u64> fails { Fault } {
-    if natural(t, "texCoord", what, .Some(0))? != 0 { note(mut m.warnings, "$what: its colour texture uses a second UV map, so it is not drawn"); return .None }
-    let .Some(tex) = index_in(t, "index", what, size_of(root, "textures"))? else { fail broken("$what: a texture without an index") }
-    let .Some(i) = index_in(element(member(root, "textures")?, tex)?, "source", "texture $tex", places.len())? else { note(mut m.warnings, "$what: its colour texture has no PNG or JPEG image"); return .None }
+    if natural(t, "texCoord", what, .Some(0))? != 0 { note(mut m.warnings, "$what uses a second UV map, so it is not drawn"); return .None }
+    if t.get("extensions") is .Some(all) && all.get("KHR_texture_transform") is .Some(_) { note(mut m.warnings, "$what is drawn without its KHR_texture_transform") }
+    let .Some(tex) = index_in(t, "index", what, size_of(root, "textures"))? else { fail broken("$what has no index") }
+    let .Some(i) = index_in(element(member(root, "textures")?, tex)?, "source", "texture $tex", places.len())? else { note(mut m.warnings, "$what has no PNG or JPEG image, so it is not drawn"); return .None }
     if places[i].is_some() { return places[i] }
     let v = element(member(root, "images")?, i)?
     let .Some(view_id) = index_in(v, "bufferView", "image $i", size_of(root, "bufferViews"))? else { fail broken("image $i is a separate file, not inside the GLB") }
     let (from, len) = section(root, bin, view_id)?
-    let img = try { image.decode(bin[from..from + len], image.Caps { max_pixels: 67108864 })? } catch {
-        image.Error.PixelLimit { w, h } => fail broken("image $i is too large: $w x $h")
+    let room = PIXEL_LIMIT
+    for x in m.images { room -= x.w.to_u64() * x.h.to_u64() }
+    let img = try { image.decode(bin[from..from + len], image.Caps { max_pixels: std.num.min(room, 67108864) })? } catch {
+        image.Error.PixelLimit { w, h } => fail broken("image $i is too large: $w x $h. All images together may have $PIXEL_LIMIT pixels")
         image.Error.Malformed | image.Error.Unsupported => fail broken("image $i cannot be decoded. It must be a sound PNG or JPEG")
     }
     if img.w > 8192 || img.h > 8192 || img.w == 0 || img.h == 0 { fail broken("image $i is ${img.w} x ${img.h}, but 8192 is the most") }
@@ -249,7 +261,7 @@ priv fn pack4(v: [f32], i: u64, by: f32) -> u32 {
 priv fn count_of(root: std.json.DocNode, id: u64) -> u64 fails { Fault } { natural(element(member(root, "accessors")?, id)?, "count", "accessor $id", .None)? }
 
 /// `vertices` and `corners` count what the whole file has made so far.
-priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut vertices: u64, mut corners: u64, mut warnings: Vec<str>) -> Mesh fails { Fault } {
+priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, looks: [Material], mut vertices: u64, mut corners: u64, mut warnings: Vec<str>) -> Mesh fails { Fault } {
     let v = element(member(root, "meshes")?, i)?
     let out = Mesh { name: label(v, "mesh $i"), parts: [] }
     let .Some(all) = v.get("primitives") else { fail broken("mesh $i has no primitives") }
@@ -264,7 +276,7 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut vertices: u64, 
         let many = size_of(root, "accessors")
         let .Some(pos_id) = index_in(a, "POSITION", what, many)? else { fail broken("$what has no positions") }
         let n = count_of(root, pos_id)?
-        for key in ["NORMAL", "TEXCOORD_0", "COLOR_0", "JOINTS_0", "WEIGHTS_0"] {
+        for key in ["NORMAL", "TANGENT", "TEXCOORD_0", "COLOR_0", "JOINTS_0", "WEIGHTS_0"] {
             if index_in(a, key, what, many)? is .Some(id) && count_of(root, id)? != n { fail broken("$what: its attributes have different lengths") }
         }
         let normal_id = index_in(a, "NORMAL", what, many)?
@@ -317,6 +329,12 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut vertices: u64, 
             part.vertex(at3(pos, x), up, if uv.len() > 0 { uv[x * 2] } else { 0.0 }, if uv.len() > 0 { uv[x * 2 + 1] } else { 0.0 }, shade, packed, if weights.len() > 0 { pack4(weights, x * 4, 255.0) } else { 0 })
         }
         part.index = if flat { [c.to_u32() for c in 0..index.len()] } else { index }
+        if uv.len() > 0 && looks[part.material].normal_map.is_some() {
+            if !flat && index_in(a, "TANGENT", what, many)? is .Some(id) {
+                let along = floats(root, bin, id, [4], "tangents")?
+                for v in 0..n { part.verts[v * STRIDE + 11] = pack_tangent(at3([along[v * 4], along[v * 4 + 1], along[v * 4 + 2]], 0).normalize_or_zero(), if along[v * 4 + 3] < 0.0 { -1.0 } else { 1.0 }) }
+            } else { part.lean() }
+        }
         if part.index.len() > 0 { out.parts.push(part) }
     }
     out

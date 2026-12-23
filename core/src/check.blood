@@ -9,22 +9,62 @@ const SLACK: f32 = 0.02
 const FAR: f32 = 1000.0
 
 /// The corners of one drawn part in the scene.
-pub struct Solid { pub node: u64, pub points: Vec<math.Vec3>, pub index: Vec<u32>, pub bound: math.Aabb }
+pub struct Solid { pub node: u64, pub points: Vec<math.Vec3>, pub index: Vec<u32>, pub bound: math.Aabb, grid: Grid }
+/// Squares over the ground, each with the triangles above and below it. Those of square k are `items[starts[k]..starts[k + 1]]`.
+priv struct Grid { n: u64 = 1, starts: Vec<u32> = [], items: Vec<u32> = [] }
 pub fn solids(posed: Posed, lib: Library) -> Vec<Solid> {
     let out: Vec<Solid> = []
     for d in posed.draws {
         let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
-        let s = Solid { node: d.node, points: [spot(d, p, posed.joints, i) for i in 0..p.count()], index: p.index.clone(), bound: nothing() }
+        let s = Solid { node: d.node, points: [spot(d, p, posed.joints, i) for i in 0..p.count()], index: p.index.clone(), bound: nothing(), grid: Grid {} }
         for at in s.points { s.bound = math.Aabb.new(s.bound.min.min(at), s.bound.max.max(at)) }
+        s.grid = squares(s)
         out.push(s)
     }
     out
+}
+priv fn square(x: f32, low: f32, high: f32, n: u64) -> u64 { if high <= low { 0 } else { std.num.min(((x - low) / (high - low) * n.to_f32()).max(0.0).to_u64(), n - 1) } }
+/// The first and the last square along x and z that a triangle reaches.
+priv fn reached(s: Solid, t: u64, n: u64) -> (u64, u64, u64, u64) {
+    let (a, b, c) = (s.points[s.index[t * 3].to_u64()], s.points[s.index[t * 3 + 1].to_u64()], s.points[s.index[t * 3 + 2].to_u64()])
+    // A little wider, so that rounding never hides a triangle from a line through its edge.
+    let (low, high) = (a.min(b).min(c), a.max(b).max(c))
+    let (x, z) = ((s.bound.max.x - s.bound.min.x) * 0.0001, (s.bound.max.z - s.bound.min.z) * 0.0001)
+    (square(low.x - x, s.bound.min.x, s.bound.max.x, n), square(high.x + x, s.bound.min.x, s.bound.max.x, n), square(low.z - z, s.bound.min.z, s.bound.max.z, n), square(high.z + z, s.bound.min.z, s.bound.max.z, n))
+}
+priv fn squares(s: Solid) -> Grid {
+    let triangles = s.index.len() / 3
+    let g = Grid { n: std.num.min((triangles.to_f32() * 0.5).sqrt().to_u64() + 1, 256) }
+    // Long triangles lie in many squares. Take larger squares until the lists stay short.
+    while true {
+        g.starts = Vec.filled(g.n * g.n + 1, 0u32)
+        let total: u64 = 0
+        for t in 0..triangles {
+            let (x0, x1, z0, z1) = reached(s, t, g.n)
+            total += (x1 - x0 + 1) * (z1 - z0 + 1)
+            if total > triangles * 8 + 64 { break }
+            for z in z0..=z1 { for x in x0..=x1 { g.starts[z * g.n + x] += 1 } }
+        }
+        if g.n == 1 || total <= triangles * 8 + 64 { break }
+        g.n /= 2
+    }
+    // From counts to the end of each list. Filling them backwards turns the ends into starts.
+    for k in 1..g.starts.len() { g.starts[k] += g.starts[k - 1] }
+    g.items = Vec.filled(g.starts[g.n * g.n].to_u64(), 0u32)
+    for i in 0..triangles {
+        let t = triangles - 1 - i
+        let (x0, x1, z0, z1) = reached(s, t, g.n)
+        for z in z0..=z1 { for x in x0..=x1 { let k = z * g.n + x; g.starts[k] -= 1; g.items[g.starts[k].to_u64()] = t.to_u32() } }
+    }
+    g
 }
 /// Every height at which the surface crosses the vertical line through (x, z).
 priv fn crossings(s: Solid, x: f32, z: f32, mut out: Vec<f32>) {
     out.clear()
     if x < s.bound.min.x || x > s.bound.max.x || z < s.bound.min.z || z > s.bound.max.z { return }
-    for t in 0..s.index.len() / 3 {
+    let k = square(z, s.bound.min.z, s.bound.max.z, s.grid.n) * s.grid.n + square(x, s.bound.min.x, s.bound.max.x, s.grid.n)
+    for i in s.grid.starts[k]..s.grid.starts[k + 1] {
+        let t = s.grid.items[i.to_u64()].to_u64()
         let (a, b, c) = (s.points[s.index[t * 3].to_u64()], s.points[s.index[t * 3 + 1].to_u64()], s.points[s.index[t * 3 + 2].to_u64()])
         let area = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)
         if area == 0.0 { continue }

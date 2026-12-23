@@ -7,12 +7,10 @@ pub extern service Window {
     fn close() = "b3d_window_close"
 }
 
-const KEYS: str = "Drag to turn, right drag to slide, wheel to zoom. Space plays and pauses, R starts over, F fits the scene, C prints the camera, Esc closes."
-
 /// The usage log gets one line, with the time to the first picture.
 pub fn view(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Card, Window } {
     let (began, log) = (std.sys.Clock.now(), b3d.Log.here())
-    if args.len() < 2 { log.note("cli", "view", began, "bad_argument"); return b3d.sorry("bad_argument", "view needs a scene", KEYS) }
+    if args.len() < 2 { log.note("cli", "view", began, "bad_argument"); return b3d.sorry("bad_argument", "view needs a scene", b3d.KEYS) }
     // A number after --frames closes the window by itself, for tests.
     let frames = if args.len() == 4 && args[2] == "--frames" { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
     if Window.open("blood-3d ${args[1]}", 1280, 720) == 0 { log.note("cli", "view", began, "no_display"); return b3d.sorry("no_display", "there is no X11 display for a window", "Use render or watch instead.") }
@@ -34,7 +32,7 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
     let nobody: [u8; 0] = []
     let (playing, still) = (true, 0u32)
     let (before, looked, debt) = (std.perf.now_ns(), std.perf.now_ns(), 0u64)
-    b3d.say("$KEYS\n", 0)
+    b3d.say("${b3d.KEYS}\n", 0)
     while Window.events(mut input) != 0 {
         let now = std.perf.now_ns()
         debt = std.num.min(debt + (now - before), 100000000)
@@ -64,8 +62,8 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
         debt -= ticks * 16666667
         if playing && ticks > 0 { b3d.advance(mut scene, s.lib, cast, ticks) }
         let posed = b3d.pose(scene, s.lib, cast)
-        let whole = b3d.around(scene, posed, b3d.boxes(posed, s.lib), .None)
-        if key == 'f' && b3d.some(whole) { camera = b3d.fitted(b3d.corners(scene, posed, s.lib, .None), 30.0, 20.0, camera.fov, input[6] / input[7]) }
+        let all = b3d.boxes(posed, s.lib)
+        if key == 'f' && b3d.some(b3d.around(scene, posed, all, .None)) { camera = b3d.fitted(b3d.corners(scene, posed, s.lib, .None), 30.0, 20.0, camera.fov, input[6] / input[7]) }
         if key == 'c' { b3d.say("${b3d.camera_json(camera).encode()}\n", 0) }
         if input[0] != 0.0 || input[1] != 0.0 || input[2] != 0.0 || input[3] != 0.0 || input[4] != 0.0 { camera = steer(camera, input); still = 0 }
         scene.camera = camera
@@ -73,7 +71,7 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
         let shot = b3d.Shot { w: input[6].to_u32(), h: input[7].to_u32(), passes: if playing { 1 } else { 24 }, camera }
         // A picture that stands still is drawn once, in better quality.
         still = if playing || key != 0 { 0 } else { still + 1 }
-        if still < 3 { let _ = b3d.draw(scene, s.lib, posed, whole, mut s.sent, shot, mut nobody)? } else { std.sys.Clock.sleep(std.time.Duration { ns: 16000000 }) }
+        if still < 3 { let _ = b3d.draw(scene, s.lib, posed, all, mut s.sent, shot, mut nobody)? } else { std.sys.Clock.sleep(std.time.Duration { ns: 16000000 }) }
         shown += 1
         if shown == 1 { log.note("cli", "view", began, "") }
         if shown == frames { b3d.say("{\"frames\":$shown,\"tick\":${scene.tick},\"hash\":\"${posed.hash}\"}\n", 0); return }

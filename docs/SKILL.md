@@ -63,8 +63,9 @@ blood-3d watch room.json --passes 16                             # draw again af
 ## Limits
 
 - Linux. Drawing needs a Vulkan driver. `B3D_SOFTWARE=1` uses the software one, if installed. `view` needs X11, everything else works without a display.
-- GLB only, with PNG or JPEG textures inside. Not drawn: normal, roughness and glow textures, shape keys, Draco and meshopt compression.
-- Point lights cast no shadow.
+- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness and glow textures. Not drawn: occlusion textures, second UV maps, shape keys, Draco and meshopt compression. `inspect` lists them.
+- At most 8 point lights. They cast shadows, and `size` softens those. A glowing surface lets their light through, any other shape around a light blocks it.
+- Metal mirrors the sky and the lights, not other objects.
 - `validate` compares boxes and rays, not exact surfaces.
 - With falling bodies, `render` can show only the saved tick and later ones.
 - Hashes are the same everywhere. Pictures are the same on one card and driver only.

@@ -13,6 +13,7 @@ import time
 os.environ["BLOOD_3D_NO_LOG"] = "1"
 ROOT = Path(__file__).resolve().parent.parent
 PROGRAM, SCENE = ROOT / "build" / "blood-3d", ROOT / "examples" / "observatory" / "observatory.json"
+YARD = ROOT / "examples" / "yard" / "yard.json"
 
 
 def run(*args, **env):
@@ -38,6 +39,8 @@ def main():
         for passes in (1, 64, 128):
             took = [run(*render, "--passes", passes) for _ in range(5)]
             rows.append((f"1280x720, {passes} pass{'es' * (passes > 1)}, whole process", f"{median(t[0] for t in took) * 1e3:.0f} ms, {max(t[1] for t in took):.0f} MB peak"))
+        took = [run("render", YARD, "--out", out) for _ in range(3)]
+        rows.append(("The yard, 1280x720, 64 passes, whole process", f"{median(t[0] for t in took) * 1e3:.0f} ms, {max(t[1] for t in took):.0f} MB peak"))
         took = [run("turnaround", SCENE, "--out", out) for _ in range(3)]
         rows.append(("4 views of 640x480, 64 passes, whole process", f"{median(t[0] for t in took) * 1e3:.0f} ms, {max(t[1] for t in took):.0f} MB peak"))
         rows.append(("validate, whole process", f"{median(run('validate', SCENE)[0] for _ in range(5)) * 1e3:.0f} ms"))

@@ -12,14 +12,14 @@ import sys
 import bpy
 
 
-def export(path, collection=""):
+def export(path, collection="", images="AUTO"):
     path = os.path.abspath(path)
     # Write beside the target and rename, so that a watching program never sees half a file.
     part = path[: -len(".glb")] + ".part.glb"
     bpy.ops.export_scene.gltf(
         filepath=part, export_format="GLB", export_yup=True, export_apply=True,
         export_animations=True, export_animation_mode="ACTIONS", export_force_sampling=True,
-        export_skins=True, export_morph=False, export_image_format="AUTO",
+        export_skins=True, export_morph=False, export_image_format=images, export_image_quality=90,
         export_draco_mesh_compression_enable=False, export_cameras=False, export_lights=False,
         **({"collection": collection} if collection else {}),
     )
