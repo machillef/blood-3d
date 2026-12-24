@@ -116,33 +116,51 @@ const LAMP_NEAR = .001;
   return out;
 }
 
+// The direction of `v`, or `other` when it has none.
+fn unit(v: vec3f, other: vec3f) -> vec3f {
+  let long = max(abs(v.x), max(abs(v.y), abs(v.z)));
+  if (!(long > 0.)) { return other; }
+  return normalize(v / long);
+}
+// One bad pixel would spread over the whole picture with the bloom. Looks at the bits, since a card need not notice NaN in comparisons.
+fn finite(c: vec3f, top: f32) -> vec3f {
+  let bits = bitcast<vec3u>(c) & vec3u(0x7fffffffu);
+  let past = select(vec3f(0), vec3f(top), bits == vec3u(0x7f800000u));
+  return select(clamp(c, vec3f(0), vec3f(top)), past, bits >= vec3u(0x7f800000u));
+}
+// A colour of this pass. The sum of all must stay below 65504, the most its texture can hold.
+fn passed(c: vec3f) -> vec4f { return vec4f(finite(c, 6e4 / g.fog.z), 1.); }
+
 fn base(p: Point) -> vec4f {
   return parts[p.part * ROWS + 3u] * p.color * textureSample(paint, smooth_repeat, p.uv);
 }
 // See-through surfaces drop a share of their pixels, a different one in each pass. Together they blend in any order.
-// The step must differ from the ones that pick the sun and sky directions, or the grain shows.
-fn dropped(alpha: f32, part: u32, clip: vec4f, step: f32) -> bool {
+// `turn` grows with each pass. Its step must differ from the ones that pick the sun and
+// sky directions, or the grain shows. That of the picture also spreads well over every third and every fifth pass, those with rays.
+fn dropped(alpha: f32, part: u32, clip: vec4f, turn: f32) -> bool {
   let extra = parts[part * ROWS + 5u];
   if (extra.y > 0.) { return alpha < extra.y; }
   if (abs(extra.w) < 2.5) { return false; }
   let grain = fract(52.9829189 * fract(dot(floor(clip.xy) + f32(part) * 7.3, vec2f(.06711056, .00583715))));
-  return alpha < fract(grain + g.eye.w * step) + .001;
+  return alpha < fract(grain + turn) + .001;
 }
-// The same for the picture itself, where a surface shows its reflections only in the passes with rays. So it is seen in as many of
-// those as its opacity allows, or they would come out grainy, and in the others so often that it is right on the whole.
-fn showing(alpha: f32) -> f32 {
-  let many = abs(g.ray_x.w);
-  if (g.ray_x.w > 0.) { return min(alpha * many, 1.); }
-  return max(alpha * many - 1., 0.) / (many - 1.);
+// How much a surface counts in a pass with rays. A see-through one is there in only some of them, and never in quite as many as
+// its opacity asks for, which would show as grain in what it mirrors. So this looks how many it really gets.
+fn share(alpha: f32, part: u32, clip: vec4f) -> f32 {
+  let every = round(g.ray_x.w);
+  let rays = round(g.fog.z / g.ray_x.w);
+  var got = 0.;
+  for (var i = 0.; i < rays; i += 1.) { got += select(1., 0., dropped(alpha, part, clip, i * every * .14)); }
+  return max(alpha * rays, 1.) / max(got, 1.);
 }
 @fragment fn shadow_fs(p: Point) {
-  if (dropped(base(p).a, p.part, p.clip, .41421356)) { discard; }
+  if (dropped(base(p).a, p.part, p.clip, g.eye.w * .41421356)) { discard; }
 }
 fn glow_of(p: Point) -> vec3f { return parts[p.part * ROWS + 4u].rgb * textureSample(glow_map, smooth_repeat, p.uv).rgb; }
 // What glows lets the light of lamps through, or a bulb would keep its own light inside.
 @fragment fn lamp_fs(p: Point) {
   let glow = glow_of(p);
-  if (dropped(base(p).a, p.part, p.clip, .41421356) || max(glow.r, max(glow.g, glow.b)) > .05) { discard; }
+  if (dropped(base(p).a, p.part, p.clip, g.eye.w * .41421356) || max(glow.r, max(glow.g, glow.b)) > .05) { discard; }
 }
 
 fn sky(dir: vec3f) -> vec3f { return mix(g.horizon.rgb, g.zenith.rgb, smoothstep(0., .7, dir.y)); }
@@ -290,7 +308,7 @@ fn meet(start: vec3f, dir: vec3f, far: f32, clip: vec4f) -> Hit {
   var part = NOTHING;  // the part whose tree it is
   var bottom = 0u;     // how much of the list belongs to the tree over all parts
   var n = 0u;
-  var list: array<u32, 24>;
+  var list: array<u32, 48>;  // twice DEEPEST of rays.blood
   loop {
     let at = tree + node;
     let many = fetch(at + 1u).w;
@@ -299,7 +317,7 @@ fn meet(start: vec3f, dir: vec3f, far: f32, clip: vec4f) -> Hit {
       let l = enters(tree + first, o, inv, hit.far);
       let r = enters(tree + first + 2u, o, inv, hit.far);
       if (min(l, r) < 1e30) {
-        if (max(l, r) < 1e30 && n < 24u) { list[n] = first + select(0u, 2u, l <= r); n++; }
+        if (max(l, r) < 1e30 && n < 48u) { list[n] = first + select(0u, 2u, l <= r); n++; }
         node = first + select(2u, 0u, l <= r);
         continue;
       }
@@ -334,7 +352,7 @@ fn meet(start: vec3f, dir: vec3f, far: f32, clip: vec4f) -> Hit {
         // A smooth surface of flat triangles must not meet its own back at the edge.
         if (u < 0. || v < 0. || u + v > 1. || t <= 0. || t >= hit.far || (det < 0. && t < g.center.w * .01)) { continue; }
         let next = Hit(t, row, part, vec2f(u, v));
-        if (holes && dropped(hit_paint(next, false).a, part, clip, .41421356)) { continue; }
+        if (holes && dropped(hit_paint(next, false).a, part, clip, g.eye.w * .41421356)) { continue; }
         hit = next;
       }
     }
@@ -352,9 +370,9 @@ fn floor_light(v: vec3f, at: vec3f, mirror: vec4f) -> vec3f {
 // How much a surface mirrors the scene instead of only the sky.
 fn mirroring(rough: f32) -> f32 { return 1. - smoothstep(.35, .5, rough); }
 // What a smooth surface shows of the scene, and how much of its reflection that is. A rough one looks a little elsewhere in each pass.
-fn mirrored(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, rough: f32, alpha: f32, clip: vec4f) -> vec4f {
+fn mirrored(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, rough: f32, seen: f32, clip: vec4f) -> vec4f {
   let some = mirroring(rough);
-  let weight = max(alpha * g.ray_x.w, 1.);
+  let weight = seen * g.ray_x.w;
   if (some == 0.) { return vec4f(0); }
   let grain = fract(52.9829189 * fract(dot(floor(clip.xy), vec2f(.06711056, .00583715))));
   var m = n;
@@ -384,7 +402,7 @@ fn mirrored(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, rough: f32, alpha: f32, 
   let o = hit.part * ROWS;
   let side = vec3f(1. - hit.side.x - hit.side.y, hit.side);
   let k = unpack4x8snorm(fetch(hit.row).w).xyz * side.x + unpack4x8snorm(fetch(hit.row + 1u).w).xyz * side.y + unpack4x8snorm(fetch(hit.row + 2u).w).xyz * side.z;
-  var face = normalize(parts[o + 7u].xyz * k.x + parts[o + 8u].xyz * k.y + parts[o + 9u].xyz * k.z);
+  var face = unit(parts[o + 7u].xyz * k.x + parts[o + 8u].xyz * k.y + parts[o + 9u].xyz * k.z, -r);
   if (dot(face, r) > 0.) { face = -face; }
   let c = light(-r, place, face, face, hit_paint(hit, false).rgb, parts[o + 5u].x, max(parts[o + 4u].w, .3), 1., vec4f(0)) + hit_paint(hit, true).rgb;
   // A single pixel must not outshine the average of all passes.
@@ -400,26 +418,30 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   let grit = textureSample(rough_map, smooth_repeat, p.uv);
   let crease = textureSample(shade_map, smooth_repeat, p.uv).r;
   let shining = glow_of(p);
-  if (dropped(select(c.a, showing(c.a), extra.y == 0.), p.part, p.clip, .635)) { discard; }
-  var flat = normalize(p.normal);
+  if (dropped(c.a, p.part, p.clip, g.eye.w * .14)) { discard; }
+  // A negative kind marks a mirrored part, whose triangles run the other way round.
+  let outside = front == (extra.w > 0.);
+  let v = normalize(g.eye.xyz - p.at);
+  var flat = unit(p.normal, select(-v, v, outside));
   var n = flat;
   let relief = parts[o + 6u].x;
   var rough = max(glow.w * grit.g, .04);
   if (relief != 0. && dot(p.tangent.xyz, p.tangent.xyz) > 0.) {
-    let t = normalize(p.tangent.xyz - flat * dot(flat, p.tangent.xyz));
+    let t = unit(p.tangent.xyz - flat * dot(flat, p.tangent.xyz), vec3f(0));
     n = normalize(t * bump.x * relief + cross(flat, t) * sign(p.tangent.w) * bump.y * relief + flat * max(bump.z, .01));
     // Dents too small to be seen shorten the average of their normals. They still scatter light, so they count as roughness.
     let wild = max(.98 - length(bump), 0.) * relief * relief;
     rough = min(pow(pow(rough, 4.) + min(wild, .3), .25), 1.);
   }
-  // A negative kind marks a mirrored part, whose triangles run the other way round.
-  let outside = front == (extra.w > 0.);
   let both = abs(extra.w) % 2. == 1.;
   if (!outside) { if (!both) { discard; } n = -n; flat = -flat; }
-  let v = normalize(g.eye.xyz - p.at);
   var mirror = vec4f(0, 0, 0, select(0., mirroring(rough), g.ray_x.w < 0.));
-  if (smooth_one) { mirror = mirrored(v, p.at, n, flat, rough, select(1., c.a, extra.y == 0. && abs(extra.w) > 2.5), p.clip); }
-  return vec4f(misty(light(v, p.at, n, flat, c.rgb, extra.x * grit.b, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror) + shining, p.at), 1.);
+  if (smooth_one) {
+    var seen = 1.;
+    if (extra.y == 0. && abs(extra.w) > 2.5) { seen = share(c.a, p.part, p.clip); }
+    mirror = mirrored(v, p.at, n, flat, rough, seen, p.clip);
+  }
+  return passed(misty(light(v, p.at, n, flat, c.rgb, extra.x * grit.b, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror) + shining, p.at));
 }
 // Two of each, so that surfaces which mirror nothing do not pay for the others.
 @fragment fn part_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, false); }
@@ -431,10 +453,10 @@ struct Ground { @builtin(position) clip: vec4f, @location(0) at: vec3f }
   let at = vec3f(g.center.x + corner.x * g.center.w * 24., g.horizon.w, g.center.z + corner.y * g.center.w * 24.);
   return Ground(select(g.view_proj * vec4f(at, 1.), vec4f(0), g.floor.w < 0.), at);
 }
-@fragment fn floor_fs(p: Ground) -> @location(0) vec4f { return vec4f(floor_light(normalize(g.eye.xyz - p.at), p.at, vec4f(0, 0, 0, select(0., mirroring(g.floor.w), g.ray_x.w < 0.))), 1.); }
+@fragment fn floor_fs(p: Ground) -> @location(0) vec4f { return passed(floor_light(normalize(g.eye.xyz - p.at), p.at, vec4f(0, 0, 0, select(0., mirroring(g.floor.w), g.ray_x.w < 0.)))); }
 @fragment fn mirror_floor_fs(p: Ground) -> @location(0) vec4f {
   let v = normalize(g.eye.xyz - p.at);
-  return vec4f(floor_light(v, p.at, mirrored(v, p.at, vec3f(0, 1, 0), vec3f(0, 1, 0), max(g.floor.w, .04), 1., p.clip)), 1.);
+  return passed(floor_light(v, p.at, mirrored(v, p.at, vec3f(0, 1, 0), vec3f(0, 1, 0), max(g.floor.w, .04), 1., p.clip)));
 }
 
 struct Screen { @builtin(position) clip: vec4f, @location(0) at: vec2f }
@@ -443,7 +465,7 @@ struct Screen { @builtin(position) clip: vec4f, @location(0) at: vec2f }
   return Screen(vec4f(at, 1., 1.), at);
 }
 @fragment fn sky_fs(p: Screen) -> @location(0) vec4f {
-  return vec4f(sky(normalize(g.ray_x.xyz * p.at.x + g.ray_y.xyz * p.at.y + g.ray_z.xyz)), 1.);
+  return passed(sky(normalize(g.ray_x.xyz * p.at.x + g.ray_y.xyz * p.at.y + g.ray_z.xyz)));
 }
 @fragment fn add_fs(p: Screen) -> @location(0) vec4f { return textureLoad(paint, vec2i(p.clip.xy), 0); }
 
@@ -483,7 +505,7 @@ fn dabs(p: Screen, wide: f32) -> vec3f {
   return (dab(uv + o) + dab(uv - o) + dab(uv + vec2f(o.x, -o.y)) + dab(uv + vec2f(-o.x, o.y))) * .25;
 }
 @fragment fn bright_fs(p: Screen) -> @location(0) vec4f {
-  let c = dabs(p, .5) / g.fog.z * g.ground.w;
+  let c = finite(dabs(p, .5), 65504.) / g.fog.z * g.ground.w;
   let peak = max(c.r, max(c.g, c.b));
   let over = max(peak - 1., 0.);
   return vec4f(c * min(over, 8.) / max(peak, 1e-4), 1.);

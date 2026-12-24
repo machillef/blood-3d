@@ -5,10 +5,12 @@ namespace b3d
 
 /// Smoother than this, a surface mirrors the scene. The shader fades reflections out below it.
 pub const SMOOTH: f32 = 0.5
-/// More triangles than this would not fit into one buffer of every card, so such scenes mirror only the sky.
+/// Scenes with more triangles than this mirror only the sky, since the trees take too long to build.
 const RAY_LIMIT: u64 = 1000000
-/// Keeps the list of nodes that the shader still has to visit short.
-const DEEPEST: u32 = 30
+/// The most words in one buffer: the 128 MB that every card can bind. What needs more mirrors only the sky.
+const ROOM: u64 = 33554432
+/// How many levels a tree may have. The shader has room for two of them, one over the draws and one in a part.
+const DEEPEST: u32 = 24
 /// Rays are dear, so a picture of many passes sends them only in some. Steps of 2 or 4 would leave out parts of every pixel, given how the camera shifts between passes.
 priv fn ray_step(passes: u32) -> u32 { if passes >= 64 { 5 } else if passes >= 32 { 3 } else { 1 } }
 /// Reflections show textures in this size.
@@ -19,7 +21,13 @@ priv fn along(v: math.Vec3, axis: u64) -> f32 { if axis == 0 { v.x } else if axi
 priv fn area(b: math.Aabb) -> f32 { if !some(b) { return 0.0 }; let s = size(b); s.x * s.y + s.y * s.z + s.z * s.x }
 priv fn row4(mut out: Vec<u32>, v: math.Vec3, w: u32) { for x in [v.x, v.y, v.z] { out.push(x.to_bits()) }; out.push(w) }
 
-/// The tree over `all` and the order of the items in its leaves, at most `most` in each unless they cannot be told apart.
+/// How many levels it takes to halve `n` items down to `most`.
+priv fn halvings(n: u64, most: u64) -> u32 {
+    let (left, out) = (n, 0u32)
+    while left > most { left = (left + 1) / 2; out += 1 }
+    out
+}
+/// The tree over `all` and the order of the items in its leaves, at most `most` in each.
 priv fn grown(all: [math.Aabb], most: u64) -> (Vec<u32>, Vec<u32>) {
     let nodes: Vec<u32> = Vec.filled(8, 0u32)
     let order: Vec<u32> = [i.to_u32() for i in 0..all.len()]
@@ -36,7 +44,7 @@ priv fn grown(all: [math.Aabb], most: u64) -> (Vec<u32>, Vec<u32>) {
         let s = size(inner)
         let axis: u64 = if s.x >= s.y && s.x >= s.z { 0 } else if s.y >= s.z { 1 } else { 2 }
         let long = along(s, axis)
-        if to - from <= most || depth == DEEPEST || !(long > 0.0) {
+        if to - from <= most {
             nodes[node * 8 + 3] = from.to_u32()
             nodes[node * 8 + 7] = (to - from).to_u32()
             continue
@@ -71,6 +79,8 @@ priv fn grown(all: [math.Aabb], most: u64) -> (Vec<u32>, Vec<u32>) {
             order[mid] = x
             mid += 1
         }
+        // Halves instead when the cut parts nothing, or so little that the tree could get too deep.
+        if mid == from || mid == to || depth + 1 + halvings(std.num.max(mid - from, to - mid), most) > DEEPEST { mid = from + (to - from + 1) / 2 }
         let child = nodes.len() / 8
         nodes[node * 8 + 3] = (child * 2).to_u32()
         for _ in 0..16 { nodes.push(0) }
@@ -82,10 +92,12 @@ priv fn grown(all: [math.Aabb], most: u64) -> (Vec<u32>, Vec<u32>) {
 priv fn bin_of(p: math.Vec3, axis: u64, low: f32, long: f32) -> u64 { std.num.min(((along(p, axis) - low) / long * 12.0).max(0.0).to_u64(), 11) }
 
 /// The tree of one part, and behind it five rows for each triangle: three corners with a packed normal each, three uvs, a colour.
-/// A skinned part is written where its joints put it.
+/// A skinned part is written where its joints put it, with the triangles of a mirrored one turned round, since no matrix does that later.
 priv fn woven(mut out: Vec<u32>, p: Part, skin: Option<Draw>, joints: [math.Transform]) {
     let at = [if skin is .Some(d) { spot(d, p, joints, i) } else { p.point(i) } for i in 0..p.count()]
     let up = [pack_tangent(if skin is .Some(d) { facing(d, p, joints, i) } else { p.normal(i).normalize_or_zero() }, 0.0) for i in 0..p.count()]
+    let turned = if skin is .Some(d) { d.world.matrix3().determinant() < 0.0 } else { false }
+    let corners: [u64; 3] = if turned { [0, 2, 1] } else { [0, 1, 2] }
     let boxes: Vec<math.Aabb> = []
     for t in 0..p.index.len() / 3 {
         let (a, b, c) = (at[p.index[t * 3].to_u64()], at[p.index[t * 3 + 1].to_u64()], at[p.index[t * 3 + 2].to_u64()])
@@ -98,12 +110,12 @@ priv fn woven(mut out: Vec<u32>, p: Part, skin: Option<Draw>, joints: [math.Tran
     std.Vec.append_copy(mut out, nodes)
     for t in order {
         let sums: [u32; 4] = [0; 4]
-        for c in 0u64..3 {
+        for c in corners {
             let v = p.index[t.to_u64() * 3 + c].to_u64()
             row4(mut out, at[v], up[v])
             for h in 0u32..4 { sums[h.to_u64()] += (p.verts[v * STRIDE + 8] >> (h * 8)) & 255 }
         }
-        for c in 0u64..3 { for h in 6u64..8 { let x = p.verts[p.index[t.to_u64() * 3 + c].to_u64() * STRIDE + h]; out.push(x) } }
+        for c in corners { for h in 6u64..8 { let x = p.verts[p.index[t.to_u64() * 3 + c].to_u64() * STRIDE + h]; out.push(x) } }
         out.push(sums[0] / 3 | ((sums[1] / 3) << 8) | ((sums[2] / 3) << 16) | ((sums[3] / 3) << 24))
         out.push(0)
     }
@@ -135,7 +147,7 @@ priv fn mirrors(s: Scene, lib: Library, posed: Posed, u: Sent) -> Vec<bool> {
     out
 }
 
-/// Sends the trees of all parts that keep their shape, once for each set of models.
+/// Sends the trees of all parts that keep their shape, once for each set of models. Leaves `roots` empty when they need too much room.
 pub fn Sent.weave(mut u: Sent, lib: Library) needs { Gpu } fails { Fault } {
     if u.woven == u.key { return }
     u.roots.clear(); u.layers.clear()
@@ -144,10 +156,14 @@ pub fn Sent.weave(mut u: Sent, lib: Library) needs { Gpu } fails { Fault } {
     let pixels: Vec<u8> = Vec.filled(SWATCH * SWATCH * 4, 255u8)
     for i in 0..lib.models.len() {
         if u.starts[i] == (if i + 1 < u.starts.len() { u.starts[i + 1] } else { u.first.len() }) { continue }
-        for m in lib.models[i].meshes { for p in m.parts {
-            u.roots.push((words.len() / 4).to_u32())
-            if !p.skinned { woven(mut words, p, .None, []) }
-        } }
+        for k in 0..lib.models[i].meshes.len() {
+            // A mesh with joints can also stand somewhere without a skin, and then keeps its shape.
+            let stands = for b in lib.models[i].bones { if b.mesh == .Some(k) && b.skin.is_none() { break true } } else { false }
+            for p in lib.models[i].meshes[k].parts {
+                u.roots.push((words.len() / 4).to_u32())
+                if stands && words.len() <= ROOM { woven(mut words, p, .None, []) }
+            }
+        }
         for k in 0..lib.models[i].images.len() {
             let used = for m in lib.models[i].materials { if m.image == .Some(k) || m.glow_map == .Some(k) { break true } } else { false }
             let layer = pixels.len() / (SWATCH * SWATCH * 4)
@@ -156,46 +172,26 @@ pub fn Sent.weave(mut u: Sent, lib: Library) needs { Gpu } fails { Fault } {
             swatch(mut pixels, lib.models[i].images[k])
         }
     }
+    if words.len() > ROOM { u.roots.clear(); words.clear() }
     // A buffer must not be empty.
     if words.len() == 0 { words = Vec.filled(4, 0u32) }
     Gpu.weave(words, SWATCH.to_u32(), pixels)?
     u.woven = u.key.clone()
 }
 
-/// The tree over all draws, which changes with every pose, with the skinned parts behind it. `roots` gets the place of each draw's own tree, negative when it is in here.
+/// The tree over all draws, which changes with every pose, with the skinned parts behind it. `roots` gets the place of each draw's own tree, negative when it is in here. Empty when it needs too much room.
 priv fn canopy(lib: Library, posed: Posed, all: [math.Aabb], u: Sent, mut roots: Vec<f32>) -> Vec<u32> {
     let shown = [n for n in 0..all.len() if some(all[n]) && (posed.draws[n].joints.is_some() || posed.draws[n].world.try_inverse().is_some())]
     if shown.len() == 0 { return [] }
     let boxes: Vec<math.Aabb> = [all[n] for n in shown]
     let (out, order) = grown(boxes, 1)
-    for n in 0..out.len() / 8 {
-        // Boxes in the same place can share a leaf. Give each draw one of its own.
-        let many = out[n * 8 + 7].to_u64()
-        if many == 0 { continue }
-        let from = out[n * 8 + 3].to_u64()
-        let draws: Vec<u32> = [shown[order[i].to_u64()].to_u32() for i in from..from + many]
-        apart(mut out, n, draws)
-    }
+    for n in 0..out.len() / 8 { if out[n * 8 + 7] > 0 { out[n * 8 + 3] = shown[order[out[n * 8 + 3].to_u64()].to_u64()].to_u32() } }
     for d in posed.draws {
         let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
-        if d.joints.is_some() { roots.push(-1.0 - (out.len() / 4).to_f32()); woven(mut out, p, .Some(d), posed.joints); continue }
+        if d.joints.is_some() { roots.push(-1.0 - (out.len() / 4).to_f32()); woven(mut out, p, .Some(d), posed.joints); if out.len() > ROOM { return [] }; continue }
         roots.push(u.roots[place_of(lib, d, u)].to_f32())
     }
     out
-}
-/// Splits a leaf with several draws into a chain of leaves with one each.
-priv fn apart(mut out: Vec<u32>, node: u64, draws: [u32]) {
-    let at = node
-    for i in 0..draws.len() {
-        if i + 1 == draws.len() { out[at * 8 + 3] = draws[i]; out[at * 8 + 7] = 1; return }
-        let child = out.len() / 8
-        for _ in 0..2 { for h in 0u64..8 { let x = out[at * 8 + h]; out.push(x) } }
-        out[at * 8 + 3] = (child * 2).to_u32()
-        out[at * 8 + 7] = 0
-        out[child * 8 + 3] = draws[i]
-        out[child * 8 + 7] = 1
-        at = child + 1
-    }
 }
 /// The place of a drawn part in the lists of `Sent`.
 priv fn place_of(lib: Library, d: Draw, u: Sent) -> u64 {

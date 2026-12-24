@@ -15,5 +15,5 @@ tools/fetch-wgpu.sh
 blood pkg fetch >/dev/null
 if (( $# )); then exec "${cap[@]}" blood "$@"; fi
 mkdir -p build
-B3D_CC=${BLOOD_CC:-clang} BLOOD_CC=$PWD/tools/cc "${cap[@]}" blood build b3d_app.main ${B3D_DEV:+--dev} -o build/blood-3d
+B3D_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/cc" "${cap[@]}" blood build b3d_app.main ${B3D_DEV:+--dev} -o build/blood-3d
 cp -u app/wgpu/libwgpu_native.so build/

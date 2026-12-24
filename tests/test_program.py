@@ -74,20 +74,26 @@ def png(w, h, pixel):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def board(path, images=(), tangent=None, **material):
-    """A GLB with one upright board of 2 x 2 metres that faces +z, with one picture over all of it."""
+def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, hidden=0, **material):
+    """A GLB with one upright board of 2 x 2 metres that faces +z, with one picture over all of it.
+
+    `more` adds that many times 96,000 triangles without any size to the mesh, and `hidden` puts as many into a mesh that nothing shows."""
     corners = [(-1, 0), (1, 0), (1, 2), (-1, 2)]
-    parts = [struct.pack("<12f", *[v for x, y in corners for v in (x, y, 0)]), struct.pack("<12f", *[0, 0, 1] * 4), struct.pack("<8f", 0, 1, 1, 1, 1, 0, 0, 0), struct.pack("<6I", 0, 1, 2, 0, 2, 3), *images, struct.pack("<16f", *(tangent or (1, 0, 0, 1)) * 4)]
+    parts = [struct.pack("<12f", *[v for x, y in corners for v in (x, y, 0)]), struct.pack("<12f", *[*normal] * 4), struct.pack("<8f", 0, 1, 1, 1, 1, 0, 0, 0), struct.pack("<6I", 0, 1, 2, 0, 2, 3), *images, struct.pack("<16f", *(tangent or (1, 0, 0, 1)) * 4), bytes(16), struct.pack("<16f", *(1, 0, 0, 0) * 4), bytes(288000)]
     views, blob = [], b""
     for p in parts:
         views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(p)})
         blob += p + b"\0" * (-len(p) % 4)
     form = lambda i, kind, n, component=5126: {"bufferView": i, "componentType": component, "count": n, "type": kind}
+    rest = 5 + len(images)
+    parts = {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, **({"TANGENT": 4} if tangent else {}), **({"JOINTS_0": 5, "WEIGHTS_0": 6} if joints or skin else {})}
+    dots = {"material": 0, "indices": 7, "attributes": parts}
     doc = {
-        "asset": {"version": "2.0"}, "buffers": [{"byteLength": len(blob)}], "bufferViews": views, "nodes": [{"mesh": 0}], "materials": [material],
-        "accessors": [form(0, "VEC3", 4), form(1, "VEC3", 4), form(2, "VEC2", 4), form(3, "SCALAR", 6, 5125), form(4 + len(images), "VEC4", 4)],
+        "asset": {"version": "2.0"}, "buffers": [{"byteLength": len(blob)}], "bufferViews": views, "nodes": [{"mesh": 0, "skin": 0}, {}] if skin else [{"mesh": 0}], "materials": [material],
+        "accessors": [form(0, "VEC3", 4), form(1, "VEC3", 4), form(2, "VEC2", 4), form(3, "SCALAR", 6, 5125), form(rest - 1, "VEC4", 4), form(rest, "VEC4", 4, 5121), form(rest + 1, "VEC4", 4), form(rest + 2, "SCALAR", 288000, 5121)],
         "images": [{"bufferView": 4 + i, "mimeType": "image/png"} for i in range(len(images))], "textures": [{"source": i} for i in range(len(images))],
-        "meshes": [{"primitives": [{"material": 0, "indices": 3, "attributes": {"POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, **({"TANGENT": 4} if tangent else {})}}]}],
+        "meshes": [{"primitives": [{"material": 0, "indices": 3, "attributes": parts}, *[dots] * more]}, {"primitives": [dots] * max(hidden, 1)}],
+        **({"skins": [{"joints": [1]}]} if skin else {}),
     }
     text = json.dumps(doc).encode()
     text += b" " * (-len(text) % 4)
@@ -258,6 +264,69 @@ class Pictures(Program):
         cli("environment", self.scene, "--reflections", "false")
         self.assertEqual(rough, self.draw().read_bytes())
 
+    def test_a_mirror_shows_skins_and_meshes_that_only_could_have_one(self):
+        """What has joints but no skin stands still, and a skin with a negative scale is mirrored from the side that is seen."""
+        glow = {"emissiveFactor": [1, 0, 0], "pbrMetallicRoughness": {"baseColorFactor": [0, 0, 0, 1], "metallicFactor": 0}}
+        mirror = {"do": "add", "id": "mirror", "position": [0, 0, -1], "shape": {"kind": "box", "size": [6, 4, 0.2]}, "material": {"color": "#ffffff", "metallic": 1, "roughness": 0}}
+        still = {"do": "add", "id": "other", "position": [0, 0, -9], "shape": {"kind": "sphere"}}
+        view = [{"do": "camera", "eye": [0, 2, 4], "target": [0, 2, 0], "fov": 40}, {"do": "light", "id": "sun", "intensity": 0}, {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}}]
+        for has in {"joints": True}, {"skin": True}:
+            board(self.dir / "b.glb", **has, **glow)
+            for scale, turn in (2, 180), ([-2, 2, 2], 180), ([2, 2, -2], 0):
+                self.scene.unlink(missing_ok=True)
+                sign = {"do": "add", "id": "sign", "position": [0, 0, 6], "rotation": [0, turn, 0], "scale": scale, "shape": {"kind": "model", "file": "b.glb"}}
+                self.start(still, mirror, sign, *view)
+                self.assertGreater(pixels(self.draw())[48][80][0], 180, (has, scale))
+                # Its back is not drawn, so it is in no mirror either.
+                cli("update", self.scene, "--id", "sign", "--rotation", f"0,{turn + 180},0")
+                self.assertLess(pixels(self.draw())[48][80][0], 20, (has, scale))
+
+    def test_a_model_too_large_for_reflections_harms_no_picture(self):
+        """Trees over 128 MB do not fit into one buffer. Such a scene mirrors only the sky, and the next small one is fine."""
+        mirror = {"do": "add", "id": "mirror", "position": [0, 0, -1], "shape": {"kind": "box", "size": [6, 4, 0.2]}, "material": {"color": "#ffffff", "metallic": 1, "roughness": 0}}
+        view = {"do": "camera", "eye": [0, 2, 4], "target": [0, 2, 0], "fov": 40}
+        board(self.dir / "skin.glb", skin=True, more=10)
+        board(self.dir / "still.glb", hidden=17)
+        self.start(BALL, mirror, view)
+        small = str(self.scene)
+        calls = []
+        for name in "skin", "still":
+            self.scene = self.dir / f"{name}.json"
+            self.start(mirror, {"do": "add", "id": "big", "position": [0, 0, -4], "shape": {"kind": "model", "file": f"{name}.glb"}}, view)
+            calls += [str(self.scene), small]
+        self.scene = Path(small)
+        alone = self.draw(passes=1).read_bytes()
+        got = mcp([("render", {"scene": s, "out": str(self.dir / f"{i}.png"), "width": 160, "height": 96, "passes": 1}) for i, s in enumerate(calls)])
+        self.assertFalse([g for g in got if g.get("isError")])
+        for i in 1, 3:
+            self.assertEqual(alone, (self.dir / f"{i}.png").read_bytes())
+
+    def test_a_mirror_behind_glass_keeps_its_reflection(self):
+        """In a long picture only some passes have rays. Glass must not hide the mirror in just those."""
+        mirror = {"do": "add", "id": "mirror", "position": [0, 0, -1], "shape": {"kind": "box", "size": [6, 4, 0.2]}, "material": {"color": "#ffffff", "metallic": 1, "roughness": 0}}
+        for rough, opacity, least in (1, 0.3, 90), (0, 0.3, 90), (1, 0.7, 25):
+            self.scene.unlink(missing_ok=True)
+            pane = {"do": "add", "id": "pane", "position": [0, 0, 1], "shape": {"kind": "box", "size": [6, 4, 0.02]}, "material": {"color": "#000000", "roughness": rough, "opacity": opacity}}
+            self.start(mirror, pane, {"do": "camera", "eye": [0, 2, 5], "target": [0, 2, 0], "fov": 20}, {"do": "light", "id": "sun", "intensity": 0}, {"do": "environment", "bloom": 0, "floor": {"show": False}})
+            def spot(**more):
+                p = pixels(self.draw(**more))
+                return sum(p[y][x][1] for y in range(30, 66) for x in range(50, 110)) / 2160
+            every = spot(passes=31)
+            self.assertGreater(every, least)
+            for passes in 32, 64, 128:
+                self.assertAlmostEqual(spot(passes=passes), every, delta=4, msg=(rough, opacity, passes))
+
+    def test_a_broken_pixel_does_not_spread(self):
+        """Normals without a length and light beyond what the card can store stay where they are, also with bloom."""
+        board(self.dir / "b.glb", normal=(0, 0, 0))
+        for strength in 1, 1e6:
+            self.scene.unlink(missing_ok=True)
+            self.start({"do": "add", "id": "b", "position": [0, -0.5, 0], "shape": {"kind": "model", "file": "b.glb"}, "material": {"roughness": 0.1, "glow": "#ffffff", "strength": strength}}, {**BALL, "position": [2, 0, 0]}, {**LOOK, "eye": [0, 0.5, 9]})
+            for passes in 1, 64:
+                p = pixels(self.draw(passes=passes))
+                self.assertGreater(min(sum(c) for row in p for c in row), 20, (strength, passes))
+                self.assertGreater(min(p[48][80]), 200)
+
     def test_a_see_through_mirror_is_neither_grainy_nor_too_bright(self):
         """Reflections come in one of five passes here, see-through things in a share of all. Both together must still add up."""
         glass = {"do": "add", "id": "glass", "position": [0, 0, 0], "shape": {"kind": "box", "size": [9, 9, 0.1]}, "material": {"color": "#000000", "metallic": 0, "roughness": 0, "opacity": 0.5}}
@@ -309,6 +378,8 @@ class Pictures(Program):
         cli("environment", self.scene, "--look", "neutral")
         self.assertEqual((before, plain), (self.scene.read_text(), self.draw().read_bytes()))
         self.assertIn("neutral", cli("environment", self.scene, "--look", "noir", ok=False)["error"]["says"])
+        self.scene.write_text(before.replace('"environment": {', '"environment": {"reflections":"false",'))
+        self.assertIn("true or false", cli("validate", self.scene, ok=False)["error"]["says"])
 
     def test_things_block_the_light_of_a_lamp(self):
         wall = {"do": "add", "id": "wall", "position": [0, 0, -1], "shape": {"kind": "box", "size": [6, 4, 0.2]}, "material": {"color": "#c0c0c0", "roughness": 1}}

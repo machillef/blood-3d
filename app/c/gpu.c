@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 672, SLOTS = 4096, DRAW = 9, MAPS = 5, HALVES = 7 };
+enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 672, SLOTS = 4096, DRAW = 9, MAPS = 5, HALVES = 7, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
 #define STR(s) (WGPUStringView){s, WGPU_STRLEN}
 #define HDR WGPUTextureFormat_RGBA16Float
 #define DEPTH WGPUTextureFormat_Depth32Float
@@ -102,7 +102,7 @@ static int bind_scene(void) {
 static int grow(WGPUBuffer *b, uint64_t *have, uint64_t need) {
   if (*b && *have >= need) return 0;
   if (*b) wgpuBufferRelease(*b);
-  *have = need * 2 + 256;
+  *have = need * 2 + 256 < ROOM ? need * 2 + 256 : ROOM;
   *b = buffer(*have, WGPUBufferUsage_Storage);
   return 1;
 }
@@ -188,6 +188,8 @@ uint32_t b3d_weave(const uint32_t *words, size_t n, uint32_t size, const uint8_t
   swatches = wgpuTextureCreateView(t, &(WGPUTextureViewDescriptor){.format = WGPUTextureFormat_RGBA8UnormSrgb, .dimension = WGPUTextureViewDimension_2DArray, .mipLevelCount = 1, .arrayLayerCount = many});
   wgpuTextureRelease(t);
   rebind = 1;
+  // Without room on the card, tiny ones take the place, so that other pictures still work.
+  if (error[0] && n > 4) b3d_weave((uint32_t[4]){0}, 4, 1, (uint8_t[]){255, 255, 255, 255}, 4);
   return !error[0];
 }
 void b3d_forget(void) {
@@ -269,9 +271,16 @@ uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const
   if (lamps > 8) return fail("too many lamps");
   // The shader gets the part and the side of a shadow cube in one number.
   if (nd / DRAW > 0xfffff) return fail("too many parts");
+  if (np * 4 > ROOM || nj * 4 > ROOM || nt * 4 > ROOM) return fail("the scene is too large for the graphics card");
   resize(w, h);
   if (grow(&parts, &parts_size, np * 4) | grow(&joints, &joints_size, nj * 4) | grow(&moving, &moving_size, nt * 4) | light_lamps(lamps) | rebind) bind_scene();
   rebind = 0;
+  if (error[0]) {
+    // The card had no room. The next picture must not meet the broken buffers.
+    wgpuBufferRelease(parts), wgpuBufferRelease(joints), wgpuBufferRelease(moving);
+    parts = joints = moving = NULL;
+    return 0;
+  }
   if (nt) wgpuQueueWriteBuffer(queue, moving, 0, tree, nt * 4);
   // Made when first needed, since they take the driver a while.
   if (nt && !mirror_pipe) {

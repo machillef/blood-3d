@@ -135,7 +135,7 @@ At 64 passes, reflections take 0.8 s of the observatory (30% on top) and 0.3 s o
 
 - Linux only. The window needs X11 or XWayland, and the program links to `libX11` even when it draws without a window.
 - GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness, occlusion and glow textures, vertex colours, skins and clips. Not drawn: second UV maps, shape keys, Draco and meshopt compression. `KHR_texture_transform` is ignored. `inspect` lists what a file has of these.
-- Reflections have one bounce: a mirror in a mirror shows only the sky. A scene of more than a million triangles mirrors only the sky as well.
+- Reflections have one bounce: a mirror in a mirror shows only the sky. A scene of more than a million triangles, or whose search trees need more than 128 MB, mirrors only the sky as well.
 - At most 8 point lights.
 - Hashes and scene files are exact. Pictures are the same on one card and driver, not across cards.
 - `validate` compares boxes and rays, not exact surfaces, so mark intended contact with `allow`.
