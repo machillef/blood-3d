@@ -1,5 +1,6 @@
 #!/bin/bash
 # Build blood-3d into build/. With arguments, pass them to blood: tools/build.sh test, tools/build.sh check, tools/build.sh lint.
+# B3D_DEV=1 builds faster, for a slower program.
 # BLOOD_ENV may name a shell file that puts blood, BLOOD_CC and BLOOD_WASM_LD in the environment.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -14,5 +15,5 @@ tools/fetch-wgpu.sh
 blood pkg fetch >/dev/null
 if (( $# )); then exec "${cap[@]}" blood "$@"; fi
 mkdir -p build
-"${cap[@]}" blood build b3d_app.main -o build/blood-3d
+B3D_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/cc" "${cap[@]}" blood build b3d_app.main ${B3D_DEV:+--dev} -o build/blood-3d
 cp -u app/wgpu/libwgpu_native.so build/

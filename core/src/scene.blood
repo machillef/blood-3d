@@ -46,12 +46,19 @@ pub struct Sun { pub azimuth: f32 = 40.0, pub elevation: f32 = 42.0, pub color: 
 pub struct Lamp { pub id: str, pub parent: str = "", pub position: math.Vec3 = math.Vec3.ZERO, pub color: u32 = 0xffd9a0, pub intensity: f32 = 10.0, pub range: f32 = 10.0, pub size: f32 = 0.1 }
 @derive(Copy)
 pub struct Floor { pub show: bool = true, pub height: f32 = 0.0, pub color: u32 = 0xb9b4aa, pub roughness: f32 = 0.9 }
+/// Neutral keeps colours as they were chosen. Filmic has softer highlights and more contrast, like a photograph.
+@derive(Copy, Eq) pub enum Look { Neutral, Filmic }
 @derive(Copy)
 pub struct Air {
     pub zenith: u32 = 0x8fb4d9, pub horizon: u32 = 0xe4e6e6, pub ground: u32 = 0x9a8f80
     pub ambient: f32 = 1.0, pub exposure: f32 = 1.0
     /// Distances from the camera where fog starts and where it hides everything. Zero for no fog.
     pub fog: math.Vec2 = math.Vec2.ZERO
+    pub look: Look = Look.Neutral
+    /// How far bright spots glow into their surroundings. 0 for not at all.
+    pub bloom: f32 = 1.0
+    /// Whether smooth surfaces mirror the scene, or only the sky.
+    pub reflections: bool = true
 }
 pub struct Scene {
     pub name: str
@@ -299,15 +306,23 @@ pub fn lamp_json(l: Lamp) -> std.json.Value {
 
 pub fn read_air(v: std.json.Value) -> Air fails { Fault } {
     if v.is_null() { return Air {} }
-    known(v, "environment", "zenith horizon ground ambient exposure fog")?
+    known(v, "environment", "zenith horizon ground ambient exposure fog look bloom reflections")?
     let or = Air {}
     let fog = pair(v, "fog", "environment", or.fog)?
     if fog != math.Vec2.ZERO && !(fog.x >= 0.0 && fog.y > fog.x) { fail wrong("environment", "\"fog\" needs two rising distances [start, end], or [0, 0] for none") }
-    Air { zenith: tint(v, "zenith", "environment")? ?? or.zenith, horizon: tint(v, "horizon", "environment")? ?? or.horizon, ground: tint(v, "ground", "environment")? ?? or.ground, ambient: number(v, "ambient", "environment", or.ambient)?.max(0.0), exposure: above(v, "exposure", "environment", or.exposure)?, fog }
+    let look = word(v, "look")
+    if !at(v, "look").is_null() && look != "neutral" && look != "filmic" { fail wrong("environment", "\"look\" must be \"neutral\" or \"filmic\", not ${at(v, "look").encode()}") }
+    let bloom = number(v, "bloom", "environment", or.bloom)?
+    if !(bloom >= 0.0 && bloom <= 10.0) { fail wrong("environment", "\"bloom\" must be between 0 and 10") }
+    if !at(v, "reflections").is_null() && at(v, "reflections").as_bool().is_none() { fail wrong("environment", "\"reflections\" must be true or false, not ${at(v, "reflections").encode()}") }
+    Air { zenith: tint(v, "zenith", "environment")? ?? or.zenith, horizon: tint(v, "horizon", "environment")? ?? or.horizon, ground: tint(v, "ground", "environment")? ?? or.ground, ambient: number(v, "ambient", "environment", or.ambient)?.max(0.0), exposure: above(v, "exposure", "environment", or.exposure)?, fog, look: if look == "filmic" { Look.Filmic } else { Look.Neutral }, bloom, reflections: at(v, "reflections").as_bool() ?? true }
 }
 pub fn air_json(a: Air) -> std.json.Value {
     let o = obj().put("zenith", hex(a.zenith)).put("horizon", hex(a.horizon)).put("ground", hex(a.ground)).put("ambient", exact(a.ambient)).put("exposure", exact(a.exposure))
     if a.fog != math.Vec2.ZERO { o = (move o).put("fog", list([exact(a.fog.x), exact(a.fog.y)])) }
+    if a.look == .Filmic { o = (move o).put("look", text("filmic")) }
+    if a.bloom != 1.0 { o = (move o).put("bloom", exact(a.bloom)) }
+    if !a.reflections { o = (move o).put("reflections", flag(false)) }
     (move o).done()
 }
 pub fn read_floor(v: std.json.Value) -> Floor fails { Fault } {

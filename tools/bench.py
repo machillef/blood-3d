@@ -1,4 +1,4 @@
-"""Measure the built program on the showcase scene and print a Markdown table. Takes well under a minute.
+"""Measure the built program on the showcase scene and print a Markdown table. Takes about a minute.
 
     python3 tools/bench.py          (after tools/build.sh, on an otherwise idle machine)
 """
@@ -36,11 +36,17 @@ def main():
         # An empty shader cache is what the first run on a machine sees.
         cold = [run(*render, "--passes", 1, MESA_SHADER_CACHE_DIR=tempfile.mkdtemp(dir=tmp))[0] for _ in range(3)]
         rows.append(("First picture on a machine, 1 pass, whole process", f"{median(cold) * 1e3:.0f} ms"))
-        for passes in (1, 64, 128):
-            took = [run(*render, "--passes", passes) for _ in range(5)]
+        for passes in (1, 128):
+            took = [run(*render, "--passes", passes) for _ in range(3)]
             rows.append((f"1280x720, {passes} pass{'es' * (passes > 1)}, whole process", f"{median(t[0] for t in took) * 1e3:.0f} ms, {max(t[1] for t in took):.0f} MB peak"))
-        took = [run("render", YARD, "--out", out) for _ in range(3)]
-        rows.append(("The yard, 1280x720, 64 passes, whole process", f"{median(t[0] for t in took) * 1e3:.0f} ms, {max(t[1] for t in took):.0f} MB peak"))
+        # The same scenes without reflections show what those cost.
+        for name, scene in ("The observatory", SCENE), ("The yard", YARD):
+            plain = json.loads(scene.read_text().replace('"art/', f'"{scene.parent}/art/'))
+            plain["environment"]["reflections"] = False
+            Path(tmp, "plain.json").write_text(json.dumps(plain))
+            pairs = [[run("render", file, "--out", out) for file in (scene, Path(tmp, "plain.json"))] for _ in range(3)]
+            for took, what in zip(zip(*pairs), ("with", "without")):
+                rows.append((f"{name} {what} reflections, 1280x720, 64 passes, whole process", f"{median(t[0] for t in took) * 1e3:.0f} ms, {max(t[1] for t in took):.0f} MB peak"))
         took = [run("turnaround", SCENE, "--out", out) for _ in range(3)]
         rows.append(("4 views of 640x480, 64 passes, whole process", f"{median(t[0] for t in took) * 1e3:.0f} ms, {max(t[1] for t in took):.0f} MB peak"))
         rows.append(("validate, whole process", f"{median(run('validate', SCENE)[0] for _ in range(5)) * 1e3:.0f} ms"))
@@ -48,7 +54,7 @@ def main():
         with subprocess.Popen([PROGRAM, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
             for passes in (1, 64):
                 took = []
-                for i in range(8):
+                for i in range(5):
                     start = time.perf_counter()
                     p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "render", "arguments": {"scene": str(SCENE), "out": out, "passes": passes}}}) + "\n")
                     p.stdin.flush()

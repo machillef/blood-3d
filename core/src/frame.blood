@@ -10,12 +10,15 @@ pub service Gpu {
     fn forget() fails { Fault }
     /// Textures arrive with all their smaller versions, one after the other. Slot 0 is plain white. `data` is 1 for numbers and 0 for colours.
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault }
-    /// Starts a picture. A part is 28 numbers, a joint 12, and a draw is (first index, count, first vertex, and the slots for colour, normals, roughness and glow).
-    fn begin(w: u32, h: u32, lamps: u32, parts: [f32], joints: [f32], draws: [u32]) fails { Fault }
-    /// Adds a pass. `casts` lists the sides of the lamps' shadow cubes to draw again: (side, how many, the parts it sees).
-    fn shade(globals: [f32], casts: [u32]) fails { Fault }
-    /// Copies the finished picture into `pixels`, four bytes each. An empty `pixels` shows it in the window.
-    fn finish(mut pixels: [u8]) fails { Fault }
+    /// The trees and triangles that rays meet, and square pictures of `size` pixels, one after the other. They stay until the next `forget`.
+    fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault }
+    /// Starts a picture. A part is 44 numbers, a joint 12, and a draw is (first index, count, first vertex, the slots for colour, normals, roughness, glow and occlusion, and 1 if it mirrors the scene).
+    /// `tree` holds what rays meet in this pose. It is empty when nothing mirrors. `floor` is 1 when the floor mirrors.
+    fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault }
+    /// Adds a pass. `rays` is 1 when smooth surfaces send out rays in it. `casts` lists the sides of the lamps' shadow cubes to draw again: (side, how many, the parts it sees).
+    fn shade(rays: u32, globals: [f32], casts: [u32]) fails { Fault }
+    /// Copies the finished picture into `pixels`, four bytes each. An empty `pixels` shows it in the window. `bloom` is 1 when bright spots glow into their surroundings.
+    fn finish(bloom: u32, mut pixels: [u8]) fails { Fault }
 }
 /// For machines and tests without a renderer.
 pub layer NoGpu: Gpu {
@@ -23,16 +26,23 @@ pub layer NoGpu: Gpu {
     fn geometry(verts: [u32], index: [u32]) fails { Fault } { let _ = (verts.len(), index.len()) }
     fn forget() fails { Fault } {}
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault } { let _ = (slot, data, w, h, levels, pixels.len()) }
-    fn begin(w: u32, h: u32, lamps: u32, parts: [f32], joints: [f32], draws: [u32]) fails { Fault } { let _ = (w, h, lamps, parts.len(), joints.len(), draws.len()) }
-    fn shade(globals: [f32], casts: [u32]) fails { Fault } { let _ = (globals.len(), casts.len()) }
-    fn finish(mut pixels: [u8]) fails { Fault } { let _ = pixels.len() }
+    fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault } { let _ = (words.len(), size, pixels.len()) }
+    fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault } { let _ = (w, h, lamps, floor, parts.len(), joints.len(), draws.len(), tree.len()) }
+    fn shade(rays: u32, globals: [f32], casts: [u32]) fails { Fault } { let _ = (rays, globals.len(), casts.len()) }
+    fn finish(bloom: u32, mut pixels: [u8]) fails { Fault } { let _ = (bloom, pixels.len()) }
 }
 
 pub const SHADOW_SIZE: f32 = 2048.0
 
 /// What was sent to the card last, so that an unchanged model is not sent again.
-pub struct Sent { key: str, first: Vec<(u32, u32)>, slots: Vec<(u32, u32)>, starts: Vec<u64>, images: Vec<u64> }
-pub fn Sent.new() -> Sent { Sent { key: "", first: [], slots: [], starts: [], images: [] } }
+pub struct Sent {
+    key: str, first: Vec<(u32, u32)>, slots: Vec<(u32, u32)>, starts: Vec<u64>, images: Vec<u64>
+    /// The smallest roughness in each image that is used as a roughness map.
+    least: Vec<f32>
+    /// For reflections: the key they were made for, the tree of each part and the swatch of each image.
+    woven: str, roots: Vec<u32>, layers: Vec<u32>
+}
+pub fn Sent.new() -> Sent { Sent { key: "", first: [], slots: [], starts: [], images: [], least: [], woven: "", roots: [], layers: [] } }
 
 /// Sends the models the scene uses. `first` has one entry for each part of each used model.
 priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed) needs { Gpu } fails { Fault } {
@@ -42,8 +52,9 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed) needs { Gpu } fails
     for i in 0..used.len() { if used[i] { key.push(" $i") } }
     if key == u.key { return }
     u.key = ""
+    u.woven = ""
     Gpu.forget()?
-    u.first.clear(); u.slots.clear(); u.starts.clear(); u.images.clear()
+    u.least.clear(); u.first.clear(); u.slots.clear(); u.starts.clear(); u.images.clear()
     let verts: Vec<u32> = []
     let index: Vec<u32> = []
     let slot: u32 = 1
@@ -61,12 +72,15 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed) needs { Gpu } fails
             let (colors, data) = (0u32, 0u32)
             for m in lib.models[i].materials {
                 if colors == 0 && (m.image == .Some(k) || m.glow_map == .Some(k)) { colors = slot; slot += 1 }
-                if data == 0 && (m.normal_map == .Some(k) || m.rough_map == .Some(k)) { data = slot; slot += 1 }
+                if data == 0 && (m.normal_map == .Some(k) || m.rough_map == .Some(k) || m.shade_map == .Some(k)) { data = slot; slot += 1 }
             }
             let img = lib.models[i].images[k]
             let (levels, pixels) = shrunk(img)
             for (s, kind) in [(colors, 0u32), (data, 1)] { if s > 0 { Gpu.texture(s, kind, img.w, img.h, levels, pixels)? } }
             u.slots.push((colors, data))
+            let least: u8 = 255
+            if (for m in lib.models[i].materials { if m.rough_map == .Some(k) { break true } } else { false }) { for x in 0..img.pixels.len() / 4 { least = std.num.min(least, img.pixels[x * 4 + 1]) } }
+            u.least.push(least.to_f32() / 255.0)
         }
     }
     if index.len() > 0 { Gpu.geometry(verts, index)? }
@@ -136,9 +150,14 @@ priv fn light_view(dir: math.Vec3, center: math.Vec3, r: f32) -> math.Mat4 {
 pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
     let card = Gpu.open(SHADER)?
     sent.upload(lib, posed)?
+    let smooth = mirrors(s, lib, posed, sent)
+    let roots: Vec<f32> = []
+    let tree: Vec<u32> = []
+    if smooth.len() > 0 { sent.weave(lib)?; if sent.roots.len() > 0 { tree = canopy(lib, posed, all, sent, mut roots) } }
     let parts: Vec<f32> = []
     let draws: Vec<u32> = []
-    for d in posed.draws {
+    for n in 0..posed.draws.len() {
+        let d = posed.draws[n]
         let m = lib.models[d.model]
         let p = m.meshes[d.mesh].parts[d.part]
         let k = painted(m.materials[p.material], s.nodes[d.node].paint)
@@ -148,24 +167,33 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
         // Kind: 1 for both sides, 2 for one side, 3 and 4 the same but see-through. Negative when mirrored.
         let kind: f32 = (if k.double_sided { 1.0 } else { 2.0 }) + (if k.blend { 2.0 } else { 0.0 })
         let mirrored = d.world.matrix3().determinant() < 0.0
-        for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }, if k.normal_map.is_some() { k.relief } else { 0.0 }, 0.0, 0.0, 0.0] { parts.push(x) }
-        let at = sent.starts[d.model] + d.part
-        for i in 0..d.mesh { at += m.meshes[i].parts.len() }
-        let (index, vertex) = sent.first[at]
+        for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }, if k.normal_map.is_some() { k.relief } else { 0.0 }, if k.shade_map.is_some() { k.shade } else { 0.0 }] { parts.push(x) }
+        let first = sent.images[d.model]
+        for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) && tree.len() > 0 { sent.layers[first + i].to_f32() } else { 0.0 }) }
+        // A skinned part lies in its tree as it stands in the scene.
+        put_rows(mut parts, if d.joints.is_some() { math.Transform.IDENTITY } else { d.world.try_inverse() ?? math.Transform.IDENTITY })
+        put3(mut parts, math.Vec3.ZERO, if tree.len() > 0 { roots[n] } else { 0.0 })
+        let (index, vertex) = sent.first[place_of(lib, d, sent)]
         draws.push(index)
         draws.push(p.index.len().to_u32())
         draws.push(vertex)
-        let first = sent.images[d.model]
         draws.push(if k.image is .Some(i) { sent.slots[first + i].0 } else { 0 })
         for map in [k.normal_map, k.rough_map] { draws.push(if map is .Some(i) { sent.slots[first + i].1 } else { 0 }) }
         draws.push(if k.glow_map is .Some(i) { sent.slots[first + i].0 } else { 0 })
+        draws.push(if k.shade_map is .Some(i) { sent.slots[first + i].1 } else { 0 })
+        draws.push(if tree.len() > 0 && smooth[n] { 1 } else { 0 })
     }
     let joints: Vec<f32> = []
     for j in posed.joints { put_rows(mut joints, j) }
     let whole = around(s, posed, all, .None)
-    Gpu.begin(shot.w, shot.h, s.lamps.len().to_u32(), parts, joints, draws)?
-    for i in 0..shot.passes { Gpu.shade(globals(s, posed, whole, shot, i), casts(s, posed, all, i))? }
-    Gpu.finish(mut pixels)?
+    Gpu.begin(shot.w, shot.h, s.lamps.len().to_u32(), if tree.len() > 0 && s.floor.show && s.floor.roughness < SMOOTH { 1 } else { 0 }, parts, joints, draws, tree)?
+    let step = ray_step(shot.passes)
+    for i in 0..shot.passes {
+        // The passes with rays stand in for the others too.
+        let weight: f32 = if tree.len() == 0 { 1.0 } else { (if i % step == 0 { 1.0 } else { -1.0 }) * shot.passes.to_f32() / ((shot.passes + step - 1) / step).to_f32() }
+        Gpu.shade(if tree.len() > 0 && i % step == 0 { 1 } else { 0 }, globals(s, posed, whole, shot, i, weight), casts(s, posed, all, i))?
+    }
+    Gpu.finish(if s.air.bloom > 0.0 { 1 } else { 0 }, mut pixels)?
     card
 }
 
@@ -206,8 +234,8 @@ priv fn casts(s: Scene, posed: Posed, all: [math.Aabb], i: u32) -> Vec<u32> {
     out
 }
 
-/// Everything the shader reads for pass `i`, in the order of its `Globals`.
-priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32) -> Vec<f32> {
+/// Everything the shader reads for pass `i`, in the order of its `Globals`. `rays` is how many passes one with rays stands for, below zero in the others.
+priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, rays: f32) -> Vec<f32> {
     let center = if some(whole) { whole.min.add(whole.max).scale(0.5) } else { math.Vec3.ZERO }
     let r = if some(whole) { (size(whole).length() * 0.51).max(0.01) } else { 1.0 }
     let many = shot.passes > 1
@@ -245,14 +273,14 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32) ->
     put3(mut out, sun, r * 2.0 / SHADOW_SIZE)
     put3(mut out, linear(s.sun.color).scale(s.sun.intensity), if many { 0.0 } else { 1.0 })
     put3(mut out, overhead, if many { 1.0 } else { 0.0 })
-    put3(mut out, horizon.lerp(zenith, t * t * (3.0 - 2.0 * t)), 0.0)
+    put3(mut out, horizon.lerp(zenith, t * t * (3.0 - 2.0 * t)), s.air.bloom)
     put3(mut out, zenith, s.lamps.len().to_f32())
     put3(mut out, horizon, s.floor.height)
     put3(mut out, linear(s.air.ground).scale(s.air.ambient), s.air.exposure)
     put3(mut out, linear(s.floor.color), if s.floor.show { s.floor.roughness } else { -1.0 })
     put3(mut out, center, r)
-    for x in [s.air.fog.x, s.air.fog.y, shot.passes.to_f32(), 0.0] { out.push(x) }
-    put3(mut out, right.scale(tall * wide), 0.0)
+    for x in [s.air.fog.x, s.air.fog.y, shot.passes.to_f32(), if s.air.look == .Filmic { 1.0 } else { 0.0 }] { out.push(x) }
+    put3(mut out, right.scale(tall * wide), rays)
     put3(mut out, up.scale(tall), 0.0)
     put3(mut out, ahead, 0.0)
     for k in 0..s.lamps.len() {

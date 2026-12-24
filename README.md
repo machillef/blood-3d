@@ -13,11 +13,11 @@ A 3D scene runtime and renderer for agents, written in [Blood](https://github.co
 
 ![The lamplighter's yard](docs/renders/yard.png)
 
-Every surface of the yard has a normal map and a roughness-metallic map, the clock and the window have glow maps, and both lanterns cast shadows.
+Every surface has normal, roughness-metallic and occlusion maps, painted by the scripts that build the models. The puddles mirror the lantern and the window, and the glowing things bloom.
 
 ## Build
 
-Linux with a Vulkan driver, Blood 0.0.20, clang, the X11 development files, `curl` and `unzip`.
+Linux with a Vulkan driver, Blood 0.0.21, clang, the X11 development files, `curl` and `unzip`.
 
 ```bash
 tools/build.sh          # build/blood-3d, with libwgpu_native.so beside it
@@ -99,29 +99,43 @@ Each picture is the average of many passes. Every pass moves the sun a little ac
 
 A point light has a cube of six 512x512 shadow maps. The first pass draws the cubes of all lamps. Each later pass redraws one lamp from another spot inside its bulb, so more lamps do not make a pass slower, and `size` sets how soft their shadows are. Cube sides that nothing in range can reach are skipped. Surfaces that glow let the light through, so a lamp can sit inside its own glass.
 
-Measured with `tools/bench.py` on an Intel UHD Graphics 630, with the 165,000-triangle observatory and its two lamps unless the row says otherwise:
+Occlusion maps dim only the light from all around: the sky, the ground and what they show in a smooth surface. The sun and the lamps have real shadows instead.
+
+**Reflections** are ray traced in the shader, over the triangles of the scene, so a puddle, a dome and a flat mirror all show what really stands in front of them, also when the camera cannot see it. No ray tracing hardware is needed.
+
+- Only surfaces with a roughness below 0.5 send out rays. Rough ones scatter a little in every pass, which blurs what they mirror.
+- Each model gets a search tree once. Each picture adds a small tree over the things in it, and new ones for models with bones.
+- A picture of 64 passes or more sends out rays in every fifth pass, one of 32 or more in every third, and gives them more weight.
+- What is hit has its own sunlight, sky and lamp shadows, with textures of at most 256x256. It mirrors only the sky.
+- A scene with nothing smooth in it builds no tree and uses the same shaders as before. `environment --reflections false` turns reflections off.
+
+**Bloom** lets what is brighter than white shine into its surroundings. `environment --bloom 0` turns it off. `environment --look filmic` replaces the neutral colours with softer highlights, after AgX.
+
+Measured with `tools/bench.py` on an Intel UHD Graphics 630, with the 155,000-triangle observatory and its two lamps unless the row says otherwise:
 
 | What | Median |
 |---|---|
 | Program | 2.5 MB |
 | wgpu-native library | 9.3 MB |
-| First picture on a machine (empty shader cache), 1 pass, whole process | 348 ms |
-| 1280x720, 1 pass, whole process | 229 ms, 109 MB peak |
-| 1280x720, 64 passes, whole process | 1540 ms, 157 MB peak |
-| 1280x720, 128 passes, whole process | 2855 ms, 157 MB peak |
-| The yard, 1280x720, 64 passes, whole process | 2022 ms, 205 MB peak |
-| 4 views of 640x480, 64 passes, whole process | 3809 ms, 161 MB peak |
-| `validate`, whole process | 39 ms |
-| 1280x720, 1 pass, in a running MCP session | 63 ms |
-| 1280x720, 64 passes, in a running MCP session | 1341 ms |
+| First picture on a machine (empty shader cache), 1 pass, whole process | 1301 ms |
+| 1280x720, 1 pass, whole process | 759 ms, 222 MB peak |
+| 1280x720, 128 passes, whole process | 6272 ms, 248 MB peak |
+| The observatory with reflections, 1280x720, 64 passes, whole process | 3438 ms, 248 MB peak |
+| The observatory without reflections, 1280x720, 64 passes, whole process | 2644 ms, 248 MB peak |
+| The yard with reflections, 1280x720, 64 passes, whole process | 2519 ms, 230 MB peak |
+| The yard without reflections, 1280x720, 64 passes, whole process | 2182 ms, 230 MB peak |
+| 4 views of 640x480, 64 passes, whole process | 8035 ms, 251 MB peak |
+| `validate`, whole process | 176 ms |
+| 1280x720, 1 pass, in a running MCP session | 142 ms |
+| 1280x720, 64 passes, in a running MCP session | 2812 ms |
 
-Lamp shadows cost the observatory about 20% at 64 passes (1265 ms and 137 MB without them). A scene without point lights pays nothing.
+At 64 passes, reflections take 0.8 s of the observatory (30% on top) and 0.3 s of the yard (15%). A picture of one pass takes 0.17 s longer with them, for the observatory. A scene without point lights pays nothing for lamp shadows.
 
 ## Limits
 
 - Linux only. The window needs X11 or XWayland, and the program links to `libX11` even when it draws without a window.
-- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness and glow textures, vertex colours, skins and clips. Not drawn: occlusion textures, second UV maps, shape keys, Draco and meshopt compression. `KHR_texture_transform` is ignored. `inspect` lists what a file has of these.
-- Metal and wet surfaces mirror the sky, the ground and the lights, not other objects.
+- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness, occlusion and glow textures, vertex colours, skins and clips. Not drawn: second UV maps, shape keys, Draco and meshopt compression. `KHR_texture_transform` is ignored. `inspect` lists what a file has of these.
+- Reflections have one bounce: a mirror in a mirror shows only the sky. A scene of more than a million triangles, or whose search trees need more than 128 MB, mirrors only the sky as well.
 - At most 8 point lights.
 - Hashes and scene files are exact. Pictures are the same on one card and driver, not across cards.
 - `validate` compares boxes and rays, not exact surfaces, so mark intended contact with `allow`.
@@ -132,6 +146,6 @@ Lamp shadows cost the observatory about 20% at 64 passes (1265 ms and 137 MB wit
 |---|---|
 | `core/` | Package `b3d`: scenes, GLB, poses, checks, the shader, both doors. Pure Blood; the graphics card is a service it asks for. |
 | `app/` | Package `b3d_app`: `main`, the window loop, and the C that talks to wgpu-native and X11. |
-| `tests/`, `tools/`, `examples/` | Outside tests, build and measuring scripts, the showcase. |
+| `tests/`, `tools/`, `examples/` | Outside tests, build and measuring scripts, the showcase. `tools/cc` makes the program look for wgpu-native beside itself. |
 
 All models, textures and pictures here are original. MIT license.
