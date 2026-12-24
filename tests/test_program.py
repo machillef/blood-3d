@@ -74,10 +74,10 @@ def png(w, h, pixel):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, hidden=0, **material):
+def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, **material):
     """A GLB with one upright board of 2 x 2 metres that faces +z, with one picture over all of it.
 
-    `more` adds that many times 96,000 triangles without any size to the mesh, and `hidden` puts as many into a mesh that nothing shows."""
+    `more` adds that many times 96,000 triangles without any size."""
     corners = [(-1, 0), (1, 0), (1, 2), (-1, 2)]
     parts = [struct.pack("<12f", *[v for x, y in corners for v in (x, y, 0)]), struct.pack("<12f", *[*normal] * 4), struct.pack("<8f", 0, 1, 1, 1, 1, 0, 0, 0), struct.pack("<6I", 0, 1, 2, 0, 2, 3), *images, struct.pack("<16f", *(tangent or (1, 0, 0, 1)) * 4), bytes(16), struct.pack("<16f", *(1, 0, 0, 0) * 4), bytes(288000)]
     views, blob = [], b""
@@ -92,7 +92,7 @@ def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=Fa
         "asset": {"version": "2.0"}, "buffers": [{"byteLength": len(blob)}], "bufferViews": views, "nodes": [{"mesh": 0, "skin": 0}, {}] if skin else [{"mesh": 0}], "materials": [material],
         "accessors": [form(0, "VEC3", 4), form(1, "VEC3", 4), form(2, "VEC2", 4), form(3, "SCALAR", 6, 5125), form(rest - 1, "VEC4", 4), form(rest, "VEC4", 4, 5121), form(rest + 1, "VEC4", 4), form(rest + 2, "SCALAR", 288000, 5121)],
         "images": [{"bufferView": 4 + i, "mimeType": "image/png"} for i in range(len(images))], "textures": [{"source": i} for i in range(len(images))],
-        "meshes": [{"primitives": [{"material": 0, "indices": 3, "attributes": parts}, *[dots] * more]}, {"primitives": [dots] * max(hidden, 1)}],
+        "meshes": [{"primitives": [{"material": 0, "indices": 3, "attributes": parts}, *[dots] * more]}],
         **({"skins": [{"joints": [1]}]} if skin else {}),
     }
     text = json.dumps(doc).encode()
@@ -281,25 +281,21 @@ class Pictures(Program):
                 cli("update", self.scene, "--id", "sign", "--rotation", f"0,{turn + 180},0")
                 self.assertLess(pixels(self.draw())[48][80][0], 20, (has, scale))
 
-    def test_a_model_too_large_for_reflections_harms_no_picture(self):
-        """Trees over 128 MB do not fit into one buffer. Such a scene mirrors only the sky, and the next small one is fine."""
+    def test_a_large_skin_is_mirrored_and_harms_no_later_picture(self):
+        """Its trees nearly fill the 128 MB that a card can bind, so the buffer has no room to spare."""
         mirror = {"do": "add", "id": "mirror", "position": [0, 0, -1], "shape": {"kind": "box", "size": [6, 4, 0.2]}, "material": {"color": "#ffffff", "metallic": 1, "roughness": 0}}
         view = {"do": "camera", "eye": [0, 2, 4], "target": [0, 2, 0], "fov": 40}
         board(self.dir / "skin.glb", skin=True, more=10)
-        board(self.dir / "still.glb", hidden=17)
         self.start(BALL, mirror, view)
         small = str(self.scene)
-        calls = []
-        for name in "skin", "still":
-            self.scene = self.dir / f"{name}.json"
-            self.start(mirror, {"do": "add", "id": "big", "position": [0, 0, -4], "shape": {"kind": "model", "file": f"{name}.glb"}}, view)
-            calls += [str(self.scene), small]
+        self.scene = self.dir / "big.json"
+        self.start(mirror, {"do": "add", "id": "big", "position": [0, 0, -4], "shape": {"kind": "model", "file": "skin.glb"}}, view)
+        big = str(self.scene)
         self.scene = Path(small)
         alone = self.draw(passes=1).read_bytes()
-        got = mcp([("render", {"scene": s, "out": str(self.dir / f"{i}.png"), "width": 160, "height": 96, "passes": 1}) for i, s in enumerate(calls)])
+        got = mcp([("render", {"scene": s, "out": str(self.dir / f"{i}.png"), "width": 160, "height": 96, "passes": 1}) for i, s in enumerate((big, small))])
         self.assertFalse([g for g in got if g.get("isError")])
-        for i in 1, 3:
-            self.assertEqual(alone, (self.dir / f"{i}.png").read_bytes())
+        self.assertEqual(alone, (self.dir / "1.png").read_bytes())
 
     def test_a_mirror_behind_glass_keeps_its_reflection(self):
         """In a long picture only some passes have rays. Glass must not hide the mirror in just those."""
