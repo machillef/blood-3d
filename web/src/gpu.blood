@@ -6,6 +6,7 @@ priv const CULL_FACE: u32 = 0x0b44
 priv const BLEND: u32 = 0x0be2
 priv const FRONT: u32 = 0x0404
 priv const BACK: u32 = 0x0405
+priv const LESS: u32 = 0x0201
 priv const LEQUAL: u32 = 0x0203
 priv const SRC_ALPHA: u32 = 0x0302
 priv const ONE_MINUS_SRC_ALPHA: u32 = 0x0303
@@ -85,20 +86,12 @@ pub fn render_packed(progs: Progs, p: b3d.Packed) needs { Gl } {
     Gl.bind_fbo_tex(6, 5)
     for n in 0..draw_count {
         let po = n * 44
-        let doff = n * 9
         let kind = p.parts[po + 23].abs()
         // Transparent or bright glowing bulbs do not cast hard shadows.
         if kind >= 2.5 { continue }
         let glow_max = p.parts[po + 16].max(p.parts[po + 17]).max(p.parts[po + 18])
         if glow_max > 0.5 { continue }
-        u4("u_m0", p.parts, po)
-        u4("u_m1", p.parts, po + 4)
-        u4("u_m2", p.parts, po + 8)
-        u4("u_color", p.parts, po + 12)
-        u4("u_extra", p.parts, po + 20)
-        Gl.uniform_int("u_skin", p.parts[po + 22].to_i32())
-        Gl.bind_texture(0, p.draws[doff + 3])
-        Gl.draw_elements(p.draws[doff + 1].to_i32(), p.draws[doff].to_i32(), p.draws[doff + 2].to_i32())
+        draw_shape(p, n)
     }
 
     // 2. HDR Scene Pass
@@ -107,43 +100,22 @@ pub fn render_packed(progs: Progs, p: b3d.Packed) needs { Gl } {
     Gl.clear_color(0.0, 0.0, 0.0, 1.0)
     Gl.clear(COLOR_BIT | DEPTH_BIT)
 
-    // 2a. Sky Dome
-    Gl.disable(DEPTH_TEST)
-    Gl.depth_mask(false)
-    Gl.disable(CULL_FACE)
-    Gl.disable(BLEND)
-    Gl.use_program(progs.sky)
-    u4("u_zenith", g, 68)
-    u4("u_horizon", g, 72)
-    u4("u_ray_x", g, 92)
-    u4("u_ray_y", g, 96)
-    u4("u_ray_z", g, 100)
-    Gl.draw_arrays(TRIANGLES, 0, 3)
-
-    // 2b. Procedural Ground Floor
+    // 2a. Depth alone, so that the costly shader runs once for each pixel
     Gl.enable(DEPTH_TEST)
     Gl.depth_mask(true)
+    Gl.disable(BLEND)
+    Gl.color_mask(false, false, false, false)
+    Gl.use_program(progs.shadow)
+    Gl.uniform_mat4("u_sun_vp", g[0..16])
+    for n in 0..draw_count { if p.parts[n * 44 + 23].abs() < 2.5 { skip_backs(p, n); draw_shape(p, n) } }
+    Gl.color_mask(true, true, true, true)
+
+    // 2b. Opaque & Cutout PBR Parts
+    Gl.enable(DEPTH_TEST)
+    Gl.depth_mask(true)
+    Gl.disable(BLEND)
     Gl.bind_fbo_tex(5, 1)
     Gl.bind_fbo_tex(6, 5)
-    if g[83] >= 0.0 {
-        Gl.use_program(progs.floor)
-        Gl.uniform_mat4("u_view_proj", g[0..16])
-        Gl.uniform_mat4("u_sun_vp", g[16..32])
-        u4("u_eye", g, 48)
-        u4("u_sun_dir", g, 52)
-        u4("u_sun_color", g, 56)
-        u4("u_zenith", g, 68)
-        u4("u_horizon", g, 72)
-        u4("u_ground", g, 76)
-        u4("u_floor", g, 80)
-        u4("u_center", g, 84)
-        u4("u_fog", g, 88)
-        Gl.uniform_vec4v("u_lamps", g[104..168])
-        Gl.uniform_int("u_sun_map", 5)
-        Gl.draw_arrays(TRIANGLES, 0, 6)
-    }
-
-    // 2c. Opaque & Cutout PBR Parts
     Gl.use_program(progs.part)
     Gl.uniform_mat4("u_view_proj", g[0..16])
     Gl.uniform_mat4("u_sun_vp", g[16..32])
@@ -170,6 +142,40 @@ pub fn render_packed(progs: Progs, p: b3d.Packed) needs { Gl } {
         draw_part(p, n)
     }
 
+    // 2b. Procedural Ground Floor, after the parts that hide most of it
+    Gl.disable(CULL_FACE)
+    if g[83] >= 0.0 {
+        Gl.use_program(progs.floor)
+        Gl.uniform_mat4("u_view_proj", g[0..16])
+        Gl.uniform_mat4("u_sun_vp", g[16..32])
+        u4("u_eye", g, 48)
+        u4("u_sun_dir", g, 52)
+        u4("u_sun_color", g, 56)
+        u4("u_zenith", g, 68)
+        u4("u_horizon", g, 72)
+        u4("u_ground", g, 76)
+        u4("u_floor", g, 80)
+        u4("u_center", g, 84)
+        u4("u_fog", g, 88)
+        Gl.uniform_vec4v("u_lamps", g[104..168])
+        Gl.uniform_int("u_sun_map", 5)
+        // Ground of the game's own at the same height stays in front.
+        Gl.depth_func(LESS)
+        Gl.draw_arrays(TRIANGLES, 0, 6)
+        Gl.depth_func(LEQUAL)
+    }
+
+    // 2c. Sky Dome, only where nothing else is
+    Gl.depth_mask(false)
+    Gl.disable(CULL_FACE)
+    Gl.use_program(progs.sky)
+    u4("u_zenith", g, 68)
+    u4("u_horizon", g, 72)
+    u4("u_ray_x", g, 92)
+    u4("u_ray_y", g, 96)
+    u4("u_ray_z", g, 100)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+
     // 2d. Alpha-Blended Parts (back-to-front by distance from eye)
     if trans.len() > 0 {
         let eye = math.Vec3.new(g[48], g[49], g[50])
@@ -183,13 +189,15 @@ pub fn render_packed(progs: Progs, p: b3d.Packed) needs { Gl } {
                 k -= 1
             }
         }
+        Gl.use_program(progs.part)
         Gl.enable(BLEND)
         Gl.blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
         Gl.depth_mask(false)
         for n in trans { draw_part(p, n) }
-        Gl.depth_mask(true)
         Gl.disable(BLEND)
     }
+    Gl.disable(CULL_FACE)
+    Gl.depth_mask(true)
 
     // 3. Bloom Pass (Bright Extract + Dual Separable Blur)
     let exposure = g[79].to_f64()
@@ -244,21 +252,34 @@ priv fn part_dist_sq(parts: [f32], n: u64, eye: math.Vec3) -> f32 {
     pos.sub(eye).length_sq()
 }
 
-priv fn draw_part(p: b3d.Packed, n: u64) needs { Gl } {
+/// The shaders throw away the wrong side of a one-sided part. Here the card skips it before that.
+priv fn skip_backs(p: b3d.Packed, n: u64) needs { Gl } {
+    let kind = p.parts[n * 44 + 23]
+    if kind.abs().round().to_i32() % 2 == 1 { Gl.disable(CULL_FACE); return }
+    Gl.enable(CULL_FACE)
+    Gl.cull_face(if kind > 0.0 { BACK } else { FRONT })
+}
+
+/// The place, the outline and the holes of a part, which is all that a depth picture needs.
+priv fn draw_shape(p: b3d.Packed, n: u64) needs { Gl } {
     let po = n * 44
     let doff = n * 9
     u4("u_m0", p.parts, po)
     u4("u_m1", p.parts, po + 4)
     u4("u_m2", p.parts, po + 8)
     u4("u_color", p.parts, po + 12)
-    u4("u_glow", p.parts, po + 16)
     u4("u_extra", p.parts, po + 20)
-    u4("u_maps", p.parts, po + 24)
     Gl.uniform_int("u_skin", p.parts[po + 22].to_i32())
     Gl.bind_texture(0, p.draws[doff + 3])
-    Gl.bind_texture(1, p.draws[doff + 4])
-    Gl.bind_texture(2, p.draws[doff + 5])
-    Gl.bind_texture(3, p.draws[doff + 6])
-    Gl.bind_texture(4, p.draws[doff + 7])
     Gl.draw_elements(p.draws[doff + 1].to_i32(), p.draws[doff].to_i32(), p.draws[doff + 2].to_i32())
+}
+
+priv fn draw_part(p: b3d.Packed, n: u64) needs { Gl } {
+    let po = n * 44
+    let doff = n * 9
+    skip_backs(p, n)
+    u4("u_glow", p.parts, po + 16)
+    u4("u_maps", p.parts, po + 24)
+    for k in 1u64..5 { Gl.bind_texture(k.to_i32(), p.draws[doff + 3 + k]) }
+    draw_shape(p, n)
 }

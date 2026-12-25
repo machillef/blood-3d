@@ -244,3 +244,20 @@ test "watch and view have help, and only the command line has them" {
     assert help(door("watch")?).contains("  passes number") && help(door("watch")?).contains("  times number") && help(door("view")?).contains("Drag to turn")
     assert door("add")?.args.len() == tool("add")?.args.len() && (try tool("watch")).ok().is_none() && (try door("fly")).ok().is_none()
 }
+
+test "the box around a scene in motion is the one that measuring everything finds" {
+    provide { std.sys.MemFs } {
+        let cube = "\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]}"
+        let s = read_scene(js("{\"blood3d\":1,\"nodes\":[{\"id\":\"still\",$cube},{\"id\":\"inside\",\"scale\":[0.2,0.2,0.2],\"motion\":[{\"kind\":\"spin\",\"amount\":90}],$cube},{\"id\":\"out\",\"position\":[2,0,0],\"motion\":[{\"kind\":\"spin\",\"amount\":70}],$cube},{\"id\":\"late\",\"position\":[0,3,0],\"hidden\":true,$cube}]}"))?
+        let lib = Library.new()
+        let cast = lib.cast(s, "")
+        let seen = Seen {}
+        for tick in 0u64..40 {
+            s.tick = tick
+            s.nodes[3].hidden = tick < 20
+            let posed = pose(s, lib, cast)
+            let (a, b) = (seen.around(posed, lib), around(s, posed, boxes(posed, lib), .None))
+            assert a.min == b.min && a.max == b.max
+        }
+    }
+}

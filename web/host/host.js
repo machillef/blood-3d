@@ -2,7 +2,7 @@
 // Zero Three.js, zero JS game logic, zero JS shaders, zero JS GLB parsing:
 // 100% of scene loading, GLB parsing, animation, collision, PBR shaders, shadows, bloom & game rules live in Blood Wasm.
 const canvas = document.getElementById("gl");
-const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: true });
+const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: false });
 if (!gl) {
   document.getElementById("loading-status").textContent = "This browser cannot draw the game: WebGL2 is off or missing. Turn on hardware acceleration, or try another browser.";
   throw new Error("WebGL2 is required");
@@ -25,7 +25,13 @@ const str = (p, n) => dec.decode(new Uint8Array(wasm.memory.buffer, p, n));
 const u8v = (p, n) => new Uint8Array(wasm.memory.buffer, p, n);
 const u32v = (p, n) => new Uint32Array(wasm.memory.buffer, p, n);
 const f32v = (p, n) => new Float32Array(wasm.memory.buffer, p, n);
-const uloc = (name) => locs[activeProg].get(name) ?? locs[activeProg].set(name, gl.getUniformLocation(progs[activeProg], name)).get(name);
+// Uniform names are constants of the program, so where one lies says which it is.
+const uloc = (p, n) => {
+  const known = locs[activeProg];
+  let loc = known.get(p);
+  if (loc === undefined) known.set(p, loc = gl.getUniformLocation(progs[activeProg], str(p, n)));
+  return loc;
+};
 
 function makeWhiteTex() {
   const t = gl.createTexture();
@@ -93,9 +99,8 @@ function makeFbo(kind, w, h) {
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
     gl.drawBuffers([gl.NONE]);
   } else {
-    const fmt = hasFloatColor ? gl.RGBA16F : gl.RGBA8;
-    const type = hasFloatColor ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
-    gl.texImage2D(gl.TEXTURE_2D, 0, fmt, w, h, 0, gl.RGBA, type, null);
+    // Bright colours without alpha, in half the memory of RGBA16F.
+    gl.texStorage2D(gl.TEXTURE_2D, 1, hasFloatColor ? gl.R11F_G11F_B10F : gl.RGBA8, w, h);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -143,10 +148,10 @@ const calls = {
     return progs.push(p) - 1;
   },
   gl_program_use(id) { gl.useProgram(progs[activeProg = id]); },
-  gl_mat4(np, nn, mp, mn) { gl.uniformMatrix4fv(uloc(str(np, nn)), false, f32v(mp, mn)); },
-  gl_vec4(np, nn, x, y, z, w) { gl.uniform4f(uloc(str(np, nn)), x, y, z, w); },
-  gl_vec4v(np, nn, dp, dn) { gl.uniform4fv(uloc(str(np, nn)), f32v(dp, dn)); },
-  gl_int(np, nn, v) { gl.uniform1i(uloc(str(np, nn)), v); },
+  gl_mat4(np, nn, mp, mn) { gl.uniformMatrix4fv(uloc(np, nn), false, f32v(mp, mn)); },
+  gl_vec4(np, nn, x, y, z, w) { gl.uniform4f(uloc(np, nn), x, y, z, w); },
+  gl_vec4v(np, nn, dp, dn) { gl.uniform4fv(uloc(np, nn), f32v(dp, dn)); },
+  gl_int(np, nn, v) { gl.uniform1i(uloc(np, nn), v); },
   gl_upload_geometry(vp, vn, ip, in_) {
     for (const vao of vaosByBase.values()) gl.deleteVertexArray(vao);
     vaosByBase.clear();
