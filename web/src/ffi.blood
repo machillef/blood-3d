@@ -1,0 +1,60 @@
+/// Thin browser FFI services for b3d_web.
+/// host.js implements each call in 1-4 lines — zero Three.js, zero JS game logic, zero JS shaders.
+namespace b3d_web
+
+/// WebGL2 rendering & resource upload bridge.
+pub extern service Gl {
+    fn enable(cap: u32) = "gl_enable";
+    fn disable(cap: u32) = "gl_disable";
+    fn clear_color(r: f64, g: f64, b: f64, a: f64) = "gl_clearColor";
+    fn clear(bits: u32) = "gl_clear";
+    fn viewport(x: i32, y: i32, w: i32, h: i32) = "gl_viewport";
+    fn cull_face(face: u32) = "gl_cullFace";
+    fn depth_mask(on: bool) = "gl_depthMask";
+    fn depth_func(func: u32) = "gl_depthFunc";
+    fn blend_func(src: u32, dst: u32) = "gl_blendFunc";
+    /// Compile & link a GLSL 300 es program; returns program handle.
+    fn program(vs: [u8], fs: [u8]) -> u32 = "gl_program";
+    fn use_program(prog: u32) = "gl_program_use";
+    fn uniform_mat4(name: [u8], m: [f32]) = "gl_mat4";
+    fn uniform_vec4(name: [u8], x: f64, y: f64, z: f64, w: f64) = "gl_vec4";
+    fn uniform_vec4v(name: [u8], data: [f32]) = "gl_vec4v";
+    fn uniform_int(name: [u8], v: i32) = "gl_int";
+    /// Upload b3d's packed geometry (12 u32 words/vertex + u32 indices).
+    fn upload_geometry(verts: [u32], index: [u32]) = "gl_upload_geometry";
+    fn draw_elements(count: i32, first_index: i32, base_vertex: i32) = "gl_draw_elements";
+    fn draw_arrays(mode: u32, first: i32, count: i32) = "gl_drawArrays";
+    /// Upload RGBA8 texture with mip levels to a slot. data=1 linear, data=0 sRGB.
+    fn upload_texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) = "gl_upload_texture";
+    fn bind_texture(unit: i32, slot: u32) = "gl_bind_texture";
+    fn reset_resources() = "gl_reset_resources";
+    /// Upload bone joint matrices (flat f32, 12 floats per joint) into an RGBA32F data texture.
+    fn upload_joints(joints: [f32]) = "gl_upload_joints";
+    /// Render targets: 0 = canvas, 1 = sun shadow(2048), 2 = hdr scene, 3 = bloom A, 4 = bloom B.
+    fn target(kind: i32, w: i32, h: i32) = "gl_target";
+    /// Bind offscreen FBO texture: 1 = shadow depth, 2 = hdr color, 3 = bloom A, 4 = bloom B, 5 = joints data tex.
+    fn bind_fbo_tex(unit: i32, kind: i32) = "gl_bind_fbo_tex";
+}
+
+/// Minimal DOM & timing bridge.
+pub extern service Page {
+    fn text(sel: [u8], s: [u8]) = "page_text";
+    fn show(sel: [u8], on: bool) = "page_show";
+    fn flag(sel: [u8], cls: [u8], on: bool) = "page_flag";
+    fn cursor(pointer: bool) = "page_cursor";
+    fn now_ms() -> f64 = "page_now";
+    /// Sync floating world-space bars: flat f32 [u, v, pct, r, g, b] * count.
+    fn set_bars(data: [f32], count: i32) = "page_bars";
+    /// Sync a floating world-space text popup.
+    fn set_pop(slot: i32, show: bool, u: f64, v: f64, alpha: f64, text: [u8], color: [u8]) = "page_pop";
+}
+
+/// Procedural WebAudio synthesizer bridge — zero external audio files required.
+pub extern service Audio {
+    fn unlock() = "audio_unlock";
+    /// Synthesize a pitched tone: wave (0=sine, 1=triangle, 2=saw, 3=square), freq0 -> freq1 Hz, dur sec, gain, pan (-1..1).
+    fn tone(wave: i32, freq0: f64, freq1: f64, dur: f64, gain: f64, pan: f64) = "audio_tone";
+    /// Synthesize filtered noise burst: cutoff Hz, dur sec, gain, pan (-1..1).
+    fn noise(cutoff: f64, dur: f64, gain: f64, pan: f64) = "audio_noise";
+    fn set_muted(muted: bool) = "audio_muted";
+}

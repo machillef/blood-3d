@@ -1,0 +1,155 @@
+// Headless Chromium WebGL2 verification for pure-Blood b3d_web games.
+// Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone>
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { mkdirSync } from "node:fs";
+
+const require = createRequire(import.meta.url);
+const { chromium } = require("playwright");
+
+const htmlPath = resolve(process.argv[2] ?? "dist/lamplighter.html");
+const outDir = resolve(process.argv[3] ?? "build/web-verify");
+const mode = process.argv[4] ?? "lamplighter";
+mkdirSync(outDir, { recursive: true });
+
+const browser = await chromium.launch({
+  args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+});
+
+try {
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
+  page.on("console", (m) => {
+    if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
+  });
+
+  await page.goto(pathToFileURL(htmlPath).href + "#manual");
+  await page.waitForFunction(() => !!window.__B3D, null, { timeout: 20000 });
+
+  const initial = await page.evaluate(() => window.__B3D.tell());
+  await page.screenshot({ path: resolve(outDir, `${mode}-start.png`) });
+
+  if (mode === "lamplighter") {
+    // Walk to standing lantern, light it, walk to hanging, light it, walk to barrel lantern, light it -> dawn!
+    const states = await page.evaluate(() => {
+      const hold = (keys, ticks) => {
+        for (const k of keys) window.__B3D.key(k, true);
+        window.__B3D.advance(ticks, false);
+        for (const k of keys) window.__B3D.key(k, false);
+      };
+      const tap = (k) => {
+        window.__B3D.key(k, true);
+        window.__B3D.advance(1, false);
+        window.__B3D.key(k, false);
+      };
+      // Exact winning sequence from night_tests.blood: "40 w, 1 e, 40 w, 1 e, 80 a, 20 w, 1 e"
+      hold(["KeyW"], 40);
+      tap("KeyE");
+      window.__B3D.advance(1, true);
+      const after1 = window.__B3D.tell();
+      hold(["KeyW"], 40);
+      tap("KeyE");
+      window.__B3D.advance(1, true);
+      const after2 = window.__B3D.tell();
+      hold(["KeyA"], 80);
+      hold(["KeyW"], 20);
+      tap("KeyE");
+      window.__B3D.advance(1, true);
+      const after3 = window.__B3D.tell();
+      return { after1, after2, after3 };
+    });
+    await page.screenshot({ path: resolve(outDir, `${mode}-lit.png`) });
+
+    // Let dawn rise for 180 ticks
+    const dawn = await page.evaluate(() => {
+      window.__B3D.advance(180, true);
+      return window.__B3D.tell();
+    });
+    await page.screenshot({ path: resolve(outDir, `${mode}-dawn.png`) });
+
+    const bench = await page.evaluate(() => {
+      const t0 = performance.now();
+      window.__B3D.advance(300, false);
+      const ms = performance.now() - t0;
+      return { ticks: 300, totalMs: Number(ms.toFixed(2)), avgTickMs: Number((ms / 300).toFixed(4)) };
+    });
+
+    console.log(JSON.stringify({ mode, initial, states, dawn, bench, errors }, null, 2));
+    if (errors.length > 0) process.exit(1);
+    if (!dawn.game.won || dawn.game.burning !== 3) {
+      console.error("Expected full dawn win with all 3 lanterns burning");
+      process.exit(1);
+    }
+  } else if (mode === "sunstone") {
+    const combat25d = await page.evaluate(() => {
+      const hold = (keys, ticks) => {
+        for (const k of keys) window.__B3D.key(k, true);
+        window.__B3D.advance(ticks, false);
+        for (const k of keys) window.__B3D.key(k, false);
+      };
+      const tap = (k) => {
+        window.__B3D.key(k, true);
+        window.__B3D.advance(1, false);
+        window.__B3D.key(k, false);
+      };
+      // Build Arcane Spire (1), Ember Brazier (2), call Wave 1 (n)
+      tap("Digit1");
+      tap("Digit2");
+      tap("KeyN");
+      // Walk toward center, fire Solar Bolts, let wave engage
+      hold(["KeyA", "KeyW"], 24);
+      window.__B3D.advance(150, false);
+      // Fire a Solar Bolt & trigger Solar Nova right as enemies cluster!
+      window.__B3D.move(0.42, 0.50);
+      window.__B3D.click(0.42, 0.50, 0);
+      tap("KeyQ");
+      window.__B3D.advance(8, true);
+      return window.__B3D.tell();
+    });
+    await page.screenshot({ path: resolve(outDir, `${mode}-25d-combat.png`) });
+
+    // Toggle to 3D Perspective Orbit (C), let combat continue into Wave 2 & build Frost Obelisk (3)!
+    const combat3d = await page.evaluate(() => {
+      const tap = (k) => {
+        window.__B3D.key(k, true);
+        window.__B3D.advance(1, false);
+        window.__B3D.key(k, false);
+      };
+      tap("KeyC");
+      window.__B3D.advance(180, false);
+      tap("Digit3");
+      tap("KeyN");
+      window.__B3D.advance(120, false);
+      // Fire a bolt for dynamic spell light
+      tap("Space");
+      window.__B3D.advance(4, true);
+      return window.__B3D.tell();
+    });
+    await page.screenshot({ path: resolve(outDir, `${mode}-3d-orbit.png`) });
+
+    const bench = await page.evaluate(() => {
+      const t0 = performance.now();
+      window.__B3D.advance(300, false);
+      const ms = performance.now() - t0;
+      return { ticks: 300, totalMs: Number(ms.toFixed(2)), avgTickMs: Number((ms / 300).toFixed(4)) };
+    });
+
+    console.log(JSON.stringify({ mode, initial, combat25d, combat3d, bench, errors }, null, 2));
+    if (errors.length > 0) process.exit(1);
+    if (!initial.game.iso || combat3d.game.iso) {
+      console.error("Expected 2.5D ortho initially and 3D perspective after C toggle");
+      process.exit(1);
+    }
+    if (combat25d.game.turrets < 2 || combat3d.game.kills < 1) {
+      console.error("Expected built turrets and defeated enemies");
+      process.exit(1);
+    }
+  } else {
+    console.log(JSON.stringify({ mode, initial, errors }, null, 2));
+    if (errors.length > 0) process.exit(1);
+  }
+} finally {
+  await browser.close();
+}

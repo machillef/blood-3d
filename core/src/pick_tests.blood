@@ -1,0 +1,39 @@
+namespace b3d
+
+test "perspective and ortho rays round trip with project" {
+    let cams = [
+        Camera { eye: math.Vec3.new(0.0, 5.0, 10.0), target: math.Vec3.ZERO, fov: 40.0, ortho: 0.0 }
+        Camera { eye: math.Vec3.new(8.0, 10.0, 8.0), target: math.Vec3.ZERO, fov: 35.0, ortho: 6.0 }
+    ]
+    let pt = math.Vec3.new(1.5, 0.0, -2.0)
+    let aspect: f32 = 16.0 / 9.0
+    for c in cams {
+        let .Some(uv) = project(c, aspect, pt) else { assert false; return }
+        assert uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0
+        let (o, d) = screen_ray(c, aspect, uv.x, uv.y)
+        let .Some(hit) = pick_plane(o, d, 0.0) else { assert false; return }
+        assert hit.distance(pt) < 0.002
+    }
+}
+
+test "camera ortho json preserves omission when zero and round trips when set" {
+    let persp = Camera { eye: math.Vec3.new(1.0, 2.0, 3.0), target: math.Vec3.ZERO, fov: 35.0 }
+    assert !camera_json(persp).encode().contains("ortho")
+    let iso = Camera { eye: math.Vec3.new(8.0, 8.0, 8.0), target: math.Vec3.ZERO, fov: 35.0, ortho: 5.5 }
+    let encoded = camera_json(iso)
+    assert encoded.encode().contains("\"ortho\":5.5")
+    let parsed = read_camera(encoded) ?? Camera {}
+    assert (parsed.ortho - 5.5).abs() < 0.001
+}
+
+test "pick_node hits the nearest visible box" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write_atomic("/p.json", "{\"blood3d\":1,\"nodes\":[{\"id\":\"front\",\"position\":[0,0.5,0],\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]}},{\"id\":\"back\",\"position\":[0,0.5,-3],\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]}}]}") ?? ()
+        let .Ok(s) = try Stage.open("/p.json") else { assert false; return }
+        let posed = pose(s.scene, s.set.lib, s.cast)
+        let all = boxes(posed, s.set.lib)
+        let (o, d) = screen_ray(Camera { eye: math.Vec3.new(0.0, 0.5, 5.0), target: math.Vec3.new(0.0, 0.5, 0.0), fov: 40.0 }, 1.0, 0.5, 0.5)
+        let .Some((node, dist, _)) = pick_node(posed, s.set.lib, all, o, d) else { assert false; return }
+        assert s.scene.nodes[node].id == "front" && (dist - 4.5).abs() < 0.01
+    }
+}

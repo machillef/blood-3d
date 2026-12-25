@@ -1,0 +1,115 @@
+/// Pure-Blood web bundler: reads a game's scene.json, discovers every referenced .glb model,
+/// rewrites asset paths cleanly into a portable virtual bundle, and writes both:
+///   1) <out_dir>/index.html + host.js + game.wasm + manifest.json + scene.json + art/*.glb
+///   2) <out_dir>.html (single self-contained offline HTML file, zero external dependencies).
+namespace b3d_pack
+
+priv fn base64_bytes(bytes: [u8]) -> str fails { b3d.Fault } {
+    let out = Vec.filled(std.enc.base64_encoded_len(bytes.len(), .Standard), 0u8)
+    std.enc.base64_encode_into(bytes, .Standard, mut out)
+    try { std.text.from_utf8(out)? } catch { _ => fail b3d.Fault { code: "encode", says: "base64 output is not utf8" } }
+}
+
+priv fn basename(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override: str) needs { std.sys.Fs } fails { b3d.Fault } {
+    let scene = b3d.load(scene_path)?
+    let scene_dir = b3d.folder(scene_path)
+    let title = if title_override != "" { title_override } else if scene.name != "" { scene.name.clone() } else { "blood-3d game" }
+
+    let wasm_bytes = try { std.sys.Fs.read(wasm_path)? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read $wasm_path" } }
+    let host_js = try { std.sys.Fs.read_text("web/host/host.js")? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read web/host/host.js" } }
+    let index_tpl = try { std.sys.Fs.read_text("web/host/index.html")? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read web/host/index.html" } }
+
+    // Deduplicate all referenced .glb files and rewrite node shape paths to art/<name>.glb
+    let copied_src: Vec<str> = []
+    let copied_mount: Vec<str> = []
+    let copied_bytes: Vec<Vec<u8>> = []
+    for i in 0..scene.nodes.len() {
+        if scene.nodes[i].shape is .Model { file, clip, speed } {
+            let full = b3d.beside(scene_dir, file)
+            let mount = ""
+            for k in 0..copied_src.len() {
+                if copied_src[k] == full { mount = copied_mount[k].clone(); break }
+            }
+            if mount == "" {
+                let base = basename(full)
+                let candidate = "art/$base"
+                let n: u64 = 1
+                while copied_mount.contains(candidate) {
+                    candidate = "art/${n}_$base"
+                    n += 1
+                }
+                let raw = try { std.sys.Fs.read(full)? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read model $full" } }
+                copied_src.push(full)
+                copied_mount.push(candidate.clone())
+                copied_bytes.push(raw)
+                mount = candidate
+            }
+            scene.nodes[i].shape = .Model { file: mount, clip: clip.clone(), speed }
+        }
+    }
+
+    let scene_text = b3d.pretty(b3d.scene_json(scene))
+    let scene_bytes = std.bytes.of_str(scene_text)
+
+    // 1. Write directory bundle (<out_dir>/)
+    b3d.write_file("$out_dir/game.wasm", wasm_bytes)?
+    b3d.write_file("$out_dir/host.js", std.bytes.of_str(host_js))?
+    b3d.write_file("$out_dir/scene.json", scene_bytes)?
+    let manifest_files: Vec<std.json.Value> = [b3d.obj().put("mount", b3d.text("scene.json")).put("url", b3d.text("./scene.json")).done()]
+    for k in 0..copied_mount.len() {
+        let m = copied_mount[k]
+        b3d.write_file("$out_dir/$m", copied_bytes[k])?
+        manifest_files.push(b3d.obj().put("mount", b3d.text(m)).put("url", b3d.text("./$m")).done())
+    }
+    let manifest = b3d.obj()
+        .put("title", b3d.text(title))
+        .put("wasm", b3d.text("./game.wasm"))
+        .put("scene", b3d.text("scene.json"))
+        .put("files", b3d.list(manifest_files))
+        .done()
+    b3d.write_file("$out_dir/manifest.json", std.bytes.of_str(b3d.pretty(manifest)))?
+
+    let dir_html = index_tpl
+        .replace("__TITLE__", title)
+        .replace("<!-- BUNDLE -->", "")
+        .replace("<!-- HOST -->", "<script type=\"module\" src=\"./host.js\"></script>")
+    b3d.write_file("$out_dir/index.html", std.bytes.of_str(dir_html))?
+
+    // 2. Write single self-contained offline HTML (<out_dir>.html)
+    let files_obj = b3d.obj().put("scene.json", b3d.text(base64_bytes(scene_bytes)?))
+    for k in 0..copied_mount.len() {
+        files_obj = (move files_obj).put(copied_mount[k], b3d.text(base64_bytes(copied_bytes[k])?))
+    }
+    let bundle_json = b3d.obj()
+        .put("scene", b3d.text("scene.json"))
+        .put("wasm", b3d.text(base64_bytes(wasm_bytes)?))
+        .put("files", (move files_obj).done())
+        .done().encode()
+    let single_html = index_tpl
+        .replace("__TITLE__", title)
+        .replace("<!-- BUNDLE -->", "<script>window.__B3D_BUNDLE=$bundle_json;</script>")
+        .replace("<!-- HOST -->", "<script type=\"module\">\n$host_js\n</script>")
+    b3d.write_file("$out_dir.html", std.bytes.of_str(single_html))?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio } {
+        let args = std.os.args()
+        if args.len() < 3 || args.len() > 4 {
+            let _ = b3d.say("usage: b3d-pack <game.wasm> <scene.json> <out_dir> [title]\n", 1)
+            return 1
+        }
+        let title = if args.len() == 4 { args[3].clone() } else { "" }
+        try {
+            pack_game(args[0], args[1], args[2], title)?
+            b3d.say("packed ${args[2]}/ and ${args[2]}.html\n", 0)
+        } catch {
+            b3d.Fault { code, says, hint } => b3d.sorry(code, says, hint)
+        }
+    }
+}

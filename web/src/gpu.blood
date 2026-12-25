@@ -1,0 +1,264 @@
+/// Pure-Blood WebGL2 PBR renderer implementing b3d's geometry/texture upload and live frame drawing.
+namespace b3d_web
+
+priv const DEPTH_TEST: u32 = 0x0b71
+priv const CULL_FACE: u32 = 0x0b44
+priv const BLEND: u32 = 0x0be2
+priv const FRONT: u32 = 0x0404
+priv const BACK: u32 = 0x0405
+priv const LEQUAL: u32 = 0x0203
+priv const SRC_ALPHA: u32 = 0x0302
+priv const ONE_MINUS_SRC_ALPHA: u32 = 0x0303
+priv const COLOR_BIT: u32 = 0x4000
+priv const DEPTH_BIT: u32 = 0x0100
+priv const TRIANGLES: u32 = 4
+priv const SHADOW_RES: i32 = 2048
+
+/// Compiled WebGL2 program handles, created once at startup.
+@derive(Copy)
+pub struct Progs {
+    pub part: u32 = 0
+    pub shadow: u32 = 0
+    pub floor: u32 = 0
+    pub sky: u32 = 0
+    pub bright: u32 = 0
+    pub blur: u32 = 0
+    pub comp: u32 = 0
+    pub ready: bool = false
+}
+
+pub fn Progs.compile() -> Progs needs { Gl } {
+    Progs {
+        part: Gl.program(PART_VS, PART_FS)
+        shadow: Gl.program(SHADOW_VS, SHADOW_FS)
+        floor: Gl.program(FLOOR_VS, FLOOR_FS)
+        sky: Gl.program(POST_VS, SKY_FS)
+        bright: Gl.program(POST_VS, BRIGHT_FS)
+        blur: Gl.program(POST_VS, BLUR_FS)
+        comp: Gl.program(POST_VS, COMP_FS)
+        ready: true
+    }
+}
+
+/// Stateless `b3d.Gpu` uploader that forwards geometry and textures from `b3d.pack_live` to WebGL2.
+pub layer WebGlUpload: b3d.Gpu needs { Gl } {
+    fn open(shader: str) -> str fails { b3d.Fault } { let _ = shader; "webgl2" }
+    fn geometry(verts: [u32], index: [u32]) fails { b3d.Fault } { Gl.upload_geometry(verts, index) }
+    fn forget() fails { b3d.Fault } { Gl.reset_resources() }
+    fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { b3d.Fault } {
+        Gl.upload_texture(slot, data, w, h, levels, pixels)
+    }
+    fn weave(words: [u32], size: u32, pixels: [u8]) fails { b3d.Fault } { let _ = (words.len(), size, pixels.len()) }
+    fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { b3d.Fault } {
+        let _ = (w, h, lamps, floor, parts.len(), joints.len(), draws.len(), tree.len())
+    }
+    fn shade(rays: u32, globals: [f32], casts: [u32]) fails { b3d.Fault } { let _ = (rays, globals.len(), casts.len()) }
+    fn finish(bloom: u32, mut pixels: [u8]) fails { b3d.Fault } { let _ = (bloom, pixels.len()) }
+}
+
+priv fn u4(name: str, g: [f32], at: u64) needs { Gl } {
+    Gl.uniform_vec4(name, g[at].to_f64(), g[at + 1].to_f64(), g[at + 2].to_f64(), g[at + 3].to_f64())
+}
+
+/// Renders one `b3d.Packed` frame through WebGL2: sun shadow map -> HDR PBR scene -> bloom -> Neutral/AgX tone mapping.
+pub fn render_packed(progs: Progs, p: b3d.Packed) needs { Gl } {
+    let w = p.w.to_i32()
+    let h = p.h.to_i32()
+    let g = p.globals
+    let draw_count = p.draws.len() / 9
+
+    if p.joints.len() > 0 { Gl.upload_joints(p.joints) }
+
+    // 1. Directional Sun Shadow Pass
+    Gl.target(1, SHADOW_RES, SHADOW_RES)
+    Gl.viewport(0, 0, SHADOW_RES, SHADOW_RES)
+    Gl.enable(DEPTH_TEST)
+    Gl.depth_func(LEQUAL)
+    Gl.depth_mask(true)
+    Gl.disable(BLEND)
+    Gl.disable(CULL_FACE)
+    Gl.clear(DEPTH_BIT)
+    Gl.use_program(progs.shadow)
+    Gl.uniform_mat4("u_sun_vp", g[16..32])
+    Gl.uniform_int("u_albedo", 0)
+    Gl.uniform_int("u_joints", 6)
+    Gl.bind_fbo_tex(6, 5)
+    for n in 0..draw_count {
+        let po = n * 44
+        let doff = n * 9
+        let kind = p.parts[po + 23].abs()
+        // Transparent or bright glowing bulbs do not cast hard shadows.
+        if kind >= 2.5 { continue }
+        let glow_max = p.parts[po + 16].max(p.parts[po + 17]).max(p.parts[po + 18])
+        if glow_max > 0.5 { continue }
+        u4("u_m0", p.parts, po)
+        u4("u_m1", p.parts, po + 4)
+        u4("u_m2", p.parts, po + 8)
+        u4("u_color", p.parts, po + 12)
+        u4("u_extra", p.parts, po + 20)
+        Gl.uniform_int("u_skin", p.parts[po + 22].to_i32())
+        Gl.bind_texture(0, p.draws[doff + 3])
+        Gl.draw_elements(p.draws[doff + 1].to_i32(), p.draws[doff].to_i32(), p.draws[doff + 2].to_i32())
+    }
+
+    // 2. HDR Scene Pass
+    Gl.target(2, w, h)
+    Gl.viewport(0, 0, w, h)
+    Gl.clear_color(0.0, 0.0, 0.0, 1.0)
+    Gl.clear(COLOR_BIT | DEPTH_BIT)
+
+    // 2a. Sky Dome
+    Gl.disable(DEPTH_TEST)
+    Gl.depth_mask(false)
+    Gl.disable(CULL_FACE)
+    Gl.disable(BLEND)
+    Gl.use_program(progs.sky)
+    u4("u_zenith", g, 68)
+    u4("u_horizon", g, 72)
+    u4("u_ray_x", g, 92)
+    u4("u_ray_y", g, 96)
+    u4("u_ray_z", g, 100)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+
+    // 2b. Procedural Ground Floor
+    Gl.enable(DEPTH_TEST)
+    Gl.depth_mask(true)
+    Gl.bind_fbo_tex(5, 1)
+    Gl.bind_fbo_tex(6, 5)
+    if g[83] >= 0.0 {
+        Gl.use_program(progs.floor)
+        Gl.uniform_mat4("u_view_proj", g[0..16])
+        Gl.uniform_mat4("u_sun_vp", g[16..32])
+        u4("u_eye", g, 48)
+        u4("u_sun_dir", g, 52)
+        u4("u_sun_color", g, 56)
+        u4("u_zenith", g, 68)
+        u4("u_horizon", g, 72)
+        u4("u_ground", g, 76)
+        u4("u_floor", g, 80)
+        u4("u_center", g, 84)
+        u4("u_fog", g, 88)
+        Gl.uniform_vec4v("u_lamps", g[104..168])
+        Gl.uniform_int("u_sun_map", 5)
+        Gl.draw_arrays(TRIANGLES, 0, 6)
+    }
+
+    // 2c. Opaque & Cutout PBR Parts
+    Gl.use_program(progs.part)
+    Gl.uniform_mat4("u_view_proj", g[0..16])
+    Gl.uniform_mat4("u_sun_vp", g[16..32])
+    u4("u_eye", g, 48)
+    u4("u_sun_dir", g, 52)
+    u4("u_sun_color", g, 56)
+    u4("u_zenith", g, 68)
+    u4("u_horizon", g, 72)
+    u4("u_ground", g, 76)
+    u4("u_fog", g, 88)
+    Gl.uniform_vec4v("u_lamps", g[104..168])
+    Gl.uniform_int("u_albedo", 0)
+    Gl.uniform_int("u_normal", 1)
+    Gl.uniform_int("u_rough", 2)
+    Gl.uniform_int("u_glow_map", 3)
+    Gl.uniform_int("u_ao_map", 4)
+    Gl.uniform_int("u_sun_map", 5)
+    Gl.uniform_int("u_joints", 6)
+
+    let trans: Vec<u64> = []
+    for n in 0..draw_count {
+        let po = n * 44
+        if p.parts[po + 23].abs() >= 2.5 { trans.push(n); continue }
+        draw_part(p, n)
+    }
+
+    // 2d. Alpha-Blended Parts (back-to-front by distance from eye)
+    if trans.len() > 0 {
+        let eye = math.Vec3.new(g[48], g[49], g[50])
+        for i in 1..trans.len() {
+            let k = i
+            while k > 0 {
+                let a = part_dist_sq(p.parts, trans[k - 1], eye)
+                let b = part_dist_sq(p.parts, trans[k], eye)
+                if a >= b { break }
+                let tmp = trans[k]; trans[k] = trans[k - 1]; trans[k - 1] = tmp
+                k -= 1
+            }
+        }
+        Gl.enable(BLEND)
+        Gl.blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
+        Gl.depth_mask(false)
+        for n in trans { draw_part(p, n) }
+        Gl.depth_mask(true)
+        Gl.disable(BLEND)
+    }
+
+    // 3. Bloom Pass (Bright Extract + Dual Separable Blur)
+    let exposure = g[79].to_f64()
+    let bloom_strength = if p.bloom { g[67].to_f64() } else { 0.0 }
+    if bloom_strength > 0.0 {
+        let bw = std.num.max(w / 2, 1)
+        let bh = std.num.max(h / 2, 1)
+        Gl.disable(DEPTH_TEST)
+        Gl.depth_mask(false)
+        Gl.target(3, bw, bh)
+        Gl.viewport(0, 0, bw, bh)
+        Gl.use_program(progs.bright)
+        Gl.bind_fbo_tex(0, 2)
+        Gl.uniform_int("u_tex", 0)
+        Gl.uniform_vec4("u_params", exposure, 0.0, 0.0, 0.0)
+        Gl.draw_arrays(TRIANGLES, 0, 3)
+
+        let dx = 1.0 / bw.to_f64()
+        let dy = 1.0 / bh.to_f64()
+        Gl.use_program(progs.blur)
+        Gl.uniform_int("u_tex", 0)
+        for _ in 0u64..2 {
+            Gl.target(4, bw, bh)
+            Gl.bind_fbo_tex(0, 3)
+            Gl.uniform_vec4("u_dir", dx, 0.0, 0.0, 0.0)
+            Gl.draw_arrays(TRIANGLES, 0, 3)
+
+            Gl.target(3, bw, bh)
+            Gl.bind_fbo_tex(0, 4)
+            Gl.uniform_vec4("u_dir", 0.0, dy, 0.0, 0.0)
+            Gl.draw_arrays(TRIANGLES, 0, 3)
+        }
+    }
+
+    // 4. Final Composite + Tone Mapping to Canvas
+    Gl.target(0, w, h)
+    Gl.viewport(0, 0, w, h)
+    Gl.disable(DEPTH_TEST)
+    Gl.depth_mask(false)
+    Gl.use_program(progs.comp)
+    Gl.bind_fbo_tex(0, 2)
+    Gl.bind_fbo_tex(1, 3)
+    Gl.uniform_int("u_scene", 0)
+    Gl.uniform_int("u_bloom", 1)
+    Gl.uniform_vec4("u_params", exposure, bloom_strength, g[91].to_f64(), 0.0)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+}
+
+priv fn part_dist_sq(parts: [f32], n: u64, eye: math.Vec3) -> f32 {
+    let po = n * 44
+    let pos = math.Vec3.new(parts[po + 3], parts[po + 7], parts[po + 11])
+    pos.sub(eye).length_sq()
+}
+
+priv fn draw_part(p: b3d.Packed, n: u64) needs { Gl } {
+    let po = n * 44
+    let doff = n * 9
+    u4("u_m0", p.parts, po)
+    u4("u_m1", p.parts, po + 4)
+    u4("u_m2", p.parts, po + 8)
+    u4("u_color", p.parts, po + 12)
+    u4("u_glow", p.parts, po + 16)
+    u4("u_extra", p.parts, po + 20)
+    u4("u_maps", p.parts, po + 24)
+    Gl.uniform_int("u_skin", p.parts[po + 22].to_i32())
+    Gl.bind_texture(0, p.draws[doff + 3])
+    Gl.bind_texture(1, p.draws[doff + 4])
+    Gl.bind_texture(2, p.draws[doff + 5])
+    Gl.bind_texture(3, p.draws[doff + 6])
+    Gl.bind_texture(4, p.draws[doff + 7])
+    Gl.draw_elements(p.draws[doff + 1].to_i32(), p.draws[doff].to_i32(), p.draws[doff + 2].to_i32())
+}

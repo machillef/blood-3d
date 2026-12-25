@@ -149,6 +149,48 @@ priv fn light_view(dir: math.Vec3, center: math.Vec3, r: f32) -> math.Mat4 {
     math.Mat4.orthographic_rh_zo(-r, r, -r, r, 0.0, r * 4.0).mul(math.Mat4.look_at_rh(center.add(dir.scale(r * 2.0)), center, up))
 }
 
+/// Packed live-frame draw data ready for any single-pass renderer (such as b3d_web WebGL2).
+pub struct Packed {
+    pub w: u32, pub h: u32, pub lamps: u32, pub bloom: bool
+    pub parts: Vec<f32>, pub joints: Vec<f32>, pub draws: Vec<u32>, pub globals: Vec<f32>
+}
+
+/// Uploads scene geometry/textures through `Gpu` and packs a single live frame without raytracing.
+pub fn pack_live(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
+    sent.upload(lib, posed)?
+    let parts: Vec<f32> = []
+    let draws: Vec<u32> = []
+    for n in 0..posed.draws.len() {
+        let d = posed.draws[n]
+        let m = lib.models[d.model]
+        let p = m.meshes[d.mesh].parts[d.part]
+        let k = painted(m.materials[p.material], s.nodes[d.node].paint)
+        put_rows(mut parts, d.world)
+        put3(mut parts, k.color.truncate(), k.color.w)
+        put3(mut parts, k.glow, k.roughness)
+        let kind: f32 = (if k.double_sided { 1.0 } else { 2.0 }) + (if k.blend { 2.0 } else { 0.0 })
+        let mirrored = d.world.matrix3().determinant() < 0.0
+        for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }, if k.normal_map.is_some() { k.relief } else { 0.0 }, if k.shade_map.is_some() { k.shade } else { 0.0 }, 0.0, 0.0] { parts.push(x) }
+        put_rows(mut parts, math.Transform.IDENTITY)
+        put3(mut parts, math.Vec3.ZERO, 0.0)
+        let first = sent.images[d.model]
+        let (index, vertex) = sent.first[place_of(lib, d, sent)]
+        draws.push(index)
+        draws.push(p.index.len().to_u32())
+        draws.push(vertex)
+        draws.push(if k.image is .Some(i) { sent.slots[first + i].0 } else { 0 })
+        for map in [k.normal_map, k.rough_map] { draws.push(if map is .Some(i) { sent.slots[first + i].1 } else { 0 }) }
+        draws.push(if k.glow_map is .Some(i) { sent.slots[first + i].0 } else { 0 })
+        draws.push(if k.shade_map is .Some(i) { sent.slots[first + i].1 } else { 0 })
+        draws.push(0)
+    }
+    let joints: Vec<f32> = []
+    for j in posed.joints { put_rows(mut joints, j) }
+    let whole = around(s, posed, all, .None)
+    let live = Shot { passes: 1, quick: true, ..shot }
+    Packed { w: live.w, h: live.h, lamps: s.lamps.len().to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: globals(s, posed, whole, live, 0, 1.0) }
+}
+
 /// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
 pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
     let card = Gpu.open(SHADER)?
@@ -269,11 +311,22 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     // Close to the eye, since the floor reaches further forward than the scene.
     let near = (c.eye.distance(c.target) * 0.02).max(0.001)
     let wide = shot.w.to_f32() / shot.h.to_f32()
-    let tall = std.f32.tan(c.fov * PI / 360.0)
-    let lens = math.Mat4.perspective_rh_zo(c.fov * PI / 180.0, wide, near, near.max(gap + r * 40.0))
+    let tall = if c.ortho > 0.0 { 0.35 } else { std.f32.tan(c.fov * PI / 360.0) }
+    let far = near.max(gap + r * 40.0)
+    let lens = if c.ortho > 0.0 {
+        let half_w = c.ortho * wide
+        math.Mat4.orthographic_rh_zo(-half_w, half_w, -c.ortho, c.ortho, -far, far)
+    } else {
+        math.Mat4.perspective_rh_zo(c.fov * PI / 180.0, wide, near, far)
+    }
     if many {
-        lens.z_axis.x += (spread(i, 0.7548777) - 0.5) * 2.0 / shot.w.to_f32()
-        lens.z_axis.y += (spread(i, 0.5698403) - 0.5) * 2.0 / shot.h.to_f32()
+        if c.ortho > 0.0 {
+            lens.w_axis.x += (spread(i, 0.7548777) - 0.5) * 2.0 / shot.w.to_f32()
+            lens.w_axis.y += (spread(i, 0.5698403) - 0.5) * 2.0 / shot.h.to_f32()
+        } else {
+            lens.z_axis.x += (spread(i, 0.7548777) - 0.5) * 2.0 / shot.w.to_f32()
+            lens.z_axis.y += (spread(i, 0.5698403) - 0.5) * 2.0 / shot.h.to_f32()
+        }
     }
     // The sun is a disc, so every pass takes another point of it.
     let sun = sun_dir(s.sun)
