@@ -103,7 +103,14 @@ priv fn add_part_primitive(mut w: Writer3, p: Part, k: Material, mat_id: u64, ba
         if keep_skin && p.skinned {
             let jw = p.verts[i * STRIDE + 9]
             let ww = p.verts[i * STRIDE + 10]
-            for h in 0u32..4 { joints_b.push_byte(((jw >> (h * 8)) & 255).to_u8()); weights_b.push_byte(((ww >> (h * 8)) & 255).to_u8()) }
+            let w0 = (ww & 255).to_f32()
+            let w1 = ((ww >> 8) & 255).to_f32()
+            let w2 = ((ww >> 16) & 255).to_f32()
+            let w3 = ((ww >> 24) & 255).to_f32()
+            let total = w0 + w1 + w2 + w3
+            let inv = if total > 0.0 { 1.0 / total } else { 0.0 }
+            for h in 0u32..4 { joints_b.push_byte(((jw >> (h * 8)) & 255).to_u8()) }
+            for wf in [w0 * inv, w1 * inv, w2 * inv, w3 * inv] { weights_b.push_u32_le(wf.to_bits()) }
         }
     }
     for x in p.index { index.push_u32_le(x) }
@@ -112,9 +119,59 @@ priv fn add_part_primitive(mut w: Writer3, p: Part, k: Material, mat_id: u64, ba
     if (for i in 0..p.count() { if p.verts[i * STRIDE + 8] != WHITE { break true } } else { false }) { a = (move a).put("COLOR_0", count(w.numbers(color, p.count(), 5126, "VEC4", .None))) }
     if k.normal_map.is_some() && (for i in 0..p.count() { if p.verts[i * STRIDE + 11] == 0 { break false } } else { true }) { a = (move a).put("TANGENT", count(w.numbers(tangent, p.count(), 5126, "VEC4", .None))) }
     if keep_skin && p.skinned {
-        a = (move a).put("JOINTS_0", count(w.norm_u8_vec4(joints_b, p.count(), false))).put("WEIGHTS_0", count(w.norm_u8_vec4(weights_b, p.count(), true)))
+        a = (move a).put("JOINTS_0", count(w.norm_u8_vec4(joints_b, p.count(), false))).put("WEIGHTS_0", count(w.numbers(weights_b, p.count(), 5126, "VEC4", .None)))
     }
     obj().put("attributes", (move a).done()).put("indices", count(w.numbers(index, p.index.len(), 5125, "SCALAR", .None))).put("material", count(mat_id)).done()
+}
+
+/// Whether node `i` and all of its ancestors are visible (not hidden).
+priv fn node_visible(s: Scene, i: u64) -> bool {
+    let at = i
+    for _ in 0..=s.nodes.len() {
+        if s.nodes[at].hidden { return false }
+        let .Some(up) = s.find(s.nodes[at].parent) else { return true }
+        at = up
+    }
+    true
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y > 0 { let t = x % y; x = y; y = t }
+    x
+}
+
+/// Computes a shared loop cycle (seconds) and keyframe step count for a node's combined motions.
+priv fn motion_cycle(motions: [Motion]) -> (f32, u64) {
+    let (lcm_ms, min_p, max_p): (u64, f32, f32) = (0, 1.0e30, 0.0)
+    let overflowed = false
+    for m in motions {
+        let p = if m.kind == .Spin { if m.amount.abs() > 1.0e-3 { 360.0 / m.amount.abs() } else { 0.0 } }
+            else if m.period > 1.0e-3 { m.period } else { 0.0 }
+        if p <= 0.0 { continue }
+        min_p = min_p.min(p)
+        max_p = max_p.max(p)
+        let ms_f = (p.to_f64() * 1000.0).round()
+        if ms_f > 60000.0 {
+            overflowed = true
+            continue
+        }
+        let ms = std.num.max(ms_f.to_u64(), 1)
+        if lcm_ms == 0 {
+            lcm_ms = ms
+        } else if !overflowed {
+            let g = gcd_u64(lcm_ms, ms)
+            if lcm_ms / g > 60000 / ms { overflowed = true } else { lcm_ms = (lcm_ms / g) * ms }
+        }
+    }
+    if lcm_ms == 0 && max_p <= 0.0 { return (2.0, 16) }
+    let dur = if overflowed || lcm_ms == 0 { max_p } else { (lcm_ms.to_f64() / 1000.0).to_f32() }
+    let raw_steps = (dur / min_p.max(0.05) * 16.0).ceil().to_u64()
+    (dur, std.num.max(16, std.num.min(raw_steps, 240)))
+}
+
+priv fn exported_clip_name(node_id: str, clip_name: str, animated_models: u64) -> str {
+    if animated_models <= 1 { clip_name.clone() } else { "$node_id:$clip_name" }
 }
 
 /// Writes a posed static GLB snapshot (backward-compatible entry point).
@@ -134,11 +191,12 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     let roots: Vec<u64> = []
     for i in 0..s.nodes.len() { if s.find(s.nodes[i].parent) is .Some(p) { children[p].push(i) } else { roots.push(i) } }
 
-    // Decide which scene nodes keep live rigs/clips (opt.rig && model has skins or clips).
+    // Decide which scene nodes keep live rigs/clips (opt.rig && visible in parent chain && model has skins or clips).
+    let visible: Vec<bool> = [node_visible(s, i) for i in 0..s.nodes.len()]
     let live_rig: Vec<bool> = []
     let animated_models: u64 = 0
     for i in 0..s.nodes.len() {
-        let keep = opt.rig && !s.nodes[i].hidden && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false })
+        let keep = opt.rig && visible[i] && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false })
         live_rig.push(keep)
         if keep { animated_models += 1 }
     }
@@ -235,27 +293,23 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
                 channels.push(obj().put("sampler", count(si)).put("target", obj().put("node", count(base_node + tr.bone)).put("path", text(path)).done()).done())
             }
             if channels.len() > 0 {
-                let cname = if animated_models <= 1 { clip.name.clone() } else { "${s.nodes[i].id}:${clip.name}" }
+                let cname = exported_clip_name(s.nodes[i].id, clip.name, animated_models)
                 animations.push(obj().put("name", text(cname)).put("channels", list(channels)).put("samplers", list(samplers)).done())
             }
         }
     }
 
     // 3. Export procedural node motions (Spin/Bob/Sway) as glTF keyframe animations when opt.rig is on.
-    let trs_node: Vec<bool> = [opt.rig && n.motion.len() > 0 for n in s.nodes]
+    let trs_node: Vec<bool> = [opt.rig && visible[i] && s.nodes[i].motion.len() > 0 for i in 0..s.nodes.len()]
     for i in 0..s.nodes.len() {
         if !trs_node[i] { continue }
         let n = s.nodes[i]
-        let dur: f32 = 2.0
-        for m in n.motion {
-            if m.kind == .Spin && m.amount.abs() > 1.0e-3 { dur = 360.0 / m.amount.abs() }
-            else if m.period > 0.0 { dur = m.period }
-        }
-        let steps: u64 = 16
+        let (dur, steps) = motion_cycle(n.motion)
         let times: Vec<f32> = []
         let pos_bytes = std.bytes.Bytes.new()
         let rot_bytes = std.bytes.Bytes.new()
         let e0 = n.rotation.scale(PI / 180.0)
+        let prev_turn = math.Quat.IDENTITY
         for k in 0..=steps {
             let t_sec = dur * k.to_f32() / steps.to_f32()
             times.push(t_sec)
@@ -268,6 +322,10 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
                     .Bob => { let wv = std.f32.sin((t_sec / m.period * 360.0 + m.phase) * PI / 180.0); at = at.add(m.axis.scale(wv * m.amount)) }
                 }
             }
+            if k > 0 && prev_turn.dot(turn) < 0.0 {
+                turn = math.Quat.from_xyzw(-turn.x, -turn.y, -turn.z, -turn.w)
+            }
+            prev_turn = turn
             for x in [at.x, at.y, at.z] { pos_bytes.push_u32_le(x.to_bits()) }
             for x in [turn.x, turn.y, turn.z, turn.w] { rot_bytes.push_u32_le(x.to_bits()) }
         }
@@ -285,14 +343,22 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
         animations.push(obj().put("name", text("motion:${n.id}")).put("channels", list(channels)).put("samplers", list(samplers)).done())
     }
 
-    // 4. Scene camera (glTF camera looks down local -Z).
+    // 4. Scene camera (glTF camera looks down local -Z; clip planes derived from scene bounds).
     if opt.cameras && s.camera.eye.distance(s.camera.target) > 1.0e-5 {
+        let whole = around(s, posed, boxes(posed, lib), .None)
+        let center = if some(whole) { whole.min.add(whole.max).scale(0.5) } else { math.Vec3.ZERO }
+        let radius = if some(whole) { (size(whole).length() * 0.51).max(0.01) } else { 1.0 }
+        let gap = s.camera.eye.distance(center)
+        let znear = (s.camera.eye.distance(s.camera.target) * 0.02).max(0.001)
+        let zfar = (gap + radius * 40.0).max(znear * 10.0)
         let cam_json = if s.camera.ortho > 0.0 {
+            let ortho_near = 0.01f32
+            let ortho_far = zfar.max(1.0)
             obj().put("name", text("camera")).put("type", text("orthographic"))
-                .put("orthographic", obj().put("xmag", exact(s.camera.ortho * WIDE)).put("ymag", exact(s.camera.ortho)).put("znear", exact(0.01)).put("zfar", exact(1000.0)).done()).done()
+                .put("orthographic", obj().put("xmag", exact(s.camera.ortho * WIDE)).put("ymag", exact(s.camera.ortho)).put("znear", exact(ortho_near)).put("zfar", exact(ortho_far)).done()).done()
         } else {
             obj().put("name", text("camera")).put("type", text("perspective"))
-                .put("perspective", obj().put("aspectRatio", exact(WIDE)).put("yfov", exact(s.camera.fov * PI / 180.0)).put("znear", exact(0.05)).put("zfar", exact(1000.0)).done()).done()
+                .put("perspective", obj().put("aspectRatio", exact(WIDE)).put("yfov", exact(s.camera.fov * PI / 180.0)).put("znear", exact(znear)).put("zfar", exact(zfar)).done()).done()
         }
         cameras.push(cam_json)
         let (right, up, ahead) = axes(s.camera)
@@ -361,10 +427,20 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
 }
 
 /// Builds an engine handoff manifest JSON alongside an exported GLB (for Unreal Engine 5 Interchange, Three.js, etc.).
-pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_path: str, preset: str) -> std.json.Value {
+pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_path: str, preset: str, rig: bool) -> std.json.Value {
     let all = boxes(posed, lib)
     let triangles: u64 = 0
     for d in posed.draws { triangles += lib.models[d.model].meshes[d.mesh].parts[d.part].index.len() / 3 }
+    let visible: Vec<bool> = [node_visible(s, i) for i in 0..s.nodes.len()]
+    let live_rig: Vec<bool> = []
+    let animated_models: u64 = 0
+    for i in 0..s.nodes.len() {
+        let keep = rig && visible[i] && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false })
+        live_rig.push(keep)
+        if keep { animated_models += 1 }
+    }
+    let exported_anims: Vec<std.json.Value> = []
+    let motion_anims: Vec<std.json.Value> = []
     let rows: Vec<std.json.Value> = []
     for i in 0..s.nodes.len() {
         let n = s.nodes[i]
@@ -372,17 +448,34 @@ pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_pat
         let b = around(s, posed, all, .Some(i))
         let clips: Vec<std.json.Value> = []
         if cast.models[i] is .Some(mi) {
-            for c in lib.models[mi].clips { clips.push(obj().put("name", text(c.name)).put("seconds", about(c.length)).done()) }
+            for c in lib.models[mi].clips {
+                let row_c = obj().put("name", text(c.name)).put("seconds", about(c.length))
+                if live_rig[i] && c.tracks.len() > 0 {
+                    let ename = exported_clip_name(n.id, c.name, animated_models)
+                    row_c = (move row_c).put("exported_name", text(ename))
+                    exported_anims.push(obj().put("name", text(ename)).put("node", text(n.id)).put("kind", text("clip")).put("seconds", about(c.length)).done())
+                }
+                clips.push((move row_c).done())
+            }
+        }
+        let motion_clip: Option<str> = .None
+        if rig && visible[i] && n.motion.len() > 0 {
+            let (dur, _) = motion_cycle(n.motion)
+            let mname = "motion:${n.id}"
+            motion_clip = .Some(mname.clone())
+            clips.push(obj().put("name", text(mname)).put("exported_name", text(mname)).put("kind", text("motion")).put("seconds", about(dur)).done())
+            motion_anims.push(obj().put("name", text(mname)).put("node", text(n.id)).put("kind", text("motion")).put("seconds", about(dur)).done())
         }
         let row = obj()
             .put("id", text(n.id))
             .put("parent", text(n.parent))
             .put("kind", text(kind))
-            .put("hidden", flag(n.hidden))
+            .put("hidden", flag(!visible[i]))
             .put("world_position", about3(posed.worlds[i].translation))
             .put("rotation_deg", about3(n.rotation))
             .put("scale", about3(n.scale))
             .put("motion_count", count(n.motion.len()))
+        if motion_clip is .Some(mc) { row = (move row).put("motion_clip", text(mc)) }
         if some(b) {
             let center = b.min.add(b.max).scale(0.5)
             let half = b.max.sub(b.min).scale(0.5)
@@ -392,6 +485,7 @@ pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_pat
         if n.allow.len() > 0 { row = (move row).put("allow", list([text(a) for a in n.allow])) }
         rows.push((move row).done())
     }
+    for a in move motion_anims { exported_anims.push(a) }
     let scale_note = if preset == "unreal" { "UE5 Interchange imports glTF (+Y up, meters) to Unreal (+Z up, centimeters 100x) automatically." }
         else { "Standard glTF 2.0 (+Y up, right-handed, 1 unit = 1 metre)." }
     obj()
@@ -407,6 +501,7 @@ pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_pat
         .put("environment", air_json(s.air))
         .put("floor", floor_json(s.floor))
         .put("lights", list([lamp_json(l) for l in s.lamps]))
+        .put("animations", list(exported_anims))
         .put("nodes", list(rows))
         .done()
 }

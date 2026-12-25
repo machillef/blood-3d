@@ -28,10 +28,17 @@ priv fn model_bounds(m: Model) -> (math.Aabb, u64) {
     let parts: u64 = 0
     for i in 0..m.bones.len() {
         let .Some(k) = m.bones[i].mesh else { continue }
-        for p in m.meshes[k].parts {
+        let joints: Vec<math.Transform> = []
+        if m.bones[i].skin is .Some(sk_i) {
+            let sk = m.skins[sk_i]
+            for j in 0..sk.joints.len() { joints.push(places[sk.joints[j]].mul(sk.inverse[j])) }
+        }
+        for pi in 0..m.meshes[k].parts.len() {
+            let p = m.meshes[k].parts[pi]
             parts += 1
+            let draw = Draw { node: 0, model: 0, mesh: k, part: pi, world: places[i], joints: if p.skinned && m.bones[i].skin.is_some() { .Some(0) } else { .None } }
             for v in 0..p.count() {
-                let at = places[i].transform_point3(p.point(v))
+                let at = spot(draw, p, joints, v)
                 box = math.Aabb.new(box.min.min(at), box.max.max(at))
             }
         }
@@ -85,14 +92,30 @@ pub fn audit_model_findings(label: str, m: Model, b: Budget, mut out: Vec<Findin
     }
 
     // Skeleton, bones & skinning QA
+    // Mark only skin joints and their ancestor chain so static props in the same GLB do not fail rig checks.
+    let rig_bone: Vec<bool> = [false for _ in m.bones]
+    for sk in m.skins {
+        for j in sk.joints {
+            let at = j
+            for _ in 0..=m.bones.len() {
+                rig_bone[at] = true
+                let .Some(up) = m.bones[at].parent else { break }
+                at = up
+            }
+        }
+    }
     let seen_bones: Set<str> = Set.new<str>()
     for i in 0..m.bones.len() {
         let bone = m.bones[i]
         if bone.name != "" && !seen_bones.insert(bone.name.clone()) {
             out.push(Finding { level: "warning", code: "duplicate_bone", item: "$label/${bone.name}", says: "duplicate bone/node name \"${bone.name}\" breaks engine lookup by name" })
         }
-        if m.skins.len() > 0 && bone.fixed.is_none() {
-            let s = bone.scale
+        if rig_bone[i] {
+            let s = if bone.fixed is .Some(mat) {
+                math.Vec3.new(mat.x_axis.length(), mat.y_axis.length(), mat.z_axis.length())
+            } else {
+                bone.scale
+            }
             let spread = (s.x - s.y).abs().max((s.y - s.z).abs()).max((s.x - s.z).abs())
             if spread > 0.02 {
                 out.push(Finding { level: if b.strict_rig { "error" } else { "warning" }, code: "bone_scale", item: "$label/${bone.name}", says: "non-uniform bone scale [${about(s.x).encode()}, ${about(s.y).encode()}, ${about(s.z).encode()}] breaks skeletal retargeting" })
@@ -101,8 +124,8 @@ pub fn audit_model_findings(label: str, m: Model, b: Budget, mut out: Vec<Findin
     }
     for si in 0..m.skins.len() {
         let jc = m.skins[si].joints.len()
-        if jc > 255 {
-            out.push(Finding { level: "error", code: "bone_budget", item: "$label#skin$si", says: "$jc joints exceeds 255-joint 8-bit index limit" })
+        if jc > 256 {
+            out.push(Finding { level: "error", code: "bone_budget", item: "$label#skin$si", says: "$jc joints exceeds 256-joint 8-bit index limit" })
         } else if jc > b.max_bones {
             out.push(Finding { level: "warning", code: "bone_budget", item: "$label#skin$si", says: "$jc joints exceeds the ${b.preset} budget of ${b.max_bones}" })
         }

@@ -74,7 +74,7 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
             Reply { data: obj().put("scene", text(to)).put("hash", text(pose(scene, s.lib, cast).hash)).done() }
         }
         n if n == "audit" => Reply { data: audit_scene(path, scene, s.lib, cast, word(args, "preset"))? }
-        n if n == "filmstrip" => filmstrip_scene(mut s, scene, cast, args)?
+        n if n == "filmstrip" => filmstrip_scene(mut s, scene, cast, args, false)?
         n if n == "export" => {
             for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: t.fault.says.clone(), hint: t.fault.hint.clone() } }
             let preset = word(args, "preset")
@@ -91,7 +91,7 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
                 mpath = "$stem.manifest.json"
             }
             if mpath != "" {
-                let mf = export_manifest(scene, s.lib, cast, posed, out_path, preset)
+                let mf = export_manifest(scene, s.lib, cast, posed, out_path, preset, rig)
                 write_file(mpath, std.bytes.of_str(pretty(mf)))?
                 res = (move res).put("manifest", text(mpath))
             }
@@ -146,10 +146,17 @@ priv fn inside_model(path: str, m: Model) -> std.json.Value {
         if b.mesh is .Some(k) {
             let (triangles, vertices) = (0u64, 0u64)
             let box = nothing()
-            for p in m.meshes[k].parts {
+            let joints: Vec<math.Transform> = []
+            if b.skin is .Some(sk_i) {
+                let sk = m.skins[sk_i]
+                for j in 0..sk.joints.len() { joints.push(places[sk.joints[j]].mul(sk.inverse[j])) }
+            }
+            for pi in 0..m.meshes[k].parts.len() {
+                let p = m.meshes[k].parts[pi]
                 triangles += p.index.len() / 3
                 vertices += p.count()
-                for v in 0..p.count() { let at = places[i].transform_point3(p.point(v)); box = math.Aabb.new(box.min.min(at), box.max.max(at)) }
+                let draw = Draw { node: 0, model: 0, mesh: k, part: pi, world: places[i], joints: if p.skinned && b.skin.is_some() { .Some(0) } else { .None } }
+                for v in 0..p.count() { let at = spot(draw, p, joints, v); box = math.Aabb.new(box.min.min(at), box.max.max(at)) }
             }
             if some(box) { whole = join(whole, box) }
             o = (move o).put("mesh", text(m.meshes[k].name)).put("parts", count(m.meshes[k].parts.len())).put("triangles", count(triangles)).put("vertices", count(vertices)).put("skinned", flag(b.skin.is_some())).put("bounds", extent(box))
@@ -397,11 +404,11 @@ priv fn filmstrip_glb(mut s: Session, path: str, args: std.json.Value) -> Reply 
         nodes: [Node { id: "asset", shape: .Model { file: path.clone(), clip: want_clip, speed: 1.0 } }]
     }
     let cast = Cast { models: [.Some(mi)], troubles: [] }
-    filmstrip_scene(mut s, move scene, cast, args)?
+    filmstrip_scene(mut s, move scene, cast, args, true)?
 }
 
 /// Renders a contact sheet of `frames` moments across time / an animation clip.
-priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std.json.Value) -> Reply needs { std.sys.Fs, Gpu } fails { Fault } {
+priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std.json.Value, from_glb: bool) -> Reply needs { std.sys.Fs, Gpu } fails { Fault } {
     let start = std.perf.now_ns()
     for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: "node \"${t.node}\": ${t.fault.says}", hint: t.fault.hint.clone() } }
     let w = sized(args, "width", 320, 16, 4096)?
@@ -445,43 +452,55 @@ priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std
         if !matched { fail Fault { code: "no_clip", says: "no model in the scene has clip \"$clip_override\"" } }
     }
 
-    let from_s = given(args, "from", 0.0).max(0.0)
-    let default_to: f32 = if clip_len > 0.0 { clip_len } else { 2.0 }
-    let to_s = given(args, "to", from_s + default_to)
-    if !(to_s > from_s) { fail bad("filmstrip: \"to\" must be greater than \"from\"") }
+    let falls = for n in scene.nodes { if n.body.is_some() { break true } } else { false }
+    let from_f64 = if !at(args, "from").is_null() { at(args, "from").as_f64() ?? 0.0 } else if falls { scene.tick.to_f64() / TICKS } else { 0.0 }
+    if !from_f64.is_finite() || from_f64 < 0.0 { fail bad("filmstrip: \"from\" must be a non-negative finite number") }
+    let default_to: f64 = if clip_len > 0.0 { clip_len.to_f64() } else { 2.0 }
+    let to_f64 = if !at(args, "to").is_null() { at(args, "to").as_f64() ?? 0.0 } else { from_f64 + default_to }
+    if !to_f64.is_finite() || !(to_f64 > from_f64) { fail bad("filmstrip: \"to\" must be a finite number greater than \"from\"") }
+    if to_f64 * TICKS > 100000000.0 { fail bad("filmstrip: \"to\" exceeds the maximum tick range (100000000)") }
+    let (from_s, to_s) = (from_f64.to_f32(), to_f64.to_f32())
+    if falls {
+        let start_tick = (from_f64 * TICKS).round().to_u64()
+        let end_tick = (to_f64 * TICKS).round().to_u64()
+        if start_tick < scene.tick {
+            fail Fault { code: "bad_argument", says: "filmstrip: start time ${about(from_s).encode()} s (tick $start_tick) is before the saved tick ${scene.tick}, since falling bodies are only known from the saved tick on", hint: "Set \"from\" to at least ${about((scene.tick.to_f64() / TICKS).to_f32()).encode()} s, or omit \"from\"." }
+        }
+        if end_tick - scene.tick > 100000 {
+            fail Fault { code: "bad_argument", says: "filmstrip: end time ${about(to_s).encode()} s (tick $end_tick) advances more than 100000 ticks past the saved tick ${scene.tick}", hint: "Keep \"to\" within ${about(((scene.tick + 100000).to_f64() / TICKS).to_f32()).encode()} s." }
+        }
+    }
 
     // Sample all frame poses first so we can fit one consistent camera across the entire motion envelope.
-    let looping = clip_len > 0.0 && from_s == 0.0 && (to_s - clip_len).abs() < 0.001
+    let looping = !falls && clip_len > 0.0 && from_s == 0.0 && (to_s - clip_len).abs() < 0.001
     let times: Vec<f32> = []
     let posed_frames: Vec<Posed> = []
     let all_boxes: Vec<Vec<math.Aabb>> = []
     let envelope: Vec<math.Vec3> = []
-    let falls = for n in scene.nodes { if n.body.is_some() { break true } } else { false }
     let base_scene = scene.clone()
+    let sim_scene = base_scene.clone()
     for f in 0..frames {
         let denom = if looping { frames.to_f32() } else { (frames - 1).to_f32() }
         let t_sec = from_s + (to_s - from_s) * f.to_f32() / denom
         times.push(t_sec)
-        let snap = base_scene.clone()
         let tick = (t_sec.to_f64() * TICKS).round().to_u64()
         if falls {
-            if tick > snap.tick { advance(mut snap, s.lib, cast, tick - snap.tick) }
+            if tick > sim_scene.tick { advance(mut sim_scene, s.lib, cast, tick - sim_scene.tick) }
         } else {
-            snap.tick = tick
+            sim_scene.tick = tick
         }
-        let posed = pose(snap, s.lib, cast)
+        let posed = pose(sim_scene, s.lib, cast)
         let bx = boxes(posed, s.lib)
-        let pts = view_of(snap, posed, s.lib, node)?
+        let pts = view_of(sim_scene, posed, s.lib, node)?
         for p in pts { envelope.push(p) }
         posed_frames.push(posed)
         all_boxes.push(bx)
     }
 
-    let cam = if node != "" || !at(args, "azimuth").is_null() || !at(args, "elevation").is_null() || scene.name.ends_with(".glb") {
-        fitted(envelope, given(args, "azimuth", 30.0), given(args, "elevation", 20.0), scene.camera, w.to_f32() / h.to_f32())
-    } else {
-        scene.camera
-    }
+    let from_vec = scene.camera.eye.sub(scene.camera.target)
+    let default_az = if !from_glb && from_vec.length() > 1.0e-5 { std.f32.atan2(from_vec.x, from_vec.z) * 180.0 / PI } else { 30.0 }
+    let default_el = if !from_glb && from_vec.length() > 1.0e-5 { (std.f32.atan2(from_vec.y, (from_vec.x * from_vec.x + from_vec.z * from_vec.z).sqrt()) * 180.0 / PI).max(-89.0).min(89.0) } else { 20.0 }
+    let cam = fitted(envelope, given(args, "azimuth", default_az), given(args, "elevation", default_el), scene.camera, w.to_f32() / h.to_f32())
 
     let gap: u32 = 2
     let full = image.Image { w: w * columns + gap * (columns - 1), h: h * rows + gap * (rows - 1), pixels: Vec.filled((w * columns + gap * (columns - 1)).to_u64() * (h * rows + gap * (rows - 1)).to_u64() * 4, 255u8) }
