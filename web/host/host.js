@@ -218,15 +218,29 @@ const calls = {
     const el = $(str(sp, sn)), lines = str(tp, tn);
     if (!el || el.lines === lines) return;
     el.lines = lines;
-    el.replaceChildren(...lines.split("\n").filter(Boolean).map((line) => {
-      const [key, label, note, ready] = line.split("\t");
-      const item = document.createElement(+key ? "button" : "span");
-      item.className = "item";
-      item.append(label);
-      if (note) item.appendChild(document.createElement("small")).textContent = note;
-      if (+key) { item.disabled = ready !== "1"; item.dataset.key = key; } else item.style.color = ready;
-      return item;
-    }));
+    const rows = lines.split("\n").filter(Boolean);
+    rows.forEach((row, i) => {
+      const [key, label, price, note, icon, last] = row.split("\t"), tag = +key ? "BUTTON" : "SPAN";
+      let item = el.children[i];
+      if (item?.tagName !== tag) {
+        const fresh = document.createElement(tag);
+        fresh.className = "item";
+        fresh.innerHTML = '<i class="icon"></i><span></span><b></b><small></small>';
+        if (item) item.replaceWith(fresh); else el.append(fresh);
+        item = fresh;
+      }
+      const [pic, name, cost, tip] = item.children;
+      pic.hidden = !+icon;
+      pic.style.setProperty("--n", icon - 1);
+      name.textContent = label;
+      cost.textContent = price;
+      tip.textContent = note;
+      if (!+key) { item.style.color = last; return; }
+      item.disabled = last !== "1";
+      item.dataset.key = key;
+      item.setAttribute("aria-label", [label, price, note].filter(Boolean).join(", "));
+    });
+    while (el.children.length > rows.length) el.lastChild.remove();
   },
   page_place(sp, sn, cp, cn, part) {
     const el = $(str(sp, sn));
@@ -339,7 +353,7 @@ async function loadBundle() {
   if (window.__B3D_BUNDLE) {
     const b = window.__B3D_BUNDLE;
     const files = Object.entries(b.files).map(([path, data]) => [path, b64ToBytes(data)]);
-    return { wasmBytes: b64ToBytes(b.wasm), scene: b.scene, files };
+    return { wasmBytes: b64ToBytes(b.wasm), scene: b.scene, files, icons: b.icons && `data:image/png;base64,${b.icons}` };
   }
   const manifest = await (await fetch("./manifest.json")).json();
   const [wasmBuf, ...assetBufs] = await Promise.all([
@@ -349,12 +363,14 @@ async function loadBundle() {
   return {
     wasmBytes: new Uint8Array(wasmBuf),
     scene: manifest.scene,
+    icons: manifest.icons,
     files: manifest.files.map((f, i) => [f.mount, new Uint8Array(assetBufs[i])]),
   };
 }
 
 async function boot() {
   const bundle = await loadBundle();
+  if (bundle.icons) document.documentElement.style.setProperty("--icons", `url("${bundle.icons}")`);
   $("#loading-fill").style.width = "35%";
   const mod = await WebAssembly.compile(bundle.wasmBytes);
   const inst = await WebAssembly.instantiate(mod, {

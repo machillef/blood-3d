@@ -58,6 +58,9 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
     let scene_text = b3d.pretty(b3d.scene_json(scene))
     let scene_bytes = std.bytes.of_str(scene_text)
 
+    // The pictures of the HUD, when the game has them.
+    let icons = try { std.sys.Fs.read("$scene_dir/icons.png")? } catch { _ => [] }
+
     // 1. Write directory bundle (<out_dir>/)
     b3d.write_file("$out_dir/game.wasm", wasm_bytes)?
     b3d.write_file("$out_dir/host.js", std.bytes.of_str(host_js))?
@@ -73,7 +76,9 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
         .put("wasm", b3d.text("./game.wasm"))
         .put("scene", b3d.text("scene.json"))
         .put("files", b3d.list(manifest_files))
+        .put("icons", b3d.text(if icons.len() > 0 { "./icons.png" } else { "" }))
         .done()
+    if icons.len() > 0 { b3d.write_file("$out_dir/icons.png", icons)? }
     b3d.write_file("$out_dir/manifest.json", std.bytes.of_str(b3d.pretty(manifest)))?
 
     let dir_html = index_tpl
@@ -91,6 +96,7 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
         .put("scene", b3d.text("scene.json"))
         .put("wasm", b3d.text(base64_bytes(wasm_bytes)?))
         .put("files", (move files_obj).done())
+        .put("icons", b3d.text(base64_bytes(icons)?))
         .done().encode().replace("<", "\\u003c")
     let single_html = index_tpl
         .replace("__TITLE__", shown)

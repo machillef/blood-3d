@@ -149,17 +149,17 @@ try {
   } else if (mode === "arcane") {
     // With a real mouse: the buttons of the page, and a circle in the world.
     const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);
-    const press = async (words) => { await page.locator("#hud button", { hasText: words }).click(); return step(2); };
+    const press = async (key) => { await page.locator(`#hud button[data-key="${key.charCodeAt()}"]`).click(); return step(2); };
     await step(2);
-    await press("Play");
+    await press("n");
     await page.mouse.click(574, 441);
     await step(2);
-    const built = await press("Arcane");
-    const fought = (await press("Start wave 1"), await step(900));
+    const built = await press("1");
+    const fought = (await press("n"), await step(900));
     await page.mouse.click(574, 441);
     await step(2);
     await page.screenshot({ path: resolve(outDir, `${mode}-tower.png`) });
-    const sold = await press("Sell");
+    const sold = await press("x");
     console.log(JSON.stringify({ mode, initial, built, fought, sold, errors }, null, 2));
     if (errors.length > 0) process.exit(1);
     if (built.towers !== 1 || built.gold !== 110 || fought.kills < 1 || sold.towers !== 0) {
