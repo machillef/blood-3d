@@ -22,8 +22,8 @@ done
 cp -r games/starter "games/$name"
 while IFS= read -r -d '' f; do
   text=$(< "$f")
-  text=${text//Starter/"$title"}
-  printf '%s\n' "${text//starter/"$name"}" > "$f"
+  text=${text//starter/"$name"}
+  printf '%s\n' "${text//Starter/"$title"}" > "$f"
 done < <(find "games/$name" -type f -print0)
 sed -i "s|\"games/starter/web\"|&, \"games/$name\", \"games/$name/rules\", \"games/$name/web\"|" workspace.blood
 sed -i "s|starter:starter|& $name:$name|" tools/build.sh
