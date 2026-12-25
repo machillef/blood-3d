@@ -32,9 +32,11 @@ WGPUSurface b3d_surface(WGPUInstance instance) {
   WGPUSurfaceSourceXlibWindow x = {.chain.sType = WGPUSType_SurfaceSourceXlibWindow, .display = display, .window = window};
   return wgpuInstanceCreateSurface(instance, &(WGPUSurfaceDescriptor){.nextInChain = &x.chain});
 }
-// Fills in: turn x, turn y, slide x, slide y (pixels dragged with the left and the right button), wheel steps, last key, width, height.
+// Fills in: turn x, turn y, slide x, slide y (pixels dragged with the left and the right button), wheel steps, last key, width, height,
+// pointer x, pointer y, buttons held, buttons pressed since the last call (1 left, 2 right, 4 middle).
 uint32_t b3d_events(float *out, size_t n) {
-  static int x, y;
+  static int x, y, buttons;
+  int pressed = 0;
   memset(out, 0, n * 4);
   while (XPending(display)) {
     XEvent e;
@@ -50,7 +52,12 @@ uint32_t b3d_events(float *out, size_t n) {
       if (k < 256) held[k] = e.type == KeyRelease ? held[k] & 2 : held[k] & 1 ? held[k] : 3;
     }
     // The release goes to another window, so nothing would ever let go.
-    if (e.type == FocusOut) memset(held, 0, sizeof held);
+    if (e.type == FocusOut) memset(held, 0, sizeof held), buttons = 0;
+    if ((e.type == ButtonPress || e.type == ButtonRelease) && e.xbutton.button <= 3) {
+      int bit = e.xbutton.button == 1 ? 1 : e.xbutton.button == 3 ? 2 : 4;
+      if (e.type == ButtonPress) buttons |= bit, pressed |= bit;
+      else buttons &= ~bit;
+    }
     if (e.type == ButtonPress && (e.xbutton.button == 4 || e.xbutton.button == 5)) out[4] += e.xbutton.button == 4 ? 1 : -1;
     if (e.type == MotionNotify) {
       int slide = e.xmotion.state & (Button2Mask | Button3Mask);
@@ -58,7 +65,7 @@ uint32_t b3d_events(float *out, size_t n) {
       x = e.xmotion.x, y = e.xmotion.y;
     }
   }
-  out[6] = width, out[7] = height;
+  out[6] = width, out[7] = height, out[8] = x, out[9] = y, out[10] = buttons, out[11] = pressed;
   return 1;
 }
 void b3d_keys(uint8_t *out, size_t n) {

@@ -5,7 +5,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ -n ${BLOOD_ENV:-} ]] && . "$BLOOD_ENV"
-[[ -f "$HOME/.local/share/blood-tools/env.sh" ]] && . "$HOME/.local/share/blood-tools/env.sh"
 command -v blood >/dev/null || { echo "blood is not on PATH. Install it, or set BLOOD_ENV." >&2; exit 1; }
 
 if (( $# < 3 )); then

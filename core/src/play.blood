@@ -67,7 +67,6 @@ pub struct Stage {
     pub scene: Scene
     pub set: Session
     pub cast: Cast
-    pub dir: str = ""
     pub walls: Vec<Solid> = []
     pub hud: Hud = Hud {}
     pub cues: Vec<Cue> = []
@@ -75,13 +74,10 @@ pub struct Stage {
 pub fn Stage.open(path: str) -> Stage needs { std.sys.Fs } fails { Fault } {
     let scene = load(path)?
     let set = Session.new()
-    let dir = folder(path)
-    let cast = set.lib.cast(scene, dir)
+    let cast = set.lib.cast(scene, folder(path))
     for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: "node \"${t.node}\": ${t.fault.says}", hint: t.fault.hint.clone() } }
-    Stage { scene, set, cast, dir }
+    Stage { scene, set, cast }
 }
-/// Re-casts shapes/models after dynamically adding or changing nodes at runtime.
-pub fn Stage.refresh(mut s: Stage) needs { std.sys.Fs } { s.cast = s.set.lib.cast(s.scene, s.dir) }
 /// Queue a procedural synth tone (wave: 0=sine, 1=triangle, 2=saw, 3=square).
 pub fn Stage.tone(mut s: Stage, wave: u8, freq0: f32, freq1: f32, dur: f32, gain: f32, pan: f32) {
     if s.cues.len() < 16 { s.cues.push(Cue { kind: .Tone, wave, freq0, freq1, dur, gain, pan }) }
@@ -110,6 +106,7 @@ pub trait Game {
     fn tell(g: Self) -> std.json.Value
 }
 pub fn Stage.tick<G: Game>(mut s: Stage, mut g: G, i: Input) {
+    s.cues.clear()
     advance(mut s.scene, s.set.lib, s.cast, 1)
     g.tick(mut s, i)
 }

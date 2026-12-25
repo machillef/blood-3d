@@ -320,7 +320,7 @@ async function loadBundle() {
   const manifest = await (await fetch("./manifest.json")).json();
   const [wasmBuf, ...assetBufs] = await Promise.all([
     fetch(manifest.wasm).then((r) => r.arrayBuffer()),
-    ...manifest.files.map((f) => fetch(f.url).then((r) => r.arrayBuffer())),
+    ...manifest.files.map((f) => fetch(encodeURI(f.url).replace(/[?#]/g, encodeURIComponent)).then((r) => r.arrayBuffer())),
   ]);
   return {
     wasmBytes: new Uint8Array(wasmBuf),
@@ -375,6 +375,7 @@ async function boot() {
   });
   addEventListener("keyup", (e) => { const k = keyToB3d(e.code); if (k) wasm.b3d_web_key_up(handle, k); });
   canvas.addEventListener("pointerdown", (e) => {
+    canvas.setPointerCapture(e.pointerId);
     const r = canvas.getBoundingClientRect();
     wasm.b3d_web_pointer_down(handle, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, e.button);
   });
@@ -383,6 +384,7 @@ async function boot() {
     wasm.b3d_web_pointer_move(handle, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, e.movementX || 0, e.movementY || 0);
   });
   addEventListener("pointerup", (e) => wasm.b3d_web_pointer_up(handle, e.button));
+  addEventListener("pointercancel", () => wasm.b3d_web_blur(handle));
   canvas.addEventListener("wheel", (e) => { e.preventDefault(); wasm.b3d_web_wheel(handle, e.deltaY); }, { passive: false });
   addEventListener("contextmenu", (e) => e.preventDefault());
   addEventListener("blur", () => wasm.b3d_web_blur(handle));

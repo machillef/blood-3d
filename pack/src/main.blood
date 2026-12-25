@@ -19,6 +19,8 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
     let scene = b3d.load(scene_path)?
     let scene_dir = b3d.folder(scene_path)
     let title = if title_override != "" { title_override } else if scene.name != "" { scene.name.clone() } else { "blood-3d game" }
+    // A scene may come from someone else, so its name must stay text in the page.
+    let shown = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
     let wasm_bytes = try { std.sys.Fs.read(wasm_path)? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read $wasm_path" } }
     let host_js = try { std.sys.Fs.read_text("web/host/host.js")? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read web/host/host.js" } }
@@ -75,7 +77,7 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
     b3d.write_file("$out_dir/manifest.json", std.bytes.of_str(b3d.pretty(manifest)))?
 
     let dir_html = index_tpl
-        .replace("__TITLE__", title)
+        .replace("__TITLE__", shown)
         .replace("<!-- BUNDLE -->", "")
         .replace("<!-- HOST -->", "<script type=\"module\" src=\"./host.js\"></script>")
     b3d.write_file("$out_dir/index.html", std.bytes.of_str(dir_html))?
@@ -89,9 +91,9 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
         .put("scene", b3d.text("scene.json"))
         .put("wasm", b3d.text(base64_bytes(wasm_bytes)?))
         .put("files", (move files_obj).done())
-        .done().encode()
+        .done().encode().replace("<", "\\u003c")
     let single_html = index_tpl
-        .replace("__TITLE__", title)
+        .replace("__TITLE__", shown)
         .replace("<!-- BUNDLE -->", "<script>window.__B3D_BUNDLE=$bundle_json;</script>")
         .replace("<!-- HOST -->", "<script type=\"module\">\n$host_js\n</script>")
     b3d.write_file("$out_dir.html", std.bytes.of_str(single_html))?

@@ -369,19 +369,21 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     out
 }
 
-/// A camera at the given angles that just fits the points. Azimuth 0 looks from +Z, 90 from +X.
-pub fn fitted(points: [math.Vec3], azimuth: f32, elevation: f32, fov: f32, wide: f32) -> Camera {
+/// A camera at the given angles that just fits the points, with the lens of `like`. Azimuth 0 looks from +Z, 90 from +X.
+pub fn fitted(points: [math.Vec3], azimuth: f32, elevation: f32, like: Camera, wide: f32) -> Camera {
     let dir = sun_dir(Sun { azimuth, elevation: elevation.max(-89.0).min(89.0) })
     let b = nothing()
     for p in points { b = math.Aabb.new(b.min.min(p), b.max.max(p)) }
     let center = b.min.add(b.max).scale(0.5)
-    let (right, up, ahead) = axes(Camera { eye: center.add(dir), target: center, fov })
-    let tall = std.f32.tan(fov * PI / 360.0) * 0.92
+    let (right, up, ahead) = axes(Camera { eye: center.add(dir), target: center })
+    // Without perspective, what is far away takes no less room.
+    let flat = like.ortho > 0.0
+    let tall = if flat { 0.92 } else { std.f32.tan(like.fov * PI / 360.0) * 0.92 }
     // The nearest place from which each side of the view still holds every point. It may look a little beside the middle.
     let (left, east, low, high) = (-1.0e30f32, -1.0e30f32, -1.0e30f32, -1.0e30f32)
     for q in points {
         let p = q.sub(center)
-        let (x, y, z) = (p.dot(right), p.dot(up), p.dot(ahead))
+        let (x, y, z) = (p.dot(right), p.dot(up), if flat { 0.0 } else { p.dot(ahead) })
         left = left.max(-x - z * tall * wide)
         east = east.max(x - z * tall * wide)
         low = low.max(-y - z * tall)
@@ -389,5 +391,6 @@ pub fn fitted(points: [math.Vec3], azimuth: f32, elevation: f32, fov: f32, wide:
     }
     let far = ((left + east) / (2.0 * tall * wide)).max((low + high) / (2.0 * tall)).max(0.01)
     let target = center.add(right.scale((east - left) * 0.5)).add(up.scale((high - low) * 0.5))
-    Camera { eye: target.add(dir.scale(far)), target, fov }
+    if flat { return Camera { eye: target.add(dir.scale(size(b).length().max(0.01))), target, fov: like.fov, ortho: far } }
+    Camera { eye: target.add(dir.scale(far)), target, fov: like.fov }
 }

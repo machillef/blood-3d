@@ -119,11 +119,14 @@ pub fn App.pointer_move<G: b3d.Game>(mut a: App<G>, u: f64, v: f64, dx: f64, dy:
     if a.buttons != 0 { a.drag = a.drag.add(math.Vec2.new(dx.to_f32(), dy.to_f32())) }
 }
 
+/// Browsers count left, middle, right. `Input` has left, right, middle.
+priv fn button_bit(button: u32) -> u8 { if button == 0 { 1 } else if button == 1 { 4 } else { 2 } }
+
 pub fn App.pointer_down<G: b3d.Game>(mut a: App<G>, u: f64, v: f64, button: u32) needs { Audio } {
     Audio.unlock()
     a.mouse = math.Vec2.new(u.to_f32(), v.to_f32())
     if button < 3 {
-        let bit = (1u32 << button).to_u8()
+        let bit = button_bit(button)
         if a.buttons & bit == 0 { a.clicked = a.clicked | bit }
         a.buttons = a.buttons | bit
     }
@@ -131,7 +134,7 @@ pub fn App.pointer_down<G: b3d.Game>(mut a: App<G>, u: f64, v: f64, button: u32)
 
 pub fn App.pointer_up<G: b3d.Game>(mut a: App<G>, button: u32) {
     if button < 3 {
-        let bit = (1u32 << button).to_u8()
+        let bit = button_bit(button)
         a.buttons = a.buttons & (~bit)
     }
 }
@@ -146,6 +149,7 @@ pub fn App.blur<G: b3d.Game>(mut a: App<G>) {
     a.buttons = 0
     a.clicked = 0
     a.drag = math.Vec2.ZERO
+    a.wheel = 0.0
 }
 
 pub fn App.toggle_mute<G: b3d.Game>(mut a: App<G>) needs { Audio, Page } {
@@ -275,6 +279,8 @@ pub fn App.frame<G: b3d.Game>(mut a: App<G>, now_ms: f64) needs { Gl, Page, Audi
         a.accum -= DT
         steps += 1
     }
+    // A slow machine plays slower. It must not owe ticks and rush through them later.
+    a.accum = a.accum.min(DT)
     a.draw_now()
     a.sync_hud()
 

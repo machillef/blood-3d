@@ -244,16 +244,17 @@ priv fn view_of(scene: Scene, posed: Posed, lib: Library, node: str) -> Vec<math
     points
 }
 priv fn aim(mut s: Session, mut scene: Scene, dir: str, c: std.json.Value) needs { std.sys.Fs } fails { Fault } {
-    let fov = at(c, "fov")
-    let old = merged(camera_json(scene.camera), if fov.is_null() { obj().done() } else { obj().put("fov", fov).done() })
+    let lens = obj()
+    for key in ["fov", "ortho"] { if !at(c, key).is_null() { lens = (move lens).put(key, at(c, key)) } }
+    let old = merged(camera_json(scene.camera), (move lens).done())
     let fit = word(c, "fit")
     let turns = !at(c, "azimuth").is_null() || !at(c, "elevation").is_null() || !at(c, "distance").is_null()
     if fit != "" {
         let cast = s.lib.cast(scene, dir)
-        scene.camera = fitted(view_of(scene, pose(scene, s.lib, cast), s.lib, if fit == "scene" { "" } else { fit })?, given(c, "azimuth", 30.0), given(c, "elevation", 20.0), read_camera(old)?.fov, WIDE)
+        scene.camera = fitted(view_of(scene, pose(scene, s.lib, cast), s.lib, if fit == "scene" { "" } else { fit })?, given(c, "azimuth", 30.0), given(c, "elevation", 20.0), read_camera(old)?, WIDE)
         return
     }
-    let next = read_camera(merged(old, without(c, ["do", "fit", "azimuth", "elevation", "distance", "fov"])))?
+    let next = read_camera(merged(old, without(c, ["do", "fit", "azimuth", "elevation", "distance", "fov", "ortho"])))?
     if turns {
         let from = next.eye.sub(next.target)
         let far = given(c, "distance", from.length()).max(0.001)
@@ -306,11 +307,11 @@ priv fn picture(mut s: Session, move scene: Scene, cast: Cast, name: str, args: 
     if sheet || node != "" || !at(args, "azimuth").is_null() || !at(args, "elevation").is_null() {
         let points = view_of(scene, posed, s.lib, node)?
         angles = [given(args, "azimuth", 30.0) + 360.0 * i.to_f32() / views.to_f32() for i in 0..views]
-        cameras = [fitted(points, a, given(args, "elevation", 20.0), scene.camera.fov, w.to_f32() / h.to_f32()) for a in angles]
+        cameras = [fitted(points, a, given(args, "elevation", 20.0), scene.camera, w.to_f32() / h.to_f32()) for a in angles]
         // One distance for the whole sheet, so that sizes can be compared.
-        let far: f32 = 0.0
-        for c in cameras { far = far.max(c.eye.distance(c.target)) }
-        for i in 0..cameras.len() { let c = cameras[i]; cameras[i] = Camera { eye: c.target.add(c.eye.sub(c.target).normalize_or_zero().scale(far)), ..c } }
+        let (far, ortho) = (0.0f32, 0.0f32)
+        for c in cameras { far = far.max(c.eye.distance(c.target)); ortho = ortho.max(c.ortho) }
+        for i in 0..cameras.len() { let c = cameras[i]; cameras[i] = Camera { eye: c.target.add(c.eye.sub(c.target).normalize_or_zero().scale(far)), ortho, ..c } }
     }
     // Views sit two pixels apart.
     let gap: u32 = 2
