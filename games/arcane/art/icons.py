@@ -1,5 +1,5 @@
 """Draws ../icons.png, the row of pictures in the HUD: the game's own towers, then coin, crystal, portal, meteor, all towers.
-Run it in Blender from an empty file, in a folder with the tower models: icons.build("/that/folder")."""
+Run it in Blender from an empty file, with the folder of the tower models: icons.build("/path/to/games/arcane/art")."""
 import math
 import os
 
@@ -121,6 +121,6 @@ def build(folder):
     sheet = np.hstack(row)
     image = bpy.data.images.new("icons", sheet.shape[1], SIZE, alpha=True)
     image.pixels = sheet.ravel().tolist()
-    image.filepath_raw, image.file_format = f"{folder}/icons.png", "PNG"
+    image.filepath_raw, image.file_format = os.path.join(folder, "..", "icons.png"), "PNG"
     image.save()
     return sheet.shape

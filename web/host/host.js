@@ -408,6 +408,8 @@ async function boot() {
   $("#loading-fill").style.width = "100%";
 
   addEventListener("keydown", (e) => {
+    // Enter and Space press the button that has the focus.
+    if ((e.code === "Enter" || e.code === "Space") && e.target.closest?.("button")) return;
     const k = keyToB3d(e.code);
     if (!k) return;
     if (k <= 4 || k === 32) e.preventDefault();
@@ -425,10 +427,13 @@ async function boot() {
   });
   addEventListener("pointerup", (e) => wasm.b3d_web_pointer_up(handle, e.button));
   // Taken when the button goes down, since the list may be built anew before it comes up again.
-  $("#hud").addEventListener("pointerdown", (e) => {
+  const press = (e) => {
     const key = +e.target.closest("button[data-key]:enabled")?.dataset.key;
     if (key) { e.preventDefault(); wasm.b3d_web_key_down(handle, key, false); wasm.b3d_web_key_up(handle, key); }
-  });
+  };
+  $("#hud").addEventListener("pointerdown", (e) => { if (e.button === 0) press(e); });
+  // A click without a pointer comes from the keyboard.
+  $("#hud").addEventListener("click", (e) => { if (e.detail === 0) press(e); });
   addEventListener("pointercancel", () => wasm.b3d_web_blur(handle));
   canvas.addEventListener("wheel", (e) => { e.preventDefault(); wasm.b3d_web_wheel(handle, e.deltaY); }, { passive: false });
   addEventListener("contextmenu", (e) => e.preventDefault());
