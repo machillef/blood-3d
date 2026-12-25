@@ -170,6 +170,11 @@ try {
       console.error("Expected Enter to press the focused button, and the right button to press none");
       process.exit(1);
     }
+    const sound = await page.evaluate(() => window.__B3D.sound());
+    if (sound.music !== "theme" || !sound.heard.build || !sound.heard.arcane || !sound.heard.pop) {
+      console.error("Expected the music and the sounds of building, shooting and beating", JSON.stringify(sound));
+      process.exit(1);
+    }
     if (built.towers !== 1 || built.gold !== 110 || fought.kills < 1 || sold.towers !== 0) {
       console.error("Expected a tower built, enemies beaten and the tower sold, all with the mouse");
       process.exit(1);

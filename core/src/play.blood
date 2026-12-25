@@ -49,6 +49,9 @@ pub fn Input.ground(i: Input, cam: Camera, y: f32) -> Option<math.Vec3> {
     pub pan: f32 = 0.0
 }
 
+/// A recorded sound of the game, by its name in `sounds/manifest.json` beside the scene.
+pub struct Sample { pub id: str, pub gain: f32 = 1.0, pub pan: f32 = 0.0 }
+
 /// World-space projected bar (e.g. HP or progress meter).
 @derive(Copy) pub struct HudBar { pub world: math.Vec3, pub pct: f32, pub color: u32 = 0x58e28c }
 /// World-space projected floating popup label.
@@ -87,6 +90,9 @@ pub struct Stage {
     pub walls: Vec<Solid> = []
     pub hud: Hud = Hud {}
     pub cues: Vec<Cue> = []
+    pub samples: Vec<Sample> = []
+    /// The piece of music that plays now. An empty one is silence.
+    pub music: str = ""
 }
 pub fn Stage.open(path: str) -> Stage needs { std.sys.Fs } fails { Fault } {
     let scene = load(path)?
@@ -111,6 +117,10 @@ pub fn Stage.tone(mut s: Stage, wave: u8, freq0: f32, freq1: f32, dur: f32, gain
 pub fn Stage.noise(mut s: Stage, cutoff: f32, dur: f32, gain: f32, pan: f32) {
     if s.cues.len() < 16 { s.cues.push(Cue { kind: .Noise, freq0: cutoff, dur, gain, pan }) }
 }
+/// Plays a sound that `blood-audio export` put in the folder `sounds` beside the scene.
+pub fn Stage.sound(mut s: Stage, id: str, gain: f32, pan: f32) {
+    if s.samples.len() < 16 { s.samples.push(Sample { id: id.clone(), gain, pan }) }
+}
 /// The place of a node in the scene, for a game that needs it to be there.
 pub fn Stage.node(s: Stage, id: str) -> u64 fails { Fault } { node_at(s.scene, id)? }
 pub fn Stage.lamp(s: Stage, id: str) -> u64 fails { Fault } {
@@ -132,6 +142,7 @@ pub trait Game {
 }
 pub fn Stage.tick<G: Game>(mut s: Stage, mut g: G, i: Input) {
     s.cues.clear()
+    s.samples.clear()
     advance(mut s.scene, s.set.lib, s.cast, 1)
     g.tick(mut s, i)
 }

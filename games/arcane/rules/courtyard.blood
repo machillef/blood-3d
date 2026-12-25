@@ -176,7 +176,7 @@ priv fn Courtyard.bonus(g: Courtyard) -> i32 { if g.wave == 0 { 0 } else { 4 + (
 // ---- What the player does ----
 
 priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
-    if i.hit('c') { g.flat = !g.flat; s.tone(1, 520.0, 700.0, 0.1, 0.12, 0.0) }
+    if i.hit('c') { g.flat = !g.flat; s.sound("click", 1.0, 0.0) }
     if i.wheel != 0.0 { g.zoom = (g.zoom * (if i.wheel > 0.0 { 1.05 } else { 0.95 })).max(0.72).min(1.0) }
     g.sway += ((i.mouse.x - 0.5) * 0.7 - g.sway) * 0.05
     if i.ground(s.scene.camera, 0.0) is .Some(p) { g.aim = math.Vec3.new(p.x.max(-11.0).min(11.0), 0.0, p.z.max(-6.0).min(6.0)) }
@@ -190,7 +190,7 @@ priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
         for k in 0..g.offer.len() { if i.hit('1' + k.to_u8()) { g.take(mut s, g.offer[k]); return } }
         return
     }
-    if i.hit('f') { g.fast = !g.fast; s.tone(1, 480.0, if g.fast { 760.0 } else { 320.0 }, 0.09, 0.14, 0.0) }
+    if i.hit('f') { g.fast = !g.fast; s.sound("click", 1.0, 0.0) }
     if i.hit('n') && !g.fighting {
         let gift = g.bonus()
         g.gold += gift
@@ -202,7 +202,7 @@ priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
         if g.aiming && g.front() is .Some(at) { g.meteor(mut s, at) } else { g.aiming = !g.aiming; g.chosen = .None }
     } else if g.aiming && i.left_hit() { g.meteor(mut s, g.aim) }
     else if i.left_hit() {
-        if g.hover is .Some(_) { s.tone(1, 620.0, 740.0, 0.05, 0.1, 0.0) }
+        if g.hover is .Some(_) { s.sound("click", 1.0, 0.0) }
         g.chosen = if g.hover == g.chosen { .None } else { g.hover }
     }
     if i.hit(27) || i.hit(b3d.DOWN) || i.right_hit() { g.chosen = .None; g.aiming = false }
@@ -236,8 +236,7 @@ priv fn Courtyard.begin(mut g: Courtyard, mut s: b3d.Stage) {
         dice: g.dice, clock: g.clock, flat: g.flat, zoom: g.zoom, sway: g.sway, fast: g.fast
         towers: Vec.filled(PADS.len(), Tower {}), phase: .Play
     }
-    s.tone(1, 392.0, 587.0, 0.25, 0.22, -0.2)
-    s.tone(0, 587.0, 784.0, 0.4, 0.18, 0.2)
+    s.sound("clear", 1.0, 0.0)
 }
 
 fn Courtyard.build(mut g: Courtyard, mut s: b3d.Stage, p: u64, kind: u8) -> bool {
@@ -249,8 +248,7 @@ fn Courtyard.build(mut g: Courtyard, mut s: b3d.Stage, p: u64, kind: u8) -> bool
     g.chosen = .None
     g.bloom(pad_at(p).add(up(0.3)), COLORS[kind.to_u64()], 14, 3.0)
     g.ring(pad_at(p), 1.7, COLORS[kind.to_u64()])
-    s.tone(1, 330.0, 660.0, 0.2, 0.26, pan(pad_at(p).x))
-    s.noise(420.0, 0.12, 0.3, pan(pad_at(p).x))
+    s.sound("build", 1.0, pan(pad_at(p).x))
     true
 }
 fn Courtyard.upgrade(mut g: Courtyard, mut s: b3d.Stage, p: u64) -> bool {
@@ -264,8 +262,7 @@ fn Courtyard.upgrade(mut g: Courtyard, mut s: b3d.Stage, p: u64) -> bool {
     g.towers[p].pop = 1.0
     g.bloom(pad_at(p).add(up(1.2)), 0xffe28a, 20, 4.0)
     g.ring(pad_at(p), 2.2, 0xffe28a)
-    s.tone(1, 440.0, 880.0, 0.26, 0.26, pan(pad_at(p).x))
-    s.tone(0, 660.0, 1320.0, 0.34, 0.16, pan(pad_at(p).x))
+    s.sound("upgrade", 1.0, pan(pad_at(p).x))
     true
 }
 priv fn Courtyard.sell(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
@@ -276,11 +273,11 @@ priv fn Courtyard.sell(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
     g.chosen = .None
     g.say(pad_at(p).add(up(1.0)), "+$back", 0xffe07a)
     g.bloom(pad_at(p).add(up(0.6)), 0xd9c7a0, 12, 2.5)
-    s.tone(1, 620.0, 300.0, 0.16, 0.2, pan(pad_at(p).x))
+    s.sound("coin", 1.0, pan(pad_at(p).x))
 }
 priv fn Courtyard.poor(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
     g.say(pad_at(p).add(up(1.6)), "Not enough gold", 0xff8a80)
-    s.tone(3, 180.0, 130.0, 0.12, 0.1, 0.0)
+    s.sound("refuse", 1.0, 0.0)
 }
 
 fn Courtyard.front(g: Courtyard) -> Option<math.Vec3> {
@@ -292,7 +289,7 @@ fn Courtyard.meteor(mut g: Courtyard, mut s: b3d.Stage, at: math.Vec3) {
     g.stars.push(Star { at: math.Vec3.new(at.x, 0.0, at.z) })
     g.meteor_wait = g.meteor_time()
     g.aiming = false
-    s.tone(2, 900.0, 140.0, 0.7, 0.16, pan(at.x))
+    s.sound("fall", 1.0, pan(at.x))
 }
 
 priv fn Courtyard.offer_boons(mut g: Courtyard) {
@@ -312,8 +309,7 @@ priv fn Courtyard.take(mut g: Courtyard, mut s: b3d.Stage, k: u64) {
     if k == 7 { g.meteor_wait = 0.0 }
     g.phase = .Play
     for p in 0..PADS.len() { if g.towers[p].kind > 0 { g.ring(pad_at(p), 1.8, 0xffe28a) } }
-    s.tone(0, 523.0, 1046.0, 0.4, 0.22, 0.0)
-    s.tone(1, 784.0, 1568.0, 0.5, 0.12, 0.2)
+    s.sound("bless", 1.0, 0.0)
 }
 
 // ---- What the courtyard does ----
@@ -324,8 +320,7 @@ priv fn Courtyard.call_wave(mut g: Courtyard, mut s: b3d.Stage) {
     g.left = who.clone()
     g.gap = 0.4
     g.fighting = true
-    s.tone(2, 196.0, 294.0, 0.4, 0.2, -0.6)
-    s.tone(1, 294.0, 392.0, 0.5, 0.2, -0.3)
+    s.sound("wave", 1.0, -0.5)
 }
 
 priv fn Courtyard.enemy(mut g: Courtyard, breed: u8, gone: f32) -> Enemy {
@@ -355,8 +350,7 @@ priv fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
                 g.enemies.push(e)
                 if k.to_u8() == KING {
                     g.shake = 0.5
-                    s.tone(2, 90.0, 45.0, 1.2, 0.4, -0.7)
-                    s.noise(240.0, 0.9, 0.4, -0.7)
+                    s.sound("king", 1.0, -0.4)
                 }
             } }
         }
@@ -378,13 +372,13 @@ priv fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
             g.chosen = .None
             g.score += g.lives * 100 + g.gold * 2
             for p in 0..PADS.len() { g.bloom(pad_at(p).add(up(1.5)), COLORS[1 + p % 4], 12, 5.0) }
-            for f in [523.0f32, 659.0, 784.0, 1046.0] { s.tone(1, f, f * 1.01, 1.1, 0.16, 0.0) }
+            s.sound("win", 1.0, 0.0)
             return
         }
         let gift = 20 + g.wave.to_i32() * 5
         g.gold += gift
         g.say(math.Vec3.new(0.0, 2.0, 0.0), "+$gift", 0xffe07a)
-        s.tone(0, 523.0, 784.0, 0.3, 0.2, 0.0)
+        s.sound("clear", 1.0, 0.0)
         if g.wave % 2 == 0 { g.offer_boons() }
     }
 }
@@ -415,7 +409,7 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
                 for k in 0..4u64 { let kid = g.enemy(GOBLIN, (e.gone - 0.5 * k.to_f32()).max(0.0)); g.births.push(kid) }
                 g.ring(e.at, 4.0, 0xff4a7a)
                 g.shake = 0.45
-                s.tone(2, 130.0, 60.0, 0.7, 0.36, pan(e.at.x))
+                s.sound("king", 0.7, pan(e.at.x))
             }
         }
         if e.gone >= end && e.hp > 0.0 {
@@ -425,7 +419,7 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
             g.shake = 0.3
             g.bloom(math.Vec3.new(10.0, 1.4, 0.0), 0xff5a6a, 16, 4.0)
             g.say(math.Vec3.new(9.6, 3.0, 0.0), "-${b.harm}", 0xff7a80)
-            s.tone(2, 190.0, 80.0, 0.35, 0.3, 0.8)
+            s.sound("hurt", 1.0, 0.6)
         }
         g.enemies[i] = e
     }
@@ -433,7 +427,7 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
         g.phase = .Lost
         g.chosen = .None
         g.aiming = false
-        s.tone(2, 220.0, 55.0, 1.3, 0.3, 0.0)
+        s.sound("lose", 1.0, 0.0)
     }
 }
 
@@ -463,8 +457,7 @@ priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
                 let time = (to.sub(from).length() / speed).max(0.14).min(0.95)
                 let (ahead, _) = g.along(e.gone + BREEDS[e.breed.to_u64()].speed * (1.0 - e.slow) * time)
                 g.shots.push(Shot { kind: t.kind, pad: p, target: e.id, from, to: if t.kind == PYRO { ahead.add(up(0.3)) } else { to }, time, arc, at: from, p: w })
-                let f: f32 = if t.kind == ARCANE { 760.0 + g.roll() * 80.0 } else if t.kind == PYRO { 210.0 } else { 1180.0 }
-                s.tone(if t.kind == PYRO { 2 } else { 1 }, f, f * 0.5, 0.1, if t.kind == PYRO { 0.13 } else { 0.07 }, pan(from.x))
+                s.sound(SHOTS[t.kind.to_u64()], 1.0, pan(from.x))
             }
         }
     }
@@ -498,8 +491,7 @@ priv fn Courtyard.strike(mut g: Courtyard, mut s: b3d.Stage, p: u64, from: math.
         target = id
     }
     g.flare(from, COLORS[4], 0.6)
-    s.noise(3800.0, 0.09, 0.16, pan(from.x))
-    s.tone(3, 1500.0, 240.0, 0.08, 0.05, pan(from.x))
+    s.sound("storm", 1.0, pan(from.x))
 }
 
 priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
@@ -518,7 +510,7 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
         if q.kind == PYRO {
             g.bursts.push(Burst { at: q.at, size: q.p.splash * 0.4, life: 0.3, full: 0.3, color, ball: true })
             g.flare(q.at, color, 1.0)
-            s.noise(420.0, 0.24, 0.26, pan(q.at.x))
+            s.sound("blast", 1.0, pan(q.at.x))
         }
         for k in 0..g.enemies.len() {
             let e = g.enemies[k]
@@ -549,8 +541,7 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
         g.bursts.push(Burst { at: at.add(up(0.4)), size: 1.4, life: 0.45, full: 0.45, color: 0xff7a20, ball: true })
         g.flare(at.add(up(1.2)), 0xff8a30, 2.6)
         g.shake = 0.6
-        s.noise(300.0, 0.6, 0.55, pan(at.x))
-        s.tone(0, 130.0, 38.0, 0.6, 0.5, pan(at.x))
+        s.sound("meteor", 1.0, pan(at.x))
     }
     g.stars = [m for m in g.stars if m.t < 1.0]
 }
@@ -572,13 +563,13 @@ priv fn Courtyard.wound(mut g: Courtyard, mut s: b3d.Stage, k: u64, damage: f32,
     g.say(e.at.add(up(e.lift + b.tall * 0.7)), "+$gold", 0xffe07a)
     let color: u32 = if b.body == 0 { 0x4be07a } else if e.breed == GOBLIN { 0x9ad04a } else if e.breed == BAT { 0xe06ab8 } else { 0xb9ab95 }
     g.bloom(e.at.add(up(e.lift + 0.4)), color, if e.breed == KING { 40 } else { 9 }, if e.breed == KING { 8.0 } else { 3.6 })
-    s.tone(0, 420.0 + g.roll() * 120.0, 860.0, 0.1, 0.13, pan(e.at.x))
+    s.sound("pop", 1.0, pan(e.at.x))
     if e.breed == BLOB { for j in 0..3u64 { let kid = g.enemy(DROP, (e.gone - 0.45 * j.to_f32()).max(0.0)); g.births.push(kid) } }
     if e.breed == KING {
         g.shake = 0.9
         g.ring(e.at, 5.0, 0xffd75e)
         g.flare(e.at.add(up(1.5)), 0xffd75e, 3.0)
-        s.noise(260.0, 1.0, 0.5, pan(e.at.x))
+        s.sound("meteor", 0.8, pan(e.at.x))
         for i in 0..g.enemies.len() { if g.enemies[i].breed != KING && g.enemies[i].hp > 0.0 { g.wound(mut s, i, 9999.0, 99, METEOR) } }
     }
 }
@@ -801,6 +792,8 @@ priv fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
         }
     }
     s.hud = h
+    let music = match g.phase { .Won | .Lost => "", .Title => "theme", _ => if g.wave == WAVES.len() { "battle" } else { "theme" } }
+    if s.music != music { s.music = music }
 }
 
 priv fn Courtyard.pad_menu(g: Courtyard, mut h: b3d.Hud, p: u64) {
