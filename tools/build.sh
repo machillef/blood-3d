@@ -15,7 +15,7 @@ tools/fetch-wgpu.sh
 blood pkg fetch >/dev/null
 if (( $# )); then exec "${cap[@]}" blood "$@"; fi
 mkdir -p build
-for one in b3d_app:blood-3d lamplighter:lamplighter sunstone:sunstone arcane:arcane; do
+for one in b3d_app:blood-3d lamplighter:lamplighter sunstone:sunstone arcane:arcane starter:starter; do
   B3D_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/cc" "${cap[@]}" blood build "${one%:*}.main" ${B3D_DEV:+--dev} -o "build/${one#*:}"
 done
 cp -u app/wgpu/libwgpu_native.so build/

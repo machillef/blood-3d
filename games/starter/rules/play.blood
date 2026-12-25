@@ -1,0 +1,88 @@
+/// Collect the gems before the hunter gets you. Small on purpose: change everything.
+namespace starter_rules
+
+const GEMS: u64 = 4
+/// Metres a second.
+const SPEED: f32 = 3.4
+const HUNTER: f32 = 1.9
+
+@derive(Copy, Eq) enum Phase { Play, Won, Lost }
+pub struct Play {
+    hero: u64, hunter: u64, gems: Vec<u64>
+    walker: b3d.Walker, chaser: b3d.Walker
+    heading: f32 = 0.0
+    phase: Phase = Phase.Play
+    got: u64 = 0
+    /// The scene as it was, to start over.
+    first: b3d.Scene
+}
+
+pub impl b3d.Game for Play {
+    fn start(mut s: b3d.Stage) -> Play fails { b3d.Fault } {
+        let (hero, hunter) = (s.node("hero")?, s.node("hunter")?)
+        let gems: Vec<u64> = []
+        for k in 0..GEMS { gems.push(s.node("gem-$k")?) }
+        // What moves is no wall, so it hides while the walls are measured.
+        let first = s.scene.clone()
+        for n in gems { s.scene.nodes[n].hidden = true }
+        s.scene.nodes[hunter].hidden = true
+        s.build_walls(hero)
+        s.scene = first.clone()
+        let (at, from) = (first.nodes[hero].position, first.nodes[hunter].position)
+        Play { hero, hunter, gems, first, walker: b3d.Walker { at, radius: 0.28, height: 0.9 }, chaser: b3d.Walker { at: math.Vec3.new(from.x, 0.0, from.z), radius: 0.4, height: 0.8 } }
+    }
+
+    fn tick(mut g: Play, mut s: b3d.Stage, i: b3d.Input) {
+        if i.hit('r') { g.again(mut s) }
+        if g.phase == .Play {
+            let x: f32 = (if i.down('d') || i.down(b3d.RIGHT) { 1.0 } else { 0.0 }) - (if i.down('a') || i.down(b3d.LEFT) { 1.0 } else { 0.0 })
+            let z: f32 = (if i.down('s') || i.down(b3d.DOWN) { 1.0 } else { 0.0 }) - (if i.down('w') || i.down(b3d.UP) { 1.0 } else { 0.0 })
+            let way = math.Vec3.new(x, 0.0, z).normalize_or_zero()
+            g.walker.walk(s.walls, s.scene.floor, way.scale(SPEED / 60.0))
+            if way != math.Vec3.ZERO {
+                let turn = (std.f32.atan2(way.x, way.z) * 57.29578 - g.heading + 540.0) % 360.0 - 180.0
+                g.heading = (g.heading + turn * 0.25 + 360.0) % 360.0
+                if s.scene.tick % 14 == 0 { s.fx.smoke(g.walker.at, 0xd8cfa8, 1, 0.3) }
+            }
+            let gap = g.walker.at.sub(g.chaser.at)
+            g.chaser.walk(s.walls, s.scene.floor, gap.normalize_or_zero().scale(HUNTER / 60.0))
+            for n in g.gems {
+                let at = s.scene.nodes[n].position
+                if s.scene.nodes[n].hidden || flat(at, g.walker.at) > 0.6 { continue }
+                s.scene.nodes[n].hidden = true
+                s.fx.sparks(at, 0xffd23f, 16, 3.5)
+                s.tone(1, 660.0, 990.0, 0.18, 0.3, at.x / 5.0)
+            }
+            g.got = GEMS - g.left(s)
+            if g.got == GEMS { g.phase = .Won; s.tone(1, 523.0, 1046.0, 0.6, 0.3, 0.0) }
+            else if gap.length() < 0.68 { g.phase = .Lost; s.fx.blast(g.walker.at.add(math.Vec3.Y.scale(0.5)), 0x8a4dff, 0.9); s.noise(300.0, 0.4, 0.4, 0.0) }
+        }
+        s.scene.nodes[g.hero].position = g.walker.at
+        s.scene.nodes[g.hero].rotation = math.Vec3.new(0.0, g.heading, 0.0)
+        s.scene.nodes[g.hero].hidden = g.phase == .Lost
+        s.scene.nodes[g.hunter].position = g.chaser.at.add(math.Vec3.new(0.0, 0.4, 0.0))
+        s.hud = b3d.Hud { stats: [b3d.HudStat { text: "${g.got}/$GEMS" }], hint: "WASD" }
+        if g.phase != .Play {
+            s.hud.menu_title = if g.phase == .Won { "Victory" } else { "Caught" }
+            s.hud.menu = [b3d.HudButton { key: 'r', label: "Play again" }]
+        }
+    }
+
+    fn tell(g: Play) -> std.json.Value {
+        b3d.obj().put("at", b3d.about3(g.walker.at)).put("gems", b3d.about(g.got.to_f32())).put("phase", b3d.text(match g.phase { .Play => "play", .Won => "won", .Lost => "lost" })).done()
+    }
+}
+
+/// The distance along the ground.
+priv fn flat(a: math.Vec3, b: math.Vec3) -> f32 { math.Vec2.new(a.x - b.x, a.z - b.z).length() }
+priv fn Play.left(g: Play, s: b3d.Stage) -> u64 { let n: u64 = 0; for k in g.gems { if !s.scene.nodes[k].hidden { n += 1 } }; n }
+priv fn Play.again(mut g: Play, mut s: b3d.Stage) {
+    for n in g.gems { s.scene.nodes[n].hidden = false }
+    s.fx.clear()
+    let from = g.first.nodes[g.hunter].position
+    g.walker = b3d.Walker { at: g.first.nodes[g.hero].position, ..g.walker }
+    g.chaser = b3d.Walker { at: math.Vec3.new(from.x, 0.0, from.z), ..g.chaser }
+    g.heading = 0.0
+    g.phase = .Play
+    g.got = 0
+}
