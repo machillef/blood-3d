@@ -33,9 +33,8 @@ const DEGREES: f32 = 57.29578
     lift: f32 = 0.0
 }
 @derive(Copy) struct Shot { kind: u8, pad: u64, target: u32, from: math.Vec3, to: math.Vec3, t: f32 = 0.0, time: f32, arc: f32, at: math.Vec3, p: Power }
-@derive(Copy) struct Bit { at: math.Vec3, speed: math.Vec3, life: f32, full: f32, size: f32, color: u32, fall: f32 = 9.0 }
 /// Something that grows and fades: a ring on the ground, or a ball of light.
-@derive(Copy) struct Burst { at: math.Vec3, size: f32, life: f32, full: f32, color: u32, ball: bool = false }
+@derive(Copy) struct Burst { at: math.Vec3, size: f32, life: f32, full: f32, color: u32 }
 @derive(Copy) struct Beam { from: math.Vec3, to: math.Vec3, life: f32, seed: f32 }
 @derive(Copy) struct Star { at: math.Vec3, t: f32 = 0.0 }
 struct Pop { at: math.Vec3, text: str, color: u32, life: f32 }
@@ -66,7 +65,6 @@ pub struct Courtyard {
     enemies: Vec<Enemy> = []
     births: Vec<Enemy> = []
     shots: Vec<Shot> = []
-    bits: Vec<Bit> = []
     bursts: Vec<Burst> = []
     beams: Vec<Beam> = []
     stars: Vec<Star> = []
@@ -231,6 +229,7 @@ priv fn Courtyard.under(g: Courtyard, s: b3d.Stage, i: b3d.Input) -> Option<u64>
 }
 
 priv fn Courtyard.begin(mut g: Courtyard, mut s: b3d.Stage) {
+    s.fx.clear()
     g = Courtyard {
         copies: g.copies.clone(), used: g.used.clone(), miles: g.miles.clone(), spell_light: g.spell_light, sanctum_light: g.sanctum_light
         dice: g.dice, clock: g.clock, flat: g.flat, zoom: g.zoom, sway: g.sway, fast: g.fast
@@ -246,7 +245,8 @@ fn Courtyard.build(mut g: Courtyard, mut s: b3d.Stage, p: u64, kind: u8) -> bool
     g.gold -= cost
     g.towers[p] = Tower { kind, level: 1, wait: 0.25, pop: 1.0, spent: cost }
     g.chosen = .None
-    g.bloom(pad_at(p).add(up(0.3)), COLORS[kind.to_u64()], 14, 3.0)
+    s.fx.sparks(pad_at(p).add(up(0.3)), COLORS[kind.to_u64()], 14, 3.0)
+    s.fx.smoke(pad_at(p).add(up(0.15)), 0xe0cfa8, 12, 1.3)
     g.ring(pad_at(p), 1.7, COLORS[kind.to_u64()])
     s.sound("build", 1.0, pan(pad_at(p).x))
     true
@@ -260,7 +260,7 @@ fn Courtyard.upgrade(mut g: Courtyard, mut s: b3d.Stage, p: u64) -> bool {
     g.towers[p].level += 1
     g.towers[p].spent += cost
     g.towers[p].pop = 1.0
-    g.bloom(pad_at(p).add(up(1.2)), 0xffe28a, 20, 4.0)
+    s.fx.sparks(pad_at(p).add(up(1.2)), 0xffe28a, 20, 4.0)
     g.ring(pad_at(p), 2.2, 0xffe28a)
     s.sound("upgrade", 1.0, pan(pad_at(p).x))
     true
@@ -272,7 +272,7 @@ priv fn Courtyard.sell(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
     g.towers[p] = Tower {}
     g.chosen = .None
     g.say(pad_at(p).add(up(1.0)), "+$back", 0xffe07a)
-    g.bloom(pad_at(p).add(up(0.6)), 0xd9c7a0, 12, 2.5)
+    s.fx.sparks(pad_at(p).add(up(0.6)), 0xd9c7a0, 12, 2.5)
     s.sound("coin", 1.0, pan(pad_at(p).x))
 }
 priv fn Courtyard.poor(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
@@ -371,7 +371,7 @@ priv fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
             g.phase = .Won
             g.chosen = .None
             g.score += g.lives * 100 + g.gold * 2
-            for p in 0..PADS.len() { g.bloom(pad_at(p).add(up(1.5)), COLORS[1 + p % 4], 12, 5.0) }
+            for p in 0..PADS.len() { s.fx.sparks(pad_at(p).add(up(1.5)), COLORS[1 + p % 4], 12, 5.0) }
             s.sound("win", 1.0, 0.0)
             return
         }
@@ -417,7 +417,7 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
             g.lives = std.num.max(0, g.lives - b.harm)
             g.hurt = 1.0
             g.shake = 0.3
-            g.bloom(math.Vec3.new(10.0, 1.4, 0.0), 0xff5a6a, 16, 4.0)
+            s.fx.sparks(math.Vec3.new(10.0, 1.4, 0.0), 0xff5a6a, 16, 4.0)
             g.say(math.Vec3.new(9.6, 3.0, 0.0), "-${b.harm}", 0xff7a80)
             s.sound("hurt", 1.0, 0.6)
         }
@@ -477,7 +477,7 @@ priv fn Courtyard.strike(mut g: Courtyard, mut s: b3d.Stage, p: u64, from: math.
             g.wound(mut s, i, damage, p, STORM)
         } }
         g.beams.push(Beam { from: start, to: at, life: 0.22, seed: g.roll() * 9.0 })
-        g.bloom(at, COLORS[4], 3, 2.5)
+        s.fx.sparks(at, COLORS[4], 3, 2.5)
         hit.push(target)
         if hit.len() > w.jumps { break }
         damage = damage * 0.82
@@ -503,12 +503,11 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
         q.at = q.from.add(q.to.sub(q.from).scale(u)).add(up(q.arc * 4.0 * u * (1.0 - u)))
         g.shots[i] = q
         let color = COLORS[q.kind.to_u64()]
-        if (q.t * q.time * 60.0).to_u64() % 2 == 0 { g.bit(q.at, math.Vec3.new(g.roll() - 0.5, g.roll() - 0.3, g.roll() - 0.5), 0.3, if q.kind == PYRO { 0.2 } else { 0.12 }, color, 0.0) }
+        s.fx.trail(q.at, color, if q.kind == PYRO { 0.34 } else { 0.2 })
         if q.t < 1.0 { continue }
-        g.bloom(q.at, color, if q.kind == PYRO { 12 } else { 5 }, if q.kind == PYRO { 4.5 } else { 2.6 })
+        if q.kind == PYRO { s.fx.blast(q.at, color, q.p.splash * 0.45) } else { s.fx.flash(q.at, color, 0.35); s.fx.sparks(q.at, color, 6, 2.6) }
         if q.p.splash > 0.0 { g.ring(math.Vec3.new(q.at.x, 0.0, q.at.z), q.p.splash, color) }
         if q.kind == PYRO {
-            g.bursts.push(Burst { at: q.at, size: q.p.splash * 0.4, life: 0.3, full: 0.3, color, ball: true })
             g.flare(q.at, color, 1.0)
             s.sound("blast", 1.0, pan(q.at.x))
         }
@@ -529,16 +528,18 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
     for i in 0..g.stars.len() {
         g.stars[i].t += DT / 0.75
         let at = g.stars[i].at
-        for _ in 0..2u64 { g.bit(star_at(g.stars[i]), math.Vec3.new(g.roll() * 2.0 - 1.0, g.roll() * 2.0, g.roll() * 2.0 - 1.0), 0.5, 0.3, 0xff9a3a, 0.0) }
+        s.fx.fire(star_at(g.stars[i]), 0xff7a20, 3, 1.1)
+        s.fx.smoke(star_at(g.stars[i]), 0xb5a898, 1, 0.9)
         if g.stars[i].t < 1.0 { continue }
         for k in 0..g.enemies.len() {
             let d = flat_gap(g.enemies[k].at, at)
             if d < 2.7 && g.enemies[k].hp > 0.0 { g.wound(mut s, k, (150.0 + 34.0 * g.wave.to_f32()) * (if g.boons[7] { 1.5 } else { 1.0 }) * (1.0 - 0.3 * d / 2.7), 99, METEOR) }
         }
-        g.bloom(at.add(up(0.4)), 0xffa040, 34, 7.0)
+        s.fx.blast(at.add(up(0.4)), 0xff7a20, 2.2)
+        s.fx.sparks(at.add(up(0.4)), 0xffa040, 30, 7.0)
+        s.fx.smoke(at.add(up(0.3)), 0xb5a898, 8, 2.2)
         g.ring(at, 2.9, 0xff8a30)
         g.ring(at, 1.8, 0xffe08a)
-        g.bursts.push(Burst { at: at.add(up(0.4)), size: 1.4, life: 0.45, full: 0.45, color: 0xff7a20, ball: true })
         g.flare(at.add(up(1.2)), 0xff8a30, 2.6)
         g.shake = 0.6
         s.sound("meteor", 1.0, pan(at.x))
@@ -562,13 +563,14 @@ priv fn Courtyard.wound(mut g: Courtyard, mut s: b3d.Stage, k: u64, damage: f32,
     if pad < g.towers.len() { g.towers[pad].kills += 1 }
     g.say(e.at.add(up(e.lift + b.tall * 0.7)), "+$gold", 0xffe07a)
     let color: u32 = if b.body == 0 { 0x4be07a } else if e.breed == GOBLIN { 0x9ad04a } else if e.breed == BAT { 0xe06ab8 } else { 0xb9ab95 }
-    g.bloom(e.at.add(up(e.lift + 0.4)), color, if e.breed == KING { 40 } else { 9 }, if e.breed == KING { 8.0 } else { 3.6 })
+    s.fx.sparks(e.at.add(up(e.lift + 0.4)), color, if e.breed == KING { 40 } else { 9 }, if e.breed == KING { 8.0 } else { 3.6 })
     s.sound("pop", 1.0, pan(e.at.x))
     if e.breed == BLOB { for j in 0..3u64 { let kid = g.enemy(DROP, (e.gone - 0.45 * j.to_f32()).max(0.0)); g.births.push(kid) } }
     if e.breed == KING {
         g.shake = 0.9
         g.ring(e.at, 5.0, 0xffd75e)
         g.flare(e.at.add(up(1.5)), 0xffd75e, 3.0)
+        s.fx.blast(e.at.add(up(1.4)), 0xffa030, 2.6)
         s.sound("meteor", 0.8, pan(e.at.x))
         for i in 0..g.enemies.len() { if g.enemies[i].breed != KING && g.enemies[i].hp > 0.0 { g.wound(mut s, i, 9999.0, 99, METEOR) } }
     }
@@ -576,16 +578,6 @@ priv fn Courtyard.wound(mut g: Courtyard, mut s: b3d.Stage, k: u64, damage: f32,
 
 // ---- Effects ----
 
-priv fn Courtyard.bit(mut g: Courtyard, at: math.Vec3, speed: math.Vec3, life: f32, size: f32, color: u32, fall: f32) {
-    if g.bits.len() < 150 { g.bits.push(Bit { at, speed, life, full: life, size, color, fall }) }
-}
-priv fn Courtyard.bloom(mut g: Courtyard, at: math.Vec3, color: u32, n: u64, force: f32) {
-    for _ in 0..n {
-        let (a, r) = (g.roll() * 6.2831853, 0.4 + g.roll() * 0.6)
-        let speed = math.Vec3.new(std.f32.cos(a) * force * r * 0.6, force * (0.5 + g.roll() * 0.6), std.f32.sin(a) * force * r * 0.6)
-        g.bit(at, speed, 0.35 + g.roll() * 0.35, 0.1 + g.roll() * 0.1, color, 11.0)
-    }
-}
 priv fn Courtyard.ring(mut g: Courtyard, at: math.Vec3, size: f32, color: u32) {
     g.bursts.push(Burst { at: math.Vec3.new(at.x, 0.12, at.z), size, life: 0.4, full: 0.4, color })
 }
@@ -598,15 +590,6 @@ priv fn Courtyard.say(mut g: Courtyard, at: math.Vec3, text: str, color: u32) {
     g.pops.push(Pop { at, text: text.clone(), color, life: 1.0 })
 }
 priv fn Courtyard.fade(mut g: Courtyard) {
-    for i in 0..g.bits.len() {
-        let b = g.bits[i]
-        b.life -= DT
-        b.speed.y -= b.fall * DT
-        b.at = b.at.add(b.speed.scale(DT))
-        if b.at.y < 0.06 { b.at.y = 0.06; b.speed = math.Vec3.new(b.speed.x * 0.6, b.speed.y.abs() * 0.4, b.speed.z * 0.6) }
-        g.bits[i] = b
-    }
-    g.bits = [b for b in g.bits if b.life > 0.0]
     for i in 0..g.bursts.len() { g.bursts[i].life -= DT }
     g.bursts = [b for b in g.bursts if b.life > 0.0]
     for i in 0..g.beams.len() { g.beams[i].life -= DT }
@@ -718,12 +701,8 @@ priv fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     for b in g.bursts {
         let gone = 1.0 - b.life / b.full
         let size = b.size * (1.0 - (1.0 - gone) * (1.0 - gone))
-        if b.ball {
-            let n = g.shine(mut s, PUFF, b.at, math.Vec3.ZERO, math.Vec3.splat(size.max(0.05)), b.color, 2.4 * (1.0 - gone))
-            s.scene.nodes[n].paint.opacity = .Some(0.25 * (1.0 - gone))
-        } else { let _ = g.shine(mut s, HALO, b.at, math.Vec3.ZERO, math.Vec3.new(size.max(0.05), 1.0, size.max(0.05)), b.color, 1.5 * (1.0 - gone)) }
+        let _ = g.shine(mut s, HALO, b.at, math.Vec3.ZERO, math.Vec3.new(size.max(0.05), 1.0, size.max(0.05)), b.color, 1.5 * (1.0 - gone))
     }
-    for b in g.bits { let _ = g.shine(mut s, SHARD, b.at, math.Vec3.new(b.life * 500.0, b.life * 300.0, 0.0), math.Vec3.splat(b.size * (0.25 + b.life / b.full)), b.color, 1.0 * b.life / b.full) }
     // Dust that drifts in the light.
     for k in 0..22u64 {
         let f = k.to_f32()

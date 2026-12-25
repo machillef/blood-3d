@@ -8,6 +8,7 @@ priv const FRONT: u32 = 0x0404
 priv const BACK: u32 = 0x0405
 priv const LESS: u32 = 0x0201
 priv const LEQUAL: u32 = 0x0203
+priv const ONE: u32 = 1
 priv const SRC_ALPHA: u32 = 0x0302
 priv const ONE_MINUS_SRC_ALPHA: u32 = 0x0303
 priv const COLOR_BIT: u32 = 0x4000
@@ -25,6 +26,7 @@ pub struct Progs {
     pub bright: u32 = 0
     pub blur: u32 = 0
     pub comp: u32 = 0
+    pub mote: u32 = 0
     pub ready: bool = false
 }
 
@@ -37,6 +39,7 @@ pub fn Progs.compile() -> Progs needs { Gl } {
         bright: Gl.program(POST_VS, BRIGHT_FS)
         blur: Gl.program(POST_VS, BLUR_FS)
         comp: Gl.program(POST_VS, COMP_FS)
+        mote: Gl.program(MOTE_VS, MOTE_FS)
         ready: true
     }
 }
@@ -62,7 +65,8 @@ priv fn u4(name: str, g: [f32], at: u64) needs { Gl } {
 }
 
 /// Renders one `b3d.Packed` frame through WebGL2: sun shadow map -> HDR PBR scene -> bloom -> Neutral/AgX tone mapping.
-pub fn render_packed(progs: Progs, p: b3d.Packed) needs { Gl } {
+/// `motes` are the rows of `b3d.Fx`.
+pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
     let w = p.w.to_i32()
     let h = p.h.to_i32()
     let g = p.globals
@@ -197,6 +201,19 @@ pub fn render_packed(progs: Progs, p: b3d.Packed) needs { Gl } {
         Gl.disable(BLEND)
     }
     Gl.disable(CULL_FACE)
+
+    // 2e. Sparks, smoke and fire, already in order. Their light is multiplied by their cover beforehand.
+    if motes.len() > 0 {
+        Gl.use_program(progs.mote)
+        Gl.uniform_mat4("u_view_proj", g[0..16])
+        u4("u_ray_x", g, 92)
+        u4("u_ray_y", g, 96)
+        Gl.enable(BLEND)
+        Gl.blend_func(ONE, ONE_MINUS_SRC_ALPHA)
+        Gl.depth_mask(false)
+        Gl.motes(motes, (motes.len() / 12).to_i32())
+        Gl.disable(BLEND)
+    }
     Gl.depth_mask(true)
 
     // 3. Bloom Pass (Bright Extract + Dual Separable Blur)

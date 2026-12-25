@@ -117,6 +117,8 @@ function makeFbo(kind, w, h) {
   return (fbos[kind] = { fb, tex, rb, w, h });
 }
 
+let motesVao = null, motesBuf = null;
+
 // Made-up tones, and the sounds that the game brings. Browsers stay silent until the first press.
 let actx = null, noiseBuf = null, audioMuted = false, master = null;
 let bank = null, wanted = "", tune = null;
@@ -201,6 +203,21 @@ const calls = {
   gl_draw_elements(count, firstIndex, baseVertex) {
     gl.bindVertexArray(getVao(baseVertex));
     gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, firstIndex * 4);
+  },
+  gl_motes(dp, dn, count) {
+    if (!motesVao) {
+      gl.bindVertexArray(motesVao = gl.createVertexArray());
+      gl.bindBuffer(gl.ARRAY_BUFFER, motesBuf = gl.createBuffer());
+      for (let k = 0; k < 3; k++) {
+        gl.enableVertexAttribArray(k);
+        gl.vertexAttribPointer(k, 4, gl.FLOAT, false, 48, k * 16);
+        gl.vertexAttribDivisor(k, 1);
+      }
+    }
+    gl.bindVertexArray(motesVao);
+    gl.bindBuffer(gl.ARRAY_BUFFER, motesBuf);
+    gl.bufferData(gl.ARRAY_BUFFER, f32v(dp, dn), gl.STREAM_DRAW);
+    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
   },
   gl_drawArrays(mode, first, count) {
     gl.bindVertexArray(emptyVao);

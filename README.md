@@ -128,6 +128,10 @@ tools/build-web.sh arcane_web games/arcane/scene.json arcane "Arcane Courtyard"
 [`games/arcane`](games/arcane) (**Arcane Courtyard**) is a tower defense to play in the browser with the mouse, from start to end in about seven minutes: four towers with three levels, ten waves, a blessing to choose after every second wave, a meteor, and the Golem King. All its numbers are in [`tables.blood`](games/arcane/rules/tables.blood), and [`models.py`](games/arcane/art/models.py) makes all its models.
 
 - **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. Their pictures come from `icons.png` beside the scene, a row of squares picked by number (Arcane Courtyard makes its own in [`icons.py`](games/arcane/art/icons.py)), and a button's note shows only under the pointer. The native window does not show the HUD yet.
+- **`Stage.fx`** has effects that are ready to use: `sparks`, `smoke`, `fire`, `flash`, `trail` and `blast`, for example `s.fx.blast(at, 0xff7a20, 2.0)`. The card draws all of them, up to 1500 spots, in one call. No rule can read them and they are not in the hash. They are drawn after see-through models, so one behind glass looks as if it were in front. Browser only for now.
+
+![A meteor strikes in Arcane Courtyard](docs/renders/web-effects.png)
+
 - **`Stage.sound`** plays a recorded sound by name, and `Stage.music` names the piece that loops now. They come from the folder `sounds` beside the scene, which [blood-audio](https://github.com/machillef/blood-audio) writes with `export`. Arcane Courtyard keeps its recipe in [`audio.json`](games/arcane/sounds/audio.json). The files are `.wav`, so they add to the size of the page. Browser only for now. `Stage.tone` and `Stage.noise` need no files.
 - **`Stage.spawn`** puts one more of a node in the scene while the game runs.
 - Not there yet: moving obstacles and ray-traced reflections in the WebGL2 backend.
