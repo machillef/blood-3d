@@ -4,6 +4,11 @@
 
 Build a clean, reusable, agent-native 3D scene runtime and renderer in Blood with **both MCP and CLI on one shared core**.
 
+## Sync with Latest Main (Required)
+
+- Before auditing, planning, or starting work in this repository, always run `git fetch origin` and check `git status -sb` / `git rev-parse HEAD origin/main`.
+- Ensure your local `main` is fast-forwarded to `origin/main` (and any new feature branch starts from the latest `origin/main`) before reading code or running tests, so work never runs against stale commits or an outdated toolchain lock.
+
 ## Architecture Rules
 
 - Keep product logic in Blood; keep any C/FFI surface (`wgpu-native`, windowing, PNG/image encoding) as thin, well-isolated wrappers.

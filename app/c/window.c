@@ -36,6 +36,7 @@ WGPUSurface b3d_surface(WGPUInstance instance) {
 // pointer x, pointer y, buttons held, buttons pressed since the last call (1 left, 2 right, 4 middle).
 uint32_t b3d_events(float *out, size_t n) {
   static int x, y, buttons;
+  if (n < 12) return 0;
   int pressed = 0;
   memset(out, 0, n * 4);
   while (XPending(display)) {
@@ -55,7 +56,7 @@ uint32_t b3d_events(float *out, size_t n) {
     if (e.type == FocusOut) memset(held, 0, sizeof held), buttons = 0;
     if ((e.type == ButtonPress || e.type == ButtonRelease) && e.xbutton.button <= 3) {
       int bit = e.xbutton.button == 1 ? 1 : e.xbutton.button == 3 ? 2 : 4;
-      if (e.type == ButtonPress) buttons |= bit, pressed |= bit;
+      if (e.type == ButtonPress) buttons |= bit, pressed |= bit, x = e.xbutton.x, y = e.xbutton.y;
       else buttons &= ~bit;
     }
     if (e.type == ButtonPress && (e.xbutton.button == 4 || e.xbutton.button == 5)) out[4] += e.xbutton.button == 4 ? 1 : -1;
@@ -74,4 +75,7 @@ void b3d_keys(uint8_t *out, size_t n) {
 }
 void b3d_window_close(void) {
   if (display) XCloseDisplay(display);
+  display = NULL;
+  window = 0;
+  memset(held, 0, sizeof held);
 }

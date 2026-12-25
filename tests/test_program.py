@@ -593,6 +593,9 @@ class Live(Program):
         p = subprocess.Popen([PROGRAM, "watch", self.scene, "--out", self.dir / "w.png", "--width", "64", "--height", "64", "--passes", "2", "--times", "3"], stdout=subprocess.PIPE, text=True)
         self.addCleanup(p.stdout.close)
         self.addCleanup(p.kill)
+        limit = threading.Timer(60, p.kill)
+        limit.start()
+        self.addCleanup(limit.cancel)
         first = json.loads(p.stdout.readline())
         (self.dir / "m.glb").write_bytes(b"half a file")
         self.assertEqual(json.loads(p.stdout.readline())["error"]["code"], "bad_glb")
@@ -695,6 +698,30 @@ class Live(Program):
     def test_without_a_display_the_window_says_so(self):
         self.start(BALL)
         self.assertEqual(cli("view", self.scene, ok=False, env={k: v for k, v in os.environ.items() if k != "DISPLAY"})["error"]["code"], "no_display")
+
+    def test_cli_and_mcp_reject_bad_flags_without_hanging(self):
+        self.start(BALL)
+        # watch rejects invalid --times and missing scenes immediately.
+        self.assertEqual(cli("watch", self.scene, "--times", "0", ok=False)["error"]["code"], "bad_argument")
+        self.assertEqual(cli("watch", self.dir / "missing.json", "--times", "1", ok=False)["error"]["code"], "no_file")
+        # mcp --help prints help instead of blocking on stdin; guide rejects extra args.
+        r = subprocess.run([PROGRAM, "mcp", "--help"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("MCP", r.stdout)
+        self.assertEqual(cli("guide", "extra", ok=False)["error"]["code"], "bad_argument")
+        # --help as a flag value is kept as data, not intercepted as help.
+        cli("add", self.scene, "--id", "--help")
+        self.assertIn("--help", cli("open", self.scene)["nodes"])
+        # view and game binaries reject invalid --frames and empty --keys.
+        self.assertEqual(cli("view", self.scene, "--frames", "abc", ok=False)["error"]["code"], "bad_argument")
+        for bad_args in (("--keys", ""), ("--frames", "abc")):
+            g = subprocess.run(self.game(*bad_args), capture_output=True, text=True, timeout=10)
+            self.assertEqual(g.returncode, 1)
+            self.assertEqual(json.loads(g.stdout)["error"]["code"], "bad_argument")
+        # MCP distinguishes JSON parse error (-32700) from valid non-object (-32600).
+        raw = subprocess.run([PROGRAM, "mcp"], input="not json\n123\n", capture_output=True, text=True, timeout=10)
+        codes = [json.loads(line)["error"]["code"] for line in raw.stdout.splitlines()]
+        self.assertEqual(codes, [-32700, -32600])
 
     def test_export_unreal_preset_and_manifest(self):
         self.start(

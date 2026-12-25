@@ -54,17 +54,22 @@ impl Game for Counter {
     fn tick(mut g: Counter, mut s: Stage, i: Input) {
         let _ = s.scene.tick
         g.ticks += 1
-        if i.down('e') { g.held += 1 }
-        if i.hit('e') { g.hits += 1 }
+        if i.down('e') || i.down(' ') { g.held += 1 }
+        if i.hit('e') || i.hit(' ') { g.hits += 1 }
     }
     fn tell(g: Counter) -> std.json.Value { list([count(g.ticks), count(g.held), count(g.hits)]) }
 }
 test "a script holds keys down and presses them once" {
     provide { std.sys.MemFs, NoGpu } {
         let _ = hall()?
-        let told = rehearse<Counter>("/hall.json", "10 we, 5 e, 3, 1 e, 2 <^", "")?
-        // Held through two parts it is still one press.
+        let told = rehearse<Counter>("/hall.json", "10 we, 5 e, 3, 1 _, 2 <^", "")?
+        // Held through two parts it is still one press, and _ presses space.
         assert at(told, "game").encode() == "[21,16,2]" && at(told, "tick").as_u64() == .Some(21)
-        for wrong in ["", "w", "0 w", "5 w e", "5 w,,"] { assert (try rehearse<Counter>("/hall.json", wrong, "")).ok().is_none() }
+        for wrong in ["", "w", "0 w", "5 w e", "5 w,,", "1 W"] { assert (try rehearse<Counter>("/hall.json", wrong, "")).ok().is_none() }
+        // A key pressed and released within one tick has bit 1 only: hit is true, down is false.
+        let tap = Input {}
+        let ek: u8 = 'e'
+        tap.keys[ek.to_u64()] = 2
+        assert tap.hit('e') && !tap.down('e')
     }
 }

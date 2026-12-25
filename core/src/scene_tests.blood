@@ -42,7 +42,9 @@ test "a scene file keeps every value through reading and writing" {
 
 test "wrong scene files are refused by name" {
     for (body, words) in [("[]", "expected an object"), ("{\"nodes\":[]}", "blood3d"), ("{\"blood3d\":1,\"nodse\":[]}", "nodse"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\"},{\"id\":\"a\"}]}", "used twice"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"parent\":\"b\"},{\"id\":\"b\",\"parent\":\"a\"}]}", "loop"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"parent\":\"c\"}]}", "no node \"c\"")
-        ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"position\":[1,2]}]}", "three numbers"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"shape\":{\"kind\":\"cube\"}}]}", "unknown shape"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"material\":{\"color\":\"red\"}}]}", "colour"), ("{\"blood3d\":1,\"camera\":{\"fov\":0}}", "fov")] {
+        ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"position\":[1,2]}]}", "three numbers"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"shape\":{\"kind\":\"cube\"}}]}", "unknown shape"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"material\":{\"color\":\"red\"}}]}", "colour"), ("{\"blood3d\":1,\"camera\":{\"fov\":0}}", "fov")
+        ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"hidden\":\"yes\"}]}", "true or false"), ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"allow\":[1]}]}", "text"), ("{\"blood3d\":1,\"floor\":{\"show\":\"no\"}}", "true or false"), ("{\"blood3d\":1,\"tick\":-1}", "whole number")
+        ("{\"blood3d\":1,\"nodes\":[{\"id\":\"a\",\"shape\":{\"kind\":\"torus\",\"radius\":0.5,\"tube\":0.5}}]}", "smaller than")] {
         let says = refused(body)
         if !says.contains(words) { dbg((says.clone(), words.clone())) }
         assert says.contains(words)
@@ -113,6 +115,24 @@ test "findings name what is wrong, and only that" {
         s.nodes[0].rotation.x = 0.0f32 / (s.nodes[0].position.x)
         assert codes(s) == "ground:bad_number"
         assert codes(scene_of("$ground,{\"id\":\"b\",\"position\":[1e39,0,0]}")?) == "b:bad_number"
+        // Floating distance measures what is under the node, never the node itself.
+        let lib = Library.new()
+        let over_floor = scene_of("{\"id\":\"a\",$box,\"position\":[0,0.5,0]}")?
+        let f1 = check(over_floor, lib, lib.cast(over_floor, ""), 1.5)
+        assert f1.len() == 1 && f1[0].says.contains("0.5 m lower")
+        let over_table = scene_of("$ground,{\"id\":\"a\",$box,\"position\":[0,1.4,0]}")?
+        let f2 = check(over_table, lib, lib.cast(over_table, ""), 1.5)
+        assert f2.len() == 1 && f2[0].says.contains("0.4 m lower")
+    }
+}
+
+test "a hidden floor does not catch falling bodies" {
+    provide { std.sys.MemFs } {
+        let s = read_scene(js("{\"blood3d\":1,\"floor\":{\"show\":false,\"height\":0},\"nodes\":[{\"id\":\"ball\",\"position\":[0,0.5,0],\"shape\":{\"kind\":\"sphere\",\"radius\":0.25},\"body\":{\"velocity\":[0,0,0],\"gravity\":9.81,\"bounce\":0.5}}]}"))?
+        let lib = Library.new()
+        let cast = lib.cast(s, "")
+        advance(mut s, lib, cast, 60)
+        assert s.nodes[0].position.y < -2.0
     }
 }
 

@@ -38,7 +38,12 @@ priv fn index_in(n: std.json.DocNode, key: str, what: str, below: u64) -> Option
     if i >= below { fail broken("$what: \"$key\" is $i, but there are only $below") }
     .Some(i)
 }
-priv fn real(n: std.json.DocNode, key: str, or: f32) -> f32 { if n.get(key) is .Some(v) { (v.as_f64() ?? or.to_f64()).to_f32() } else { or } }
+priv fn real(n: std.json.DocNode, key: str, what: str, or: f32) -> f32 fails { Fault } {
+    let .Some(v) = n.get(key) else { return or }
+    let .Some(x) = v.as_f64() else { fail broken("$what: \"$key\" must be a number") }
+    if !(x.abs() < 1.0e30) { fail broken("$what: \"$key\" must be a finite number") }
+    x.to_f32()
+}
 priv fn label(n: std.json.DocNode, or: str) -> str { if n.get("name") is .Some(v) { v.as_str() ?? or.clone() } else { or.clone() } }
 priv fn reals(n: std.json.DocNode, key: str, what: str, mut out: [f32]) -> bool fails { Fault } {
     let .Some(v) = n.get(key) else { return false }
@@ -147,6 +152,7 @@ const KNOWN: str = "KHR_materials_emissive_strength KHR_mesh_quantization"
 priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
     if !root.is_object() { fail broken("its JSON is not an object") }
     if root.get("extensionsRequired") is .Some(all) {
+        if !all.is_array() { fail broken("\"extensionsRequired\" must be a list") }
         for i in 0..all.len() {
             let name = if all.at(i) is .Some(e) { e.as_str() ?? "" } else { "" }
             if !KNOWN.split(" ").contains(name) { fail broken("it needs the extension $name, which is not supported") }
@@ -200,8 +206,8 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
         let c: [f32; 4] = [1.0; 4]
         reals(pbr, "baseColorFactor", what, mut c)?
         out.color = math.Vec4.new(c[0], c[1], c[2], c[3])
-        out.metallic = real(pbr, "metallicFactor", 1.0).max(0.0).min(1.0)
-        out.roughness = real(pbr, "roughnessFactor", 1.0).max(0.0).min(1.0)
+        out.metallic = real(pbr, "metallicFactor", what, 1.0)?.max(0.0).min(1.0)
+        out.roughness = real(pbr, "roughnessFactor", what, 1.0)?.max(0.0).min(1.0)
         if pbr.get("baseColorTexture") is .Some(t) { out.image = read_image(root, bin, t, "$what: its colour texture", mut m, mut places)? }
         if pbr.get("metallicRoughnessTexture") is .Some(t) {
             out.rough_map = read_image(root, bin, t, "$what: its metallic-roughness texture", mut m, mut places)?
@@ -212,11 +218,11 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
     let glow: [f32; 3] = [0.0; 3]
     reals(v, "emissiveFactor", what, mut glow)?
     let strength: f32 = 1.0
-    if v.get("extensions") is .Some(all) { if all.get("KHR_materials_emissive_strength") is .Some(e) { strength = real(e, "emissiveStrength", 1.0) } }
+    if v.get("extensions") is .Some(all) { if all.get("KHR_materials_emissive_strength") is .Some(e) { strength = real(e, "emissiveStrength", what, 1.0)? } }
     out.glow = math.Vec3.new(glow[0], glow[1], glow[2]).scale(strength)
     if v.get("normalTexture") is .Some(t) {
         out.normal_map = read_image(root, bin, t, "$what: its normal texture", mut m, mut places)?
-        out.relief = real(t, "scale", 1.0)
+        out.relief = real(t, "scale", what, 1.0)?
     }
     if v.get("emissiveTexture") is .Some(t) {
         out.glow_map = read_image(root, bin, t, "$what: its glow texture", mut m, mut places)?
@@ -225,10 +231,10 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
     }
     if v.get("occlusionTexture") is .Some(t) {
         out.shade_map = read_image(root, bin, t, "$what: its occlusion texture", mut m, mut places)?
-        out.shade = real(t, "strength", 1.0).max(0.0).min(1.0)
+        out.shade = real(t, "strength", what, 1.0)?.max(0.0).min(1.0)
     }
     let mode = if v.get("alphaMode") is .Some(a) { a.as_str() ?? "" } else { "OPAQUE" }
-    if mode == "MASK" { out.cutoff = real(v, "alphaCutoff", 0.5).max(0.001) } else if mode == "BLEND" { out.blend = true }
+    if mode == "MASK" { out.cutoff = real(v, "alphaCutoff", what, 0.5)?.max(0.001) } else if mode == "BLEND" { out.blend = true }
     out.double_sided = if v.get("doubleSided") is .Some(d) { d.as_bool() ?? false } else { false }
     out
 }
@@ -268,6 +274,7 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, looks: [Material], 
     let v = element(member(root, "meshes")?, i)?
     let out = Mesh { name: label(v, "mesh $i"), parts: [] }
     let .Some(all) = v.get("primitives") else { fail broken("mesh $i has no primitives") }
+    if !all.is_array() { fail broken("mesh $i: \"primitives\" must be a list") }
     for k in 0..all.len() {
         let .Some(p) = all.at(k) else { break }
         let what = "mesh \"${out.name}\" part $k"
@@ -413,6 +420,7 @@ priv fn read_bones(root: std.json.DocNode, mut m: Model) -> Vec<Option<u64>> fai
 }
 priv fn children(v: std.json.DocNode, key: str, what: str, below: u64) -> Vec<u64> fails { Fault } {
     let .Some(all) = v.get(key) else { return [] }
+    if !all.is_array() { fail broken("$what: \"$key\" must be a list") }
     let out: Vec<u64> = []
     for i in 0..all.len() {
         let x = if all.at(i) is .Some(e) { e.as_u64() ?? below } else { below }
@@ -447,6 +455,7 @@ priv fn read_clip(root: std.json.DocNode, bin: [u8], i: u64, place: [Option<u64>
     let what = "clip \"${out.name}\""
     let .Some(channels) = v.get("channels") else { fail broken("$what has no channels") }
     let .Some(samplers) = v.get("samplers") else { fail broken("$what has no samplers") }
+    if !channels.is_array() || !samplers.is_array() { fail broken("$what: \"channels\" and \"samplers\" must be lists") }
     for c in 0..channels.len() {
         let .Some(ch) = channels.at(c) else { break }
         let .Some(target) = ch.get("target") else { fail broken("$what: channel $c has no target") }

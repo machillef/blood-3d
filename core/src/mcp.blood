@@ -10,8 +10,9 @@ pub fn serve() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clo
     try {
         while lines.next_line_bytes()? is .Some(raw) {
             if raw.len() == 0 { continue }
-            let v = (try std.json.Value.parse(std.text.from_utf8_lossy(raw))).ok() ?? .Null
-            if respond(mut session, v) is .Some(a) { std.sys.Stdio.write_out("${a.encode()}\n")? }
+            let parsed = try { Option.Some(std.json.Value.parse(std.text.from_utf8_lossy(raw))?) } catch { _ => Option<std.json.Value>.None }
+            let answer = if parsed is .Some(v) { respond(mut session, v) } else { refusal(.Null, -32700, "this line is not valid JSON") }
+            if answer is .Some(a) { std.sys.Stdio.write_out("${a.encode()}\n")? }
         }
         0
     } catch { _ => 1 }
@@ -23,23 +24,28 @@ priv fn refusal(id: std.json.Value, code: i64, says: str) -> Option<std.json.Val
 
 /// The answer to one message. Notifications get none.
 pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, Gpu } {
-    if !v.is_object() { return refusal(.Null, -32700, "this line is not a JSON-RPC message") }
+    if !v.is_object() { return refusal(.Null, -32600, "this line is not a JSON-RPC request object") }
+    let has_id = v.get_view("id").is_some()
     let id = at(v, "id")
-    if id.is_null() { return .None }
+    if v.get_view("jsonrpc").is_some() && word(v, "jsonrpc") != "2.0" { return refusal(id, -32600, "jsonrpc must be \"2.0\"") }
+    if at(v, "method").as_str().is_none() { return refusal(id, -32600, "missing or invalid \"method\"") }
+    if !has_id { return .None }
     let params = at(v, "params")
     let result = match word(v, "method") {
         m if m == "initialize" => {
             let asked = word(params, "protocolVersion")
-            obj().put("protocolVersion", text(if asked == "" { "2025-06-18" } else { asked })).put("capabilities", obj().put("tools", obj().done()).done())
+            let proto = if asked == "2024-11-05" || asked == "2025-03-26" || asked == "2025-06-18" || asked == "2025-11-25" { asked } else { "2025-06-18" }
+            obj().put("protocolVersion", text(proto)).put("capabilities", obj().put("tools", obj().done()).done())
                 .put("serverInfo", obj().put("name", text("blood-3d")).put("version", text(VERSION)).done()).put("instructions", text(WELCOME)).done()
         }
         m if m == "ping" => obj().done()
         m if m == "tools/list" => {
             let all: Vec<std.json.Value> = []
             for t in tools() {
-                let reads = t.name == "guide" || t.name == "inspect" || t.name == "validate" || t.name == "usage"
+                let reads = t.name == "guide" || t.name == "inspect" || t.name == "validate" || t.name == "audit" || t.name == "usage"
+                let destructive = !reads && t.name != "open" && t.name != "add"
                 all.push(obj().put("name", text(t.name)).put("description", text(t.says)).put("inputSchema", schema(t))
-                    .put("annotations", obj().put("readOnlyHint", flag(reads)).put("destructiveHint", flag(!reads)).put("openWorldHint", flag(false)).done()).done())
+                    .put("annotations", obj().put("readOnlyHint", flag(reads)).put("destructiveHint", flag(destructive)).put("openWorldHint", flag(false)).done()).done())
             }
             obj().put("tools", list(all)).done()
         }

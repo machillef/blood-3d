@@ -11,13 +11,23 @@ pub extern service Window {
 /// The usage log gets one line, with the time to the first picture.
 pub fn view(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Card, Window } {
     let (began, log) = (std.sys.Clock.now(), b3d.Log.here())
-    if args.len() < 2 { log.note("cli", "view", began, "bad_argument"); return b3d.sorry("bad_argument", "view needs a scene", b3d.KEYS) }
+    let given = try {
+        let t = b3d.door("view")?
+        let a = b3d.read_args(t, args)?
+        b3d.fits(a, t, "")?
+        a
+    } catch { b3d.Fault { code, says, hint } => { log.note("cli", "view", began, code); return b3d.sorry(code, says, hint) } }
+    let path = b3d.word(given, "scene")
     // A number after --frames closes the window by itself, for tests.
-    let frames = if args.len() == 4 && args[2] == "--frames" { std.num.parse_u64(args[3]) ?? 0 } else { 0 }
-    if Window.open("blood-3d ${args[1]}", 1280, 720) == 0 { log.note("cli", "view", began, "no_display"); return b3d.sorry("no_display", "there is no X11 display for a window", "Use render or watch instead.") }
+    let frames: u64 = if b3d.at(given, "frames").is_null() { 0 } else {
+        let .Some(n) = b3d.at(given, "frames").as_u64() else { log.note("cli", "view", began, "bad_argument"); return b3d.sorry("bad_argument", "view: \"frames\" must be a whole number from 1 to 100000000", "") }
+        if n == 0 || n > 100000000 { log.note("cli", "view", began, "bad_argument"); return b3d.sorry("bad_argument", "view: \"frames\" must be a whole number from 1 to 100000000", "") }
+        n
+    }
+    if Window.open("blood-3d $path", 1280, 720) == 0 { log.note("cli", "view", began, "no_display"); return b3d.sorry("no_display", "there is no X11 display for a window", "Use render or watch instead.") }
     provide { Wgpu(1) } {
         let shown: u64 = 0
-        try { live(args[1], frames, log, began, mut shown)?; 0 } catch { b3d.Fault { code, says, hint } => { if shown == 0 { log.note("cli", "view", began, code) }; b3d.sorry(code, says, hint) } }
+        try { live(path, frames, log, began, mut shown)?; 0 } catch { b3d.Fault { code, says, hint } => { if shown == 0 { log.note("cli", "view", began, code) }; b3d.sorry(code, says, hint) } }
     }
 }
 
@@ -63,6 +73,7 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
         let ticks = debt / 16666667
         debt -= ticks * 16666667
         if playing && ticks > 0 { b3d.advance(mut scene, s.lib, cast, ticks) }
+        if input[6] < 1.0 || input[7] < 1.0 { std.sys.Clock.sleep(std.time.Duration { ns: 16000000 }); continue }
         let posed = b3d.pose(scene, s.lib, cast)
         let all = b3d.boxes(posed, s.lib)
         if key == 'f' && b3d.some(b3d.around(scene, posed, all, .None)) { camera = b3d.fitted(b3d.corners(scene, posed, s.lib, .None), 30.0, 20.0, camera, input[6] / input[7]) }

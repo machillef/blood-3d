@@ -44,6 +44,12 @@ test "words on the command line become the same arguments" {
     provide { std.sys.MemFs, std.sys.Stdio.Null } {
         let got = read_args(tool("add")?, ["add", "s.json", "--id", "post", "--position", "1,-2,0.5", "--scale", "2", "--hidden", "--shape", "{\"kind\":\"box\"}", "--allow", "overlap, floating"])?
         assert got.encode() == "{\"scene\":\"s.json\",\"id\":\"post\",\"position\":[1,-2,0.5],\"scale\":2,\"hidden\":true,\"shape\":{\"kind\":\"box\"},\"allow\":[\"overlap\",\"floating\"]}"
+        // Duplicate flags and positional args on commands without a scene are refused.
+        assert (try read_args(tool("add")?, ["add", "s.json", "--id", "a", "--id", "b"])).ok().is_none()
+        assert (try read_args(tool("add")?, ["add", "s.json", "--scene", "b.json", "--id", "a"])).ok().is_none()
+        assert (try read_args(tool("guide")?, ["guide", "extra"])).ok().is_none()
+        assert !wants_help(["add", "s.json", "--id", "--help"]) && wants_help(["add", "--help"])
+        assert !wants_help(["view", "--scene", "--help"]) && wants_help(["view", "--help"])
     }
 }
 
@@ -104,7 +110,17 @@ test "the tool table is sound" {
         }
         assert respond(mut s, js("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")).is_none()
         assert at(respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}")) ?? .Null, "error").is_object()
-        assert at(respond(mut s, .Null) ?? .Null, "error").is_object()
+        assert at(at(respond(mut s, .Null) ?? .Null, "error"), "code").as_i64() == .Some(-32600)
+        // Explicit null id is a request, unknown protocol falls back, and audit is read-only.
+        let ping_null = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")) ?? .Null
+        assert ping_null.get_view("id").is_some() && at(ping_null, "result").is_object()
+        let init = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"9999-01-01\"}}")) ?? .Null
+        assert word(at(init, "result"), "protocolVersion") == "2025-06-18"
+        let audit_ok = for i in 0..listed.len() {
+            let item = listed.at(i) ?? .Null
+            if word(item, "name") == "audit" { break at(at(item, "annotations"), "readOnlyHint").as_bool() == .Some(true) && at(at(item, "annotations"), "destructiveHint").as_bool() == .Some(false) }
+        } else { false }
+        assert audit_ok
     }
 }
 
@@ -116,6 +132,7 @@ test "falling bodies are never shown at the wrong moment" {
         let _ = run(mut s, "step", js("{\"scene\":\"/s.json\",\"ticks\":30}"))?
         // Without a body every tick can be drawn, as far as the missing card.
         for t in [0u64, 30, 200000] { assert code(mut s, "render", "{\"scene\":\"/s.json\",\"tick\":$t}") == "no_gpu" }
+        for bad_tick in ["-1", "1.5"] { assert code(mut s, "render", "{\"scene\":\"/s.json\",\"tick\":$bad_tick}") == "bad_argument" }
         let _ = run(mut s, "update", js("{\"scene\":\"/s.json\",\"id\":\"ball\",\"body\":{\"velocity\":[1,0,0]}}"))?
         for (t, want) in [(0u64, "bad_argument"), (29, "bad_argument"), (30, "no_gpu"), (100030, "no_gpu"), (100031, "bad_argument")] { assert code(mut s, "render", "{\"scene\":\"/s.json\",\"tick\":$t}") == want }
     }
