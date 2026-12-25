@@ -43,12 +43,14 @@ pub struct Sent {
     woven: str, roots: Vec<u32>, layers: Vec<u32>
     /// What the shadow cube of each lamp on the card was drawn from, 0 when that is not known.
     lit: Vec<u64>
+    seen: Seen
 }
-pub fn Sent.new() -> Sent { Sent { key: "", first: [], slots: [], starts: [], images: [], least: [], woven: "", roots: [], layers: [], lit: [] } }
+pub fn Sent.new() -> Sent { Sent { key: "", first: [], slots: [], starts: [], images: [], least: [], woven: "", roots: [], layers: [], lit: [], seen: Seen {} } }
 
 /// Sends the models the scene uses. `first` has one entry for each part of each used model.
-priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed) needs { Gpu } fails { Fault } {
-    let used: Vec<bool> = [false for _ in lib.models]
+/// `every` sends the ones that are out of sight too, so that nothing stops when they come into play.
+priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs { Gpu } fails { Fault } {
+    let used: Vec<bool> = [every for _ in lib.models]
     for d in posed.draws { used[d.model] = true }
     let key = "${lib.loads}"
     for i in 0..used.len() { if used[i] { key.push(" $i") } }
@@ -156,8 +158,8 @@ pub struct Packed {
 }
 
 /// Uploads scene geometry/textures through `Gpu` and packs a single live frame without raytracing.
-pub fn pack_live(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
-    sent.upload(lib, posed)?
+pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
+    sent.upload(lib, posed, true)?
     let parts: Vec<f32> = []
     let draws: Vec<u32> = []
     for n in 0..posed.draws.len() {
@@ -186,7 +188,7 @@ pub fn pack_live(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sen
     }
     let joints: Vec<f32> = []
     for j in posed.joints { put_rows(mut joints, j) }
-    let whole = around(s, posed, all, .None)
+    let whole = sent.seen.around(posed, lib)
     let live = Shot { passes: 1, quick: true, ..shot }
     Packed { w: live.w, h: live.h, lamps: s.lamps.len().to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: globals(s, posed, whole, live, 0, 1.0) }
 }
@@ -194,7 +196,7 @@ pub fn pack_live(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sen
 /// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
 pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
     let card = Gpu.open(SHADER)?
-    sent.upload(lib, posed)?
+    sent.upload(lib, posed, false)?
     let smooth: Vec<bool> = if shot.quick { [] } else { mirrors(s, lib, posed, sent) }
     let roots: Vec<f32> = []
     let tree: Vec<u32> = []

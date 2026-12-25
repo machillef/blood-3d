@@ -190,13 +190,66 @@ pub fn heading(d: Draw, p: Part, joints: [math.Transform], i: u64) -> math.Vec4 
     t.transform_vector3(a.truncate()).normalize_or_zero().extend(if t.matrix3().determinant() < 0.0 { -a.w } else { a.w })
 }
 /// The exact box around every drawn part, in the order of `draws`.
-pub fn boxes(posed: Posed, lib: Library) -> Vec<math.Aabb> {
-    let out: Vec<math.Aabb> = []
-    for d in posed.draws {
-        let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
-        let b = nothing()
-        for i in 0..p.count() { let at = spot(d, p, posed.joints, i); b = math.Aabb.new(b.min.min(at), b.max.max(at)) }
-        out.push(b)
+pub fn boxes(posed: Posed, lib: Library) -> Vec<math.Aabb> { [box_of(d, posed, lib) for d in posed.draws] }
+priv fn box_of(d: Draw, posed: Posed, lib: Library) -> math.Aabb {
+    let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
+    let b = nothing()
+    for i in 0..p.count() { let at = spot(d, p, posed.joints, i); b = math.Aabb.new(b.min.min(at), b.max.max(at)) }
+    b
+}
+/// The box around a whole scene in motion, the same as `around` finds, without going through every vertex in every frame.
+pub struct Seen {
+    loads: u64 = 0, draws: Vec<Draw> = [], boxes: Vec<math.Aabb> = []
+    /// The box of each part of each mesh of each model, where the model stands.
+    own: Vec<Vec<Vec<math.Aabb>>> = []
+}
+pub fn Seen.around(mut e: Seen, posed: Posed, lib: Library) -> math.Aabb {
+    if e.loads != lib.loads || e.own.len() != lib.models.len() {
+        e.loads = lib.loads
+        e.draws = []
+        e.own = [[[own_box(p) for p in mesh.parts] for mesh in m.meshes] for m in lib.models]
+    }
+    let whole = nothing()
+    let moved: Vec<u64> = []
+    let boxes: Vec<math.Aabb> = []
+    for n in 0..posed.draws.len() {
+        let d = posed.draws[n]
+        let same = n < e.draws.len() && d.joints.is_none() && e.draws[n].joints.is_none() && e.draws[n].model == d.model && e.draws[n].mesh == d.mesh && e.draws[n].part == d.part && e.draws[n].world == d.world
+        boxes.push(if same { e.boxes[n] } else { nothing() })
+        if some(boxes[n]) { whole = join(whole, boxes[n]) } else { moved.push(n) }
+    }
+    // Most things that move stay well inside the rest, and then a rough box is proof enough.
+    for n in moved {
+        let d = posed.draws[n]
+        let own = e.own[d.model][d.mesh][d.part]
+        if !some(own) { continue }
+        let rough = nothing()
+        if d.joints is .Some(base) {
+            // The skin of this draw lies between its start and the start of the next one.
+            let end = posed.joints.len()
+            for o in posed.draws { if o.joints is .Some(b) && b > base { end = std.num.min(end, b) } }
+            for k in base..end { rough = join(rough, carried(own, posed.joints[k])) }
+            rough = join(rough, carried(own, d.world))
+        } else { rough = carried(own, d.world) }
+        if some(whole) && whole.min.min(rough.min) == whole.min && whole.max.max(rough.max) == whole.max { continue }
+        boxes[n] = box_of(d, posed, lib)
+        if some(boxes[n]) { whole = join(whole, boxes[n]) }
+    }
+    e.draws = posed.draws.clone()
+    e.boxes = boxes
+    whole
+}
+priv fn own_box(p: Part) -> math.Aabb {
+    let b = nothing()
+    for i in 0..p.count() { let at = p.point(i); b = math.Aabb.new(b.min.min(at), b.max.max(at)) }
+    b
+}
+/// The box around a box that was moved.
+priv fn carried(b: math.Aabb, t: math.Transform) -> math.Aabb {
+    let out = nothing()
+    for k in 0u32..8 {
+        let at = t.transform_point3(math.Vec3.new(if k & 1 == 0 { b.min.x } else { b.max.x }, if k & 2 == 0 { b.min.y } else { b.max.y }, if k & 4 == 0 { b.min.z } else { b.max.z }))
+        out = math.Aabb.new(out.min.min(at), out.max.max(at))
     }
     out
 }
