@@ -112,18 +112,29 @@ pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
         if s.nodes[i].body is .Some(b) { d.vec(b.velocity) }
         let .Some(k) = cast.models[i] else { continue }
         let m = lib.models[k]
-        let clip: Option<u64> = .None
-        let time: f32 = 0.0
-        if s.nodes[i].shape is .Model { clip: name, speed, .. } && name != "" {
-            clip = for c in 0..m.clips.len() { if m.clips[c].name == name { break .Some(c) } } else { .None }
-            if clip is .Some(c) && m.clips[c].length > 0.0 {
-                let long = m.clips[c].length.to_f64()
-                let t = (s.tick.to_f64() / TICKS * speed.to_f64()) % long
-                time = (if t < 0.0 { t + long } else { t }).to_f32()
+        let (clip, time): (Option<u64>, f32) = (.None, 0.0)
+        let (clip_b, time_b, blend): (Option<u64>, f32, f32) = (.None, 0.0, 0.0)
+        if s.nodes[i].shape is .Model { clip: name, speed, blend_clip, blend: w, .. } {
+            if name != "" {
+                clip = for c in 0..m.clips.len() { if m.clips[c].name == name { break .Some(c) } } else { .None }
+                if clip is .Some(c) && m.clips[c].length > 0.0 {
+                    let long = m.clips[c].length.to_f64()
+                    let t = (s.tick.to_f64() / TICKS * speed.to_f64()) % long
+                    time = (if t < 0.0 { t + long } else { t }).to_f32()
+                }
+            }
+            if blend_clip != "" && w > 0.0 {
+                clip_b = for c in 0..m.clips.len() { if m.clips[c].name == blend_clip { break .Some(c) } } else { .None }
+                if clip_b is .Some(c) && m.clips[c].length > 0.0 {
+                    let long = m.clips[c].length.to_f64()
+                    let t = (s.tick.to_f64() / TICKS * speed.to_f64()) % long
+                    time_b = (if t < 0.0 { t + long } else { t }).to_f32()
+                }
+                blend = w
             }
         }
-        let bones = m.pose(clip, time)
-        if clip.is_some() { for b in bones { d.place(b) } }
+        let bones = if clip_b.is_some() && blend > 0.0 { m.pose_blend(clip, time, clip_b, time_b, blend) } else { m.pose(clip, time) }
+        if clip.is_some() || (clip_b.is_some() && blend > 0.0) { for b in bones { d.place(b) } }
         if !shown[i] { continue }
         for b in 0..bones.len() {
             let .Some(mesh) = m.bones[b].mesh else { continue }

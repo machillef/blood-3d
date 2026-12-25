@@ -1,6 +1,6 @@
 # blood-3d
 
-A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 18 commands edit, check and draw it from the **command line** and over **MCP**, without a window.
+A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 20 commands edit, check, audit, export and draw it from the **command line** and over **MCP**, without a window.
 
 > Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
 
@@ -17,7 +17,7 @@ Every surface has normal, roughness-metallic and occlusion maps, painted by the 
 
 ## Build
 
-Linux with a Vulkan driver, Blood 0.0.22, clang, the X11 development files, `curl` and `unzip`.
+Linux with a Vulkan driver, Blood 0.0.23, clang, the X11 development files, `curl` and `unzip`.
 
 ```bash
 tools/build.sh          # build/blood-3d and build/lamplighter, with libwgpu_native.so beside them
@@ -53,22 +53,32 @@ As an MCP server, for any client that takes this form:
 - **One core.** Both doors read the same command table and call the same function. The tests make the same edits through both and compare the scene files and pictures byte for byte.
 - **Edits are all or nothing.** `edit` takes a list of changes. Every change answers with the problems it caused and the ones it fixed.
 - **`validate`** finds broken numbers, missing or damaged GLB files, things that float, sink or run into each other, and a camera that sees nothing.
-- **`step`** moves animation and simple motion by ticks of 1/60 second. The same scene and ticks give the same hash.
-- **`inspect`** also reads a GLB file, and lists what in it will not be drawn.
+- **`step`** moves animation, skeletal clip blending (`blend_clip` / `blend`) and simple motion by ticks of 1/60 second. The same scene and ticks give the same hash.
+- **`filmstrip`** renders an animation contact sheet across time or a named clip for either a scene JSON or a standalone `.glb`, fitting one consistent camera across all sampled poses.
+- **`audit`** runs game-engine asset and rig QA checks (`--preset general|unreal|web`) for triangle/part/texture/bone budgets, NPOT textures, pivots, scale, duplicate bones, zero skin weights, non-uniform bone scale, and clip health.
+- **`inspect`** also reads a GLB file, reporting skins, pivot offset, clip track/bone counts, and what in it will not be drawn.
 - **`usage`** sums up the local usage log, described below.
 
 [`docs/SKILL.md`](docs/SKILL.md) is a skill for agents. Copy it to `.claude/skills/blood-3d/SKILL.md` in a project that uses the program, or to where your agent looks for skills.
 
-## Blender
+## Blender, Unreal Engine 5 & Three.js Handoff
 
 ```bash
 blender -b robot.blend -P tools/blender_export.py -- robot.glb   # export once
 blender robot.blend -P tools/blender_export.py                   # export after every save
 blood-3d watch room.json --passes 16                             # draw again after every change
 blood-3d view room.json                                          # look around in a window (X11)
+blood-3d audit robot.glb --preset unreal                         # rig & asset QA before import
+blood-3d filmstrip robot.glb --clip Walk --frames 8              # contact sheet across an animation clip
+blood-3d export scene.json --out scene.glb --preset unreal       # full glTF 2.0 + .manifest.json handoff
 ```
 
-`view` and `watch` reload when the scene or one of its GLB files changes. `blood-3d export` writes a posed scene back out as one GLB.
+`view` and `watch` reload when the scene or one of its GLB files changes. `blood-3d export` writes a scene back out as one glTF 2.0 GLB with `cameras` and `KHR_lights_punctual` (sun + point lamps). Pass `--rig` to keep live skeletons, skins, model animation clips, and node `Motion` tracks instead of baking one static pose, or `--preset unreal` / `--preset three` to enable `--rig` and emit a sibling `.manifest.json` (hierarchy, markers, collider AABBs, lights, environment, camera, and clips) for direct UE5 Interchange or Three.js import.
+
+<details><summary>Animation contact sheet (<code>blood-3d filmstrip games/sunstone/scene.json --frames 8</code>)</summary>
+
+![Sunstone Citadel filmstrip](docs/renders/sunstone-filmstrip.png)
+</details>
 
 Both showcases are made this way. For the observatory, [`model.py`](examples/observatory/model.py) builds every model in Blender, and [`scene.changes.json`](examples/observatory/scene.changes.json) places them. The [yard](examples/yard) has the same two files.
 
@@ -119,7 +129,7 @@ tools/build-web.sh arcane_web games/arcane/scene.json arcane "Arcane Courtyard"
 
 - **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. The native window does not show the HUD yet.
 - **`Stage.spawn`** puts one more of a node in the scene while the game runs.
-- Not there yet: clip blending, moving obstacles, and ray-traced reflections in the WebGL2 backend.
+- Not there yet: moving obstacles and ray-traced reflections in the WebGL2 backend.
 - `blood-3d pace SCENE` measures how fast a scene plays. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
 
 ## Usage log

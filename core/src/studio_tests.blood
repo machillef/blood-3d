@@ -1,0 +1,330 @@
+/// Unit tests for Pillar 1 (full-scene glTF/GLB export with cameras, lights, live rigs & engine manifest)
+/// and Pillar 2 (clip blending, animation filmstrip contact sheets, and game-engine asset/rig QA audit).
+namespace b3d
+
+/// Extracts the JSON chunk of a GLB binary for direct glTF schema assertions.
+priv fn glb_json_chunk(bytes: [u8]) -> std.json.Value fails { Fault } {
+    if bytes.len() < 20 { fail bad("glb too short") }
+    let n = bytes[12].to_u64() | (bytes[13].to_u64() << 8) | (bytes[14].to_u64() << 16) | (bytes[15].to_u64() << 24)
+    let raw = std.text.from_utf8_lossy(bytes[20..20 + n])
+    try { std.json.Value.parse(raw)? } catch { _ => fail bad("invalid glb json chunk") }
+}
+
+/// A two-clip skinned strip: "Bend" rotates 90 deg at t=0.5, "Lift" translates +2m in Y at t=0.5.
+priv fn dual_clip_strip() -> Vec<u8> {
+    let k = Kit.new()
+    k.floats([-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, -0.5, 1.0, 0.0, 0.5, 1.0, 0.0, -0.5, 2.0, 0.0, 0.5, 2.0, 0.0], "VEC3", 3)
+    k.bytes([0, 0, 255, 0, 0, 128, 255, 128, 0, 255, 255, 255], "VEC2", 2, ",\"normalized\":true")
+    k.bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0], "VEC4", 4, "")
+    k.bytes([255, 0, 0, 0, 255, 0, 0, 0, 128, 127, 0, 0, 128, 127, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0], "VEC4", 4, ",\"normalized\":true")
+    k.bytes([0, 1, 2, 3, 4, 5], "SCALAR", 1, "")
+    k.floats([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0], "MAT4", 16)
+    k.floats([0.0, 1.0], "SCALAR", 1)
+    k.floats([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0], "VEC4", 4)
+    k.floats([0.0, 1.0, 0.0, 0.0, 3.0, 0.0], "VEC3", 3)
+    k.pack("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"rig\",\"children\":[1,3]},{\"name\":\"low\",\"children\":[2]},{\"name\":\"high\",\"translation\":[0,1,0]},{\"name\":\"strip\",\"mesh\":0,\"skin\":0}],
+        \"skins\":[{\"joints\":[1,2],\"inverseBindMatrices\":5}],
+        \"meshes\":[{\"name\":\"strip\",\"primitives\":[{\"mode\":5,\"indices\":4,\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1,\"JOINTS_0\":2,\"WEIGHTS_0\":3}}]}],
+        \"animations\":[
+          {\"name\":\"Bend\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":6,\"output\":7}]},
+          {\"name\":\"Lift\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":2,\"path\":\"translation\"}}],\"samplers\":[{\"input\":6,\"output\":8}]}
+        ]")
+}
+
+/// Minimal GPU layer that succeeds without drawing so filmstrip/render logic can be tested in MemFs.
+layer StubGpu: Gpu {
+    fn open(shader: str) -> str fails { Fault } { let _ = shader; "stub" }
+    fn geometry(verts: [u32], index: [u32]) fails { Fault } { let _ = (verts.len(), index.len()) }
+    fn forget() fails { Fault } {}
+    fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault } { let _ = (slot, data, w, h, levels, pixels.len()) }
+    fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault } { let _ = (words.len(), size, pixels.len()) }
+    fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault } { let _ = (w, h, lamps, floor, parts.len(), joints.len(), draws.len(), tree.len()) }
+    fn shade(rays: u32, globals: [f32], casts: [u32]) fails { Fault } { let _ = (rays, globals.len(), casts.len()) }
+    fn finish(bloom: u32, mut pixels: [u8]) fails { Fault } { let _ = (bloom, pixels.len()) }
+}
+
+test "clip blending crossfades bone transforms smoothly and validates clip names" {
+    let m = read_glb(dual_clip_strip())?
+    assert m.clips.len() == 2
+    let high = for i in 0..m.bones.len() { if m.bones[i].name == "high" { break i } } else { 0 }
+    let a = m.pose_blend(.Some(0), 0.5, .Some(1), 0.5, 0.0)[high]
+    let mid = m.pose_blend(.Some(0), 0.5, .Some(1), 0.5, 0.5)[high]
+    let b = m.pose_blend(.Some(0), 0.5, .Some(1), 0.5, 1.0)[high]
+    // At t=0.5, Lift puts high at y=2.0, Bend keeps it at y=1.0 -> halfway blend sits at y=1.5!
+    assert (a.translation.y - 1.0).abs() < 0.001
+    assert (b.translation.y - 2.0).abs() < 0.001
+    assert (mid.translation.y - 1.5).abs() < 0.001
+    // Rotation is halfway between 90 deg and 0 deg (~45 deg around Z).
+    let tip = mid.transform_point3(math.Vec3.new(0.0, 1.0, 0.0))
+    assert (tip.x - (-0.7071)).abs() < 0.02 && (tip.y - 2.2071).abs() < 0.02
+
+    // JSON round trip and scene validator check blend_clip too.
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        std.sys.Fs.write("/dual.glb", dual_clip_strip())?
+        let s = Session.new()
+        let _ = run(mut s, "open", js("{\"scene\":\"/s.json\",\"new\":true}"))?
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"hero\",\"shape\":{\"kind\":\"model\",\"file\":\"dual.glb\",\"clip\":\"Bend\",\"blend_clip\":\"Lift\",\"blend\":0.5}}"))?
+        let loaded = load("/s.json")?
+        assert loaded.nodes[0].shape is .Model { blend_clip, blend, .. } && blend_clip == "Lift" && (blend - 0.5).abs() < 0.001
+        let ok = run(mut s, "validate", js("{\"scene\":\"/s.json\"}"))?.data
+        assert at(ok, "errors").as_u64() == .Some(0)
+        // A typo in blend_clip produces no_clip error.
+        let _ = run(mut s, "update", js("{\"scene\":\"/s.json\",\"id\":\"hero\",\"shape\":{\"kind\":\"model\",\"file\":\"dual.glb\",\"clip\":\"Bend\",\"blend_clip\":\"Missing\",\"blend\":0.5}}"))?
+        let bad_val = run(mut s, "validate", js("{\"scene\":\"/s.json\"}"))?.data
+        assert bad_val.encode().contains("no_clip")
+    }
+}
+
+test "export with preset unreal preserves live rigs, animations, camera, KHR_lights_punctual and writes manifest" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        std.sys.Fs.write("/strip.glb", bending_strip())?
+        let s = Session.new()
+        let _ = run(mut s, "open", js("{\"scene\":\"/s.json\",\"new\":true,\"name\":\"citadel\"}"))?
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"spawn\",\"position\":[1,0,2]}"))?
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"hero\",\"shape\":{\"kind\":\"model\",\"file\":\"strip.glb\",\"clip\":\"Bend\"}}"))?
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"orb\",\"position\":[2,1,0],\"shape\":{\"kind\":\"sphere\",\"radius\":0.25},\"motion\":[{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":90}]}"))?
+        let _ = run(mut s, "light", js("{\"scene\":\"/s.json\",\"id\":\"torch\",\"position\":[0,2,0],\"color\":\"#ffaa44\",\"intensity\":12,\"range\":8}"))?
+        let reply = run(mut s, "export", js("{\"scene\":\"/s.json\",\"out\":\"/out/scene.glb\",\"preset\":\"unreal\"}"))?.data
+        assert word(reply, "file") == "/out/scene.glb"
+        assert word(reply, "manifest") == "/out/scene.manifest.json"
+        assert at(reply, "rig").as_bool() == .Some(true)
+
+        // Inspect raw glTF JSON chunk: camera, KHR_lights_punctual, live skins & animations must all be present!
+        let bytes = std.sys.Fs.read("/out/scene.glb")?
+        let gltf = glb_json_chunk(bytes)?
+        assert at(gltf, "cameras").len() == 1
+        assert at(at(at(gltf, "extensions"), "KHR_lights_punctual"), "lights").len() == 2
+        assert at(gltf, "skins").len() == 1
+        assert at(gltf, "animations").len() == 2 // "Bend" + "motion:orb"
+
+        // Re-reading the exported GLB with read_glb preserves the live skin and both animation clips!
+        let re = read_glb(bytes)?
+        assert re.skins.len() == 1 && re.clips.len() == 2
+        assert re.warnings.len() == 0
+
+        // Manifest contains Unreal note, lights, camera, marker node, and collider AABB.
+        let mf = js(std.sys.Fs.read_text("/out/scene.manifest.json")?)
+        assert at(mf, "blood3d_manifest").as_u64() == .Some(1)
+        assert word(mf, "preset") == "unreal"
+        assert at(mf, "nodes").len() == 3
+        assert mf.encode().contains("\"kind\":\"marker\"")
+        assert mf.encode().contains("collider_aabb")
+    }
+}
+
+test "filmstrip renders animation contact sheets from both standalone GLB and scene JSON" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StubGpu } {
+        std.sys.Fs.write("/strip.glb", bending_strip())?
+        let s = Session.new()
+        // Standalone GLB filmstrip
+        let glb_res = run(mut s, "filmstrip", js("{\"scene\":\"/strip.glb\",\"out\":\"/strip.png\",\"frames\":4,\"columns\":2,\"width\":32,\"height\":24,\"passes\":1}"))?.data
+        assert at(glb_res, "frames").as_u64() == .Some(4)
+        assert at(glb_res, "width").as_u64() == .Some(66) && at(glb_res, "height").as_u64() == .Some(50)
+        assert word(glb_res, "clip") == "Bend"
+        let hashes = at(glb_res, "hashes")
+        assert hashes.len() == 4
+        // Distinct animation poses across frames must yield distinct hashes!
+        assert (hashes.at(0) ?? .Null).encode() != (hashes.at(2) ?? .Null).encode()
+        assert std.sys.Fs.exists("/strip.png")?
+
+        // Scene JSON filmstrip with procedural motion + MCP parity
+        let _ = run(mut s, "open", js("{\"scene\":\"/s.json\",\"new\":true}"))?
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"wheel\",\"shape\":{\"kind\":\"torus\",\"radius\":0.5,\"tube\":0.1},\"motion\":[{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":180}]}"))?
+        let sc_res = run(mut s, "filmstrip", js("{\"scene\":\"/s.json\",\"out\":\"/wheel.png\",\"frames\":4,\"width\":32,\"height\":24,\"passes\":1}"))?.data
+        assert at(sc_res, "frames").as_u64() == .Some(4)
+        assert std.sys.Fs.exists("/wheel.png")?
+    }
+}
+
+test "audit checks game-engine asset and rig budgets, pivots, scales, NPOT textures and bone scales" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        std.sys.Fs.write("/strip.glb", bending_strip())?
+        let s = Session.new()
+        let ok = run(mut s, "audit", js("{\"scene\":\"/strip.glb\",\"preset\":\"unreal\"}"))?.data
+        assert at(ok, "pass").as_bool() == .Some(true) && at(ok, "errors").as_u64() == .Some(0)
+        let insp = run(mut s, "inspect", js("{\"scene\":\"/strip.glb\"}"))?.data
+        assert at(insp, "skins").len() == 1
+        assert at(at(insp, "clips").at(0) ?? .Null, "tracks").as_u64() == .Some(1)
+
+        // Build a problematic GLB: tiny scale (2 cm), floating above y=0, non-uniform bone scale, duplicate bone name, NPOT 3x3 texture!
+        let k = Kit.new()
+        k.floats([0.0, 0.5, 0.0, 0.02, 0.5, 0.0, 0.0, 0.52, 0.0], "VEC3", 3)
+        k.bytes([0, 1, 2], "SCALAR", 1, "")
+        k.bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "VEC4", 4, "")
+        k.bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "VEC4", 4, ",\"normalized\":true")
+        k.floats([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], "MAT4", 16)
+        let npot_png = (try image.png_encode(image.Image { w: 3, h: 3, pixels: Vec.filled(36, 200u8) })).ok() ?? []
+        k.bytes(npot_png, "SCALAR", 1, "")
+        let bad_glb = k.pack("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"dup\",\"scale\":[1,2,1],\"children\":[1]},{\"name\":\"dup\",\"mesh\":0,\"skin\":0}],
+            \"skins\":[{\"joints\":[0],\"inverseBindMatrices\":4}],\"images\":[{\"bufferView\":5,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0}],
+            \"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],
+            \"meshes\":[{\"name\":\"bad\",\"primitives\":[{\"material\":0,\"indices\":1,\"attributes\":{\"POSITION\":0,\"JOINTS_0\":2,\"WEIGHTS_0\":3}}]}]")
+        std.sys.Fs.write("/bad.glb", bad_glb)?
+
+        let unreal_rep = run(mut s, "audit", js("{\"scene\":\"/bad.glb\",\"preset\":\"unreal\"}"))?.data.encode()
+        assert unreal_rep.contains("tiny_scale")
+        assert unreal_rep.contains("pivot_ground")
+        assert unreal_rep.contains("duplicate_bone")
+        assert unreal_rep.contains("bone_scale")
+        assert unreal_rep.contains("zero_skin_weight")
+
+        let web_rep = run(mut s, "audit", js("{\"scene\":\"/bad.glb\",\"preset\":\"web\"}"))?.data.encode()
+        assert web_rep.contains("tex_npot")
+    }
+}
+
+test "export fixes: hidden ancestors stay excluded, combined motions share LCM cycle, weights sum to 1, manifest matches GLB clip names, camera zfar covers distant scenes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        // Skinned GLB with [0.5, 0.5, 0, 0] weights that previously rounded to [128, 128, 0, 0] (sum 256/255).
+        let k = Kit.new()
+        k.floats([-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0, 0.0], "VEC3", 3)
+        k.bytes([0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0], "VEC4", 4, "")
+        k.floats([0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0, 0.5, 0.5, 0.0, 0.0], "VEC4", 4)
+        k.bytes([0, 1, 2], "SCALAR", 1, "")
+        k.floats([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], "MAT4", 16)
+        k.floats([0.0, 1.0], "SCALAR", 1)
+        k.floats([0.0, 0.0, 0.0, 1.0, 0.0, 0.7071, 0.0, 0.7071], "VEC4", 4)
+        let half_glb = k.pack("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"root\",\"children\":[1,2]},{\"name\":\"j1\"},{\"name\":\"m\",\"mesh\":0,\"skin\":0}],
+            \"skins\":[{\"joints\":[0,1],\"inverseBindMatrices\":4}],
+            \"meshes\":[{\"name\":\"tri\",\"primitives\":[{\"indices\":3,\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}],
+            \"animations\":[{\"name\":\"Wave\",\"channels\":[{\"sampler\":0,\"target\":{\"node\":1,\"path\":\"rotation\"}}],\"samplers\":[{\"input\":5,\"output\":6}]}]")
+        std.sys.Fs.write("/half.glb", half_glb)?
+
+        let s = Session.new()
+        let _ = run(mut s, "open", js("{\"scene\":\"/s.json\",\"new\":true}"))?
+        // Hidden parent group with a non-hidden rigged child inside: child must NOT be exported!
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"secret\",\"hidden\":true}"))?
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"hidden_rig\",\"parent\":\"secret\",\"shape\":{\"kind\":\"model\",\"file\":\"half.glb\"}}"))?
+        // Two visible live rigs so exported clips get prefixed "a:Wave" and "b:Wave"
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"a\",\"shape\":{\"kind\":\"model\",\"file\":\"half.glb\"}}"))?
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"b\",\"position\":[1500,0,0],\"shape\":{\"kind\":\"model\",\"file\":\"half.glb\"}}"))?
+        // Combined motion: 90 deg/s spin (4s) + 2s bob -> shared cycle must be 4.0s, not 2.0s!
+        let _ = run(mut s, "add", js("{\"scene\":\"/s.json\",\"id\":\"spinner\",\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]},\"motion\":[{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":90},{\"kind\":\"bob\",\"axis\":[0,1,0],\"amount\":0.5,\"period\":2}]}"))?
+        let _ = run(mut s, "camera", js("{\"scene\":\"/s.json\",\"eye\":[0,5,-2000],\"target\":[1500,0,0]}"))?
+
+        let _ = run(mut s, "export", js("{\"scene\":\"/s.json\",\"out\":\"/out.glb\",\"preset\":\"unreal\"}"))?
+        let bytes = std.sys.Fs.read("/out.glb")?
+        let gltf = glb_json_chunk(bytes)?
+        // Only 2 live skins (a and b), NOT hidden_rig!
+        assert at(gltf, "skins").len() == 2
+        // Camera zfar must exceed 2000m (not hardcoded 1000)!
+        let zfar = at(at(at(gltf, "cameras").at(0) ?? .Null, "perspective"), "zfar").as_f64() ?? 0.0
+        assert zfar > 2000.0
+        // WEIGHTS_0 exported as normalized float VEC4 (componentType 5126) with exact 1.0 sums
+        let found_f32_weights = false
+        let mlist = at(gltf, "meshes")
+        for mi in 0..mlist.len() {
+            let wv = at(at(at(mlist.at(mi) ?? .Null, "primitives").at(0) ?? .Null, "attributes"), "WEIGHTS_0")
+            if wv.as_u64() is .Some(w_idx) {
+                assert at(at(gltf, "accessors").at(w_idx) ?? .Null, "componentType").as_u64() == .Some(5126)
+                found_f32_weights = true
+            }
+        }
+        assert found_f32_weights
+        let re = read_glb(bytes)?
+        assert re.skins.len() == 2
+        assert re.clips.len() == 3 // a:Wave, b:Wave, motion:spinner
+        // Combined spin (4s) + bob (2s) clip length must be 4.0s
+        let spin_len = for c in re.clips { if c.name == "motion:spinner" { break c.length } } else { 0.0 }
+        assert (spin_len - 4.0).abs() < 0.01
+        // Manifest animations list matches exact GLB clip names!
+        let mf = js(std.sys.Fs.read_text("/out.manifest.json")?)
+        let anims_s = at(mf, "animations").encode()
+        assert anims_s.contains("\"a:Wave\"") && anims_s.contains("\"b:Wave\"") && anims_s.contains("\"motion:spinner\"")
+        assert !anims_s.contains("hidden_rig")
+    }
+}
+
+test "audit fixes: skinned bounds, static props ignored by rig scale, matrix joints checked, 256 joints supported" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        // 1. Skinned mesh whose mesh node is translated +10m in Y, while skin joint + IBM keep visible vertices on y=0.
+        //    Plus a sibling static prop with non-uniform scale [1, 3, 1] (must NOT trigger bone_scale!).
+        let k = Kit.new()
+        k.floats([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 1.0, 0.0], "VEC3", 3)
+        k.bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "VEC4", 4, "")
+        k.floats([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], "VEC4", 4)
+        k.bytes([0, 1, 2], "SCALAR", 1, "")
+        k.floats([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], "MAT4", 16)
+        let skinned_ok = k.pack("\"scene\":0,\"scenes\":[{\"nodes\":[0,1,2]}],
+            \"nodes\":[{\"name\":\"joint0\"},{\"name\":\"skinned_mesh\",\"translation\":[0,10,0],\"mesh\":0,\"skin\":0},{\"name\":\"static_prop\",\"scale\":[1,3,1],\"mesh\":0}],
+            \"skins\":[{\"joints\":[0],\"inverseBindMatrices\":4}],
+            \"meshes\":[{\"name\":\"m\",\"primitives\":[{\"indices\":3,\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}]")
+        std.sys.Fs.write("/skinned_ok.glb", skinned_ok)?
+        let s = Session.new()
+        let rep = run(mut s, "audit", js("{\"scene\":\"/skinned_ok.glb\",\"preset\":\"unreal\"}"))?.data
+        assert at(rep, "pass").as_bool() == .Some(true)
+        assert !rep.encode().contains("bone_scale")
+        assert !rep.encode().contains("pivot_ground")
+
+        // 2. Joint stored with a fixed 4x4 matrix diag(1, 2, 1, 1) MUST trigger bone_scale error in unreal!
+        let k2 = Kit.new()
+        k2.floats([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.5, 1.0, 0.0], "VEC3", 3)
+        k2.bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], "VEC4", 4, "")
+        k2.floats([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], "VEC4", 4)
+        k2.bytes([0, 1, 2], "SCALAR", 1, "")
+        k2.floats([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], "MAT4", 16)
+        let mat_joint = k2.pack("\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],
+            \"nodes\":[{\"name\":\"stretched_joint\",\"matrix\":[1,0,0,0, 0,2,0,0, 0,0,1,0, 0,0,0,1]},{\"name\":\"m\",\"mesh\":0,\"skin\":0}],
+            \"skins\":[{\"joints\":[0],\"inverseBindMatrices\":4}],
+            \"meshes\":[{\"name\":\"m\",\"primitives\":[{\"indices\":3,\"attributes\":{\"POSITION\":0,\"JOINTS_0\":1,\"WEIGHTS_0\":2}}]}]")
+        std.sys.Fs.write("/mat_joint.glb", mat_joint)?
+        let mat_rep = run(mut s, "audit", js("{\"scene\":\"/mat_joint.glb\",\"preset\":\"unreal\"}"))?.data
+        assert at(mat_rep, "pass").as_bool() == .Some(false) && mat_rep.encode().contains("bone_scale")
+
+        // 3. A skin with exactly 256 joints is valid (8-bit indices 0..255) -> warning only, NOT hard error!
+        let m256 = read_glb(bending_strip())?
+        let j256: Vec<u64> = [0u64 for _ in 0u64..256]
+        let inv256: Vec<math.Transform> = [math.Transform.IDENTITY for _ in 0u64..256]
+        m256.skins[0] = Skin { joints: j256, inverse: inv256 }
+        let r256 = audit_glb("/r256.glb", m256, "unreal")?
+        assert at(r256, "pass").as_bool() == .Some(true) && at(r256, "errors").as_u64() == .Some(0)
+        assert r256.encode().contains("bone_budget")
+    }
+}
+
+test "filmstrip physics validation rejects pre-saved times and excessive step spans" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StubGpu } {
+        let s = Session.new()
+        let _ = run(mut s, "open", js("{\"scene\":\"/fall.json\",\"new\":true}"))?
+        let _ = run(mut s, "add", js("{\"scene\":\"/fall.json\",\"id\":\"ball\",\"position\":[0,5,0],\"shape\":{\"kind\":\"sphere\",\"radius\":0.3},\"body\":{\"gravity\":9.81,\"bounce\":0.5}}"))?
+        let _ = run(mut s, "step", js("{\"scene\":\"/fall.json\",\"ticks\":60}"))?
+        // Default from starts at saved tick (1.0s) and succeeds.
+        let ok = run(mut s, "filmstrip", js("{\"scene\":\"/fall.json\",\"frames\":4,\"width\":32,\"height\":24,\"passes\":1}"))?.data
+        assert (at(ok, "from").as_f64() ?? 0.0) >= 0.99
+        // Asking for from=0.0 before saved tick 60 must fail with bad_argument.
+        let before_err = try { let _ = run(mut s, "filmstrip", js("{\"scene\":\"/fall.json\",\"from\":0,\"to\":2,\"frames\":4,\"width\":32,\"height\":24,\"passes\":1}"))?; "" } catch { Fault { code, .. } => code }
+        assert before_err == "bad_argument"
+        // Asking for an excessive physics span (> 100000 ticks) must fail with bad_argument.
+        let huge_err = try { let _ = run(mut s, "filmstrip", js("{\"scene\":\"/fall.json\",\"from\":1,\"to\":5000,\"frames\":4,\"width\":32,\"height\":24,\"passes\":1}"))?; "" } catch { Fault { code, .. } => code }
+        assert huge_err == "bad_argument"
+    }
+}
+
+test "motion export prevents fast-spin aliasing, splits incommensurate channels cleanly, and rejects impossible same-channel loops" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        let s = Session.new()
+        let _ = run(mut s, "open", js("{\"scene\":\"/m.json\",\"new\":true}"))?
+        // 1. 60s bob + 1440 deg/s spin (0.25s/turn): must keep 16 samples per quarter-second turn (3840 steps), not alias to 240!
+        let _ = run(mut s, "add", js("{\"scene\":\"/m.json\",\"id\":\"fast\",\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]},\"motion\":[{\"kind\":\"bob\",\"axis\":[0,1,0],\"amount\":0.5,\"period\":60},{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":1440}]}"))?
+        // 2. Incommensurate spin (42 deg/s = 8.571s) + bob (2.6s) -> splits into independent :move and :turn tracks!
+        let _ = run(mut s, "add", js("{\"scene\":\"/m.json\",\"id\":\"crystal\",\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]},\"motion\":[{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":42},{\"kind\":\"bob\",\"axis\":[0,1,0],\"amount\":0.1,\"period\":2.6}]}"))?
+        let _ = run(mut s, "export", js("{\"scene\":\"/m.json\",\"out\":\"/m.glb\",\"preset\":\"unreal\"}"))?
+        let re = read_glb(std.sys.Fs.read("/m.glb")?)?
+        assert re.clips.len() == 3 // motion:fast, motion:crystal:move, motion:crystal:turn
+        let fast_keys: u64 = 0
+        for c in re.clips {
+            if c.name == "motion:fast" {
+                assert (c.length - 60.0).abs() < 0.01
+                for tr in c.tracks { if tr.channel == .Turn { fast_keys = tr.times.len() } }
+            }
+        }
+        assert fast_keys == 3841
+        let mf = js(std.sys.Fs.read_text("/m.manifest.json")?).encode()
+        assert mf.contains("\"motion:fast\"") && mf.contains("\"motion:crystal:move\"") && mf.contains("\"motion:crystal:turn\"")
+
+        // 3. Same-channel incommensurate spins that exceed 4096 keyframes fail cleanly with bad_motion.
+        let _ = run(mut s, "add", js("{\"scene\":\"/m.json\",\"id\":\"chaos\",\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]},\"motion\":[{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":42},{\"kind\":\"spin\",\"axis\":[1,0,0],\"amount\":113}]}"))?
+        let err = try { let _ = run(mut s, "export", js("{\"scene\":\"/m.json\",\"out\":\"/m2.glb\",\"preset\":\"unreal\"}"))?; "" } catch { Fault { code, .. } => code }
+        assert err == "bad_motion"
+    }
+}
