@@ -140,14 +140,15 @@ function startMusic() {
   source.start();
   tune = { id: wanted, source, gain };
 }
+// Before the game starts, so that the first press is heard. This kind of context needs no press.
 async function decodeBank() {
   if (!bank) return;
+  const reader = new OfflineAudioContext(1, 1, 48000);
   await Promise.all(Object.entries({ ...bank.manifest.sounds, ...bank.manifest.music }).map(async ([id, entry]) => {
-    const buffers = await Promise.all(entry.files.map((f) => actx.decodeAudioData(bank.files[f.file].buffer)));
+    const buffers = await Promise.all(entry.files.map((f) => reader.decodeAudioData(bank.files[f.file].buffer)));
     takes.set(id, { buffers, loop: entry.loop, last: -1, at: -1 });
   }));
   bank.files = null;
-  startMusic();
 }
 function unlockAudio() {
   if (!actx) {
@@ -157,7 +158,7 @@ function unlockAudio() {
     master = new GainNode(actx, { gain: audioMuted ? 0 : 1 });
     // Holds back the peaks when a lot happens at once.
     master.connect(new DynamicsCompressorNode(actx, { threshold: -6, knee: 4, ratio: 12, attack: 0.002, release: 0.15 })).connect(actx.destination);
-    decodeBank().catch((err) => console.error("sounds:", err));
+    startMusic();
     noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);
     const ch = noiseBuf.getChannelData(0);
     for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
@@ -342,7 +343,8 @@ const calls = {
     if (!bank?.manifest.sounds?.[id]) { console.error(`there is no sound "${id}"`); return; }
     const sound = takes.get(id);
     // Many at the same moment are one louder sound, not a crowd.
-    if (audioMuted || !sound || actx.state !== "running" || actx.currentTime - sound.at < 0.04) return;
+    // Right after the first press the context still wakes up, and plays what it was given then.
+    if (audioMuted || !sound || !actx || actx.currentTime - sound.at < 0.04) return;
     sound.at = actx.currentTime;
     let take = Math.floor(Math.random() * sound.buffers.length);
     if (take === sound.last) take = (take + 1) % sound.buffers.length;
@@ -440,6 +442,7 @@ async function loadBundle() {
 async function boot() {
   const bundle = await loadBundle();
   bank = bundle.sounds;
+  await decodeBank().catch((err) => console.error("sounds:", err));
   if (bundle.icons) document.documentElement.style.setProperty("--icons", `url("${bundle.icons}")`);
   $("#loading-fill").style.width = "35%";
   const mod = await WebAssembly.compile(bundle.wasmBytes);
