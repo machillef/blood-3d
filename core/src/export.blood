@@ -141,33 +141,68 @@ priv fn gcd_u64(a: u64, b: u64) -> u64 {
     x
 }
 
-/// Computes a shared loop cycle (seconds) and keyframe step count for a node's combined motions.
-priv fn motion_cycle(motions: [Motion]) -> (f32, u64) {
-    let (lcm_ms, min_p, max_p): (u64, f32, f32) = (0, 1.0e30, 0.0)
-    let overflowed = false
+priv struct MotionPlan { name: str, dur: f32, steps: u64, has_pos: bool, has_rot: bool }
+
+/// Computes an exact shared loop cycle (seconds) and keyframe step count (at least 16 samples per fastest cycle,
+/// capped at 4096 steps) for a group of motions, or `.None` if no exact cycle fits within the limit.
+priv fn motion_cycle_for(motions: [Motion]) -> Option<(f32, u64)> {
+    let (active, single_p, min_p): (u64, f32, f32) = (0, 0.0, 1.0e30)
     for m in motions {
         let p = if m.kind == .Spin { if m.amount.abs() > 1.0e-3 { 360.0 / m.amount.abs() } else { 0.0 } }
             else if m.period > 1.0e-3 { m.period } else { 0.0 }
         if p <= 0.0 { continue }
+        active += 1
+        single_p = p
         min_p = min_p.min(p)
-        max_p = max_p.max(p)
+    }
+    if active == 0 { return .Some((2.0, 16)) }
+    if active == 1 { return .Some((single_p, 16)) }
+    let max_dur_s = min_p.to_f64() * 256.0
+    let max_ms_f = (max_dur_s * 1000.0).ceil()
+    if max_ms_f < 1.0 { return .None }
+    let max_lcm_ms = std.num.min(if max_ms_f > 600000.0 { 600000u64 } else { max_ms_f.to_u64() }, 600000)
+    let lcm_ms: u64 = 0
+    for m in motions {
+        let p = if m.kind == .Spin { if m.amount.abs() > 1.0e-3 { 360.0 / m.amount.abs() } else { 0.0 } }
+            else if m.period > 1.0e-3 { m.period } else { 0.0 }
+        if p <= 0.0 { continue }
         let ms_f = (p.to_f64() * 1000.0).round()
-        if ms_f > 60000.0 {
-            overflowed = true
-            continue
-        }
-        let ms = std.num.max(ms_f.to_u64(), 1)
+        if ms_f < 1.0 || ms_f > max_lcm_ms.to_f64() { return .None }
+        let ms = ms_f.to_u64()
         if lcm_ms == 0 {
             lcm_ms = ms
-        } else if !overflowed {
+        } else {
             let g = gcd_u64(lcm_ms, ms)
-            if lcm_ms / g > 60000 / ms { overflowed = true } else { lcm_ms = (lcm_ms / g) * ms }
+            if lcm_ms / g > max_lcm_ms / ms { return .None }
+            lcm_ms = (lcm_ms / g) * ms
         }
     }
-    if lcm_ms == 0 && max_p <= 0.0 { return (2.0, 16) }
-    let dur = if overflowed || lcm_ms == 0 { max_p } else { (lcm_ms.to_f64() / 1000.0).to_f32() }
-    let raw_steps = (dur / min_p.max(0.05) * 16.0).ceil().to_u64()
-    (dur, std.num.max(16, std.num.min(raw_steps, 240)))
+    if lcm_ms == 0 { return .None }
+    let dur = (lcm_ms.to_f64() / 1000.0).to_f32()
+    let steps_f = (dur.to_f64() / min_p.to_f64() * 16.0).ceil()
+    if steps_f > 4096.0 { return .None }
+    .Some((dur, std.num.max(16, steps_f.to_u64())))
+}
+
+/// Plans one combined clip if all motions share an exact cycle within 4096 steps, or splits independent
+/// translation (`:move`) and rotation (`:turn`) channels when their periods are incommensurate.
+priv fn plan_node_motions(node_id: str, motions: [Motion]) -> Vec<MotionPlan> fails { Fault } {
+    let has_pos = for m in motions { if m.kind == .Bob { break true } } else { false }
+    let has_rot = for m in motions { if m.kind != .Bob { break true } } else { false }
+    if motion_cycle_for(motions) is .Some((dur, steps)) {
+        return [MotionPlan { name: "motion:$node_id", dur, steps, has_pos, has_rot }]
+    }
+    if has_pos && has_rot {
+        let pos_m = [m for m in motions if m.kind == .Bob]
+        let rot_m = [m for m in motions if m.kind != .Bob]
+        if motion_cycle_for(pos_m) is .Some((pd, ps)) && motion_cycle_for(rot_m) is .Some((rd, rs)) {
+            return [
+                MotionPlan { name: "motion:$node_id:move", dur: pd, steps: ps, has_pos: true, has_rot: false }
+                MotionPlan { name: "motion:$node_id:turn", dur: rd, steps: rs, has_pos: false, has_rot: true }
+            ]
+        }
+    }
+    fail Fault { code: "bad_motion", says: "node \"$node_id\": combined motions have no common loop within the 4096-keyframe export limit", hint: "Use commensurate motion periods, split motions across parent/child nodes, or export without --rig." }
 }
 
 priv fn exported_clip_name(node_id: str, clip_name: str, animated_models: u64) -> str {
@@ -304,43 +339,60 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     for i in 0..s.nodes.len() {
         if !trs_node[i] { continue }
         let n = s.nodes[i]
-        let (dur, steps) = motion_cycle(n.motion)
-        let times: Vec<f32> = []
-        let pos_bytes = std.bytes.Bytes.new()
-        let rot_bytes = std.bytes.Bytes.new()
+        let plans = plan_node_motions(n.id, n.motion)?
         let e0 = n.rotation.scale(PI / 180.0)
-        let prev_turn = math.Quat.IDENTITY
-        for k in 0..=steps {
-            let t_sec = dur * k.to_f32() / steps.to_f32()
-            times.push(t_sec)
-            let at = n.position
-            let turn = math.Quat.from_euler(.Yxz, e0.y, e0.x, e0.z)
-            for m in n.motion {
-                match m.kind {
-                    .Spin => { turn = turn.mul(math.Quat.from_axis_angle(m.axis, (m.amount * t_sec + m.phase) * PI / 180.0)) }
-                    .Sway => { let wv = std.f32.sin((t_sec / m.period * 360.0 + m.phase) * PI / 180.0); turn = turn.mul(math.Quat.from_axis_angle(m.axis, wv * m.amount * PI / 180.0)) }
-                    .Bob => { let wv = std.f32.sin((t_sec / m.period * 360.0 + m.phase) * PI / 180.0); at = at.add(m.axis.scale(wv * m.amount)) }
+        for plan in plans {
+            let times: Vec<f32> = []
+            let pos_bytes = std.bytes.Bytes.new()
+            let rot_bytes = std.bytes.Bytes.new()
+            let prev_turn = math.Quat.IDENTITY
+            for k in 0..=plan.steps {
+                let t_sec = plan.dur * k.to_f32() / plan.steps.to_f32()
+                times.push(t_sec)
+                if plan.has_pos {
+                    let at = n.position
+                    for m in n.motion {
+                        if m.kind == .Bob && m.period > 0.0 {
+                            let wv = std.f32.sin((t_sec / m.period * 360.0 + m.phase) * PI / 180.0)
+                            at = at.add(m.axis.scale(wv * m.amount))
+                        }
+                    }
+                    for x in [at.x, at.y, at.z] { pos_bytes.push_u32_le(x.to_bits()) }
+                }
+                if plan.has_rot {
+                    let turn = math.Quat.from_euler(.Yxz, e0.y, e0.x, e0.z)
+                    for m in n.motion {
+                        match m.kind {
+                            .Spin => { turn = turn.mul(math.Quat.from_axis_angle(m.axis, (m.amount * t_sec + m.phase) * PI / 180.0)) }
+                            .Sway => { if m.period > 0.0 { let wv = std.f32.sin((t_sec / m.period * 360.0 + m.phase) * PI / 180.0); turn = turn.mul(math.Quat.from_axis_angle(m.axis, wv * m.amount * PI / 180.0)) } }
+                            .Bob => {}
+                        }
+                    }
+                    if k > 0 && prev_turn.dot(turn) < 0.0 {
+                        turn = math.Quat.from_xyzw(-turn.x, -turn.y, -turn.z, -turn.w)
+                    }
+                    prev_turn = turn
+                    for x in [turn.x, turn.y, turn.z, turn.w] { rot_bytes.push_u32_le(x.to_bits()) }
                 }
             }
-            if k > 0 && prev_turn.dot(turn) < 0.0 {
-                turn = math.Quat.from_xyzw(-turn.x, -turn.y, -turn.z, -turn.w)
+            let in_acc = w.scalars(times)
+            let (samplers, channels): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+            if plan.has_pos {
+                let p_acc = w.numbers(pos_bytes, plan.steps + 1, 5126, "VEC3", .None)
+                let si = samplers.len()
+                samplers.push(obj().put("input", count(in_acc)).put("output", count(p_acc)).put("interpolation", text("LINEAR")).done())
+                channels.push(obj().put("sampler", count(si)).put("target", obj().put("node", count(i)).put("path", text("translation")).done()).done())
             }
-            prev_turn = turn
-            for x in [at.x, at.y, at.z] { pos_bytes.push_u32_le(x.to_bits()) }
-            for x in [turn.x, turn.y, turn.z, turn.w] { rot_bytes.push_u32_le(x.to_bits()) }
+            if plan.has_rot {
+                let r_acc = w.numbers(rot_bytes, plan.steps + 1, 5126, "VEC4", .None)
+                let si = samplers.len()
+                samplers.push(obj().put("input", count(in_acc)).put("output", count(r_acc)).put("interpolation", text("LINEAR")).done())
+                channels.push(obj().put("sampler", count(si)).put("target", obj().put("node", count(i)).put("path", text("rotation")).done()).done())
+            }
+            if channels.len() > 0 {
+                animations.push(obj().put("name", text(plan.name)).put("channels", list(channels)).put("samplers", list(samplers)).done())
+            }
         }
-        let in_acc = w.scalars(times)
-        let p_acc = w.numbers(pos_bytes, steps + 1, 5126, "VEC3", .None)
-        let r_acc = w.numbers(rot_bytes, steps + 1, 5126, "VEC4", .None)
-        let samplers: Vec<std.json.Value> = [
-            obj().put("input", count(in_acc)).put("output", count(p_acc)).put("interpolation", text("LINEAR")).done()
-            obj().put("input", count(in_acc)).put("output", count(r_acc)).put("interpolation", text("LINEAR")).done()
-        ]
-        let channels: Vec<std.json.Value> = [
-            obj().put("sampler", count(0)).put("target", obj().put("node", count(i)).put("path", text("translation")).done()).done()
-            obj().put("sampler", count(1)).put("target", obj().put("node", count(i)).put("path", text("rotation")).done()).done()
-        ]
-        animations.push(obj().put("name", text("motion:${n.id}")).put("channels", list(channels)).put("samplers", list(samplers)).done())
     }
 
     // 4. Scene camera (glTF camera looks down local -Z; clip planes derived from scene bounds).
@@ -427,7 +479,7 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
 }
 
 /// Builds an engine handoff manifest JSON alongside an exported GLB (for Unreal Engine 5 Interchange, Three.js, etc.).
-pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_path: str, preset: str, rig: bool) -> std.json.Value {
+pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_path: str, preset: str, rig: bool) -> std.json.Value fails { Fault } {
     let all = boxes(posed, lib)
     let triangles: u64 = 0
     for d in posed.draws { triangles += lib.models[d.model].meshes[d.mesh].parts[d.part].index.len() / 3 }
@@ -458,13 +510,14 @@ pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_pat
                 clips.push((move row_c).done())
             }
         }
-        let motion_clip: Option<str> = .None
+        let motion_clips: Vec<std.json.Value> = []
         if rig && visible[i] && n.motion.len() > 0 {
-            let (dur, _) = motion_cycle(n.motion)
-            let mname = "motion:${n.id}"
-            motion_clip = .Some(mname.clone())
-            clips.push(obj().put("name", text(mname)).put("exported_name", text(mname)).put("kind", text("motion")).put("seconds", about(dur)).done())
-            motion_anims.push(obj().put("name", text(mname)).put("node", text(n.id)).put("kind", text("motion")).put("seconds", about(dur)).done())
+            let plans = plan_node_motions(n.id, n.motion)?
+            for plan in plans {
+                motion_clips.push(text(plan.name))
+                clips.push(obj().put("name", text(plan.name)).put("exported_name", text(plan.name)).put("kind", text("motion")).put("seconds", about(plan.dur)).done())
+                motion_anims.push(obj().put("name", text(plan.name)).put("node", text(n.id)).put("kind", text("motion")).put("seconds", about(plan.dur)).done())
+            }
         }
         let row = obj()
             .put("id", text(n.id))
@@ -475,7 +528,8 @@ pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_pat
             .put("rotation_deg", about3(n.rotation))
             .put("scale", about3(n.scale))
             .put("motion_count", count(n.motion.len()))
-        if motion_clip is .Some(mc) { row = (move row).put("motion_clip", text(mc)) }
+        if motion_clips.len() == 1 { row = (move row).put("motion_clip", motion_clips[0].clone()) }
+        else if motion_clips.len() > 1 { row = (move row).put("motion_clips", list(motion_clips)) }
         if some(b) {
             let center = b.min.add(b.max).scale(0.5)
             let half = b.max.sub(b.min).scale(0.5)

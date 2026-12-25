@@ -299,3 +299,32 @@ test "filmstrip physics validation rejects pre-saved times and excessive step sp
         assert huge_err == "bad_argument"
     }
 }
+
+test "motion export prevents fast-spin aliasing, splits incommensurate channels cleanly, and rejects impossible same-channel loops" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        let s = Session.new()
+        let _ = run(mut s, "open", js("{\"scene\":\"/m.json\",\"new\":true}"))?
+        // 1. 60s bob + 1440 deg/s spin (0.25s/turn): must keep 16 samples per quarter-second turn (3840 steps), not alias to 240!
+        let _ = run(mut s, "add", js("{\"scene\":\"/m.json\",\"id\":\"fast\",\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]},\"motion\":[{\"kind\":\"bob\",\"axis\":[0,1,0],\"amount\":0.5,\"period\":60},{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":1440}]}"))?
+        // 2. Incommensurate spin (42 deg/s = 8.571s) + bob (2.6s) -> splits into independent :move and :turn tracks!
+        let _ = run(mut s, "add", js("{\"scene\":\"/m.json\",\"id\":\"crystal\",\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]},\"motion\":[{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":42},{\"kind\":\"bob\",\"axis\":[0,1,0],\"amount\":0.1,\"period\":2.6}]}"))?
+        let _ = run(mut s, "export", js("{\"scene\":\"/m.json\",\"out\":\"/m.glb\",\"preset\":\"unreal\"}"))?
+        let re = read_glb(std.sys.Fs.read("/m.glb")?)?
+        assert re.clips.len() == 3 // motion:fast, motion:crystal:move, motion:crystal:turn
+        let fast_keys: u64 = 0
+        for c in re.clips {
+            if c.name == "motion:fast" {
+                assert (c.length - 60.0).abs() < 0.01
+                for tr in c.tracks { if tr.channel == .Turn { fast_keys = tr.times.len() } }
+            }
+        }
+        assert fast_keys == 3841
+        let mf = js(std.sys.Fs.read_text("/m.manifest.json")?).encode()
+        assert mf.contains("\"motion:fast\"") && mf.contains("\"motion:crystal:move\"") && mf.contains("\"motion:crystal:turn\"")
+
+        // 3. Same-channel incommensurate spins that exceed 4096 keyframes fail cleanly with bad_motion.
+        let _ = run(mut s, "add", js("{\"scene\":\"/m.json\",\"id\":\"chaos\",\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]},\"motion\":[{\"kind\":\"spin\",\"axis\":[0,1,0],\"amount\":42},{\"kind\":\"spin\",\"axis\":[1,0,0],\"amount\":113}]}"))?
+        let err = try { let _ = run(mut s, "export", js("{\"scene\":\"/m.json\",\"out\":\"/m2.glb\",\"preset\":\"unreal\"}"))?; "" } catch { Fault { code, .. } => code }
+        assert err == "bad_motion"
+    }
+}
