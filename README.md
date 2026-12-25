@@ -128,7 +128,7 @@ tools/build-web.sh arcane_web games/arcane/scene.json arcane "Arcane Courtyard"
 [`games/arcane`](games/arcane) (**Arcane Courtyard**) is a tower defense to play in the browser with the mouse, from start to end in about seven minutes: four towers with three levels, ten waves, a blessing to choose after every second wave, a meteor, and the Golem King. All its numbers are in [`tables.blood`](games/arcane/rules/tables.blood), and [`models.py`](games/arcane/art/models.py) makes all its models.
 
 - **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. Their pictures come from `icons.png` beside the scene, a row of squares picked by number (Arcane Courtyard makes its own in [`icons.py`](games/arcane/art/icons.py)), and a button's note shows only under the pointer. The native window does not show the HUD yet.
-- **`Stage.fx`** has effects that are ready to use: `sparks`, `smoke`, `fire`, `flash`, `trail` and `blast`, for example `s.fx.blast(at, 0xff7a20, 2.0)`. The card draws all of them, up to 1500 spots, in one call. No rule can read them and they are not in the hash. Browser only for now.
+- **`Stage.fx`** has effects that are ready to use: `sparks`, `smoke`, `fire`, `flash`, `trail` and `blast`, for example `s.fx.blast(at, 0xff7a20, 2.0)`. The card draws all of them, up to 1500 spots, in one call. No rule can read them and they are not in the hash. They are drawn after see-through models, so one behind glass looks as if it were in front. Browser only for now.
 
 ![A meteor strikes in Arcane Courtyard](docs/renders/web-effects.png)
 
