@@ -34,6 +34,8 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
     if name == "guide" { return Reply { data: obj().put("guide", text(guide())).done() } }
     if name == "usage" { return Reply { data: s.log.sum(at(args, "days").as_f64())? } }
     if name == "inspect" && path.ends_with(".glb") { return Reply { data: inside_model(path, s.lib.models[s.lib.file(path)?]) } }
+    if name == "audit" && path.ends_with(".glb") { return Reply { data: audit_glb(path, s.lib.models[s.lib.file(path)?], word(args, "preset"))? } }
+    if name == "filmstrip" && path.ends_with(".glb") { return filmstrip_glb(mut s, path, args)? }
     if name == "open" && at(args, "new").as_bool() == .Some(true) {
         if (try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) { fail Fault { code: "scene_exists", says: "$path already exists", hint: "Leave out new to open it, or pick another file name." } }
         store(path, Scene { name: if word(args, "name") == "" { "scene" } else { word(args, "name") } })?
@@ -64,16 +66,36 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
         n if n == "save" => {
             let to = word(args, "to")
             for i in 0..scene.nodes.len() {
-                if scene.nodes[i].shape is .Model { file, clip, speed } && !file.starts_with("/") { scene.nodes[i].shape = .Model { file: std.path.relative(folder(to), beside(dir, file)), clip: clip.clone(), speed } }
+                if scene.nodes[i].shape is .Model { file, clip, speed, blend_clip, blend } && !file.starts_with("/") {
+                    scene.nodes[i].shape = .Model { file: std.path.relative(folder(to), beside(dir, file)), clip: clip.clone(), speed, blend_clip: blend_clip.clone(), blend }
+                }
             }
             store(to, scene)?
             Reply { data: obj().put("scene", text(to)).put("hash", text(pose(scene, s.lib, cast).hash)).done() }
         }
+        n if n == "audit" => Reply { data: audit_scene(path, scene, s.lib, cast, word(args, "preset"))? }
+        n if n == "filmstrip" => filmstrip_scene(mut s, scene, cast, args)?
         n if n == "export" => {
             for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: t.fault.says.clone(), hint: t.fault.hint.clone() } }
-            let file = write_glb(scene, s.lib, pose(scene, s.lib, cast))?
-            write_file(word(args, "out"), file)?
-            Reply { data: obj().put("file", text(word(args, "out"))).put("bytes", count(file.len())).done() }
+            let preset = word(args, "preset")
+            if preset != "" && preset != "unreal" && preset != "three" { fail bad("export: unknown preset \"$preset\". Use \"unreal\" or \"three\"") }
+            let rig = (at(args, "rig").as_bool() ?? false) || preset != ""
+            let posed = pose(scene, s.lib, cast)
+            let file = write_glb_ex(scene, s.lib, cast, posed, ExportOptions { rig, cameras: true, lights: true })?
+            let out_path = word(args, "out")
+            write_file(out_path, file)?
+            let res = obj().put("file", text(out_path)).put("bytes", count(file.len())).put("rig", flag(rig))
+            let mpath = word(args, "manifest")
+            if mpath == "" && preset != "" {
+                let stem = if out_path.ends_with(".glb") { out_path[0..out_path.len() - 4].clone() } else { out_path.clone() }
+                mpath = "$stem.manifest.json"
+            }
+            if mpath != "" {
+                let mf = export_manifest(scene, s.lib, cast, posed, out_path, preset)
+                write_file(mpath, std.bytes.of_str(pretty(mf)))?
+                res = (move res).put("manifest", text(mpath))
+            }
+            Reply { data: (move res).done() }
         }
         _ => picture(mut s, scene, cast, name, args)?
     }
@@ -136,8 +158,20 @@ priv fn inside_model(path: str, m: Model) -> std.json.Value {
     }
     let last = m.materials.len() - 1
     let looks = [obj().put("name", text(m.materials[i].name)).put("texture", flag(m.materials[i].image.is_some())).put("metallic", about(m.materials[i].metallic)).put("roughness", about(m.materials[i].roughness)).done() for i in 0..last]
-    obj().put("file", text(path)).put("triangles", count(m.triangles())).put("vertices", count(m.vertices())).put("bounds", extent(whole)).put("nodes", list(bones)).put("materials", list(looks))
-        .put("textures", list([list([count(i.w.to_u64()), count(i.h.to_u64())]) for i in m.images])).put("clips", list([obj().put("name", text(c.name)).put("seconds", about(c.length)).done() for c in m.clips]))
+    let skin_rows: Vec<std.json.Value> = []
+    for sk in m.skins {
+        let root_name = if sk.joints.len() > 0 { m.bones[sk.joints[0]].name.clone() } else { "" }
+        skin_rows.push(obj().put("joints", count(sk.joints.len())).put("root", text(root_name)).done())
+    }
+    let clip_rows: Vec<std.json.Value> = []
+    for c in m.clips {
+        let abones: Set<u64> = Set.new<u64>()
+        for tr in c.tracks { let _ = abones.insert(tr.bone) }
+        clip_rows.push(obj().put("name", text(c.name)).put("seconds", about(c.length)).put("tracks", count(c.tracks.len())).put("bones", count(abones.len())).done())
+    }
+    let pivot = if some(whole) { math.Vec3.new((whole.min.x + whole.max.x) * 0.5, whole.min.y, (whole.min.z + whole.max.z) * 0.5) } else { math.Vec3.ZERO }
+    obj().put("file", text(path)).put("triangles", count(m.triangles())).put("vertices", count(m.vertices())).put("bounds", extent(whole)).put("pivot_offset", about3(pivot)).put("nodes", list(bones)).put("materials", list(looks))
+        .put("textures", list([list([count(i.w.to_u64()), count(i.h.to_u64())]) for i in m.images])).put("skins", list(skin_rows)).put("clips", list(clip_rows))
         .put("not_drawn", list([text(w) for w in m.warnings])).done()
 }
 
@@ -344,5 +378,146 @@ priv fn picture(mut s: Session, move scene: Scene, cast: Cast, name: str, args: 
         shot = (move shot).put("picture", text(out))
     }
     let stats = obj().put("card", text(card)).put("prepare_ms", about((ready - start).to_f32() / 1000000.0)).put("first_view_ms", first).put("draw_ms", drawn).put("png_ms", millis(encoding)).put("peak_mb", peak()).done()
+    Reply { data: (move shot).put("stats", stats).done(), picture: .Some(full) }
+}
+
+/// Renders an animation filmstrip directly from a standalone `.glb` file by wrapping it in a clean studio scene.
+priv fn filmstrip_glb(mut s: Session, path: str, args: std.json.Value) -> Reply needs { std.sys.Fs, Gpu } fails { Fault } {
+    let mi = s.lib.file(path)?
+    let m = s.lib.models[mi]
+    let want_clip = word(args, "clip")
+    if want_clip != "" {
+        let ok = for c in m.clips { if c.name == want_clip { break true } } else { false }
+        if !ok { fail Fault { code: "no_clip", says: "$path has no clip \"$want_clip\"" } }
+    } else if m.clips.len() > 0 {
+        want_clip = m.clips[0].name.clone()
+    }
+    let scene = Scene {
+        name: path.clone()
+        nodes: [Node { id: "asset", shape: .Model { file: path.clone(), clip: want_clip, speed: 1.0 } }]
+    }
+    let cast = Cast { models: [.Some(mi)], troubles: [] }
+    filmstrip_scene(mut s, move scene, cast, args)?
+}
+
+/// Renders a contact sheet of `frames` moments across time / an animation clip.
+priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std.json.Value) -> Reply needs { std.sys.Fs, Gpu } fails { Fault } {
+    let start = std.perf.now_ns()
+    for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: "node \"${t.node}\": ${t.fault.says}", hint: t.fault.hint.clone() } }
+    let w = sized(args, "width", 320, 16, 4096)?
+    let h = sized(args, "height", 240, 16, 4096)?
+    let passes = sized(args, "passes", 16, 1, 1024)?
+    let frames = sized(args, "frames", 8, 2, 16)?
+    let columns = std.num.min(frames, sized(args, "columns", 4, 1, 16)?)
+    let rows = (frames + columns - 1) / columns
+    if w * columns > 16384 || h * rows > 16384 { fail bad("the filmstrip would be larger than 16384 pixels") }
+
+    let node = word(args, "node")
+    let clip_override = word(args, "clip")
+    let active_clip = clip_override.clone()
+    let clip_len: f32 = 0.0
+    let target_node = if node == "" { Option<u64>.None } else { Option.Some(node_at(scene, node)?) }
+
+    for i in 0..scene.nodes.len() {
+        if target_node is .Some(tn) && !scene.under(i, tn) { continue }
+        if scene.nodes[i].shape is .Model { file, clip, speed, blend_clip, blend } && cast.models[i] is .Some(mi) {
+            let m = s.lib.models[mi]
+            let use_clip = if clip_override != "" { clip_override.clone() } else { clip.clone() }
+            if use_clip != "" {
+                let found_len: Option<f32> = for c in m.clips { if c.name == use_clip { break .Some(c.length) } } else { .None }
+                if found_len is .Some(l) {
+                    scene.nodes[i].shape = .Model { file: file.clone(), clip: use_clip.clone(), speed, blend_clip: blend_clip.clone(), blend }
+                    if active_clip == "" { active_clip = use_clip }
+                    if l > clip_len { clip_len = l }
+                } else if clip_override != "" && target_node.is_some() {
+                    fail Fault { code: "no_clip", says: "node \"${scene.nodes[i].id}\" has no clip \"$clip_override\"" }
+                }
+            }
+        }
+    }
+    if clip_override != "" && clip_len == 0.0 {
+        // Also allow zero-length check failure if clip wasn't found anywhere in scene
+        let matched = for i in 0..scene.nodes.len() {
+            if scene.nodes[i].shape is .Model { .. } && cast.models[i] is .Some(mi) {
+                if (for c in s.lib.models[mi].clips { if c.name == clip_override { break true } } else { false }) { break true }
+            }
+        } else { false }
+        if !matched { fail Fault { code: "no_clip", says: "no model in the scene has clip \"$clip_override\"" } }
+    }
+
+    let from_s = given(args, "from", 0.0).max(0.0)
+    let default_to: f32 = if clip_len > 0.0 { clip_len } else { 2.0 }
+    let to_s = given(args, "to", from_s + default_to)
+    if !(to_s > from_s) { fail bad("filmstrip: \"to\" must be greater than \"from\"") }
+
+    // Sample all frame poses first so we can fit one consistent camera across the entire motion envelope.
+    let looping = clip_len > 0.0 && from_s == 0.0 && (to_s - clip_len).abs() < 0.001
+    let times: Vec<f32> = []
+    let posed_frames: Vec<Posed> = []
+    let all_boxes: Vec<Vec<math.Aabb>> = []
+    let envelope: Vec<math.Vec3> = []
+    let falls = for n in scene.nodes { if n.body.is_some() { break true } } else { false }
+    let base_scene = scene.clone()
+    for f in 0..frames {
+        let denom = if looping { frames.to_f32() } else { (frames - 1).to_f32() }
+        let t_sec = from_s + (to_s - from_s) * f.to_f32() / denom
+        times.push(t_sec)
+        let snap = base_scene.clone()
+        let tick = (t_sec.to_f64() * TICKS).round().to_u64()
+        if falls {
+            if tick > snap.tick { advance(mut snap, s.lib, cast, tick - snap.tick) }
+        } else {
+            snap.tick = tick
+        }
+        let posed = pose(snap, s.lib, cast)
+        let bx = boxes(posed, s.lib)
+        let pts = view_of(snap, posed, s.lib, node)?
+        for p in pts { envelope.push(p) }
+        posed_frames.push(posed)
+        all_boxes.push(bx)
+    }
+
+    let cam = if node != "" || !at(args, "azimuth").is_null() || !at(args, "elevation").is_null() || scene.name.ends_with(".glb") {
+        fitted(envelope, given(args, "azimuth", 30.0), given(args, "elevation", 20.0), scene.camera, w.to_f32() / h.to_f32())
+    } else {
+        scene.camera
+    }
+
+    let gap: u32 = 2
+    let full = image.Image { w: w * columns + gap * (columns - 1), h: h * rows + gap * (rows - 1), pixels: Vec.filled((w * columns + gap * (columns - 1)).to_u64() * (h * rows + gap * (rows - 1)).to_u64() * 4, 255u8) }
+    let one: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8)
+    let hashes: Vec<std.json.Value> = []
+    let card: str = ""
+    let ready = std.perf.now_ns()
+    for f in 0..frames.to_u64() {
+        let snap = base_scene.clone()
+        snap.tick = (times[f].to_f64() * TICKS).round().to_u64()
+        card = draw(snap, s.lib, posed_frames[f], all_boxes[f], mut s.sent, Shot { w, h, passes, camera: cam }, mut one)?
+        hashes.push(text(posed_frames[f].hash))
+        let (left, top) = ((f.to_u32() % columns * (w + gap)).to_u64(), (f.to_u32() / columns * (h + gap)).to_u64())
+        for y in 0..h.to_u64() {
+            let to = ((top + y) * full.w.to_u64() + left) * 4
+            let from = y * w.to_u64() * 4
+            for k in 0..w.to_u64() * 4 { full.pixels[to + k] = one[from + k] }
+        }
+    }
+    let drawn = millis(ready)
+    let shot = obj()
+        .put("width", count(full.w.to_u64()))
+        .put("height", count(full.h.to_u64()))
+        .put("frames", count(frames.to_u64()))
+        .put("clip", text(active_clip))
+        .put("from", about(from_s))
+        .put("to", about(to_s))
+        .put("times", list([about(t) for t in times]))
+        .put("hashes", list(hashes))
+    let out = word(args, "out")
+    let encoding = std.perf.now_ns()
+    if out != "" {
+        let png = try { image.png_encode(full)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
+        write_file(out, png)?
+        shot = (move shot).put("picture", text(out))
+    }
+    let stats = obj().put("card", text(card)).put("prepare_ms", about((ready - start).to_f32() / 1000000.0)).put("draw_ms", drawn).put("png_ms", millis(encoding)).put("peak_mb", peak()).done()
     Reply { data: (move shot).put("stats", stats).done(), picture: .Some(full) }
 }

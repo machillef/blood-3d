@@ -490,7 +490,7 @@ class Doors(Program):
         listed = json.loads(subprocess.run([PROGRAM, "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True).stdout)["result"]["tools"]
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
-        self.assertEqual(len(listed), 18)
+        self.assertEqual(len(listed), 20)
         for name, words in (("watch", ["times number", "passes number"]), ("view", ["frames number", "Drag to turn"]), ("pace", ["frames number", "rays flag"])):
             for flag in ("--help", "-h"):
                 r = subprocess.run([PROGRAM, name, flag], capture_output=True, text=True, timeout=10)
@@ -695,6 +695,55 @@ class Live(Program):
     def test_without_a_display_the_window_says_so(self):
         self.start(BALL)
         self.assertEqual(cli("view", self.scene, ok=False, env={k: v for k, v in os.environ.items() if k != "DISPLAY"})["error"]["code"], "no_display")
+
+    def test_export_unreal_preset_and_manifest(self):
+        self.start(
+            {"do": "add", "id": "spawn", "position": [1, 0, 2]},
+            {"do": "add", "id": "crystal", "position": [0, 0.5, 0], "shape": {"kind": "box", "size": [0.4, 0.8, 0.4]},
+             "motion": [{"kind": "spin", "axis": [0, 1, 0], "amount": 180}]},
+            {"do": "light", "id": "torch", "position": [0, 2, 0], "color": "#ffaa44", "intensity": 12, "range": 8},
+        )
+        out_glb = self.dir / "level.glb"
+        res = cli("export", self.scene, "--out", out_glb, "--preset", "unreal")
+        self.assertTrue(res["rig"])
+        manifest = Path(res["manifest"])
+        self.assertTrue(manifest.exists())
+        raw = out_glb.read_bytes()
+        n = struct.unpack_from("<I", raw, 12)[0]
+        gltf = json.loads(raw[20 : 20 + n].decode("utf-8"))
+        self.assertEqual(len(gltf["cameras"]), 1)
+        self.assertEqual(len(gltf["extensions"]["KHR_lights_punctual"]["lights"]), 2)
+        self.assertEqual(len(gltf["animations"]), 1)
+        mf = json.loads(manifest.read_text())
+        self.assertEqual(mf["blood3d_manifest"], 1)
+        self.assertEqual(mf["preset"], "unreal")
+        self.assertTrue(any(n["kind"] == "marker" for n in mf["nodes"]))
+
+    def test_audit_cli_and_mcp_parity(self):
+        glb = ROOT / "examples" / "yard" / "art" / "lantern.glb"
+        from_cli = cli("audit", glb, "--preset", "unreal")
+        from_mcp = json.loads(mcp([("audit", {"scene": str(glb), "preset": "unreal"})])[0]["content"][0]["text"])
+        self.assertEqual(from_cli, from_mcp)
+        self.assertTrue(from_cli["pass"])
+        self.assertGreater(from_cli["stats"]["triangles"], 0)
+
+    def test_filmstrip_renders_animation_contact_sheet(self):
+        self.start(
+            {"do": "add", "id": "arm", "position": [0, 0.5, 0], "shape": {"kind": "box", "size": [1.2, 0.25, 0.25]},
+             "material": {"color": "#e07030"}, "motion": [{"kind": "spin", "axis": [0, 1, 0], "amount": 180}]},
+            {"do": "camera", "fit": "scene", "azimuth": 30, "elevation": 25},
+        )
+        out = self.dir / "strip.png"
+        data = cli("filmstrip", self.scene, "--out", out, "--frames", 4, "--columns", 2, "--width", 80, "--height", 60, "--passes", 4)
+        self.assertEqual((data["width"], data["height"], data["frames"]), (162, 122, 4))
+        self.assertEqual(len(data["hashes"]), 4)
+        self.assertNotEqual(data["hashes"][0], data["hashes"][1])
+        rows = pixels(out)
+        self.assertEqual((len(rows[0]), len(rows)), (162, 122))
+        # Frame 0 (left) and Frame 1 (right) must visibly differ as the arm rotates.
+        left = [rows[y][x] for y in range(10, 50) for x in range(10, 70)]
+        right = [rows[y][x + 82] for y in range(10, 50) for x in range(10, 70)]
+        self.assertNotEqual(left, right)
 
     @unittest.skipUnless(BLENDER, "needs Blender (set BLENDER)")
     def test_blender_round_trip(self):

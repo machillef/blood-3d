@@ -1,0 +1,203 @@
+/// Game-engine asset & rig QA auditor for standalone GLB files and blood-3d scenes.
+/// Presets: "general", "unreal" (UE5 Interchange), "web" (WebGL2 / browser).
+namespace b3d
+
+priv struct Budget {
+    preset: str
+    max_tris: u64
+    max_parts: u64
+    max_tex: u32
+    max_bones: u64
+    check_npot: bool
+    strict_rig: bool
+}
+
+priv fn budget_for(name: str) -> Budget fails { Fault } {
+    let p = if name == "" { "general" } else { name }
+    if p == "general" { return Budget { preset: "general", max_tris: 150000, max_parts: 128, max_tex: 4096, max_bones: 128, check_npot: false, strict_rig: false } }
+    if p == "web" { return Budget { preset: "web", max_tris: 40000, max_parts: 32, max_tex: 2048, max_bones: 64, check_npot: true, strict_rig: false } }
+    if p == "unreal" { return Budget { preset: "unreal", max_tris: 200000, max_parts: 128, max_tex: 4096, max_bones: 255, check_npot: false, strict_rig: true } }
+    fail bad("audit: unknown preset \"$p\". Use \"general\", \"unreal\", or \"web\"")
+}
+
+priv fn is_pot(n: u32) -> bool { n > 0 && (n & (n - 1)) == 0 }
+
+priv fn model_bounds(m: Model) -> (math.Aabb, u64) {
+    let places = m.pose(.None, 0.0)
+    let box = nothing()
+    let parts: u64 = 0
+    for i in 0..m.bones.len() {
+        let .Some(k) = m.bones[i].mesh else { continue }
+        for p in m.meshes[k].parts {
+            parts += 1
+            for v in 0..p.count() {
+                let at = places[i].transform_point3(p.point(v))
+                box = math.Aabb.new(box.min.min(at), box.max.max(at))
+            }
+        }
+    }
+    (box, parts)
+}
+
+/// Runs asset & rig QA checks on a loaded `Model`.
+pub fn audit_model_findings(label: str, m: Model, b: Budget, mut out: Vec<Finding>) {
+    let tris = m.triangles()
+    let (box, part_count) = model_bounds(m)
+    if tris == 0 {
+        out.push(Finding { level: "error", code: "empty_model", item: label.clone(), says: "model has no triangles" })
+    }
+    if tris > b.max_tris {
+        out.push(Finding { level: "warning", code: "tri_budget", item: label.clone(), says: "$tris triangles exceeds the ${b.preset} budget of ${b.max_tris}" })
+    }
+    if part_count > b.max_parts {
+        out.push(Finding { level: "warning", code: "draw_parts", item: label.clone(), says: "$part_count mesh primitives exceeds the ${b.preset} budget of ${b.max_parts}" })
+    }
+
+    // Textures
+    for i in 0..m.images.len() {
+        let img = m.images[i]
+        if img.w > b.max_tex || img.h > b.max_tex {
+            out.push(Finding { level: "warning", code: "tex_size", item: "$label#tex$i", says: "texture is ${img.w}x${img.h}, above the ${b.preset} limit of ${b.max_tex}px" })
+        }
+        if b.check_npot && (!is_pot(img.w) || !is_pot(img.h)) {
+            out.push(Finding { level: "warning", code: "tex_npot", item: "$label#tex$i", says: "texture ${img.w}x${img.h} is not power-of-two (hurts WebGL mipmaps/compression)" })
+        }
+    }
+
+    // Scale & pivot sanity (critical when moving between Blender, Web, and Unreal Engine)
+    if some(box) {
+        let sz = size(box)
+        let span = sz.x.max(sz.y).max(sz.z)
+        if span > 0.0 && span < 0.05 {
+            out.push(Finding { level: "warning", code: "tiny_scale", item: label.clone(), says: "largest dimension is ${about(span).encode()} m (< 5 cm). Check unit scale (cm vs m)" })
+        } else if span > 50.0 {
+            out.push(Finding { level: "warning", code: "huge_scale", item: label.clone(), says: "largest dimension is ${about(span).encode()} m (> 50 m). Check unit scale (cm vs m)" })
+        }
+        if box.min.y.abs() > 0.05 {
+            out.push(Finding { level: "warning", code: "pivot_ground", item: label.clone(), says: "bottom sits at y=${about(box.min.y).encode()} m instead of 0 (pivot not on ground)" })
+        }
+        let cx = (box.min.x + box.max.x) * 0.5
+        let cz = (box.min.z + box.max.z) * 0.5
+        let horiz = (cx * cx + cz * cz).sqrt()
+        if span > 0.1 && horiz > span * 0.35 {
+            out.push(Finding { level: "warning", code: "pivot_center", item: label.clone(), says: "pivot is off-center by ${about(horiz).encode()} m horizontally" })
+        }
+    }
+
+    // Skeleton, bones & skinning QA
+    let seen_bones: Set<str> = Set.new<str>()
+    for i in 0..m.bones.len() {
+        let bone = m.bones[i]
+        if bone.name != "" && !seen_bones.insert(bone.name.clone()) {
+            out.push(Finding { level: "warning", code: "duplicate_bone", item: "$label/${bone.name}", says: "duplicate bone/node name \"${bone.name}\" breaks engine lookup by name" })
+        }
+        if m.skins.len() > 0 && bone.fixed.is_none() {
+            let s = bone.scale
+            let spread = (s.x - s.y).abs().max((s.y - s.z).abs()).max((s.x - s.z).abs())
+            if spread > 0.02 {
+                out.push(Finding { level: if b.strict_rig { "error" } else { "warning" }, code: "bone_scale", item: "$label/${bone.name}", says: "non-uniform bone scale [${about(s.x).encode()}, ${about(s.y).encode()}, ${about(s.z).encode()}] breaks skeletal retargeting" })
+            }
+        }
+    }
+    for si in 0..m.skins.len() {
+        let jc = m.skins[si].joints.len()
+        if jc > 255 {
+            out.push(Finding { level: "error", code: "bone_budget", item: "$label#skin$si", says: "$jc joints exceeds 255-joint 8-bit index limit" })
+        } else if jc > b.max_bones {
+            out.push(Finding { level: "warning", code: "bone_budget", item: "$label#skin$si", says: "$jc joints exceeds the ${b.preset} budget of ${b.max_bones}" })
+        }
+    }
+
+    // Per-part skinning weights & normal-map tangent check
+    for mi in 0..m.meshes.len() {
+        for pi in 0..m.meshes[mi].parts.len() {
+            let p = m.meshes[mi].parts[pi]
+            if p.skinned {
+                let bad_w: u64 = 0
+                for v in 0..p.count() { if p.verts[v * STRIDE + 10] == 0 { bad_w += 1 } }
+                if bad_w > 0 {
+                    out.push(Finding { level: "error", code: "zero_skin_weight", item: "$label/${m.meshes[mi].name}", says: "$bad_w skinned vertices have zero joint weights" })
+                }
+            }
+            if m.materials[p.material].normal_map.is_some() {
+                let no_tan = for v in 0..p.count() { if p.verts[v * STRIDE + 11] == 0 { break true } } else { false }
+                if no_tan {
+                    out.push(Finding { level: "warning", code: "missing_tangent", item: "$label/${m.meshes[mi].name}", says: "material uses a normal map but mesh lacks valid tangents" })
+                }
+            }
+        }
+    }
+
+    // Animation clip sanity
+    for c in m.clips {
+        if c.tracks.len() == 0 || c.length <= 0.0 {
+            out.push(Finding { level: "warning", code: "empty_clip", item: "$label/${c.name}", says: "clip \"${c.name}\" has ${c.tracks.len()} tracks and duration ${about(c.length).encode()} s" })
+        }
+    }
+
+    // Unsupported glTF features reported by loader
+    for w in m.warnings {
+        out.push(Finding { level: "warning", code: "gltf_feature", item: label.clone(), says: w.clone() })
+    }
+}
+
+/// Audits a standalone `.glb` file and returns a structured QA report.
+pub fn audit_glb(path: str, m: Model, preset_name: str) -> std.json.Value fails { Fault } {
+    let b = budget_for(preset_name)?
+    let found: Vec<Finding> = []
+    audit_model_findings(path, m, b, mut found)
+    let (box, part_count) = model_bounds(m)
+    let pivot = if some(box) { math.Vec3.new((box.min.x + box.max.x) * 0.5, box.min.y, (box.min.z + box.max.z) * 0.5) } else { math.Vec3.ZERO }
+    let max_joints: u64 = 0
+    for sk in m.skins { if sk.joints.len() > max_joints { max_joints = sk.joints.len() } }
+    let stats = obj()
+        .put("triangles", count(m.triangles()))
+        .put("vertices", count(m.vertices()))
+        .put("parts", count(part_count))
+        .put("materials", count(if m.materials.len() > 0 { m.materials.len() - 1 } else { 0 }))
+        .put("textures", count(m.images.len()))
+        .put("bones", count(m.bones.len()))
+        .put("skins", count(m.skins.len()))
+        .put("max_joints", count(max_joints))
+        .put("clips", count(m.clips.len()))
+        .put("bounds", extent(box))
+        .put("pivot_offset", about3(pivot))
+        .done()
+    let has_err = for f in found { if f.level == "error" { break true } } else { false }
+    tally(obj().put("target", text(path)).put("preset", text(b.preset)).put("pass", flag(!has_err)), found)
+        .put("stats", stats)
+        .put("findings", list([f.json() for f in found]))
+        .done()
+}
+
+/// Audits an entire `scene.json` (spatial validator + every referenced GLB model + scene budgets).
+pub fn audit_scene(path: str, s: Scene, lib: Library, cast: Cast, preset_name: str) -> std.json.Value fails { Fault } {
+    let b = budget_for(preset_name)?
+    let found = check(s, lib, cast, WIDE)
+    let posed = pose(s, lib, cast)
+    let all = boxes(posed, lib)
+    let total_tris: u64 = 0
+    for d in posed.draws { total_tris += lib.models[d.model].meshes[d.mesh].parts[d.part].index.len() / 3 }
+    let scene_budget = b.max_tris * 3
+    if total_tris > scene_budget {
+        found.push(Finding { level: "warning", code: "scene_tri_budget", item: "scene", says: "scene has $total_tris triangles, above the ${b.preset} scene budget of $scene_budget" })
+    }
+    let checked: Set<u64> = Set.new<u64>()
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].shape is .Model { .. } && cast.models[i] is .Some(mi) && checked.insert(mi) {
+            audit_model_findings(s.nodes[i].id, lib.models[mi], b, mut found)
+        }
+    }
+    let has_err = for f in found { if f.level == "error" { break true } } else { false }
+    let stats = obj()
+        .put("nodes", count(s.nodes.len()))
+        .put("draws", count(posed.draws.len()))
+        .put("triangles", count(total_tris))
+        .put("lights", count(s.lamps.len()))
+        .put("bounds", extent(around(s, posed, all, .None)))
+        .done()
+    tally(obj().put("target", text(path)).put("preset", text(b.preset)).put("pass", flag(!has_err)), found)
+        .put("stats", stats)
+        .put("findings", list([f.json() for f in found]))
+        .done()
+}
