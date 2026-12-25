@@ -117,13 +117,48 @@ function makeFbo(kind, w, h) {
   return (fbos[kind] = { fb, tex, rb, w, h });
 }
 
-// Procedural WebAudio synth (zero external audio files required)
-let actx = null, noiseBuf = null, audioMuted = false;
+// Made-up tones, and the sounds that the game brings. Browsers stay silent until the first press.
+let actx = null, noiseBuf = null, audioMuted = false, master = null;
+let bank = null, wanted = "", tune = null;
+const takes = new Map(), heard = {};
+function startMusic() {
+  if (!actx || (tune?.id ?? "") === wanted) return;
+  const now = actx.currentTime;
+  if (tune) {
+    tune.gain.gain.cancelScheduledValues(now);
+    tune.gain.gain.setValueAtTime(tune.gain.gain.value, now);
+    tune.gain.gain.linearRampToValueAtTime(0, now + 0.8);
+    tune.source.stop(now + 0.8);
+    tune = null;
+  }
+  const piece = takes.get(wanted);
+  if (!piece) return;
+  const source = new AudioBufferSourceNode(actx, { buffer: piece.buffers[0], loop: piece.loop !== false });
+  const gain = new GainNode(actx, { gain: 0 });
+  gain.gain.setValueAtTime(0, now).linearRampToValueAtTime(1, now + 0.8);
+  source.connect(gain).connect(master);
+  source.start();
+  tune = { id: wanted, source, gain };
+}
+// Before the game starts, so that the first press is heard. This kind of context needs no press.
+async function decodeBank() {
+  if (!bank) return;
+  const reader = new OfflineAudioContext(1, 1, 48000);
+  await Promise.all(Object.entries({ ...bank.manifest.sounds, ...bank.manifest.music }).map(async ([id, entry]) => {
+    const buffers = await Promise.all(entry.files.map((f) => reader.decodeAudioData(bank.files[f.file].buffer)));
+    takes.set(id, { buffers, loop: entry.loop, last: -1, at: -1 });
+  }));
+  bank.files = null;
+}
 function unlockAudio() {
   if (!actx) {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return;
     actx = new Ctx();
+    master = new GainNode(actx, { gain: audioMuted ? 0 : 1 });
+    // Holds back the peaks when a lot happens at once.
+    master.connect(new DynamicsCompressorNode(actx, { threshold: -6, knee: 4, ratio: 12, attack: 0.002, release: 0.15 })).connect(actx.destination);
+    startMusic();
     noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);
     const ch = noiseBuf.getChannelData(0);
     for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
@@ -294,7 +329,31 @@ const calls = {
     el.textContent = str(tp, tn);
   },
   audio_unlock: unlockAudio,
-  audio_muted(m) { audioMuted = !!m; },
+  audio_muted(m) {
+    audioMuted = !!m;
+    if (master) master.gain.value = m ? 0 : 1;
+  },
+  audio_music(ip, in_) {
+    wanted = str(ip, in_);
+    if (wanted && !bank?.manifest.music?.[wanted]) console.error(`there is no music "${wanted}"`);
+    startMusic();
+  },
+  audio_play(ip, in_, gain, pan) {
+    const id = str(ip, in_);
+    if (!bank?.manifest.sounds?.[id]) { console.error(`there is no sound "${id}"`); return; }
+    const sound = takes.get(id);
+    // Many at the same moment are one louder sound, not a crowd.
+    // Right after the first press the context still wakes up, and plays what it was given then.
+    if (audioMuted || !sound || !actx || actx.currentTime - sound.at < 0.04) return;
+    sound.at = actx.currentTime;
+    let take = Math.floor(Math.random() * sound.buffers.length);
+    if (take === sound.last) take = (take + 1) % sound.buffers.length;
+    sound.last = take;
+    heard[id] = (heard[id] ?? 0) + 1;
+    const source = new AudioBufferSourceNode(actx, { buffer: sound.buffers[take] });
+    source.connect(new GainNode(actx, { gain })).connect(new StereoPannerNode(actx, { pan: Math.max(-1, Math.min(1, pan)) })).connect(master);
+    source.start();
+  },
   audio_tone(wave, f0, f1, dur, gain, pan) {
     if (audioMuted || !actx || actx.state !== "running") return;
     const t = actx.currentTime;
@@ -305,7 +364,7 @@ const calls = {
     g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
     p.pan.value = Math.max(-1, Math.min(1, pan));
-    osc.connect(g).connect(p).connect(actx.destination);
+    osc.connect(g).connect(p).connect(master);
     osc.start(t); osc.stop(t + dur + 0.02);
   },
   audio_noise(cutoff, dur, gain, pan) {
@@ -317,7 +376,7 @@ const calls = {
     g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
     p.pan.value = Math.max(-1, Math.min(1, pan));
-    src.connect(flt).connect(g).connect(p).connect(actx.destination);
+    src.connect(flt).connect(g).connect(p).connect(master);
     src.start(t); src.stop(t + dur + 0.02);
   },
 };
@@ -358,14 +417,21 @@ async function loadBundle() {
   if (window.__B3D_BUNDLE) {
     const b = window.__B3D_BUNDLE;
     const files = Object.entries(b.files).map(([path, data]) => [path, b64ToBytes(data)]);
-    return { wasmBytes: b64ToBytes(b.wasm), scene: b.scene, files, icons: b.icons && `data:image/png;base64,${b.icons}` };
+    return { wasmBytes: b64ToBytes(b.wasm), scene: b.scene, files, sounds: b.sounds && { manifest: b.sounds.manifest, files: Object.fromEntries(Object.entries(b.sounds.files).map(([f, d]) => [f, b64ToBytes(d)])) }, icons: b.icons && `data:image/png;base64,${b.icons}` };
   }
   const manifest = await (await fetch("./manifest.json")).json();
   const [wasmBuf, ...assetBufs] = await Promise.all([
     fetch(manifest.wasm).then((r) => r.arrayBuffer()),
     ...manifest.files.map((f) => fetch(encodeURI(f.url).replace(/[?#]/g, encodeURIComponent)).then((r) => r.arrayBuffer())),
   ]);
+  let sounds = null;
+  if (manifest.sounds) {
+    const list = await (await fetch("./sounds/manifest.json")).json();
+    const names = Object.values({ ...list.sounds, ...list.music }).flatMap((s) => s.files.map((f) => f.file));
+    sounds = { manifest: list, files: Object.fromEntries(await Promise.all(names.map(async (f) => [f, new Uint8Array(await (await fetch(`./sounds/${encodeURIComponent(f)}`)).arrayBuffer())]))) };
+  }
   return {
+    sounds,
     wasmBytes: new Uint8Array(wasmBuf),
     scene: manifest.scene,
     icons: manifest.icons,
@@ -375,6 +441,8 @@ async function loadBundle() {
 
 async function boot() {
   const bundle = await loadBundle();
+  bank = bundle.sounds;
+  await decodeBank().catch((err) => console.error("sounds:", err));
   if (bundle.icons) document.documentElement.style.setProperty("--icons", `url("${bundle.icons}")`);
   $("#loading-fill").style.width = "35%";
   const mod = await WebAssembly.compile(bundle.wasmBytes);
@@ -443,6 +511,8 @@ async function boot() {
   canvas.addEventListener("wheel", (e) => { e.preventDefault(); wasm.b3d_web_wheel(handle, e.deltaY); }, { passive: false });
   addEventListener("contextmenu", (e) => e.preventDefault());
   addEventListener("blur", () => wasm.b3d_web_blur(handle));
+  // A hidden page stands still, so its music does too.
+  document.addEventListener("visibilitychange", () => { if (document.hidden) actx?.suspend(); else actx?.resume(); });
   $("#btn-audio")?.addEventListener("click", () => wasm.b3d_web_mute(handle));
 
   const tellBuf = wasm.blood_alloc(8192, 8) >>> 0;
@@ -465,6 +535,7 @@ async function boot() {
     },
     move: (u, v, dx = 0, dy = 0) => wasm.b3d_web_pointer_move(handle, u, v, dx, dy),
     wheel: (dy) => wasm.b3d_web_wheel(handle, dy),
+    sound: () => ({ loaded: takes.size, music: tune?.id ?? "", heard }),
   };
 
   if (location.hash !== "#manual") {

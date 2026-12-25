@@ -154,6 +154,7 @@ try {
     await page.locator("#menu-items button").focus();
     await page.keyboard.press("Enter");
     const opened = await step(2);
+    const first = await page.evaluate(() => window.__B3D.sound().heard);
     await page.mouse.click(574, 441);
     await step(2);
     const built = await press("1");
@@ -168,6 +169,11 @@ try {
     if (errors.length > 0) process.exit(1);
     if (opened.phase !== "play" || kept.towers !== 1) {
       console.error("Expected Enter to press the focused button, and the right button to press none");
+      process.exit(1);
+    }
+    const sound = await page.evaluate(() => window.__B3D.sound());
+    if (!first.clear || sound.music !== "theme" || !sound.heard.build || !sound.heard.arcane || !sound.heard.pop) {
+      console.error("Expected the music and the sounds of the first press, building, shooting and beating", JSON.stringify(sound));
       process.exit(1);
     }
     if (built.towers !== 1 || built.gold !== 110 || fought.kills < 1 || sold.towers !== 0) {
