@@ -17,7 +17,7 @@ Every surface has normal, roughness-metallic and occlusion maps, painted by the 
 
 ## Build
 
-Linux with a Vulkan driver, Blood 0.0.22, clang, the X11 development files, `curl` and `unzip`.
+Linux with a Vulkan driver, Blood 0.0.23, clang, the X11 development files, `curl` and `unzip`.
 
 ```bash
 tools/build.sh          # build/blood-3d and build/lamplighter, with libwgpu_native.so beside them
