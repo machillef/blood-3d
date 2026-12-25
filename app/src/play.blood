@@ -4,20 +4,34 @@ namespace b3d_app
 /// `GAME`, `GAME --scene FILE`, or `GAME --keys "60 w, 1 e" [--out PICTURE.png]`. `--frames N` closes the window by itself.
 pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window } {
     let args = std.os.args()
+    if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
+        return b3d.say("$title\n\nArguments: --scene FILE, --keys SCRIPT, --out PICTURE, --frames NUMBER\n", 0)
+    }
     let (path, script, out, frames) = (scene.clone(), "", "", 0u64)
+    let (has_scene, has_keys, has_out, has_frames) = (false, false, false, false)
     for i in 0..args.len() / 2 {
         let value = args[i * 2 + 1].clone()
         match args[i * 2] {
-            a if a == "--scene" => { path = value }
-            a if a == "--keys" => { script = value }
-            a if a == "--out" => { out = value }
-            a if a == "--frames" => { frames = std.num.parse_u64(value) ?? 0 }
+            a if a == "--scene" => { if has_scene { return b3d.sorry("bad_argument", "--scene was given twice", "") }; has_scene = true; path = value }
+            a if a == "--keys" => {
+                if has_keys { return b3d.sorry("bad_argument", "--keys was given twice", "") }
+                if value.trim() == "" { return b3d.sorry("bad_argument", "--keys cannot be empty", "Example: --keys \"60 w, 1 e\"") }
+                has_keys = true; script = value
+            }
+            a if a == "--out" => { if has_out { return b3d.sorry("bad_argument", "--out was given twice", "") }; has_out = true; out = value }
+            a if a == "--frames" => {
+                if has_frames { return b3d.sorry("bad_argument", "--frames was given twice", "") }
+                let parsed: Option<u64> = try std.num.parse_u64(value)
+                let .Some(n) = parsed else { return b3d.sorry("bad_argument", "--frames must be a whole number from 1 to 100000000", "") }
+                if n == 0 || n > 100000000 { return b3d.sorry("bad_argument", "--frames must be a whole number from 1 to 100000000", "") }
+                has_frames = true; frames = n
+            }
             a => return b3d.sorry("bad_argument", "unknown argument $a", "Arguments: --scene FILE, --keys SCRIPT, --out PICTURE, --frames NUMBER")
         }
     }
     if args.len() % 2 == 1 { return b3d.sorry("bad_argument", "${args[args.len() - 1]} needs a value", "") }
     let code = try {
-        if script != "" { provide { Wgpu(0) } { b3d.say(b3d.pretty(b3d.rehearse<G>(path, script, out)?), 0) } }
+        if has_keys { provide { Wgpu(0) } { b3d.say(b3d.pretty(b3d.rehearse<G>(path, script, out)?), 0) } }
         else {
             if Window.open(title, 1280, 720) == 0 { fail b3d.Fault { code: "no_display", says: "there is no X11 display for a window", hint: "Play a script with --keys instead." } }
             provide { Wgpu(1) } { run<G>(path, frames)?; 0 }
@@ -41,8 +55,10 @@ priv fn run<G: b3d.Game>(path: str, frames: u64) needs { std.sys.Fs, std.sys.Std
         debt = std.num.min(debt + (now - before), 100000000)
         before = now
         input.drag = input.drag.add(math.Vec2.new(seen[0] + seen[2], seen[1] + seen[3]))
-        input.mouse = math.Vec2.new(seen[8] / seen[6], seen[9] / seen[7])
-        input.aspect = seen[6] / seen[7]
+        if seen[6] >= 1.0 && seen[7] >= 1.0 {
+            input.mouse = math.Vec2.new(seen[8] / seen[6], seen[9] / seen[7])
+            input.aspect = seen[6] / seen[7]
+        }
         input.wheel -= seen[4]
         input.buttons = seen[10].to_u8()
         input.clicked = input.clicked | seen[11].to_u8()
@@ -54,6 +70,7 @@ priv fn run<G: b3d.Game>(path: str, frames: u64) needs { std.sys.Fs, std.sys.Std
             input.wheel = 0.0
             input.clicked = 0
         }
+        if seen[6] < 1.0 || seen[7] < 1.0 { continue }
         let posed = b3d.pose(s.scene, s.set.lib, s.cast)
         let shot = b3d.Shot { w: seen[6].to_u32(), h: seen[7].to_u32(), passes: 1, camera: s.scene.camera, quick: true }
         let _ = b3d.draw(s.scene, s.set.lib, posed, b3d.boxes(posed, s.set.lib), mut s.set.sent, shot, mut nobody)?

@@ -5,7 +5,7 @@ description: Build, check and render 3D scenes without a window using blood-3d, 
 
 # blood-3d
 
-A scene is one JSON file. Every command reads it, does one thing and writes it back. MCP tools and CLI commands have the same names, arguments and answers.
+A scene is one JSON file. Editing commands read it, apply their change and write it back; read-only commands (`inspect`, `validate`, `audit`, `render`, `turnaround`, `filmstrip`, `export`, `usage`) leave it unchanged. MCP tools and CLI commands have the same names, arguments and answers.
 
 - **MCP tools listed?** Use them. `render` and `turnaround` show you the picture directly. Give `out` as well to keep a PNG.
 - **Otherwise** run `blood-3d COMMAND SCENE [--argument value]`. The picture goes to a PNG that you then open. `blood-3d COMMAND --help` lists every argument.
@@ -67,7 +67,7 @@ blood-3d watch room.json --passes 16                             # draw again af
 ## Limits
 
 - Linux. Drawing needs a Vulkan driver. `B3D_SOFTWARE=1` uses the software one, if installed. `view` needs X11, everything else works without a display.
-- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness, occlusion and glow textures. Not drawn: second UV maps, shape keys, Draco and meshopt compression. `inspect` lists them.
+- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness, occlusion and glow textures. Not drawn: second UV maps, shape keys and `KHR_texture_transform` (`inspect` lists them). Draco and meshopt compressed GLBs are refused as `bad_glb`.
 - At most 8 point lights. They cast shadows, and `size` softens those. A glowing surface lets their light through, any other shape around a light blocks it.
 - Only surfaces with a roughness below 0.5 mirror other objects. A mirror inside a mirror shows the sky, and what is mirrored has coarser textures.
 - `validate` compares boxes and rays, not exact surfaces.

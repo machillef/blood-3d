@@ -133,6 +133,30 @@ priv fn tint(v: std.json.Value, key: str, where: str) -> Option<u32> fails { Fau
     if !good { fail wrong(where, "\"$key\" must be a colour such as \"#d08040\", not ${x.encode()}") }
     .Some(n)
 }
+priv fn bool_of(v: std.json.Value, key: str, where: str, or: bool) -> bool fails { Fault } {
+    let x = at(v, key)
+    if x.is_null() { return or }
+    let .Some(b) = x.as_bool() else { fail wrong(where, "\"$key\" must be true or false, not ${x.encode()}") }
+    b
+}
+priv fn text_of(v: std.json.Value, key: str, where: str) -> str fails { Fault } {
+    let x = at(v, key)
+    if x.is_null() { return "" }
+    let .Some(s) = x.as_str() else { fail wrong(where, "\"$key\" must be text, not ${x.encode()}") }
+    s.clone()
+}
+priv fn list_of(v: std.json.Value, key: str, where: str) -> Vec<std.json.Value> fails { Fault } {
+    let x = at(v, key)
+    if x.is_null() { return [] }
+    if !x.is_array() { fail wrong(where, "\"$key\" must be a list, not ${x.encode()}") }
+    items(x)
+}
+priv fn whole_of(v: std.json.Value, key: str, where: str, or: u64) -> u64 fails { Fault } {
+    let x = at(v, key)
+    if x.is_null() { return or }
+    let .Some(n) = x.as_u64() else { fail wrong(where, "\"$key\" must be a whole number, not ${x.encode()}") }
+    n
+}
 priv fn name_of(v: std.json.Value, where: str) -> str fails { Fault } {
     let id = word(v, "id")
     if id == "" || id.len() > 100 { fail wrong(where, "needs an \"id\"") }
@@ -161,12 +185,17 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         return .Plane(size)
     }
     if kind == "model" {
-        if word(v, "file") == "" { fail wrong(where, "a model needs a \"file\"") }
-        return .Model { file: word(v, "file"), clip: word(v, "clip"), speed: number(v, "speed", where, 1.0)?, blend_clip: word(v, "blend_clip"), blend: unit(v, "blend", where)? ?? 0.0 }
+        let file = text_of(v, "file", where)?
+        if file == "" { fail wrong(where, "a model needs a \"file\"") }
+        return .Model { file, clip: text_of(v, "clip", where)?, speed: number(v, "speed", where, 1.0)?, blend_clip: text_of(v, "blend_clip", where)?, blend: unit(v, "blend", where)? ?? 0.0 }
     }
     let radius = above(v, "radius", where, 0.5)?
     if kind == "sphere" { return .Sphere(radius) }
-    if kind == "torus" { return .Torus { radius, tube: above(v, "tube", where, radius * 0.25)? } }
+    if kind == "torus" {
+        let tube = above(v, "tube", where, radius * 0.25)?
+        if !(tube < radius) { fail wrong(where, "\"tube\" must be smaller than \"radius\"") }
+        return .Torus { radius, tube }
+    }
     let height = above(v, "height", where, 1.0)?
     if kind == "capsule" { return .Capsule { radius, height: height.max(radius * 2.0) } }
     let top = number(v, "top", where, radius)?
@@ -250,13 +279,19 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
         known(b, "$where body", "velocity gravity bounce")?
         body = .Some(Body { velocity: triple(b, "velocity", where, math.Vec3.ZERO)?, gravity: number(b, "gravity", where, 9.81)?, bounce: unit(b, "bounce", where)? ?? 0.4 })
     }
-    if body.is_some() && word(v, "parent") != "" { fail wrong(where, "a body moves freely, so it cannot have a parent") }
+    let parent = text_of(v, "parent", where)?
+    if body.is_some() && parent != "" { fail wrong(where, "a body moves freely, so it cannot have a parent") }
+    let allow: Vec<str> = []
+    for a in list_of(v, "allow", where)? {
+        let .Some(s) = a.as_str() else { fail wrong(where, "\"allow\" entries must be text, not ${a.encode()}") }
+        allow.push(s.clone())
+    }
     Node {
-        id, parent: word(v, "parent")
+        id, parent
         position: triple(v, "position", where, math.Vec3.ZERO)?, rotation: triple(v, "rotation", where, math.Vec3.ZERO)?, scale: triple(v, "scale", where, math.Vec3.ONE)?
         shape: read_shape(at(v, "shape"), where)?, paint: read_paint(at(v, "material"), where)?
-        motion: [read_motion(m, where)? for m in items(at(v, "motion"))]
-        body, hidden: at(v, "hidden").as_bool() ?? false, allow: [a.as_str() ?? "" for a in items(at(v, "allow"))]
+        motion: [read_motion(m, where)? for m in list_of(v, "motion", where)?]
+        body, hidden: bool_of(v, "hidden", where, false)?, allow
     }
 }
 pub fn node_json(n: Node) -> std.json.Value {
@@ -304,7 +339,7 @@ pub fn read_lamp(v: std.json.Value) -> Lamp fails { Fault } {
     let id = name_of(v, "light")?
     let where = "light $id"
     known(v, where, "id parent position color intensity range size")?
-    Lamp { id, parent: word(v, "parent"), position: triple(v, "position", where, math.Vec3.ZERO)?, color: tint(v, "color", where)? ?? 0xffd9a0, intensity: number(v, "intensity", where, 10.0)?.max(0.0), range: above(v, "range", where, 10.0)?, size: number(v, "size", where, 0.1)?.max(0.0).min(10.0) }
+    Lamp { id, parent: text_of(v, "parent", where)?, position: triple(v, "position", where, math.Vec3.ZERO)?, color: tint(v, "color", where)? ?? 0xffd9a0, intensity: number(v, "intensity", where, 10.0)?.max(0.0), range: above(v, "range", where, 10.0)?, size: number(v, "size", where, 0.1)?.max(0.0).min(10.0) }
 }
 pub fn lamp_json(l: Lamp) -> std.json.Value {
     let o = obj().put("id", text(l.id))
@@ -337,7 +372,7 @@ pub fn read_floor(v: std.json.Value) -> Floor fails { Fault } {
     if v.is_null() { return Floor {} }
     known(v, "floor", "show height color roughness")?
     let or = Floor {}
-    Floor { show: at(v, "show").as_bool() ?? true, height: number(v, "height", "floor", 0.0)?, color: tint(v, "color", "floor")? ?? or.color, roughness: unit(v, "roughness", "floor")? ?? or.roughness }
+    Floor { show: bool_of(v, "show", "floor", true)?, height: number(v, "height", "floor", 0.0)?, color: tint(v, "color", "floor")? ?? or.color, roughness: unit(v, "roughness", "floor")? ?? or.roughness }
 }
 pub fn floor_json(f: Floor) -> std.json.Value { obj().put("show", flag(f.show)).put("height", exact(f.height)).put("color", hex(f.color)).put("roughness", exact(f.roughness)).done() }
 
@@ -345,8 +380,8 @@ pub fn read_scene(v: std.json.Value) -> Scene fails { Fault } {
     known(v, "scene", "blood3d name tick camera sun environment floor lights nodes")?
     if at(v, "blood3d").as_u64() != .Some(1) { fail wrong("scene", "expected \"blood3d\": 1 at the top. This does not look like a scene file") }
     let s = Scene {
-        name: word(v, "name"), tick: whole(v, "tick", 0), camera: read_camera(at(v, "camera"))?, sun: read_sun(at(v, "sun"))?, air: read_air(at(v, "environment"))?, floor: read_floor(at(v, "floor"))?
-        lamps: [read_lamp(x)? for x in items(at(v, "lights"))], nodes: [read_node(x)? for x in items(at(v, "nodes"))]
+        name: text_of(v, "name", "scene")?, tick: whole_of(v, "tick", "scene", 0)?, camera: read_camera(at(v, "camera"))?, sun: read_sun(at(v, "sun"))?, air: read_air(at(v, "environment"))?, floor: read_floor(at(v, "floor"))?
+        lamps: [read_lamp(x)? for x in list_of(v, "lights", "scene")?], nodes: [read_node(x)? for x in list_of(v, "nodes", "scene")?]
     }
     sound(s)?
     s

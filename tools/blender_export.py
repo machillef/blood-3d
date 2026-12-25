@@ -15,7 +15,8 @@ import bpy
 def export(path, collection="", images="AUTO"):
     path = os.path.abspath(path)
     # Write beside the target and rename, so that a watching program never sees half a file.
-    part = path[: -len(".glb")] + ".part.glb"
+    stem, ext = os.path.splitext(path)
+    part = (stem if ext.lower() == ".glb" else path) + ".part.glb"
     bpy.ops.export_scene.gltf(
         filepath=part, export_format="GLB", export_yup=True, export_apply=True,
         export_animations=True, export_animation_mode="ACTIONS", export_force_sampling=True,
@@ -35,7 +36,19 @@ def after_save(*_):
 if __name__ == "__main__":
     args = sys.argv[sys.argv.index("--") + 1 :] if "--" in sys.argv else []
     if args:
-        export(args[0], args[args.index("--collection") + 1] if "--collection" in args else "")
+        out, collection, i = "", "", 0
+        while i < len(args):
+            if args[i] == "--collection":
+                if i + 1 >= len(args):
+                    sys.exit("--collection needs a name")
+                collection, i = args[i + 1], i + 2
+            elif not out:
+                out, i = args[i], i + 1
+            else:
+                sys.exit(f"unexpected argument: {args[i]}")
+        if not out:
+            sys.exit("name the .glb to write after --")
+        export(out, collection)
     elif bpy.app.background:
         sys.exit("name the .glb to write after --")
     else:

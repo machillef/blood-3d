@@ -71,7 +71,9 @@ static WGPUBindGroup tile_group(WGPUTextureView v) { return paint_group(v, tiles
 static uint32_t look_of(const uint32_t *slots) {
   for (uint32_t i = 0; i < look_count; i++)
     if (!memcmp(looks[i].slots, slots, MAPS * 4)) return i;
-  looks = realloc(looks, (look_count + 1) * sizeof *looks);
+  void *next = realloc(looks, (look_count + 1) * sizeof *looks);
+  if (!next) return fail("out of memory");
+  looks = next;
   memcpy(looks[look_count].slots, slots, MAPS * 4);
   looks[look_count].group = paint_group(tiles[slots[0]], tiles[slots[1]], tiles[slots[2]], tiles[slots[3]], tiles[slots[4]]);
   return look_count++;
@@ -117,21 +119,23 @@ uint32_t b3d_error(char *out, size_t n) {
 
 uint32_t b3d_texture(uint32_t slot, uint32_t data, uint32_t w, uint32_t h, uint32_t levels, const uint8_t *px, size_t n);
 void b3d_forget(void);
+void b3d_close(void);
 
 // Writes the name of the card into `name` and returns its length. `window` draws to the window of window.c.
 uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, size_t room) {
   static char card[200];
   if (!device) {
     instance = wgpuCreateInstance(NULL);
-    if (window && !(surface = b3d_surface(instance))) return fail("no X11 display for a window");
+    if (!instance) return fail("wgpu failed to start");
+    if (window && !(surface = b3d_surface(instance))) { b3d_close(); return fail("no X11 display for a window"); }
     wgpuInstanceRequestAdapter(instance, &(WGPURequestAdapterOptions){.compatibleSurface = surface, .backendType = WGPUBackendType_Vulkan, .powerPreference = WGPUPowerPreference_HighPerformance, .forceFallbackAdapter = getenv("B3D_SOFTWARE") != NULL}, (WGPURequestAdapterCallbackInfo){.mode = WGPUCallbackMode_AllowSpontaneous, .callback = got_adapter});
-    if (!adapter) return fail("no Vulkan graphics card");
+    if (!adapter) { b3d_close(); return fail("no Vulkan graphics card"); }
     WGPUAdapterInfo info = {0};
     wgpuAdapterGetInfo(adapter, &info);
     snprintf(card, sizeof card, "%.*s", (int)info.device.length, info.device.data);
     wgpuAdapterInfoFreeMembers(info);
     wgpuAdapterRequestDevice(adapter, &(WGPUDeviceDescriptor){.uncapturedErrorCallbackInfo = {.callback = on_error}}, (WGPURequestDeviceCallbackInfo){.mode = WGPUCallbackMode_AllowSpontaneous, .callback = got_device});
-    if (!device) return fail("the graphics card refused to start");
+    if (!device) { b3d_close(); return fail("the graphics card refused to start"); }
     queue = wgpuDeviceGetQueue(device);
     screen_format = surface ? WGPUTextureFormat_BGRA8Unorm : WGPUTextureFormat_RGBA8Unorm;
 
@@ -149,10 +153,11 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
 
     WGPUShaderSourceWGSL source = {.chain.sType = WGPUSType_ShaderSourceWGSL, .code = {wgsl, len}};
     module = wgpuDeviceCreateShaderModule(device, &(WGPUShaderModuleDescriptor){.nextInChain = &source.chain});
-    if (error[0]) return 0;
+    if (error[0]) { wgpuPipelineLayoutRelease(lights); b3d_close(); return 0; }
     shadow_pipes[0] = pipeline((Pipe){"sun_vs", "shadow_fs", 0, DEPTH, 1, 1, .layout = lights});
     shadow_pipes[1] = pipeline((Pipe){"sky_vs", "shadow_fs", 0, DEPTH, 1, 1, .layout = lights});
     lamp_pipe = pipeline((Pipe){"lamp_vs", "lamp_fs", 0, DEPTH, 1, 1, .far_is_zero = 1, .layout = lights});
+    wgpuPipelineLayoutRelease(lights);
     part_pipe = pipeline((Pipe){"part_vs", "part_fs", HDR, DEPTH, 4, 1, .layout = scene});
     floor_pipe = pipeline((Pipe){"floor_vs", "floor_fs", HDR, DEPTH, 4, .layout = scene});
     sky_pipe = pipeline((Pipe){"screen_vs", "sky_fs", HDR, DEPTH, 4, .no_write = 1, .layout = scene});
@@ -161,7 +166,7 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
     bright_pipe = pipeline((Pipe){"screen_vs", "bright_fs", HDR, 0, 1, .layout = scene});
     down_pipe = pipeline((Pipe){"screen_vs", "down_fs", HDR, 0, 1, .layout = scene});
     up_pipe = pipeline((Pipe){"screen_vs", "up_fs", HDR, 0, 1, .add = 1, .layout = scene});
-    if (error[0]) return 0;
+    if (error[0]) { b3d_close(); return 0; }
 
     WGPUTextureUsage drawn = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
     for (int i = 0; i < 2; i++) maps[i] = view_of(texture(SHADOW, SHADOW, DEPTH, 1, 1, drawn));
@@ -169,9 +174,10 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
     grow(&parts, &parts_size, 176);
     grow(&moving, &moving_size, 32);
     grow(&joints, &joints_size, 48);
-    if (!b3d_texture(0, 0, 1, 1, 1, (uint8_t[]){255, 255, 255, 255}, 4)) return 0;
+    if (!b3d_texture(0, 0, 1, 1, 1, (uint8_t[]){255, 255, 255, 255}, 4)) { b3d_close(); return 0; }
     plain_group = tile_group(tiles[0]);
     b3d_forget();
+    if (error[0]) { b3d_close(); return 0; }
   }
   size_t n = strlen(card) < room ? strlen(card) : room;
   memcpy(name, card, n);
@@ -204,6 +210,7 @@ void b3d_forget(void) {
   while (look_count) wgpuBindGroupRelease(looks[--look_count].group);
 }
 uint32_t b3d_geometry(const uint32_t *v, size_t nv, const uint32_t *i, size_t ni) {
+  if (verts) wgpuBufferRelease(verts), wgpuBufferRelease(indices);
   verts = buffer(nv * 4, WGPUBufferUsage_Vertex);
   indices = buffer(ni * 4, WGPUBufferUsage_Index);
   wgpuQueueWriteBuffer(queue, verts, 0, v, nv * 4);
@@ -213,20 +220,28 @@ uint32_t b3d_geometry(const uint32_t *v, size_t nv, const uint32_t *i, size_t ni
 
 uint32_t b3d_texture(uint32_t slot, uint32_t data, uint32_t w, uint32_t h, uint32_t levels, const uint8_t *px, size_t n) {
   if (slot >= SLOTS) return fail("too many textures");
+  if (!w || !h || !levels) return fail("a texture has zero size");
+  size_t need = 0;
+  for (uint32_t l = 0, lw = w, lh = h; l < levels; l++) {
+    size_t size = (size_t)lw * lh * 4;
+    if (size > n - need) return fail("a texture has too few pixels");
+    need += size;
+    lw = lw > 1 ? lw / 2 : 1, lh = lh > 1 ? lh / 2 : 1;
+  }
   WGPUTexture t = texture(w, h, data ? WGPUTextureFormat_RGBA8Unorm : WGPUTextureFormat_RGBA8UnormSrgb, 1, levels, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
   for (uint32_t l = 0; l < levels; l++) {
     size_t size = (size_t)w * h * 4;
-    if (size > n) return fail("a texture has too few pixels");
     wgpuQueueWriteTexture(queue, &(WGPUTexelCopyTextureInfo){.texture = t, .mipLevel = l}, px, size, &(WGPUTexelCopyBufferLayout){.bytesPerRow = w * 4, .rowsPerImage = h}, &(WGPUExtent3D){w, h, 1});
-    px += size, n -= size;
+    px += size;
     w = w > 1 ? w / 2 : 1, h = h > 1 ? h / 2 : 1;
   }
+  if (tiles[slot]) wgpuTextureViewRelease(tiles[slot]);
   tiles[slot] = view_of(t);
   return !error[0];
 }
 
 static void resize(uint32_t w, uint32_t h) {
-  if (w == width && h == height) return;
+  if (!w || !h || (w == width && h == height)) return;
   if (color) {
     WGPUTextureView old[] = {color, depth, hdr, sum};
     for (int i = 0; i < 4; i++) wgpuTextureViewRelease(old[i]);
@@ -268,6 +283,7 @@ static int light_lamps(uint32_t n) {
 }
 
 uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const float *p, size_t np, const float *j, size_t nj, const uint32_t *d, size_t nd, const uint32_t *tree, size_t nt) {
+  if (!w || !h) return fail("picture size must be at least 1x1");
   if (lamps > 8) return fail("too many lamps");
   // The shader gets the part and the side of a shadow cube in one number.
   if (nd / DRAW > 0xfffff) return fail("too many parts");
@@ -290,10 +306,14 @@ uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const
   smooth_floor = floor;
   if (np) wgpuQueueWriteBuffer(queue, parts, 0, p, np * 4);
   if (nj) wgpuQueueWriteBuffer(queue, joints, 0, j, nj * 4);
-  draws = realloc(draws, nd * 4 + 4);
+  void *next_draws = realloc(draws, nd * 4 + 4);
+  if (!next_draws) return fail("out of memory");
+  draws = next_draws;
   memcpy(draws, d, nd * 4);
   draw_count = nd / DRAW;
-  draw_looks = realloc(draw_looks, draw_count * 4 + 4);
+  void *next_looks = realloc(draw_looks, draw_count * 4 + 4);
+  if (!next_looks) return fail("out of memory");
+  draw_looks = next_looks;
   for (uint32_t i = 0; i < draw_count; i++) draw_looks[i] = look_of(draws + i * DRAW + 3);
   passes = 0;
   return !error[0];
@@ -409,7 +429,7 @@ uint32_t b3d_finish(uint32_t glowing, uint8_t *out, size_t n) {
   wgpuTextureViewRelease(v);
   if (surface) {
     send(enc);
-    wgpuSurfacePresent(surface);
+    if (wgpuSurfacePresent(surface) != WGPUStatus_Success || current.status == WGPUSurfaceGetCurrentTextureStatus_SuccessSuboptimal) width = 0;
     wgpuTextureRelease(to);
     wgpuDevicePoll(device, 0, NULL);
     return !error[0];
@@ -438,9 +458,29 @@ uint32_t b3d_finish(uint32_t glowing, uint8_t *out, size_t n) {
 }
 
 void b3d_close(void) {
-  if (!device) return;
-  wgpuDevicePoll(device, 1, NULL);
-  if (surface) wgpuSurfaceUnconfigure(surface), wgpuSurfaceRelease(surface);
-  wgpuDeviceDestroy(device);
-  device = NULL;
+  if (device) {
+    wgpuDevicePoll(device, 1, NULL);
+    if (surface) wgpuSurfaceUnconfigure(surface);
+    wgpuDeviceDestroy(device);
+  }
+  if (surface) wgpuSurfaceRelease(surface);
+  if (adapter) wgpuAdapterRelease(adapter);
+  if (instance) wgpuInstanceRelease(instance);
+  free(looks), free(draws), free(draw_looks);
+  instance = NULL, surface = NULL, adapter = NULL, device = NULL, queue = NULL;
+  globals = verts = indices = parts = joints = still = moving = NULL;
+  parts_size = joints_size = moving_size = 0;
+  target = NULL;
+  color = depth = hdr = sum = maps[0] = maps[1] = swatches = lamp_maps = NULL;
+  memset(tiles, 0, sizeof tiles), memset(halves, 0, sizeof halves), memset(lamp_sides, 0, sizeof lamp_sides), memset(lamp_empty, 0, sizeof lamp_empty);
+  smooth = compare = NULL;
+  light_layout = scene_layout = paint_layout = NULL;
+  light_group = scene_group = plain_group = hdr_group = sum_group = bloom_group = NULL;
+  memset(half_groups, 0, sizeof half_groups);
+  looks = NULL, look_count = 0;
+  shadow_pipes[0] = shadow_pipes[1] = lamp_pipe = part_pipe = floor_pipe = sky_pipe = add_pipe = finish_pipe = mirror_pipe = mirror_floor_pipe = bright_pipe = down_pipe = up_pipe = NULL;
+  module = NULL, scene = NULL;
+  draws = draw_looks = NULL;
+  width = height = draw_count = lamp_count = passes = smooth_floor = 0;
+  rebind = 0;
 }

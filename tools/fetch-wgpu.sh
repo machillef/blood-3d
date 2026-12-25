@@ -18,4 +18,5 @@ rm -rf app/wgpu
 mkdir -p app/wgpu
 find "$tmp/sdk" -name '*.h' -exec cp {} app/wgpu/ \;
 find "$tmp/sdk" -name 'libwgpu_native.so' -exec cp {} app/wgpu/ \;
+[[ -f app/wgpu/wgpu.h && -f app/wgpu/libwgpu_native.so ]] || { echo "wgpu-native: expected headers and library missing from archive" >&2; exit 1; }
 touch "app/wgpu/$version"

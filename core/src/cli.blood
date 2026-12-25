@@ -34,17 +34,38 @@ pub fn command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
         return say(out, 0)
     }
     if args[0] == "--version" { return say("blood-3d $VERSION\n", 0) }
-    if args[0] == "mcp" { return serve() }
-    for a in args { if a == "--help" || a == "-h" { return about_one(args[0]) } }
+    if args[0] == "mcp" {
+        if args.len() > 1 {
+            if args[1] == "--help" || args[1] == "-h" { return say("blood-3d mcp\n\nStarts the MCP JSON-RPC server on stdin and stdout.\n", 0) }
+            return sorry("bad_argument", "mcp takes no arguments", "Run: blood-3d mcp")
+        }
+        return serve()
+    }
+    if wants_help(args) { return about_one(args[0]) }
     let began = std.sys.Clock.now()
     let s = Session.new()
     s.log = Log.here()
     try {
         if args[0] == "watch" { return watch(mut s, args, began)? }
-        let out = if args[0] == "guide" { guide() } else if args[0] == "pace" { let t = door("pace")?; let given = read_args(t, args)?; fits(given, t, "")?; pretty(pace(mut s, given)?) } else { pretty(run(mut s, args[0], with_picture(args[0], read_args(tool(args[0])?, args)?))?.data) }
+        let out = if args[0] == "guide" { let t = tool("guide")?; fits(read_args(t, args)?, t, "")?; guide() } else if args[0] == "pace" { let t = door("pace")?; let given = read_args(t, args)?; fits(given, t, "")?; pretty(pace(mut s, given)?) } else { pretty(run(mut s, args[0], with_picture(args[0], read_args(tool(args[0])?, args)?))?.data) }
         s.log.note("cli", args[0], began, "")
         say(out, 0)
     } catch { Fault { code, says, hint } => { s.log.note("cli", args[0], began, code); sorry(code, says, hint) } }
+}
+priv fn wants_help(args: [str]) -> bool {
+    let .Ok(t) = (try door(args[0])) else { return for a in args { if a == "--help" || a == "-h" { break true } } else { false } }
+    let i: u64 = 1
+    while i < args.len() {
+        let one = args[i]
+        if one == "--help" || one == "-h" { return true }
+        i += 1
+        if one.starts_with("--") {
+            let name = one[2..]
+            let kind = for a in t.args { if a.name == name { break a.kind.clone() } } else { "" }
+            if kind != "" && (kind != "flag" || (i < args.len() && (args[i] == "true" || args[i] == "false" || args[i] == "null"))) { i += 1 }
+        }
+    }
+    false
 }
 priv fn about_one(name: str) -> u8 needs { std.sys.Stdio } { try { say(help(door(name)?), 0) } catch { Fault { code, says, hint } => sorry(code, says, hint) } }
 
@@ -59,17 +80,22 @@ priv fn with_picture(name: str, args: std.json.Value) -> std.json.Value {
 
 pub fn read_args(t: Tool, args: [str]) -> std.json.Value needs { std.sys.Stdio, std.sys.Fs } fails { Fault } {
     let o = obj()
+    let seen: Set<str> = Set.new<str>()
     let i: u64 = 1
     while i < args.len() {
         let one = args[i].clone()
         i += 1
         if !one.starts_with("--") {
             if i != 2 { fail Fault { code: "bad_argument", says: "unexpected word \"$one\"", hint: "Only the scene comes without a name. Everything else is --argument value." } }
+            let has_scene = for a in t.args { if a.name == "scene" { break true } } else { false }
+            if !has_scene { fail bad("${t.name}: unexpected word \"$one\"") }
+            let _ = seen.insert("scene")
             o = (move o).put("scene", text(one))
             continue
         }
         let name = one[2..].clone()
         let kind = for a in t.args { if a.name == name { break a.kind.clone() } } else { fail Fault { code: "bad_argument", says: "${t.name}: unknown argument --$name", hint: "Arguments: ${std.text.join(["--${a.name}" for a in t.args], ", ")}" } }
+        if !seen.insert(name.clone()) { fail bad("${t.name}: --$name was given twice") }
         if kind == "flag" && (i >= args.len() || (args[i] != "true" && args[i] != "false" && args[i] != "null")) { o = (move o).put(name, flag(true)); continue }
         if i >= args.len() { fail bad("${t.name}: --$name needs a value") }
         o = (move o).put(name, read_value(args[i], kind, name)?)
@@ -92,13 +118,17 @@ priv fn read_value(v: str, kind: str, name: str) -> std.json.Value needs { std.s
 /// Draws the scene again each time it or one of its GLB files changes. A broken save is reported and waited out.
 /// The usage log gets one line for all of it, with the time to the first picture.
 priv fn watch(mut s: Session, args: [str], began: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, Gpu } fails { Fault } {
-    let given = with_picture("render", read_args(door("watch")?, args)?)
-    let times = whole(given, "times", 0)
-    given = merged(given, obj().put("times", .Null).done())
+    let t = door("watch")?
+    let raw = read_args(t, args)?
+    fits(raw, t, "")?
+    let times: u64 = if at(raw, "times").is_null() { 0 } else { sized(raw, "times", 0, 1, 100000000)?.to_u64() }
+    let given = with_picture("render", merged(raw, obj().put("times", .Null).done()))
+    let path = word(given, "scene")
+    if stamp_of(path) == "" { fail Fault { code: "no_file", says: "cannot read $path", hint: "Start a new scene with open and new." } }
     let seen: str = ""
     let done: u64 = 0
     while true {
-        let now = marks(word(given, "scene"))
+        let now = marks(path)
         if now != seen {
             seen = now
             let err = ""
@@ -106,7 +136,7 @@ priv fn watch(mut s: Session, args: [str], began: u64) -> u8 needs { std.sys.Std
             if done == 0 { s.log.note("cli", "watch", began, err) }
             if say("${line.encode()}\n", 0) != 0 { return 1 }
             done += 1
-            if done == times { return 0 }
+            if times > 0 && done == times { return 0 }
         }
         std.sys.Clock.sleep(std.time.Duration { ns: 200000000 })
     }

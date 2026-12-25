@@ -283,7 +283,7 @@ pub fn corners(s: Scene, posed: Posed, lib: Library, top: Option<u64>) -> Vec<ma
 /// Moves the scene on. Bodies fall, bounce on the floor and come to rest. Splitting a run changes nothing.
 pub fn advance(mut s: Scene, lib: Library, cast: Cast, ticks: u64) {
     let feet: Vec<f32> = [0.0f32 for _ in s.nodes]
-    if (for n in s.nodes { if n.body.is_some() { break true } } else { false }) {
+    if s.floor.show && (for n in s.nodes { if n.body.is_some() { break true } } else { false }) {
         // How far each body reaches below its origin, measured at the origin and without motion.
         let still = Scene { tick: 0, ..s.clone() }
         for i in 0..still.nodes.len() { still.nodes[i].motion = []; if still.nodes[i].body.is_some() { still.nodes[i].position = math.Vec3.ZERO } }
@@ -297,10 +297,12 @@ pub fn advance(mut s: Scene, lib: Library, cast: Cast, ticks: u64) {
             let .Some(b) = s.nodes[i].body else { continue }
             let v = b.velocity.sub(math.Vec3.new(0.0, b.gravity * dt, 0.0))
             let at = s.nodes[i].position.add(v.scale(dt))
-            let low = s.floor.height + feet[i]
-            if at.y <= low && v.y <= 0.0 {
-                at = math.Vec3.new(at.x, low, at.z)
-                v = if -v.y * b.bounce < 0.25 { math.Vec3.ZERO } else { math.Vec3.new(v.x * 0.9, -v.y * b.bounce, v.z * 0.9) }
+            if s.floor.show {
+                let low = s.floor.height + feet[i]
+                if at.y <= low && v.y <= 0.0 {
+                    at = math.Vec3.new(at.x, low, at.z)
+                    v = if -v.y * b.bounce < 0.25 { math.Vec3.ZERO } else { math.Vec3.new(v.x * 0.9, -v.y * b.bounce, v.z * 0.9) }
+                }
             }
             s.nodes[i].position = at
             s.nodes[i].body = .Some(Body { velocity: v, ..b })
