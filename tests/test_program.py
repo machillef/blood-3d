@@ -491,7 +491,7 @@ class Doors(Program):
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
         self.assertEqual(len(listed), 18)
-        for name, words in (("watch", ["times number", "passes number"]), ("view", ["frames number", "Drag to turn"])):
+        for name, words in (("watch", ["times number", "passes number"]), ("view", ["frames number", "Drag to turn"]), ("pace", ["frames number", "rays flag"])):
             for flag in ("--help", "-h"):
                 r = subprocess.run([PROGRAM, name, flag], capture_output=True, text=True, timeout=10)
                 self.assertEqual((r.returncode, r.stdout.startswith(f"blood-3d {name} SCENE")), (0, True), r.stdout)
@@ -666,6 +666,31 @@ class Live(Program):
         self.assertEqual(camera(lambda c: c["fov"] == 60), {**turned, "fov": 60}, "the lens changes, the view stays")
         do("key", "Escape")
         self.assertEqual(p.wait(10), 0)
+
+    def test_pace_measures_and_leaves_the_scene_alone(self):
+        self.start(BALL)
+        before = self.scene.read_bytes()
+        got = cli("pace", self.scene, "--frames", 5, "--width", 160, "--height", 96)
+        self.assertEqual((got["frames"], got["width"], got["height"]), (5, 160, 96))
+        self.assertTrue(0 < got["frame_ms"] <= got["slow_frame_ms"] and got["fps"] > 0, got)
+        self.assertEqual(self.scene.read_bytes(), before)
+
+    def game(self, *args):
+        return [str(Path(PROGRAM).with_name("lamplighter")), "--scene", str(ROOT / "games" / "lamplighter" / "scene.json"), *map(str, args)]
+
+    def test_a_game_plays_the_same_from_a_script_every_time(self):
+        run = lambda *more: json.loads(subprocess.run(self.game("--keys", "40 w, 1 e, 40 w, 1 e, 80 a, 20 w, 1 e, 200", *more), capture_output=True, text=True, timeout=120, check=True).stdout)
+        first = run("--out", self.dir / "won.png")
+        self.assertTrue(first["game"]["won"], first)
+        self.assertEqual(first, run())
+        self.assertEqual((len(pixels(self.dir / "won.png")[0])), 1280)
+
+    @unittest.skipUnless(shutil.which("xvfb-run") and shutil.which("xdotool"), "needs Xvfb and xdotool")
+    def test_real_keys_move_the_player_in_the_window(self):
+        play = "\"$@\" & p=$!; sleep 4; xdotool keydown d; sleep 1.5; xdotool keyup d; sleep .3; xdotool key Escape; wait $p"
+        r = subprocess.run(["xvfb-run", "-a", "bash", "-c", play, "game", *self.game()], capture_output=True, text=True, timeout=60, env={**os.environ, "B3D_SOFTWARE": "1"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertGreater(json.loads(r.stdout)["at"][0], 1.4)
 
     def test_without_a_display_the_window_says_so(self):
         self.start(BALL)

@@ -1,5 +1,6 @@
 // One X11 window: it opens, reports the mouse and keys, and closes. Blood decides what they mean.
 #include "gpu.h"
+#include <X11/XKBlib.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
@@ -9,6 +10,7 @@ static Display *display;
 static Window window;
 static Atom quit;
 static uint32_t width, height;
+static uint8_t held[256];  // bit 0: down, bit 1: pressed since b3d_keys last looked
 
 uint32_t b3d_window(const char *title, size_t len, uint32_t w, uint32_t h) {
   char name[200] = {0};
@@ -18,7 +20,9 @@ uint32_t b3d_window(const char *title, size_t len, uint32_t w, uint32_t h) {
   XStoreName(display, window, name);
   quit = XInternAtom(display, "WM_DELETE_WINDOW", False);
   XSetWMProtocols(display, window, &quit, 1);
-  XSelectInput(display, window, KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | StructureNotifyMask);
+  XSelectInput(display, window, KeyPressMask | KeyReleaseMask | FocusChangeMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | StructureNotifyMask);
+  // A key that is held down must not look as if it were let go again and again.
+  XkbSetDetectableAutoRepeat(display, True, NULL);
   XMapWindow(display, window);
   XSync(display, False);
   return 1;
@@ -37,11 +41,16 @@ uint32_t b3d_events(float *out, size_t n) {
     XNextEvent(display, &e);
     if (e.type == ClientMessage && (Atom)e.xclient.data.l[0] == quit) return 0;
     if (e.type == ConfigureNotify) width = e.xconfigure.width, height = e.xconfigure.height;
-    if (e.type == KeyPress) {
+    if (e.type == KeyPress || e.type == KeyRelease) {
       KeySym k = XLookupKeysym(&e.xkey, 0);
-      if (k == XK_Escape || k == XK_q) return 0;
-      if (k < 256) out[5] = k;
+      if (e.type == KeyPress && k == XK_Escape) return 0;
+      if (e.type == KeyPress && k < 256) out[5] = k;
+      // The numbers of play.blood.
+      k = k == XK_Left ? 1 : k == XK_Right ? 2 : k == XK_Up ? 3 : k == XK_Down ? 4 : k == XK_Shift_L || k == XK_Shift_R ? 5 : k;
+      if (k < 256) held[k] = e.type == KeyRelease ? held[k] & 2 : held[k] & 1 ? held[k] : 3;
     }
+    // The release goes to another window, so nothing would ever let go.
+    if (e.type == FocusOut) memset(held, 0, sizeof held);
     if (e.type == ButtonPress && (e.xbutton.button == 4 || e.xbutton.button == 5)) out[4] += e.xbutton.button == 4 ? 1 : -1;
     if (e.type == MotionNotify) {
       int slide = e.xmotion.state & (Button2Mask | Button3Mask);
@@ -51,6 +60,10 @@ uint32_t b3d_events(float *out, size_t n) {
   }
   out[6] = width, out[7] = height;
   return 1;
+}
+void b3d_keys(uint8_t *out, size_t n) {
+  memcpy(out, held, n < sizeof held ? n : sizeof held);
+  for (int i = 0; i < 256; i++) held[i] &= 1;
 }
 void b3d_window_close(void) {
   if (display) XCloseDisplay(display);

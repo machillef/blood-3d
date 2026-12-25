@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 672, SLOTS = 4096, DRAW = 9, MAPS = 5, HALVES = 7, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
+enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 672, SLOTS = 4096, DRAW = 9, MAPS = 5, HALVES = 7, SKY_SAMPLED = 63, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
 #define STR(s) (WGPUStringView){s, WGPU_STRLEN}
 #define HDR WGPUTextureFormat_RGBA16Float
 #define DEPTH WGPUTextureFormat_Depth32Float
@@ -337,7 +337,8 @@ uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *cast
   if (n * 4 != GLOBALS) return fail("the shader expects other globals");
   wgpuQueueWriteBuffer(queue, globals, 0, g, GLOBALS);
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, NULL);
-  for (int i = 0; i < 2; i++) {
+  // A picture of one pass takes the average light of the sky and reads no shadows from it.
+  for (int i = 0; i < (g[SKY_SAMPLED] > 0 ? 2 : 1); i++) {
     WGPURenderPassEncoder p = pass(enc, NULL, NULL, maps[i], 1, 0);
     draw_parts(p, shadow_pipes[i], light_group, NULL, draw_count, 0, ALL);
     end(p);
@@ -397,7 +398,7 @@ uint32_t b3d_finish(uint32_t glowing, uint8_t *out, size_t n) {
       return 1;
     }
     to = current.texture;
-  } else if (n != (size_t)width * height * 4)
+  } else if (n && n != (size_t)width * height * 4)
     return fail("the picture has another size than its buffer");
   WGPUTextureView v = wgpuTextureCreateView(to, NULL);
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, NULL);
@@ -411,6 +412,12 @@ uint32_t b3d_finish(uint32_t glowing, uint8_t *out, size_t n) {
     wgpuSurfacePresent(surface);
     wgpuTextureRelease(to);
     wgpuDevicePoll(device, 0, NULL);
+    return !error[0];
+  }
+  if (!n) {
+    // Nobody wants to see it. Wait for the card, so that a caller can measure it.
+    send(enc);
+    wgpuDevicePoll(device, 1, NULL);
     return !error[0];
   }
   uint32_t row = (width * 4 + 255) & ~255u;

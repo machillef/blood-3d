@@ -1,0 +1,70 @@
+/// Walking, walls and scripts of keys, without a card.
+namespace b3d
+
+/// A floor with a wall at x = 2, a low step at x = -2 and a table to walk under.
+fn hall() -> Stage needs { std.sys.Fs } fails { Fault } {
+    std.sys.Fs.write_atomic("/hall.json", "{\"blood3d\":1,\"nodes\":[{\"id\":\"wall\",\"position\":[2.05,0,0],\"shape\":{\"kind\":\"box\",\"size\":[0.1,3,8]}},{\"id\":\"step\",\"position\":[-3,0,0],\"shape\":{\"kind\":\"box\",\"size\":[2,0.05,8]}},{\"id\":\"beam\",\"position\":[0,1,3],\"shape\":{\"kind\":\"box\",\"size\":[2,0.1,0.5]}},{\"id\":\"me\",\"shape\":{\"kind\":\"sphere\",\"radius\":0.2}}]}") ?? ()
+    let s = Stage.open("/hall.json")?
+    let me = s.node("me")?
+    s.build_walls(me)
+    s
+}
+fn walked(s: Stage, tall: f32, step: math.Vec3, ticks: u64) -> Walker {
+    let w = Walker { at: math.Vec3.ZERO, radius: 0.2, height: tall }
+    for _ in 0..ticks { w.walk(s.walls, s.scene.floor, step) }
+    w
+}
+test "walls stop, low steps carry, and beams stop only the tall" {
+    provide { std.sys.MemFs } {
+        let s = hall()?
+        assert s.walls.len() == 3
+        // Straight on it stops a radius from the wall. At an angle it slides along.
+        let w = walked(s, 0.8, math.Vec3.new(0.05, 0.0, 0.0), 100)
+        assert (w.at.x - 1.8).abs() < 0.001 && w.at.z.abs() < 0.001 && w.stands
+        let along = walked(s, 0.8, math.Vec3.new(0.05, 0.0, -0.03), 100)
+        assert (along.at.x - 1.8).abs() < 0.001 && (along.at.z + 3.0).abs() < 0.02
+        // Much faster than the wall is thick.
+        assert walked(s, 0.8, math.Vec3.new(5.0, 0.0, 0.0), 3).at.x < 1.81
+        let up = walked(s, 0.8, math.Vec3.new(-0.02, 0.0, 0.0), 150)
+        assert (up.at.x + 3.0).abs() < 0.1 && (up.at.y - 0.05).abs() < 0.01 && up.stands
+        assert walked(s, 0.8, math.Vec3.new(0.0, 0.0, 0.05), 80).at.z > 3.9 && walked(s, 1.6, math.Vec3.new(0.0, 0.0, 0.05), 80).at.z < 2.8
+    }
+}
+test "who steps off an edge falls and lands" {
+    provide { std.sys.MemFs } {
+        let s = hall()?
+        let w = Walker { at: math.Vec3.new(0.0, 2.0, 0.0), radius: 0.2, height: 0.8 }
+        w.walk(s.walls, s.scene.floor, math.Vec3.ZERO)
+        assert !w.stands && w.fall > 0.0
+        for _ in 0..60 { w.walk(s.walls, s.scene.floor, math.Vec3.ZERO) }
+        assert w.stands && w.at.y == 0.0 && w.fall == 0.0
+    }
+}
+test "the nearest point of a triangle is right at corners, edges and inside" {
+    let (a, b, c) = (math.Vec3.ZERO, math.Vec3.new(1.0, 0.0, 0.0), math.Vec3.new(0.0, 0.0, 1.0))
+    for (p, want) in [(math.Vec3.new(-1.0, 1.0, -1.0), a), (math.Vec3.new(3.0, 0.0, 0.0), b), (math.Vec3.new(0.0, 2.0, 5.0), c), (math.Vec3.new(0.5, 1.0, -2.0), math.Vec3.new(0.5, 0.0, 0.0)), (math.Vec3.new(-2.0, 0.0, 0.25), math.Vec3.new(0.0, 0.0, 0.25)), (math.Vec3.new(1.0, 0.0, 1.0), math.Vec3.new(0.5, 0.0, 0.5)), (math.Vec3.new(0.25, -4.0, 0.25), math.Vec3.new(0.25, 0.0, 0.25))] {
+        assert nearest(p, a, b, c).distance(want) < 0.00001
+    }
+}
+
+/// Counts what reaches it.
+struct Counter { ticks: u64 = 0, held: u64 = 0, hits: u64 = 0 }
+impl Game for Counter {
+    fn start(mut s: Stage) -> Counter fails { Fault } { let _ = s.node("me")?; Counter {} }
+    fn tick(mut g: Counter, mut s: Stage, i: Input) {
+        let _ = s.scene.tick
+        g.ticks += 1
+        if i.down('e') { g.held += 1 }
+        if i.hit('e') { g.hits += 1 }
+    }
+    fn tell(g: Counter) -> std.json.Value { list([count(g.ticks), count(g.held), count(g.hits)]) }
+}
+test "a script holds keys down and presses them once" {
+    provide { std.sys.MemFs, NoGpu } {
+        let _ = hall()?
+        let told = rehearse<Counter>("/hall.json", "10 we, 5 e, 3, 1 e, 2 <^", "")?
+        // Held through two parts it is still one press.
+        assert at(told, "game").encode() == "[21,16,2]" && at(told, "tick").as_u64() == .Some(21)
+        for wrong in ["", "w", "0 w", "5 w e", "5 w,,"] { assert (try rehearse<Counter>("/hall.json", wrong, "")).ok().is_none() }
+    }
+}

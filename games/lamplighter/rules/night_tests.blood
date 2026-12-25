@@ -1,0 +1,37 @@
+/// The rules on the real yard, played by scripts of keys.
+namespace night
+
+const YARD: str = "games/lamplighter/scene.json"
+fn played(keys: str) -> std.json.Value needs { std.sys.Fs, b3d.Gpu } fails { b3d.Fault } { b3d.at(b3d.rehearse<Night>(YARD, keys, "")?, "game") }
+fn along(v: std.json.Value, i: u64) -> f64 { (v.at(i) ?? .Null).as_f64() ?? 99.0 }
+fn lit(v: std.json.Value) -> u64 { b3d.whole(v, "burning", 9) }
+
+test "a quick round lights all three and brings the dawn" {
+    provide { std.sys.SystemFs, b3d.NoGpu } {
+        let won = played("40 w, 1 e, 40 w, 1 e, 80 a, 20 w, 1 e")?
+        assert b3d.at(won, "won").as_bool() == .Some(true) && lit(won) == 3
+        // Starting over puts everything back.
+        let again = played("40 w, 1 e, 40 w, 1 e, 80 a, 20 w, 1 e, 1 r")?
+        assert b3d.at(again, "won").as_bool() == .Some(false) && lit(again) == 0
+    }
+}
+test "colours blend from one end to the other" {
+    assert blend(0x2f3858, 0x7a4c40, 0.0) == 0x2f3858 && blend(0x2f3858, 0x7a4c40, 1.0) == 0x7a4c40 && blend(0x000000, 0xff0080, 0.5) == 0x800040
+}
+test "lanterns go out, and only a near one can be lit" {
+    provide { std.sys.SystemFs, b3d.NoGpu } {
+        assert lit(played("1 e")?) == 0
+        assert lit(played("40 w, 1 e, 239")?) == 1 && lit(played("40 w, 1 e, 240")?) == 0
+        // Dawdling loses the first one before the last one burns.
+        let slow = played("40 w, 1 e, 150, 40 w, 1 e, 80 a, 20 w, 1 e")?
+        assert b3d.at(slow, "won").as_bool() == .Some(false) && lit(slow) == 2
+    }
+}
+test "nobody leaves the yard or walks through its walls" {
+    provide { std.sys.SystemFs, b3d.NoGpu } {
+        for keys in ["400 w", "400 a", "400 s", "400 d", "300 wa", "300 wd", "300 sa", "300 sd"] {
+            let at = b3d.at(played(keys)?, "at")
+            assert along(at, 0).abs() < 2.46 && along(at, 2) < 1.36 && along(at, 2) > -0.81 && along(at, 1) > 0.4 && along(at, 1) < 1.0
+        }
+    }
+}
