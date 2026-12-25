@@ -220,6 +220,12 @@ priv fn hex_str(c: u32) -> str {
     "#${std.enc.hex_str(bytes)}"
 }
 
+priv fn lines_of(buttons: [b3d.HudButton]) -> str {
+    let out = ""
+    for b in buttons { out = "$out${b.key}\t${b.label}\t${b.note}\t${if b.ready { "1" } else { "0" }}\n" }
+    out
+}
+
 priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
     if a.stages.len() == 0 { return }
     let title = if a.stages[0].hud.title != "" { a.stages[0].hud.title.clone() } else { a.stages[0].scene.name.clone() }
@@ -237,6 +243,25 @@ priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
         let ms_f = us % 1000
         let pad = if ms_f < 10 { "00$ms_f" } else if ms_f < 100 { "0$ms_f" } else { "$ms_f" }
         Page.text("#perf-tick", "$ms_i.$pad ms/tick")
+    }
+
+    let stats = ""
+    for t in a.stages[0].hud.stats { stats = "${stats}0\t${t.text}\t\t${hex_str(t.color)}\n" }
+    Page.items("#hud-stats", stats)
+    Page.items("#hud-buttons", lines_of(a.stages[0].hud.buttons))
+    let open = a.stages[0].hud.menu_title != ""
+    Page.show("#hud-menu", open)
+
+    if open {
+        Page.text("#menu-title", a.stages[0].hud.menu_title)
+        Page.text("#menu-text", a.stages[0].hud.menu_text)
+        Page.items("#menu-items", lines_of(a.stages[0].hud.menu))
+        Page.place("#hud-menu", if a.stages[0].hud.menu_low { "low" } else { "middle" }, 0.0)
+    }
+    Page.show("#hud-meter", a.stages[0].hud.meter != "")
+    if a.stages[0].hud.meter != "" {
+        Page.text("#meter-name", a.stages[0].hud.meter)
+        Page.place("#meter-fill", "", a.stages[0].hud.meter_pct.max(0.0).min(1.0).to_f64())
     }
 
     let aspect = a.width.to_f32() / a.height.to_f32().max(1.0)

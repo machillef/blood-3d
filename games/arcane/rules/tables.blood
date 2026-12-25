@@ -1,0 +1,102 @@
+/// What every tower, enemy, wave and boon is worth. Change the game here.
+namespace courtyard
+
+/// Where towers can stand, and the road between the portal and the sanctum. Both match art/models.py.
+const PADS: [(f32, f32); 8] = [(-7.2, 1.85), (-4.3, -0.10), (-4.5, -4.40), (-1.2, 2.35), (1.2, -2.35), (4.3, 0.10), (4.5, 4.40), (7.2, -1.85)]
+priv fn road(t: f32) -> math.Vec3 {
+    math.Vec3.new(-10.0 + 20.0 * t, 0.0, -3.2 * std.f32.sin(6.2831853 * t) * std.f32.sin(3.1415927 * t))
+}
+
+const ARCANE: u8 = 1
+const PYRO: u8 = 2
+const FROST: u8 = 3
+const STORM: u8 = 4
+const METEOR: u8 = 5
+const TOWERS: [str; 5] = ["", "Arcane", "Pyro", "Frost", "Storm"]
+const ROLES: [str; 5] = ["", "Fast bolts at one enemy", "Splash and armor, ground only", "Slows a small group", "Lightning that jumps"]
+const COLORS: [u32; 6] = [0xffffff, 0xa24dff, 0xff5a0a, 0x35ccff, 0xffc21a, 0xff4a0a]
+
+@derive(Copy) struct Power {
+    cost: i32, range: f32, damage: f32, wait: f32
+    splash: f32 = 0.0
+    /// The part of the speed that frost takes away, and for how many seconds.
+    slow: f32 = 0.0
+    chill: f32 = 0.0
+    jumps: u64 = 0
+}
+priv fn power(kind: u8, level: u8) -> Power {
+    if kind == ARCANE {
+        if level == 1 { Power { cost: 60, range: 4.9, damage: 24.0, wait: 0.60 } }
+        else if level == 2 { Power { cost: 55, range: 5.5, damage: 40.0, wait: 0.48 } }
+        else { Power { cost: 95, range: 6.2, damage: 64.0, wait: 0.38 } }
+    } else if kind == PYRO {
+        if level == 1 { Power { cost: 80, range: 5.1, damage: 38.0, wait: 1.42, splash: 1.95 } }
+        else if level == 2 { Power { cost: 70, range: 5.7, damage: 64.0, wait: 1.24, splash: 2.35 } }
+        else { Power { cost: 115, range: 6.3, damage: 104.0, wait: 1.06, splash: 2.75 } }
+    } else if kind == FROST {
+        if level == 1 { Power { cost: 70, range: 4.7, damage: 17.0, wait: 0.84, splash: 1.15, slow: 0.35, chill: 1.8 } }
+        else if level == 2 { Power { cost: 60, range: 5.3, damage: 29.0, wait: 0.70, splash: 1.40, slow: 0.42, chill: 2.2 } }
+        else { Power { cost: 90, range: 5.9, damage: 46.0, wait: 0.58, splash: 1.65, slow: 0.50, chill: 2.6 } }
+    } else {
+        if level == 1 { Power { cost: 95, range: 5.0, damage: 27.0, wait: 1.10, jumps: 2 } }
+        else if level == 2 { Power { cost: 80, range: 5.5, damage: 42.0, wait: 0.98, jumps: 3 } }
+        else { Power { cost: 125, range: 6.0, damage: 64.0, wait: 0.86, jumps: 4 } }
+    }
+}
+
+const SLIME: u8 = 0
+const DROP: u8 = 1
+const BLOB: u8 = 2
+const GOBLIN: u8 = 3
+const GOLEM: u8 = 4
+const BAT: u8 = 5
+const KING: u8 = 6
+/// `body` is the place in LOOKS. Armor is taken from every hit.
+struct Breed { name: str, body: u64, size: f32, hp: f32, speed: f32, gold: i32, armor: f32 = 0.0, harm: i32 = 1, tall: f32 }
+const BREEDS: [Breed; 7] = [
+    Breed { name: "slime", body: 0, size: 1.0, hp: 66.0, speed: 1.70, gold: 11, tall: 0.95 }
+    Breed { name: "droplet", body: 0, size: 0.6, hp: 30.0, speed: 2.20, gold: 3, tall: 0.8 }
+    Breed { name: "big slime", body: 0, size: 1.3, hp: 165.0, speed: 1.35, gold: 16, tall: 1.3 }
+    Breed { name: "goblin", body: 1, size: 1.0, hp: 48.0, speed: 2.55, gold: 10, tall: 1.5 }
+    Breed { name: "golem", body: 2, size: 1.0, hp: 245.0, speed: 0.98, gold: 24, armor: 9.0, harm: 2, tall: 2.0 }
+    Breed { name: "bat", body: 3, size: 1.0, hp: 58.0, speed: 2.15, gold: 11, tall: 1.1 }
+    Breed { name: "Golem King", body: 4, size: 1.75, hp: 1200.0, speed: 0.62, gold: 150, armor: 6.0, harm: 20, tall: 3.5 }
+]
+
+/// The nodes that the game copies. Enemies come first, then towers, then effects.
+const LOOKS: [str; 15] = ["slime", "goblin", "golem", "bat", "king", "arcane", "pyro", "frost", "storm", "orb", "shard", "ring", "halo", "disc", "puff"]
+const TOWER_LOOK: u64 = 4
+const ORB: u64 = 9
+const SHARD: u64 = 10
+const RING: u64 = 11
+const HALO: u64 = 12
+const DISC: u64 = 13
+const PUFF: u64 = 14
+
+/// One letter an enemy, a dot for a pause of two seconds. Then the seconds between them, and what to tell the player.
+const LETTERS: str = "sdBgovK"
+const WAVES: [(str, f32, str); 10] = [
+    ("sssss.sss", 1.15, "Slimes! Nothing to fear")
+    ("sgsgsg.gggg", 0.92, "Goblins are quick")
+    ("vvv.ssgss.vvv", 0.85, "Bats fly. Fire cannot reach them")
+    ("Bsgg.Bsgg.B", 0.90, "Big slimes burst into droplets")
+    ("ogg.oss.vvo", 0.95, "Golems wear armor. Hit them hard")
+    ("gggggg.vvvvv.BBB", 0.62, "A rush. Slow them down")
+    ("ooB.gggg.oo.vvvvv", 0.75, "Stone and wings together")
+    ("BBvvBBvv.gggggggg.oo", 0.62, "The courtyard shakes")
+    ("ooo.vvvvvv.BBBB.gggggg.ooo", 0.60, "The last gate before the king")
+    ("ggggg.K....vvvvv....BBB....ooo", 0.65, "The Golem King has come")
+]
+
+const BOONS: [(str, str); 10] = [
+    ("Violet Fury", "Arcane towers do 30% more damage")
+    ("Wildfire", "Pyro bursts are 25% wider and 15% stronger")
+    ("Deep Winter", "Chilled enemies take 25% more damage")
+    ("Forked Sky", "Storm lightning jumps to 2 more enemies")
+    ("Golden Touch", "Enemies drop 25% more gold")
+    ("Eagle Eyes", "All towers reach 12% farther")
+    ("Quick Hands", "All towers attack 12% faster")
+    ("Falling Star", "The meteor returns 35% sooner and hits 50% harder")
+    ("Mending", "The sanctum gets 6 lives back")
+    ("Treasure", "140 gold right now")
+]

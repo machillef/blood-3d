@@ -1,0 +1,56 @@
+/// Plays Arcane Courtyard without a window.
+namespace courtyard
+
+const SCENE: str = "games/arcane/scene.json"
+fn after(script: str) -> std.json.Value needs { std.sys.Fs, b3d.Gpu } fails { b3d.Fault } { b3d.at(b3d.rehearse<Courtyard>(SCENE, script, "")?, "game") }
+
+test "a tower costs gold, grows, and gives part of it back" {
+    provide { std.sys.SystemFs, b3d.NoGpu } {
+        let a = after("1 n, 1 >, 1 1, 1")?
+        assert b3d.whole(a, "towers", 0) == 1 && b3d.whole(a, "gold", 0) == 110
+        let b = after("1 n, 1 >, 1 1, 1 >, 1 u, 1")?
+        assert b3d.whole(b, "gold", 0) == 55
+        let c = after("1 n, 1 >, 1 1, 1 >, 1 u, 1 x, 1")?
+        assert b3d.whole(c, "towers", 9) == 0 && b3d.whole(c, "gold", 0) == 135
+    }
+}
+
+test "without towers the crystal breaks" {
+    provide { std.sys.SystemFs, b3d.NoGpu } {
+        let a = after("1 n, 1, 1 n, 4500, 1 1, 6000, 1 1, 6000")?
+        assert b3d.at(a, "phase").as_str() == .Some("lost") && b3d.whole(a, "lives", 9) == 0
+    }
+}
+
+fn press(mut s: b3d.Stage, mut g: Courtyard, key: u8) { let i = b3d.Input {}; i.keys[key.to_u64()] = 3; s.tick<Courtyard>(mut g, i) }
+/// A plain player: one order of building, upgrades when there is gold, the first blessing, the meteor on groups.
+fn play_through(careful: bool) -> Courtyard needs { std.sys.Fs, std.sys.Stdio } fails { b3d.Fault } {
+    let s = b3d.Stage.open(SCENE)?
+    let g = Courtyard.start(mut s)?
+    press(mut s, mut g, 'n')
+    let plan: [(u64, u8); 8] = [(3, ARCANE), (4, PYRO), (1, FROST), (5, STORM), (0, ARCANE), (7, PYRO), (2, STORM), (6, ARCANE)]
+    let last: u64 = 0
+    for n in 0..60000u64 {
+        if g.phase == .Won || g.phase == .Lost { break }
+        if g.wave != last { last = g.wave; let _ = b3d.say("wave ${g.wave} at ${g.time.to_u64()} s: lives ${g.lives}, gold ${g.gold}\n", 0) }
+        if g.phase == .Boon { press(mut s, mut g, '1'); continue }
+        if careful && n % 30 == 0 {
+            let done = for (p, kind) in plan { if g.towers[p].kind == 0 { let _ = g.gold >= power(kind, 1).cost && g.build(mut s, p, kind); break false } 
+                if g.towers[p].level < 2 { let _ = g.gold >= power(kind, 2).cost && g.upgrade(mut s, p); break false } } else { true }
+            if done { for (p, kind) in plan { if g.towers[p].level < 3 { let _ = g.gold >= power(kind, 3).cost && g.upgrade(mut s, p); break } } }
+            if g.meteor_wait <= 0.0 && g.enemies.len() > 4 && g.front() is .Some(at) { g.meteor(mut s, at) }
+        } else if !careful && n % 30 == 0 {
+            for (p, _) in plan { if g.towers[p].kind == 0 { let _ = g.gold >= 60 && g.build(mut s, p, ARCANE); break } }
+        }
+        if g.wave == 0 && n > 60 { press(mut s, mut g, 'n') } else { s.tick<Courtyard>(mut g, b3d.Input {}) }
+    }
+    let _ = b3d.say("careful $careful: wave ${g.wave}, lives ${g.lives}, gold ${g.gold}, kills ${g.kills}, ${g.time.to_u64()} s, nodes ${s.scene.nodes.len()}\n", 0)
+    g
+}
+
+test "a careful player wins and a careless one does not" {
+    provide { std.sys.SystemFs, std.sys.SystemStdio } {
+        assert play_through(true)?.phase == .Won
+        assert play_through(false)?.phase == .Lost
+    }
+}

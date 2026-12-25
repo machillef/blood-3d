@@ -209,6 +209,25 @@ const calls = {
   page_text(sp, sn, tp, tn) { const el = $(str(sp, sn)); if (el) el.textContent = str(tp, tn); },
   page_show(sp, sn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle("hidden", !on); },
   page_flag(sp, sn, cp, cn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle(str(cp, cn), !!on); },
+  page_items(sp, sn, tp, tn) {
+    const el = $(str(sp, sn)), lines = str(tp, tn);
+    if (!el || el.lines === lines) return;
+    el.lines = lines;
+    el.replaceChildren(...lines.split("\n").filter(Boolean).map((line) => {
+      const [key, label, note, ready] = line.split("\t");
+      const item = document.createElement(+key ? "button" : "span");
+      item.className = "item";
+      item.append(label);
+      if (note) item.appendChild(document.createElement("small")).textContent = note;
+      if (+key) { item.disabled = ready !== "1"; item.dataset.key = key; } else item.style.color = ready;
+      return item;
+    }));
+  },
+  page_place(sp, sn, cp, cn, part) {
+    const el = $(str(sp, sn));
+    if (cn) el.className = str(cp, cn);
+    el.style.width = part > 0 ? `${part * 100}%` : cn ? "" : "0";
+  },
   page_cursor(pointer) { canvas.style.cursor = pointer ? "pointer" : "default"; },
   page_now: () => performance.now(),
   page_bars(dp, dn, count) {
@@ -384,6 +403,11 @@ async function boot() {
     wasm.b3d_web_pointer_move(handle, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, e.movementX || 0, e.movementY || 0);
   });
   addEventListener("pointerup", (e) => wasm.b3d_web_pointer_up(handle, e.button));
+  // Taken when the button goes down, since the list may be built anew before it comes up again.
+  $("#hud").addEventListener("pointerdown", (e) => {
+    const key = +e.target.closest("button[data-key]:enabled")?.dataset.key;
+    if (key) { e.preventDefault(); wasm.b3d_web_key_down(handle, key, false); wasm.b3d_web_key_up(handle, key); }
+  });
   addEventListener("pointercancel", () => wasm.b3d_web_blur(handle));
   canvas.addEventListener("wheel", (e) => { e.preventDefault(); wasm.b3d_web_wheel(handle, e.deltaY); }, { passive: false });
   addEventListener("contextmenu", (e) => e.preventDefault());
@@ -391,6 +415,7 @@ async function boot() {
   $("#btn-audio")?.addEventListener("click", () => wasm.b3d_web_mute(handle));
 
   const tellBuf = wasm.blood_alloc(8192, 8) >>> 0;
+  if (location.hash.includes("debug")) document.body.classList.add("debug");
   window.__B3D = {
     tell: () => {
       const n = wasm.b3d_web_tell(handle, tellBuf, 8192);

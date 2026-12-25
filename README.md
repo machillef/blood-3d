@@ -107,11 +107,18 @@ build/lamplighter --keys "40 w, 1 e, 60" --out end.png # the same game from a sc
 # Build & pack any b3d.Game to pure-Blood WebAssembly (directory + single offline HTML):
 tools/build-web.sh lamplighter_web games/lamplighter/scene.json lamplighter "The Lamplighter"
 tools/build-web.sh sunstone_web games/sunstone/scene.json sunstone "Sunstone Citadel"
+tools/build-web.sh arcane_web games/arcane/scene.json arcane "Arcane Courtyard"
 # Open dist/lamplighter.html or dist/sunstone.html directly in any WebGL2 browser.
 ```
 
 [`games/sunstone`](games/sunstone) (**Sunstone Citadel**) is a 2.5D/3D pure-Blood action-tactics courtyard defense game (press `C` to toggle live between 2.5D Isometric Orthographic and 3D Perspective Orbit, `WASD` to move, Click/`Space` for Solar Bolts, `Q` for Solar Nova, `Shift` to Dash, `1`/`2`/`3` to build Arcane/Ember/Frost turrets, `U` to upgrade, `N` for next wave). Both `games/lamplighter` and `games/sunstone` run from the exact same Blood rules on native Vulkan, headless scripted tests, and browser WebGL2 (`0.03–0.27 ms/tick` in Chromium Wasm).
 
+![Arcane Courtyard](docs/renders/web-arcane.png)
+
+[`games/arcane`](games/arcane) (**Arcane Courtyard**) is a tower defense to play in the browser with the mouse, from start to end in about seven minutes: four towers with three levels, ten waves, a blessing to choose after every second wave, a meteor, and the Golem King. All its numbers are in [`tables.blood`](games/arcane/rules/tables.blood), and [`models.py`](games/arcane/art/models.py) makes all its models.
+
+- **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. The native window does not show the HUD yet.
+- **`Stage.spawn`** puts one more of a node in the scene while the game runs.
 - Not there yet: clip blending, moving obstacles, and ray-traced reflections in the WebGL2 backend.
 - `blood-3d pace SCENE` measures how fast a scene plays. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
 
@@ -184,7 +191,7 @@ At 64 passes, reflections take 0.8 s of the observatory (30% on top) and 0.3 s o
 | `app/` | Package `b3d_app`: `main`, the window loops, and the C that talks to wgpu-native and X11. |
 | `web/` | Package `b3d_web`: pure-Blood WebGL2 PBR/shadow/bloom renderer & browser game runtime (`wasm32-unknown-unknown`), plus the thin `web/host/` bridge (zero Three.js). |
 | `pack/` | Package `b3d_pack`: pure-Blood web bundler outputting `dist/<name>/` and a single offline `dist/<name>.html`. |
-| `games/` | Games (`lamplighter`, `sunstone`). Rules stay C-free so native, headless tests, and browser Wasm share one Blood core. |
+| `games/` | Games (`lamplighter`, `sunstone`, `arcane`). Rules stay C-free so native, headless tests, and browser Wasm share one Blood core. |
 | `tests/`, `tools/`, `examples/` | Outside tests, build and measuring scripts, the showcase. `tools/cc` makes the program look for wgpu-native beside itself. |
 
 All models, textures and pictures here are original. MIT license.
