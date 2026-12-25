@@ -749,88 +749,25 @@ def build_crystal_sanctum(out_path):
 def build_arena_courtyard(out_path):
     clear_scene()
     grass = mat_grass("courtyard_grass", seed=705)
-    earth = mat_earth("courtyard_earth", seed=745)
     road_stone = mat_sandstone("courtyard_road", light="#f0dbb6", dark="#bc9c70", seed=181, scale_cells=7)
     trim_stone = mat_sandstone("courtyard_balustrade", light="#ead4ae", dark="#ae8d63", seed=191, scale_cells=5)
     foliage = mat_grass("courtyard_foliage", seed=777)
     flower_gold = mat_crystal("courtyard_flower_gold", "#ffbb33", "#fff088", strength=1.2, seed=488)
     flower_vio = mat_crystal("courtyard_flower_vio", "#b45aff", "#f0b8ff", strength=1.4, seed=489)
 
-    # 1. Floating terraced courtyard island lawn (X in [-12.2, 12.2], Y in [-6.6, 6.6], Z_top = 0.0)
+    # 1. A lawn that goes on under the woods, past the edges of the page. It is flat where the game is, and rises behind.
     bm_grass = bmesh.new()
-    nx, ny = 48, 28
-    x_min, x_max = -12.2, 12.2
-    y_min, y_max = -6.6, 6.6
-    top_grid = []
-    for j in range(ny + 1):
-        row = []
-        v = j / ny
-        wy = y_min + (y_max - y_min) * v
-        for i in range(nx + 1):
-            u = i / nx
-            wx = x_min + (x_max - x_min) * u
-            # Rounded courtyard corner chamfer for organic diorama silhouette
-            dx = max(0.0, abs(wx) - 10.6) / 1.6
-            dy = max(0.0, abs(wy) - 5.0) / 1.6
-            corner_r = math.hypot(dx, dy)
-            if corner_r > 1.0:
-                s = 1.0 / corner_r
-                px = math.copysign(10.6 + (abs(wx) - 10.6) * s, wx)
-                py = math.copysign(5.0 + (abs(wy) - 5.0) * s, wy)
-            else:
-                px, py = wx, wy
-            # Subtle gentle lawn undulation outside the path/pads, flat (0.0) near road & pads
-            z = 0.0
-            row.append(bm_grass.verts.new((px, py, z)))
-        top_grid.append(row)
-
-    for j in range(ny):
-        for i in range(nx):
-            bm_grass.faces.new((top_grid[j][i], top_grid[j][i + 1], top_grid[j + 1][i + 1], top_grid[j + 1][i]))
-
-    # Grass lip overhang rim down to z = -0.34
-    perim = []
-    for i in range(nx):
-        perim.append(top_grid[0][i])
-    for j in range(ny):
-        perim.append(top_grid[j][nx])
-    for i in range(nx, 0, -1):
-        perim.append(top_grid[ny][i])
-    for j in range(ny, 0, -1):
-        perim.append(top_grid[j][0])
-
-    perim_xy = [(v.co.x, v.co.y) for v in perim]
-    lip_verts = []
-    for k, (px, py) in enumerate(perim_xy):
-        wave = -0.32 - 0.12 * math.sin(k * 0.45)
-        lip_verts.append(bm_grass.verts.new((px * 1.01, py * 1.01, wave)))
-    for k in range(len(perim)):
-        nk = (k + 1) % len(perim)
-        bm_grass.faces.new((perim[nk], perim[k], lip_verts[k], lip_verts[nk]))
-
+    grid = []
+    for j in range(32):
+        y = -12.0 + j
+        rise = min(max((y - 7.5) / 9.0, 0.0), 1.0)
+        grid.append([bm_grass.verts.new((x, y, 1.6 * rise * rise * (3 - 2 * rise))) for x in range(-22, 23)])
+    for low, high in zip(grid, grid[1:]):
+        for i in range(44):
+            bm_grass.faces.new((low[i], low[i + 1], high[i + 1], high[i]))
     create_obj_from_bmesh("CourtyardLawn", bm_grass, grass, smooth=True, uv_scale=0.35)
 
-    # 2. Tapered rocky earth underside beneath the floating island diorama
-    bm_earth = bmesh.new()
-    rings_z = [(-0.28, 0.99), (-1.15, 0.92), (-2.35, 0.72), (-3.15, 0.42)]
-    ring_verts = []
-    for r_idx, (z_val, scale) in enumerate(rings_z):
-        ring = []
-        for k, (px, py) in enumerate(perim_xy):
-            jitter = 1.0 + (0.04 * math.sin(k * 0.7 + r_idx * 1.9) if r_idx > 0 else 0.0)
-            zj = z_val + (0.22 * math.cos(k * 0.55 + r_idx) if r_idx > 0 else 0.0)
-            ring.append(bm_earth.verts.new((px * scale * jitter, py * scale * jitter, zj)))
-        ring_verts.append(ring)
-
-    for r_idx in range(len(ring_verts) - 1):
-        r0, r1 = ring_verts[r_idx], ring_verts[r_idx + 1]
-        for k in range(len(perim_xy)):
-            nk = (k + 1) % len(perim_xy)
-            bm_earth.faces.new((r0[nk], r0[k], r1[k], r1[nk]))
-    bm_earth.faces.new(list(reversed(ring_verts[-1])))
-    create_obj_from_bmesh("CourtyardEarth", bm_earth, earth, smooth=False, uv_scale=0.3)
-
-    # 3. Carved warm sandstone winding flagstone road along EXACT shared S-curve!
+    # 2. Carved warm sandstone winding flagstone road along EXACT shared S-curve!
     # Blender Y = -glTF Z!
     bm_road = bmesh.new()
     samples = 76
@@ -887,7 +824,7 @@ def build_arena_courtyard(out_path):
 
     create_obj_from_bmesh("CourtyardRoad", bm_road, road_stone, smooth=False, uv_scale=0.55)
 
-    # 4. Ornate carved sandstone courtyard balustrades & corner pillars along north/south rims
+    # 3. Ornate carved sandstone courtyard balustrades & corner pillars along north/south rims
     bm_wall = bmesh.new()
     for y_side in (-6.15, 6.15):
         # Continuous low stone plinth & top handrail
@@ -906,7 +843,7 @@ def build_arena_courtyard(out_path):
             add_beveled_box(bm_wall, (0.48, 2.4, 0.72), center=(x_end, y_seg, 0.36), bevel=0.04)
     create_obj_from_bmesh("CourtyardBalustrades", bm_wall, trim_stone, smooth=False, uv_scale=0.6)
 
-    # 5. Stylized lush bushes & arcane wildflowers framing the courtyard corners (outside play area!)
+    # 4. Stylized lush bushes & arcane wildflowers framing the courtyard corners (outside play area!)
     bm_bush = bmesh.new()
     bush_spots = [
         (-10.5, 4.8, 0.75), (-10.8, -4.6, 0.82), (10.5, 4.7, 0.78), (10.8, -4.8, 0.72),
@@ -1020,22 +957,22 @@ def build_enemy_bat(out_path):
 
 
 def build_decor(out_path):
-    """Trees behind the lawn, mushrooms and crystals in the corners, and small islands floating around."""
+    """Trees behind the lawn, mushrooms and crystals in the corners, and woods around it up to the edges of the page."""
     clear_scene()
     bark = mat_fabric("decor_bark", "#6b4426", "#a8764a", seed=881)
     leaf = mat_grass("decor_leaf", seed=787)
     cap = mat_fabric("decor_cap", "#c92f4c", "#ff6b7d", seed=891)
     cream = mat_simple_gloss("decor_cream", "#fff1d6", rough=0.6)
     gem = mat_crystal("decor_gem", "#2f8dff", "#a6f0ff", strength=2.0, seed=497)
-    earth = mat_earth("decor_earth", seed=755)
-    cloud = mat_simple_gloss("decor_cloud", "#ffffff", rough=1.0)
-    bm = {k: bmesh.new() for k in ("bark", "leaf", "cap", "cream", "gem", "earth", "cloud")}
+    wood = mat_fabric("decor_wood", "#1f6a30", "#4fa53c", seed=901)
+    rock = mat_mossy_stone("decor_rock", seed=911, moss_amt=0.4)
+    bm = {k: bmesh.new() for k in ("bark", "leaf", "cap", "cream", "gem", "wood", "rock")}
     rng = random.Random(12)
 
-    def tree(x, y, z, s):
+    def tree(x, y, z, s, kind="leaf"):
         add_lathe(bm["bark"], [(0.20 * s, z), (0.12 * s, z + 0.35 * s), (0.10 * s, z + 1.0 * s)], segs=8, center=(x, y))
         for dx, dy, dz, r in [(0, 0, 1.45, 0.62), (0.42, 0.1, 1.2, 0.42), (-0.42, -0.05, 1.25, 0.44), (0.05, 0.1, 1.95, 0.42)]:
-            add_uv_sphere(bm["leaf"], r * s, 12, 9, center=(x + dx * s, y + dy * s, z + dz * s), scale=(1, 1, 0.9))
+            add_uv_sphere(bm[kind], r * s, 10, 7, center=(x + dx * s, y + dy * s, z + dz * s), scale=(1, 1, 0.9))
 
     def mushroom(x, y, z, s):
         add_lathe(bm["cream"], [(0.10 * s, z), (0.07 * s, z + 0.2 * s), (0.09 * s, z + 0.4 * s)], segs=10, center=(x, y))
@@ -1052,16 +989,35 @@ def build_decor(out_path):
     for x, y, s in [(-11.2, -2.4, 1.0), (11.3, -2.5, 1.0), (-11.4, 2.3, 0.9), (2.6, -5.4, 0.7), (-3.1, -5.4, 0.7)]:
         for i in range(3):
             add_crystal(bm["gem"], 0.13 * s, (0.8 - i * 0.2) * s, sides=6, center=(x + i * 0.16 * s, y + 0.1 * (i % 2), 0.22 * s), rot_euler=(0.2 * i, 0.25 * i, i))
-    for x, y, z, r in [(-15.0, 5.0, -1.2, 1.5), (15.2, 6.2, -0.6, 1.7), (-14.2, -4.6, -2.6, 1.1), (14.6, -4.0, -2.8, 1.2), (4.0, 10.5, -1.6, 1.6), (-6.5, 10.8, -0.8, 1.3)]:
-        add_lathe(bm["leaf"], [(r * 1.02, z - 0.22), (r * 1.04, z - 0.08), (r * 0.94, z), (0.01, z + 0.02)], segs=18, center=(x, y), cap_bot=False)
-        add_lathe(bm["earth"], [(0.08 * r, z - 1.7 * r), (0.42 * r, z - 1.1 * r), (0.80 * r, z - 0.55 * r), (r, z - 0.18)], segs=14, center=(x, y))
-        tree(x + rng.uniform(-0.3, 0.3) * r, y, z, 0.75 * r)
-        mushroom(x + 0.55 * r, y - 0.45 * r, z, 0.7 * r)
-    # Clouds below the edge of the lawn, so that the island hangs in the sky.
-    for x, y, z, s in [(-13.5, 9.5, -4.5, 1.5), (-1.0, 12.5, -5.0, 1.9), (11.0, 11.0, -4.0, 1.6), (-16.0, 0.0, -5.5, 1.7), (16.5, 1.0, -5.0, 1.6), (-9.0, -9.5, -5.0, 1.5), (1.5, -10.5, -5.5, 1.8), (11.5, -9.0, -5.0, 1.5)]:
-        for dx, dz, r in [(-1.5, -0.1, 0.7), (-0.6, 0.25, 0.95), (0.5, 0.1, 1.05), (1.5, -0.1, 0.7)]:
-            add_uv_sphere(bm["cloud"], r * s, 14, 10, center=(x + dx * s, y + 0.2 * dz, z + dz * s), scale=(1, 0.8, 0.6))
-    for name, mat, smooth in [("bark", bark, True), ("leaf", leaf, True), ("cap", cap, True), ("cream", cream, True), ("gem", gem, False), ("earth", earth, False), ("cloud", cloud, True)]:
+    # The woods. Each thing keeps its distance from the others, and in front only low things grow, since tall ones would hide the game.
+    taken = []
+
+    def free(x, y, gap):
+        if any(math.hypot(x - a, y - b) < max(gap, g) for a, b, g in taken):
+            return False
+        taken.append((x, y, gap))
+        return True
+
+    for _ in range(2600):
+        x, y = rng.uniform(-21, 21), rng.uniform(-11, 18.5)
+        behind, beside = y > 7.7, abs(x) > 13.4 and y > -2.5
+        rise = min(max((y - 7.5) / 9.0, 0.0), 1.0)
+        z = 1.6 * rise * rise * (3 - 2 * rise)
+        if (behind or beside) and len(taken) < 95:
+            if free(x, y, 1.75):
+                tree(x, y, z, rng.uniform(1.0, 1.55), rng.choice(("wood", "wood", "leaf")))
+        elif y < -7.6 and free(x, y, 1.5):
+            what = rng.random()
+            if what < 0.4:
+                r = rng.uniform(0.4, 0.8)
+                add_uv_sphere(bm["wood"], r, 12, 9, center=(x, y, r * 0.3), scale=(1.25, 1, 0.75))
+            elif what < 0.6:
+                mushroom(x, y, 0, rng.uniform(0.7, 1.2))
+            elif what < 0.85:
+                add_uv_sphere(bm["rock"], rng.uniform(0.25, 0.5), 7, 5, center=(x, y, 0.08), scale=(1.2, 1, 0.7))
+            else:
+                add_crystal(bm["gem"], 0.13, 0.7, sides=6, center=(x, y, 0.2), rot_euler=(0.15, 0.2, x))
+    for name, mat, smooth in [("bark", bark, True), ("leaf", leaf, True), ("cap", cap, True), ("cream", cream, True), ("gem", gem, False), ("wood", wood, True), ("rock", rock, False)]:
         create_obj_from_bmesh("Decor" + name.title(), bm[name], mat, smooth=smooth, uv_scale=0.8)
     export_glb(out_path)
 
