@@ -40,7 +40,7 @@ pub struct Node {
     pub allow: Vec<str> = []
 }
 @derive(Copy)
-pub struct Camera { pub eye: math.Vec3 = math.Vec3 { x: 6.0, y: 4.0, z: 8.0 }, pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, pub fov: f32 = 35.0 }
+pub struct Camera { pub eye: math.Vec3 = math.Vec3 { x: 6.0, y: 4.0, z: 8.0 }, pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, pub fov: f32 = 35.0, pub ortho: f32 = 0.0 }
 @derive(Copy)
 pub struct Sun { pub azimuth: f32 = 40.0, pub elevation: f32 = 42.0, pub color: u32 = 0xfff1dc, pub intensity: f32 = 3.0, pub size: f32 = 2.0 }
 pub struct Lamp { pub id: str, pub parent: str = "", pub position: math.Vec3 = math.Vec3.ZERO, pub color: u32 = 0xffd9a0, pub intensity: f32 = 10.0, pub range: f32 = 10.0, pub size: f32 = 0.1 }
@@ -276,13 +276,19 @@ pub fn node_json(n: Node) -> std.json.Value {
 
 pub fn read_camera(v: std.json.Value) -> Camera fails { Fault } {
     if v.is_null() { return Camera {} }
-    known(v, "camera", "eye target fov")?
+    known(v, "camera", "eye target fov ortho")?
     let or = Camera {}
     let fov = number(v, "fov", "camera", or.fov)?
     if !(fov >= 1.0 && fov <= 150.0) { fail wrong("camera", "\"fov\" must be between 1 and 150 degrees") }
-    Camera { eye: triple(v, "eye", "camera", or.eye)?, target: triple(v, "target", "camera", or.target)?, fov }
+    let ortho = number(v, "ortho", "camera", 0.0)?
+    if !(ortho >= 0.0 && ortho < 1.0e5) { fail wrong("camera", "\"ortho\" must be 0 (perspective) or a positive half-height") }
+    Camera { eye: triple(v, "eye", "camera", or.eye)?, target: triple(v, "target", "camera", or.target)?, fov, ortho }
 }
-pub fn camera_json(c: Camera) -> std.json.Value { obj().put("eye", exact3(c.eye)).put("target", exact3(c.target)).put("fov", exact(c.fov)).done() }
+pub fn camera_json(c: Camera) -> std.json.Value {
+    let o = obj().put("eye", exact3(c.eye)).put("target", exact3(c.target)).put("fov", exact(c.fov))
+    if c.ortho > 0.0 { o = (move o).put("ortho", exact(c.ortho)) }
+    (move o).done()
+}
 
 pub fn read_sun(v: std.json.Value) -> Sun fails { Fault } {
     if v.is_null() { return Sun {} }

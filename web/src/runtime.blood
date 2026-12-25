@@ -1,0 +1,329 @@
+/// Generic pure-Blood browser runtime for any `b3d.Game`.
+/// Handles virtual asset mounting, 60 Hz fixed-step simulation, keyboard/pointer input,
+/// WebGL2 PBR rendering, HUD sync, procedural WebAudio cues, and deterministic test hooks.
+namespace b3d_web
+
+priv const DT: f64 = 1.0 / 60.0
+
+struct MountedFile { path: str, bytes: Vec<u8> }
+
+/// Browser runtime wrapping any `b3d.Game`.
+pub struct App<G: b3d.Game> {
+    files: Vec<MountedFile> = []
+    stages: Vec<b3d.Stage> = []
+    games: Vec<G> = []
+    progs: Progs = Progs {}
+    width: u32 = 1280
+    height: u32 = 720
+    /// Live input accumulated between 60 Hz ticks.
+    keys_down: [u8; 256] = [0; 256]
+    keys_hit: [u8; 256] = [0; 256]
+    mouse: math.Vec2 = math.Vec2 { x: 0.5, y: 0.5 }
+    drag: math.Vec2 = math.Vec2.ZERO
+    buttons: u8 = 0
+    clicked: u8 = 0
+    wheel: f32 = 0.0
+    /// Fixed-timestep accumulator and perf telemetry.
+    last_ms: f64 = -1.0
+    accum: f64 = 0.0
+    fps_accum: f64 = 0.0
+    fps_frames: u32 = 0
+    last_fps: u32 = 60
+    tick_ms_ema: f64 = 0.0
+    last_hash: str = "0000000000000000"
+    muted: bool = false
+    ready_ok: bool = false
+    error_msg: str = ""
+}
+
+pub fn App.new<G: b3d.Game>() -> App<G> { App<G> {} }
+
+/// Creates a new `App<G>`, compiles WebGL2 shaders, and returns an opaque handle (`u64`) safe across WASM FFI.
+pub fn spawn<G: b3d.Game + std.Storable>() -> u64 needs { Gl } {
+    let app = App.new<G>()
+    app.init()
+    std.hot.box_new<App<G>>(move app)
+}
+
+/// Runs a mutable operation on a live `App<G>` handle.
+pub fn run_mut<G: b3d.Game + std.Storable, R>(h: u64, f: |mut App<G>| -> R from { f }) -> R {
+    std.hot.with_box_mut<App<G>, R>(h, f)
+}
+
+/// Compiles shaders once when the WebGL2 context is ready.
+pub fn App.init<G: b3d.Game>(mut a: App<G>) needs { Gl } {
+    a.progs = Progs.compile()
+}
+
+/// Mounts a fetched file (scene JSON or GLB) into the in-memory bundle before `start`.
+pub fn App.mount<G: b3d.Game>(mut a: App<G>, path: [u8], bytes: [u8]) {
+    let p = std.text.from_utf8_lossy(path)
+    a.files.push(MountedFile { path: p, bytes: bytes.to_vec() })
+}
+
+/// Opens the mounted scene, starts the game, and renders the first frame.
+pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl, Page, Audio } {
+    let sp = std.text.from_utf8_lossy(scene_path)
+    let ok = provide { std.sys.MemFs } {
+        try {
+            for f in a.files {
+                let dir = b3d.folder(f.path)
+                if dir != "" { std.sys.Fs.make_dir_all(dir)? }
+                std.sys.Fs.write_atomic(f.path, f.bytes)?
+            }
+            let s = b3d.Stage.open(sp)?
+            let g = G.start(mut s)?
+            a.stages.clear()
+            a.games.clear()
+            a.stages.push(move s)
+            a.games.push(move g)
+            a.ready_ok = true
+            1u32
+        } catch {
+            b3d.Fault { says, .. } => { a.error_msg = says; 0u32 }
+            std.sys.IoError { .. } => { a.error_msg = "failed to mount virtual asset"; 0u32 }
+        }
+    }
+    if ok == 0 {
+        Page.text("#loading-status", "Error: ${a.error_msg}")
+        return 0
+    }
+    a.files.clear()
+    Page.show("#loading", false)
+    Page.show("#hud", true)
+    a.draw_now()
+    a.sync_hud()
+    1
+}
+
+pub fn App.resize<G: b3d.Game>(mut a: App<G>, w: i32, h: i32) {
+    a.width = if w > 1 { w.to_u32() } else { 1 }
+    a.height = if h > 1 { h.to_u32() } else { 1 }
+}
+
+pub fn App.key_down<G: b3d.Game>(mut a: App<G>, code: u32, repeat: bool) needs { Audio } {
+    Audio.unlock()
+    if code >= 256 { return }
+    let idx = code.to_u64()
+    if !repeat && a.keys_down[idx] == 0 { a.keys_hit[idx] = 1 }
+    a.keys_down[idx] = 1
+}
+
+pub fn App.key_up<G: b3d.Game>(mut a: App<G>, code: u32) {
+    if code >= 256 { return }
+    a.keys_down[code.to_u64()] = 0
+}
+
+pub fn App.pointer_move<G: b3d.Game>(mut a: App<G>, u: f64, v: f64, dx: f64, dy: f64) {
+    a.mouse = math.Vec2.new(u.to_f32(), v.to_f32())
+    if a.buttons != 0 { a.drag = a.drag.add(math.Vec2.new(dx.to_f32(), dy.to_f32())) }
+}
+
+/// Browsers count left, middle, right. `Input` has left, right, middle.
+priv fn button_bit(button: u32) -> u8 { if button == 0 { 1 } else if button == 1 { 4 } else { 2 } }
+
+pub fn App.pointer_down<G: b3d.Game>(mut a: App<G>, u: f64, v: f64, button: u32) needs { Audio } {
+    Audio.unlock()
+    a.mouse = math.Vec2.new(u.to_f32(), v.to_f32())
+    if button < 3 {
+        let bit = button_bit(button)
+        if a.buttons & bit == 0 { a.clicked = a.clicked | bit }
+        a.buttons = a.buttons | bit
+    }
+}
+
+pub fn App.pointer_up<G: b3d.Game>(mut a: App<G>, button: u32) {
+    if button < 3 {
+        let bit = button_bit(button)
+        a.buttons = a.buttons & (~bit)
+    }
+}
+
+pub fn App.wheel_scroll<G: b3d.Game>(mut a: App<G>, dy: f64) {
+    a.wheel += dy.to_f32()
+}
+
+pub fn App.blur<G: b3d.Game>(mut a: App<G>) {
+    a.keys_down = [0; 256]
+    a.keys_hit = [0; 256]
+    a.buttons = 0
+    a.clicked = 0
+    a.drag = math.Vec2.ZERO
+    a.wheel = 0.0
+}
+
+pub fn App.toggle_mute<G: b3d.Game>(mut a: App<G>) needs { Audio, Page } {
+    a.muted = !a.muted
+    Audio.set_muted(a.muted)
+    Page.text("#btn-audio", if a.muted { "Muted" } else { "SFX" })
+}
+
+priv fn App.take_input<G: b3d.Game>(mut a: App<G>) -> b3d.Input {
+    let inp = b3d.Input {
+        drag: a.drag
+        mouse: a.mouse
+        buttons: a.buttons
+        clicked: a.clicked
+        wheel: a.wheel
+        aspect: a.width.to_f32() / a.height.to_f32().max(1.0)
+    }
+    for k in 0u64..256 {
+        let v: u8 = (if a.keys_down[k] != 0 { 1 } else { 0 }) | (if a.keys_hit[k] != 0 { 2 } else { 0 })
+        inp.keys[k] = v
+        a.keys_hit[k] = 0
+    }
+    a.drag = math.Vec2.ZERO
+    a.clicked = 0
+    a.wheel = 0.0
+    inp
+}
+
+priv fn App.step_one<G: b3d.Game>(mut a: App<G>) needs { Page, Audio } {
+    if a.stages.len() == 0 || a.games.len() == 0 { return }
+    let inp = a.take_input()
+    let t0 = Page.now_ms()
+    a.stages[0].tick<G>(mut a.games[0], inp)
+    let t1 = Page.now_ms()
+    a.tick_ms_ema = if a.tick_ms_ema == 0.0 { t1 - t0 } else { a.tick_ms_ema * 0.9 + (t1 - t0) * 0.1 }
+    if !a.muted {
+        for c in a.stages[0].cues {
+            match c.kind {
+                .Tone => Audio.tone(c.wave.to_i32(), c.freq0.to_f64(), c.freq1.to_f64(), c.dur.to_f64(), c.gain.to_f64(), c.pan.to_f64())
+                .Noise => Audio.noise(c.freq0.to_f64(), c.dur.to_f64(), c.gain.to_f64(), c.pan.to_f64())
+            }
+        }
+    }
+    a.stages[0].cues.clear()
+}
+
+priv fn draw_stage(progs: Progs, mut s: b3d.Stage, w: u32, h: u32) -> str needs { Gl } {
+    let posed = b3d.pose(s.scene, s.set.lib, s.cast)
+    let hash = posed.hash.clone()
+    let all = b3d.boxes(posed, s.set.lib)
+    let shot = b3d.Shot { w, h, passes: 1, camera: s.scene.camera, quick: true }
+    let packed = provide { WebGlUpload } { try b3d.pack_live(s.scene, s.set.lib, posed, all, mut s.set.sent, shot) }
+    if packed is .Ok(p) { render_packed(progs, p) }
+    hash
+}
+
+priv fn App.draw_now<G: b3d.Game>(mut a: App<G>) needs { Gl } {
+    if !a.progs.ready || a.stages.len() == 0 { return }
+    a.last_hash = draw_stage(a.progs, mut a.stages[0], a.width, a.height)
+}
+
+priv fn hex_rgb(c: u32) -> (f32, f32, f32) {
+    (((c >> 16) & 255).to_f32() / 255.0, ((c >> 8) & 255).to_f32() / 255.0, (c & 255).to_f32() / 255.0)
+}
+
+priv fn hex_str(c: u32) -> str {
+    let bytes: [u8; 3] = [((c >> 16) & 255).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8()]
+    "#${std.enc.hex_str(bytes)}"
+}
+
+priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
+    if a.stages.len() == 0 { return }
+    let title = if a.stages[0].hud.title != "" { a.stages[0].hud.title.clone() } else { a.stages[0].scene.name.clone() }
+    Page.text("#hud-title", title)
+    Page.text("#hud-status", a.stages[0].hud.status)
+    Page.show("#hud-sep", a.stages[0].hud.status != "")
+    Page.text("#hud-hint", a.stages[0].hud.hint)
+    Page.show("#hud-hint", a.stages[0].hud.hint != "")
+    Page.show("#hud-banner", a.stages[0].hud.banner != "")
+    if a.stages[0].hud.banner != "" { Page.text("#hud-banner", a.stages[0].hud.banner) }
+    Page.text("#perf-hash", "#${a.last_hash[0..8]}")
+    if a.tick_ms_ema > 0.0 {
+        let us = (a.tick_ms_ema * 1000.0).round().to_i32()
+        let ms_i = us / 1000
+        let ms_f = us % 1000
+        let pad = if ms_f < 10 { "00$ms_f" } else if ms_f < 100 { "0$ms_f" } else { "$ms_f" }
+        Page.text("#perf-tick", "$ms_i.$pad ms/tick")
+    }
+
+    let aspect = a.width.to_f32() / a.height.to_f32().max(1.0)
+    let bar_data: Vec<f32> = []
+    let bar_count: i32 = 0
+    for b in a.stages[0].hud.bars {
+        if b3d.project(a.stages[0].scene.camera, aspect, b.world) is .Some(uv) {
+            if uv.x >= -0.05 && uv.x <= 1.05 && uv.y >= -0.05 && uv.y <= 1.05 {
+                let (r, g, bl) = hex_rgb(b.color)
+                bar_data.push(uv.x); bar_data.push(uv.y); bar_data.push(b.pct.max(0.0).min(1.0))
+                bar_data.push(r); bar_data.push(g); bar_data.push(bl)
+                bar_count += 1
+            }
+        }
+    }
+    Page.set_bars(bar_data, bar_count)
+
+    let max_pops: u64 = 16
+    for i in 0..max_pops {
+        if i < a.stages[0].hud.pops.len() {
+            let pop = a.stages[0].hud.pops[i]
+            if b3d.project(a.stages[0].scene.camera, aspect, pop.world) is .Some(uv) {
+                Page.set_pop(i.to_i32(), true, uv.x.to_f64(), uv.y.to_f64(), pop.alpha.to_f64(), pop.text, hex_str(pop.color))
+                continue
+            }
+        }
+        Page.set_pop(i.to_i32(), false, 0.0, 0.0, 0.0, "", "#ffffff")
+    }
+}
+
+/// One browser animation frame.
+pub fn App.frame<G: b3d.Game>(mut a: App<G>, now_ms: f64) needs { Gl, Page, Audio } {
+    if !a.ready_ok { return }
+    let dt = if a.last_ms < 0.0 { DT } else { ((now_ms - a.last_ms) / 1000.0).max(0.001).min(0.1) }
+    a.last_ms = now_ms
+    a.accum += dt
+    let steps: u32 = 0
+    while a.accum >= DT && steps < 4 {
+        a.step_one()
+        a.accum -= DT
+        steps += 1
+    }
+    // A slow machine plays slower. It must not owe ticks and rush through them later.
+    a.accum = a.accum.min(DT)
+    a.draw_now()
+    a.sync_hud()
+
+    a.fps_frames += 1
+    a.fps_accum += dt * 1000.0
+    if a.fps_accum >= 400.0 {
+        a.last_fps = (a.fps_frames.to_f64() * 1000.0 / a.fps_accum).round().to_u32()
+        let us = (a.tick_ms_ema * 1000.0).round().to_i32()
+        let ms_i = us / 1000
+        let ms_f = us % 1000
+        let pad = if ms_f < 10 { "00$ms_f" } else if ms_f < 100 { "0$ms_f" } else { "$ms_f" }
+        Page.text("#perf-fps", "${a.last_fps} FPS")
+        Page.text("#perf-tick", "$ms_i.$pad ms/tick")
+        Page.text("#perf-hash", "#${a.last_hash[0..8]}")
+        a.fps_frames = 0
+        a.fps_accum = 0.0
+    }
+}
+
+/// Deterministic test helper: advances `ticks` simulation ticks and optionally renders one frame.
+pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { Gl, Page, Audio } {
+    if !a.ready_ok { return }
+    for _ in 0..ticks { a.step_one() }
+    if draw {
+        a.draw_now()
+        a.sync_hud()
+    }
+}
+
+/// Writes the current JSON status (tick, hash, fps, tick_ms, game.tell()) into `out` and returns byte length.
+pub fn App.tell_json<G: b3d.Game>(mut a: App<G>, mut out: [u8]) -> u32 {
+    if a.stages.len() == 0 || a.games.len() == 0 { return 0 }
+    let msg = b3d.obj()
+        .put("tick", b3d.count(a.stages[0].scene.tick))
+        .put("hash", b3d.text(a.last_hash))
+        .put("fps", b3d.count(a.last_fps.to_u64()))
+        .put("tick_ms", b3d.about(a.tick_ms_ema.to_f32()))
+        .put("title", b3d.text(a.stages[0].hud.title))
+        .put("status", b3d.text(a.stages[0].hud.status))
+        .put("banner", b3d.text(a.stages[0].hud.banner))
+        .put("game", a.games[0].tell())
+        .done().encode()
+    let n = std.num.min(msg.len(), out.len())
+    for i in 0..n { out[i] = msg.byte(i) }
+    n.to_u32()
+}

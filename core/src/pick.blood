@@ -1,0 +1,98 @@
+/// Screen-to-world raycasting, 3D-to-2D projection, and picking for both 3D perspective and 2.5D orthographic cameras.
+namespace b3d
+
+/// World ray `(origin, unit_dir)` passing through normalized screen coordinates `(u, v)` in `[0, 1]` (top-left origin).
+pub fn screen_ray(c: Camera, aspect: f32, u: f32, v: f32) -> (math.Vec3, math.Vec3) {
+    let (right, up, ahead) = axes(c)
+    let ndc_x = u * 2.0 - 1.0
+    let ndc_y = 1.0 - v * 2.0
+    if c.ortho > 0.0 {
+        let origin = c.eye.add(right.scale(ndc_x * c.ortho * aspect)).add(up.scale(ndc_y * c.ortho))
+        return (origin, ahead)
+    }
+    let tall = std.f32.tan(c.fov * PI / 360.0)
+    let dir = ahead.add(right.scale(ndc_x * tall * aspect)).add(up.scale(ndc_y * tall)).normalize_or_zero()
+    (c.eye, dir)
+}
+
+/// Projects a world point to `(u, v, depth)` where `u, v` are in `[0, 1]` (top-left origin). None if behind the camera.
+pub fn project(c: Camera, aspect: f32, world: math.Vec3) -> Option<math.Vec3> {
+    let (right, up, ahead) = axes(c)
+    let off = world.sub(c.eye)
+    let depth = off.dot(ahead)
+    if c.ortho > 0.0 {
+        let ndc_x = off.dot(right) / (c.ortho * aspect)
+        let ndc_y = off.dot(up) / c.ortho
+        return .Some(math.Vec3.new(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5, depth))
+    }
+    if depth <= 0.01 { return .None }
+    let tall = std.f32.tan(c.fov * PI / 360.0)
+    let ndc_x = off.dot(right) / (depth * tall * aspect)
+    let ndc_y = off.dot(up) / (depth * tall)
+    .Some(math.Vec3.new(ndc_x * 0.5 + 0.5, 0.5 - ndc_y * 0.5, depth))
+}
+
+/// Intersects a ray with the horizontal plane `y = height`. None if parallel or behind the origin.
+pub fn pick_plane(origin: math.Vec3, dir: math.Vec3, height: f32) -> Option<math.Vec3> {
+    if dir.y.abs() < 1.0e-6 { return .None }
+    let t = (height - origin.y) / dir.y
+    if t < 0.0 { return .None }
+    .Some(origin.add(dir.scale(t)))
+}
+
+/// Nearest positive hit distance of a ray against an AABB, or None.
+pub fn pick_aabb(origin: math.Vec3, dir: math.Vec3, box: math.Aabb) -> Option<f32> {
+    if !some(box) { return .None }
+    let (tmin, tmax) = (0.0f32, 1.0e30f32)
+    let orig = [origin.x, origin.y, origin.z]
+    let d = [dir.x, dir.y, dir.z]
+    let lo = [box.min.x, box.min.y, box.min.z]
+    let hi = [box.max.x, box.max.y, box.max.z]
+    for a in 0u64..3 {
+        if d[a].abs() < 1.0e-8 {
+            if orig[a] < lo[a] || orig[a] > hi[a] { return .None }
+        } else {
+            let inv = 1.0 / d[a]
+            let (t0, t1) = ((lo[a] - orig[a]) * inv, (hi[a] - orig[a]) * inv)
+            let (near, far) = if t0 <= t1 { (t0, t1) } else { (t1, t0) }
+            tmin = tmin.max(near)
+            tmax = tmax.min(far)
+            if tmin > tmax { return .None }
+        }
+    }
+    .Some(tmin)
+}
+
+/// Picks the closest visible node hit by a ray, checking AABBs first and then posed triangles.
+/// Returns `(node_index, distance, hit_point)`.
+pub fn pick_node(posed: Posed, lib: Library, all: [math.Aabb], origin: math.Vec3, dir: math.Vec3) -> Option<(u64, f32, math.Vec3)> {
+    let (best_node, best_t): (Option<u64>, f32) = (.None, 1.0e30)
+    for n in 0..posed.draws.len() {
+        let .Some(bt) = pick_aabb(origin, dir, all[n]) else { continue }
+        if bt >= best_t { continue }
+        let d = posed.draws[n]
+        let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
+        for t in 0..p.index.len() / 3 {
+            let a = spot(d, p, posed.joints, p.index[t * 3].to_u64())
+            let b = spot(d, p, posed.joints, p.index[t * 3 + 1].to_u64())
+            let c = spot(d, p, posed.joints, p.index[t * 3 + 2].to_u64())
+            let (e1, e2) = (b.sub(a), c.sub(a))
+            let q = dir.cross(e2)
+            let det = e1.dot(q)
+            if det.abs() < 1.0e-7 { continue }
+            let inv = 1.0 / det
+            let s = origin.sub(a)
+            let u = s.dot(q) * inv
+            if u < 0.0 || u > 1.0 { continue }
+            let w = s.cross(e1)
+            let v = dir.dot(w) * inv
+            if v < 0.0 || u + v > 1.0 { continue }
+            let dist = e2.dot(w) * inv
+            if dist > 0.0 && dist < best_t {
+                best_t = dist
+                best_node = .Some(d.node)
+            }
+        }
+    }
+    if best_node is .Some(node) { .Some((node, best_t, origin.add(dir.scale(best_t)))) } else { .None }
+}

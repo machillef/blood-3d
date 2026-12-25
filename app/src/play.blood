@@ -31,7 +31,7 @@ pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.
 priv fn run<G: b3d.Game>(path: str, frames: u64) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Window } fails { b3d.Fault } {
     let s = b3d.Stage.open(path)?
     let g = G.start(mut s)?
-    let seen: [f32; 8] = [0.0; 8]
+    let seen: [f32; 12] = [0.0; 12]
     let nobody: [u8; 0] = []
     let (before, debt, shown) = (std.perf.now_ns(), 0u64, 0u64)
     let input = b3d.Input {}
@@ -40,12 +40,19 @@ priv fn run<G: b3d.Game>(path: str, frames: u64) needs { std.sys.Fs, std.sys.Std
         // A long stop does not turn into a leap.
         debt = std.num.min(debt + (now - before), 100000000)
         before = now
-        input.drag = input.drag.add(math.Vec2.new(seen[0], seen[1]))
+        input.drag = input.drag.add(math.Vec2.new(seen[0] + seen[2], seen[1] + seen[3]))
+        input.mouse = math.Vec2.new(seen[8] / seen[6], seen[9] / seen[7])
+        input.aspect = seen[6] / seen[7]
+        input.wheel -= seen[4]
+        input.buttons = seen[10].to_u8()
+        input.clicked = input.clicked | seen[11].to_u8()
         while debt >= 16666667 {
             debt -= 16666667
             Window.keys(mut input.keys)
             s.tick<G>(mut g, input)
             input.drag = math.Vec2.ZERO
+            input.wheel = 0.0
+            input.clicked = 0
         }
         let posed = b3d.pose(s.scene, s.set.lib, s.cast)
         let shot = b3d.Shot { w: seen[6].to_u32(), h: seen[7].to_u32(), passes: 1, camera: s.scene.camera, quick: true }

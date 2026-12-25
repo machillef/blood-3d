@@ -9,18 +9,82 @@ pub const UP: u8 = 3
 pub const DOWN: u8 = 4
 pub const SHIFT: u8 = 5
 
-/// The keys of one tick. For each one bit 0 says that it is down, and bit 1 that it was pressed since the last tick.
-pub struct Input { pub keys: [u8; 256] = [0; 256], pub drag: math.Vec2 = math.Vec2.ZERO }
+/// The keys and pointer of one tick. For each key bit 0 says it is down, bit 1 that it was pressed since the last tick.
+pub struct Input {
+    pub keys: [u8; 256] = [0; 256]
+    pub drag: math.Vec2 = math.Vec2.ZERO
+    /// Normalized pointer position in [0, 1] x [0, 1] (top-left origin).
+    pub mouse: math.Vec2 = math.Vec2 { x: 0.5, y: 0.5 }
+    /// Pointer buttons currently held: bit 0 = left, bit 1 = right, bit 2 = middle.
+    pub buttons: u8 = 0
+    /// Pointer buttons newly pressed since the last tick.
+    pub clicked: u8 = 0
+    /// Scroll wheel delta since the last tick (positive = scroll down / zoom out).
+    pub wheel: f32 = 0.0
+    /// Viewport width / height aspect ratio.
+    pub aspect: f32 = 1.7777778
+}
 pub fn Input.down(i: Input, key: u8) -> bool { i.keys[key.to_u64()] != 0 }
 pub fn Input.hit(i: Input, key: u8) -> bool { i.keys[key.to_u64()] & 2 != 0 }
+pub fn Input.left_down(i: Input) -> bool { i.buttons & 1 != 0 }
+pub fn Input.left_hit(i: Input) -> bool { i.clicked & 1 != 0 }
+pub fn Input.right_down(i: Input) -> bool { i.buttons & 2 != 0 }
+pub fn Input.right_hit(i: Input) -> bool { i.clicked & 2 != 0 }
+pub fn Input.ray(i: Input, cam: Camera) -> (math.Vec3, math.Vec3) { screen_ray(cam, i.aspect, i.mouse.x, i.mouse.y) }
+pub fn Input.ground(i: Input, cam: Camera, y: f32) -> Option<math.Vec3> {
+    let (o, d) = i.ray(cam)
+    pick_plane(o, d, y)
+}
 
-pub struct Stage { pub scene: Scene, pub set: Session, pub cast: Cast, pub walls: Vec<Solid> = [] }
+/// Platform-agnostic procedural audio cue emitted by a game.
+@derive(Copy, Eq) pub enum SoundKind { Tone, Noise }
+@derive(Copy) pub struct Cue {
+    pub kind: SoundKind = SoundKind.Tone
+    /// Waveform for Tone: 0 = sine, 1 = triangle, 2 = sawtooth, 3 = square.
+    pub wave: u8 = 0
+    pub freq0: f32 = 440.0
+    pub freq1: f32 = 440.0
+    pub dur: f32 = 0.12
+    pub gain: f32 = 0.25
+    pub pan: f32 = 0.0
+}
+
+/// World-space projected bar (e.g. HP or progress meter).
+@derive(Copy) pub struct HudBar { pub world: math.Vec3, pub pct: f32, pub color: u32 = 0x58e28c }
+/// World-space projected floating popup label.
+pub struct HudPop { pub world: math.Vec3, pub text: str, pub color: u32 = 0xffe078, pub alpha: f32 = 1.0 }
+/// Minimal declarative HUD state a game can update each tick; web renders it and tests can inspect it.
+pub struct Hud {
+    pub title: str = ""
+    pub status: str = ""
+    pub hint: str = ""
+    pub banner: str = ""
+    pub bars: Vec<HudBar> = []
+    pub pops: Vec<HudPop> = []
+}
+
+pub struct Stage {
+    pub scene: Scene
+    pub set: Session
+    pub cast: Cast
+    pub walls: Vec<Solid> = []
+    pub hud: Hud = Hud {}
+    pub cues: Vec<Cue> = []
+}
 pub fn Stage.open(path: str) -> Stage needs { std.sys.Fs } fails { Fault } {
     let scene = load(path)?
     let set = Session.new()
     let cast = set.lib.cast(scene, folder(path))
     for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: "node \"${t.node}\": ${t.fault.says}", hint: t.fault.hint.clone() } }
     Stage { scene, set, cast }
+}
+/// Queue a procedural synth tone (wave: 0=sine, 1=triangle, 2=saw, 3=square).
+pub fn Stage.tone(mut s: Stage, wave: u8, freq0: f32, freq1: f32, dur: f32, gain: f32, pan: f32) {
+    if s.cues.len() < 16 { s.cues.push(Cue { kind: .Tone, wave, freq0, freq1, dur, gain, pan }) }
+}
+/// Queue a filtered noise burst (e.g. footstep, flame whoosh, impact).
+pub fn Stage.noise(mut s: Stage, cutoff: f32, dur: f32, gain: f32, pan: f32) {
+    if s.cues.len() < 16 { s.cues.push(Cue { kind: .Noise, freq0: cutoff, dur, gain, pan }) }
 }
 /// The place of a node in the scene, for a game that needs it to be there.
 pub fn Stage.node(s: Stage, id: str) -> u64 fails { Fault } { node_at(s.scene, id)? }
@@ -42,6 +106,7 @@ pub trait Game {
     fn tell(g: Self) -> std.json.Value
 }
 pub fn Stage.tick<G: Game>(mut s: Stage, mut g: G, i: Input) {
+    s.cues.clear()
     advance(mut s.scene, s.set.lib, s.cast, 1)
     g.tick(mut s, i)
 }

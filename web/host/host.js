@@ -1,0 +1,426 @@
+// Ultra-thin WebGL2 / WebAudio / DOM bridge for pure-Blood b3d_web games.
+// Zero Three.js, zero JS game logic, zero JS shaders, zero JS GLB parsing:
+// 100% of scene loading, GLB parsing, animation, collision, PBR shaders, shadows, bloom & game rules live in Blood Wasm.
+const canvas = document.getElementById("gl");
+const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: true });
+if (!gl) throw new Error("WebGL2 is required");
+const hasFloatColor = !!gl.getExtension("EXT_color_buffer_float");
+const anisoExt = gl.getExtension("EXT_texture_filter_anisotropic");
+const maxAniso = anisoExt ? Math.min(gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT), 8) : 1;
+
+const dec = new TextDecoder();
+const enc = new TextEncoder();
+const qs = new Map();
+const $ = (s) => qs.get(s) ?? qs.set(s, document.querySelector(s)).get(s);
+
+let wasm, handle = 0n, activeProg = 0;
+const progs = [], locs = [], fbos = {}, texs = new Map(), vaosByBase = new Map();
+let vbo = null, ibo = null, emptyVao = gl.createVertexArray(), jointsTex = null;
+const barEls = [], popEls = [];
+
+const str = (p, n) => dec.decode(new Uint8Array(wasm.memory.buffer, p, n));
+const u8v = (p, n) => new Uint8Array(wasm.memory.buffer, p, n);
+const u32v = (p, n) => new Uint32Array(wasm.memory.buffer, p, n);
+const f32v = (p, n) => new Float32Array(wasm.memory.buffer, p, n);
+const uloc = (name) => locs[activeProg].get(name) ?? locs[activeProg].set(name, gl.getUniformLocation(progs[activeProg], name)).get(name);
+
+function makeWhiteTex() {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([255, 255, 255, 255]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  return t;
+}
+texs.set(0, makeWhiteTex());
+
+function ensureJointsTex() {
+  if (jointsTex) return jointsTex;
+  jointsTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, jointsTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, 1, 0, gl.RGBA, gl.FLOAT, new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return jointsTex;
+}
+ensureJointsTex();
+
+function getVao(baseVertex) {
+  let vao = vaosByBase.get(baseVertex);
+  if (vao) return vao;
+  vao = gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+  const off = baseVertex * 48;
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 48, off + 0);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 48, off + 12);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 48, off + 24);
+  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, 48, off + 32);
+  gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, 48, off + 36);
+  gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 4, gl.UNSIGNED_BYTE, true, 48, off + 40);
+  gl.enableVertexAttribArray(6); gl.vertexAttribPointer(6, 4, gl.BYTE, true, 48, off + 44);
+  vaosByBase.set(baseVertex, vao);
+  return vao;
+}
+
+function makeFbo(kind, w, h) {
+  const prev = fbos[kind];
+  if (prev && prev.w === w && prev.h === h) return prev;
+  if (prev) {
+    gl.deleteFramebuffer(prev.fb);
+    gl.deleteTexture(prev.tex);
+    if (prev.rb) gl.deleteRenderbuffer(prev.rb);
+  }
+  const fb = gl.createFramebuffer();
+  const tex = gl.createTexture();
+  gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+  gl.bindTexture(gl.TEXTURE_2D, tex);
+  let rb = null;
+  if (kind === 1) {
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, w, h);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
+    gl.drawBuffers([gl.NONE]);
+  } else {
+    const fmt = hasFloatColor ? gl.RGBA16F : gl.RGBA8;
+    const type = hasFloatColor ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+    gl.texImage2D(gl.TEXTURE_2D, 0, fmt, w, h, 0, gl.RGBA, type, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
+    if (kind === 2) {
+      rb = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
+    }
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+  return (fbos[kind] = { fb, tex, rb, w, h });
+}
+
+// Procedural WebAudio synth (zero external audio files required)
+let actx = null, noiseBuf = null, audioMuted = false;
+function unlockAudio() {
+  if (!actx) {
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    actx = new Ctx();
+    noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);
+    const ch = noiseBuf.getChannelData(0);
+    for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+  }
+  if (actx.state === "suspended") actx.resume().catch(() => {});
+}
+
+const WAVES = ["sine", "triangle", "sawtooth", "square"];
+const calls = {
+  gl_program(vp, vn, fp, fn) {
+    const p = gl.createProgram();
+    for (const [kind, ptr, len] of [[gl.VERTEX_SHADER, vp, vn], [gl.FRAGMENT_SHADER, fp, fn]]) {
+      const sh = gl.createShader(kind);
+      gl.shaderSource(sh, str(ptr, len));
+      gl.compileShader(sh);
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+      gl.attachShader(p, sh);
+    }
+    gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    locs.push(new Map());
+    return progs.push(p) - 1;
+  },
+  gl_program_use(id) { gl.useProgram(progs[activeProg = id]); },
+  gl_mat4(np, nn, mp, mn) { gl.uniformMatrix4fv(uloc(str(np, nn)), false, f32v(mp, mn)); },
+  gl_vec4(np, nn, x, y, z, w) { gl.uniform4f(uloc(str(np, nn)), x, y, z, w); },
+  gl_vec4v(np, nn, dp, dn) { gl.uniform4fv(uloc(str(np, nn)), f32v(dp, dn)); },
+  gl_int(np, nn, v) { gl.uniform1i(uloc(str(np, nn)), v); },
+  gl_upload_geometry(vp, vn, ip, in_) {
+    for (const vao of vaosByBase.values()) gl.deleteVertexArray(vao);
+    vaosByBase.clear();
+    if (!vbo) vbo = gl.createBuffer();
+    if (!ibo) ibo = gl.createBuffer();
+    gl.bindVertexArray(null);
+    gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    gl.bufferData(gl.ARRAY_BUFFER, u32v(vp, vn), gl.STATIC_DRAW);
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, u32v(ip, in_), gl.STATIC_DRAW);
+  },
+  gl_draw_elements(count, firstIndex, baseVertex) {
+    gl.bindVertexArray(getVao(baseVertex));
+    gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, firstIndex * 4);
+  },
+  gl_drawArrays(mode, first, count) {
+    gl.bindVertexArray(emptyVao);
+    gl.drawArrays(mode, first, count);
+  },
+  gl_upload_texture(slot, data, w, h, levels, pp, pn) {
+    if (texs.has(slot) && slot !== 0) gl.deleteTexture(texs.get(slot));
+    const t = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, t);
+    gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
+    const bytes = u8v(pp, pn);
+    const ifmt = data ? gl.RGBA8 : gl.SRGB8_ALPHA8;
+    let off = 0, lw = w, lh = h;
+    for (let lv = 0; lv < levels; lv++) {
+      const sz = lw * lh * 4;
+      gl.texImage2D(gl.TEXTURE_2D, lv, ifmt, lw, lh, 0, gl.RGBA, gl.UNSIGNED_BYTE, bytes.subarray(off, off + sz));
+      off += sz;
+      lw = Math.max(1, lw >> 1);
+      lh = Math.max(1, lh >> 1);
+    }
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levels > 1 ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    if (anisoExt && levels > 1) gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+    texs.set(slot, t);
+  },
+  gl_bind_texture(unit, slot) {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    gl.bindTexture(gl.TEXTURE_2D, texs.get(slot) ?? texs.get(0));
+  },
+  gl_reset_resources() {
+    for (const [slot, t] of texs.entries()) { if (slot !== 0) gl.deleteTexture(t); }
+    texs.clear();
+    texs.set(0, makeWhiteTex());
+  },
+  gl_upload_joints(jp, jn) {
+    const count = Math.max(1, (jn / 12) | 0);
+    gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex());
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, count, 0, gl.RGBA, gl.FLOAT, f32v(jp, count * 12));
+  },
+  gl_target(kind, w, h) {
+    if (kind === 0) { gl.bindFramebuffer(gl.FRAMEBUFFER, null); return; }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, makeFbo(kind, w, h).fb);
+  },
+  gl_bind_fbo_tex(unit, kind) {
+    gl.activeTexture(gl.TEXTURE0 + unit);
+    if (kind === 5) { gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex()); return; }
+    gl.bindTexture(gl.TEXTURE_2D, fbos[kind]?.tex ?? texs.get(0));
+  },
+  page_text(sp, sn, tp, tn) { const el = $(str(sp, sn)); if (el) el.textContent = str(tp, tn); },
+  page_show(sp, sn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle("hidden", !on); },
+  page_flag(sp, sn, cp, cn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle(str(cp, cn), !!on); },
+  page_cursor(pointer) { canvas.style.cursor = pointer ? "pointer" : "default"; },
+  page_now: () => performance.now(),
+  page_bars(dp, dn, count) {
+    const wrap = $("#world-bars");
+    const arr = f32v(dp, dn);
+    while (barEls.length < count) {
+      const el = document.createElement("div");
+      el.className = "wbar";
+      el.innerHTML = "<i></i>";
+      wrap.appendChild(el);
+      barEls.push(el);
+    }
+    for (let i = 0; i < barEls.length; i++) {
+      const el = barEls[i];
+      if (i >= count) { el.style.display = "none"; continue; }
+      const o = i * 6;
+      el.style.display = "block";
+      el.style.left = `${(arr[o] * 100).toFixed(2)}%`;
+      el.style.top = `${(arr[o + 1] * 100).toFixed(2)}%`;
+      const fill = el.firstChild;
+      fill.style.width = `${(arr[o + 2] * 100).toFixed(1)}%`;
+      fill.style.background = `rgb(${Math.round(arr[o + 3] * 255)},${Math.round(arr[o + 4] * 255)},${Math.round(arr[o + 5] * 255)})`;
+    }
+  },
+  page_pop(slot, show, u, v, alpha, tp, tn, cp, cn) {
+    const wrap = $("#world-pops");
+    while (popEls.length <= slot) {
+      const el = document.createElement("div");
+      el.className = "wpop";
+      wrap.appendChild(el);
+      popEls.push(el);
+    }
+    const el = popEls[slot];
+    if (!show) { el.style.display = "none"; return; }
+    el.style.display = "block";
+    el.style.left = `${(u * 100).toFixed(2)}%`;
+    el.style.top = `${(v * 100).toFixed(2)}%`;
+    el.style.opacity = alpha.toFixed(2);
+    el.style.color = str(cp, cn);
+    el.textContent = str(tp, tn);
+  },
+  audio_unlock: unlockAudio,
+  audio_muted(m) { audioMuted = !!m; },
+  audio_tone(wave, f0, f1, dur, gain, pan) {
+    if (audioMuted || !actx || actx.state !== "running") return;
+    const t = actx.currentTime;
+    const osc = actx.createOscillator(), g = actx.createGain(), p = actx.createStereoPanner();
+    osc.type = WAVES[wave] ?? "sine";
+    osc.frequency.setValueAtTime(Math.max(20, f0), t);
+    osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + Math.max(0.01, dur));
+    g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
+    p.pan.value = Math.max(-1, Math.min(1, pan));
+    osc.connect(g).connect(p).connect(actx.destination);
+    osc.start(t); osc.stop(t + dur + 0.02);
+  },
+  audio_noise(cutoff, dur, gain, pan) {
+    if (audioMuted || !actx || !noiseBuf || actx.state !== "running") return;
+    const t = actx.currentTime;
+    const src = actx.createBufferSource(), flt = actx.createBiquadFilter(), g = actx.createGain(), p = actx.createStereoPanner();
+    src.buffer = noiseBuf;
+    flt.type = "bandpass"; flt.frequency.value = Math.max(80, cutoff); flt.Q.value = 1.2;
+    g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
+    p.pan.value = Math.max(-1, Math.min(1, pan));
+    src.connect(flt).connect(g).connect(p).connect(actx.destination);
+    src.start(t); src.stop(t + dur + 0.02);
+  },
+};
+
+const env = new Proxy(calls, {
+  get: (t, k) => t[k] ?? (k.startsWith?.("gl_") ? (...a) => gl[k.slice(3)](...a) : undefined),
+  has: () => true,
+});
+
+function keyToB3d(code) {
+  if (code === "ArrowLeft") return 1;
+  if (code === "ArrowRight") return 2;
+  if (code === "ArrowUp") return 3;
+  if (code === "ArrowDown") return 4;
+  if (code === "ShiftLeft" || code === "ShiftRight") return 5;
+  if (code === "Escape") return 27;
+  if (code === "Space") return 32;
+  if (code === "Enter") return 13;
+  if (code.startsWith("Key") && code.length === 4) return code.charCodeAt(3) | 32;
+  if (code.startsWith("Digit") && code.length === 6) return code.charCodeAt(5);
+  return 0;
+}
+
+function allocBytes(u8) {
+  const ptr = wasm.blood_alloc(Math.max(1, u8.length), 8) >>> 0;
+  new Uint8Array(wasm.memory.buffer, ptr, u8.length).set(u8);
+  return ptr;
+}
+
+function b64ToBytes(b64) {
+  const bin = atob(b64);
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+
+async function loadBundle() {
+  if (window.__B3D_BUNDLE) {
+    const b = window.__B3D_BUNDLE;
+    const files = Object.entries(b.files).map(([path, data]) => [path, b64ToBytes(data)]);
+    return { wasmBytes: b64ToBytes(b.wasm), scene: b.scene, files };
+  }
+  const manifest = await (await fetch("./manifest.json")).json();
+  const [wasmBuf, ...assetBufs] = await Promise.all([
+    fetch(manifest.wasm).then((r) => r.arrayBuffer()),
+    ...manifest.files.map((f) => fetch(encodeURI(f.url).replace(/[?#]/g, encodeURIComponent)).then((r) => r.arrayBuffer())),
+  ]);
+  return {
+    wasmBytes: new Uint8Array(wasmBuf),
+    scene: manifest.scene,
+    files: manifest.files.map((f, i) => [f.mount, new Uint8Array(assetBufs[i])]),
+  };
+}
+
+async function boot() {
+  const bundle = await loadBundle();
+  $("#loading-fill").style.width = "35%";
+  const mod = await WebAssembly.compile(bundle.wasmBytes);
+  const inst = await WebAssembly.instantiate(mod, {
+    env: Object.fromEntries(WebAssembly.Module.imports(mod).map(({ name }) => [name, env[name]])),
+  });
+  wasm = inst.exports;
+  wasm.__wasm_call_ctors?.();
+  handle = wasm.b3d_web_create();
+
+  for (let i = 0; i < bundle.files.length; i++) {
+    const [mountPath, bytes] = bundle.files[i];
+    const pBytes = enc.encode(mountPath);
+    const pPtr = allocBytes(pBytes);
+    const bPtr = allocBytes(bytes);
+    wasm.b3d_web_mount(handle, pPtr, pBytes.length, bPtr, bytes.length);
+    wasm.blood_free(pPtr, Math.max(1, pBytes.length));
+    wasm.blood_free(bPtr, Math.max(1, bytes.length));
+    $("#loading-fill").style.width = `${35 + Math.round(((i + 1) / Math.max(1, bundle.files.length)) * 55)}%`;
+  }
+
+  const resize = () => {
+    const dpr = Math.min(devicePixelRatio || 1, 1.5);
+    canvas.width = Math.max(1, Math.floor(innerWidth * dpr));
+    canvas.height = Math.max(1, Math.floor(innerHeight * dpr));
+    wasm.b3d_web_resize(handle, canvas.width, canvas.height);
+  };
+  resize();
+  addEventListener("resize", resize);
+
+  const sp = enc.encode(bundle.scene);
+  const spPtr = allocBytes(sp);
+  const ok = wasm.b3d_web_start(handle, spPtr, sp.length);
+  wasm.blood_free(spPtr, Math.max(1, sp.length));
+  if (!ok) return;
+  $("#loading-fill").style.width = "100%";
+
+  addEventListener("keydown", (e) => {
+    const k = keyToB3d(e.code);
+    if (!k) return;
+    if (k <= 4 || k === 32) e.preventDefault();
+    wasm.b3d_web_key_down(handle, k, e.repeat);
+  });
+  addEventListener("keyup", (e) => { const k = keyToB3d(e.code); if (k) wasm.b3d_web_key_up(handle, k); });
+  canvas.addEventListener("pointerdown", (e) => {
+    canvas.setPointerCapture(e.pointerId);
+    const r = canvas.getBoundingClientRect();
+    wasm.b3d_web_pointer_down(handle, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, e.button);
+  });
+  addEventListener("pointermove", (e) => {
+    const r = canvas.getBoundingClientRect();
+    wasm.b3d_web_pointer_move(handle, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, e.movementX || 0, e.movementY || 0);
+  });
+  addEventListener("pointerup", (e) => wasm.b3d_web_pointer_up(handle, e.button));
+  addEventListener("pointercancel", () => wasm.b3d_web_blur(handle));
+  canvas.addEventListener("wheel", (e) => { e.preventDefault(); wasm.b3d_web_wheel(handle, e.deltaY); }, { passive: false });
+  addEventListener("contextmenu", (e) => e.preventDefault());
+  addEventListener("blur", () => wasm.b3d_web_blur(handle));
+  $("#btn-audio")?.addEventListener("click", () => wasm.b3d_web_mute(handle));
+
+  const tellBuf = wasm.blood_alloc(8192, 8) >>> 0;
+  window.__B3D = {
+    tell: () => {
+      const n = wasm.b3d_web_tell(handle, tellBuf, 8192);
+      return JSON.parse(str(tellBuf, n));
+    },
+    advance: (ticks, draw = true) => wasm.b3d_web_advance(handle, ticks, !!draw),
+    key: (code, down) => {
+      const k = typeof code === "number" ? code : keyToB3d(code);
+      if (down) wasm.b3d_web_key_down(handle, k, false);
+      else wasm.b3d_web_key_up(handle, k);
+    },
+    click: (u, v, btn = 0) => {
+      wasm.b3d_web_pointer_down(handle, u, v, btn);
+      wasm.b3d_web_advance(handle, 1, false);
+      wasm.b3d_web_pointer_up(handle, btn);
+    },
+    move: (u, v, dx = 0, dy = 0) => wasm.b3d_web_pointer_move(handle, u, v, dx, dy),
+    wheel: (dy) => wasm.b3d_web_wheel(handle, dy),
+  };
+
+  if (location.hash !== "#manual") {
+    requestAnimationFrame(function loop(now) {
+      wasm.b3d_web_frame(handle, now);
+      requestAnimationFrame(loop);
+    });
+  }
+}
+
+boot().catch((err) => {
+  console.error(err);
+  const el = $("#loading-status");
+  if (el) el.textContent = `Error: ${err.message}`;
+});

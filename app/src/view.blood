@@ -28,7 +28,7 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
     let cast = s.lib.cast(scene, b3d.folder(path))
     let marks = b3d.marks(path)
     let camera = scene.camera
-    let input: [f32; 8] = [0.0; 8]
+    let input: [f32; 12] = [0.0; 12]
     let (wide, tall) = (0.0f32, 0.0f32)
     let nobody: [u8; 0] = []
     let (playing, still) = (true, 0u32)
@@ -48,7 +48,7 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
                 let next = try { Option.Some(b3d.load(path)?) } catch { b3d.Fault { code, says, hint } => { b3d.sorry(code, says, hint); Option<b3d.Scene>.None } }
                 if next is .Some(n) {
                     if n.camera.eye != start.camera.eye || n.camera.target != start.camera.target { camera = n.camera }
-                    else if n.camera.fov != start.camera.fov { camera.fov = n.camera.fov }
+                    else if n.camera.fov != start.camera.fov || n.camera.ortho != start.camera.ortho { camera.fov = n.camera.fov; camera.ortho = n.camera.ortho }
                     start = n.clone()
                     scene = n.clone()
                     cast = s.lib.cast(scene, b3d.folder(path))
@@ -65,7 +65,7 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
         if playing && ticks > 0 { b3d.advance(mut scene, s.lib, cast, ticks) }
         let posed = b3d.pose(scene, s.lib, cast)
         let all = b3d.boxes(posed, s.lib)
-        if key == 'f' && b3d.some(b3d.around(scene, posed, all, .None)) { camera = b3d.fitted(b3d.corners(scene, posed, s.lib, .None), 30.0, 20.0, camera.fov, input[6] / input[7]) }
+        if key == 'f' && b3d.some(b3d.around(scene, posed, all, .None)) { camera = b3d.fitted(b3d.corners(scene, posed, s.lib, .None), 30.0, 20.0, camera, input[6] / input[7]) }
         if key == 'c' { b3d.say("${b3d.camera_json(camera).encode()}\n", 0) }
         if input[0] != 0.0 || input[1] != 0.0 || input[2] != 0.0 || input[3] != 0.0 || input[4] != 0.0 { camera = steer(camera, input); still = 0 }
         scene.camera = camera
@@ -83,9 +83,12 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
 priv fn steer(c: b3d.Camera, input: [f32]) -> b3d.Camera {
     let (right, up, _) = b3d.axes(c)
     let from = c.eye.sub(c.target)
-    let far = from.length() * std.f32.pow(0.9, input[4])
+    let zoom = std.f32.pow(0.9, input[4])
+    // The wheel changes how much an orthographic camera sees, since coming closer would not.
+    let far = if c.ortho > 0.0 { from.length() } else { from.length() * zoom }
+    let pan = if c.ortho > 0.0 { c.ortho * 2.0 / input[7].max(1.0) } else { far * 0.0012 }
     let azimuth = std.f32.atan2(from.x, from.z) * 57.29578 - input[0] * 0.3
     let elevation = (std.f32.asin((from.y / from.length()).max(-1.0).min(1.0)) * 57.29578 + input[1] * 0.3).max(-85.0).min(89.0)
-    let target = c.target.add(right.scale(-input[2] * far * 0.0012)).add(up.scale(input[3] * far * 0.0012))
-    b3d.Camera { eye: target.add(b3d.sun_dir(b3d.Sun { azimuth, elevation }).scale(far)), target, fov: c.fov }
+    let target = c.target.add(right.scale(-input[2] * pan)).add(up.scale(input[3] * pan))
+    b3d.Camera { eye: target.add(b3d.sun_dir(b3d.Sun { azimuth, elevation }).scale(far)), target, fov: c.fov, ortho: c.ortho * zoom }
 }

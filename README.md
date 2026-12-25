@@ -92,7 +92,27 @@ build/lamplighter --keys "40 w, 1 e, 60" --out end.png # the same game from a sc
 
 - **Walking** (`Walker`) slides an upright capsule along the triangles of the models. Walls are taken once, where things stand at the start.
 - **Scripts** say how many ticks and which keys. The same script always ends in the same state and hash, so an agent can play and check a game.
-- Not there yet: sound, text on the screen, blending between clips, and things that move and block the way.
+- **2.5D & 3D cameras** (`Camera.ortho`) support both perspective 3D (`ortho: 0`) and orthographic/isometric 2.5D (`ortho > 0`), with matching screen-to-world raycasting, ground picking, and 3D-to-2D projection (`pick.blood`).
+- **Browser games (100% pure Blood, zero Three.js)**: `web/` (`b3d_web`) compiles any `b3d.Game` directly to `wasm32-unknown-unknown` with a pure-Blood WebGL2 PBR renderer (normal/roughness/metallic/AO/glow maps, GPU skeletal skinning, 2048x2048 sun shadow map, up to 8 dynamic point lights, HDR bloom, Khronos PBR Neutral & AgX Filmic tone mapping), procedural WebAudio synth cues, world-projected HUD bars/popups, and a thin `web/host/host.js` bridge (about 420 lines of JavaScript for WebGL2, sound and the page). `pack/` (`b3d_pack`) bundles everything into both a web directory (`dist/<name>/`) and a single offline `.html` file (`dist/<name>.html`).
+
+![Sunstone Citadel — 2.5D Isometric WebGL2 in pure Blood](docs/renders/web-sunstone-25d.png)
+
+<details><summary>More pure-Blood WebGL2 renders (Sunstone Citadel 3D Orbit &amp; The Lamplighter Dawn)</summary>
+
+![Sunstone Citadel — 3D Perspective Orbit](docs/renders/web-sunstone-3d.png)
+![The Lamplighter — WebGL2 Dawn](docs/renders/web-lamplighter.png)
+</details>
+
+```bash
+# Build & pack any b3d.Game to pure-Blood WebAssembly (directory + single offline HTML):
+tools/build-web.sh lamplighter_web games/lamplighter/scene.json lamplighter "The Lamplighter"
+tools/build-web.sh sunstone_web games/sunstone/scene.json sunstone "Sunstone Citadel"
+# Open dist/lamplighter.html or dist/sunstone.html directly in any WebGL2 browser.
+```
+
+[`games/sunstone`](games/sunstone) (**Sunstone Citadel**) is a 2.5D/3D pure-Blood action-tactics courtyard defense game (press `C` to toggle live between 2.5D Isometric Orthographic and 3D Perspective Orbit, `WASD` to move, Click/`Space` for Solar Bolts, `Q` for Solar Nova, `Shift` to Dash, `1`/`2`/`3` to build Arcane/Ember/Frost turrets, `U` to upgrade, `N` for next wave). Both `games/lamplighter` and `games/sunstone` run from the exact same Blood rules on native Vulkan, headless scripted tests, and browser WebGL2 (`0.03–0.27 ms/tick` in Chromium Wasm).
+
+- Not there yet: clip blending, moving obstacles, and ray-traced reflections in the WebGL2 backend.
 - `blood-3d pace SCENE` measures how fast a scene plays. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
 
 ## Usage log
@@ -160,9 +180,11 @@ At 64 passes, reflections take 0.8 s of the observatory (30% on top) and 0.3 s o
 
 | Path | What |
 |---|---|
-| `core/` | Package `b3d`: scenes, GLB, poses, checks, the shader, both doors. Pure Blood; the graphics card is a service it asks for. |
+| `core/` | Package `b3d`: scenes, GLB, poses, checks, 2.5D/3D picking, the shader, both doors. Pure Blood; the graphics card is a service it asks for. |
 | `app/` | Package `b3d_app`: `main`, the window loops, and the C that talks to wgpu-native and X11. |
-| `games/` | Games. The rules of each are a package of their own without C, so their tests need no graphics card. |
+| `web/` | Package `b3d_web`: pure-Blood WebGL2 PBR/shadow/bloom renderer & browser game runtime (`wasm32-unknown-unknown`), plus the thin `web/host/` bridge (zero Three.js). |
+| `pack/` | Package `b3d_pack`: pure-Blood web bundler outputting `dist/<name>/` and a single offline `dist/<name>.html`. |
+| `games/` | Games (`lamplighter`, `sunstone`). Rules stay C-free so native, headless tests, and browser Wasm share one Blood core. |
 | `tests/`, `tools/`, `examples/` | Outside tests, build and measuring scripts, the showcase. `tools/cc` makes the program look for wgpu-native beside itself. |
 
 All models, textures and pictures here are original. MIT license.

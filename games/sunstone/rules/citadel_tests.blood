@@ -1,0 +1,30 @@
+/// Headless unit tests for Sunstone Citadel rules (2.5D/3D toggle, turrets, combat, restart).
+namespace citadel
+
+const SCENE: str = "games/sunstone/scene.json"
+fn run_keys(keys: str) -> std.json.Value needs { std.sys.Fs, b3d.Gpu } fails { b3d.Fault } {
+    b3d.at(b3d.rehearse<Citadel>(SCENE, keys, "")?, "game")
+}
+
+test "sunstone citadel starts in 2.5D ortho and toggles to 3D perspective" {
+    provide { std.sys.SystemFs, b3d.NoGpu } {
+        let a = run_keys("1")?
+        assert b3d.at(a, "iso").as_bool() == .Some(true)
+        assert b3d.whole(a, "gold", 0) == 85
+        let b = run_keys("1 c, 1")?
+        assert b3d.at(b, "iso").as_bool() == .Some(false)
+    }
+}
+
+test "building turrets, calling a wave and fighting defeats enemies" {
+    provide { std.sys.SystemFs, b3d.NoGpu } {
+        // Build Arcane (1) and Ember (2), call Wave 1 (n), and let turrets + hero solar bolts clear enemies.
+        let s = run_keys("1 1, 1 2, 1 n, 240  , 1 q, 180")?
+        assert b3d.whole(s, "turrets", 0) == 2
+        assert b3d.whole(s, "wave", 0) >= 1
+        assert b3d.whole(s, "kills", 0) >= 1
+        // Restart restores gold and clears turrets.
+        let r = run_keys("1 1, 1 n, 30, 1 r, 1")?
+        assert b3d.whole(r, "turrets", 9) == 0 && b3d.whole(r, "gold", 0) == 85
+    }
+}

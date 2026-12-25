@@ -1,0 +1,804 @@
+/// Sunstone Citadel — a 100% pure-Blood 2.5D/3D action-tactics courtyard defense game.
+/// Supports live toggle (C) between 2.5D Isometric Orthographic and 3D Perspective Orbit cameras,
+/// mouse raycasting/picking, direct hero action (Solar Bolt, Solar Nova, Sun-Dash), and 3 turret types.
+namespace citadel
+
+const DECK_Y: f32 = 0.28
+const MAX_X: f32 = 6.3
+const MAX_Z: f32 = 3.55
+const HERO_SPEED: f32 = 4.6
+const DASH_SPEED: f32 = 12.5
+const MAX_WAVES: u32 = 5
+const PAD_COUNT: u64 = 4
+const MAX_ENEMIES: u64 = 10
+const MAX_PROJS: u64 = 10
+const MAX_FX: u64 = 12
+const MAX_POPS: u64 = 8
+
+/// S-path waypoints from West Shadow Rift (-5.6, 0) to East Sunstone Sanctum (+5.6, 0).
+const WAYS: [(f32, f32); 13] = [
+    (-5.5, 0.0), (-4.2, -0.5), (-3.4, -1.3), (-2.5, -1.9), (-1.5, -1.6), (-0.7, -0.8),
+    (0.0, 0.0), (0.7, 0.8), (1.5, 1.6), (2.5, 1.9), (3.4, 1.3), (4.2, 0.5), (5.5, 0.0)
+]
+
+const PADS: [(f32, f32); 4] = [(-2.4, 1.55), (0.0, -2.05), (0.0, 2.05), (2.4, -1.55)]
+
+/// Turret kinds: 0 = empty, 1 = Arcane Spire, 2 = Ember Brazier, 3 = Frost Obelisk.
+@derive(Copy) struct TurretSlot {
+    root: u64, col: u64, head: u64, ring: u64, pad_ring: u64
+    kind: u8 = 0
+    level: u8 = 0
+    cooldown: u32 = 0
+}
+
+/// Enemy kinds: 0 = Slime, 1 = Imp, 2 = Golem.
+@derive(Copy) struct Enemy {
+    root: u64, body: u64, eye: u64, crest: u64
+    alive: bool = false
+    kind: u8 = 0
+    hp: f32 = 0.0
+    max_hp: f32 = 1.0
+    progress: f32 = 0.0
+    speed: f32 = 1.0
+    chill: u32 = 0
+    hit_flash: u32 = 0
+    x: f32 = -5.6
+    z: f32 = 0.0
+    facing: f32 = 90.0
+}
+
+@derive(Copy) struct Proj {
+    node: u64
+    alive: bool = false
+    kind: u8 = 0 // 0=hero solar, 1=arcane, 2=ember AoE, 3=frost
+    pos: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    dmg: f32 = 0.0
+    life: u32 = 0
+}
+
+@derive(Copy) struct Spark {
+    node: u64
+    life: u32 = 0
+    max_life: u32 = 1
+    pos: math.Vec3 = math.Vec3.ZERO
+    vel: math.Vec3 = math.Vec3.ZERO
+    color: u32 = 0xffe070
+}
+
+struct FloatPop {
+    world: math.Vec3
+    text: str
+    color: u32
+    life: u32
+    max_life: u32
+}
+
+pub struct Citadel {
+    hero_node: u64
+    reticle_node: u64
+    nova_node: u64
+    spell_light: u64
+    sanctum_light: u64
+    rift_light: u64
+    walker: b3d.Walker
+    heading: f32 = -90.0
+    aim_pt: math.Vec3 = math.Vec3 { x: 0.0, y: 0.28, z: 0.0 }
+    /// Camera mode: true = 2.5D Isometric Orthographic, false = 3D Perspective Orbit.
+    iso_mode: bool = true
+    ortho_zoom: f32 = 7.7
+    cam_yaw: f32 = 0.7854
+    cam_pitch: f32 = 0.68
+    cam_dist: f32 = 20.5
+    /// Action cooldowns & timers (in 60 Hz ticks).
+    bolt_cd: u32 = 0
+    nova_cd: u32 = 0
+    nova_anim: u32 = 0
+    nova_origin: math.Vec3 = math.Vec3.ZERO
+    dash_cd: u32 = 0
+    dash_ticks: u32 = 0
+    dash_dir: math.Vec3 = math.Vec3.ZERO
+    sanctum_flash: u32 = 0
+    spell_flash: u32 = 0
+    spell_pos: math.Vec3 = math.Vec3.ZERO
+    spell_col: u32 = 0xffd666
+    /// Economy & wave progression.
+    gold: i32 = 85
+    lives: i32 = 10
+    score: i32 = 0
+    kills: u32 = 0
+    wave: u32 = 0
+    wave_timer: u32 = 120
+    spawn_left: u32 = 0
+    spawn_cd: u32 = 0
+    won: bool = false
+    lost: bool = false
+    /// Pooled world entities.
+    turrets: Vec<TurretSlot> = []
+    enemies: Vec<Enemy> = []
+    projs: Vec<Proj> = []
+    sparks: Vec<Spark> = []
+    pops: Vec<FloatPop> = []
+    rng: u64 = 0x9e3779b97f4a7c15
+}
+
+priv fn Citadel.rand01(mut g: Citadel) -> f32 {
+    g.rng = g.rng ^ (g.rng << 13)
+    g.rng = g.rng ^ (g.rng >> 7)
+    g.rng = g.rng ^ (g.rng << 17)
+    ((g.rng & 0xffff).to_f32()) / 65535.0
+}
+
+priv fn turret_cost(kind: u8) -> i32 {
+    if kind == 1 { 35 } else if kind == 2 { 45 } else { 40 }
+}
+
+priv fn turret_colors(kind: u8) -> (u32, u32) {
+    if kind == 1 { (0xb875ff, 0x9d4eff) }
+    else if kind == 2 { (0xff8838, 0xff5a18) }
+    else { (0x5ce8ff, 0x2ec8ff) }
+}
+
+priv fn path_point(progress: f32) -> (f32, f32, f32) {
+    let segs = (WAYS.len() - 1).to_f32()
+    let clamped = progress.max(0.0).min(1.0) * segs
+    let idx = std.num.min(clamped.floor().to_u64(), WAYS.len() - 2)
+    let frac = clamped - idx.to_f32()
+    let (ax, az) = WAYS[idx]
+    let (bx, bz) = WAYS[idx + 1]
+    let x = ax + (bx - ax) * frac
+    let z = az + (bz - az) * frac
+    let angle = std.f32.atan2(bx - ax, bz - az) * 57.29578
+    (x, z, angle)
+}
+
+pub impl b3d.Game for Citadel {
+    fn start(mut s: b3d.Stage) -> Citadel fails { b3d.Fault } {
+        let hero_node = s.node("hero")?
+        let reticle_node = s.node("reticle")?
+        let nova_node = s.node("nova-ring")?
+        let spell_light = s.lamp("spell-light")?
+        let sanctum_light = s.lamp("sanctum-light")?
+        let rift_light = s.lamp("rift-light")?
+
+        let turrets: Vec<TurretSlot> = []
+        for i in 0..PAD_COUNT {
+            turrets.push(TurretSlot {
+                root: s.node("turret-$i")?
+                col: s.node("turret-col-$i")?
+                head: s.node("turret-head-$i")?
+                ring: s.node("turret-ring-$i")?
+                pad_ring: s.node("pad-ring-$i")?
+            })
+        }
+        let enemies: Vec<Enemy> = []
+        for i in 0..MAX_ENEMIES {
+            enemies.push(Enemy {
+                root: s.node("enemy-$i")?
+                body: s.node("enemy-body-$i")?
+                eye: s.node("enemy-eye-$i")?
+                crest: s.node("enemy-crest-$i")?
+            })
+        }
+        let projs: Vec<Proj> = []
+        for i in 0..MAX_PROJS { projs.push(Proj { node: s.node("proj-$i")? }) }
+        let sparks: Vec<Spark> = []
+        for i in 0..MAX_FX { sparks.push(Spark { node: s.node("fx-$i")? }) }
+
+        s.build_walls(hero_node)
+        let start_pos = s.scene.nodes[hero_node].position
+        let g = Citadel {
+            hero_node, reticle_node, nova_node, spell_light, sanctum_light, rift_light
+            walker: b3d.Walker { at: start_pos, radius: 0.28, height: 1.1 }
+            turrets, enemies, projs, sparks
+        }
+        g.sync_scene(mut s)
+        g
+    }
+
+    fn tick(mut g: Citadel, mut s: b3d.Stage, i: b3d.Input) {
+        if i.hit('r') { g.reset(mut s); return }
+
+        // Camera mode toggle (2.5D Isometric Ortho <-> 3D Perspective Orbit)
+        if i.hit('c') {
+            g.iso_mode = !g.iso_mode
+            s.tone(1, if g.iso_mode { 520.0 } else { 380.0 }, if g.iso_mode { 760.0 } else { 620.0 }, 0.14, 0.24, 0.0)
+            g.add_pop(g.walker.at.add(math.Vec3.new(0.0, 1.5, 0.0)), if g.iso_mode { "2.5D Ortho" } else { "3D Orbit" }, 0x88e6ff)
+        }
+        if i.wheel != 0.0 {
+            let step: f32 = if i.wheel > 0.0 { 1.07 } else { 0.935 }
+            if g.iso_mode { g.ortho_zoom = (g.ortho_zoom * step).max(4.0).min(9.6) }
+            else { g.cam_dist = (g.cam_dist * step).max(9.5).min(24.0) }
+        }
+        if !g.iso_mode && i.right_down() {
+            g.cam_yaw = g.cam_yaw - i.drag.x * 0.006
+            g.cam_pitch = (g.cam_pitch + i.drag.y * 0.0045).max(0.32).min(1.18)
+        }
+
+        // Update camera first so mouse ground raycasting matches the displayed view.
+        g.update_camera(mut s)
+        if i.ground(s.scene.camera, DECK_Y) is .Some(hit) {
+            g.aim_pt = math.Vec3.new(hit.x.max(-MAX_X).min(MAX_X), DECK_Y, hit.z.max(-MAX_Z).min(MAX_Z))
+        }
+
+        if g.won || g.lost {
+            g.step_sparks()
+            g.step_pops()
+            g.sync_scene(mut s)
+            return
+        }
+
+        // Hero movement (camera-relative WASD / Arrows + Shift dash)
+        let (right, _, ahead) = b3d.axes(s.scene.camera)
+        let fwd = math.Vec3.new(ahead.x, 0.0, ahead.z).normalize_or_zero()
+        let strafe = math.Vec3.new(right.x, 0.0, right.z).normalize_or_zero()
+        let ix: f32 = (if i.down('d') || i.down(b3d.RIGHT) { 1.0 } else { 0.0 }) - (if i.down('a') || i.down(b3d.LEFT) { 1.0 } else { 0.0 })
+        let iz: f32 = (if i.down('w') || i.down(b3d.UP) { 1.0 } else { 0.0 }) - (if i.down('s') || i.down(b3d.DOWN) { 1.0 } else { 0.0 })
+        let move_dir = strafe.scale(ix).add(fwd.scale(iz)).normalize_or_zero()
+
+        if g.dash_cd > 0 { g.dash_cd -= 1 }
+        if i.hit(b3d.SHIFT) && g.dash_cd == 0 {
+            let d = if move_dir != math.Vec3.ZERO { move_dir } else {
+                let to = g.aim_pt.sub(g.walker.at)
+                math.Vec3.new(to.x, 0.0, to.z).normalize_or_zero()
+            }
+            if d != math.Vec3.ZERO {
+                g.dash_dir = d
+                g.dash_ticks = 11
+                g.dash_cd = 90
+                s.noise(1400.0, 0.14, 0.35, g.pan_x(g.walker.at.x))
+                s.tone(1, 520.0, 260.0, 0.14, 0.22, g.pan_x(g.walker.at.x))
+                g.spawn_burst(g.walker.at.add(math.Vec3.new(0.0, 0.45, 0.0)), 0xffe070, 5)
+            }
+        }
+
+        let step = if g.dash_ticks > 0 {
+            g.dash_ticks -= 1
+            if g.dash_ticks % 3 == 0 { g.spawn_burst(g.walker.at.add(math.Vec3.new(0.0, 0.35, 0.0)), 0xffcf58, 1) }
+            g.dash_dir.scale(DASH_SPEED / 60.0)
+        } else {
+            move_dir.scale(HERO_SPEED / 60.0)
+        }
+        g.walker.walk(s.walls, s.scene.floor, step)
+        g.walker.at.x = g.walker.at.x.max(-MAX_X).min(MAX_X)
+        g.walker.at.z = g.walker.at.z.max(-MAX_Z).min(MAX_Z)
+        if g.walker.at.y < DECK_Y { g.walker.at.y = DECK_Y }
+
+        let look = if move_dir != math.Vec3.ZERO { move_dir } else { math.Vec3.new(g.aim_pt.x - g.walker.at.x, 0.0, g.aim_pt.z - g.walker.at.z) }
+        if look.length_sq() > 0.001 {
+            let turn = (std.f32.atan2(look.x, look.z) * 57.29578 - g.heading + 540.0) % 360.0 - 180.0
+            g.heading = (g.heading + turn * 0.24 + 360.0) % 360.0
+        }
+
+        // Build / upgrade turrets via keys 1/2/3/U or left-clicking directly on a build pad
+        let pad_clicked = false
+        if i.left_hit() {
+            if g.pad_near(g.aim_pt.x, g.aim_pt.z, 0.95) is .Some(p) {
+                pad_clicked = true
+                if g.turrets[p].kind == 0 { let _ = g.try_build(mut s, p, 1) }
+                else { let _ = g.try_upgrade(mut s, p) }
+            }
+        }
+        if i.hit('1') { if g.best_pad(true) is .Some(p) { let _ = g.try_build(mut s, p, 1) } }
+        if i.hit('2') { if g.best_pad(true) is .Some(p) { let _ = g.try_build(mut s, p, 2) } }
+        if i.hit('3') { if g.best_pad(true) is .Some(p) { let _ = g.try_build(mut s, p, 3) } }
+        if i.hit('u') { if g.best_pad(false) is .Some(p) { let _ = g.try_upgrade(mut s, p) } }
+
+        // Hero Solar Bolt (Left-click off pad or Space)
+        if g.bolt_cd > 0 { g.bolt_cd -= 1 }
+        if (!pad_clicked && i.left_down() || i.down(' ')) && g.bolt_cd == 0 {
+            g.fire_hero_bolt(mut s, i.down(' ') && !i.left_down())
+        }
+
+        // Hero Solar Nova (Q)
+        if g.nova_cd > 0 { g.nova_cd -= 1 }
+        if g.nova_anim > 0 { g.nova_anim -= 1 }
+        if i.hit('q') && g.nova_cd == 0 { g.cast_nova(mut s) }
+
+        // Call next wave early (N)
+        if i.hit('n') && g.spawn_left == 0 && g.wave < MAX_WAVES {
+            let bonus: i32 = if g.wave > 0 { 15 } else { 0 }
+            g.gold += bonus
+            if bonus > 0 { g.add_pop(math.Vec3.new(-4.8, 1.9, 0.0), "+${bonus}g", 0xffe478) }
+            g.start_next_wave(mut s)
+        }
+
+        g.step_waves(mut s)
+        g.step_turrets(mut s)
+        g.step_projs(mut s)
+        g.step_enemies(mut s)
+        g.step_sparks()
+        g.step_pops()
+
+        if g.sanctum_flash > 0 { g.sanctum_flash -= 1 }
+        if g.spell_flash > 0 { g.spell_flash -= 1 }
+        g.sync_scene(mut s)
+    }
+
+    fn tell(g: Citadel) -> std.json.Value {
+        let alive: u64 = 0
+        for e in g.enemies { if e.alive { alive += 1 } }
+        let built: u64 = 0
+        for t in g.turrets { if t.kind > 0 { built += 1 } }
+        b3d.obj()
+            .put("at", b3d.about3(g.walker.at))
+            .put("iso", b3d.flag(g.iso_mode))
+            .put("gold", b3d.count(std.num.max(g.gold, 0).to_u64()))
+            .put("lives", b3d.count(std.num.max(g.lives, 0).to_u64()))
+            .put("wave", b3d.count(g.wave.to_u64()))
+            .put("kills", b3d.count(g.kills.to_u64()))
+            .put("enemies", b3d.count(alive))
+            .put("turrets", b3d.count(built))
+            .put("won", b3d.flag(g.won))
+            .put("lost", b3d.flag(g.lost))
+            .done()
+    }
+}
+
+priv fn Citadel.pan_x(g: Citadel, x: f32) -> f32 { let _ = g; (x / 6.5).max(-1.0).min(1.0) }
+
+priv fn Citadel.reset(mut g: Citadel, mut s: b3d.Stage) {
+    g.walker = b3d.Walker { at: math.Vec3.new(2.2, DECK_Y, 0.1), radius: 0.28, height: 1.1 }
+    g.heading = -90.0
+    g.gold = 85; g.lives = 10; g.score = 0; g.kills = 0
+    g.wave = 0; g.wave_timer = 120; g.spawn_left = 0; g.spawn_cd = 0
+    g.won = false; g.lost = false
+    g.bolt_cd = 0; g.nova_cd = 0; g.nova_anim = 0; g.dash_cd = 0; g.dash_ticks = 0
+    for i in 0..g.turrets.len() { g.turrets[i].kind = 0; g.turrets[i].level = 0; g.turrets[i].cooldown = 0 }
+    for i in 0..g.enemies.len() { g.enemies[i].alive = false }
+    for i in 0..g.projs.len() { g.projs[i].alive = false }
+    for i in 0..g.sparks.len() { g.sparks[i].life = 0 }
+    g.pops.clear()
+    s.tone(1, 330.0, 550.0, 0.2, 0.25, 0.0)
+    g.sync_scene(mut s)
+}
+
+priv fn Citadel.pad_near(g: Citadel, x: f32, z: f32, max_d: f32) -> Option<u64> {
+    let _ = g
+    let (best, far): (Option<u64>, f32) = (.None, max_d)
+    for i in 0..PAD_COUNT {
+        let (px, pz) = PADS[i]
+        let d = math.Vec2.new(px - x, pz - z).length()
+        if d < far { best = .Some(i); far = d }
+    }
+    best
+}
+
+priv fn Citadel.best_pad(g: Citadel, want_empty: bool) -> Option<u64> {
+    let (best, far): (Option<u64>, f32) = (.None, 100.0)
+    for i in 0..PAD_COUNT {
+        let ok = if want_empty { g.turrets[i].kind == 0 } else { g.turrets[i].kind > 0 && g.turrets[i].level < 2 }
+        if !ok { continue }
+        let (px, pz) = PADS[i]
+        let d = math.Vec2.new(px - g.walker.at.x, pz - g.walker.at.z).length()
+        if d < far { best = .Some(i); far = d }
+    }
+    best
+}
+
+priv fn Citadel.try_build(mut g: Citadel, mut s: b3d.Stage, pad: u64, kind: u8) -> bool {
+    let cost = turret_cost(kind)
+    if g.turrets[pad].kind != 0 || g.gold < cost { return false }
+    g.gold -= cost
+    g.turrets[pad].kind = kind
+    g.turrets[pad].level = 1
+    g.turrets[pad].cooldown = 10
+    let (px, pz) = PADS[pad]
+    let (c, _) = turret_colors(kind)
+    let label = if kind == 1 { "Arcane Spire!" } else if kind == 2 { "Ember Brazier!" } else { "Frost Obelisk!" }
+    g.spawn_burst(math.Vec3.new(px, 1.0, pz), c, 6)
+    g.add_pop(math.Vec3.new(px, 2.0, pz), label, c)
+    s.tone(1, 330.0, 660.0, 0.22, 0.34, g.pan_x(px))
+    s.tone(0, 495.0, 740.0, 0.18, 0.22, g.pan_x(px))
+    true
+}
+
+priv fn Citadel.try_upgrade(mut g: Citadel, mut s: b3d.Stage, pad: u64) -> bool {
+    if g.turrets[pad].kind == 0 || g.turrets[pad].level >= 2 || g.gold < 50 { return false }
+    g.gold -= 50
+    g.turrets[pad].level = 2
+    let (px, pz) = PADS[pad]
+    g.spawn_burst(math.Vec3.new(px, 1.4, pz), 0xffe278, 8)
+    g.add_pop(math.Vec3.new(px, 2.3, pz), "Tier II!", 0xffe278)
+    s.tone(1, 440.0, 880.0, 0.28, 0.35, g.pan_x(px))
+    true
+}
+
+priv fn Citadel.fire_hero_bolt(mut g: Citadel, mut s: b3d.Stage, auto_aim: bool) {
+    let target = g.aim_pt
+    if auto_aim {
+        let best_d: f32 = 12.0
+        for e in g.enemies {
+            if !e.alive { continue }
+            let d = math.Vec2.new(e.x - g.walker.at.x, e.z - g.walker.at.z).length()
+            if d < best_d { best_d = d; target = math.Vec3.new(e.x, DECK_Y, e.z) }
+        }
+    }
+    let dir = math.Vec3.new(target.x - g.walker.at.x, 0.0, target.z - g.walker.at.z).normalize_or_zero()
+    if dir == math.Vec3.ZERO { return }
+    let origin = g.walker.at.add(math.Vec3.new(0.0, 0.95, 0.0)).add(dir.scale(0.45))
+    g.spawn_proj(0, origin, dir.scale(13.5 / 60.0), 18.0, 58)
+    g.bolt_cd = 14
+    g.spell_pos = origin; g.spell_col = 0xffd860; g.spell_flash = 8
+    g.heading = std.f32.atan2(dir.x, dir.z) * 57.29578
+    s.tone(2, 740.0, 320.0, 0.10, 0.22, g.pan_x(origin.x))
+}
+
+priv fn Citadel.cast_nova(mut g: Citadel, mut s: b3d.Stage) {
+    g.nova_cd = 180
+    g.nova_anim = 26
+    g.nova_origin = g.walker.at
+    g.spell_pos = g.walker.at.add(math.Vec3.new(0.0, 0.9, 0.0))
+    g.spell_col = 0xffc844
+    g.spell_flash = 16
+    g.spawn_burst(g.walker.at.add(math.Vec3.new(0.0, 0.6, 0.0)), 0xffe066, 10)
+    g.add_pop(g.walker.at.add(math.Vec3.new(0.0, 2.2, 0.0)), "SOLAR NOVA!", 0xffe066)
+    s.tone(0, 190.0, 72.0, 0.38, 0.45, g.pan_x(g.walker.at.x))
+    s.noise(750.0, 0.24, 0.35, g.pan_x(g.walker.at.x))
+    for i in 0..g.enemies.len() {
+        if !g.enemies[i].alive { continue }
+        let d = math.Vec2.new(g.enemies[i].x - g.walker.at.x, g.enemies[i].z - g.walker.at.z).length()
+        if d <= 3.1 {
+            g.enemies[i].progress = (g.enemies[i].progress - 0.045).max(0.0)
+            g.damage_enemy(mut s, i, 36.0, false)
+        }
+    }
+}
+
+priv fn Citadel.start_next_wave(mut g: Citadel, mut s: b3d.Stage) {
+    g.wave += 1
+    g.spawn_left = 4 + g.wave * 2
+    g.spawn_cd = 10
+    g.add_pop(math.Vec3.new(-5.2, 2.2, 0.0), "WAVE ${g.wave}!", 0xc896ff)
+    s.tone(2, 220.0, 330.0, 0.36, 0.32, -0.6)
+    s.tone(1, 330.0, 440.0, 0.42, 0.26, -0.4)
+}
+
+priv fn Citadel.step_waves(mut g: Citadel, mut s: b3d.Stage) {
+    if g.spawn_left > 0 {
+        if g.spawn_cd > 0 { g.spawn_cd -= 1; return }
+        let slot: Option<u64> = for i in 0..g.enemies.len() { if !g.enemies[i].alive { break .Some(i) } } else { .None }
+        if slot is .Some(idx) {
+            let kind: u8 = if g.wave >= 3 && g.spawn_left == 1 { 2 } else if g.wave >= 2 && g.spawn_left % 3 == 0 { 1 } else { 0 }
+            let scale_hp = 1.0 + (g.wave.to_f32() - 1.0) * 0.28
+            let (hp, spd): (f32, f32) = if kind == 2 { (135.0 * scale_hp, 0.0014) } else if kind == 1 { (36.0 * scale_hp, 0.0029) } else { (52.0 * scale_hp, 0.0020) }
+            g.enemies[idx].alive = true
+            g.enemies[idx].kind = kind
+            g.enemies[idx].hp = hp
+            g.enemies[idx].max_hp = hp
+            g.enemies[idx].progress = 0.0
+            g.enemies[idx].speed = spd
+            g.enemies[idx].chill = 0
+            g.enemies[idx].hit_flash = 0
+            g.enemies[idx].x = -5.5
+            g.enemies[idx].z = 0.0
+            g.spawn_left -= 1
+            g.spawn_cd = if g.wave >= 4 { 42 } else { 54 }
+        }
+        return
+    }
+    let any_alive = for e in g.enemies { if e.alive { break true } } else { false }
+    if !any_alive {
+        if g.wave >= MAX_WAVES {
+            g.won = true
+            s.tone(0, 392.0, 523.25, 0.5, 0.35, -0.25)
+            s.tone(1, 523.25, 659.25, 0.65, 0.32, 0.25)
+            s.tone(0, 783.99, 1046.5, 0.85, 0.28, 0.0)
+            return
+        }
+        if g.wave_timer > 0 { g.wave_timer -= 1 } else { g.start_next_wave(mut s); g.wave_timer = 210 }
+    }
+}
+
+priv fn Citadel.step_turrets(mut g: Citadel, mut s: b3d.Stage) {
+    for p in 0..g.turrets.len() {
+        let t = g.turrets[p]
+        if t.kind == 0 { continue }
+        if t.cooldown > 0 { g.turrets[p].cooldown -= 1; continue }
+        let (px, pz) = PADS[p]
+        let range: f32 = if t.kind == 1 { 4.8 } else if t.kind == 2 { 4.2 } else { 4.5 }
+        let (best, best_prog): (Option<u64>, f32) = (.None, -1.0)
+        for e in 0..g.enemies.len() {
+            if !g.enemies[e].alive { continue }
+            let d = math.Vec2.new(g.enemies[e].x - px, g.enemies[e].z - pz).length()
+            if d <= range && g.enemies[e].progress > best_prog { best = .Some(e); best_prog = g.enemies[e].progress }
+        }
+        if best is .Some(ei) {
+            let origin = math.Vec3.new(px, 1.65, pz)
+            let target = math.Vec3.new(g.enemies[ei].x, DECK_Y + 0.45, g.enemies[ei].z)
+            let dir = target.sub(origin).normalize_or_zero()
+            let mult: f32 = if t.level >= 2 { 1.55 } else { 1.0 }
+            let (dmg, cd, spd): (f32, u32, f32) = if t.kind == 1 { (16.0 * mult, 28, 12.5) }
+                else if t.kind == 2 { (28.0 * mult, 52, 9.2) }
+                else { (12.0 * mult, 34, 11.2) }
+            g.spawn_proj(t.kind, origin, dir.scale(spd / 60.0), dmg, 55)
+            g.turrets[p].cooldown = if t.level >= 2 { cd * 4 / 5 } else { cd }
+            let freq: f32 = if t.kind == 1 { 620.0 } else if t.kind == 2 { 240.0 } else { 880.0 }
+            s.tone(if t.kind == 2 { 2 } else { 1 }, freq, freq * 0.55, 0.09, 0.16, g.pan_x(px))
+        }
+    }
+}
+
+priv fn Citadel.spawn_proj(mut g: Citadel, kind: u8, pos: math.Vec3, vel: math.Vec3, dmg: f32, life: u32) {
+    for i in 0..g.projs.len() {
+        if !g.projs[i].alive {
+            g.projs[i] = Proj { node: g.projs[i].node, alive: true, kind, pos, vel, dmg, life }
+            return
+        }
+    }
+}
+
+priv fn Citadel.step_projs(mut g: Citadel, mut s: b3d.Stage) {
+    for i in 0..g.projs.len() {
+        if !g.projs[i].alive { continue }
+        g.projs[i].pos = g.projs[i].pos.add(g.projs[i].vel)
+        if g.projs[i].life == 0 { g.projs[i].alive = false; continue }
+        g.projs[i].life -= 1
+        let p = g.projs[i]
+        let hit: Option<u64> = .None
+        for e in 0..g.enemies.len() {
+            if !g.enemies[e].alive { continue }
+            let rad: f32 = if g.enemies[e].kind == 2 { 0.65 } else { 0.48 }
+            let d = math.Vec2.new(g.enemies[e].x - p.pos.x, g.enemies[e].z - p.pos.z).length()
+            if d <= rad { hit = .Some(e); break }
+        }
+        if hit is .Some(ei) {
+            g.projs[i].alive = false
+            let col: u32 = if p.kind == 0 { 0xffe066 } else if p.kind == 1 { 0xc07dff } else if p.kind == 2 { 0xff7a28 } else { 0x60e8ff }
+            g.spawn_burst(p.pos, col, if p.kind == 2 { 7 } else { 4 })
+            g.spell_pos = p.pos; g.spell_col = col; g.spell_flash = 6
+            if p.kind == 2 {
+                // Ember mortar splash AoE
+                s.noise(520.0, 0.14, 0.28, g.pan_x(p.pos.x))
+                for k in 0..g.enemies.len() {
+                    if !g.enemies[k].alive { continue }
+                    let dd = math.Vec2.new(g.enemies[k].x - p.pos.x, g.enemies[k].z - p.pos.z).length()
+                    if dd <= 1.75 { g.damage_enemy(mut s, k, if k == ei { p.dmg } else { p.dmg * 0.6 }, false) }
+                }
+            } else {
+                g.damage_enemy(mut s, ei, p.dmg, p.kind == 3)
+            }
+        }
+    }
+}
+
+priv fn Citadel.damage_enemy(mut g: Citadel, mut s: b3d.Stage, ei: u64, dmg: f32, chill: bool) {
+    g.enemies[ei].hp -= dmg
+    g.enemies[ei].hit_flash = 6
+    if chill { g.enemies[ei].chill = 120 }
+    if g.enemies[ei].hp <= 0.0 {
+        let ex = g.enemies[ei].x
+        let ez = g.enemies[ei].z
+        let bounty: i32 = if g.enemies[ei].kind == 2 { 35 } else if g.enemies[ei].kind == 1 { 16 } else { 14 }
+        g.enemies[ei].alive = false
+        g.gold += bounty
+        g.score += bounty * 10
+        g.kills += 1
+        g.spawn_burst(math.Vec3.new(ex, DECK_Y + 0.55, ez), 0xffe478, 8)
+        g.add_pop(math.Vec3.new(ex, DECK_Y + 1.25, ez), "+${bounty}g", 0xffe478)
+        s.tone(0, 440.0, 820.0, 0.12, 0.24, g.pan_x(ex))
+    }
+}
+
+priv fn Citadel.step_enemies(mut g: Citadel, mut s: b3d.Stage) {
+    for i in 0..g.enemies.len() {
+        if !g.enemies[i].alive { continue }
+        if g.enemies[i].hit_flash > 0 { g.enemies[i].hit_flash -= 1 }
+        let spd = g.enemies[i].speed
+        if g.enemies[i].chill > 0 { g.enemies[i].chill -= 1; spd = spd * 0.5 }
+        g.enemies[i].progress += spd
+        if g.enemies[i].progress >= 1.0 {
+            g.enemies[i].alive = false
+            let loss: i32 = if g.enemies[i].kind == 2 { 3 } else { 1 }
+            g.lives = std.num.max(0, g.lives - loss)
+            g.sanctum_flash = 20
+            g.spawn_burst(math.Vec3.new(5.5, 1.3, 0.0), 0xff4c5a, 10)
+            g.add_pop(math.Vec3.new(5.5, 2.3, 0.0), "-$loss HP", 0xff5a66)
+            s.tone(2, 170.0, 75.0, 0.34, 0.42, 0.7)
+            if g.lives == 0 { g.lost = true }
+            continue
+        }
+        let (x, z, ang) = path_point(g.enemies[i].progress)
+        g.enemies[i].x = x; g.enemies[i].z = z; g.enemies[i].facing = ang
+    }
+}
+
+priv fn Citadel.spawn_burst(mut g: Citadel, at: math.Vec3, color: u32, count: u64) {
+    let made: u64 = 0
+    for i in 0..g.sparks.len() {
+        if g.sparks[i].life > 0 { continue }
+        let a = g.rand01() * 6.283185
+        let spd = 0.03 + g.rand01() * 0.07
+        let vy = 0.04 + g.rand01() * 0.08
+        let life: u32 = 16 + (g.rand01() * 14.0).to_u32()
+        g.sparks[i] = Spark { node: g.sparks[i].node, life, max_life: life, pos: at, vel: math.Vec3.new(std.f32.cos(a) * spd, vy, std.f32.sin(a) * spd), color }
+        made += 1
+        if made >= count { break }
+    }
+}
+
+priv fn Citadel.step_sparks(mut g: Citadel) {
+    for i in 0..g.sparks.len() {
+        if g.sparks[i].life == 0 { continue }
+        g.sparks[i].life -= 1
+        g.sparks[i].pos = g.sparks[i].pos.add(g.sparks[i].vel)
+        g.sparks[i].vel.y -= 0.0055
+    }
+}
+
+priv fn Citadel.add_pop(mut g: Citadel, world: math.Vec3, text: str, color: u32) {
+    if g.pops.len() >= MAX_POPS { let _ = try g.pops.remove(0) }
+    g.pops.push(FloatPop { world, text: text.clone(), color, life: 48, max_life: 48 })
+}
+
+priv fn Citadel.step_pops(mut g: Citadel) {
+    let keep: Vec<FloatPop> = []
+    for p in g.pops {
+        if p.life > 1 {
+            keep.push(FloatPop { world: p.world.add(math.Vec3.new(0.0, 0.018, 0.0)), text: p.text.clone(), color: p.color, life: p.life - 1, max_life: p.max_life })
+        }
+    }
+    g.pops = keep
+}
+
+priv fn Citadel.update_camera(g: Citadel, mut s: b3d.Stage) {
+    if g.iso_mode {
+        let lean = math.Vec3.new(g.walker.at.x * 0.10, 0.0, g.walker.at.z * 0.10)
+        let target = math.Vec3.new(lean.x, 0.55, lean.z)
+        let eye = target.add(math.Vec3.new(12.2, 13.8, 12.2))
+        s.scene.camera = b3d.Camera { eye, target, fov: 36.0, ortho: g.ortho_zoom }
+    } else {
+        let target = math.Vec3.new(g.walker.at.x * 0.22, 0.50, g.walker.at.z * 0.22)
+        let cy = std.f32.cos(g.cam_pitch)
+        let eye = target.add(math.Vec3.new(std.f32.sin(g.cam_yaw) * cy * g.cam_dist, std.f32.sin(g.cam_pitch) * g.cam_dist, std.f32.cos(g.cam_yaw) * cy * g.cam_dist))
+        s.scene.camera = b3d.Camera { eye, target, fov: 36.0, ortho: 0.0 }
+    }
+}
+
+priv fn Citadel.sync_scene(g: Citadel, mut s: b3d.Stage) {
+    let t = s.scene.tick.to_f32() / 60.0
+    // Hero node
+    let bob = if g.dash_ticks > 0 { 0.12 } else { std.f32.sin(t * 9.0).abs() * 0.04 }
+    s.scene.nodes[g.hero_node].position = math.Vec3.new(g.walker.at.x, g.walker.at.y + bob, g.walker.at.z)
+    s.scene.nodes[g.hero_node].rotation = math.Vec3.new(0.0, g.heading, 0.0)
+
+    // Ground aim reticle (flat XZ torus!)
+    let pulse = 1.0 + std.f32.sin(t * 7.0) * 0.08
+    s.scene.nodes[g.reticle_node].position = math.Vec3.new(g.aim_pt.x, DECK_Y + 0.04, g.aim_pt.z)
+    s.scene.nodes[g.reticle_node].scale = math.Vec3.new(pulse, 1.0, pulse)
+
+    // Nova expanding ring (flat XZ torus!)
+    if g.nova_anim > 0 {
+        let prog = 1.0 - g.nova_anim.to_f32() / 26.0
+        let sc = 0.4 + prog * 3.1
+        s.scene.nodes[g.nova_node].hidden = false
+        s.scene.nodes[g.nova_node].position = math.Vec3.new(g.nova_origin.x, DECK_Y + 0.10, g.nova_origin.z)
+        s.scene.nodes[g.nova_node].scale = math.Vec3.new(sc, 1.0, sc)
+        s.scene.nodes[g.nova_node].paint.strength = (1.0 - prog) * 6.5
+    } else {
+        s.scene.nodes[g.nova_node].hidden = true
+    }
+
+    // Dynamic lights
+    s.scene.lamps[g.rift_light].intensity = 13.0 + std.f32.sin(t * 4.2) * 3.0
+    s.scene.lamps[g.sanctum_light].intensity = if g.sanctum_flash > 0 { 28.0 } else { 15.0 + std.f32.sin(t * 3.1) * 2.0 }
+    s.scene.lamps[g.sanctum_light].color = if g.sanctum_flash > 0 { 0xff4c5a } else { 0xffbf52 }
+    if g.spell_flash > 0 {
+        s.scene.lamps[g.spell_light].position = g.spell_pos
+        s.scene.lamps[g.spell_light].color = g.spell_col
+        s.scene.lamps[g.spell_light].intensity = g.spell_flash.to_f32() * 1.4
+    } else {
+        s.scene.lamps[g.spell_light].intensity = 0.0
+    }
+
+    // Turrets & pads
+    for i in 0..g.turrets.len() {
+        let ts = g.turrets[i]
+        let (px, pz) = PADS[i]
+        let hovered = math.Vec2.new(px - g.aim_pt.x, pz - g.aim_pt.z).length() < 0.95
+        s.scene.nodes[ts.pad_ring].paint.strength = if ts.kind > 0 { 0.8 } else if hovered { 5.2 } else { 2.4 }
+        if ts.kind == 0 {
+            s.scene.nodes[ts.root].hidden = true
+        } else {
+            s.scene.nodes[ts.root].hidden = false
+            let (col, glow) = turret_colors(ts.kind)
+            let lv_scale: f32 = if ts.level >= 2 { 1.22 } else { 1.0 }
+            s.scene.nodes[ts.root].scale = math.Vec3.new(lv_scale, lv_scale, lv_scale)
+            s.scene.nodes[ts.head].paint.color = .Some(col)
+            s.scene.nodes[ts.head].paint.glow = .Some(glow)
+            s.scene.nodes[ts.head].paint.strength = if ts.level >= 2 { 6.2 } else { 4.4 }
+            s.scene.nodes[ts.ring].paint.color = .Some(col)
+            s.scene.nodes[ts.ring].paint.glow = .Some(glow)
+        }
+    }
+
+    // Enemies + world-space HP bars
+    s.hud.bars.clear()
+    for i in 0..g.enemies.len() {
+        let e = g.enemies[i]
+        if !e.alive { s.scene.nodes[e.root].hidden = true; continue }
+        s.scene.nodes[e.root].hidden = false
+        let hop_f: f32 = if e.kind == 1 { 12.0 } else if e.kind == 2 { 5.0 } else { 8.5 }
+        let hop = std.f32.sin(t * hop_f + i.to_f32() * 1.3).abs()
+        let base_sc: f32 = if e.kind == 2 { 1.48 } else if e.kind == 1 { 0.86 } else { 1.0 }
+        let sx = base_sc * (if e.kind == 0 { 1.15 - hop * 0.18 } else if e.kind == 2 { 1.12 } else { 0.92 })
+        let sy = base_sc * (if e.kind == 0 { 0.76 + hop * 0.26 } else if e.kind == 2 { 1.05 + hop * 0.06 } else { 1.02 + hop * 0.16 })
+        s.scene.nodes[e.root].position = math.Vec3.new(e.x, DECK_Y + hop * (if e.kind == 2 { 0.07 } else { 0.22 }), e.z)
+        s.scene.nodes[e.root].rotation = math.Vec3.new(0.0, e.facing, 0.0)
+        s.scene.nodes[e.root].scale = math.Vec3.new(sx, sy, sx)
+        let body_col: u32 = if e.hit_flash > 0 { 0xffffff }
+            else if e.chill > 0 { 0x62d8ff }
+            else if e.kind == 2 { 0x4b445e }
+            else if e.kind == 1 { 0xd93f4c }
+            else { 0x36d47a }
+        let eye_glow: u32 = if e.chill > 0 { 0x8ef0ff } else if e.kind == 2 { 0xff7030 } else if e.kind == 1 { 0xffd24c } else { 0xfff088 }
+        s.scene.nodes[e.body].paint.color = .Some(body_col)
+        s.scene.nodes[e.body].paint.glow = if e.hit_flash > 0 { .Some(0xffe080) } else { .None }
+        s.scene.nodes[e.body].paint.strength = if e.hit_flash > 0 { 2.5 } else { 0.0 }
+        s.scene.nodes[e.eye].paint.glow = .Some(eye_glow)
+        // Distinct silhouette crests: Slimes = small gel cap, Imps = wide crimson-gold horns, Golems = broad molten pauldrons
+        if e.kind == 0 {
+            s.scene.nodes[e.crest].scale = math.Vec3.new(0.45, 0.8, 0.9)
+            s.scene.nodes[e.crest].position = math.Vec3.new(0.0, 0.56, 0.0)
+            s.scene.nodes[e.crest].paint.color = .Some(if e.chill > 0 { 0x9cf0ff } else { 0x68f09c })
+            s.scene.nodes[e.crest].paint.glow = .None
+        } else if e.kind == 1 {
+            s.scene.nodes[e.crest].scale = math.Vec3.new(1.35, 1.35, 0.7)
+            s.scene.nodes[e.crest].position = math.Vec3.new(0.0, 0.54, -0.02)
+            s.scene.nodes[e.crest].paint.color = .Some(0x2d2438)
+            s.scene.nodes[e.crest].paint.glow = .None
+        } else {
+            s.scene.nodes[e.crest].scale = math.Vec3.new(1.85, 1.45, 1.35)
+            s.scene.nodes[e.crest].position = math.Vec3.new(0.0, 0.44, 0.0)
+            s.scene.nodes[e.crest].paint.color = .Some(0x6d5a78)
+            s.scene.nodes[e.crest].paint.glow = .Some(0xff6b28)
+            s.scene.nodes[e.crest].paint.strength = 1.6
+        }
+        if e.hp < e.max_hp || e.kind == 2 {
+            let pct = (e.hp / e.max_hp).max(0.0).min(1.0)
+            let bcol: u32 = if e.chill > 0 { 0x5ae2ff } else if pct < 0.35 { 0xff5a5a } else { 0x58e28c }
+            s.hud.bars.push(b3d.HudBar { world: math.Vec3.new(e.x, DECK_Y + sy * 0.72 + 0.22, e.z), pct, color: bcol })
+        }
+    }
+
+    // Projectiles
+    for p in g.projs {
+        if !p.alive { s.scene.nodes[p.node].hidden = true; continue }
+        s.scene.nodes[p.node].hidden = false
+        s.scene.nodes[p.node].position = p.pos
+        let (col, glow, sc): (u32, u32, f32) = if p.kind == 0 { (0xffe880, 0xffbe38, 1.15) }
+            else if p.kind == 1 { (0xd49eff, 0xa855ff, 0.95) }
+            else if p.kind == 2 { (0xff9442, 0xff5418, 1.38) }
+            else { (0x90f2ff, 0x38d0ff, 1.0) }
+        s.scene.nodes[p.node].scale = math.Vec3.splat(sc)
+        s.scene.nodes[p.node].paint.color = .Some(col)
+        s.scene.nodes[p.node].paint.glow = .Some(glow)
+    }
+
+    // Burst sparks
+    for sp in g.sparks {
+        if sp.life == 0 { s.scene.nodes[sp.node].hidden = true; continue }
+        let ratio = sp.life.to_f32() / sp.max_life.to_f32()
+        s.scene.nodes[sp.node].hidden = false
+        s.scene.nodes[sp.node].position = sp.pos
+        s.scene.nodes[sp.node].scale = math.Vec3.splat(0.35 + ratio * 0.9)
+        s.scene.nodes[sp.node].paint.color = .Some(sp.color)
+        s.scene.nodes[sp.node].paint.glow = .Some(sp.color)
+        s.scene.nodes[sp.node].paint.strength = ratio * 5.8
+    }
+
+    // HUD & floating popups
+    let mode_lbl = if g.iso_mode { "2.5D Ortho" } else { "3D Orbit" }
+    let nova_lbl = if g.nova_cd == 0 { "Q Nova Ready" } else { "Q Nova ${((g.nova_cd + 59) / 60)}s" }
+    s.hud.title = "Sunstone Citadel"
+    s.hud.status = "Wave ${g.wave}/$MAX_WAVES • Gold ${g.gold}g • Sanctum ${g.lives} HP • $nova_lbl • $mode_lbl"
+    s.hud.hint = "WASD move • Click/Space Solar Bolt • Q Nova • Shift Dash • 1/2/3 build (35/45/40g) • U upgrade • C 2.5D/3D • N wave"
+    s.hud.banner = if g.won { "Citadel Defended! Score ${g.score} — Press R to play again" }
+        else if g.lost { "Sanctum Fallen on Wave ${g.wave} — Press R to try again" }
+        else { "" }
+
+    s.hud.pops.clear()
+    for p in g.pops {
+        s.hud.pops.push(b3d.HudPop { world: p.world, text: p.text.clone(), color: p.color, alpha: p.life.to_f32() / p.max_life.to_f32() })
+    }
+}
