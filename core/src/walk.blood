@@ -1,0 +1,78 @@
+/// Someone walking through a scene: an upright capsule that slides along the real triangles of what stands there.
+namespace b3d
+
+/// The point of a triangle that is nearest to `p`. After Ericson, Real-Time Collision Detection, 5.1.5.
+priv fn nearest(p: math.Vec3, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> math.Vec3 {
+    let (ab, ac, ap) = (b.sub(a), c.sub(a), p.sub(a))
+    let (d1, d2) = (ab.dot(ap), ac.dot(ap))
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+    let bp = p.sub(b)
+    let (d3, d4) = (ab.dot(bp), ac.dot(bp))
+    if d3 >= 0.0 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return a.add(ab.scale(d1 / (d1 - d3))) }
+    let cp = p.sub(c)
+    let (d5, d6) = (ab.dot(cp), ac.dot(cp))
+    if d6 >= 0.0 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return a.add(ac.scale(d2 / (d2 - d6))) }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { return b.add(c.sub(b).scale((d4 - d3) / ((d4 - d3) + (d5 - d6)))) }
+    let sum = va + vb + vc
+    // A triangle without any area.
+    if sum == 0.0 { return a }
+    a.add(ab.scale(vb / sum)).add(ac.scale(vc / sum))
+}
+
+/// Pushes a ball out of everything it touches. Returns its new middle and whether something carries it.
+priv fn pushed(walls: [Solid], start: math.Vec3, r: f32) -> (math.Vec3, bool) {
+    let (at, held) = (start, false)
+    for s in walls {
+        let reach = math.Vec3.splat(r)
+        if !math.Aabb.new(at.sub(reach), at.add(reach)).intersects(s.bound) { continue }
+        let n = s.grid.n
+        let (x0, x1) = (square(at.x - r, s.bound.min.x, s.bound.max.x, n), square(at.x + r, s.bound.min.x, s.bound.max.x, n))
+        let (z0, z1) = (square(at.z - r, s.bound.min.z, s.bound.max.z, n), square(at.z + r, s.bound.min.z, s.bound.max.z, n))
+        for z in z0..=z1 { for x in x0..=x1 {
+            for i in s.grid.starts[z * n + x]..s.grid.starts[z * n + x + 1] {
+                let t = s.grid.items[i.to_u64()].to_u64()
+                let off = at.sub(nearest(at, s.points[s.index[t * 3].to_u64()], s.points[s.index[t * 3 + 1].to_u64()], s.points[s.index[t * 3 + 2].to_u64()]))
+                let far = off.length()
+                if far >= r || far == 0.0 { continue }
+                at = at.add(off.scale((r - far) / far))
+                if off.y > far * 0.6 { held = true }
+            }
+        } }
+    }
+    (at, held)
+}
+
+/// Someone who walks. `at` is the point between the feet.
+@derive(Copy) pub struct Walker { pub at: math.Vec3, pub radius: f32, pub height: f32, pub fall: f32 = 0.0, pub stands: bool = false }
+/// One tick of walking `step` metres sideways and falling. Slopes up to about 50 degrees and small steps carry, steeper ones stop.
+pub fn Walker.walk(mut w: Walker, walls: [Solid], floor: Floor, step: math.Vec3) {
+    w.fall = (w.fall + 9.81 / 60.0).min(20.0)
+    let way = math.Vec3.new(step.x, -w.fall / 60.0, step.z)
+    w.stands = false
+    // Balls on top of each other, less than a radius apart, stand in for the capsule.
+    let gap = (w.height - w.radius * 2.0).max(0.0)
+    let balls = (gap / w.radius).ceil().to_u64() + 1
+    // Never further than half a radius at once, so that nothing thin is jumped over.
+    let parts = (way.length() / (w.radius * 0.5)).ceil().max(1.0)
+    for _ in 0..parts.to_u64() {
+        w.at = w.at.add(way.scale(1.0 / parts))
+        // Leaving one wall can lead into another, as in a corner.
+        for _ in 0..3 {
+            let before = w.at
+            for k in 0..balls {
+                let up = math.Vec3.new(0.0, w.radius + (if balls > 1 { gap * k.to_f32() / (balls - 1).to_f32() } else { 0.0 }), 0.0)
+                let (now, held) = pushed(walls, w.at.add(up), w.radius)
+                w.at = now.sub(up)
+                w.stands = w.stands || held
+            }
+            if floor.show && w.at.y <= floor.height { w.at.y = floor.height; w.stands = true }
+            if w.at == before { break }
+        }
+    }
+    if w.stands { w.fall = 0.0 }
+}

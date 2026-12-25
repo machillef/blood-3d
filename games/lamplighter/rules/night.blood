@@ -1,0 +1,111 @@
+/// The rules. A lantern burns down in a few seconds, and dawn comes once all of them burn at the same time.
+namespace night
+
+const LANTERNS: [str; 3] = ["hanging", "standing", "high"]
+/// How many ticks a lantern burns.
+const BURNS: u32 = 240
+/// How far the lamplighter reaches with the pole, in metres along the ground.
+const REACH: f32 = 0.75
+const SPEED: f32 = 1.5
+/// The yard ends here, since its kerb is too low to stop anyone.
+const EAST: f32 = 2.45
+const SOUTH: f32 = 1.35
+/// Further back the crates would hide the player.
+const NORTH: f32 = -0.8
+const DAWN: u32 = 180
+
+struct Lantern { node: u64, light: u64, full: f32, left: u32 = 0 }
+pub struct Night {
+    hero: u64
+    walker: b3d.Walker
+    heading: f32 = 0.0
+    lanterns: Vec<Lantern>
+    /// Ticks since all lanterns burned, 0 during the night.
+    dawn: u32 = 0
+    /// The scene as it was, to start over and to know where the camera belongs.
+    first: b3d.Scene
+}
+
+pub impl b3d.Game for Night {
+    fn start(mut s: b3d.Stage) -> Night fails { b3d.Fault } {
+        let hero = s.node("hero")?
+        let lanterns: Vec<Lantern> = []
+        for id in LANTERNS { let light = s.lamp("$id-light")?; lanterns.push(Lantern { node: s.node(id)?, light, full: s.scene.lamps[light].intensity }) }
+        s.build_walls(hero)
+        let g = Night { hero, walker: b3d.Walker { at: s.scene.nodes[hero].position, radius: 0.13, height: 0.66 }, lanterns, first: s.scene.clone() }
+        g.show(mut s)
+        g
+    }
+    fn tick(mut g: Night, mut s: b3d.Stage, i: b3d.Input) {
+        if i.hit('r') {
+            g.walker = b3d.Walker { at: g.first.nodes[g.hero].position, ..g.walker }
+            for k in 0..g.lanterns.len() { g.lanterns[k].left = 0 }
+            g.heading = 0.0
+            g.dawn = 0
+        }
+        // The keys push along the picture, whichever way the camera looks.
+        let (right, _, ahead) = b3d.axes(g.first.camera)
+        let x: f32 = (if i.down('d') || i.down(b3d.RIGHT) { 1.0 } else { 0.0 }) - (if i.down('a') || i.down(b3d.LEFT) { 1.0 } else { 0.0 })
+        let y: f32 = (if i.down('w') || i.down(b3d.UP) { 1.0 } else { 0.0 }) - (if i.down('s') || i.down(b3d.DOWN) { 1.0 } else { 0.0 })
+        let way = right.scale(x).add(math.Vec3.new(ahead.x, 0.0, ahead.z).normalize_or_zero().scale(y)).normalize_or_zero()
+        g.walker.walk(s.walls, s.scene.floor, way.scale(SPEED / 60.0))
+        g.walker.at.x = g.walker.at.x.max(-EAST).min(EAST)
+        g.walker.at.z = g.walker.at.z.max(NORTH).min(SOUTH)
+        if way != math.Vec3.ZERO {
+            // Turns the short way round.
+            let turn = (std.f32.atan2(way.x, way.z) * 57.29578 - g.heading + 540.0) % 360.0 - 180.0
+            g.heading = (g.heading + turn * 0.2 + 360.0) % 360.0
+        }
+        if g.dawn > 0 { g.dawn = std.num.min(g.dawn + 1, DAWN) } else {
+            for k in 0..g.lanterns.len() { if g.lanterns[k].left > 0 { g.lanterns[k].left -= 1 } }
+            if i.hit('e') || i.hit(' ') { if g.near(s) is .Some(k) { g.lanterns[k].left = BURNS } }
+            if g.burning() == g.lanterns.len() { g.dawn = 1 }
+        }
+        g.show(mut s)
+    }
+    fn tell(g: Night) -> std.json.Value {
+        b3d.obj().put("at", b3d.about3(g.walker.at)).put("stands", b3d.flag(g.walker.stands)).put("burning", b3d.count(g.burning())).put("won", b3d.flag(g.dawn > 0)).done()
+    }
+}
+
+fn Night.burning(g: Night) -> u64 { let n: u64 = 0; for l in g.lanterns { if l.left > 0 { n += 1 } }; n }
+/// The nearest lantern in reach.
+fn Night.near(g: Night, s: b3d.Stage) -> Option<u64> {
+    let (best, far): (Option<u64>, f32) = (.None, REACH)
+    for k in 0..g.lanterns.len() {
+        // All lanterns hang in "world", which does not turn.
+        let off = s.scene.nodes[g.lanterns[k].node].position.sub(g.walker.at)
+        let d = math.Vec2.new(off.x, off.z).length()
+        if d < far { best = .Some(k); far = d }
+    }
+    best
+}
+/// A colour part of the way from one to another.
+fn blend(from: u32, to: u32, share: f32) -> u32 {
+    let out: u32 = 0
+    for k in [0u32, 8, 16] {
+        let (a, b) = (((from >> k) & 255).to_f32(), ((to >> k) & 255).to_f32())
+        out = out | ((a + (b - a) * share).round().to_u32() << k)
+    }
+    out
+}
+/// Puts the state into the scene.
+fn Night.show(g: Night, mut s: b3d.Stage) {
+    s.scene.nodes[g.hero].position = g.walker.at
+    s.scene.nodes[g.hero].rotation = math.Vec3.new(0.0, g.heading, 0.0)
+    let day = g.dawn.to_f32() / DAWN.to_f32()
+    for l in g.lanterns {
+        // Dims as it burns down, so that the player sees how much time is left.
+        let glow = if g.dawn > 0 { 1.0 } else if l.left == 0 { 0.0 } else { 0.25 + 0.75 * l.left.to_f32() / BURNS.to_f32() }
+        s.scene.lamps[l.light].intensity = l.full * glow
+        // An ember shows where the lanterns are, but lights nothing.
+        s.scene.nodes[l.node].paint.strength = glow.max(0.12)
+    }
+    s.scene.sun.intensity = g.first.sun.intensity + 2.5 * day
+    s.scene.sun.color = blend(g.first.sun.color, 0xffd2a0, day)
+    s.scene.air.horizon = blend(g.first.air.horizon, 0x7a4c40, day)
+    s.scene.air.ambient = g.first.air.ambient * (1.0 + 1.5 * day)
+    // The camera leans after the lamplighter.
+    let lean = g.walker.at.sub(g.first.nodes[g.hero].position).scale(0.25)
+    s.scene.camera = b3d.Camera { eye: g.first.camera.eye.add(lean), target: g.first.camera.target.add(lean), fov: g.first.camera.fov }
+}

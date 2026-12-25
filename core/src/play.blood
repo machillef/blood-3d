@@ -1,0 +1,87 @@
+/// What a game builds on: a scene it may change, what the player pressed, and a clock of 60 ticks a second.
+/// The window and a script of keys drive the same ticks, so a game can be played and checked without anyone watching.
+namespace b3d
+
+/// The arrow keys and shift, beside the plain characters. Letters are lower case.
+pub const LEFT: u8 = 1
+pub const RIGHT: u8 = 2
+pub const UP: u8 = 3
+pub const DOWN: u8 = 4
+pub const SHIFT: u8 = 5
+
+/// The keys of one tick. For each one bit 0 says that it is down, and bit 1 that it was pressed since the last tick.
+pub struct Input { pub keys: [u8; 256] = [0; 256], pub drag: math.Vec2 = math.Vec2.ZERO }
+pub fn Input.down(i: Input, key: u8) -> bool { i.keys[key.to_u64()] != 0 }
+pub fn Input.hit(i: Input, key: u8) -> bool { i.keys[key.to_u64()] & 2 != 0 }
+
+pub struct Stage { pub scene: Scene, pub set: Session, pub cast: Cast, pub walls: Vec<Solid> = [] }
+pub fn Stage.open(path: str) -> Stage needs { std.sys.Fs } fails { Fault } {
+    let scene = load(path)?
+    let set = Session.new()
+    let cast = set.lib.cast(scene, folder(path))
+    for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: "node \"${t.node}\": ${t.fault.says}", hint: t.fault.hint.clone() } }
+    Stage { scene, set, cast }
+}
+/// The place of a node in the scene, for a game that needs it to be there.
+pub fn Stage.node(s: Stage, id: str) -> u64 fails { Fault } { node_at(s.scene, id)? }
+pub fn Stage.lamp(s: Stage, id: str) -> u64 fails { Fault } {
+    let .Some(i) = s.scene.lamp(id) else { fail Fault { code: "no_node", says: "there is no light \"$id\"" } }
+    i
+}
+/// Makes everything in the scene solid where it stands now, but for the node `except` and what is below it.
+pub fn Stage.build_walls(mut s: Stage, except: u64) {
+    let all = solids(pose(s.scene, s.set.lib, s.cast), s.set.lib)
+    s.walls = [a.clone() for a in all if !s.scene.under(a.node, except)]
+}
+
+pub trait Game {
+    fn start(mut s: Stage) -> Self fails { Fault }
+    /// One tick. The scene's own motion and falling bodies have already moved.
+    fn tick(mut g: Self, mut s: Stage, i: Input)
+    /// How the game stands, for scripts and tests.
+    fn tell(g: Self) -> std.json.Value
+}
+pub fn Stage.tick<G: Game>(mut s: Stage, mut g: G, i: Input) {
+    advance(mut s.scene, s.set.lib, s.cast, 1)
+    g.tick(mut s, i)
+}
+
+/// Reads a script such as "60 wa, 1 e, 30": how many ticks, and the keys held down for them. < > ^ v are the arrows.
+priv fn moves(script: str) -> Vec<(u64, Vec<u8>)> fails { Fault } {
+    let out: Vec<(u64, Vec<u8>)> = []
+    for part in script.split(",") {
+        let words = part.trim().split(" ")
+        let ticks = std.num.parse_u64(words[0]) ?? 0
+        if ticks == 0 || ticks > 100000 || words.len() > 2 { fail bad("\"$part\" is not a number of ticks and the keys held, as in \"60 wa, 1 e, 30\"") }
+        let keys: Vec<u8> = []
+        if words.len() == 2 { for k in 0..words[1].len() {
+            let c = words[1].byte(k)
+            keys.push(if c == '<' { LEFT } else if c == '>' { RIGHT } else if c == '^' { UP } else if c == 'v' { DOWN } else { c })
+        } }
+        out.push((ticks, keys))
+    }
+    out
+}
+/// Plays a script and tells how the game stands. Saves a picture of the end when `out` names a file.
+pub fn rehearse<G: Game>(path: str, script: str, out: str) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
+    let s = Stage.open(path)?
+    let g = G.start(mut s)?
+    let before: Vec<u8> = []
+    for (ticks, keys) in moves(script)? {
+        for t in 0..ticks {
+            let i = Input {}
+            for k in keys { i.keys[k.to_u64()] = if t == 0 && !before.contains(k) { 3 } else { 1 } }
+            s.tick<G>(mut g, i)
+        }
+        before = keys.clone()
+    }
+    let posed = pose(s.scene, s.set.lib, s.cast)
+    if out != "" {
+        let (w, h) = (1280u32, 720u32)
+        let shot = image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8) }
+        draw(s.scene, s.set.lib, posed, boxes(posed, s.set.lib), mut s.set.sent, Shot { w, h, passes: 32, camera: s.scene.camera }, mut shot.pixels)?
+        let png = try { image.png_encode(shot)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
+        write_file(out, png)?
+    }
+    obj().put("tick", count(s.scene.tick)).put("hash", text(posed.hash)).put("game", g.tell()).done()
+}

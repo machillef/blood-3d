@@ -20,7 +20,7 @@ Every surface has normal, roughness-metallic and occlusion maps, painted by the 
 Linux with a Vulkan driver, Blood 0.0.22, clang, the X11 development files, `curl` and `unzip`.
 
 ```bash
-tools/build.sh          # build/blood-3d, with libwgpu_native.so beside it
+tools/build.sh          # build/blood-3d and build/lamplighter, with libwgpu_native.so beside them
 tools/build.sh test     # unit tests, no graphics card needed
 python3 -m unittest discover -s tests     # the built program from outside
 python3 tools/bench.py  # the measurements below
@@ -78,6 +78,22 @@ cd examples/observatory && rm observatory.json
 blood-3d open observatory.json --new --name "The little observatory"
 blood-3d edit observatory.json --changes @scene.changes.json
 ```
+
+## Games
+
+![The Lamplighter](docs/renders/lamplighter.png)
+
+A game is its own small Blood program on top of `core/` and `app/`. It implements `b3d.Game` (`start`, `tick`, `tell`), changes the scene 60 times a second, and calls `b3d_app.play` from its `main`. [`games/lamplighter`](games/lamplighter) is the first: light all three lanterns before the first one goes out.
+
+```bash
+build/lamplighter                                      # WASD or arrows, E or Space to light, R to start over, Esc to leave
+build/lamplighter --keys "40 w, 1 e, 60" --out end.png # the same game from a script of keys, without a window
+```
+
+- **Walking** (`Walker`) slides an upright capsule along the triangles of the models. Walls are taken once, where things stand at the start.
+- **Scripts** say how many ticks and which keys. The same script always ends in the same state and hash, so an agent can play and check a game.
+- Not there yet: sound, text on the screen, blending between clips, and things that move and block the way.
+- `blood-3d pace SCENE` measures how fast a scene plays. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
 
 ## Usage log
 
@@ -145,7 +161,8 @@ At 64 passes, reflections take 0.8 s of the observatory (30% on top) and 0.3 s o
 | Path | What |
 |---|---|
 | `core/` | Package `b3d`: scenes, GLB, poses, checks, the shader, both doors. Pure Blood; the graphics card is a service it asks for. |
-| `app/` | Package `b3d_app`: `main`, the window loop, and the C that talks to wgpu-native and X11. |
+| `app/` | Package `b3d_app`: `main`, the window loops, and the C that talks to wgpu-native and X11. |
+| `games/` | Games. The rules of each are a package of their own without C, so their tests need no graphics card. |
 | `tests/`, `tools/`, `examples/` | Outside tests, build and measuring scripts, the showcase. `tools/cc` makes the program look for wgpu-native beside itself. |
 
 All models, textures and pictures here are original. MIT license.
