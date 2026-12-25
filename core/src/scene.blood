@@ -12,7 +12,7 @@ pub enum Shape {
     Capsule { radius: f32, height: f32 }
     Torus { radius: f32, tube: f32 }
     Plane { size: math.Vec2 }
-    Model { file: str, clip: str, speed: f32 }
+    Model { file: str, clip: str = "", speed: f32 = 1.0, blend_clip: str = "", blend: f32 = 0.0 }
 }
 /// What a node changes about the material its shape brings along.
 @derive(Copy)
@@ -145,7 +145,7 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     let kind = word(v, "kind")
     let keys = match kind {
         k if k == "box" => "kind size bevel", k if k == "sphere" => "kind radius", k if k == "cylinder" => "kind radius top height bevel",
-        k if k == "capsule" => "kind radius height", k if k == "torus" => "kind radius tube", k if k == "plane" => "kind size", k if k == "model" => "kind file clip speed",
+        k if k == "capsule" => "kind radius height", k if k == "torus" => "kind radius tube", k if k == "plane" => "kind size", k if k == "model" => "kind file clip speed blend_clip blend",
         _ => fail Fault { code: "bad_scene", says: "$where: unknown shape ${v.encode()}", hint: "Shapes: $SHAPES. Example: {\"kind\":\"box\",\"size\":[1,2,1]}" },
     }
     known(v, "$where shape", keys)?
@@ -162,7 +162,7 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     }
     if kind == "model" {
         if word(v, "file") == "" { fail wrong(where, "a model needs a \"file\"") }
-        return .Model { file: word(v, "file"), clip: word(v, "clip"), speed: number(v, "speed", where, 1.0)? }
+        return .Model { file: word(v, "file"), clip: word(v, "clip"), speed: number(v, "speed", where, 1.0)?, blend_clip: word(v, "blend_clip"), blend: unit(v, "blend", where)? ?? 0.0 }
     }
     let radius = above(v, "radius", where, 0.5)?
     if kind == "sphere" { return .Sphere(radius) }
@@ -192,10 +192,12 @@ priv fn shape_json(s: Shape) -> std.json.Value {
         .Capsule { radius, height } => obj().put("kind", text("capsule")).put("radius", exact(radius)).put("height", exact(height)).done()
         .Torus { radius, tube } => obj().put("kind", text("torus")).put("radius", exact(radius)).put("tube", exact(tube)).done()
         .Plane { size } => obj().put("kind", text("plane")).put("size", list([exact(size.x), exact(size.y)])).done()
-        .Model { file, clip, speed } => {
+        .Model { file, clip, speed, blend_clip, blend } => {
             let o = obj().put("kind", text("model")).put("file", text(file))
             if clip != "" { o = (move o).put("clip", text(clip)) }
             if speed != 1.0 { o = (move o).put("speed", exact(speed)) }
+            if blend_clip != "" { o = (move o).put("blend_clip", text(blend_clip)) }
+            if blend > 0.0 { o = (move o).put("blend", exact(blend)) }
             (move o).done()
         }
     }

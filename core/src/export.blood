@@ -1,5 +1,18 @@
-/// Writes a scene as one GLB file, posed at its tick, for Blender or any other program.
+/// Writes a scene as one glTF 2.0 GLB file (for Blender, Unreal Engine 5 Interchange, Three.js and others)
+/// plus an optional engine handoff manifest JSON.
 namespace b3d
+
+/// Controls what `write_glb_ex` includes in the exported GLB.
+@derive(Copy)
+pub struct ExportOptions {
+    /// Preserve live skeletons (JOINTS_0/WEIGHTS_0, skins), model animation clips, and node motion tracks.
+    /// When false, writes the posed static snapshot at the scene's current tick.
+    pub rig: bool = false
+    /// Export the scene camera into glTF `cameras`.
+    pub cameras: bool = true
+    /// Export the sun and point lamps via `KHR_lights_punctual`.
+    pub lights: bool = true
+}
 
 priv struct Writer3 { bin: std.bytes.Bytes, views: Vec<std.json.Value>, accessors: Vec<std.json.Value>, images: Vec<std.json.Value>, places: Map<str, u64> }
 priv fn Writer3.view(mut w: Writer3, bytes: [u8]) -> u64 {
@@ -11,6 +24,21 @@ priv fn Writer3.view(mut w: Writer3, bytes: [u8]) -> u64 {
 priv fn Writer3.numbers(mut w: Writer3, bytes: [u8], n: u64, component: u64, form: str, range: Option<math.Aabb>) -> u64 {
     let o = obj().put("bufferView", count(w.view(bytes))).put("componentType", count(component)).put("count", count(n)).put("type", text(form))
     if range is .Some(b) { o = (move o).put("min", exact3(b.min)).put("max", exact3(b.max)) }
+    w.accessors.push((move o).done())
+    w.accessors.len() - 1
+}
+priv fn Writer3.scalars(mut w: Writer3, xs: [f32]) -> u64 {
+    let raw = std.bytes.Bytes.new()
+    let (lo, hi) = (1.0e30f32, -1.0e30f32)
+    for x in xs { raw.push_u32_le(x.to_bits()); lo = lo.min(x); hi = hi.max(x) }
+    let o = obj().put("bufferView", count(w.view(raw))).put("componentType", count(5126)).put("count", count(xs.len())).put("type", text("SCALAR"))
+    if xs.len() > 0 { o = (move o).put("min", list([exact(lo)])).put("max", list([exact(hi)])) }
+    w.accessors.push((move o).done())
+    w.accessors.len() - 1
+}
+priv fn Writer3.norm_u8_vec4(mut w: Writer3, bytes: [u8], n: u64, normalized: bool) -> u64 {
+    let o = obj().put("bufferView", count(w.view(bytes))).put("componentType", count(5121)).put("count", count(n)).put("type", text("VEC4"))
+    if normalized { o = (move o).put("normalized", flag(true)) }
     w.accessors.push((move o).done())
     w.accessors.len() - 1
 }
@@ -28,83 +56,510 @@ priv fn Writer3.texture(mut w: Writer3, lib: Library, model: u64, i: u64) -> Obj
 priv fn matrix_json(t: math.Transform) -> std.json.Value {
     list([exact(x) for x in [t.x_axis.x, t.x_axis.y, t.x_axis.z, 0.0f32, t.y_axis.x, t.y_axis.y, t.y_axis.z, 0.0f32, t.z_axis.x, t.z_axis.y, t.z_axis.z, 0.0f32, t.translation.x, t.translation.y, t.translation.z, 1.0f32]])
 }
+priv fn quat_json(q: math.Quat) -> std.json.Value { list([exact(q.x), exact(q.y), exact(q.z), exact(q.w)]) }
 
+priv fn add_material(mut w: Writer3, lib: Library, mut materials: Vec<std.json.Value>, mut shared: Map<str, u64>, node_id: u64, model_idx: u64, mat_idx: u64, paint: Paint) -> u64 fails { Fault } {
+    let look = "look $node_id $model_idx $mat_idx"
+    if shared.lookup(look) is .Some(existing) { return existing }
+    let k = painted(lib.models[model_idx].materials[mat_idx], paint)
+    let pbr = obj().put("baseColorFactor", list([exact(k.color.x), exact(k.color.y), exact(k.color.z), exact(k.color.w)])).put("metallicFactor", exact(k.metallic)).put("roughnessFactor", exact(k.roughness))
+    if k.image is .Some(i) { pbr = (move pbr).put("baseColorTexture", w.texture(lib, model_idx, i)?.done()) }
+    if k.rough_map is .Some(i) { pbr = (move pbr).put("metallicRoughnessTexture", w.texture(lib, model_idx, i)?.done()) }
+    let o = obj().put("name", text(k.name)).put("pbrMetallicRoughness", (move pbr).done()).put("doubleSided", flag(k.double_sided))
+    if k.normal_map is .Some(i) { o = (move o).put("normalTexture", w.texture(lib, model_idx, i)?.put("scale", exact(k.relief)).done()) }
+    if k.glow_map is .Some(i) { o = (move o).put("emissiveTexture", w.texture(lib, model_idx, i)?.done()) }
+    if k.shade_map is .Some(i) { o = (move o).put("occlusionTexture", w.texture(lib, model_idx, i)?.put("strength", exact(k.shade)).done()) }
+    let peak = k.glow.x.max(k.glow.y).max(k.glow.z)
+    if peak > 0.0 {
+        o = (move o).put("emissiveFactor", exact3(k.glow.scale(1.0 / peak.max(1.0))))
+        if peak > 1.0 { o = (move o).put("extensions", obj().put("KHR_materials_emissive_strength", obj().put("emissiveStrength", exact(peak)).done()).done()) }
+    }
+    if k.cutoff > 0.0 { o = (move o).put("alphaMode", text("MASK")).put("alphaCutoff", exact(k.cutoff)) } else if k.blend { o = (move o).put("alphaMode", text("BLEND")) }
+    materials.push((move o).done())
+    let id = materials.len() - 1
+    shared.insert(look, id)
+    id
+}
+
+priv fn add_part_primitive(mut w: Writer3, p: Part, k: Material, mat_id: u64, bake: Option<(Draw, [math.Transform])>, keep_skin: bool) -> std.json.Value {
+    let (at, normal, tangent, uv, color, index) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let (joints_b, weights_b) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    let range = nothing()
+    for i in 0..p.count() {
+        let v = if bake is .Some((d, js)) { spot(d, p, js, i) } else { p.point(i) }
+        range = math.Aabb.new(range.min.min(v), range.max.max(v))
+        for x in [v.x, v.y, v.z] { at.push_u32_le(x.to_bits()) }
+        if bake is .Some((d, js)) {
+            let n = facing(d, p, js, i)
+            for x in [n.x, n.y, n.z] { normal.push_u32_le(x.to_bits()) }
+        } else {
+            for h in 3u64..6 { normal.push_u32_le(p.verts[i * STRIDE + h]) }
+        }
+        let t = if bake is .Some((d, js)) { heading(d, p, js, i) } else { p.tangent(i) }
+        let along = t.truncate().normalize_or_zero()
+        for x in [along.x, along.y, along.z, t.w] { tangent.push_u32_le(x.to_bits()) }
+        for h in 6u64..8 { uv.push_u32_le(p.verts[i * STRIDE + h]) }
+        for h in 0u32..4 { let c = ((p.verts[i * STRIDE + 8] >> (h * 8)) & 255).to_f32() / 255.0; color.push_u32_le((c * c).to_bits()) }
+        if keep_skin && p.skinned {
+            let jw = p.verts[i * STRIDE + 9]
+            let ww = p.verts[i * STRIDE + 10]
+            let w0 = (ww & 255).to_f32()
+            let w1 = ((ww >> 8) & 255).to_f32()
+            let w2 = ((ww >> 16) & 255).to_f32()
+            let w3 = ((ww >> 24) & 255).to_f32()
+            let total = w0 + w1 + w2 + w3
+            let inv = if total > 0.0 { 1.0 / total } else { 0.0 }
+            for h in 0u32..4 { joints_b.push_byte(((jw >> (h * 8)) & 255).to_u8()) }
+            for wf in [w0 * inv, w1 * inv, w2 * inv, w3 * inv] { weights_b.push_u32_le(wf.to_bits()) }
+        }
+    }
+    for x in p.index { index.push_u32_le(x) }
+    let a = obj().put("POSITION", count(w.numbers(at, p.count(), 5126, "VEC3", .Some(range)))).put("NORMAL", count(w.numbers(normal, p.count(), 5126, "VEC3", .None)))
+        .put("TEXCOORD_0", count(w.numbers(uv, p.count(), 5126, "VEC2", .None)))
+    if (for i in 0..p.count() { if p.verts[i * STRIDE + 8] != WHITE { break true } } else { false }) { a = (move a).put("COLOR_0", count(w.numbers(color, p.count(), 5126, "VEC4", .None))) }
+    if k.normal_map.is_some() && (for i in 0..p.count() { if p.verts[i * STRIDE + 11] == 0 { break false } } else { true }) { a = (move a).put("TANGENT", count(w.numbers(tangent, p.count(), 5126, "VEC4", .None))) }
+    if keep_skin && p.skinned {
+        a = (move a).put("JOINTS_0", count(w.norm_u8_vec4(joints_b, p.count(), false))).put("WEIGHTS_0", count(w.numbers(weights_b, p.count(), 5126, "VEC4", .None)))
+    }
+    obj().put("attributes", (move a).done()).put("indices", count(w.numbers(index, p.index.len(), 5125, "SCALAR", .None))).put("material", count(mat_id)).done()
+}
+
+/// Whether node `i` and all of its ancestors are visible (not hidden).
+priv fn node_visible(s: Scene, i: u64) -> bool {
+    let at = i
+    for _ in 0..=s.nodes.len() {
+        if s.nodes[at].hidden { return false }
+        let .Some(up) = s.find(s.nodes[at].parent) else { return true }
+        at = up
+    }
+    true
+}
+
+priv fn gcd_u64(a: u64, b: u64) -> u64 {
+    let (x, y) = (a, b)
+    while y > 0 { let t = x % y; x = y; y = t }
+    x
+}
+
+priv struct MotionPlan { name: str, dur: f32, steps: u64, has_pos: bool, has_rot: bool }
+
+/// Computes an exact shared loop cycle (seconds) and keyframe step count (at least 16 samples per fastest cycle,
+/// capped at 4096 steps) for a group of motions, or `.None` if no exact cycle fits within the limit.
+priv fn motion_cycle_for(motions: [Motion]) -> Option<(f32, u64)> {
+    let (active, single_p, min_p): (u64, f32, f32) = (0, 0.0, 1.0e30)
+    for m in motions {
+        let p = if m.kind == .Spin { if m.amount.abs() > 1.0e-3 { 360.0 / m.amount.abs() } else { 0.0 } }
+            else if m.period > 1.0e-3 { m.period } else { 0.0 }
+        if p <= 0.0 { continue }
+        active += 1
+        single_p = p
+        min_p = min_p.min(p)
+    }
+    if active == 0 { return .Some((2.0, 16)) }
+    if active == 1 { return .Some((single_p, 16)) }
+    let max_dur_s = min_p.to_f64() * 256.0
+    let max_ms_f = (max_dur_s * 1000.0).ceil()
+    if max_ms_f < 1.0 { return .None }
+    let max_lcm_ms = std.num.min(if max_ms_f > 600000.0 { 600000u64 } else { max_ms_f.to_u64() }, 600000)
+    let lcm_ms: u64 = 0
+    for m in motions {
+        let p = if m.kind == .Spin { if m.amount.abs() > 1.0e-3 { 360.0 / m.amount.abs() } else { 0.0 } }
+            else if m.period > 1.0e-3 { m.period } else { 0.0 }
+        if p <= 0.0 { continue }
+        let ms_f = (p.to_f64() * 1000.0).round()
+        if ms_f < 1.0 || ms_f > max_lcm_ms.to_f64() { return .None }
+        let ms = ms_f.to_u64()
+        if lcm_ms == 0 {
+            lcm_ms = ms
+        } else {
+            let g = gcd_u64(lcm_ms, ms)
+            if lcm_ms / g > max_lcm_ms / ms { return .None }
+            lcm_ms = (lcm_ms / g) * ms
+        }
+    }
+    if lcm_ms == 0 { return .None }
+    let dur = (lcm_ms.to_f64() / 1000.0).to_f32()
+    let steps_f = (dur.to_f64() / min_p.to_f64() * 16.0).ceil()
+    if steps_f > 4096.0 { return .None }
+    .Some((dur, std.num.max(16, steps_f.to_u64())))
+}
+
+/// Plans one combined clip if all motions share an exact cycle within 4096 steps, or splits independent
+/// translation (`:move`) and rotation (`:turn`) channels when their periods are incommensurate.
+priv fn plan_node_motions(node_id: str, motions: [Motion]) -> Vec<MotionPlan> fails { Fault } {
+    let has_pos = for m in motions { if m.kind == .Bob { break true } } else { false }
+    let has_rot = for m in motions { if m.kind != .Bob { break true } } else { false }
+    if motion_cycle_for(motions) is .Some((dur, steps)) {
+        return [MotionPlan { name: "motion:$node_id", dur, steps, has_pos, has_rot }]
+    }
+    if has_pos && has_rot {
+        let pos_m = [m for m in motions if m.kind == .Bob]
+        let rot_m = [m for m in motions if m.kind != .Bob]
+        if motion_cycle_for(pos_m) is .Some((pd, ps)) && motion_cycle_for(rot_m) is .Some((rd, rs)) {
+            return [
+                MotionPlan { name: "motion:$node_id:move", dur: pd, steps: ps, has_pos: true, has_rot: false }
+                MotionPlan { name: "motion:$node_id:turn", dur: rd, steps: rs, has_pos: false, has_rot: true }
+            ]
+        }
+    }
+    fail Fault { code: "bad_motion", says: "node \"$node_id\": combined motions have no common loop within the 4096-keyframe export limit", hint: "Use commensurate motion periods, split motions across parent/child nodes, or export without --rig." }
+}
+
+priv fn exported_clip_name(node_id: str, clip_name: str, animated_models: u64) -> str {
+    if animated_models <= 1 { clip_name.clone() } else { "$node_id:$clip_name" }
+}
+
+/// Writes a posed static GLB snapshot (backward-compatible entry point).
 pub fn write_glb(s: Scene, lib: Library, posed: Posed) -> Vec<u8> fails { Fault } {
+    let empty_cast = Cast { models: [Option<u64>.None for _ in s.nodes], troubles: [] }
+    write_glb_ex(s, lib, empty_cast, posed, ExportOptions {})?
+}
+
+/// Writes a full glTF 2.0 GLB scene with optional live skeletons/skins, animation clips, procedural motion tracks,
+/// scene camera, and KHR_lights_punctual directional & point lights.
+pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: ExportOptions) -> Vec<u8> fails { Fault } {
     let w = Writer3 { bin: std.bytes.Bytes.new(), views: [], accessors: [], images: [], places: Map.new<str, u64>() }
     let (nodes, meshes, materials): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [])
+    let (skins, animations, cameras, lights): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [], [])
     let shared: Map<str, u64> = Map.new<str, u64>()
     let children: Vec<Vec<u64>> = [[] for _ in s.nodes]
     let roots: Vec<u64> = []
     for i in 0..s.nodes.len() { if s.find(s.nodes[i].parent) is .Some(p) { children[p].push(i) } else { roots.push(i) } }
-    let parts: Vec<std.json.Value> = []
+
+    // Decide which scene nodes keep live rigs/clips (opt.rig && visible in parent chain && model has skins or clips).
+    let visible: Vec<bool> = [node_visible(s, i) for i in 0..s.nodes.len()]
+    let live_rig: Vec<bool> = []
+    let animated_models: u64 = 0
+    for i in 0..s.nodes.len() {
+        let keep = opt.rig && visible[i] && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false })
+        live_rig.push(keep)
+        if keep { animated_models += 1 }
+    }
+
+    let extra_nodes: Vec<std.json.Value> = []
+
+    // 1. Static / posed draws (all nodes when !opt.rig, or non-rigged nodes when opt.rig).
     for d in posed.draws {
+        if live_rig[d.node] { continue }
         let m = lib.models[d.model]
         let p = m.meshes[d.mesh].parts[d.part]
         let k = painted(m.materials[p.material], s.nodes[d.node].paint)
         let skin = d.joints.is_some()
-        // A skinned part is written as it stands, in scene space.
         let inverse = posed.worlds[d.node].try_inverse() ?? math.Transform.IDENTITY
         let place = if skin { inverse } else { inverse.mul(d.world) }
-        let look = "look ${d.node} ${d.model} ${p.material}"
-        if shared.lookup(look).is_none() {
-            let pbr = obj().put("baseColorFactor", list([exact(k.color.x), exact(k.color.y), exact(k.color.z), exact(k.color.w)])).put("metallicFactor", exact(k.metallic)).put("roughnessFactor", exact(k.roughness))
-            if k.image is .Some(i) { pbr = (move pbr).put("baseColorTexture", w.texture(lib, d.model, i)?.done()) }
-            if k.rough_map is .Some(i) { pbr = (move pbr).put("metallicRoughnessTexture", w.texture(lib, d.model, i)?.done()) }
-            let o = obj().put("name", text(k.name)).put("pbrMetallicRoughness", (move pbr).done()).put("doubleSided", flag(k.double_sided))
-            if k.normal_map is .Some(i) { o = (move o).put("normalTexture", w.texture(lib, d.model, i)?.put("scale", exact(k.relief)).done()) }
-            if k.glow_map is .Some(i) { o = (move o).put("emissiveTexture", w.texture(lib, d.model, i)?.done()) }
-            if k.shade_map is .Some(i) { o = (move o).put("occlusionTexture", w.texture(lib, d.model, i)?.put("strength", exact(k.shade)).done()) }
-            let peak = k.glow.x.max(k.glow.y).max(k.glow.z)
-            if peak > 0.0 {
-                o = (move o).put("emissiveFactor", exact3(k.glow.scale(1.0 / peak.max(1.0))))
-                if peak > 1.0 { o = (move o).put("extensions", obj().put("KHR_materials_emissive_strength", obj().put("emissiveStrength", exact(peak)).done()).done()) }
-            }
-            if k.cutoff > 0.0 { o = (move o).put("alphaMode", text("MASK")).put("alphaCutoff", exact(k.cutoff)) } else if k.blend { o = (move o).put("alphaMode", text("BLEND")) }
-            materials.push((move o).done())
-            shared.insert(look.clone(), materials.len() - 1)
-        }
-        let form = if skin { "skinned ${parts.len()}" } else { "mesh ${d.model} ${d.mesh} ${d.part} ${shared.lookup(look) ?? 0}" }
+        let mat_id = add_material(mut w, lib, mut materials, mut shared, d.node, d.model, p.material, s.nodes[d.node].paint)?
+        let form = if skin { "skinned ${extra_nodes.len()}" } else { "mesh ${d.model} ${d.mesh} ${d.part} $mat_id" }
         if shared.lookup(form).is_none() {
-            let (at, normal, tangent, uv, color, index) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
-            let range = nothing()
-            for i in 0..p.count() {
-                let v = if skin { spot(d, p, posed.joints, i) } else { p.point(i) }
-                range = math.Aabb.new(range.min.min(v), range.max.max(v))
-                for x in [v.x, v.y, v.z] { at.push_u32_le(x.to_bits()) }
-                if skin { let n = facing(d, p, posed.joints, i); for x in [n.x, n.y, n.z] { normal.push_u32_le(x.to_bits()) } } else { for h in 3u64..6 { normal.push_u32_le(p.verts[i * STRIDE + h]) } }
-                let t = if skin { heading(d, p, posed.joints, i) } else { p.tangent(i) }
-                let along = t.truncate().normalize_or_zero()
-                for x in [along.x, along.y, along.z, t.w] { tangent.push_u32_le(x.to_bits()) }
-                for h in 6u64..8 { uv.push_u32_le(p.verts[i * STRIDE + h]) }
-                for h in 0u32..4 { let c = ((p.verts[i * STRIDE + 8] >> (h * 8)) & 255).to_f32() / 255.0; color.push_u32_le((c * c).to_bits()) }
-            }
-            for x in p.index { index.push_u32_le(x) }
-            let a = obj().put("POSITION", count(w.numbers(at, p.count(), 5126, "VEC3", .Some(range)))).put("NORMAL", count(w.numbers(normal, p.count(), 5126, "VEC3", .None)))
-                .put("TEXCOORD_0", count(w.numbers(uv, p.count(), 5126, "VEC2", .None)))
-            if (for i in 0..p.count() { if p.verts[i * STRIDE + 8] != WHITE { break true } } else { false }) { a = (move a).put("COLOR_0", count(w.numbers(color, p.count(), 5126, "VEC4", .None))) }
-            if k.normal_map.is_some() && (for i in 0..p.count() { if p.verts[i * STRIDE + 11] == 0 { break false } } else { true }) { a = (move a).put("TANGENT", count(w.numbers(tangent, p.count(), 5126, "VEC4", .None))) }
-            meshes.push(obj().put("name", text(m.meshes[d.mesh].name)).put("primitives", list([obj().put("attributes", (move a).done()).put("indices", count(w.numbers(index, p.index.len(), 5125, "SCALAR", .None))).put("material", count(shared.lookup(look) ?? 0)).done()])).done())
+            let prim = add_part_primitive(mut w, p, k, mat_id, if skin { .Some((d, posed.joints)) } else { .None }, false)
+            meshes.push(obj().put("name", text(m.meshes[d.mesh].name)).put("primitives", list([prim])).done())
             shared.insert(form.clone(), meshes.len() - 1)
         }
-        children[d.node].push(s.nodes.len() + parts.len())
-        parts.push(obj().put("name", text("${s.nodes[d.node].id} part")).put("matrix", matrix_json(place)).put("mesh", count(shared.lookup(form) ?? 0)).done())
+        children[d.node].push(s.nodes.len() + extra_nodes.len())
+        extra_nodes.push(obj().put("name", text("${s.nodes[d.node].id} part")).put("matrix", matrix_json(place)).put("mesh", count(shared.lookup(form) ?? 0)).done())
     }
+
+    // 2. Live rigged models: preserve bone hierarchy, skins (JOINTS_0/WEIGHTS_0 + IBM), and all clips.
     for i in 0..s.nodes.len() {
-        let up = if s.find(s.nodes[i].parent) is .Some(p) { posed.worlds[p].try_inverse() ?? math.Transform.IDENTITY } else { math.Transform.IDENTITY }
-        let o = obj().put("name", text(s.nodes[i].id)).put("matrix", matrix_json(if s.nodes[i].parent == "" { posed.worlds[i] } else { up.mul(posed.worlds[i]) }))
+        if !live_rig[i] { continue }
+        let .Some(mi) = cast.models[i] else { continue }
+        let m = lib.models[mi]
+        let base_node = s.nodes.len() + extra_nodes.len()
+        // Pre-build glTF meshes for each model mesh (preserving all primitives & skinning attributes).
+        let mesh_ids: Vec<u64> = []
+        for mesh_i in 0..m.meshes.len() {
+            let prims: Vec<std.json.Value> = []
+            for p in m.meshes[mesh_i].parts {
+                let mat_id = add_material(mut w, lib, mut materials, mut shared, i, mi, p.material, s.nodes[i].paint)?
+                let k = painted(m.materials[p.material], s.nodes[i].paint)
+                prims.push(add_part_primitive(mut w, p, k, mat_id, .None, true))
+            }
+            meshes.push(obj().put("name", text(m.meshes[mesh_i].name)).put("primitives", list(prims)).done())
+            mesh_ids.push(meshes.len() - 1)
+        }
+        // Build glTF skins referencing the bone glTF node indices.
+        let skin_ids: Vec<u64> = []
+        for sk in m.skins {
+            let ibm = std.bytes.Bytes.new()
+            for inv in sk.inverse {
+                for x in [inv.x_axis.x, inv.x_axis.y, inv.x_axis.z, 0.0f32, inv.y_axis.x, inv.y_axis.y, inv.y_axis.z, 0.0f32, inv.z_axis.x, inv.z_axis.y, inv.z_axis.z, 0.0f32, inv.translation.x, inv.translation.y, inv.translation.z, 1.0f32] {
+                    ibm.push_u32_le(x.to_bits())
+                }
+            }
+            let acc = w.numbers(ibm, sk.inverse.len(), 5126, "MAT4", .None)
+            skins.push(obj().put("joints", list([count(base_node + j) for j in sk.joints])).put("inverseBindMatrices", count(acc)).done())
+            skin_ids.push(skins.len() - 1)
+        }
+        // Bone children lists
+        let bone_kids: Vec<Vec<u64>> = [[] for _ in m.bones]
+        for b in 0..m.bones.len() {
+            if m.bones[b].parent is .Some(p) { bone_kids[p].push(base_node + b) } else { children[i].push(base_node + b) }
+        }
+        for b in 0..m.bones.len() {
+            let bone = m.bones[b]
+            let o = obj().put("name", text(if bone.name != "" { bone.name.clone() } else { "${s.nodes[i].id}_bone_$b" }))
+            if bone.fixed is .Some(mat) {
+                o = (move o).put("matrix", matrix_json(mat))
+            } else {
+                if bone.move_by != math.Vec3.ZERO { o = (move o).put("translation", exact3(bone.move_by)) }
+                if bone.turn != math.Quat.IDENTITY { o = (move o).put("rotation", quat_json(bone.turn)) }
+                if bone.scale != math.Vec3.ONE { o = (move o).put("scale", exact3(bone.scale)) }
+            }
+            if bone.mesh is .Some(k) { o = (move o).put("mesh", count(mesh_ids[k])) }
+            if bone.skin is .Some(k) { o = (move o).put("skin", count(skin_ids[k])) }
+            if bone_kids[b].len() > 0 { o = (move o).put("children", list([count(c) for c in bone_kids[b]])) }
+            extra_nodes.push((move o).done())
+        }
+        // Export every animation clip of the model
+        for clip in m.clips {
+            let (channels, samplers): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+            for tr in clip.tracks {
+                let in_acc = w.scalars(tr.times)
+                let out_bytes = std.bytes.Bytes.new()
+                for x in tr.values { out_bytes.push_u32_le(x.to_bits()) }
+                let (width, form, path): (u64, str, str) = match tr.channel {
+                    .Move => (3, "VEC3", "translation")
+                    .Scale => (3, "VEC3", "scale")
+                    .Turn => (4, "VEC4", "rotation")
+                }
+                let out_acc = w.numbers(out_bytes, tr.values.len() / width, 5126, form, .None)
+                let interp = match tr.blend { .Step => "STEP", .Cubic => "CUBICSPLINE", .Linear => "LINEAR" }
+                let si = samplers.len()
+                samplers.push(obj().put("input", count(in_acc)).put("output", count(out_acc)).put("interpolation", text(interp)).done())
+                channels.push(obj().put("sampler", count(si)).put("target", obj().put("node", count(base_node + tr.bone)).put("path", text(path)).done()).done())
+            }
+            if channels.len() > 0 {
+                let cname = exported_clip_name(s.nodes[i].id, clip.name, animated_models)
+                animations.push(obj().put("name", text(cname)).put("channels", list(channels)).put("samplers", list(samplers)).done())
+            }
+        }
+    }
+
+    // 3. Export procedural node motions (Spin/Bob/Sway) as glTF keyframe animations when opt.rig is on.
+    let trs_node: Vec<bool> = [opt.rig && visible[i] && s.nodes[i].motion.len() > 0 for i in 0..s.nodes.len()]
+    for i in 0..s.nodes.len() {
+        if !trs_node[i] { continue }
+        let n = s.nodes[i]
+        let plans = plan_node_motions(n.id, n.motion)?
+        let e0 = n.rotation.scale(PI / 180.0)
+        for plan in plans {
+            let times: Vec<f32> = []
+            let pos_bytes = std.bytes.Bytes.new()
+            let rot_bytes = std.bytes.Bytes.new()
+            let prev_turn = math.Quat.IDENTITY
+            for k in 0..=plan.steps {
+                let t_sec = plan.dur * k.to_f32() / plan.steps.to_f32()
+                times.push(t_sec)
+                if plan.has_pos {
+                    let at = n.position
+                    for m in n.motion {
+                        if m.kind == .Bob && m.period > 0.0 {
+                            let wv = std.f32.sin((t_sec / m.period * 360.0 + m.phase) * PI / 180.0)
+                            at = at.add(m.axis.scale(wv * m.amount))
+                        }
+                    }
+                    for x in [at.x, at.y, at.z] { pos_bytes.push_u32_le(x.to_bits()) }
+                }
+                if plan.has_rot {
+                    let turn = math.Quat.from_euler(.Yxz, e0.y, e0.x, e0.z)
+                    for m in n.motion {
+                        match m.kind {
+                            .Spin => { turn = turn.mul(math.Quat.from_axis_angle(m.axis, (m.amount * t_sec + m.phase) * PI / 180.0)) }
+                            .Sway => { if m.period > 0.0 { let wv = std.f32.sin((t_sec / m.period * 360.0 + m.phase) * PI / 180.0); turn = turn.mul(math.Quat.from_axis_angle(m.axis, wv * m.amount * PI / 180.0)) } }
+                            .Bob => {}
+                        }
+                    }
+                    if k > 0 && prev_turn.dot(turn) < 0.0 {
+                        turn = math.Quat.from_xyzw(-turn.x, -turn.y, -turn.z, -turn.w)
+                    }
+                    prev_turn = turn
+                    for x in [turn.x, turn.y, turn.z, turn.w] { rot_bytes.push_u32_le(x.to_bits()) }
+                }
+            }
+            let in_acc = w.scalars(times)
+            let (samplers, channels): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
+            if plan.has_pos {
+                let p_acc = w.numbers(pos_bytes, plan.steps + 1, 5126, "VEC3", .None)
+                let si = samplers.len()
+                samplers.push(obj().put("input", count(in_acc)).put("output", count(p_acc)).put("interpolation", text("LINEAR")).done())
+                channels.push(obj().put("sampler", count(si)).put("target", obj().put("node", count(i)).put("path", text("translation")).done()).done())
+            }
+            if plan.has_rot {
+                let r_acc = w.numbers(rot_bytes, plan.steps + 1, 5126, "VEC4", .None)
+                let si = samplers.len()
+                samplers.push(obj().put("input", count(in_acc)).put("output", count(r_acc)).put("interpolation", text("LINEAR")).done())
+                channels.push(obj().put("sampler", count(si)).put("target", obj().put("node", count(i)).put("path", text("rotation")).done()).done())
+            }
+            if channels.len() > 0 {
+                animations.push(obj().put("name", text(plan.name)).put("channels", list(channels)).put("samplers", list(samplers)).done())
+            }
+        }
+    }
+
+    // 4. Scene camera (glTF camera looks down local -Z; clip planes derived from scene bounds).
+    if opt.cameras && s.camera.eye.distance(s.camera.target) > 1.0e-5 {
+        let whole = around(s, posed, boxes(posed, lib), .None)
+        let center = if some(whole) { whole.min.add(whole.max).scale(0.5) } else { math.Vec3.ZERO }
+        let radius = if some(whole) { (size(whole).length() * 0.51).max(0.01) } else { 1.0 }
+        let gap = s.camera.eye.distance(center)
+        let znear = (s.camera.eye.distance(s.camera.target) * 0.02).max(0.001)
+        let zfar = (gap + radius * 40.0).max(znear * 10.0)
+        let cam_json = if s.camera.ortho > 0.0 {
+            let ortho_near = 0.01f32
+            let ortho_far = zfar.max(1.0)
+            obj().put("name", text("camera")).put("type", text("orthographic"))
+                .put("orthographic", obj().put("xmag", exact(s.camera.ortho * WIDE)).put("ymag", exact(s.camera.ortho)).put("znear", exact(ortho_near)).put("zfar", exact(ortho_far)).done()).done()
+        } else {
+            obj().put("name", text("camera")).put("type", text("perspective"))
+                .put("perspective", obj().put("aspectRatio", exact(WIDE)).put("yfov", exact(s.camera.fov * PI / 180.0)).put("znear", exact(znear)).put("zfar", exact(zfar)).done()).done()
+        }
+        cameras.push(cam_json)
+        let (right, up, ahead) = axes(s.camera)
+        let cam_t = math.Transform.from_cols(right, up, ahead.scale(-1.0), s.camera.eye)
+        roots.push(s.nodes.len() + extra_nodes.len())
+        extra_nodes.push(obj().put("name", text("camera")).put("camera", count(0)).put("matrix", matrix_json(cam_t)).done())
+    }
+
+    // 5. KHR_lights_punctual: directional sun + point lights.
+    if opt.lights {
+        if s.sun.intensity > 0.0 {
+            let sc = linear(s.sun.color)
+            let li = lights.len()
+            lights.push(obj().put("name", text("sun")).put("type", text("directional")).put("color", exact3(sc)).put("intensity", exact(s.sun.intensity)).done())
+            let z = sun_dir(s.sun)
+            let ref_up = if z.y.abs() > 0.99 { math.Vec3.X } else { math.Vec3.Y }
+            let x = ref_up.cross(z).normalize_or_zero()
+            let y = z.cross(x)
+            let sun_t = math.Transform.from_cols(x, y, z, math.Vec3.ZERO)
+            roots.push(s.nodes.len() + extra_nodes.len())
+            extra_nodes.push(obj().put("name", text("sun")).put("matrix", matrix_json(sun_t)).put("extensions", obj().put("KHR_lights_punctual", obj().put("light", count(li)).done()).done()).done())
+        }
+        for l in s.lamps {
+            let lc = linear(l.color)
+            let li = lights.len()
+            lights.push(obj().put("name", text(l.id)).put("type", text("point")).put("color", exact3(lc)).put("intensity", exact(l.intensity)).put("range", exact(l.range)).done())
+            let l_node_idx = s.nodes.len() + extra_nodes.len()
+            if s.find(l.parent) is .Some(p) { children[p].push(l_node_idx) } else { roots.push(l_node_idx) }
+            extra_nodes.push(obj().put("name", text(l.id)).put("translation", exact3(l.position)).put("extensions", obj().put("KHR_lights_punctual", obj().put("light", count(li)).done()).done()).done())
+        }
+    }
+
+    // Assemble scene nodes first (indices 0..s.nodes.len()), then extra nodes (parts, bones, camera, lights).
+    for i in 0..s.nodes.len() {
+        let n = s.nodes[i]
+        let o = obj().put("name", text(n.id))
+        if trs_node[i] {
+            let e = n.rotation.scale(PI / 180.0)
+            let q = math.Quat.from_euler(.Yxz, e.y, e.x, e.z)
+            if n.position != math.Vec3.ZERO { o = (move o).put("translation", exact3(n.position)) }
+            if q != math.Quat.IDENTITY { o = (move o).put("rotation", quat_json(q)) }
+            if n.scale != math.Vec3.ONE { o = (move o).put("scale", exact3(n.scale)) }
+        } else {
+            let up = if s.find(n.parent) is .Some(p) { posed.worlds[p].try_inverse() ?? math.Transform.IDENTITY } else { math.Transform.IDENTITY }
+            o = (move o).put("matrix", matrix_json(if n.parent == "" { posed.worlds[i] } else { up.mul(posed.worlds[i]) }))
+        }
         if children[i].len() > 0 { o = (move o).put("children", list([count(c) for c in children[i]])) }
         nodes.push((move o).done())
     }
-    for p in move parts { nodes.push(p) }
+    for p in move extra_nodes { nodes.push(p) }
     if meshes.len() == 0 { fail Fault { code: "empty", says: "there is nothing to export" } }
     while w.bin.len() % 4 != 0 { w.bin.push_byte(0) }
+
+    let exts_used: Vec<std.json.Value> = [text("KHR_materials_emissive_strength")]
+    if lights.len() > 0 { exts_used.push(text("KHR_lights_punctual")) }
     let o = obj().put("asset", obj().put("version", text("2.0")).put("generator", text("blood-3d")).done()).put("scene", count(0)).put("scenes", list([obj().put("nodes", list([count(r) for r in roots])).done()]))
-        .put("extensionsUsed", list([text("KHR_materials_emissive_strength")])).put("nodes", list(nodes)).put("meshes", list(meshes)).put("materials", list(materials))
+        .put("extensionsUsed", list(exts_used)).put("nodes", list(nodes)).put("meshes", list(meshes)).put("materials", list(materials))
+    if skins.len() > 0 { o = (move o).put("skins", list(skins)) }
+    if animations.len() > 0 { o = (move o).put("animations", list(animations)) }
+    if cameras.len() > 0 { o = (move o).put("cameras", list(cameras)) }
+    if lights.len() > 0 { o = (move o).put("extensions", obj().put("KHR_lights_punctual", obj().put("lights", list(lights)).done()).done()) }
     if w.images.len() > 0 { o = (move o).put("textures", list([obj().put("source", count(i)).done() for i in 0..w.images.len()])).put("images", list(w.images)) }
     let size = w.bin.len()
     let json = (move o).put("buffers", list([obj().put("byteLength", count(size)).done()])).put("bufferViews", list(w.views)).put("accessors", list(w.accessors)).done()
     pack_glb(json.encode(), w.bin)
 }
+
+/// Builds an engine handoff manifest JSON alongside an exported GLB (for Unreal Engine 5 Interchange, Three.js, etc.).
+pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_path: str, preset: str, rig: bool) -> std.json.Value fails { Fault } {
+    let all = boxes(posed, lib)
+    let triangles: u64 = 0
+    for d in posed.draws { triangles += lib.models[d.model].meshes[d.mesh].parts[d.part].index.len() / 3 }
+    let visible: Vec<bool> = [node_visible(s, i) for i in 0..s.nodes.len()]
+    let live_rig: Vec<bool> = []
+    let animated_models: u64 = 0
+    for i in 0..s.nodes.len() {
+        let keep = rig && visible[i] && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false })
+        live_rig.push(keep)
+        if keep { animated_models += 1 }
+    }
+    let exported_anims: Vec<std.json.Value> = []
+    let motion_anims: Vec<std.json.Value> = []
+    let rows: Vec<std.json.Value> = []
+    for i in 0..s.nodes.len() {
+        let n = s.nodes[i]
+        let kind = match n.shape { .Empty => "marker", .Model { .. } => "model", _ => "mesh" }
+        let b = around(s, posed, all, .Some(i))
+        let clips: Vec<std.json.Value> = []
+        if cast.models[i] is .Some(mi) {
+            for c in lib.models[mi].clips {
+                let row_c = obj().put("name", text(c.name)).put("seconds", about(c.length))
+                if live_rig[i] && c.tracks.len() > 0 {
+                    let ename = exported_clip_name(n.id, c.name, animated_models)
+                    row_c = (move row_c).put("exported_name", text(ename))
+                    exported_anims.push(obj().put("name", text(ename)).put("node", text(n.id)).put("kind", text("clip")).put("seconds", about(c.length)).done())
+                }
+                clips.push((move row_c).done())
+            }
+        }
+        let motion_clips: Vec<std.json.Value> = []
+        if rig && visible[i] && n.motion.len() > 0 {
+            let plans = plan_node_motions(n.id, n.motion)?
+            for plan in plans {
+                motion_clips.push(text(plan.name))
+                clips.push(obj().put("name", text(plan.name)).put("exported_name", text(plan.name)).put("kind", text("motion")).put("seconds", about(plan.dur)).done())
+                motion_anims.push(obj().put("name", text(plan.name)).put("node", text(n.id)).put("kind", text("motion")).put("seconds", about(plan.dur)).done())
+            }
+        }
+        let row = obj()
+            .put("id", text(n.id))
+            .put("parent", text(n.parent))
+            .put("kind", text(kind))
+            .put("hidden", flag(!visible[i]))
+            .put("world_position", about3(posed.worlds[i].translation))
+            .put("rotation_deg", about3(n.rotation))
+            .put("scale", about3(n.scale))
+            .put("motion_count", count(n.motion.len()))
+        if motion_clips.len() == 1 { row = (move row).put("motion_clip", motion_clips[0].clone()) }
+        else if motion_clips.len() > 1 { row = (move row).put("motion_clips", list(motion_clips)) }
+        if some(b) {
+            let center = b.min.add(b.max).scale(0.5)
+            let half = b.max.sub(b.min).scale(0.5)
+            row = (move row).put("collider_aabb", obj().put("min", about3(b.min)).put("max", about3(b.max)).put("center", about3(center)).put("extents", about3(half)).done())
+        }
+        if clips.len() > 0 { row = (move row).put("clips", list(clips)) }
+        if n.allow.len() > 0 { row = (move row).put("allow", list([text(a) for a in n.allow])) }
+        rows.push((move row).done())
+    }
+    for a in move motion_anims { exported_anims.push(a) }
+    let scale_note = if preset == "unreal" { "UE5 Interchange imports glTF (+Y up, meters) to Unreal (+Z up, centimeters 100x) automatically." }
+        else { "Standard glTF 2.0 (+Y up, right-handed, 1 unit = 1 metre)." }
+    obj()
+        .put("blood3d_manifest", count(1))
+        .put("preset", text(if preset != "" { preset } else { "gltf" }))
+        .put("glb", text(glb_path))
+        .put("units", text("meters"))
+        .put("up_axis", text("+Y"))
+        .put("note", text(scale_note))
+        .put("scene", obj().put("name", text(s.name)).put("tick", count(s.tick)).put("hash", text(posed.hash)).put("triangles", count(triangles)).put("bounds", extent(around(s, posed, all, .None))).done())
+        .put("camera", camera_json(s.camera))
+        .put("sun", sun_json(s.sun))
+        .put("environment", air_json(s.air))
+        .put("floor", floor_json(s.floor))
+        .put("lights", list([lamp_json(l) for l in s.lamps]))
+        .put("animations", list(exported_anims))
+        .put("nodes", list(rows))
+        .done()
+}
+
 pub fn pack_glb(json: str, bin: [u8]) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     let (a, b) = ((json.len() + 3) / 4 * 4, (bin.len() + 3) / 4 * 4)

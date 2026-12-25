@@ -183,8 +183,7 @@ priv fn Track.sample(t: Track, time: f32) -> [f32; 4] {
 }
 priv fn quat_at(v: [f32], i: u64) -> math.Quat { math.Quat.from_xyzw(v[i], v[i + 1], v[i + 2], v[i + 3]).normalize_or_identity() }
 
-/// Where every bone is, `time` seconds into a clip, in the model's own space.
-pub fn Model.pose(m: Model, clip: Option<u64>, time: f32) -> Vec<math.Transform> {
+priv fn sample_local(m: Model, clip: Option<u64>, time: f32) -> (Vec<math.Vec3>, Vec<math.Quat>, Vec<math.Vec3>) {
     let moves = [b.move_by for b in m.bones]
     let turns = [b.turn for b in m.bones]
     let scales = [b.scale for b in m.bones]
@@ -198,10 +197,40 @@ pub fn Model.pose(m: Model, clip: Option<u64>, time: f32) -> Vec<math.Transform>
             }
         }
     }
+    (moves, turns, scales)
+}
+
+priv fn compose_bones(m: Model, moves: [math.Vec3], turns: [math.Quat], scales: [math.Vec3]) -> Vec<math.Transform> {
     let out: Vec<math.Transform> = []
     for i in 0..m.bones.len() {
         let own = m.bones[i].fixed ?? math.Transform.from_scale_rotation_translation(scales[i], turns[i], moves[i])
         out.push(if m.bones[i].parent is .Some(p) { out[p].mul(own) } else { own })
     }
     out
+}
+
+/// Where every bone is, `time` seconds into a clip, in the model's own space.
+pub fn Model.pose(m: Model, clip: Option<u64>, time: f32) -> Vec<math.Transform> {
+    let (moves, turns, scales) = sample_local(m, clip, time)
+    compose_bones(m, moves, turns, scales)
+}
+
+/// Crossfades between two clips per bone (`weight` in 0..1: 0 = clip A, 1 = clip B) using lerp + shortest-arc slerp.
+pub fn Model.pose_blend(m: Model, clip_a: Option<u64>, time_a: f32, clip_b: Option<u64>, time_b: f32, weight: f32) -> Vec<math.Transform> {
+    let w = weight.max(0.0).min(1.0)
+    if w <= 0.0 || clip_b.is_none() { return m.pose(clip_a, time_a) }
+    if w >= 1.0 { return m.pose(clip_b, time_b) }
+    let (ma, ta, sa) = sample_local(m, clip_a, time_a)
+    let (mb, tb, sb) = sample_local(m, clip_b, time_b)
+    let moves: Vec<math.Vec3> = []
+    let turns: Vec<math.Quat> = []
+    let scales: Vec<math.Vec3> = []
+    for i in 0..m.bones.len() {
+        moves.push(ma[i].lerp(mb[i], w))
+        let qa = ta[i]
+        let qb = if qa.dot(tb[i]) < 0.0 { math.Quat.from_xyzw(-tb[i].x, -tb[i].y, -tb[i].z, -tb[i].w) } else { tb[i] }
+        turns.push(qa.slerp(qb, w).normalize_or_identity())
+        scales.push(sa[i].lerp(sb[i], w))
+    }
+    compose_bones(m, moves, turns, scales)
 }
