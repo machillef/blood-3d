@@ -3,7 +3,10 @@
 // 100% of scene loading, GLB parsing, animation, collision, PBR shaders, shadows, bloom & game rules live in Blood Wasm.
 const canvas = document.getElementById("gl");
 const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: true });
-if (!gl) throw new Error("WebGL2 is required");
+if (!gl) {
+  document.getElementById("loading-status").textContent = "This browser cannot draw the game: WebGL2 is off or missing. Turn on hardware acceleration, or try another browser.";
+  throw new Error("WebGL2 is required");
+}
 const hasFloatColor = !!gl.getExtension("EXT_color_buffer_float");
 const anisoExt = gl.getExtension("EXT_texture_filter_anisotropic");
 const maxAniso = anisoExt ? Math.min(gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT), 8) : 1;
@@ -81,8 +84,10 @@ function makeFbo(kind, w, h) {
   let rb = null;
   if (kind === 1) {
     gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, w, h);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
@@ -209,6 +214,39 @@ const calls = {
   page_text(sp, sn, tp, tn) { const el = $(str(sp, sn)); if (el) el.textContent = str(tp, tn); },
   page_show(sp, sn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle("hidden", !on); },
   page_flag(sp, sn, cp, cn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle(str(cp, cn), !!on); },
+  page_items(sp, sn, tp, tn) {
+    const el = $(str(sp, sn)), lines = str(tp, tn);
+    if (!el || el.lines === lines) return;
+    el.lines = lines;
+    const rows = lines.split("\n").filter(Boolean);
+    rows.forEach((row, i) => {
+      const [key, label, price, note, icon, last] = row.split("\t"), tag = +key ? "BUTTON" : "SPAN";
+      let item = el.children[i];
+      if (item?.tagName !== tag) {
+        const fresh = document.createElement(tag);
+        fresh.className = "item";
+        fresh.innerHTML = '<i class="icon"></i><span></span><b></b><small></small>';
+        if (item) item.replaceWith(fresh); else el.append(fresh);
+        item = fresh;
+      }
+      const [pic, name, cost, tip] = item.children;
+      pic.hidden = !+icon;
+      pic.style.setProperty("--n", icon - 1);
+      name.textContent = label;
+      cost.textContent = price;
+      tip.textContent = note;
+      if (!+key) { item.style.color = last; return; }
+      item.disabled = last !== "1";
+      item.dataset.key = key;
+      item.setAttribute("aria-label", [label, price, note].filter(Boolean).join(", "));
+    });
+    while (el.children.length > rows.length) el.lastChild.remove();
+  },
+  page_place(sp, sn, cp, cn, part) {
+    const el = $(str(sp, sn));
+    if (cn) el.className = str(cp, cn);
+    el.style.width = part > 0 ? `${part * 100}%` : cn ? "" : "0";
+  },
   page_cursor(pointer) { canvas.style.cursor = pointer ? "pointer" : "default"; },
   page_now: () => performance.now(),
   page_bars(dp, dn, count) {
@@ -315,7 +353,7 @@ async function loadBundle() {
   if (window.__B3D_BUNDLE) {
     const b = window.__B3D_BUNDLE;
     const files = Object.entries(b.files).map(([path, data]) => [path, b64ToBytes(data)]);
-    return { wasmBytes: b64ToBytes(b.wasm), scene: b.scene, files };
+    return { wasmBytes: b64ToBytes(b.wasm), scene: b.scene, files, icons: b.icons && `data:image/png;base64,${b.icons}` };
   }
   const manifest = await (await fetch("./manifest.json")).json();
   const [wasmBuf, ...assetBufs] = await Promise.all([
@@ -325,12 +363,14 @@ async function loadBundle() {
   return {
     wasmBytes: new Uint8Array(wasmBuf),
     scene: manifest.scene,
+    icons: manifest.icons,
     files: manifest.files.map((f, i) => [f.mount, new Uint8Array(assetBufs[i])]),
   };
 }
 
 async function boot() {
   const bundle = await loadBundle();
+  if (bundle.icons) document.documentElement.style.setProperty("--icons", `url("${bundle.icons}")`);
   $("#loading-fill").style.width = "35%";
   const mod = await WebAssembly.compile(bundle.wasmBytes);
   const inst = await WebAssembly.instantiate(mod, {
@@ -368,6 +408,8 @@ async function boot() {
   $("#loading-fill").style.width = "100%";
 
   addEventListener("keydown", (e) => {
+    // Enter and Space press the button that has the focus.
+    if ((e.code === "Enter" || e.code === "Space") && e.target.closest?.("button")) return;
     const k = keyToB3d(e.code);
     if (!k) return;
     if (k <= 4 || k === 32) e.preventDefault();
@@ -384,6 +426,14 @@ async function boot() {
     wasm.b3d_web_pointer_move(handle, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, e.movementX || 0, e.movementY || 0);
   });
   addEventListener("pointerup", (e) => wasm.b3d_web_pointer_up(handle, e.button));
+  // Taken when the button goes down, since the list may be built anew before it comes up again.
+  const press = (e) => {
+    const key = +e.target.closest("button[data-key]:enabled")?.dataset.key;
+    if (key) { e.preventDefault(); wasm.b3d_web_key_down(handle, key, false); wasm.b3d_web_key_up(handle, key); }
+  };
+  $("#hud").addEventListener("pointerdown", (e) => { if (e.button === 0) press(e); });
+  // A click without a pointer comes from the keyboard.
+  $("#hud").addEventListener("click", (e) => { if (e.detail === 0) press(e); });
   addEventListener("pointercancel", () => wasm.b3d_web_blur(handle));
   canvas.addEventListener("wheel", (e) => { e.preventDefault(); wasm.b3d_web_wheel(handle, e.deltaY); }, { passive: false });
   addEventListener("contextmenu", (e) => e.preventDefault());
@@ -391,6 +441,7 @@ async function boot() {
   $("#btn-audio")?.addEventListener("click", () => wasm.b3d_web_mute(handle));
 
   const tellBuf = wasm.blood_alloc(8192, 8) >>> 0;
+  if (location.hash.includes("debug")) document.body.classList.add("debug");
   window.__B3D = {
     tell: () => {
       const n = wasm.b3d_web_tell(handle, tellBuf, 8192);

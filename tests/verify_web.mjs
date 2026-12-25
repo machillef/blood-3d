@@ -1,5 +1,5 @@
 // Headless Chromium WebGL2 verification for pure-Blood b3d_web games.
-// Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone>
+// Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone|arcane>
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -144,6 +144,34 @@ try {
     }
     if (combat25d.game.turrets < 2 || combat3d.game.kills < 1) {
       console.error("Expected built turrets and defeated enemies");
+      process.exit(1);
+    }
+  } else if (mode === "arcane") {
+    // With a real mouse: the buttons of the page, and a circle in the world.
+    const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);
+    const press = async (key) => { await page.locator(`#hud button[data-key="${key.charCodeAt()}"]`).click(); return step(2); };
+    await step(2);
+    await page.locator("#menu-items button").focus();
+    await page.keyboard.press("Enter");
+    const opened = await step(2);
+    await page.mouse.click(574, 441);
+    await step(2);
+    const built = await press("1");
+    const fought = (await press("n"), await step(900));
+    await page.mouse.click(574, 441);
+    await step(2);
+    await page.screenshot({ path: resolve(outDir, `${mode}-tower.png`) });
+    await page.locator('#hud button[data-key="120"]').click({ button: "right" });
+    const kept = await step(2);
+    const sold = await press("x");
+    console.log(JSON.stringify({ mode, initial, built, fought, sold, errors }, null, 2));
+    if (errors.length > 0) process.exit(1);
+    if (opened.phase !== "play" || kept.towers !== 1) {
+      console.error("Expected Enter to press the focused button, and the right button to press none");
+      process.exit(1);
+    }
+    if (built.towers !== 1 || built.gold !== 110 || fought.kills < 1 || sold.towers !== 0) {
+      console.error("Expected a tower built, enemies beaten and the tower sold, all with the mouse");
       process.exit(1);
     }
   } else {

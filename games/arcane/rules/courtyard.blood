@@ -1,0 +1,822 @@
+/// Arcane Courtyard: build towers beside the road, hold out for ten waves and beat the Golem King.
+/// Everything the player can do has a key, so a script can play it as well as a mouse can.
+namespace courtyard
+
+const DT: f32 = 1.0 / 60.0
+const STEPS: u64 = 96
+const DEGREES: f32 = 57.29578
+
+@derive(Copy, Eq) enum Phase { Title, Play, Boon, Won, Lost }
+
+@derive(Copy) struct Tower {
+    kind: u8 = 0
+    level: u8 = 0
+    wait: f32 = 0.0
+    /// Both go from 1 to 0: right after a shot, and right after building.
+    kick: f32 = 0.0
+    pop: f32 = 0.0
+    spent: i32 = 0
+    kills: u32 = 0
+}
+@derive(Copy) struct Enemy {
+    id: u32, breed: u8, hp: f32, full: f32
+    /// How far along the road, in metres.
+    gone: f32 = 0.0
+    at: math.Vec3 = math.Vec3.ZERO
+    yaw: f32 = 0.0
+    slow: f32 = 0.0
+    chill: f32 = 0.0
+    flash: f32 = 0.0
+    age: f32 = 0.0
+    /// How many quarters of its life the king has lost.
+    rage: u8 = 0
+    lift: f32 = 0.0
+}
+@derive(Copy) struct Shot { kind: u8, pad: u64, target: u32, from: math.Vec3, to: math.Vec3, t: f32 = 0.0, time: f32, arc: f32, at: math.Vec3, p: Power }
+@derive(Copy) struct Bit { at: math.Vec3, speed: math.Vec3, life: f32, full: f32, size: f32, color: u32, fall: f32 = 9.0 }
+/// Something that grows and fades: a ring on the ground, or a ball of light.
+@derive(Copy) struct Burst { at: math.Vec3, size: f32, life: f32, full: f32, color: u32, ball: bool = false }
+@derive(Copy) struct Beam { from: math.Vec3, to: math.Vec3, life: f32, seed: f32 }
+@derive(Copy) struct Star { at: math.Vec3, t: f32 = 0.0 }
+struct Pop { at: math.Vec3, text: str, color: u32, life: f32 }
+
+pub struct Courtyard {
+    /// The copies made of each look, and how many of them this tick has used.
+    copies: Vec<Vec<u64>> = []
+    used: Vec<u64> = []
+    spell_light: u64 = 0
+    sanctum_light: u64 = 0
+    miles: Vec<f32> = []
+
+    phase: Phase = Phase.Title
+    gold: i32 = 170
+    lives: i32 = 20
+    score: i32 = 0
+    kills: u32 = 0
+    time: f32 = 0.0
+    /// The wave being fought, or the last one. `left` is what is still to come out of the portal.
+    wave: u64 = 0
+    fighting: bool = false
+    left: str = ""
+    gap: f32 = 0.0
+    rest: f32 = 0.0
+    next_id: u32 = 1
+
+    towers: Vec<Tower> = []
+    enemies: Vec<Enemy> = []
+    births: Vec<Enemy> = []
+    shots: Vec<Shot> = []
+    bits: Vec<Bit> = []
+    bursts: Vec<Burst> = []
+    beams: Vec<Beam> = []
+    stars: Vec<Star> = []
+    pops: Vec<Pop> = []
+
+    boons: [bool; 10] = [false; 10]
+    offer: Vec<u64> = []
+    meteor_wait: f32 = 0.0
+    aiming: bool = false
+    chosen: Option<u64> = .None
+    hover: Option<u64> = .None
+    aim: math.Vec3 = math.Vec3.ZERO
+
+    fast: bool = false
+    flat: bool = false
+    zoom: f32 = 1.0
+    sway: f32 = 0.0
+    shake: f32 = 0.0
+    glare: f32 = 0.0
+    glare_at: math.Vec3 = math.Vec3.ZERO
+    glare_color: u32 = 0xffffff
+    hurt: f32 = 0.0
+    clock: f32 = 0.0
+    dice: u64 = 0x9e3779b97f4a7c15
+}
+
+pub impl b3d.Game for Courtyard {
+    fn start(mut s: b3d.Stage) -> Courtyard fails { b3d.Fault } {
+        let g = Courtyard { spell_light: s.lamp("spell-light")?, sanctum_light: s.lamp("sanctum-light")? }
+        for name in LOOKS { g.copies.push([s.node(name)?]); g.used.push(0) }
+        let (sum, last): (f32, math.Vec3) = (0.0, road(0.0))
+        for i in 0..=STEPS {
+            let p = road(i.to_f32() / STEPS.to_f32())
+            sum += p.sub(last).length()
+            g.miles.push(sum)
+            last = p
+        }
+        g.towers = Vec.filled(PADS.len(), Tower {})
+        g.look(mut s, 1.7777778)
+        g.show(mut s)
+        g
+    }
+
+    fn tick(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
+        g.clock += DT
+        let _ = g.roll()
+        g.controls(mut s, i)
+        if g.phase == .Play { for _ in 0..(if g.fast { 2u64 } else { 1u64 }) { if g.phase == .Play { g.step(mut s) } } }
+        else { g.fade() }
+        g.look(mut s, i.aspect)
+        g.show(mut s)
+    }
+
+    fn tell(g: Courtyard) -> std.json.Value {
+        let built: u64 = 0
+        for t in g.towers { if t.kind > 0 { built += 1 } }
+        b3d.obj()
+            .put("phase", b3d.text(match g.phase { .Title => "title", .Play => "play", .Boon => "boon", .Won => "won", .Lost => "lost" }))
+            .put("gold", b3d.count(g.gold.to_u64()))
+            .put("lives", b3d.count(g.lives.to_u64()))
+            .put("wave", b3d.count(g.wave))
+            .put("kills", b3d.count(g.kills.to_u64()))
+            .put("enemies", b3d.count(g.enemies.len()))
+            .put("towers", b3d.count(built))
+            .put("score", b3d.count(g.score.to_u64()))
+            .put("seconds", b3d.count(g.time.to_u64()))
+            .done()
+    }
+}
+
+/// A new number from 0 to 1.
+priv fn Courtyard.roll(mut g: Courtyard) -> f32 {
+    g.dice = g.dice ^ (g.dice << 13)
+    g.dice = g.dice ^ (g.dice >> 7)
+    g.dice = g.dice ^ (g.dice << 17)
+    (g.dice & 0xffff).to_f32() / 65535.0
+}
+priv fn pan(x: f32) -> f32 { (x / 11.0).max(-1.0).min(1.0) }
+priv fn pad_at(p: u64) -> math.Vec3 { let (x, z) = PADS[p]; math.Vec3.new(x, 0.0, z) }
+priv fn flat_gap(a: math.Vec3, b: math.Vec3) -> f32 { math.Vec2.new(a.x - b.x, a.z - b.z).length() }
+priv fn up(y: f32) -> math.Vec3 { math.Vec3.new(0.0, y, 0.0) }
+
+/// The point on the road after so many metres, and the way it heads.
+priv fn Courtyard.along(g: Courtyard, gone: f32) -> (math.Vec3, f32) {
+    let k: u64 = 0
+    while k + 2 < g.miles.len() && g.miles[k + 1] <= gone { k += 1 }
+    let part = ((gone - g.miles[k]) / (g.miles[k + 1] - g.miles[k])).max(0.0).min(1.0)
+    let (a, b) = (road(k.to_f32() / STEPS.to_f32()), road((k + 1).to_f32() / STEPS.to_f32()))
+    let d = b.sub(a)
+    (a.add(d.scale(part)), std.f32.atan2(d.x, d.z) * DEGREES)
+}
+
+/// The numbers of a tower with the boons counted in.
+priv fn Courtyard.power(g: Courtyard, kind: u8, level: u8) -> Power {
+    let p = power(kind, level)
+    if g.boons[0] && kind == ARCANE { p.damage = p.damage * 1.3 }
+    if g.boons[1] && kind == PYRO { p.damage = p.damage * 1.15; p.splash = p.splash * 1.25 }
+    if g.boons[3] && kind == STORM { p.jumps += 2 }
+    if g.boons[5] { p.range = p.range * 1.12 }
+    if g.boons[6] { p.wait = p.wait * 0.88 }
+    p
+}
+priv fn Courtyard.meteor_time(g: Courtyard) -> f32 { if g.boons[7] { 19.5 } else { 30.0 } }
+/// Gold for calling the next wave now. More the earlier.
+priv fn Courtyard.bonus(g: Courtyard) -> i32 { if g.wave == 0 { 0 } else { 4 + (g.rest * 1.6).to_i32() } }
+
+// ---- What the player does ----
+
+priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
+    if i.hit('c') { g.flat = !g.flat; s.tone(1, 520.0, 700.0, 0.1, 0.12, 0.0) }
+    if i.wheel != 0.0 { g.zoom = (g.zoom * (if i.wheel > 0.0 { 1.05 } else { 0.95 })).max(0.72).min(1.0) }
+    g.sway += ((i.mouse.x - 0.5) * 0.7 - g.sway) * 0.05
+    if i.ground(s.scene.camera, 0.0) is .Some(p) { g.aim = math.Vec3.new(p.x.max(-11.0).min(11.0), 0.0, p.z.max(-6.0).min(6.0)) }
+    g.hover = g.under(s, i)
+
+    if g.phase == .Title || g.phase == .Won || g.phase == .Lost {
+        if i.hit('n') { g.begin(mut s) }
+        return
+    }
+    if g.phase == .Boon {
+        for k in 0..g.offer.len() { if i.hit('1' + k.to_u8()) { g.take(mut s, g.offer[k]); return } }
+        return
+    }
+    if i.hit('f') { g.fast = !g.fast; s.tone(1, 480.0, if g.fast { 760.0 } else { 320.0 }, 0.09, 0.14, 0.0) }
+    if i.hit('n') && !g.fighting {
+        let gift = g.bonus()
+        g.gold += gift
+        if gift > 0 { g.say(math.Vec3.new(-8.6, 2.6, 0.0), "+$gift", 0xffe07a) }
+        g.call_wave(mut s)
+    }
+    if i.hit('q') && g.meteor_wait <= 0.0 {
+        // Pressed twice, it chooses the enemy that is farthest along.
+        if g.aiming && g.front() is .Some(at) { g.meteor(mut s, at) } else { g.aiming = !g.aiming; g.chosen = .None }
+    } else if g.aiming && i.left_hit() { g.meteor(mut s, g.aim) }
+    else if i.left_hit() {
+        if g.hover is .Some(_) { s.tone(1, 620.0, 740.0, 0.05, 0.1, 0.0) }
+        g.chosen = if g.hover == g.chosen { .None } else { g.hover }
+    }
+    if i.hit(27) || i.hit(b3d.DOWN) || i.right_hit() { g.chosen = .None; g.aiming = false }
+    let turn: u64 = if i.hit(b3d.RIGHT) { 1 } else if i.hit(b3d.LEFT) { PADS.len() - 1 } else { 0 }
+    if turn > 0 { g.chosen = .Some(if g.chosen is .Some(p) { (p + turn) % PADS.len() } else { 0 }) }
+    if g.chosen is .Some(p) {
+        for k in 1u8..5u8 { if i.hit('0' + k) { let _ = g.build(mut s, p, k) } }
+        if i.hit('u') { let _ = g.upgrade(mut s, p) }
+        if i.hit('x') { g.sell(mut s, p) }
+    }
+}
+
+/// The circle under the pointer, or the one whose tower is there.
+priv fn Courtyard.under(g: Courtyard, s: b3d.Stage, i: b3d.Input) -> Option<u64> {
+    let (best, near): (Option<u64>, f32) = (.None, 0.062)
+    for p in 0..PADS.len() {
+        for y in [0.0f32, 0.8, 1.6] {
+            if y > 0.0 && g.towers[p].kind == 0 { continue }
+            if b3d.project(s.scene.camera, i.aspect, pad_at(p).add(up(y))) is .Some(uv) {
+                let d = math.Vec2.new((uv.x - i.mouse.x) * i.aspect, uv.y - i.mouse.y).length()
+                if d < near { best = .Some(p); near = d }
+            }
+        }
+    }
+    best
+}
+
+priv fn Courtyard.begin(mut g: Courtyard, mut s: b3d.Stage) {
+    g = Courtyard {
+        copies: g.copies.clone(), used: g.used.clone(), miles: g.miles.clone(), spell_light: g.spell_light, sanctum_light: g.sanctum_light
+        dice: g.dice, clock: g.clock, flat: g.flat, zoom: g.zoom, sway: g.sway, fast: g.fast
+        towers: Vec.filled(PADS.len(), Tower {}), phase: .Play
+    }
+    s.tone(1, 392.0, 587.0, 0.25, 0.22, -0.2)
+    s.tone(0, 587.0, 784.0, 0.4, 0.18, 0.2)
+}
+
+fn Courtyard.build(mut g: Courtyard, mut s: b3d.Stage, p: u64, kind: u8) -> bool {
+    let cost = power(kind, 1).cost
+    if g.towers[p].kind != 0 { return false }
+    if g.gold < cost { g.poor(mut s, p); return false }
+    g.gold -= cost
+    g.towers[p] = Tower { kind, level: 1, wait: 0.25, pop: 1.0, spent: cost }
+    g.chosen = .None
+    g.bloom(pad_at(p).add(up(0.3)), COLORS[kind.to_u64()], 14, 3.0)
+    g.ring(pad_at(p), 1.7, COLORS[kind.to_u64()])
+    s.tone(1, 330.0, 660.0, 0.2, 0.26, pan(pad_at(p).x))
+    s.noise(420.0, 0.12, 0.3, pan(pad_at(p).x))
+    true
+}
+fn Courtyard.upgrade(mut g: Courtyard, mut s: b3d.Stage, p: u64) -> bool {
+    let t = g.towers[p]
+    if t.kind == 0 || t.level >= 3 { return false }
+    let cost = power(t.kind, t.level + 1).cost
+    if g.gold < cost { g.poor(mut s, p); return false }
+    g.gold -= cost
+    g.towers[p].level += 1
+    g.towers[p].spent += cost
+    g.towers[p].pop = 1.0
+    g.bloom(pad_at(p).add(up(1.2)), 0xffe28a, 20, 4.0)
+    g.ring(pad_at(p), 2.2, 0xffe28a)
+    s.tone(1, 440.0, 880.0, 0.26, 0.26, pan(pad_at(p).x))
+    s.tone(0, 660.0, 1320.0, 0.34, 0.16, pan(pad_at(p).x))
+    true
+}
+priv fn Courtyard.sell(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
+    if g.towers[p].kind == 0 { return }
+    let back = g.towers[p].spent * 7 / 10
+    g.gold += back
+    g.towers[p] = Tower {}
+    g.chosen = .None
+    g.say(pad_at(p).add(up(1.0)), "+$back", 0xffe07a)
+    g.bloom(pad_at(p).add(up(0.6)), 0xd9c7a0, 12, 2.5)
+    s.tone(1, 620.0, 300.0, 0.16, 0.2, pan(pad_at(p).x))
+}
+priv fn Courtyard.poor(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
+    g.say(pad_at(p).add(up(1.6)), "Not enough gold", 0xff8a80)
+    s.tone(3, 180.0, 130.0, 0.12, 0.1, 0.0)
+}
+
+fn Courtyard.front(g: Courtyard) -> Option<math.Vec3> {
+    let (at, far): (Option<math.Vec3>, f32) = (.None, -1.0)
+    for e in g.enemies { if e.gone > far { at = .Some(e.at); far = e.gone } }
+    at
+}
+fn Courtyard.meteor(mut g: Courtyard, mut s: b3d.Stage, at: math.Vec3) {
+    g.stars.push(Star { at: math.Vec3.new(at.x, 0.0, at.z) })
+    g.meteor_wait = g.meteor_time()
+    g.aiming = false
+    s.tone(2, 900.0, 140.0, 0.7, 0.16, pan(at.x))
+}
+
+priv fn Courtyard.offer_boons(mut g: Courtyard) {
+    g.offer = []
+    while g.offer.len() < 3 {
+        let k = std.num.min((g.roll() * 10.0).to_u64(), 9)
+        if !g.boons[k] && !g.offer.contains(k) { g.offer.push(k) }
+    }
+    g.phase = .Boon
+    g.chosen = .None
+    g.aiming = false
+}
+priv fn Courtyard.take(mut g: Courtyard, mut s: b3d.Stage, k: u64) {
+    g.boons[k] = true
+    if k == 8 { g.lives += 6 }
+    if k == 9 { g.gold += 140 }
+    if k == 7 { g.meteor_wait = 0.0 }
+    g.phase = .Play
+    for p in 0..PADS.len() { if g.towers[p].kind > 0 { g.ring(pad_at(p), 1.8, 0xffe28a) } }
+    s.tone(0, 523.0, 1046.0, 0.4, 0.22, 0.0)
+    s.tone(1, 784.0, 1568.0, 0.5, 0.12, 0.2)
+}
+
+// ---- What the courtyard does ----
+
+priv fn Courtyard.call_wave(mut g: Courtyard, mut s: b3d.Stage) {
+    let (who, _) = WAVES[g.wave]
+    g.wave += 1
+    g.left = who.clone()
+    g.gap = 0.4
+    g.fighting = true
+    s.tone(2, 196.0, 294.0, 0.4, 0.2, -0.6)
+    s.tone(1, 294.0, 392.0, 0.5, 0.2, -0.3)
+}
+
+priv fn Courtyard.enemy(mut g: Courtyard, breed: u8, gone: f32) -> Enemy {
+    let late = g.wave.to_f32() - 1.0
+    let hp = BREEDS[breed.to_u64()].hp * (1.3 + late * 0.60 + late * late * 0.08)
+    let (at, yaw) = g.along(gone)
+    g.next_id += 1
+    Enemy { id: g.next_id, breed, hp, full: hp, gone, at, yaw, age: g.roll() * 2.0 }
+}
+
+priv fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
+    g.time += DT
+    g.meteor_wait = (g.meteor_wait - DT).max(0.0)
+    // Out of the portal.
+    if !g.fighting {
+        if g.wave > 0 { g.rest -= DT; if g.rest <= 0.0 { g.call_wave(mut s) } }
+    } else if g.left != "" {
+        g.gap -= DT
+        if g.gap <= 0.0 {
+            let c = g.left.byte(0)
+            g.left = g.left[1..].clone()
+            let (_, gap) = WAVES[g.wave - 1]
+            // The wide ones need room, or they become one heap.
+            g.gap = if c == '.' { 2.0 } else if c == 'B' || c == 'o' { gap.max(1.4) } else { gap }
+            for k in 0..LETTERS.len() { if LETTERS.byte(k) == c {
+                let e = g.enemy(k.to_u8(), 0.0)
+                g.enemies.push(e)
+                if k.to_u8() == KING {
+                    g.shake = 0.5
+                    s.tone(2, 90.0, 45.0, 1.2, 0.4, -0.7)
+                    s.noise(240.0, 0.9, 0.4, -0.7)
+                }
+            } }
+        }
+    }
+    g.walk(mut s)
+    if g.phase != .Play { return }
+    for p in 0..PADS.len() { g.tower(mut s, p) }
+    g.fly(mut s)
+    for e in g.births { g.enemies.push(e) }
+    g.births = []
+    g.enemies = [e for e in g.enemies if e.hp > 0.0]
+    g.fade()
+
+    if g.fighting && g.left == "" && g.enemies.len() == 0 {
+        g.fighting = false
+        g.rest = 15.0
+        if g.wave == WAVES.len() {
+            g.phase = .Won
+            g.chosen = .None
+            g.score += g.lives * 100 + g.gold * 2
+            for p in 0..PADS.len() { g.bloom(pad_at(p).add(up(1.5)), COLORS[1 + p % 4], 12, 5.0) }
+            for f in [523.0f32, 659.0, 784.0, 1046.0] { s.tone(1, f, f * 1.01, 1.1, 0.16, 0.0) }
+            return
+        }
+        let gift = 20 + g.wave.to_i32() * 5
+        g.gold += gift
+        g.say(math.Vec3.new(0.0, 2.0, 0.0), "+$gift", 0xffe07a)
+        s.tone(0, 523.0, 784.0, 0.3, 0.2, 0.0)
+        if g.wave % 2 == 0 { g.offer_boons() }
+    }
+}
+
+priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
+    let end = g.miles[g.miles.len() - 1]
+    for i in 0..g.enemies.len() {
+        let e = g.enemies[i]
+        let b = BREEDS[e.breed.to_u64()]
+        e.chill = (e.chill - DT).max(0.0)
+        if e.chill == 0.0 { e.slow = 0.0 }
+        e.flash = (e.flash - DT * 5.0).max(0.0)
+        // The king shrugs off most of the cold.
+        let pace = 1.0 - (if e.breed == KING { e.slow * 0.35 } else { e.slow })
+        e.gone += b.speed * pace * DT
+        e.age += DT * (0.4 + 0.6 * pace)
+        let (at, yaw) = g.along(e.gone)
+        e.at = at
+        e.yaw = yaw
+        e.lift = if e.breed == GOBLIN { std.f32.sin(e.age * 13.0).abs() * 0.2 }
+            else if e.breed == GOLEM || e.breed == KING { std.f32.sin(e.age * 4.0).abs() * 0.09 }
+            else if e.breed == BAT { 1.35 + std.f32.sin(e.age * 5.0) * 0.18 }
+            else { std.f32.sin(e.age * 6.0).abs() * 0.42 }
+        if e.breed == KING && e.hp > 0.0 {
+            let lost = ((1.0 - e.hp / e.full) * 4.0).to_u8()
+            if lost > e.rage {
+                e.rage = lost
+                for k in 0..4u64 { let kid = g.enemy(GOBLIN, (e.gone - 0.5 * k.to_f32()).max(0.0)); g.births.push(kid) }
+                g.ring(e.at, 4.0, 0xff4a7a)
+                g.shake = 0.45
+                s.tone(2, 130.0, 60.0, 0.7, 0.36, pan(e.at.x))
+            }
+        }
+        if e.gone >= end && e.hp > 0.0 {
+            e.hp = 0.0
+            g.lives = std.num.max(0, g.lives - b.harm)
+            g.hurt = 1.0
+            g.shake = 0.3
+            g.bloom(math.Vec3.new(10.0, 1.4, 0.0), 0xff5a6a, 16, 4.0)
+            g.say(math.Vec3.new(9.6, 3.0, 0.0), "-${b.harm}", 0xff7a80)
+            s.tone(2, 190.0, 80.0, 0.35, 0.3, 0.8)
+        }
+        g.enemies[i] = e
+    }
+    if g.lives == 0 {
+        g.phase = .Lost
+        g.chosen = .None
+        g.aiming = false
+        s.tone(2, 220.0, 55.0, 1.3, 0.3, 0.0)
+    }
+}
+
+priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
+    let t = g.towers[p]
+    if t.kind == 0 { return }
+    t.pop = (t.pop - DT * 3.0).max(0.0)
+    t.kick = (t.kick - DT * 4.5).max(0.0)
+    t.wait -= DT
+    if t.wait <= 0.0 {
+        let w = g.power(t.kind, t.level)
+        let (best, most): (Option<Enemy>, f32) = (.None, -1.0)
+        for e in g.enemies {
+            if e.hp <= 0.0 || e.gone < 0.6 || flat_gap(e.at, pad_at(p)) > w.range || t.kind == PYRO && e.breed == BAT { continue }
+            // The one farthest along. Frost likes those that are not cold yet.
+            let worth = e.gone + (if t.kind == FROST && e.chill < 0.15 { 6.0 } else { 0.0 })
+            if worth > most { best = .Some(e); most = worth }
+        }
+        if best is .Some(e) {
+            t.wait = w.wait
+            t.kick = 1.0
+            let from = pad_at(p).add(up(1.75 + 0.15 * t.level.to_f32()))
+            let to = e.at.add(up(e.lift + 0.5))
+            let (speed, arc): (f32, f32) = if t.kind == ARCANE { (13.5, 0.35) } else if t.kind == PYRO { (8.2, 2.4) } else { (12.0, 0.2) }
+            if t.kind == STORM { g.strike(mut s, p, from, e.id, w) } else {
+                // Fire aims at where a walker will be.
+                let time = (to.sub(from).length() / speed).max(0.14).min(0.95)
+                let (ahead, _) = g.along(e.gone + BREEDS[e.breed.to_u64()].speed * (1.0 - e.slow) * time)
+                g.shots.push(Shot { kind: t.kind, pad: p, target: e.id, from, to: if t.kind == PYRO { ahead.add(up(0.3)) } else { to }, time, arc, at: from, p: w })
+                let f: f32 = if t.kind == ARCANE { 760.0 + g.roll() * 80.0 } else if t.kind == PYRO { 210.0 } else { 1180.0 }
+                s.tone(if t.kind == PYRO { 2 } else { 1 }, f, f * 0.5, 0.1, if t.kind == PYRO { 0.13 } else { 0.07 }, pan(from.x))
+            }
+        }
+    }
+    let kills = g.towers[p].kills
+    g.towers[p] = t
+    g.towers[p].kills = kills
+}
+
+/// Lightning from the tower to an enemy, and from it to the nearest ones around.
+priv fn Courtyard.strike(mut g: Courtyard, mut s: b3d.Stage, p: u64, from: math.Vec3, first: u32, w: Power) {
+    let (hit, start, target): (Vec<u32>, math.Vec3, u32) = ([], from, first)
+    let damage = w.damage
+    loop {
+        let at = start
+        for i in 0..g.enemies.len() { if g.enemies[i].id == target {
+            at = g.enemies[i].at.add(up(g.enemies[i].lift + 0.5))
+            g.wound(mut s, i, damage, p, STORM)
+        } }
+        g.beams.push(Beam { from: start, to: at, life: 0.22, seed: g.roll() * 9.0 })
+        g.bloom(at, COLORS[4], 3, 2.5)
+        hit.push(target)
+        if hit.len() > w.jumps { break }
+        damage = damage * 0.82
+        let (next, near): (Option<u32>, f32) = (.None, 3.0)
+        for e in g.enemies {
+            let d = flat_gap(e.at, at)
+            if e.hp > 0.0 && d < near && !hit.contains(e.id) { next = .Some(e.id); near = d }
+        }
+        let .Some(id) = next else { break }
+        start = at
+        target = id
+    }
+    g.flare(from, COLORS[4], 0.6)
+    s.noise(3800.0, 0.09, 0.16, pan(from.x))
+    s.tone(3, 1500.0, 240.0, 0.08, 0.05, pan(from.x))
+}
+
+priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
+    for i in 0..g.shots.len() {
+        let q = g.shots[i]
+        if q.kind != PYRO { for e in g.enemies { if e.id == q.target && e.hp > 0.0 { q.to = e.at.add(up(e.lift + 0.5)) } } }
+        q.t += DT / q.time
+        let u = q.t.min(1.0)
+        q.at = q.from.add(q.to.sub(q.from).scale(u)).add(up(q.arc * 4.0 * u * (1.0 - u)))
+        g.shots[i] = q
+        let color = COLORS[q.kind.to_u64()]
+        if (q.t * q.time * 60.0).to_u64() % 2 == 0 { g.bit(q.at, math.Vec3.new(g.roll() - 0.5, g.roll() - 0.3, g.roll() - 0.5), 0.3, if q.kind == PYRO { 0.2 } else { 0.12 }, color, 0.0) }
+        if q.t < 1.0 { continue }
+        g.bloom(q.at, color, if q.kind == PYRO { 12 } else { 5 }, if q.kind == PYRO { 4.5 } else { 2.6 })
+        if q.p.splash > 0.0 { g.ring(math.Vec3.new(q.at.x, 0.0, q.at.z), q.p.splash, color) }
+        if q.kind == PYRO {
+            g.bursts.push(Burst { at: q.at, size: q.p.splash * 0.4, life: 0.3, full: 0.3, color, ball: true })
+            g.flare(q.at, color, 1.0)
+            s.noise(420.0, 0.24, 0.26, pan(q.at.x))
+        }
+        for k in 0..g.enemies.len() {
+            let e = g.enemies[k]
+            let d = flat_gap(e.at, q.to)
+            let main = e.id == q.target
+            if e.hp <= 0.0 || !main && d > q.p.splash || q.kind == PYRO && (d > q.p.splash || e.breed == BAT) { continue }
+            let part: f32 = if q.kind == PYRO { 1.0 - 0.35 * d / q.p.splash } else if main { 1.0 } else { 0.55 }
+            if q.p.slow > 0.0 {
+                g.enemies[k].slow = e.slow.max(q.p.slow)
+                g.enemies[k].chill = e.chill.max(q.p.chill)
+            }
+            g.wound(mut s, k, q.p.damage * part, q.pad, q.kind)
+        }
+    }
+    g.shots = [q for q in g.shots if q.t < 1.0]
+    for i in 0..g.stars.len() {
+        g.stars[i].t += DT / 0.75
+        let at = g.stars[i].at
+        for _ in 0..2u64 { g.bit(star_at(g.stars[i]), math.Vec3.new(g.roll() * 2.0 - 1.0, g.roll() * 2.0, g.roll() * 2.0 - 1.0), 0.5, 0.3, 0xff9a3a, 0.0) }
+        if g.stars[i].t < 1.0 { continue }
+        for k in 0..g.enemies.len() {
+            let d = flat_gap(g.enemies[k].at, at)
+            if d < 2.7 && g.enemies[k].hp > 0.0 { g.wound(mut s, k, (150.0 + 34.0 * g.wave.to_f32()) * (if g.boons[7] { 1.5 } else { 1.0 }) * (1.0 - 0.3 * d / 2.7), 99, METEOR) }
+        }
+        g.bloom(at.add(up(0.4)), 0xffa040, 34, 7.0)
+        g.ring(at, 2.9, 0xff8a30)
+        g.ring(at, 1.8, 0xffe08a)
+        g.bursts.push(Burst { at: at.add(up(0.4)), size: 1.4, life: 0.45, full: 0.45, color: 0xff7a20, ball: true })
+        g.flare(at.add(up(1.2)), 0xff8a30, 2.6)
+        g.shake = 0.6
+        s.noise(300.0, 0.6, 0.55, pan(at.x))
+        s.tone(0, 130.0, 38.0, 0.6, 0.5, pan(at.x))
+    }
+    g.stars = [m for m in g.stars if m.t < 1.0]
+}
+priv fn star_at(m: Star) -> math.Vec3 { m.at.add(math.Vec3.new(-5.0, 13.0, -3.0).scale(1.0 - m.t.min(1.0))) }
+
+priv fn Courtyard.wound(mut g: Courtyard, mut s: b3d.Stage, k: u64, damage: f32, pad: u64, by: u8) {
+    let e = g.enemies[k]
+    if e.hp <= 0.0 { return }
+    let b = BREEDS[e.breed.to_u64()]
+    let real = (damage - (if by == METEOR { 0.0 } else { b.armor })).max(damage * 0.25) * (if g.boons[2] && e.chill > 0.0 { 1.25 } else { 1.0 })
+    g.enemies[k].hp -= real
+    g.enemies[k].flash = 1.0
+    if g.enemies[k].hp > 0.0 { return }
+    let gold = if g.boons[4] { (b.gold * 5 + 3) / 4 } else { b.gold }
+    g.gold += gold
+    g.score += b.gold * 10
+    g.kills += 1
+    if pad < g.towers.len() { g.towers[pad].kills += 1 }
+    g.say(e.at.add(up(e.lift + b.tall * 0.7)), "+$gold", 0xffe07a)
+    let color: u32 = if b.body == 0 { 0x4be07a } else if e.breed == GOBLIN { 0x9ad04a } else if e.breed == BAT { 0xe06ab8 } else { 0xb9ab95 }
+    g.bloom(e.at.add(up(e.lift + 0.4)), color, if e.breed == KING { 40 } else { 9 }, if e.breed == KING { 8.0 } else { 3.6 })
+    s.tone(0, 420.0 + g.roll() * 120.0, 860.0, 0.1, 0.13, pan(e.at.x))
+    if e.breed == BLOB { for j in 0..3u64 { let kid = g.enemy(DROP, (e.gone - 0.45 * j.to_f32()).max(0.0)); g.births.push(kid) } }
+    if e.breed == KING {
+        g.shake = 0.9
+        g.ring(e.at, 5.0, 0xffd75e)
+        g.flare(e.at.add(up(1.5)), 0xffd75e, 3.0)
+        s.noise(260.0, 1.0, 0.5, pan(e.at.x))
+        for i in 0..g.enemies.len() { if g.enemies[i].breed != KING && g.enemies[i].hp > 0.0 { g.wound(mut s, i, 9999.0, 99, METEOR) } }
+    }
+}
+
+// ---- Effects ----
+
+priv fn Courtyard.bit(mut g: Courtyard, at: math.Vec3, speed: math.Vec3, life: f32, size: f32, color: u32, fall: f32) {
+    if g.bits.len() < 150 { g.bits.push(Bit { at, speed, life, full: life, size, color, fall }) }
+}
+priv fn Courtyard.bloom(mut g: Courtyard, at: math.Vec3, color: u32, n: u64, force: f32) {
+    for _ in 0..n {
+        let (a, r) = (g.roll() * 6.2831853, 0.4 + g.roll() * 0.6)
+        let speed = math.Vec3.new(std.f32.cos(a) * force * r * 0.6, force * (0.5 + g.roll() * 0.6), std.f32.sin(a) * force * r * 0.6)
+        g.bit(at, speed, 0.35 + g.roll() * 0.35, 0.1 + g.roll() * 0.1, color, 11.0)
+    }
+}
+priv fn Courtyard.ring(mut g: Courtyard, at: math.Vec3, size: f32, color: u32) {
+    g.bursts.push(Burst { at: math.Vec3.new(at.x, 0.12, at.z), size, life: 0.4, full: 0.4, color })
+}
+priv fn Courtyard.flare(mut g: Courtyard, at: math.Vec3, color: u32, power: f32) {
+    if power < g.glare { return }
+    g.glare = power; g.glare_at = at; g.glare_color = color
+}
+priv fn Courtyard.say(mut g: Courtyard, at: math.Vec3, text: str, color: u32) {
+    if g.pops.len() >= 16 { let _ = try g.pops.remove(0) }
+    g.pops.push(Pop { at, text: text.clone(), color, life: 1.0 })
+}
+priv fn Courtyard.fade(mut g: Courtyard) {
+    for i in 0..g.bits.len() {
+        let b = g.bits[i]
+        b.life -= DT
+        b.speed.y -= b.fall * DT
+        b.at = b.at.add(b.speed.scale(DT))
+        if b.at.y < 0.06 { b.at.y = 0.06; b.speed = math.Vec3.new(b.speed.x * 0.6, b.speed.y.abs() * 0.4, b.speed.z * 0.6) }
+        g.bits[i] = b
+    }
+    g.bits = [b for b in g.bits if b.life > 0.0]
+    for i in 0..g.bursts.len() { g.bursts[i].life -= DT }
+    g.bursts = [b for b in g.bursts if b.life > 0.0]
+    for i in 0..g.beams.len() { g.beams[i].life -= DT }
+    g.beams = [b for b in g.beams if b.life > 0.0]
+    let keep: Vec<Pop> = []
+    for p in g.pops { if p.life > DT { keep.push(Pop { at: p.at.add(up(DT * 0.9)), text: p.text.clone(), color: p.color, life: p.life - DT }) } }
+    g.pops = keep
+    g.glare = (g.glare - DT * 4.0).max(0.0)
+    g.hurt = (g.hurt - DT * 1.6).max(0.0)
+    g.shake = (g.shake - DT * 1.4).max(0.0)
+}
+
+// ---- What there is to see ----
+
+/// Fixed, from above. It leans a little with the pointer, so that near things pass in front of far ones.
+priv fn Courtyard.look(g: Courtyard, mut s: b3d.Stage, aspect: f32) {
+    let far = (1.76 / aspect.max(0.5)).max(1.0) * g.zoom
+    let part = (1.0 - g.zoom) * 1.6
+    let shake = g.shake * g.shake * 0.5
+    let to = math.Vec3.new(g.aim.x * part * 0.35 + std.f32.sin(g.clock * 71.0) * shake, 0.2, 0.2 + g.aim.z * part * 0.35 + std.f32.sin(g.clock * 53.0) * shake)
+    let back = if g.flat { math.Vec3.new(0.0, 21.0, 22.0) } else { math.Vec3.new(g.sway, 20.5, 22.5) }
+    s.scene.camera = b3d.Camera { eye: to.add(back.scale(far)), target: to, fov: 26.0, ortho: if g.flat { 7.1 * far } else { 0.0 } }
+}
+
+/// Shows one more of a look this tick.
+priv fn Courtyard.put(mut g: Courtyard, mut s: b3d.Stage, look: u64, at: math.Vec3, turn: math.Vec3, size: math.Vec3) -> u64 {
+    if g.used[look] == g.copies[look].len() { let more = s.spawn(g.copies[look][0]); g.copies[look].push(more) }
+    let n = g.copies[look][g.used[look]]
+    g.used[look] += 1
+    s.scene.nodes[n].hidden = false
+    s.scene.nodes[n].position = at
+    s.scene.nodes[n].rotation = turn
+    s.scene.nodes[n].scale = size
+    n
+}
+/// The same, for something that shines.
+priv fn Courtyard.shine(mut g: Courtyard, mut s: b3d.Stage, look: u64, at: math.Vec3, turn: math.Vec3, size: math.Vec3, color: u32, strength: f32) -> u64 {
+    let n = g.put(mut s, look, at, turn, size)
+    s.scene.nodes[n].paint.color = .Some(color)
+    s.scene.nodes[n].paint.glow = .Some(color)
+    s.scene.nodes[n].paint.strength = strength
+    n
+}
+
+priv fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
+    for k in 0..g.used.len() { g.used[k] = 0 }
+    let t = g.clock
+    s.scene.lamps[g.sanctum_light].color = if g.hurt > 0.0 { 0xff4a5a } else { 0x7fe6ff }
+    s.scene.lamps[g.sanctum_light].intensity = 14.0 + std.f32.sin(t * 2.4) * 2.0 + g.hurt * 22.0
+    s.scene.lamps[g.spell_light].position = g.glare_at
+    s.scene.lamps[g.spell_light].color = g.glare_color
+    s.scene.lamps[g.spell_light].intensity = g.glare * 18.0
+
+    for p in 0..PADS.len() {
+        let (w, at) = (g.towers[p], pad_at(p))
+        let color = COLORS[w.kind.to_u64()]
+        if w.kind > 0 {
+            let l = w.level.to_f32()
+            let size = (0.86 + 0.13 * l) * (1.0 + std.f32.sin(w.pop * 9.0) * w.pop * 0.35)
+            let _ = g.put(mut s, TOWER_LOOK + w.kind.to_u64(), at.add(up(0.08)), math.Vec3.ZERO, math.Vec3.new(size * (1.0 + w.kick * 0.05), size * (1.0 - w.kick * 0.09), size * (1.0 + w.kick * 0.05)))
+            // Each level more has a gold ring at the foot.
+            for k in 1..w.level.to_u64() { let _ = g.shine(mut s, HALO, at.add(up(0.12 + 0.12 * k.to_f32())), math.Vec3.ZERO, math.Vec3.splat(0.98 - 0.1 * k.to_f32()), 0xffc640, 0.7) }
+        }
+        let chosen = g.chosen == .Some(p)
+        if chosen || g.hover == .Some(p) && g.phase == .Play && !g.aiming { let _ = g.shine(mut s, HALO, at.add(up(0.16)), math.Vec3.ZERO, math.Vec3.splat(1.02 + std.f32.sin(t * 6.0) * 0.03), if chosen { 0xffffff } else { 0x9fe8ff }, 2.6) }
+        else if w.kind == 0 && g.phase == .Play && g.wave == 0 { let _ = g.shine(mut s, HALO, at.add(up(0.12)), math.Vec3.ZERO, math.Vec3.splat(0.8 + ((t * 0.8 + p.to_f32() * 0.13) % 1.0) * 0.5), 0x7fe6ff, 1.6) }
+        if chosen && w.kind > 0 { g.reach(mut s, at, g.power(w.kind, w.level).range, color) }
+    }
+    if g.aiming { g.reach(mut s, g.aim, 2.7, 0xff7a2a) }
+
+    s.hud.bars.clear()
+    for e in g.enemies {
+        let b = BREEDS[e.breed.to_u64()]
+        let hop = e.lift / 0.42
+        // Slimes stretch in the air and flatten on the ground. Everyone gets squashed by a hit.
+        let (wide, high): (f32, f32) = if b.body == 0 { (1.12 - 0.2 * hop, 0.84 + 0.3 * hop) } else { (1.0, 1.0) }
+        let born = (e.gone * 1.6 + 0.2).min(1.0) * b.size
+        let lean: f32 = if e.breed == GOBLIN { std.f32.sin(e.age * 13.0) * 11.0 } else if b.body == 2 || b.body == 4 { std.f32.sin(e.age * 4.0) * 6.0 } else { 0.0 }
+        let n = g.put(mut s, b.body, e.at.add(up(e.lift + 0.04)), math.Vec3.new(0.0, e.yaw, lean), math.Vec3.new(born * (wide + e.flash * 0.12), born * (high - e.flash * 0.14), born * (wide + e.flash * 0.12)))
+        s.scene.nodes[n].paint.glow = if e.flash > 0.45 { .Some(0xffffff) } else if e.chill > 0.0 { .Some(0x3fc8ff) } else { .None }
+        // Under steady fire the king would only ever be white.
+        s.scene.nodes[n].paint.strength = (if e.flash > 0.45 { e.flash * 0.22 } else { 0.28 }) * (if e.breed == KING { 0.3 } else { 1.0 })
+        if e.breed != KING && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: e.at.add(up(e.lift + b.tall + 0.15)), pct: e.hp / e.full, color: if e.chill > 0.0 { 0x5fd8ff } else { 0x6be36b } }) }
+    }
+
+    for q in g.shots {
+        let d = q.to.sub(q.from)
+        let turn = math.Vec3.new(-std.f32.atan2(d.y, math.Vec2.new(d.x, d.z).length()) * DEGREES, std.f32.atan2(d.x, d.z) * DEGREES, t * 700.0)
+        let color = COLORS[q.kind.to_u64()]
+        let _ = if q.kind == FROST { g.shine(mut s, SHARD, q.at, turn, math.Vec3.new(0.15, 0.15, 0.55), color, 1.4) }
+            else { g.shine(mut s, ORB, q.at, turn, math.Vec3.splat(if q.kind == PYRO { 0.5 } else { 0.32 }), color, 1.1) }
+    }
+    for m in g.stars {
+        let _ = g.shine(mut s, ORB, star_at(m), math.Vec3.ZERO, math.Vec3.splat(1.5), 0xff5a0a, 2.2)
+        g.reach(mut s, m.at, 2.7, 0xff5a20)
+    }
+    for b in g.beams {
+        let (last, d) = (b.from, b.to.sub(b.from))
+        for k in 1..6u64 {
+            let u = k.to_f32() / 5.0
+            let wild: f32 = if k == 5 { 0.0 } else { 0.26 }
+            let next = b.from.add(d.scale(u)).add(math.Vec3.new(std.f32.sin(b.seed + t * 60.0 + u * 40.0) * wild, std.f32.sin(b.seed * 3.0 + t * 47.0 + u * 31.0) * wild, std.f32.sin(b.seed * 5.0 + t * 53.0 + u * 23.0) * wild))
+            let h = next.sub(last)
+            let turn = math.Vec3.new(-std.f32.atan2(h.y, math.Vec2.new(h.x, h.z).length()) * DEGREES, std.f32.atan2(h.x, h.z) * DEGREES, 0.0)
+            let _ = g.shine(mut s, SHARD, last.add(next).scale(0.5), turn, math.Vec3.new(0.07, 0.07, h.length() + 0.04), 0xfff2a0, 1.0 + b.life * 22.0)
+            last = next
+        }
+    }
+    for b in g.bursts {
+        let gone = 1.0 - b.life / b.full
+        let size = b.size * (1.0 - (1.0 - gone) * (1.0 - gone))
+        if b.ball {
+            let n = g.shine(mut s, PUFF, b.at, math.Vec3.ZERO, math.Vec3.splat(size.max(0.05)), b.color, 2.4 * (1.0 - gone))
+            s.scene.nodes[n].paint.opacity = .Some(0.25 * (1.0 - gone))
+        } else { let _ = g.shine(mut s, HALO, b.at, math.Vec3.ZERO, math.Vec3.new(size.max(0.05), 1.0, size.max(0.05)), b.color, 1.5 * (1.0 - gone)) }
+    }
+    for b in g.bits { let _ = g.shine(mut s, SHARD, b.at, math.Vec3.new(b.life * 500.0, b.life * 300.0, 0.0), math.Vec3.splat(b.size * (0.25 + b.life / b.full)), b.color, 1.0 * b.life / b.full) }
+    // Dust that drifts in the light.
+    for k in 0..22u64 {
+        let f = k.to_f32()
+        let _ = g.shine(mut s, ORB, math.Vec3.new((f * 5.3 + t * 0.25) % 26.0 - 13.0, 1.5 + (f * 1.7) % 4.0 + std.f32.sin(t * 0.7 + f) * 0.4, (f * 3.1) % 14.0 - 7.0 + std.f32.sin(t * 0.4 + f * 2.0) * 0.5), math.Vec3.ZERO, math.Vec3.splat(0.07), 0xfffaf0, 0.8)
+    }
+    for k in 0..g.copies.len() { for j in g.used[k]..g.copies[k].len() { s.scene.nodes[g.copies[k][j]].hidden = true } }
+    g.words(mut s)
+}
+priv fn Courtyard.reach(mut g: Courtyard, mut s: b3d.Stage, at: math.Vec3, size: f32, color: u32) {
+    let _ = g.shine(mut s, RING, at.add(up(0.12)), math.Vec3.ZERO, math.Vec3.new(size, 1.0, size), color, 2.0)
+    let n = g.shine(mut s, DISC, at.add(up(0.09)), math.Vec3.ZERO, math.Vec3.new(size, 1.0, size), color, 0.3)
+    s.scene.nodes[n].paint.opacity = .Some(0.16)
+}
+
+/// Whole numbers without a tail, others with one digit.
+fn short(x: f32) -> str {
+    let n = (x * 10.0).round().to_i32()
+    if n % 10 == 0 { "${n / 10}" } else { "${n / 10}.${n % 10}" }
+}
+/// What a wave is made of, such as "4 slimes, 2 bats".
+priv fn makeup(wave: u64) -> str {
+    let (who, _) = WAVES[wave]
+    let out = ""
+    for k in 0..LETTERS.len() {
+        let n: u64 = 0
+        for j in 0..who.len() { if who.byte(j) == LETTERS.byte(k) { n += 1 } }
+        if n > 0 { out = "$out${if out == "" { "" } else { ", " }}$n ${BREEDS[k].name}${if n > 1 { "s" } else { "" }}" }
+    }
+    out
+}
+
+priv fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
+    let h = b3d.Hud { title: "Arcane Courtyard" }
+    for b in s.hud.bars { h.bars.push(b) }
+    for p in g.pops { h.pops.push(b3d.HudPop { world: p.at, text: p.text.clone(), color: p.color, alpha: (p.life * 2.0).min(1.0) }) }
+    if g.phase == .Play || g.phase == .Boon {
+        h.stats = [b3d.HudStat { text: "${g.gold}", icon: COIN }, b3d.HudStat { text: "${g.lives}", icon: CRYSTAL, color: if g.hurt > 0.0 { 0xff6a70 } else { 0xf3f6ff } }
+            b3d.HudStat { text: "${g.wave}/${WAVES.len()}", icon: PORTAL }]
+        for e in g.enemies { if e.breed == KING { h.meter = "Golem King"; h.meter_pct = e.hp / e.full } }
+    }
+    match g.phase {
+        .Title => {
+            h.menu_title = "Arcane Courtyard"
+            h.menu = [b3d.HudButton { key: 'n', label: "Play" }]
+        }
+        .Won => {
+            h.menu_title = "Victory"
+            h.menu_text = "${g.score} points"
+            h.menu = [b3d.HudButton { key: 'n', label: "Play again" }]
+        }
+        .Lost => {
+            h.menu_title = "Defeat"
+            h.menu_text = "Wave ${g.wave}, ${g.score} points"
+            h.menu = [b3d.HudButton { key: 'n', label: "Try again" }]
+        }
+        .Boon => { for k in 0..g.offer.len() { let (icon, label) = BOONS[g.offer[k]]; h.menu.push(b3d.HudButton { key: '1' + k.to_u8(), icon, label: label.clone() }) } }
+        .Play => {
+            if g.wave == 0 && (for w in g.towers { if w.kind > 0 { break false } } else { true }) { h.banner = "Pick a circle for your first tower" }
+            if !g.fighting {
+                let price = if g.wave > 0 && g.bonus() > 0 { "+${g.bonus()}" } else { "" }
+                h.buttons.push(b3d.HudButton { key: 'n', icon: PORTAL, label: if g.wave == 0 { "Start" } else { "${g.rest.ceil().to_i32()}" }, price, note: makeup(g.wave) })
+            }
+            h.buttons.push(b3d.HudButton { key: 'q', icon: FALL, label: if g.meteor_wait > 0.0 { "${g.meteor_wait.ceil().to_i32()}" } else { "" }, note: "Meteor", ready: g.meteor_wait <= 0.0 })
+            h.buttons.push(b3d.HudButton { key: 'f', label: if g.fast { "2×" } else { "1×" }, note: "Speed" })
+            if g.chosen is .Some(p) { g.pad_menu(mut h, p) }
+        }
+    }
+    s.hud = h
+}
+
+priv fn Courtyard.pad_menu(g: Courtyard, mut h: b3d.Hud, p: u64) {
+    let w = g.towers[p]
+    h.menu_low = true
+    if w.kind == 0 {
+        for k in 1u8..5u8 {
+            let cost = power(k, 1).cost
+            h.menu.push(b3d.HudButton { key: '0' + k, icon: k, price: "$cost", note: ROLES[k.to_u64()], ready: g.gold >= cost })
+        }
+        return
+    }
+    h.menu_title = "${TOWERS[w.kind.to_u64()]} ${w.level}"
+    if w.level < 3 {
+        let next = g.power(w.kind, w.level + 1)
+        h.menu.push(b3d.HudButton { key: 'u', label: "Upgrade", price: "${next.cost}", ready: g.gold >= next.cost })
+    }
+    h.menu.push(b3d.HudButton { key: 'x', label: "Sell", price: "+${w.spent * 7 / 10}" })
+}

@@ -4,6 +4,7 @@ namespace b3d_web
 
 pub const PART_VS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 precision highp int;
 
 layout(location=0) in vec3 a_pos;
@@ -64,6 +65,7 @@ void main() {
 
 pub const SHADOW_VS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 precision highp int;
 
 layout(location=0) in vec3 a_pos;
@@ -111,6 +113,7 @@ void main() {
 
 pub const SHADOW_FS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 
 in vec2 v_uv;
 in float v_alpha;
@@ -129,6 +132,7 @@ void main() {
 
 pub const PART_FS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 
 in vec3 v_world;
 in vec3 v_norm;
@@ -156,7 +160,7 @@ uniform sampler2D u_normal;
 uniform sampler2D u_rough;
 uniform sampler2D u_glow_map;
 uniform sampler2D u_ao_map;
-uniform sampler2D u_sun_map;
+uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digits it has.
 
 out vec4 out_col;
 
@@ -173,17 +177,17 @@ vec3 sky_col(vec3 dir) {
 float sun_vis(vec3 at, vec3 flat_n) {
     float side = clamp(dot(flat_n, u_sun_dir.xyz), 0.02, 1.0);
     float slope = min(sqrt(1.0 - side * side) / side, 3.0);
-    vec3 lifted = at + flat_n * u_sun_dir.w * (1.2 + slope);
+    vec3 lifted = at + flat_n * u_sun_dir.w * (1.6 + 1.4 * slope);
     vec4 sc = u_sun_vp * vec4(lifted, 1.0);
     vec2 uv = sc.xy * 0.5 + 0.5;
     float d = sc.z;
     if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999 || d >= 1.0 || d <= 0.0) return 1.0;
     float texel = 1.6 / 2048.0;
     float sum = 0.0;
-    sum += (d <= texture(u_sun_map, uv + vec2(-texel, -texel)).r) ? 1.0 : 0.0;
-    sum += (d <= texture(u_sun_map, uv + vec2( texel, -texel)).r) ? 1.0 : 0.0;
-    sum += (d <= texture(u_sun_map, uv + vec2(-texel,  texel)).r) ? 1.0 : 0.0;
-    sum += (d <= texture(u_sun_map, uv + vec2( texel,  texel)).r) ? 1.0 : 0.0;
+    sum += texture(u_sun_map, vec3(uv + vec2(-texel, -texel), d));
+    sum += texture(u_sun_map, vec3(uv + vec2( texel, -texel), d));
+    sum += texture(u_sun_map, vec3(uv + vec2(-texel,  texel), d));
+    sum += texture(u_sun_map, vec3(uv + vec2( texel,  texel), d));
     return sum * 0.25;
 }
 
@@ -287,6 +291,7 @@ void main() {
 
 pub const FLOOR_VS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 
 uniform mat4 u_view_proj;
 uniform vec4 u_center;  // xyz=center, w=radius
@@ -311,6 +316,7 @@ void main() {
 
 pub const FLOOR_FS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 
 in vec3 v_world;
 
@@ -325,7 +331,7 @@ uniform vec4 u_floor;   // rgb=color, w=roughness
 uniform vec4 u_center;  // xyz=center, w=radius
 uniform vec4 u_fog;
 uniform vec4 u_lamps[16];
-uniform sampler2D u_sun_map;
+uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digits it has.
 
 out vec4 out_col;
 
@@ -336,17 +342,17 @@ vec3 sky_col(vec3 dir) {
 float sun_vis(vec3 at) {
     float side = clamp(u_sun_dir.y, 0.02, 1.0);
     float slope = min(sqrt(1.0 - side * side) / side, 3.0);
-    vec3 lifted = at + vec3(0.0, 1.0, 0.0) * u_sun_dir.w * (1.2 + slope);
+    vec3 lifted = at + vec3(0.0, 1.0, 0.0) * u_sun_dir.w * (1.6 + 1.4 * slope);
     vec4 sc = u_sun_vp * vec4(lifted, 1.0);
     vec2 uv = sc.xy * 0.5 + 0.5;
     float d = sc.z;
     if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999 || d >= 1.0 || d <= 0.0) return 1.0;
     float texel = 1.6 / 2048.0;
     float sum = 0.0;
-    sum += (d <= texture(u_sun_map, uv + vec2(-texel, -texel)).r) ? 1.0 : 0.0;
-    sum += (d <= texture(u_sun_map, uv + vec2( texel, -texel)).r) ? 1.0 : 0.0;
-    sum += (d <= texture(u_sun_map, uv + vec2(-texel,  texel)).r) ? 1.0 : 0.0;
-    sum += (d <= texture(u_sun_map, uv + vec2( texel,  texel)).r) ? 1.0 : 0.0;
+    sum += texture(u_sun_map, vec3(uv + vec2(-texel, -texel), d));
+    sum += texture(u_sun_map, vec3(uv + vec2( texel, -texel), d));
+    sum += texture(u_sun_map, vec3(uv + vec2(-texel,  texel), d));
+    sum += texture(u_sun_map, vec3(uv + vec2( texel,  texel), d));
     return sum * 0.25;
 }
 
@@ -408,6 +414,7 @@ void main() {
 
 pub const POST_VS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 out vec2 v_uv;
 out vec2 v_ndc;
 void main() {
@@ -420,6 +427,7 @@ void main() {
 
 pub const SKY_FS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 in vec2 v_ndc;
 uniform vec4 u_zenith;
 uniform vec4 u_horizon;
@@ -436,6 +444,7 @@ void main() {
 
 pub const BRIGHT_FS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform vec4 u_params; // x=exposure
@@ -450,6 +459,7 @@ void main() {
 
 pub const BLUR_FS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 in vec2 v_uv;
 uniform sampler2D u_tex;
 uniform vec4 u_dir; // xy=texel step
@@ -466,6 +476,7 @@ void main() {
 
 pub const COMP_FS: str = r#"#version 300 es
 precision highp float;
+precision highp sampler2D;
 in vec2 v_uv;
 uniform sampler2D u_scene;
 uniform sampler2D u_bloom;
