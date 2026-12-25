@@ -1,0 +1,40 @@
+/// How fast a scene plays: the frames of the live window, drawn without one and without copying them back.
+namespace b3d
+
+priv fn ranked(xs: [f32], share: f32) -> std.json.Value {
+    let all = [x for x in xs]
+    for i in 1..all.len() { let k = i; while k > 0 && all[k - 1] > all[k] { let x = all[k]; all[k] = all[k - 1]; all[k - 1] = x; k -= 1 } }
+    about(all[std.num.min((all.len().to_f32() * share).to_u64(), all.len() - 1)])
+}
+
+/// Plays the scene from its saved tick, one tick for each frame. The file stays as it is.
+priv fn pace(mut s: Session, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
+    let (w, h, frames) = (sized(args, "width", 1280, 16, 4096)?, sized(args, "height", 720, 16, 4096)?, sized(args, "frames", 120, 1, 10000)?)
+    let path = word(args, "scene")
+    let scene = load(path)?
+    let cast = s.lib.cast(scene, folder(path))
+    for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: "node \"${t.node}\": ${t.fault.says}", hint: t.fault.hint.clone() } }
+    let nobody: [u8; 0] = []
+    let (whole, moving, boxing, drawing): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = ([], [], [], [])
+    let card: str = ""
+    // The first frames send the models and warm up the driver, so they do not count.
+    for i in 0..frames + 10 {
+        let a = std.perf.now_ns()
+        advance(mut scene, s.lib, cast, 1)
+        let posed = pose(scene, s.lib, cast)
+        let b = std.perf.now_ns()
+        let all = boxes(posed, s.lib)
+        let c = std.perf.now_ns()
+        card = draw(scene, s.lib, posed, all, mut s.sent, Shot { w, h, passes: 1, camera: scene.camera, quick: at(args, "rays").as_bool() != .Some(true) }, mut nobody)?
+        let d = std.perf.now_ns()
+        if i < 10 { continue }
+        whole.push((d - a).to_f32() / 1000000.0)
+        moving.push((b - a).to_f32() / 1000000.0)
+        boxing.push((c - b).to_f32() / 1000000.0)
+        drawing.push((d - c).to_f32() / 1000000.0)
+    }
+    let middle = ranked(whole, 0.5).as_f64() ?? 1.0
+    obj().put("scene", text(path)).put("width", count(w.to_u64())).put("height", count(h.to_u64())).put("frames", count(frames.to_u64())).put("fps", about((1000.0 / middle).to_f32()))
+        .put("frame_ms", ranked(whole, 0.5)).put("slow_frame_ms", ranked(whole, 0.95))
+        .put("move_ms", ranked(moving, 0.5)).put("bounds_ms", ranked(boxing, 0.5)).put("draw_ms", ranked(drawing, 0.5)).put("card", text(card)).put("peak_mb", peak()).done()
+}
