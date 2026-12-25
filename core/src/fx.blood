@@ -1,0 +1,122 @@
+/// Sparks, smoke, fire and blasts. They are only for the eye: no game rule can read them, and they are not in the hash of a scene.
+namespace b3d
+
+/// The most that can be there at once. What comes after that is left out.
+pub const MOTES: u64 = 1500
+
+/// A soft spot that always faces the camera.
+@derive(Copy) struct Mote {
+    at: math.Vec3, speed: math.Vec3, age: f32 = 0.0, life: f32
+    size: f32, grow: f32 = 0.0
+    /// Linear light at the start and at the end.
+    from: math.Vec3, to: math.Vec3
+    /// How much it hides what is behind it. At 0 it only adds light.
+    cover: f32 = 0.0
+    fall: f32 = 0.0, drag: f32 = 0.0
+    /// Smoke takes the light of the scene. The rest shines by itself.
+    lit: bool = false
+    /// A spark is drawn long, the way it flies. The rest are clouds.
+    spark: bool = false
+    seed: f32
+}
+pub struct Fx { motes: Vec<Mote> = [], dice: u64 = 0x2545f4914f6cdd1d }
+
+pub fn Fx.count(f: Fx) -> u64 { f.motes.len() }
+pub fn Fx.clear(mut f: Fx) { f.motes.clear() }
+priv fn Fx.roll(mut f: Fx) -> f32 {
+    f.dice = f.dice ^ (f.dice << 13)
+    f.dice = f.dice ^ (f.dice >> 7)
+    f.dice = f.dice ^ (f.dice << 17)
+    (f.dice >> 40).to_f32() / 16777216.0
+}
+/// Somewhere in a ball around zero, more often near the middle.
+priv fn Fx.stray(mut f: Fx, r: f32) -> math.Vec3 {
+    let v = math.Vec3.new(f.roll() - 0.5, f.roll() - 0.5, f.roll() - 0.5).normalize_or_zero()
+    v.scale(r * f.roll())
+}
+priv fn Fx.add(mut f: Fx, m: Mote) { if f.motes.len() < MOTES { f.motes.push(m) } }
+
+/// Hot bits that fly out, fall and bounce. `force` is their speed in metres a second.
+pub fn Fx.sparks(mut f: Fx, at: math.Vec3, color: u32, n: u64, force: f32) {
+    let hot = linear(color).scale(3.0).add(math.Vec3.splat(0.25))
+    for _ in 0..n {
+        let (a, out) = (f.roll() * PI * 2.0, force * (0.25 + f.roll() * 0.45))
+        let speed = math.Vec3.new(std.f32.cos(a) * out, force * (0.35 + f.roll() * 0.65), std.f32.sin(a) * out)
+        f.add(Mote { at, speed, life: 0.35 + f.roll() * 0.4, size: 0.05 + f.roll() * 0.05, from: hot, to: linear(color), fall: 11.0, drag: 0.6, spark: true, seed: f.roll() })
+    }
+}
+/// Slow clouds that rise and spread. `size` is how wide the place is that smokes.
+pub fn Fx.smoke(mut f: Fx, at: math.Vec3, color: u32, n: u64, size: f32) {
+    let c = linear(color)
+    for _ in 0..n {
+        let off = f.stray(size * 0.6)
+        f.add(Mote { at: at.add(off), speed: math.Vec3.new(off.x * 0.8, size * (0.45 + f.roll() * 0.5), off.z * 0.8), life: 0.9 + f.roll() * 0.8, size: size * (0.35 + f.roll() * 0.25), grow: size * 0.45, from: c, to: c.scale(1.3), cover: 0.42, drag: 1.2, lit: true, seed: f.roll() })
+    }
+}
+/// Flames that lick upwards. For a fire that burns on, call it with a small `n` in every few ticks.
+pub fn Fx.fire(mut f: Fx, at: math.Vec3, color: u32, n: u64, size: f32) {
+    let c = linear(color)
+    for _ in 0..n {
+        let off = f.stray(size * 0.45)
+        f.add(Mote { at: at.add(off), speed: math.Vec3.new(off.x, size * (1.0 + f.roll() * 1.4), off.z), life: 0.3 + f.roll() * 0.35, size: size * (0.3 + f.roll() * 0.25), grow: -size * 0.2, from: c.scale(1.2).add(math.Vec3.new(0.1, 0.4, 0.02)), to: c.scale(0.45), cover: 0.8, drag: 1.0, seed: f.roll() })
+    }
+}
+/// A flash of light that is gone at once.
+pub fn Fx.flash(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
+    let c = linear(color)
+    f.add(Mote { at, speed: math.Vec3.ZERO, life: 0.16, size, grow: size * 2.0, from: c.add(math.Vec3.splat(0.2)), to: c.scale(0.5), spark: true, seed: 0.5 })
+}
+/// One soft ember that hangs in the air behind something that flies.
+pub fn Fx.trail(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
+    let c = linear(color)
+    f.add(Mote { at: at.add(f.stray(size * 0.3)), speed: f.stray(0.5), life: 0.28 + f.roll() * 0.14, size, grow: -size, from: c.scale(0.9), to: c.scale(0.4), spark: true, seed: f.roll() })
+}
+/// Everything at once: flash, fire, smoke and sparks. `size` is how far the fire reaches.
+pub fn Fx.blast(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
+    f.flash(at, color, size * 0.9)
+    for _ in 0u64..12 {
+        let out = f.stray(1.0)
+        let c = linear(color)
+        f.add(Mote { at: at.add(out.scale(size * 0.25)), speed: math.Vec3.new(out.x, out.y.abs() * 0.7 + 0.1, out.z).scale(size * 4.0), life: 0.3 + f.roll() * 0.3, size: size * (0.28 + f.roll() * 0.2), grow: size * 0.5, from: c.scale(1.3).add(math.Vec3.new(0.1, 0.5, 0.03)), to: c.scale(0.35), cover: 0.85, drag: 5.0, seed: f.roll() })
+    }
+    f.smoke(at, 0xb5a898, 7, size * 0.9)
+    f.sparks(at, color, 14, 3.0 + size * 1.6)
+}
+
+/// One tick. What falls bounces at the height `floor`.
+pub fn Fx.step(mut f: Fx, floor: f32) {
+    let dt: f32 = 1.0 / 60.0
+    for i in 0..f.motes.len() {
+        let m = f.motes[i]
+        m.age += dt
+        m.speed.y -= m.fall * dt
+        m.speed = m.speed.scale((1.0 - m.drag * dt).max(0.0))
+        m.at = m.at.add(m.speed.scale(dt))
+        m.size = (m.size + m.grow * dt).max(0.0)
+        if m.fall > 0.0 && m.at.y < floor + 0.04 { m.at.y = floor + 0.04; m.speed = math.Vec3.new(m.speed.x * 0.6, m.speed.y.abs() * 0.4, m.speed.z * 0.6) }
+        f.motes[i] = m
+    }
+    f.motes = [m for m in f.motes if m.age < m.life]
+}
+
+/// Twelve numbers for each, the farthest first: place and size, light and cover, the way it flies and a seed that is negative for a spark.
+pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
+    let (_, _, ahead) = axes(s.camera)
+    let sun = linear(s.sun.color).scale(s.sun.intensity * 0.2)
+    let light = linear(s.air.horizon).lerp(linear(s.air.zenith), 0.4).scale(s.air.ambient).add(sun)
+    let order: Vec<(f32, u64)> = [(-f.motes[i].at.dot(ahead), i) for i in 0..f.motes.len()]
+    order.sort_by(|a, b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) })
+    let out = Vec.with_capacity<f32>(order.len() * 12)
+    for (_, i) in order {
+        let m = f.motes[i]
+        let u = m.age / m.life
+        let fade = (u * 12.0).min(1.0) * (1.0 - u)
+        if m.spark { fade = 1.0 - u * u }
+        let c = m.from.lerp(m.to, u)
+        if m.lit { c = c.mul(light).scale(m.cover) }
+        put3(mut out, m.at, m.size)
+        put3(mut out, c.scale(fade), m.cover * fade)
+        put3(mut out, m.speed, if m.spark { -1.0 - m.seed } else { 1.0 + m.seed })
+    }
+    out
+}
