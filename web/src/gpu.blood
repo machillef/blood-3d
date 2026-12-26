@@ -46,7 +46,7 @@ pub struct Progs {
     polished: u32 = 0
     prism: u32 = 0
     coated: [u32; 4] = [0; 4]
-    sheet: [u32; 4] = [0; 4]
+    sheet: [u32; 8] = [0; 8]
     pub reflected: u32 = 0
     bottom: u32 = 0
     lattice: u32 = 0
@@ -505,16 +505,33 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         Gl.uniform_int("u_mirror", 9)
         Gl.uniform_int("u_bottom",12)
     }
-    // Compile opposite-hemisphere lighting on demand. A forest of
-    // cutouts should pay only for the lighting of the selected tier.
+    // Foliage often only needs base colour. Compile the mapped version
+    // instead if any visible sheet needs more, e.g. normal-mapped cloth.
     let sheet = progs.part
-    if fast && (for n in seen { if p.parts[n*b3d.PART_WORDS+51] > 0.0 { break true } } else { false }) {
-        let i = quality.to_u64()
-        if progs.sheet[i] == 0 {
-            let source = lighting()
-            progs.sheet[i] = Gl.program("sheet$i", PART_VS, PART_FS.replace("#include_light", "#define TIER $i\n#define SHEET\n$source"))
+    let thin = false
+    let plain = true
+    if fast {
+        for n in seen {
+            let po = n*b3d.PART_WORDS
+            if p.parts[po+51] <= 0.0 || p.parts[po+56] > 0.0 { continue }
+            thin = true
+            let o = n*b3d.DRAW_WORDS
+            let maps = p.draws[o+4] | p.draws[o+5] | p.draws[o+6] | p.draws[o+7]
+            // The plain variant reads the roughness directly, without the 0.04 floor.
+            if p.parts[po+19] < 0.04 || p.parts[po+20] != 0.0 || maps != 0 {
+                plain = false
+                break
+            }
         }
-        sheet = progs.sheet[i]
+    }
+    if thin {
+        let k = quality.to_u64() + if plain { 0 } else { 4 }
+        if progs.sheet[k] == 0 {
+            let mode = if plain { "#define PLAIN_SHEET\n" } else { "" }
+            let source = lighting()
+            progs.sheet[k] = Gl.program("sheet$quality", PART_VS, PART_FS.replace("#include_light", "#define TIER $quality\n#define SHEET\n$mode$source"))
+        }
+        sheet = progs.sheet[k]
         materials(sheet, g, v, tiles)
     }
     // On High, keep the box projection out of the program that covers

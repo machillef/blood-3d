@@ -166,17 +166,23 @@ vec4 mapped(vec3 face, vec3 sample_n, float scale, float rough) {
 void main() {
     vec4 base = v_paint * v_color * texture(u_albedo, v_uv);
 
+    bool outside = gl_FrontFacing == (u_extra.w > 0.0);
+    vec3 v = parallel_view ? -u_forward.xyz : normalize(u_eye.xyz - v_world);
+    vec3 flat_n = safe_unit(v_norm, outside ? v : -v);
+    vec3 n = flat_n;
+#ifdef PLAIN_SHEET
+    const float metal = 0.0, crease = 1.0, relief = 0.0;
+    float rough = u_glow.w;
+#else
     vec4 grit = texture(u_rough, v_uv);
     float crease = grit.r;
     if (u_maps.y != 0.0 && u_maps.z == 0.0) {
         crease = texture(u_ao_map, mod(u_scroll.z, 2.0) > 0.0 ? v_shade_uv : v_uv).r;
     }
-    bool outside = gl_FrontFacing == (u_extra.w > 0.0);
-    vec3 v = parallel_view ? -u_forward.xyz : normalize(u_eye.xyz - v_world);
-    vec3 flat_n = safe_unit(v_norm, outside ? v : -v);
-    vec3 n = flat_n;
     float rough = max(u_glow.w * grit.g, 0.04);
     float relief = u_maps.x;
+    float metal = u_extra.x * grit.b;
+#endif
     if (relief != 0.0) {
         vec4 layer = mapped(flat_n,texture(u_normal,v_uv).xyz,relief,rough);
         n = layer.xyz;
@@ -190,6 +196,7 @@ void main() {
 
     float edge = 1.0 - clamp(dot(v,flat_n),0.0,1.0);
     vec3 emissive = u_glow.rgb;
+#ifndef PLAIN_SHEET
     if (any(notEqual(emissive, vec3(0.0)))) {
         vec2 uv = u_scroll.z >= 2.0 ? v_shade_uv : v_uv;
         if (u_rim.w > 0.0) {
@@ -204,8 +211,9 @@ void main() {
             emissive *= 0.14 + 1.26*nv*nv;
         }
         emissive *= texture(u_glow_map, uv).rgb;
-        if (u_scroll.z >= 4.0) emissive *= base.rgb*(1.0-u_extra.x*grit.b);
+        if (u_scroll.z >= 4.0) emissive *= base.rgb*(1.0-metal);
     }
+#endif
 #ifdef PRISM
     // Use the triangle plane even with smooth or perturbed shading normals.
     vec3 face = safe_unit(cross(dFdx(v_world),dFdy(v_world)),flat_n);
@@ -213,7 +221,7 @@ void main() {
 #endif
     emissive += u_rim.rgb * (0.026 + edge*edge*edge);
     float ao = 1.0 + u_maps.y * (crease - 1.0);
-    vec3 lit = shade_pbr(v, v_world, n, flat_n, base.rgb, u_extra.x * grit.b, rough, ao, emissive, akind < 2.5);
+    vec3 lit = shade_pbr(v, v_world, n, flat_n, base.rgb, metal, rough, ao, emissive, akind < 2.5);
     float alpha = akind < 2.5 ? 1.0 : base.a;
     out_col = u_write * vec4(clamp(lit, vec3(0.0), vec3(40.0)), step(u_extra.y,base.a)*alpha);
 }

@@ -296,10 +296,17 @@ class Renderer(unittest.TestCase):
         for x, material in [(-2.4, {"translucency": 0}), (0, {}), (2.4, {"metallic": 1})]:
             self.nodes.append(dict(id=f"sail{len(self.nodes)}", shape=dict(kind="model", file="cloth.glb"),
                                    position=[x, 0, 0], material=material))
-        row = self.picture("800x480", "0,237,800,6", camera=dict(eye=[0, 1, 7], target=[0, 1, 0], fov=33),
-                           sun=dict(intensity=3, azimuth=180, elevation=18))[3]
+        scene = dict(camera=dict(eye=[0, 1, 7], target=[0, 1, 0], fov=33),
+                     sun=dict(intensity=3, azimuth=180, elevation=18))
+        row = self.picture("800x480", "0,237,800,6", **scene)[3]
         self.assertLess(max(row[122] + row[678]), 8)
         self.assertGreater(row[400][0], max(105, row[400][1] * 1.3))
+
+        # With the metal outside the view the same cloth takes the plain sheet path.
+        self.nodes[-1]["position"][0] = 30
+        cloth = self.picture("800x480", "398,237,4,6", **scene)[3][2]
+        for before, after in zip(row[400], cloth):
+            self.assertAlmostEqual(before, after, delta=1)
 
 
 if __name__ == "__main__":
