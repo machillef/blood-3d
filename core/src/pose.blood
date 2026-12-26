@@ -242,7 +242,22 @@ priv fn box_of(d: Draw, posed: Posed, lib: Library) -> math.Aabb {
 }
 priv fn vertex_box(d: Draw, p: Part, joints: [math.Transform], first: u64, end: u64) -> math.Aabb {
     let b = nothing()
-    for i in first..end { let at = spot(d,p,joints,i); b = math.Aabb.new(b.min.min(at),b.max.max(at)) }
+    // Adjacent vertices on a limb often share all four weights.
+    // Blend the transform once for each consecutive set.
+    let t = d.world
+    let (ids, weights) = (0u32,0u32)
+    for i in first..end {
+        if d.joints.is_some() {
+            let k = i*STRIDE
+            if p.verts[k+9] != ids || p.verts[k+10] != weights {
+                ids = p.verts[k+9]
+                weights = p.verts[k+10]
+                t = carrier(d,p,joints,i)
+            }
+        }
+        let at = t.transform_point3(p.point(i))
+        b = math.Aabb.new(b.min.min(at),b.max.max(at))
+    }
     b
 }
 
