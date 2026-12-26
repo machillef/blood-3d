@@ -43,14 +43,14 @@ priv const LATTICE: i32 = 29
 pub struct Progs {
     pub part: u32 = 0
     tier: [u32; 8] = [0; 8]
-    polished: u32 = 0
+    polished: [u32; 2] = [0; 2]
     prism: u32 = 0
     coated: [u32; 4] = [0; 4]
     sheet: [u32; 8] = [0; 8]
     pub reflected: u32 = 0
     bottom: u32 = 0
     lattice: u32 = 0
-    pub planar: u32 = 0
+    planar: [u32; 2] = [0; 2]
     pub clouds: u32 = 0
     pub haze: u32 = 0
     pub shadow: u32 = 0
@@ -451,12 +451,25 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
             if p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 && y < g[49] { plane = .Some(y); break }
         }
     }
+    let fast = view == 0 && (quality == 0 || (v.probe == 1.0 && (if quality == 3 { sun_size > 0.5 } else { sun_size > 0.0 })))
     let bottom = false
+    let planar = 0u32
     if plane is .Some(y) {
-        if progs.planar == 0 {
-            let source = lighting()
-            progs.planar = Gl.program("planar", PART_VS, PART_FS.replace("#include_light", "#define PLANAR\n$source"))
+        // Share a program across the plane. Any translucent or
+        // matte receiver needs the general, per-material probe test.
+        let glazed = fast && quality == 2
+        for n in seen {
+            let at = n*b3d.PART_WORDS
+            if p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 && p.parts[at+43] == y &&
+                (p.parts[at+51] > 0.0 || !polished(p,at)) { glazed = false; break }
         }
+        let k = if glazed { 1u64 } else { 0 }
+        if progs.planar[k] == 0 {
+            let mode = if glazed { "#define TIER 2\n#define POLISHED\n" } else { "" }
+            let source = lighting()
+            progs.planar[k] = Gl.program("planar", PART_VS, PART_FS.replace("#include_light", "$mode#define PLANAR\n$source"))
+        }
+        planar = progs.planar[k]
         mirror(mut progs, p, v, y)
         for n in seen {
             let at = n*b3d.PART_WORDS
@@ -510,19 +523,20 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         Gl.draw_arrays(TRIANGLES, 0, 6)
     }
 
-    let fast = view == 0 && (quality == 0 || (v.probe == 1.0 && (if quality == 3 { sun_size > 0.5 } else { sun_size > 0.0 })))
     // On a perspective view with only bulbs the compiler can remove
     // cone projection and the per-ray origin of parallel fog. Check
     // the active list each frame, including unshadowed spotlights.
     let warm = requested == 4 && pace.overrun()
+    let bulbs = false
     let solid = progs.part
     if fast {
         let spot = for i in 0..p.lamps.to_u64() { if g[b3d.CONES+4*i+3] <= 0.0 { break true } } else { false }
-        let key = quality.to_u64() + if g[99] > 0.0 && !spot { 0 } else { 4 }
+        bulbs = g[99] > 0.0 && !spot
+        let key = quality.to_u64() + if bulbs { 0 } else { 4 }
         solid = variant(mut progs.tier,.Solid,key,mut warm)
     }
     if plane.is_some() {
-        materials(progs.planar, g, v, tiles)
+        materials(planar, g, v, tiles)
         shower(g,quality)
         Gl.uniform_int("u_mirror", 9)
         Gl.uniform_int("u_bottom",12)
@@ -555,11 +569,13 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     // most of the ground. Ultra uses the local probe for all materials.
     let finish = solid
     if quality == 2 && fast && v.room.is_some() {
-        if progs.polished == 0 {
+        let k = if bulbs { 1u64 } else { 0 }
+        if progs.polished[k] == 0 {
+            let mode = if bulbs { "#define BULB_VIEW\n" } else { "" }
             let source = lighting()
-            progs.polished = Gl.program("polished", PART_VS, PART_FS.replace("#include_light", "#define TIER 2\n#define POLISHED\n$source"))
+            progs.polished[k] = Gl.program("polished", PART_VS, PART_FS.replace("#include_light", "#define TIER 2\n$mode#define POLISHED\n$source"))
         }
-        finish = progs.polished
+        finish = progs.polished[k]
         materials(finish, g, v, tiles)
     }
     if p.parts.len() > p.bounds.len()*b3d.PART_WORDS {
@@ -607,7 +623,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
             masked = holes
             if holes { Gl.enable(BLEND) } else { Gl.disable(BLEND) }
         }
-        let next = if p.parts[po+22] < 0.0 { progs.prism } else if water { progs.planar }
+        let next = if p.parts[po+22] < 0.0 { progs.prism } else if water { planar }
             else { surface_program(p,po,solid,sheet,finish,coated) }
         if next != active { Gl.use_program(next); active = next }
         if water {
