@@ -220,18 +220,22 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, needs_transmiss
     let glow: [f32; 3] = [0.0; 3]
     reals(v, "emissiveFactor", what, mut glow)?
     let strength: f32 = 1.0
+    let has_transmission = false
     if v.get("extensions") is .Some(all) {
         if all.get("KHR_materials_emissive_strength") is .Some(e) { strength = real(e, "emissiveStrength", what, 1.0)? }
         if all.get("KHR_materials_diffuse_transmission") is .Some(e) {
+            has_transmission = true
             if e.get("diffuseTransmissionTexture").is_some() || e.get("diffuseTransmissionColorTexture").is_some() {
                 if needs_transmission { fail broken("$what requires diffuse transmission textures, which are not supported") }
                 note(mut m.warnings, "$what uses textures for diffuse transmission, so it is drawn without transmission")
             } else {
                 let c: [f32; 3] = [1.0; 3]
-                reals(e, "diffuseTransmissionColorFactor", what, mut c)?
+                let painted = reals(e, "diffuseTransmissionColorFactor", what, mut c)?
                 for k in 0..3 { c[k] = c[k].max(0.0).min(1.0) }
-                out.transmission_color = .Some(math.Vec3.new(c[0],c[1],c[2]))
                 out.translucency = real(e, "diffuseTransmissionFactor", what, 0.0)?.max(0.0).min(1.0)
+                if painted || out.translucency > 0.0 {
+                    out.transmission_color = .Some(math.Vec3.new(c[0],c[1],c[2]))
+                }
             }
         }
     }
@@ -253,7 +257,9 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, needs_transmiss
         out.shade = real(t, "strength", what, 1.0)?.max(0.0).min(1.0)
     }
     if v.get("extras") is .Some(extras) && extras.is_object() {
-        if out.transmission_color.is_none() {
+        // A declared glTF extension wins even when its factor is zero
+        // or its optional texture is unavailable.
+        if !has_transmission {
             out.translucency = real(extras, "blood_translucency", what, 0.0)?.max(0.0).min(1.0)
         }
         out.glow_depth = real(extras, "blood_glow_depth", what, 0.0)?.max(0.0).min(1.0)
