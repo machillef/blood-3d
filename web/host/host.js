@@ -492,7 +492,7 @@ const calls = {
     el.lines = lines;
     const rows = lines.split("\n").filter(Boolean);
     rows.forEach((row, i) => {
-      const [key, label, price, note, icon, last] = row.split("\t"), tag = +key ? "BUTTON" : "SPAN";
+      const [key, label, price, note, icon, ready, color = ""] = row.split("\t"), tag = +key ? "BUTTON" : "SPAN";
       let item = el.children[i];
       if (item?.tagName !== tag) {
         const fresh = document.createElement(tag);
@@ -507,7 +507,8 @@ const calls = {
       name.textContent = label;
       cost.textContent = price;
       tip.textContent = note;
-      if (!+key) { item.style.color = last; return; }
+      item.style.color = color;
+      if (!+key) return;
       if (+key >= 33 && +key <= 126) {
         item.dataset.shortcut = String.fromCharCode(+key).toUpperCase();
         item.setAttribute("aria-keyshortcuts", item.dataset.shortcut);
@@ -515,7 +516,7 @@ const calls = {
         delete item.dataset.shortcut;
         item.removeAttribute("aria-keyshortcuts");
       }
-      item.disabled = last !== "1";
+      item.disabled = ready !== "1";
       item.dataset.key = key;
       item.setAttribute("aria-label", [label, price, note].filter(Boolean).join(", "));
     });

@@ -100,6 +100,7 @@ result = {"built": True}
 
 The original vector illustrations in `icons.svg` form a strip of 128 px
 squares. Keep the first nine in the order defined in the game tables.
-The last is the compass rose on the title screen. With librsvg installed,
+The tenth is the compass rose on the title screen. The remaining nine
+are scout portraits in the order of `BREEDS`. With librsvg installed,
 run `rsvg-convert games/arcane/art/icons.svg -o games/arcane/icons.png`
 from the repository root. No network or font downloads are needed.

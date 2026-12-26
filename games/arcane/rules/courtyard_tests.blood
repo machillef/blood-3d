@@ -535,3 +535,66 @@ test "a hatchling's release arc leaves frost splash and storm targeting on the r
         assert g.beams[0].target == 1 && g.beams[1].target == 2
     }
 }
+
+test "scouting a later wave keeps the battle and selection intact" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g, 'n')
+        press(mut s, mut g, 'n')
+        for _ in 0..80u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        press(mut s, mut g, b3d.RIGHT)
+        let (travel, gold, saved) = (g.enemies[0].gone, g.gold, s.progress.clone())
+        press(mut s, mut g, 'i')
+        assert s.hud.menu_style == "scout" && s.hud.guide.len() == 1
+        let (seed, left, spent) = (g.dice, g.left.clone(), g.time)
+        press(mut s, mut g, 'a')
+        assert s.hud.guide.len() == 1
+        press(mut s, mut g, 'd')
+        press(mut s, mut g, b3d.RIGHT)
+        assert s.hud.guide.len() == 3
+        for _ in 0..16u64 { press(mut s, mut g, 'd') }
+        assert s.hud.menu_title == "Wave 10" && !s.hud.menu[2].ready
+        for _ in 0..60u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        assert g.enemies[0].gone == travel && g.gold == gold && g.time == spent
+        assert g.left == left && g.dice == seed && s.progress == saved && g.wave == 1
+        press(mut s, mut g, 27)
+        assert g.phase == .Play && g.enemies[0].gone > travel && g.chosen == .Some(0)
+    }
+}
+
+test "scout reports match the gates and health of every spawn order" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        for chapter in 0..CHAPTERS { for hard in [false, true] { for index in 0..WAVES.len() {
+            g.chapter = chapter
+            g.veteran = hard
+            g.enter(mut s, .Play)
+            g.wave = index
+            press(mut s, mut g, 'i')
+            g.phase = .Play
+            g.call_wave(mut s)
+            // Skip only the gaps. Keep the real spawn and road selection.
+            while g.left != "" { g.gap = 0.0; g.step(mut s) }
+            let total: u64 = 0
+            for line in s.hud.guide {
+                let (upper, lower) = (0u64, 0u64)
+                for e in g.enemies {
+                    if 11 + e.breed != line.icon { continue }
+                    if e.road == 0 { upper += 1 } else { lower += 1 }
+                    assert line.value == "${e.full.ceil().to_u64()} HP"
+                }
+                let k = (line.icon-11).to_u64()
+                assert upper+lower > 0
+                if chapter == 2 {
+                    assert line.label == "${BREEDS[k].name}   ·   ${upper} upper, ${lower} lower"
+                } else if !boss(k.to_u8()) {
+                    assert line.label == "${upper} × ${BREEDS[k].name}" && lower == 0
+                }
+                total += upper+lower
+            }
+            assert total == g.enemies.len() && total > 0
+        } } }
+    }
+}

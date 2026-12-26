@@ -7,7 +7,8 @@ const SURGE_COST: i32 = 90
 const SURGE_TICKS: u32 = 480
 const DEGREES: f32 = 57.29578
 
-@derive(Copy, Eq) enum Phase { Title, Campaign, Play, Pause, Boon, Won, Lost }
+@derive(Copy, Eq) enum Phase { Title, Campaign, Play, Pause, Scout, Boon, Won, Lost }
+fn Phase.stopped(p: Phase) -> bool { p == .Pause || p == .Scout }
 
 @derive(Copy) struct Tower {
     kind: u8 = 0
@@ -95,6 +96,7 @@ pub struct Courtyard {
     /// Restored checkpoints wait for an explicit start, with at most one call bonus.
     prepared: Option<i32> = .None
     phase: Phase = Phase.Title
+    scout: u64 = 0
     gold: i32 = 170
     lives: i32 = 20
     score: i32 = 0
@@ -177,13 +179,13 @@ pub impl b3d.Game for Courtyard {
     }
 
     fn tick(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
-        if g.phase != .Pause {
+        if !g.phase.stopped() {
             g.clock += DT
             g.arrival = (g.arrival - DT * 1.25).max(0.0)
             let _ = g.roll()
         }
         g.controls(mut s, i)
-        if g.phase == .Pause {
+        if g.phase.stopped() {
             // Resize and accept controls without ageing marks or emitting
             // another copy of the torches, projectiles and shield.
             g.look(mut s, i.aspect)
@@ -215,8 +217,8 @@ pub impl b3d.Game for Courtyard {
                 break (BREEDS[e.breed.to_u64()].name.clone(), e.hp.ceil().to_u64(), state)
             }
         } else { ("", 0u64, "") }
-        b3d.obj()
-            .put("phase", b3d.text(match g.phase { .Title => "title", .Campaign => "campaign", .Play => "play", .Pause => "pause", .Boon => "boon", .Won => "won", .Lost => "lost" }))
+        let state = b3d.obj()
+            .put("phase", b3d.text(match g.phase { .Title => "title", .Campaign => "campaign", .Play => "play", .Pause => "pause", .Scout => "scout", .Boon => "boon", .Won => "won", .Lost => "lost" }))
             .put("gold", b3d.count(g.gold.to_u64()))
             .put("lives", b3d.count(g.lives.to_u64()))
             .put("wave", b3d.count(g.wave))
@@ -238,7 +240,8 @@ pub impl b3d.Game for Courtyard {
             .put("checkpoint", b3d.count(if g.book.camp is .Some(c) { c.cleared+1 } else { 0 }))
             .put("fighting", b3d.flag(g.fighting))
             .put("seconds", b3d.count(g.time.to_u64()))
-            .done()
+        if g.phase == .Scout { return state.put("scout_wave", b3d.count(g.scout+1)).done() }
+        state.done()
     }
 }
 
@@ -311,6 +314,12 @@ fn Courtyard.bonus(g: Courtyard) -> i32 { if g.prepared is .Some(early) { early 
 
 priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
     if g.phase != .Play && g.phase != .Boon { g.navigate(mut s, i); return }
+    if g.phase == .Play && i.hit('i') {
+        g.scout = if g.fighting { g.wave - 1 } else { g.wave }
+        g.phase = .Scout
+        s.sound("click", 1.0, 0.0)
+        return
+    }
     if g.phase == .Play && (i.hit('p') || i.hit(27) && !g.aiming && g.chosen.is_none()) {
         g.phase = .Pause
         g.aiming = false

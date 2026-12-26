@@ -58,3 +58,20 @@ Add `--states` to skip screenshots. A match checks the game state, pose and
 16:9 camera. Inspect the images separately. An animation can change the pose
 without changing who gets hit. Keep splash centres and chain distances on
 the road even when a target leaps.
+
+## Scouting
+
+Run `tools/build.sh test courtyard -k 'scout'` to compare the report with
+the spawn loop on ten waves in each chapter and difficulty. The test skips
+the gaps between spawns. It checks health before damage and counts only the
+scheduled march. Combat can add hatchlings and reinforcements later.
+
+```sh
+node tools/web-frame.mjs dist/arcane.html build/scout --native build/arcane \
+    --keys '1 n, 52, 1 i, 1, 1 d, 1, 1 d, 8, 1 i, 1' --at 54,58,66,68
+```
+
+The third wave should list six bloodwings while the battle is still on
+wave zero. The game reports `phase: "scout"` and `scout_wave: 3` until you
+return to the board. The next and previous controls stay in place as the
+number of rows changes.

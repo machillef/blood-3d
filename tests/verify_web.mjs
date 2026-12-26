@@ -517,6 +517,27 @@ try {
     await press("p");
     const restart = await press("r");
     assert.deepEqual([restart.towers, restart.gold], [0, 170]);
+
+    // The wave counter is also an action. Inspect a flying pack, then
+    // return to the same build window without starting a wave.
+    const waves = page.locator("#hud-stats button");
+    assert.equal(await waves.getAttribute("aria-keyshortcuts"), "I");
+    assert.ok(await waves.locator("small").isVisible());
+    await waves.hover();
+    await step(60);
+    assert.equal(await page.locator("#hud-hint:not(.hidden),#hud-banner:not(.hidden)").count(), 1);
+    assert.equal((await press("i")).phase, "scout");
+    assert.equal(await page.locator("#menu-guide b").textContent(), "86 HP");
+    const arrow = page.locator('#menu-items button[data-key="100"]');
+    const x = await arrow.boundingBox();
+    await press("d");
+    const y = await arrow.boundingBox();
+    assert.ok(Math.abs(x.x-y.x) < 1 && Math.abs(x.y-y.y) < 1);
+    assert.equal((await press("d")).scout_wave, 3);
+    const air = page.locator("#menu-guide .item").filter({ hasText: "6 × bloodwing" });
+    assert.ok((await air.locator("small").textContent()).includes("Pyro"));
+    const back = await press("i");
+    assert.deepEqual([back.phase, back.wave, back.gold], ["play", 0, 170]);
     await page.evaluate(() => localStorage.setItem("blood-3d.test", "{"));
     await page.reload();
     assert.equal((await again()).towers, 0);
