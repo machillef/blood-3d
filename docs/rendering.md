@@ -201,6 +201,10 @@ and the `mirror_y` plane model their own interface and ignore clearcoat.
 
 WebGL compiles the two-layer shader on first use. Planar reflections
 and clearcoat use different programs so their textures can share units.
+On High the coat sees its local reflection box. The pigment underneath
+uses the regular roughness and metal thresholds for that box. Ultra
+evaluates local reflections for both layers. Coated transmitting
+sheets and diagnostic views keep the full shader.
 Uncoated draws keep their original programs and texture fetches.
 
 ## Solid crystals

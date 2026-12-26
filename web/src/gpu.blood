@@ -45,7 +45,7 @@ pub struct Progs {
     pub tier: [u32; 4] = [0; 4]
     polished: u32 = 0
     prism: u32 = 0
-    coated: u32 = 0
+    coated: [u32; 4] = [0; 4]
     sheet: [u32; 4] = [0; 4]
     pub reflected: u32 = 0
     bottom: u32 = 0
@@ -512,12 +512,25 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         }
         materials(progs.prism, g, v, tiles)
     }
-    if (for n in seen { if p.parts[n*b3d.PART_WORDS+56] > 0.0 { break true } } else { false }) {
-        if progs.coated == 0 {
+    // Share the general coating program with Ultra and diagnostics.
+    // For the other tiers a specialised draw drops unused probe, shadow
+    // and transmission paths. A coated sheet still needs transmission.
+    let coated: u32 = 0
+    let coat_level = if fast { quality.to_u64() } else { 3 }
+    let coating = false
+    for n in seen {
+        if p.parts[n*b3d.PART_WORDS+56] <= 0.0 { continue }
+        coating = true
+        if p.parts[n*b3d.PART_WORDS+51] > 0.0 { coat_level = 3; break }
+    }
+    if coating {
+        if progs.coated[coat_level] == 0 {
             let source = lighting()
-            progs.coated = Gl.program("coated", PART_VS, PART_FS.replace("#include_light", "#define COAT\n$source"))
+            let mode = if coat_level == 3 { "" } else { "#define TIER $coat_level\n" }
+            progs.coated[coat_level] = Gl.program("coated", PART_VS, PART_FS.replace("#include_light", "#define COAT\n$mode$source"))
         }
-        materials(progs.coated,g,v,tiles)
+        coated = progs.coated[coat_level]
+        materials(coated,g,v,tiles)
         Gl.uniform_int("u_coat_map",9)
         Gl.uniform_int("u_coat_rough",12)
         Gl.uniform_int("u_coat_normal",15)
@@ -542,7 +555,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
             if holes { Gl.enable(BLEND) } else { Gl.disable(BLEND) }
         }
         let next = if p.parts[po+22] < 0.0 { progs.prism } else if water { progs.planar }
-            else { surface_program(p,po,solid,sheet,finish,progs.coated) }
+            else { surface_program(p,po,solid,sheet,finish,coated) }
         if next != active { Gl.use_program(next); active = next }
         if water {
             // A coating and a water interface never share one surface.
@@ -591,7 +604,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         active = progs.sky
         for n in trans {
             let po = n*b3d.PART_WORDS
-            let next = surface_program(p,po,solid,sheet,finish,progs.coated)
+            let next = surface_program(p,po,solid,sheet,finish,coated)
             if next != active { Gl.use_program(next); active = next }
             if !fast || next != solid { u4("u_thin", p.parts, po+48) }
             draw_part(p, [n])
@@ -955,7 +968,7 @@ priv fn surface_program(p: b3d.Packed, i: u64, solid: u32, sheet: u32, finish: u
 }
 
 priv fn polished(p: b3d.Packed, i: u64) -> bool {
-    p.parts[i+27] > 0.18 || p.parts[i+26] < 0.34 || p.parts[i+56] > 0.0
+    p.parts[i+27] > 0.18 || p.parts[i+26] < 0.34
 }
 
 /// Repeated surfaces can use a single draw without reordering any faces.
