@@ -5,7 +5,7 @@ namespace courtyard
 const DT: f32 = 1.0 / 60.0
 const DEGREES: f32 = 57.29578
 
-@derive(Copy, Eq) enum Phase { Title, Play, Pause, Boon, Won, Lost }
+@derive(Copy, Eq) enum Phase { Title, Campaign, Play, Pause, Boon, Won, Lost }
 
 @derive(Copy) struct Tower {
     kind: u8 = 0
@@ -54,9 +54,8 @@ pub struct Courtyard {
     used: Vec<u64> = []
     spell_light: u64 = 0
     sanctum_light: u64 = 0
-    road: b3d.Route
-    /// Indices of the shared foundations and the build positions in this court.
-    pads: [u64; 8] = [0; 8]
+    fields: Vec<Field> = []
+    /// The build positions of the active court.
     sites: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
 
     book: Journal = Journal {}
@@ -117,13 +116,12 @@ pub struct Courtyard {
 
 pub impl b3d.Game for Courtyard {
     fn start(mut s: b3d.Stage) -> Courtyard fails { b3d.Fault } {
-        let g = Courtyard { book: Journal.read(s.progress), road: s.route("road")?, spell_light: s.lamp("spell-light")?, sanctum_light: s.lamp("sanctum-light")? }
+        let g = Courtyard { book: Journal.read(s.progress), spell_light: s.lamp("spell-light")?, sanctum_light: s.lamp("sanctum-light")? }
         for name in LOOKS { g.copies.push([s.node(name)?]); g.used.push(0) }
-        for p in 0..g.sites.len() {
-            g.pads[p] = s.node("pad-$p")?
-            g.sites[p] = s.scene.nodes[g.pads[p]].position
-        }
-        g.towers = Vec.filled(g.sites.len(), Tower {})
+        g.fields.push(Field.read(s, "arena", "road", "")?)
+        g.fields.push(Field.read(s, "harbor", "harbor-road0", "harbor-")?)
+        if g.book.camp is .Some(c) { g.chapter = c.chapter; g.veteran = c.veteran }
+        g.enter(mut s, .Title)
         g.look(mut s, 1.7777778)
         g.show(mut s)
         g
@@ -136,7 +134,7 @@ pub impl b3d.Game for Courtyard {
         g.controls(mut s, i)
         if g.phase == .Play { for _ in 0..(if g.fast { 2u64 } else { 1u64 }) { if g.phase == .Play { g.step(mut s) } } }
         else if g.phase != .Pause { g.fade() }
-        embers(mut s)
+        if g.chapter == 0 { embers(mut s) }
         g.look(mut s, i.aspect)
         g.show(mut s)
     }
@@ -145,7 +143,7 @@ pub impl b3d.Game for Courtyard {
         let built: u64 = 0
         for t in g.towers { if t.kind > 0 { built += 1 } }
         b3d.obj()
-            .put("phase", b3d.text(match g.phase { .Title => "title", .Play => "play", .Pause => "pause", .Boon => "boon", .Won => "won", .Lost => "lost" }))
+            .put("phase", b3d.text(match g.phase { .Title => "title", .Campaign => "campaign", .Play => "play", .Pause => "pause", .Boon => "boon", .Won => "won", .Lost => "lost" }))
             .put("gold", b3d.count(g.gold.to_u64()))
             .put("lives", b3d.count(g.lives.to_u64()))
             .put("wave", b3d.count(g.wave))
@@ -157,6 +155,7 @@ pub impl b3d.Game for Courtyard {
             .put("chapter", b3d.count(g.chapter+1))
             .put("veteran", b3d.flag(g.veteran))
             .put("stars", b3d.count(g.stars.to_u64()))
+            .put("unlocked", b3d.count(g.book.unlocked()))
             .put("best", b3d.count(g.book.results[g.record()].score.to_u64()))
             .put("checkpoint", b3d.count(if g.book.camp is .Some(c) { c.cleared+1 } else { 0 }))
             .put("fighting", b3d.flag(g.fighting))
@@ -178,11 +177,12 @@ fn up(y: f32) -> math.Vec3 { math.Vec3.new(0.0, y, 0.0) }
 
 /// The point on the road after so many metres, and the way it heads.
 fn Courtyard.along(g: Courtyard, gone: f32, lane: f32) -> (math.Vec3, f32) {
-    let (at, _) = g.road.sample(gone)
-    let (near, _) = g.road.sample(gone - 0.34)
-    let (far, _) = g.road.sample(gone + 0.34)
+    let road = g.fields[g.chapter].road
+    let (at, _) = road.sample(gone)
+    let (near, _) = road.sample(gone - 0.34)
+    let (far, _) = road.sample(gone + 0.34)
     let d = far.sub(near).normalize_or_zero()
-    let offset = lane * (gone.min(g.road.length-gone) * 0.8).max(0.0).min(1.0)
+    let offset = lane * (gone.min(road.length-gone) * 0.8).max(0.0).min(1.0)
     (at.add(math.Vec3.new(-d.z*offset, 0.0, d.x*offset)), std.f32.atan2(d.x, d.z) * DEGREES)
 }
 
@@ -214,11 +214,7 @@ fn Courtyard.bonus(g: Courtyard) -> i32 { if g.prepared is .Some(early) { early 
 // ---- What the player does ----
 
 priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
-    if g.phase == .Pause {
-        if i.hit('p') || i.hit(27) { g.phase = .Play }
-        if i.hit('r') { g.begin(mut s, false) }
-        return
-    }
+    if g.phase != .Play && g.phase != .Boon { g.navigate(mut s, i); return }
     if g.phase == .Play && (i.hit('p') || i.hit(27) && !g.aiming && g.chosen.is_none()) {
         g.phase = .Pause
         g.aiming = false
@@ -232,11 +228,6 @@ priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
     if i.ground(s.scene.camera, 0.0) is .Some(p) { g.aim = math.Vec3.new(p.x.max(-11.0).min(11.0), 0.0, p.z.max(-6.0).min(6.0)) }
     g.hover = g.under(s, i)
 
-    if g.phase == .Title || g.phase == .Won || g.phase == .Lost {
-        if i.hit('n') || i.hit(13) { g.begin(mut s, true) }
-        else if i.hit('r') { g.begin(mut s, false) }
-        return
-    }
     if g.phase == .Boon {
         for k in 0..g.offer.len() { if i.hit('1' + k.to_u8()) { g.take(mut s, g.offer[k]); return } }
         return
@@ -287,22 +278,6 @@ priv fn Courtyard.under(g: Courtyard, s: b3d.Stage, i: b3d.Input) -> Option<u64>
         }
     }
     best
-}
-
-fn Courtyard.begin(mut g: Courtyard, mut s: b3d.Stage, resume: bool) {
-    if resume && g.book.camp is .Some(c) { g.chapter = c.chapter; g.veteran = c.veteran }
-    s.fx.clear()
-    g = Courtyard {
-        chapter: g.chapter, veteran: g.veteran, book: g.book.clone(), lives: if g.veteran { 12 } else { 20 }
-        draft: (g.dice & 0xffffffff).to_u32() | 1
-        copies: g.copies.clone(), used: g.used.clone(), road: g.road.clone(), pads: g.pads, sites: g.sites
-        spell_light: g.spell_light, sanctum_light: g.sanctum_light
-        arrival: if g.phase == .Title { 1.0 } else { 0.0 }
-        dice: g.dice, clock: g.clock, flat: g.flat, zoom: g.zoom, sway: g.sway, fast: g.fast
-        towers: Vec.filled(g.sites.len(), Tower {}), phase: .Play
-    }
-    if resume && g.book.camp is .Some(c) { g.resume(c.clone()) } else { g.remember(mut s, 0) }
-    s.sound("clear", 1.0, 0.0)
 }
 
 fn Courtyard.build(mut g: Courtyard, mut s: b3d.Stage, p: u64, kind: u8) -> bool {

@@ -5,6 +5,7 @@ from pathlib import Path
 from courts import courtyard
 from creatures import bastion, hound, skitter, wing
 from grove import garden
+from harbor import harbor
 from relics import pad, portal, sanctum
 from salvo import cinder, dart
 from towers import POWER, tower
@@ -12,6 +13,7 @@ from towers import POWER, tower
 # Keep the original filenames for scenes that already reference these assets.
 STATIC = {
     "arena": courtyard,
+    "harbor": harbor,
     "decor": garden,
     "pad": pad,
     "portal": portal,

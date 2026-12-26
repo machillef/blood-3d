@@ -2,7 +2,12 @@
 /// and the native script runner carry the same versioned JSON.
 namespace courtyard
 
-const CHAPTERS: u64 = 1
+const CHAPTERS: u64 = 2
+const COURTS: [str; 2] = ["Sun Court", "Tidewatch"]
+const TACTICS: [str; 2] = [
+    "Build on the sun marks and guard the crystal for ten waves."
+    "Hold the bends. The tide brings fast packs and bloodwings."
+]
 const RECORDS: u64 = CHAPTERS*2
 
 @derive(Copy, std.Json)
@@ -96,4 +101,93 @@ fn Courtyard.victory(mut g: Courtyard, mut s: b3d.Stage) {
     g.book.results[k].score = std.num.max(g.book.results[k].score, g.score)
     g.book.camp = .None
     s.checkpoint(std.json.encode<Journal>(g.book))
+}
+
+fn Courtyard.enter(mut g: Courtyard, mut s: b3d.Stage, phase: Phase) {
+    s.fx.clear()
+    g = Courtyard {
+        chapter: g.chapter, veteran: g.veteran, book: g.book.clone(), lives: if g.veteran { 12 } else { 20 }
+        draft: (g.dice & 0xffffffff).to_u32() | 1
+        copies: g.copies.clone(), used: g.used.clone(), fields: g.fields.clone()
+        spell_light: g.spell_light, sanctum_light: g.sanctum_light
+        arrival: if phase == .Play && g.phase == .Title { 1.0 } else { 0.0 }
+        dice: g.dice, clock: g.clock, flat: g.flat, zoom: g.zoom, sway: g.sway, fast: g.fast
+        towers: Vec.filled(g.sites.len(), Tower {}), phase
+    }
+    g.site(mut s)
+}
+
+fn Courtyard.begin(mut g: Courtyard, mut s: b3d.Stage, resume: bool) {
+    if resume && g.book.camp is .Some(c) { g.chapter = c.chapter; g.veteran = c.veteran }
+    g.enter(mut s, .Play)
+    if resume && g.book.camp is .Some(c) { g.resume(c.clone()) } else { g.remember(mut s, 0) }
+    s.sound("clear", 1.0, 0.0)
+}
+
+struct Field {
+    root: u64, road: b3d.Route, pads: [u64; 8] = [0; 8]
+    sun: b3d.Sun, air: b3d.Air
+}
+
+fn Field.read(s: b3d.Stage, id: str, road: str, prefix: str) -> Field fails { b3d.Fault } {
+    let f = Field { root: s.node(id)?, road: s.route(road)?, sun: s.scene.sun, air: s.scene.air }
+    for p in 0..f.pads.len() { f.pads[p] = s.node("${prefix}pad-$p")? }
+    if id == "harbor" {
+        f.sun = b3d.Sun { azimuth: 213.0, elevation: 36.0, intensity: 3.94, color: 0xbce5ff, ..f.sun }
+        f.air = b3d.Air {
+            zenith: 0x6195d0, horizon: 0x7999b5, ground: 0x486277, ambient: 0.74, exposure: 1.21
+            fog: math.Vec2.new(30.0,49.0), contrast: 1.09, saturation: 0.96, warmth: 0.07, ..f.air
+        }
+    }
+    f
+}
+
+priv fn Courtyard.site(mut g: Courtyard, mut s: b3d.Stage) {
+    for k in 0..g.fields.len() { s.scene.nodes[g.fields[k].root].hidden = k != g.chapter }
+    let f = g.fields[g.chapter]
+    s.scene.sun = f.sun
+    s.scene.air = f.air
+    for p in 0..g.sites.len() { g.sites[p] = s.scene.nodes[f.pads[p]].position }
+}
+
+fn Journal.unlocked(j: Journal) -> u64 {
+    for k in 0..CHAPTERS-1 {
+        if j.results[2*k].stars == 0 && j.results[2*k+1].stars == 0 { return k+1 }
+    }
+    CHAPTERS
+}
+
+fn Courtyard.navigate(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
+    let go = i.hit('n') || i.hit(13)
+    if g.phase == .Pause {
+        if i.hit('p') || i.hit(27) { g.phase = .Play }
+        else if i.hit('r') { g.begin(mut s, false) }
+        else if i.hit('m') { g.enter(mut s, .Title) }
+        return
+    }
+    if g.phase == .Campaign {
+        if i.hit(27) || i.hit('b') {
+            if g.book.camp is .Some(c) { g.chapter = c.chapter; g.veteran = c.veteran }
+            else { g.chapter = 0; g.veteran = false }
+            g.enter(mut s, .Title)
+        } else if i.hit('h') {
+            g.veteran = !g.veteran
+            s.sound("click", 1.0, 0.0)
+        } else if i.hit('a') || i.hit('d') || i.hit(b3d.LEFT) || i.hit(b3d.RIGHT) {
+            let back = i.hit('a') || i.hit(b3d.LEFT)
+            g.chapter = (g.chapter + (if back { CHAPTERS-1 } else { 1 })) % CHAPTERS
+            s.fx.clear()
+            g.site(mut s)
+            s.sound("click", 1.0, 0.0)
+        } else if go {
+            if g.chapter < g.book.unlocked() { g.begin(mut s, false) }
+            else { s.sound("refuse", 1.0, 0.0) }
+        }
+        return
+    }
+    if i.hit('m') { g.enter(mut s, .Campaign) }
+    else if go {
+        if g.phase == .Won && g.chapter+1 < CHAPTERS { g.chapter += 1 }
+        g.begin(mut s, true)
+    } else if i.hit('r') && g.phase != .Title { g.begin(mut s, false) }
 }

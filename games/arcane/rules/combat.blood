@@ -2,7 +2,7 @@
 namespace courtyard
 
 fn Courtyard.call_wave(mut g: Courtyard, mut s: b3d.Stage) {
-    let (who, _) = WAVES[g.wave]
+    let (who, _) = g.order(g.wave)
     // The call bonus, if any, is already in the purse.
     g.remember(mut s, 0)
     g.prepared = .None
@@ -15,7 +15,7 @@ fn Courtyard.call_wave(mut g: Courtyard, mut s: b3d.Stage) {
 
 priv fn Courtyard.enemy(mut g: Courtyard, breed: u8, gone: f32) -> Enemy {
     let late = g.wave.to_f32() - 1.0
-    let hp = BREEDS[breed.to_u64()].hp * (if g.veteran { 1.18 } else { 1.0 }) * (1.3 + late * 0.60 + late * late * 0.08)
+    let hp = BREEDS[breed.to_u64()].hp * (if g.chapter == 1 { 1.24 } else { 1.0 }) * (if g.veteran { 1.18 } else { 1.0 }) * (1.3 + late * 0.60 + late * late * 0.08)
     let side: f32 = if g.next_id % 2 == 0 { -1.0 } else { 1.0 }
     let lane: f32 = side * (if breed == KING || breed == SIEGE { 0.0 } else if breed == BROOD { 0.11 } else { 0.308 })
     let (at, yaw) = g.along(gone,lane)
@@ -36,7 +36,7 @@ fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
         if g.gap <= 0.0 {
             let c = g.left.byte(0)
             g.left = g.left[1..].clone()
-            let (_, gap) = WAVES[g.wave - 1]
+            let (_, gap) = g.order(g.wave - 1)
             // The wide ones need room, or they become one heap.
             g.gap = if c == '.' { 2.0 } else if c == 'B' || c == 'o' { gap.max(1.4) } else { gap }
             for k in 0..LETTERS.len() { if LETTERS.byte(k) == c {
@@ -84,7 +84,7 @@ fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
 }
 
 priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
-    let end = g.road.length
+    let end = g.fields[g.chapter].road.length
     for i in 0..g.enemies.len() {
         let e = g.enemies[i]
         let b = BREEDS[e.breed.to_u64()]
@@ -92,7 +92,7 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
         if e.chill == 0.0 { e.slow = 0.0 }
         e.flash = (e.flash - DT * 5.0).max(0.0)
         // The king shrugs off most of the cold.
-        let pace = 1.0 - (if e.breed == KING { e.slow * 0.35 } else { e.slow })
+        let pace = g.pace(e)
         e.gone += b.speed * pace * DT
         e.age += DT * pace
         let (at, yaw) = g.along(e.gone,e.lane)
@@ -166,7 +166,7 @@ priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
                 if gap < w.range + 0.71 && incoming.is_none() { incoming = .Some(e) }
                 continue
             }
-            let worth = t.worth(e, g.road.length)
+            let worth = t.worth(e, g.fields[g.chapter].road.length)
             if worth > most { best = .Some(e); most = worth }
         }
         let mark = if best.is_some() { best } else { incoming }
@@ -196,7 +196,7 @@ priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
                 // Measure travel from the weapon's mount. Barrel pose is cosmetic.
                 let mount = g.sites[p].add(up(1.75 + 0.15 * t.level.to_f32()))
                 let time = (to.sub(mount).length() / (if w.pierce { 21.0 } else { speed })).max(0.14).min(0.95)
-                let (ahead, _) = g.along(e.gone + BREEDS[e.breed.to_u64()].speed * (1.0 - e.slow) * time, e.lane)
+                let (ahead, _) = g.along(e.gone + BREEDS[e.breed.to_u64()].speed * g.pace(e) * time, e.lane)
                 g.shots.push(Shot { kind: t.kind, pad: p, target: e.id, from, to: if t.kind == PYRO { ahead.add(up(0.3)) } else { to }, time, arc, at: from, p: w })
                 let tone = (s.scene.tick % 13).to_f32() * 0.009 - 0.054
                 s.sample(b3d.Sample { id: SHOTS[t.kind.to_u64()].clone(), gain: 0.79, pan: pan(from.x), rate: 1.063 - t.level.to_f32()*0.046 + tone })

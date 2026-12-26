@@ -7,8 +7,8 @@ fn short(x: f32) -> str {
     if n % 10 == 0 { "${n / 10}" } else { "${n / 10}.${n % 10}" }
 }
 /// What a wave is made of, such as "4 scarabs, 2 bloodwings".
-priv fn makeup(wave: u64) -> str {
-    let (who, _) = WAVES[wave]
+priv fn Courtyard.makeup(g: Courtyard, wave: u64) -> str {
+    let (who, _) = g.order(wave)
     let out = ""
     for k in 0..LETTERS.len() {
         let n: u64 = 0
@@ -36,8 +36,25 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
             h.menu_title = "Arcane"
             h.menu_text = "Courtyard"
             let action = if g.book.camp is .Some(c) { "Continue  ·  Wave ${c.cleared+1}" } else { "Defend the crystal" }
-            h.menu = [b3d.HudButton { key: 'n', label: action }]
+            h.menu = [b3d.HudButton { key: 'n', label: action }, b3d.HudButton { key: 'm', label: "Campaign" }]
             if s.save_failed { h.hint = "Browser storage unavailable  ·  This session only" }
+        }
+        .Campaign => {
+            let open = g.chapter < g.book.unlocked()
+            let result = g.book.results[g.record()]
+            let rank = if result.stars == 0 { "Unplayed" } else { "${result.stars}/3 stars   ·   Best ${result.score}" }
+            h.menu_style = "campaign"
+            h.menu_caption = "Chapter ${g.chapter+1} / $CHAPTERS     ·     ${if open { rank } else { "Locked" }}"
+            h.menu_title = COURTS[g.chapter].clone()
+            h.menu_text = if open { TACTICS[g.chapter].clone() } else { "Win ${COURTS[g.chapter-1]} to unlock this route." }
+            h.menu = [
+                b3d.HudButton { key: 'n', label: if open { "New run" } else { "Locked" }, ready: open,
+                    note: if open && g.book.camp.is_some() { "Replaces your saved wave" } else { "" } }
+                b3d.HudButton { key: 'h', label: if g.veteran { "Veteran" } else { "Normal" }, note: "Toggle Veteran   ·   12 lives and stronger enemies" }
+                b3d.HudButton { key: 'a', label: "‹", note: "Previous chapter" }
+                b3d.HudButton { key: 'd', label: "›", note: "Next chapter" }
+                b3d.HudButton { key: 'b', label: "Back" }
+            ]
         }
         .Won | .Lost => {
             let won = g.phase == .Won
@@ -45,22 +62,28 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
             h.menu_caption = if !won { "The crystal shattered" } else if g.crown { "The king has fallen" } else { "The crystal held" }
             h.menu_title = if won { "Victory" } else { "Defeat" }
             h.menu_text = "Wave ${g.wave}    ·    ${g.kills} slain    ·    ${g.score} points"
-            h.menu = [b3d.HudButton { key: 'n', label: if won { "Play again" } else { "Retry wave ${g.wave}" } }]
-            if !won { h.menu.push(b3d.HudButton { key: 'r', label: "Restart" }) }
+            if won {
+                h.menu_text = "${COURTS[g.chapter]}    ·    ${g.stars}/3 stars    ·    ${g.score} points\nHold the crystal, slay the boss and finish at full health."
+            }
+            let more = won && g.chapter + 1 < CHAPTERS
+            let action = if more { "Next chapter" } else if won { "Play again" } else { "Retry wave ${g.wave}" }
+            h.menu = [b3d.HudButton { key: 'n', label: action }]
+            if !won || more { h.menu.push(b3d.HudButton { key: 'r', label: "Restart" }) }
+            h.menu.push(b3d.HudButton { key: 'm', label: "Campaign" })
         }
         .Pause => {
             h.menu_style = "pause"
-            h.menu_caption = if s.save_failed { "Session only  ·  Storage unavailable" } else { "Arcane Courtyard" }
+            h.menu_caption = if s.save_failed { "Session only  ·  Storage unavailable" } else { COURTS[g.chapter].clone() }
             h.menu_title = "Paused"
             h.menu_text = "Guard the crystal for ten waves. Build on the sun marks."
             h.guide = [
                 ("← →", "Select a site"), ("1–4", "Build a tower")
-                ("U", "Upgrade"), ("X", "Sell")
+                ("U / E", "Upgrade path"), ("X", "Sell")
                 ("N", "Call a wave"), ("Q", "Aim a meteor")
                 ("F", "Game speed"), ("C", "Change view")
-                ("Esc", "Cancel or pause"), ("P", "Resume")
+                ("T", "Target priority"), ("P", "Resume")
             ]
-            h.menu = [b3d.HudButton { key: 'p', label: "Resume" }, b3d.HudButton { key: 'r', label: "Restart" }]
+            h.menu = [b3d.HudButton { key: 'p', label: "Resume" }, b3d.HudButton { key: 'r', label: "Restart" }, b3d.HudButton { key: 'm', label: "Main menu", note: "Continue from the start of this wave" }]
         }
         .Boon => {
             h.menu_style = "blessing"
@@ -89,7 +112,7 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
             if !g.fighting {
                 let price = if g.wave > 0 && g.bonus() > 0 { "+${g.bonus()}" } else { "" }
                 let title = if g.wave == 0 { "Start wave" } else if g.prepared.is_some() { "Start wave ${g.wave+1}" } else { "Next · ${g.rest.ceil().to_i32()}s" }
-                h.buttons.push(b3d.HudButton { key: 'n', label: title, price, note: "Wave ${g.wave+1}   ·   ${makeup(g.wave)}" })
+                h.buttons.push(b3d.HudButton { key: 'n', label: title, price, note: "Wave ${g.wave+1}   ·   ${g.makeup(g.wave)}" })
             }
             let timer = if g.meteor_wait > 0.0 { "${g.meteor_wait.ceil().to_i32()}s" } else { if g.aiming { "Aiming" } else { "Meteor" } }
             h.buttons.push(b3d.HudButton { key: 'q', icon: FALL, label: timer, note: "Fire from the sky   ·   Q twice targets the leader", ready: g.meteor_wait <= 0.0 })

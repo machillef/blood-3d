@@ -1,0 +1,426 @@
+"""Tidewatch. A pitch-sealed causeway among tide mills, lock gates and fishing boats."""
+
+from math import cos, exp, pi, sin, tau
+from random import Random
+
+import numpy as np
+
+from courts import Site, grain
+from craft import Batch, radial, tint
+from grove import boulder
+from lightmap import masonry
+from materials import (
+    clear_scene,
+    export_glb,
+    fbm,
+    loop,
+    mat_bronze,
+    mat_simple_gloss,
+    mix,
+    pbr_surface,
+    pivot,
+    rgb,
+    smoothstep,
+)
+
+ASHLAR = ("#96a4af", "#a0b2b2", "#88929d", "#9c9ca2", "#727b8d", "#9eafa9")
+OAK = ("#bd875c", "#aa724e", "#c59362", "#b68860", "#9b694c")
+CABLE = "#d9b27c"
+MIDNIGHT = "#16233b"
+COPPER = "#f3c895"
+VERDIGRIS = "#4e9b9a"
+WHITE = "#ffffff"
+
+
+def oak():
+    """Dark flecks collect in the soft grain between raised summer rings."""
+    n = 256
+    y, x = np.mgrid[:n, :n] / n
+    warp = fbm(27, (4, 5), (9, 12), (20, 22), n=n)
+    knots = np.sin(tau * (y * 23 + warp * 3 + 0.15 * np.sin(5 * tau * x)))
+    pores = fbm(214, (6, 84), (21, 112), n=n)
+    streak = fbm(63, (5, 20), (10, 39), (22, 61), n=n)
+    brown = np.clip(0.18 * knots + 0.76 * streak + 0.44 * pores, 0, 1)
+    m = pbr_surface(
+        "Oiled oak",
+        mix(rgb("#988578"), rgb("#fff4da"), brown),
+        0.013 * pores + 0.0015 * knots + streak * 0.012,
+        0.41 + 0.25 * pores,
+        depth=0.7,
+    )
+    m.use_backface_culling = True
+    return m
+
+
+def tide(site):
+    """Two scales of wavelets. Vertex paint maps the deep channel and shoals."""
+    n = 256
+    swell = fbm(125, (5, 17), (9, 35), (16, 69), n=n)
+    cap = fbm(333, (13, 49), (25, 92), (63, 141), n=n)
+    foam = smoothstep(0.63, 0.825, 0.55 * swell + 0.45 * cap)
+    tint_water = mix(rgb("#4e7699"), rgb("#89dae1"), smoothstep(0.23, 0.83, swell))
+    m = pbr_surface(
+        "Tide",
+        mix(tint_water, rgb("#ecffff"), foam),
+        swell * 0.033 + cap * 0.015,
+        0.21 + 0.37 * foam,
+        0.39,
+        depth=0.83,
+    )
+    m["blood_scroll"] = [-0.021, 0.066]
+    water = Batch("Estuary", m, 0.21, True)
+    nx, ny = 129, 93
+    y, x = np.mgrid[-13 : 19 : ny * 1j, -21 : 21 : nx * 1j]
+    near = site.clear(x, y)
+    for px, py, r, _, _ in site.obstacles:
+        near = np.minimum(near, np.hypot(x - px, y - py) - r)
+    depth = smoothstep(0.10, 2.56, near)
+    for j, i in np.ndindex(ny, nx):
+        a, b = x[j, i], y[j, i]
+        hue = tint("#44b9b8", 0.54 + 0.26 * sin(a * 0.57 + b * 0.78))
+        color = np.array(hue) * (1 - depth[j, i]) + np.array(tint("#234980", 0.85)) * depth[j, i]
+        rim = 0.8 * exp(-abs(near[j, i] - 0.14) * 4.2)
+        color += np.array(tint("#94f6f9", rim))
+        z = -0.67 + 0.028 * cos(b * 4.2 + a * 0.45) + 0.013 * sin(a * 3.1 + b * 5.4)
+        k = water.vertex((a, b, z), color)
+        if i * j:
+            water.faces.append((k - nx - 1, k - nx, k, k - 1))
+    loop(water.object(), 4, lift=0.027)
+
+
+def causeway(site, stone, oak_mat, timber, bronze, lanterns, rng):
+    """Wide sweeping switchbacks. Each wet board sits across the road, even at a bend."""
+    deck = Batch("Pier boards", oak_mat)
+    uv = []
+    total = round(site.length / 0.385)
+    spacing = site.length / total
+    for i in range(total):
+        d = i * spacing
+
+        def point(t, side):
+            return site.point(d + spacing * t, site.half * side)
+
+        # Continuous longitudinals under the deck keep the sea out of the joints.
+        timber.slab(
+            [point(0, -1.03), point(1, -1.03), point(1, 1.03), point(0, 1.03)], -0.24, -0.055, "#68432a", 0
+        )
+        a, b = rng.uniform(0.98, 1.03), rng.uniform(0.98, 1.03)
+        footprint = [point(0.022, -a), point(0.977, -a), point(0.977, b), point(0.022, b)]
+        z = 0.056 + rng.uniform(-0.011, 0.011)
+        first = len(deck.points)
+        deck.slab(
+            footprint, -0.059, z, rng.choice(("#ffe3b2", "#fbdaab", "#e9c394", "#ffddb3", "#ecc8a1")), 0.014
+        )
+        u0, v0 = rng.random(), rng.random()
+        for j in range(len(deck.points) - first):
+            uv.append((u0 + (0, 0.0, 1, 1)[j % 4], v0 + (0, 0.24, 0.24, 0)[j % 4]))
+        if i % 8 == 4:
+            for side in (-1, 1):
+                shape = [point(t, side * w) for t, w in ((0.06, 0.28), (0.31, 0.28), (0.9, 0), (0.63, 0))]
+                bronze.slab(shape, z + 0.002, z + 0.009, "#c58146", 0)
+        for side in (-1, 1):
+            if i % 2 == 0:
+                x, y = point(0.5, 0.87 * side)
+                bronze.lathe(x, y, [(0.034, z), (0.028, z + 0.01)], "#907976", 5)
+            if i % 4 != 1:
+                continue
+            x, y = point(0.5, side * 1.07)
+            if any((x - px) ** 2 + (y - py) ** 2 < 1.03 for px, py in site.pads):
+                continue
+            timber.lathe(x, y, [(0.134, -1.2, 0.26), (0.119, 0.16), (0.09, 0.215)], rng.choice(OAK), 8)
+            bronze.lathe(x, y, [(0.13, 0.059), (0.13, 0.139)], COPPER, 8)
+            if i % 16 == 5 and (i // 16) % 2 == (side > 0):
+                lanterns.append((x, y, 0.22))
+    deck.object(uvs=uv)
+
+    for x, y, r in [(x, y, 1.07) for x, y in site.pads] + [(-10.1, 0, 1.51), (10.2, 0, 1.51)]:
+        stone.lathe(
+            x,
+            y,
+            [(r * 0.84, -1.25, 0.32), (r * 0.9, -0.36), (r, -0.28), (r, -0.09), (r - 0.09, 0.007)],
+            rng.choice(ASHLAR),
+            12,
+        )
+        bronze.lathe(x, y, [(r + 0.006, -0.23), (r + 0.006, -0.18)], VERDIGRIS, 12)
+        for i in range(12):
+            a = i * tau / 12
+            if (i + 3) % 4 == 0:
+                bronze.inset(x, y, r * 0.02, r * 0.84, r * 0.91, a, a + 0.42, COPPER, 3)
+
+
+def beacon(site, bronze, lamp, x, y, z, scale=1):
+    """Glazed lamp with a copper hood. The surrounding light is baked into UV1."""
+    s = scale
+
+    def shell(batch, profile, c):
+        batch.lathe(x, y, [(r * s, z + h * s) for r, h in profile], c, 8, pi / 8)
+
+    shell(bronze, [(0.14, 0), (0.18, 0.04), (0.17, 0.105)], COPPER)
+    shell(lamp, [(0.122, 0.107), (0.144, 0.38)], WHITE)
+    shell(bronze, [(0.186, 0.38), (0.186, 0.42), (0.053, 0.522), (0.036, 0.579)], COPPER)
+    for k in range(4):
+        a = k * pi / 2 + pi / 4
+        bronze.beam(
+            radial(x, y, 0.124 * s, a, z + 0.1 * s),
+            radial(x, y, 0.14 * s, a, z + 0.38 * s),
+            0.014 * s,
+            COPPER,
+            sides=4,
+        )
+    site.lights.append(((x, y, z + 0.27 * s), (5.8 * s, 1.7 * s, 0.29 * s), 2.17 * s))
+
+
+def cable(where, a, b, drop, size=0.019, colour=CABLE):
+    points = []
+    for k in range(8):
+        t = k / 7
+        x, y, z = [i * (1 - t) + j * t for i, j in zip(a, b)]
+        points.append((x, y, z - drop * 4 * t * (1 - t)))
+    where.sweep(points, size, colour, sides=4)
+
+
+def beacon_tower(site, stone, bronze, lamp, x, y):
+    """A cut-stone tower with a rotating brass armillary enclosing the lens."""
+    stone.lathe(
+        x,
+        y,
+        [(1.56, -1.3, 0.21), (1.48, -0.32), (1.31, -0.2), (1.23, 0.41, 0.74), (1.34, 0.52), (1.28, 0.78)],
+        "#657889",
+        12,
+    )
+    for j in range(4):
+        z = 0.78 + j * 0.52
+        r = 1.06 - 0.088 * j
+        stone.lathe(
+            x,
+            y,
+            [(r, z, 0.53), (r, z + 0.052), (r - 0.063, z + 0.485), (r - 0.084, z + 0.52)],
+            "#ddcca8" if j != 2 else "#977058",
+            12,
+        )
+    bronze.lathe(x, y, [(0.85, 2.82), (0.9, 2.97), (1.14, 3.07), (1.17, 3.16), (1.06, 3.26)], VERDIGRIS, 16)
+    bronze.lathe(
+        x,
+        y,
+        [(0.86, 4.55), (1, 4.66), (0.98, 4.73), (0.58, 4.89), (0.21, 5.34), (0.055, 5.94)],
+        VERDIGRIS,
+        16,
+    )
+    bronze.lathe(x, y, [(1, 4.67), (1.018, 4.7), (0.986, 4.755)], COPPER, 16)
+    lamp.lathe(x, y, [(0.25, 3.27), (0.37, 3.86), (0.29, 4.45)], WHITE, 12)
+    for i in range(8):
+        a = (i + 0.5) * tau / 8
+        bronze.beam(radial(x, y, 0.79, a, 3.26), radial(x, y, 0.75, a, 4.65), 0.053, COPPER)
+        u, v, _ = radial(x, y, 0.945, a, 0)
+        bronze.lathe(u, v, [(0.083, 3.21), (0.048, 3.69)], VERDIGRIS, 6)
+        lamp.beam(radial(x, y, 0.94, a, 1.8), radial(x, y, 0.921, a, 2.24), 0.067, WHITE)
+        bronze.beam(radial(x, y, 0.995, a, 1.75), radial(x, y, 0.98, a, 1.83), 0.092, COPPER)
+    bronze.sweep([radial(x, y, 0.95, i * tau / 16, 3.67) for i in range(16)], 0.041, COPPER, closed=True)
+    cage = Batch("Navigator sphere", bronze.mat, 1)
+    for slant in (-1, 1):
+        cage.sweep(
+            [
+                (x + 0.624 * cos(a), y + 0.47 * sin(a), 3.92 + slant * 0.455 * sin(a))
+                for a in (tau * i / 24 for i in range(24))
+            ],
+            0.045,
+            COPPER,
+            closed=True,
+        )
+    loop(pivot(cage.object(), (x, y, 3.92)), 4, turn=(0, 0, 1))
+    site.lights.append(((x, y, 3.94), (14, 6.5, 1.8), 4.1))
+
+
+def breakwater(site, stone, bronze, timber, lamp, rng):
+    """A sea wall of dressed masonry over an older series of flooded arches."""
+    cliffs = Batch("Shale cliffs", grain("Shale", 159), 0.44)
+    for i in range(44):
+        x, y = rng.uniform(-19, 19), rng.uniform(11, 17)
+        h = rng.uniform(1.9, 7.45)
+        boulder(cliffs, rng, x, y, -1.23, rng.uniform(1, 2.65), h, "#6e8392")
+    for x, y, r in [
+        (-13, 1, 2.1),
+        (-11, 6.2, 3.5),
+        (-6.46, 6.9, 2.25),
+        (8.42, 8, 2.05),
+        (12.46, 6, 3.55),
+        (13, -1.2, 1.82),
+        (-11, -6.26, 2.32),
+        (11, -5.7, 3.03),
+        (-0.4, -9.6, 2.72),
+    ]:
+        for i in range(16):
+            a = tau * i / 16 + rng.uniform(-0.1, 0.1)
+            radius = r * rng.uniform(0.12, 0.9)
+            px, py = x + cos(a) * radius, y + sin(a) * radius
+            height = (r - radius) * rng.uniform(0.59, 1.1)
+            rock = r * rng.uniform(0.17, 0.51)
+            if float(site.clear(px, py)) < rock + 0.25:
+                continue
+            boulder(cliffs, rng, px, py, -0.83, rock, 0.32 + height, rng.choice(ASHLAR))
+            site.obstacles.append((px, py, rock * 0.86, rock * 0.86, 0.32 + height))
+    cliffs.object()
+    y = 9.46
+    for i in range(-4, 5):
+        x = 0.42 + i * 3.3
+        stone.block(x - 1.65, y, -1, 0.82, 1.45, 2.62, rng.choice(ASHLAR), 0.06)
+        stone.block(x - 1.65, y, 0.04, 1.04, 1.71, 0.22, "#d6c7ab")
+        for j in range(11):
+            a, b = j * pi / 11, (j + 1) * pi / 11
+            stone.wedge(
+                x, y, 0.21, 1.24, 1.64 if j != 5 else 1.79, a + 0.005, b - 0.005, 1.27, rng.choice(ASHLAR)
+            )
+        stone.block(x, y, 1.62, 3.29, 1.49, 0.42, ASHLAR[2])
+        for k in range(4):
+            stone.block(x + (k - 1.5) * 0.825, y, 2.04, 0.8, 1.6, 0.25, rng.choice(ASHLAR))
+        if i % 2 == 0:
+            stone.block(x - 1.65, y, 2.29, 0.72, 1.34, 0.54, ASHLAR[2])
+            beacon(site, bronze, lamp, x - 1.65, y - 0.34, 2.83, 1.52)
+    beacon_tower(site, stone, bronze, lamp, -7.38, 5.66)
+    for x, y, angle in [
+        (8.53, 6.17, -0.57),
+        (-11.12, 4.24, 1.12),
+        (11.23, -4.75, 0.15),
+        (-9.56, -5.58, -0.49),
+    ]:
+        # Weathered wharves, with smaller lanterns on the end posts.
+        def at(u, v, z):
+            return (x + cos(angle) * u - sin(angle) * v, y + sin(angle) * u + cos(angle) * v, z)
+
+        for j in range(12):
+            timber.block(
+                *at((j - 5.5) * 0.39, 0, -0.04),
+                0.376,
+                2.51 + rng.uniform(0, 0.16),
+                0.17,
+                rng.choice(OAK),
+                0.027,
+                angle
+            )
+        for side in (-1, 1):
+            last = None
+            for j in (-1, 0, 1):
+                p, q, _ = at(j * 2.11, side * 1.28, 0)
+                timber.lathe(p, q, [(0.17, -1, 0.38), (0.153, 0.64), (0.136, 0.71)], rng.choice(OAK), 8)
+                bronze.lathe(p, q, [(0.165, 0.43), (0.165, 0.509)], COPPER, 8)
+                if last:
+                    cable(timber, last, (p, q, 0.46), 0.27, 0.037)
+                last = (p, q, 0.46)
+                if j == -1 and side == -1:
+                    beacon(site, bronze, lamp, p, q, 0.71, 1.2)
+        for u, v in ((-0.93, 0.67), (-0.33, 0.41), (-1.38, -0.1)):
+            px, py, _ = at(u, v, 0.13)
+            timber.lathe(px, py, [(0.246, 0.13), (0.29, 0.37), (0.297, 0.52), (0.253, 0.85)], "#985934", 10)
+            for h in (0.26, 0.71):
+                bronze.lathe(px, py, [(0.29, h), (0.294, h + 0.067)], "#827f75", 10)
+
+
+def cutter(oak_mat, x, y, angle, scale, paint, rigged):
+    """Fair a hull through stations along its keel. One pivot carries the rig and the cargo."""
+    hull = Batch("Cutter" if rigged else "Tender", oak_mat, 0.46)
+
+    def p(u, v, z):
+        return (
+            x + scale * (cos(angle) * u - sin(angle) * v),
+            y + scale * (sin(angle) * u + cos(angle) * v),
+            -0.63 + scale * z,
+        )
+
+    def sheer(u):
+        return 0.16 + 0.31 * u**2 + 0.096 * u**3
+
+    def broad(u):
+        return 0.82 * (1 - abs(u) ** 2.65) * (1 - 0.14 * u)
+
+    stations = list(np.linspace(-0.94, 0.998, 15))
+    outline = [(u, -1) for u in stations] + [(u, 1) for u in stations[::-1]]
+    lo = None
+    for h, w, col in (
+        (-0.5, 0.62, "#462c23"),
+        (0.06, 0.88, "#482e27"),
+        (0.108, 0.92, COPPER),
+        (0.19, 0.97, paint),
+        (0.28, 1, paint),
+        (0.32, 1.01, COPPER),
+        (0.349, 1.017, COPPER),
+        (0.399, 1.035, "#5a352a"),
+        (0.399, 0.90, OAK[2]),
+        (0.195, 0.87, "#3d2720"),
+    ):
+        row = hull.ring([p(u * 2.68, d * broad(u) * w, sheer(u) + h) for u, d in outline], col)
+        if lo:
+            hull.join(lo, row)
+        lo = row
+    hull.faces.append(row)
+    for u in [-0.76, -0.54, -0.33, -0.095, 0.108, 0.316, 0.52, 0.72]:
+        hull.beam(
+            p(u * 2.67, -broad(u) * 0.99, sheer(u) + 0.27),
+            p(u * 2.67, broad(u) * 0.99, sheer(u) + 0.27),
+            scale * 0.092,
+            "#c28a56",
+            sides=4,
+        )
+    for d in (-1, 1):
+        hull.curved(
+            [
+                p(1.60, 0.65 * d, 0.71),
+                p(2.44, 0.23 * d, 0.92),
+                p(2.76, 0.04 * d, 1.36),
+                p(2.65, 0.04 * d, 1.67),
+                p(2.43, 0.04 * d, 1.53),
+            ],
+            [scale * h for h in (0.064, 0.083, 0.088, 0.067, 0.021)],
+            COPPER,
+            sides=5,
+        )
+    if rigged:
+        top = p(-0.51, 0, 4.24)
+        hull.beam(p(-0.51, 0, 0.17), top, 0.097 * scale, OAK[2], 0.052 * scale)
+        hull.beam(p(2.11, 0, 0.56), p(3.25, 0, 1.36), 0.063 * scale, OAK[0], 0.027 * scale)
+        cable(hull, top, p(3.22, 0, 1.35), 0.17 * scale)
+        cable(hull, top, p(-2.61, 0, 0.96), 0.13 * scale)
+        for d in (-1, 1):
+            for u in (-0.91, -0.24):
+                cable(hull, p(-0.51, 0, 3.72), p(u, d * 0.81, 0.59), 0.024 * scale, 0.012 * scale, CABLE)
+        # The tacks billow out to leeward. Worn gold seams run down the sail.
+        for j in range(9):
+            t = j / 8
+            for k in range(13):
+                u = k / 12
+                px = -1.72 + 1.33 * u + t * (0.43 - 0.42 * u)
+                py = -0.052 - 0.58 * sin(u * pi) * sin(t * pi)
+                pz = 1.08 + 2.71 * t + 0.093 * cos(u * pi * 2) - 0.41 * (1 - u) * t
+                col = "#c88f54" if k in (0, 1, 11, 12) or j in (0, 8) else "#a03d3e" if j == 4 else "#ffedc2"
+                q = hull.vertex(p(px, py, pz), tint(col, 0.69 + 0.32 * u))
+                if j * k:
+                    hull.faces.extend([(q - 14, q - 13, q, q - 1), (q - 1, q, q - 13, q - 14)])
+        hull.beam(p(-1.4, -0.05, 3.4), p(-0.31, -0.05, 3.83), 0.039 * scale, CABLE)
+        hull.beam(p(-1.78, -0.06, 1.18), p(-0.28, -0.06, 1.18), 0.042 * scale, OAK[3])
+    loop(pivot(hull.object(), (x, y, -0.63)), 4, sway=(0.031, -0.026, 0.012), lift=0.082)
+
+
+def harbor(path):
+    clear_scene()
+    site = Site("harbor-road0", "harbor-")
+    rng = Random(713)
+    oak_mat = oak()
+    timber = Batch("Pitch pine", oak_mat, 0.53)
+    stone = Batch("Breakwater", grain("Limestone", 43), 0.55)
+    bronze = Batch("Cladding", mat_bronze(), 0.73)
+    lamp = Batch("Harbor lights", mat_simple_gloss("Lamp glass", "#f9b76a", 0.24, 0.13, "#ff9444", 4.24))
+    lamps = []
+    breakwater(site, stone, bronze, timber, lamp, rng)
+    tide(site)
+    cutter(oak_mat, -6.82, -7.57, -0.042, 1.23, "#97363c", True)
+    cutter(oak_mat, 6.98, -6.96, 2.53, 1.07, "#247f84", True)
+    cutter(oak_mat, -5.62, 2.85, 1.23, 0.51, "#447595", False)
+    cutter(oak_mat, 3.1, 7.02, -0.08, 0.65, "#4b7875", False)
+    cutter(oak_mat, 8.27, 1.91, -1.28, 0.51, "#905b48", False)
+    causeway(site, stone, oak_mat, timber, bronze, lamps, rng)
+    for x, y, z in lamps:
+        beacon(site, bronze, lamp, x, y, z)
+    masonry(stone, site.lights)
+    timber.object()
+    bronze.object()
+    lamp.object()
+    export_glb(path)

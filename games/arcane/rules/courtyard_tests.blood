@@ -90,8 +90,8 @@ test "repelling the last wave and killing the king are distinct outcomes" {
             press(mut s, mut g, 'n')
             g.wave = WAVES.len()
             g.fighting = true
-            let gone = if slay { 1.0f32 } else { g.road.length - 0.001 }
-            let (at, _) = g.road.sample(gone)
+            let gone = if slay { 1.0f32 } else { g.fields[g.chapter].road.length - 0.001 }
+            let (at, _) = g.fields[g.chapter].road.sample(gone)
             g.enemies.push(Enemy { id: 1, breed: KING, gone, at, hp: 80.0, full: 80.0 })
             if slay { g.meteors.push(Star { at, t: 0.999 }) }
             s.tick<Courtyard>(mut g, b3d.Input {})
@@ -127,7 +127,7 @@ test "rank three trades crowd control for focus and locks in one choice" {
             if k == STORM { assert a.jumps < b.jumps && a.damage > b.damage }
         }
         g.chosen = .Some(1)
-        let (at, _) = g.road.sample(2.0)
+        let (at, _) = g.fields[g.chapter].road.sample(2.0)
         let a = Enemy { id: 12, gone: 3.0, at, yaw: 0.0, breed: WING, hp: 100.0, full: 100.0 }
         let b = Enemy { id: 13, gone: 1.0, at, yaw: 0.0, breed: SIEGE, hp: 120.0, full: 245.0 }
         for key in [1u8, 2, 0] {
@@ -192,5 +192,36 @@ test "incompatible or invalid checkpoints never index the combat tables" {
             raw.replace("\"priority\":0", "\"priority\":4"), raw.replace("\"level\":1", "\"level\":0")] {
             assert bad != raw && Journal.read(bad).camp.is_none()
         }
+    }
+}
+
+test "a locked map can be scouted and a win opens its route on the next load" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g, 'm')
+        press(mut s, mut g, b3d.RIGHT)
+        press(mut s, mut g, 'n')
+        assert g.phase == .Campaign && g.chapter == 1 && g.book.unlocked() == 1
+        assert s.scene.nodes[g.fields[0].root].hidden && !s.scene.nodes[g.fields[1].root].hidden
+        let pier = g.sites[0]
+        press(mut s, mut g, 27)
+        assert g.phase == .Title && g.sites[0] != pier
+        press(mut s, mut g, 'n')
+        g.wave = WAVES.len()
+        g.fighting = true
+        press(mut s, mut g, 'c')
+        assert g.phase == .Won && Journal.read(s.progress).unlocked() == 2
+        press(mut s, mut g, 'n')
+        assert g.phase == .Play && g.chapter == 1 && g.sites[0] == pier
+        assert g.fields[1].road.length > g.fields[0].road.length * 1.6
+        press(mut s, mut g, 'p')
+        press(mut s, mut g, 'm')
+        press(mut s, mut g, 'm')
+        press(mut s, mut g, 'h')
+        press(mut s, mut g, 'n')
+        assert g.phase == .Play && g.veteran && g.lives == 12 && g.record() == 3
+        let back = Courtyard.start(mut s)?
+        assert back.chapter == 1 && back.veteran && back.book.results[0].stars == 2
     }
 }

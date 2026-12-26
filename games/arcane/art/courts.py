@@ -117,7 +117,7 @@ def atlas(material, ao):
 
 
 class Site:
-    def __init__(self, road="road"):
+    def __init__(self, road="road", prefix=""):
         nodes = {n["id"]: n for n in json.loads((HERE.parent / "scene.json").read_text())["nodes"]}
         data = nodes[road]["shape"]
         if data["steps"] != 1:
@@ -126,18 +126,25 @@ class Site:
         self.half = data["width"] / 2
         self.steps = np.r_[0, np.cumsum(np.linalg.norm(np.diff(self.path, axis=0), axis=1))]
         self.length = self.steps[-1]
-        self.pads = [(nodes[f"pad-{i}"]["position"][0], -nodes[f"pad-{i}"]["position"][2]) for i in range(8)]
+        self.pads = [
+            (nodes[f"{prefix}pad-{i}"]["position"][0], -nodes[f"{prefix}pad-{i}"]["position"][2])
+            for i in range(8)
+        ]
+        # Bisectors keep offset curves continuous at a bend. The miter
+        # preserves the marked width even when the samples are far apart.
+        direction = np.diff(self.path, axis=0) / np.diff(self.steps)[:, None]
+        left = np.stack((-direction[:, 1], direction[:, 0]), axis=1)
+        normals = np.vstack((left[0], left[1:] + left[:-1], left[-1]))
+        self.offsets = normals / np.sum(normals * np.vstack((left[0], left)), axis=1)[:, None]
         self.obstacles = []
         self.lights = []
 
     def point(self, distance, lateral):
         i = max(0, min(len(self.path) - 2, int(np.searchsorted(self.steps, distance)) - 1))
-        start = self.path[i]
-        dx, dy = (self.path[i + 1] - start) / (self.steps[i + 1] - self.steps[i])
-        return (
-            start[0] + (distance - self.steps[i]) * dx - lateral * dy,
-            start[1] + (distance - self.steps[i]) * dy + lateral * dx,
-        )
+        t = (distance - self.steps[i]) / (self.steps[i + 1] - self.steps[i])
+        a = self.path[i] + self.offsets[i] * lateral
+        b = self.path[i + 1] + self.offsets[i + 1] * lateral
+        return tuple(a + (b - a) * t)
 
     def distance(self, x, y):
         nearest = np.full_like(x, np.inf, dtype=float)
