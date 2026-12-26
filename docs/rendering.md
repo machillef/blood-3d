@@ -505,6 +505,43 @@ shadows as a glowing lamp casing can.
 
 ## Effects in WebGL
 
+### Project a changing mark onto a surface
+
+Use a GLB card with a padded RGBA base colour texture on its first
+primitive. A hidden scene node is enough. Register the card during game
+start so WebGL links its shader before the first impact.
+
+```blood
+let ash = s.decal_source("scorch")?
+// Keep ash in the game and use it at the hit.
+s.fx.decal(b3d.Decal {
+    source: ash, at: point, radius: 1.1, reach: 0.06, angle: 41.0
+    life: 2.8, cover: 0.9, light: 0.04, flash: 3.0
+})
+```
+
+The projector is a square of side `2 * radius` in metres. It faces
+`normal` (default +Y). Rotate it in degrees with `angle`. Keep `reach`
+just large enough to catch the uneven stones or planks either side of
+its centre. Anything inside that slab can receive the print, including
+the feet of an actor. The texture alpha masks both `cover`, the fraction
+of existing light removed, and the added linear colour. `flash` falls
+off cubically over `life` seconds, leaving `light` as the whole print
+fades. Set `cover` to zero for light alone. These are unlit surface
+effects. They do not change the material, shadows, physics or pose hash.
+
+The renderer draws a rectangle around each projected box after opaque
+lighting, before glass and particles. Each pixel samples camera depth
+to locate the receiver. The shader computes texture gradients along the
+projector plane so unrelated depths across a silhouette cannot spoil the
+mip level. See [Bart Wronski's analysis of deferred decal
+edges](https://bartwronski.com/2015/03/12/fixing-screen-space-deferred-decals/).
+Adjacent prints from one texture share an instanced draw. The queue
+holds 96 active prints and preserves their order. `s.fx.clear()` removes
+them. Like the particles, these effects are WebGL only.
+
+### Attach effects to a model
+
 Place named empties in a glTF model to mark attachment points. For
 example, to put a spark on each marker called `Nozzle`, `Nozzle.001` and
 so on, use the node index returned by `s.node("engine")?`.

@@ -163,3 +163,36 @@ test "hot air lasts one tick and leaves the effects stream alone" {
     f.clear()
     assert f.refraction(s).len() == 0
 }
+
+test "projected colour keeps order, fades on ticks and shares consecutive images" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StubGpu } {
+        for (name,red) in [("a",255u8),("b",101)] { std.sys.Fs.write_atomic("/$name.glb",dyed_strip(red))? }
+        std.sys.Fs.write_atomic("/play.json","{\"blood3d\":1,\"nodes\":[${placed("a")},${placed("b")}]}")?
+        let s = Stage.open("/play.json")?
+        s.scene.nodes[0].hidden = true
+        let shot = Shot { w: 640, h: 360, passes: 1, camera: s.scene.camera }
+        let p = pose(s.scene,s.set.lib,s.cast)
+        let _ = pack_live(s.scene,s.set.lib,p,mut s.set.sent,shot)?
+        let first = s.fx.dice
+        assert !s.fx.projects
+        let a = s.decal_source("a")?
+        let b = s.decal_source("b")?
+        assert s.fx.projects
+        let mark = Decal { source: a, at: math.Vec3.X, radius: 0.25, life: 1.0, angle: 90.0, light: 0.0, flash: 4.0 }
+        for k in [a,a,b,a] { s.fx.decal(Decal { source: k, ..mark }) }
+        s.fx.decal(Decal { radius: 0.0, ..mark })
+        let groups = s.decal_batches()
+        assert groups.len() == 3 && groups[0].rows.len() == 24 && groups[1].rows.len() == 12 && groups[2].rows.len() == 12
+        assert groups[0].slot == groups[2].slot && groups[0].slot != groups[1].slot
+        let row = groups[0].rows
+        assert row[0] == 1.0 && row[3] == 0.25 && row[5] == 1.0 && row[8] > 0.999 && row[11] == 4.0
+        for _ in 0..30 { s.fx.step(0.0) }
+        let late = s.decal_batches()[0].rows
+        assert (late[10]-0.5).abs() < 0.001 && (late[11]-0.25).abs() < 0.001
+        for _ in 0..32 { s.fx.step(0.0) }
+        assert s.decal_batches().len() == 0 && s.fx.dice == first
+        s.fx.decal(mark)
+        s.fx.clear()
+        assert s.decal_batches().len() == 0
+    }
+}

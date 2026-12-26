@@ -20,10 +20,76 @@ pub const MOTES: u64 = 1500
     shape: Plume = Plume.Cloud
     seed: f32
 }
-pub struct Fx { plumes: Vec<Heat> = [], motes: Vec<Mote> = [], dice: u64 = 0x2545f4914f6cdd1d }
+pub struct Fx { pub projects: bool = false, ink: Vec<Decal> = [], plumes: Vec<Heat> = [], motes: Vec<Mote> = [], dice: u64 = 0x2545f4914f6cdd1d }
 
 pub fn Fx.count(f: Fx) -> u64 { f.motes.len() }
-pub fn Fx.clear(mut f: Fx) { f.motes.clear(); f.plumes.clear() }
+pub fn Fx.clear(mut f: Fx) { f.motes.clear(); f.plumes.clear(); f.ink.clear() }
+/// A reference to a texture in this stage. Re-resolve its GPU slot
+/// after an upload, including after a browser context restore.
+@derive(Copy) pub struct DecalSource { model: u64, material: u64 }
+
+/// Register a card before play so the renderer can link its shader
+/// before the first hit. The source can remain hidden.
+pub fn Stage.decal_source(mut s: Stage, id: str) -> DecalSource fails { Fault } {
+    let node = s.node(id)?
+    if s.cast.models[node] is .Some(k) {
+        let m = s.set.lib.models[k]
+        if m.meshes.len() > 0 && m.meshes[0].parts.len() > 0 {
+            let index = m.meshes[0].parts[0].material
+            if m.materials[index].image.is_some() {
+                s.fx.projects = true
+                return DecalSource { model: k, material: index }
+            }
+        }
+    }
+    fail bad("The first part of $id needs a base colour image for a decal.")
+}
+
+/// Project a colour texture along the local normal onto nearby opaque
+/// surfaces. The source node supplies its first mesh's first base colour
+/// map and may stay hidden. Radius is half the width in metres. Reach
+/// limits how far either side of the plane receives ink. Angle in degrees.
+@derive(Copy) pub struct Decal {
+    pub source: DecalSource, pub at: math.Vec3, pub radius: f32, pub life: f32
+    pub normal: math.Vec3 = math.Vec3.Y, pub reach: f32 = 0.1, pub angle: f32 = 0.0
+    /// Cover controls how much scene colour is removed. Light is the
+    /// linear brightness left when the short initial flash cools.
+    pub cover: f32 = 1.0, pub light: f32 = 1.0, pub flash: f32 = 0.0
+    age: f32 = 0.0
+}
+
+pub fn Fx.decal(mut f: Fx, d: Decal) {
+    if d.radius <= 0.0 || d.reach <= 0.0 || d.life <= 0.0 || d.normal.dot(d.normal) < 1.0e-8 { return }
+    if f.ink.len() < 96 { f.ink.push(d) }
+}
+
+pub struct DecalBatch { pub slot: u32, pub rows: Vec<f32> = [] }
+
+/// Draw overlapping prints in arrival order. Share a draw across
+/// consecutive projectors with the same uploaded image.
+pub fn Stage.decal_batches(s: Stage) -> Vec<DecalBatch> {
+    let groups: Vec<DecalBatch> = []
+    let sent = s.set.sent
+    for d in s.fx.ink {
+        let k = d.source.model
+        if k >= sent.materials.len() { continue }
+        let index = sent.materials[k]+d.source.material
+        if index >= sent.slots.len() { continue }
+        let slot = sent.slots[index][0]
+        if slot == 0 { continue }
+        let u = d.age/d.life
+        let hot = 1.0-u
+        let fade = 1.0-u*u*(3.0-2.0*u)
+        let (sin,cos) = std.f32.sin_cos(d.angle*PI/180.0)
+        if groups.len() == 0 || groups[groups.len()-1].slot != slot { groups.push(DecalBatch { slot }) }
+        let n = groups.len()-1
+        put3(mut groups[n].rows,d.at,d.radius)
+        put3(mut groups[n].rows,d.normal.normalize_or_zero(),d.reach)
+        put3(mut groups[n].rows,math.Vec3.new(sin,cos,d.cover.max(0.0).min(1.0)*fade),(d.light+d.flash*hot*hot*hot).max(0.0)*fade)
+    }
+    groups
+}
+
 priv fn Fx.roll(mut f: Fx) -> f32 {
     f.dice = f.dice ^ (f.dice << 13)
     f.dice = f.dice ^ (f.dice >> 7)
@@ -152,6 +218,8 @@ pub fn Fx.blast(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
 pub fn Fx.step(mut f: Fx, floor: f32) {
     f.plumes.clear()
     let dt: f32 = 1.0 / 60.0
+    for i in 0..f.ink.len() { f.ink[i].age += dt }
+    if f.ink.len() > 0 { f.ink = [d for d in f.ink if d.age < d.life] }
     for i in 0..f.motes.len() {
         let m = f.motes[i]
         m.age += dt

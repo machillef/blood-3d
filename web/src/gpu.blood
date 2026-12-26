@@ -82,6 +82,7 @@ pub struct Progs {
     focus: u32 = 0
     contrast: f32 = 0.0, saturation: f32 = 0.0
     pub mote: u32 = 0
+    decal: u32 = 0
     pub generation: u32 = 0
 }
 
@@ -354,6 +355,9 @@ priv fn variant(mut programs: [u32], family: Surface, index: u64) -> u32 needs {
 
 /// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
 pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, posed: b3d.Posed, pace: b3d.FrameBudget) needs { Gl } {
+    if stage.fx.projects && progs.decal == 0 {
+        progs.decal = Gl.program("decal",DECAL_VS,DECAL_FS.replace("#include_lens",LENS))
+    }
     let (air, sun_size, tick) = (stage.scene.air,stage.scene.sun.size,stage.scene.tick)
     let requested = Gl.quality()
     let level = if requested == 4 { pace.level } else { requested }
@@ -679,6 +683,9 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     u4("u_ray_y", g, 96)
     u4("u_ray_z", g, 100)
     Gl.draw_arrays(TRIANGLES, 0, 3)
+
+    // Project onto opaque receivers before silhouettes and glass.
+    if stage.fx.projects && (view == 0 || view == 7) { draw_decals(progs.decal,stage.decal_batches(),g,v) }
 
     // Stencil is one where an actor won the camera depth test. Spend
     // each remaining sample at most once, even if several actors overlap.
