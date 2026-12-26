@@ -223,6 +223,26 @@ class Pictures(Program):
         cli("update", self.scene, "--id", "sail", "--material", '{"metallic":1}')
         self.assertLess(max(pixels(self.draw(passes=1))[48][80]), 4)
 
+    def test_relief_on_a_thin_sheet_cannot_move_the_shadow_receiver_behind_it(self):
+        board(self.dir / "cloth.glb", [png(2, 2, lambda x, y: (172, 128, 247))],
+              tangent=(1, 0, 0, 1), normalTexture={"index": 0}, doubleSided=True,
+              pbrMetallicRoughness={"metallicFactor": 0})
+        # The sun grazes the back of the cloth, but a thread faces the light.
+        self.start({"do": "add", "id": "cloth", "shape": {"kind": "model", "file": "cloth.glb"},
+                    "material": {"translucency": 0.53}},
+                   {"do": "camera", "eye": [0, 1, 6], "target": [0, 1, 0]},
+                   {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}},
+                   {"do": "light", "id": "sun", "azimuth": 98, "elevation": 11, "intensity": 6, "size": 0})
+        self.assertGreater(pixels(self.draw(passes=1))[48][80][0], 55)
+
+    def test_sun_coverage_does_not_set_the_bias_of_the_sky_map(self):
+        self.start({"do": "add", "id": "post", "shape": {"kind": "box"}, "position": [0, 0.5, 0]},
+                   {"do": "camera", "eye": [0, 5, 3], "target": [0, 0, 0], "ortho": 3},
+                   {"do": "light", "id": "sun", "intensity": 0})
+        sky = self.draw(passes=16).read_bytes()
+        cli("light", self.scene, "--id", "sun", "--shadow_radius", "0.06")
+        self.assertEqual(self.draw(passes=16).read_bytes(), sky)
+
     def test_sky_rays_share_the_lens_sample(self):
         self.start({"do": "camera", "eye": [0, 1, 0], "target": [0, 1, -1], "fov": 51},
                    {"do": "environment", "zenith": "#ffffff", "horizon": "#000000",

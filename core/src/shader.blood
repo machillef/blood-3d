@@ -234,7 +234,9 @@ fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, 
   var sum = vec3f(0);
   let nl = dot(n, sun);
   if (nl > 0. || (thin.a > 0. && nl < 0.)) {
-    let face = select(flat, -flat, nl < 0.);
+    // A thread can face a different way from the sheet. Bias into
+    // the light's half-space even when the normal map crosses grazing.
+    let face = select(flat, -flat, thin.a > 0. && dot(flat,sun) < 0.);
     let side = clamp(dot(face, sun), .01, 1.);
     let slope = min(sqrt(1. - side * side) / side, 3.);
     let above = at + face * g.sun_dir.w * (1. + slope);
@@ -247,10 +249,11 @@ fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, 
   var open = 1.;
   if (g.sky_dir.w > 0.) {
     let up = dot(n, g.sky_dir.xyz);
-    let face = select(flat, -flat, thin.a > 0. && up < 0.);
+    let face = select(flat, -flat, thin.a > 0. && dot(flat,g.sky_dir.xyz) < 0.);
     let side = clamp(dot(face, g.sky_dir.xyz), .01, 1.);
     let slope = min(sqrt(1. - side * side) / side, 3.);
-    let seen = lit_at(sky_map, g.sky_vp * vec4f(at + face * g.sun_dir.w * (1.5 + slope), 1.), 4.);
+    let texel = 2. * g.center.w / f32(textureDimensions(sky_map).x);
+    let seen = lit_at(sky_map, g.sky_vp * vec4f(at + face * texel * (1.5 + slope), 1.), 4.);
     let reflected = diffuse * max(up, 0.) + through * max(-up, 0.);
     sum += reflected * g.sky_color.rgb * (seen * 2.) * shade;
     open = mix(seen, 1., .25);
@@ -275,7 +278,7 @@ fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, 
     let l = to / sqrt(d2);
     let fade = pow(saturate(1. - pow(d2 / (lamp.w * lamp.w), 2.)), 2.);
     let front = dot(n, l);
-    let face = select(flat, -flat, front < 0.);
+    let face = select(flat, -flat, thin.a > 0. && dot(flat,l) < 0.);
     if (fade <= 0. || (front <= 0. && thin.a == 0.) || dot(face, l) <= 0.) { continue; }
     var visible = 1.;
     if (bulb.w < 0.) { visible = lamp_at(i, lamp, at, face); }
