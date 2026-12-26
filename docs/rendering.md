@@ -105,6 +105,25 @@ If the trial falls back before 32 good windows (about 24 seconds at 60 Hz),
 double the required run of good windows up to 96. A sustained recovery
 restores the initial interval. Auto never selects Ultra.
 
+## Tracking actors behind scenery
+
+Set `"material": {"silhouette": "#ff7c43"}` on a node to keep it
+readable through a wall. The tint applies only to the hidden part of
+the actor in the main picture. It follows skinning, face winding,
+alpha cutouts and UV motion. Leave it off transparent effects.
+
+Both backends keep one bit of information per camera sample. It records
+whether a marked actor is visible. A second draw of the marked meshes
+blends the tint only where the depth test says the actor is farther
+away. Each successful blend locks that sample. Visible actors stay
+untouched and several hidden actors cannot stack up the brightness.
+At an overlap the first hidden layer in scene draw order supplies the
+tint. The browser uses a
+[stencil operation](https://developer.mozilla.org/en-US/docs/Web/API/WebGLRenderingContext/stencilOp)
+on the same 24-bit depth texture it samples for fog and contact shading.
+It marks actors at the end of the depth pass to keep the terrain fast.
+The effect needs no full-screen pass. Diagnostic views omit the tint.
+
 ## Light sources
 
 `light --id sun --size 3` sets a three-degree angular **diameter**. For a

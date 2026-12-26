@@ -45,8 +45,9 @@ struct Globals {
 @group(1) @binding(7) var coat_rough_map: texture_2d<f32>;
 @group(1) @binding(8) var coat_normal: texture_2d<f32>;
 // Of `parts` for each draw: its place, colour, glow and roughness, (metallic, cutoff, skin, kind),
-// (relief, occlusion, swatches of colour and glow), the way back into the part, then the UV shift, atlas flags, tree and rim light.
-const ROWS = 15u;
+// (relief, occlusion, swatches of colour and glow), the way back into the part, then the UV shift, atlas flags, tree, rim light,
+// diffuse transmission, water, lacquer and silhouette colour.
+const ROWS = 16u;
 
 struct Vertex {
   @location(0) at: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
@@ -711,6 +712,16 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   return passed(misty(marked(light(v, p.at, n, flat, color, metal, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror, parts[o + 12u], coat) + (shining + halo) * (1. - coat.weight), p.at, flat.y), p.at));
 }
 // Two of each, so that surfaces which mirror nothing do not pay for the others.
+@fragment fn silhouette_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+  let o = p.part * ROWS;
+  let extra = parts[o+5u];
+  let c = base(p);
+  if (c.a < extra.y || (abs(extra.w) > 1.5 && front != (extra.w > 0.))) { discard; }
+  let v = select(normalize(g.eye.xyz - p.at), -g.ray_z.xyz, g.ray_y.w < 0.);
+  let edge = 1. - saturate(abs(dot(p.normal,v))*inverseSqrt(max(dot(p.normal,p.normal),1e-16)));
+  return vec4f(parts[o+15u].rgb, .18+.42*edge);
+}
+
 @fragment fn part_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, false); }
 @fragment fn mirror_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, true); }
 

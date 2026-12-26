@@ -357,12 +357,13 @@ priv fn offsets(material: Material, tick: u64) -> math.Vec3 {
     math.Vec3.new((material.scroll.x.to_f64() * t % 1.0).to_f32(), (material.scroll.y.to_f64() * t % 1.0).to_f32(), atlas)
 }
 
-/// Fifteen vec4s, shared with ROWS in shader.blood.
-pub const PART_WORDS: u64 = 60
+/// Sixteen vec4s, shared with ROWS in shader.blood.
+pub const PART_WORDS: u64 = 64
 /// First index, count, first vertex, 8 texture slots (see Material.single_level)
-/// and the flag for a reflecting surface. Matches DRAW in the native bridge.
-pub const DRAW_WORDS: u64 = 12
-pub const MIRROR_FLAG: u64 = DRAW_WORDS - 1
+/// and the reflection and silhouette flags. Matches DRAW in the native bridge.
+pub const DRAW_WORDS: u64 = 13
+pub const MIRROR_FLAG: u64 = DRAW_WORDS - 2
+pub const SILHOUETTE_FLAG: u64 = DRAW_WORDS - 1
 
 /// Packed live-frame draw data ready for any single-pass renderer (such as b3d_web WebGL2).
 pub struct Packed {
@@ -453,6 +454,8 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
         let coat = if k.prism.is_some() || k.water.is_some() || k.mirror_y.is_some() { 0.0 } else { k.clearcoat }
         let orm = if k.rough_map is .Some(i) && rays { sent.layers[first+i].1.to_f32() } else { 0.0 }
         put3(mut parts, math.Vec3.new(coat, k.coat_roughness, if k.coat_normal.is_some() { k.coat_relief } else { 0.0 }), orm)
+        let show = paint.silhouette.is_some() && !k.blend
+        put3(mut parts, if paint.silhouette is .Some(c) { linear(c) } else { math.Vec3.ZERO }, 0.0)
         let place = place_of(lib, d, sent)
         if k.prism is .Some(prism) && !plane && d.joints.is_none() && !k.blend && k.cutoff <= 0.0 && k.translucency == 0.0 {
             if sent.facets[place].is_none() { sent.facets[place] = .Some(p.facets() ?? Facets {}) }
@@ -467,6 +470,7 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
         draws.push(vertex)
         for slot in sent.slots[sent.materials[d.model] + p.material] { draws.push(slot) }
         draws.push(if plane || rays && smooth[n] { 1 } else { 0 })
+        draws.push(if show { 1 } else { 0 })
     }
     std.Vec.append_copy(mut parts, tail)
     let joints = Vec.with_capacity<f32>(posed.joints.len() * 12)

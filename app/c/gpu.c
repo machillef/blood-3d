@@ -5,10 +5,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 2752, SLOTS = 4096, MAPS = 8, DRAW = MAPS + 4, HALVES = 7, SKY_SAMPLED = 63, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
+enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 2752, SLOTS = 4096, MAPS = 8, DRAW = MAPS + 5, HALVES = 7, SKY_SAMPLED = 63, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
 #define STR(s) (WGPUStringView){s, WGPU_STRLEN}
 #define HDR WGPUTextureFormat_RGBA16Float
 #define DEPTH WGPUTextureFormat_Depth32Float
+#define CAMERA_DEPTH WGPUTextureFormat_Depth24PlusStencil8
 
 static WGPUInstance instance;
 static WGPUSurface surface;
@@ -29,10 +30,10 @@ static WGPUBindGroup light_group, scene_group, plain_group, hdr_group, sum_group
 // clearcoat weight, clearcoat roughness and clearcoat normals.
 static struct { uint32_t slots[MAPS]; WGPUBindGroup group; } *looks;
 static uint32_t look_count;
-static WGPURenderPipeline shadow_pipes[2], lamp_pipe, part_pipe, floor_pipe, sky_pipe, add_pipe, finish_pipe, mirror_pipe, mirror_floor_pipe, bright_pipe, down_pipe, up_pipe;
+static WGPURenderPipeline shadow_pipes[2], lamp_pipe, silhouette_pipe, part_pipe, floor_pipe, sky_pipe, add_pipe, finish_pipe, mirror_pipe, mirror_floor_pipe, bright_pipe, down_pipe, up_pipe;
 static WGPUShaderModule module;
 static WGPUPipelineLayout scene;
-static uint32_t width, height, *draws, *draw_looks, draw_count, passes, smooth_floor;
+static uint32_t width, height, *draws, *draw_looks, draw_count, passes, smooth_floor, silhouettes;
 static int rebind;
 static char error[600];
 
@@ -85,7 +86,7 @@ static uint32_t look_of(const uint32_t *slots) {
   return look_count++;
 }
 
-typedef struct { const char *vs, *fs; WGPUTextureFormat color, depth; uint32_t samples; int mesh, add, no_write, far_is_zero; WGPUPipelineLayout layout; } Pipe;
+typedef struct { const char *vs, *fs; WGPUTextureFormat color, depth; uint32_t samples; int mesh, add, no_write, far_is_zero, silhouette; WGPUPipelineLayout layout; } Pipe;
 static WGPURenderPipeline pipeline(Pipe p) {
   static const WGPUVertexAttribute attrs[] = {
       {.format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0}, {.format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1},
@@ -97,6 +98,19 @@ static WGPURenderPipeline pipeline(Pipe p) {
   WGPUColorTargetState ct = {.format = p.color, .writeMask = WGPUColorWriteMask_All, .blend = p.add ? &blend : NULL};
   WGPUFragmentState fs = {.module = module, .entryPoint = STR(p.fs), .targetCount = p.color ? 1 : 0, .targets = &ct};
   WGPUDepthStencilState ds = {.format = p.depth, .depthWriteEnabled = p.no_write ? WGPUOptionalBool_False : WGPUOptionalBool_True, .depthCompare = p.no_write ? WGPUCompareFunction_Always : p.far_is_zero ? WGPUCompareFunction_Greater : WGPUCompareFunction_Less};
+  if (p.depth == CAMERA_DEPTH && !p.no_write) {
+    ds.stencilWriteMask = ds.stencilReadMask = 255;
+    ds.stencilFront = ds.stencilBack = (WGPUStencilFaceState){
+        .compare = p.silhouette ? WGPUCompareFunction_Equal : WGPUCompareFunction_Always,
+        .passOp = p.silhouette ? WGPUStencilOperation_IncrementClamp : WGPUStencilOperation_Replace};
+    if (p.silhouette) {
+      ds.depthCompare = WGPUCompareFunction_Greater;
+      ds.depthWriteEnabled = WGPUOptionalBool_False;
+      blend.color = (WGPUBlendComponent){WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha};
+      blend.alpha = (WGPUBlendComponent){WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_One};
+      ct.blend = &blend;
+    }
+  }
   return wgpuDeviceCreateRenderPipeline(device, &(WGPURenderPipelineDescriptor){.layout = p.layout, .vertex = {.module = module, .entryPoint = STR(p.vs), .bufferCount = p.mesh, .buffers = &layout}, .primitive = {.topology = WGPUPrimitiveTopology_TriangleList}, .multisample = {.count = p.samples, .mask = ~0u}, .depthStencil = p.depth ? &ds : NULL, .fragment = &fs});
 }
 
@@ -164,9 +178,9 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
     shadow_pipes[1] = pipeline((Pipe){"sky_vs", "shadow_fs", 0, DEPTH, 1, 1, .layout = lights});
     lamp_pipe = pipeline((Pipe){"lamp_vs", "lamp_fs", 0, DEPTH, 1, 1, .far_is_zero = 1, .layout = lights});
     wgpuPipelineLayoutRelease(lights);
-    part_pipe = pipeline((Pipe){"part_vs", "part_fs", HDR, DEPTH, 4, 1, .layout = scene});
-    floor_pipe = pipeline((Pipe){"floor_vs", "floor_fs", HDR, DEPTH, 4, .layout = scene});
-    sky_pipe = pipeline((Pipe){"screen_vs", "sky_fs", HDR, DEPTH, 4, .no_write = 1, .layout = scene});
+    part_pipe = pipeline((Pipe){"part_vs", "part_fs", HDR, CAMERA_DEPTH, 4, 1, .layout = scene});
+    floor_pipe = pipeline((Pipe){"floor_vs", "floor_fs", HDR, CAMERA_DEPTH, 4, .layout = scene});
+    sky_pipe = pipeline((Pipe){"screen_vs", "sky_fs", HDR, CAMERA_DEPTH, 4, .no_write = 1, .layout = scene});
     add_pipe = pipeline((Pipe){"screen_vs", "add_fs", HDR, 0, 1, .add = 1, .layout = scene});
     finish_pipe = pipeline((Pipe){"screen_vs", "finish_fs", screen_format, 0, 1, .layout = scene});
     bright_pipe = pipeline((Pipe){"screen_vs", "bright_fs", HDR, 0, 1, .layout = scene});
@@ -263,7 +277,7 @@ static void resize(uint32_t w, uint32_t h) {
   width = w, height = h;
   WGPUTextureUsage drawn = WGPUTextureUsage_RenderAttachment;
   color = view_of(texture(w, h, HDR, 4, 1, drawn));
-  depth = view_of(texture(w, h, DEPTH, 4, 1, drawn));
+  depth = view_of(texture(w, h, CAMERA_DEPTH, 4, 1, drawn));
   hdr = view_of(texture(w, h, HDR, 1, 1, drawn | WGPUTextureUsage_TextureBinding));
   sum = view_of(texture(w, h, HDR, 1, 1, drawn | WGPUTextureUsage_TextureBinding));
   hdr_group = tile_group(hdr), sum_group = tile_group(sum);
@@ -306,8 +320,8 @@ uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const
   if (nt) wgpuQueueWriteBuffer(queue, moving, 0, tree, nt * 4);
   // Made when first needed, since they take the driver a while.
   if (nt && !mirror_pipe) {
-    mirror_pipe = pipeline((Pipe){"part_vs", "mirror_fs", HDR, DEPTH, 4, 1, .layout = scene});
-    mirror_floor_pipe = pipeline((Pipe){"floor_vs", "mirror_floor_fs", HDR, DEPTH, 4, .layout = scene});
+    mirror_pipe = pipeline((Pipe){"part_vs", "mirror_fs", HDR, CAMERA_DEPTH, 4, 1, .layout = scene});
+    mirror_floor_pipe = pipeline((Pipe){"floor_vs", "mirror_floor_fs", HDR, CAMERA_DEPTH, 4, .layout = scene});
   }
   smooth_floor = floor;
   if (np) wgpuQueueWriteBuffer(queue, parts, 0, p, np * 4);
@@ -320,7 +334,13 @@ uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const
   void *next_looks = realloc(draw_looks, draw_count * 4 + 4);
   if (!next_looks) return fail("out of memory");
   draw_looks = next_looks;
-  for (uint32_t i = 0; i < draw_count; i++) draw_looks[i] = look_of(draws + i * DRAW + 3);
+  silhouettes = 0;
+  for (uint32_t i = 0; i < draw_count; i++) {
+    draw_looks[i] = look_of(draws + i * DRAW + 3);
+    silhouettes |= draws[i * DRAW + DRAW - 1];
+  }
+  if (silhouettes && !silhouette_pipe)
+    silhouette_pipe = pipeline((Pipe){"part_vs", "silhouette_fs", HDR, CAMERA_DEPTH, 4, 1, .silhouette = 1, .layout = scene});
   passes = 0;
   return !error[0];
 }
@@ -328,6 +348,7 @@ uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const
 static WGPURenderPassEncoder pass(WGPUCommandEncoder enc, WGPUTextureView to, WGPUTextureView resolve, WGPUTextureView z, float far, int keep) {
   WGPURenderPassColorAttachment ca = {.view = to, .resolveTarget = resolve, .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED, .loadOp = keep ? WGPULoadOp_Load : WGPULoadOp_Clear, .storeOp = resolve ? WGPUStoreOp_Discard : WGPUStoreOp_Store};
   WGPURenderPassDepthStencilAttachment da = {.view = z, .depthLoadOp = WGPULoadOp_Clear, .depthStoreOp = to ? WGPUStoreOp_Discard : WGPUStoreOp_Store, .depthClearValue = far};
+  if (z && z == depth) da.stencilLoadOp = WGPULoadOp_Clear, da.stencilStoreOp = WGPUStoreOp_Discard;
   return wgpuCommandEncoderBeginRenderPass(enc, &(WGPURenderPassDescriptor){.colorAttachmentCount = to ? 1 : 0, .colorAttachments = &ca, .depthStencilAttachment = z ? &da : NULL});
 }
 static void end(WGPURenderPassEncoder p) { wgpuRenderPassEncoderEnd(p), wgpuRenderPassEncoderRelease(p); }
@@ -337,17 +358,22 @@ static void send(WGPUCommandEncoder enc) {
   wgpuCommandBufferRelease(c), wgpuCommandEncoderRelease(enc);
 }
 // Draws the parts in `only`, or all of them, or those that do mirror the scene or do not. `side` goes to the shader with each part.
-enum { DULL, MIRROR, ALL };
+enum { DULL, MIRROR, ALL, SILHOUETTE };
 static void draw_parts(WGPURenderPassEncoder p, WGPURenderPipeline pipe, WGPUBindGroup group, const uint32_t *only, uint32_t n, uint32_t side, uint32_t which) {
   if (!n) return;
   wgpuRenderPassEncoderSetPipeline(p, pipe);
   wgpuRenderPassEncoderSetBindGroup(p, 0, group, 0, NULL);
   wgpuRenderPassEncoderSetVertexBuffer(p, 0, verts, 0, WGPU_WHOLE_SIZE);
   wgpuRenderPassEncoderSetIndexBuffer(p, indices, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
-  uint32_t last = ~0u;
+  uint32_t last = ~0u, ref = ~0u;
   for (uint32_t k = 0; k < n; k++) {
     uint32_t i = only ? only[k] : k, *d = draws + i * DRAW;
-    if (which != ALL && d[DRAW - 1] != which) continue;
+    if (which < ALL && d[DRAW - 2] != which) continue;
+    if (which == SILHOUETTE) {
+      if (!d[DRAW - 1]) continue;
+    } else if (silhouettes && group == scene_group && ref != d[DRAW - 1]) {
+      wgpuRenderPassEncoderSetStencilReference(p, ref = d[DRAW - 1]);
+    }
     if (draw_looks[i] != last) wgpuRenderPassEncoderSetBindGroup(p, 1, looks[last = draw_looks[i]].group, 0, NULL);
     wgpuRenderPassEncoderDrawIndexed(p, d[1], 1, d[0], d[2], side << 20 | i);
   }
@@ -382,7 +408,9 @@ uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *cast
   draw_parts(p, part_pipe, scene_group, NULL, draw_count, 0, rays ? DULL : ALL);
   // Last, so that nothing hidden sends out rays.
   if (rays) draw_parts(p, mirror_pipe, scene_group, NULL, draw_count, 0, MIRROR);
+  if (silhouettes) wgpuRenderPassEncoderSetStencilReference(p, 0);
   draw_screen(p, rays && smooth_floor ? mirror_floor_pipe : floor_pipe, plain_group, 6);
+  if (silhouettes) draw_parts(p, silhouette_pipe, scene_group, NULL, draw_count, 0, SILHOUETTE);
   end(p);
   p = pass(enc, sum, NULL, NULL, 1, passes > 0);
   draw_screen(p, add_pipe, hdr_group, 3);
@@ -484,7 +512,7 @@ void b3d_close(void) {
   light_group = scene_group = plain_group = hdr_group = sum_group = bloom_group = NULL;
   memset(half_groups, 0, sizeof half_groups);
   looks = NULL, look_count = 0;
-  shadow_pipes[0] = shadow_pipes[1] = lamp_pipe = part_pipe = floor_pipe = sky_pipe = add_pipe = finish_pipe = mirror_pipe = mirror_floor_pipe = bright_pipe = down_pipe = up_pipe = NULL;
+  shadow_pipes[0] = shadow_pipes[1] = lamp_pipe = silhouette_pipe = part_pipe = floor_pipe = sky_pipe = add_pipe = finish_pipe = mirror_pipe = mirror_floor_pipe = bright_pipe = down_pipe = up_pipe = NULL;
   module = NULL, scene = NULL;
   draws = draw_looks = NULL;
   width = height = draw_count = lamp_count = passes = smooth_floor = 0;

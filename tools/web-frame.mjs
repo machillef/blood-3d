@@ -197,7 +197,7 @@ try {
   await browser.close();
 }
 
-// Live allocations, not total uploads. The host uses RGBA8, RGB11/11/10, RG16F and D24
+// Live allocations, not total uploads. The host uses RGBA8, RGB11/11/10, RG16F, D24 and D24S8
 // (estimate 4 B/pixel each), except R8 clouds, RGBA16F and the RGBA32F joint palette.
 function trackStorage() {
   const proto = WebGL2RenderingContext.prototype, restore = [];

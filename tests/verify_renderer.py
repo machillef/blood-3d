@@ -13,7 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_program import (ROOT, atlas_pair, board, channel, check_channel, check_rain, inclined_glass,
+from test_program import (ROOT, atlas_pair, behind_wall, board, channel, check_channel, check_rain,
+                          check_silhouette, inclined_glass,
                           lacquer, light_chart, pixels, rain_plate, reflected_chart, check_reflected_chart,
                           reflector, check_spot, spotlight)
 
@@ -40,6 +41,12 @@ class Renderer(unittest.TestCase):
                         "--quality", quality, "--views", view, "--size", size, "--clip", clip],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
+
+    def test_silhouettes_do_not_accumulate_or_cover_visible_actors(self):
+        actors, scene = behind_wall()
+        self.nodes.extend(actors)
+        for quality in ("low", "high"):
+            check_silhouette(self, self.picture("200x120", "0,60,200,1", quality=quality, **scene)[0])
 
     def test_spotlight_follows_parent(self):
         nodes, scene = spotlight()

@@ -190,6 +190,32 @@ BALL = {"do": "add", "id": "ball", "shape": {"kind": "sphere", "radius": 0.5}, "
 LOOK = {"do": "camera", "eye": [0, 0.5, 4], "target": [0, 0.5, 0], "fov": 30}
 
 
+def behind_wall():
+    block = dict(kind="box", size=[.8, 1, .3], bevel=0)
+    actors = [(-1.5, 0), (-.5, 0), (-.5, -.5), (.5, 2), (.5, 0)]
+    nodes = [dict(id=f"actor{i}", shape=block, position=[x, 0, z],
+                  material=dict(glow="#00bb00", silhouette="#ff0000")) for i, (x, z) in enumerate(actors)]
+    nodes.append(dict(id="plain", shape=block, position=[1.5, 0, 0], material=dict(glow="#00bb00")))
+    nodes.append(dict(id="wall", shape=dict(kind="box", size=[5, 1, .2], bevel=0),
+                      position=[0, 0, 1], material=dict(glow="#0000bb")))
+    return nodes, dict(camera=dict(eye=[0, .5, 5], target=[0, .5, 0], ortho=1.5), sun=dict(intensity=0))
+
+
+def check_silhouette(test, row):
+    # One hidden actor, two hidden actors, a visible actor in front
+    # of the other two layers, and an unmarked actor behind the wall.
+    single, double, front, wall = (row[x] for x in (40, 80, 120, 160))
+    test.assertGreater(single[0], 65)
+    test.assertGreater(single[2], 55)
+    test.assertLess(single[1], 6)
+    for i in range(3):
+        test.assertAlmostEqual(single[i], double[i], delta=3)
+    test.assertGreater(front[1], 120)
+    test.assertLess(front[0] + front[2], 6)
+    test.assertGreater(wall[2], 120)
+    test.assertLess(wall[0] + wall[1], 6)
+
+
 def channel():
     # Looking down at 45 degrees. At each depth the image moves down
     # by cos(45) * tan(refracted angle) * depth rather than sin(45) * depth.
@@ -294,6 +320,13 @@ def check_spot(test, row):
 
 
 class Pictures(Program):
+    def test_silhouettes_do_not_accumulate_or_cover_visible_actors(self):
+        actors, scene = behind_wall()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=actors, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        for passes in (1, 4):
+            check_silhouette(self, pixels(self.draw(width=200, height=120, passes=passes))[60])
+
     def test_spotlight_follows_parent(self):
         nodes, scene = spotlight()
         self.scene.write_text(json.dumps(dict(blood3d=1, nodes=nodes, floor=dict(show=False),
@@ -877,7 +910,7 @@ class Doors(Program):
                      "material": {"water": {"filter": "#4795ad", "caustics": 0.38}, "mirror_y": 0.0}}),
             ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "material": {"prism": {"ior": 1.5, "filter": "#cdeeff"}}, "motion": [{"kind": "spin", "amount": 90}]}),
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]},
-                                  {"do": "update", "id": "rock", "material": {"color": "#667788"}},
+                                  {"do": "update", "id": "rock", "material": {"color": "#667788", "silhouette": "#ff9748"}},
                                   BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]},
                                   {"do": "update", "id": "ball", "material": {"translucency": 0.3, "transmission_color": "#d07744", "clearcoat": 0.8, "coat_roughness": 0.2}}]}),
             ("camera", {"fit": "scene", "azimuth": 40, "aperture": 0.16, "focus": 6}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
@@ -909,6 +942,8 @@ class Doors(Program):
                     for k, v in args.items():
                         words += [f"--{k}"] if v is True else [f"--{k}", v if isinstance(v, str) else json.dumps(v)]
                     answers.append(cli(*words, ok=name != "add" or args != {"id": "top"}))
+            saved = json.loads((home / "s.json").read_text())
+            self.assertEqual(next(n for n in saved["nodes"] if n["id"] == "rock")["material"]["silhouette"], "#ff9748")
             for a in answers:
                 a.pop("stats", None)
             sides[door] = json.dumps(answers).replace(str(home), ""), [(home / f).read_bytes() for f in ("s.json", "render.png", "turnaround.png")]

@@ -137,7 +137,8 @@ function makeFbo(kind, w, h) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
     }
-    if (kind === 2 || kind === 17 || kind === 26 || kind === 28) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);
+    if (kind === 2) depth = attachment(gl.DEPTH_STENCIL_ATTACHMENT, gl.DEPTH24_STENCIL8, gl.NEAREST, w, h);
+    if (kind === 17 || kind === 26 || kind === 28) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);
   }
   gl.bindTexture(gl.TEXTURE_2D, null);
   // Identical formats on a smaller grid have already passed. A status
