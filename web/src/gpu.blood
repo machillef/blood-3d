@@ -781,7 +781,7 @@ priv fn mirror(mut progs: Progs, p: b3d.Packed, v: View, height: f32) needs { Gl
     }
     Gl.uniform_mat4("u_view_proj", flip)
     Gl.uniform_vec4("u_eye", g[48].to_f64(), (2.0*height-g[49]).to_f64(), g[50].to_f64(), height.to_f64())
-    reflected_parts(p,flip,true,.None)
+    reflected_parts(p,flip,true,.Some(height))
 }
 
 /// Camera basis matches cube_face in the shaders. Extend the field
@@ -904,22 +904,30 @@ priv fn reflected_view(mut progs: Progs, g: [f32], below: bool) needs { Gl } {
     Gl.uniform_int("u_joints", 6)
 }
 
-priv fn reflected_parts(p: b3d.Packed, matrix: [f32], flipped: bool, below: Option<f32>) needs { Gl } {
+priv fn reflected_parts(p: b3d.Packed, matrix: [f32], flipped: bool, plane: Option<f32>) needs { Gl } {
     Gl.uniform_int("u_flipped",if flipped { 1 } else { 0 })
     // Submerged points can project into view from outside the frustum.
-    let seen = if below is .Some(y) {
+    // The mirror camera needs only the half-space above the same plane.
+    let seen = if plane is .Some(y) && !flipped {
         [n for n in 0..p.bounds.len() if p.bounds[n].min.y <= y]
+    } else if plane is .Some(y) {
+        [n for n in b3d.visible(p.bounds,matrix) if p.bounds[n].max.y >= y]
     } else { b3d.visible(p.bounds,matrix) }
-    for n in seen {
+    let first = 0u64
+    while first < seen.len() {
+        let n = seen[first]
         let po = n*b3d.PART_WORDS
-        if p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 || p.parts[po+23].abs() >= 2.5 { continue }
+        if p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 || p.parts[po+23].abs() >= 2.5 { first += 1; continue }
         skip_backs(p,n,flipped)
         surface(p,n)
         u4("u_glow", p.parts, po+16)
         u4("u_thin", p.parts, po+48)
         Gl.bind_texture(2,p.draws[n*b3d.DRAW_WORDS+5])
         Gl.bind_texture(3,p.draws[n*b3d.DRAW_WORDS+6])
-        draw_shape(p,[n])
+        let end = first+1
+        while end < seen.len() && end-first < INSTANCES && same_surface(p,n,seen[end]) { end += 1 }
+        draw_shape(p,seen[first..end])
+        first = end
     }
 }
 
