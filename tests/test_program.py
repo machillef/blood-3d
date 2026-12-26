@@ -474,6 +474,13 @@ class Pictures(Program):
         self.assertGreater(spot(), lit - 4, "what glows blocks no lamp")
         cli("update", self.scene, "--id", "post", "--material", "null", "--position", "0,0,2")
         self.assertGreater(spot(), lit - 4, "nothing behind the lamp blocks it")
+        # A second UV set can carry baked light on otherwise solid masonry.
+        board(self.dir / "stone.glb", [png(4, 4, lambda x, y: (135, 135, 135))], atlas=True,
+              emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0, "texCoord": 1})
+        stone = {**post, "id": "stone", "scale": [0.3, 1.5, 1], "shape": {"kind": "model", "file": "stone.glb"}}
+        cli("edit", self.scene, "--changes", "-", input=json.dumps([stone]))
+        self.assertLess(spot(passes=1), 4, "a baked lighting atlas does not let a lamp shine through")
+        cli("remove", self.scene, "--id", "stone")
         # A post a hand's width from the lamp, which may reach far.
         cli("update", self.scene, "--id", "post", "--position", "0,0,1.4")
         for far in 9, 100, 100000:
