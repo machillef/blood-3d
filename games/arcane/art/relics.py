@@ -109,6 +109,36 @@ def pad(path):
         light.slab(q, 0.144, 0.162, "#fff3c9", 0.008)
         trim.inset(0, 0, 0.149, 0.337, 0.36, a + 0.15, a + tau / 4 - 0.15, GOLD, 6)
     light.lathe(0, 0, [(0.09, 0.144), (0.077, 0.176)], "#fffff0", 4, tau / 8)
+    # A quarter turn per level. Only the face that has rolled into the
+    # recessed window at the front of the dial is visible from the board.
+    marks = Batch("Rank", light.mat)
+    for side in (-1, 1):
+        trim.block(side * 0.346, -0.762, 0.0, 0.056, 0.229, 0.255, GOLD, 0.016)
+    rims = [
+        stone.ring(
+            [(x, -0.774 + y, 0.113 + z) for y, z in [(0, 0.15), (-0.15, 0), (0, -0.15), (0.15, 0)]], "#39353a"
+        )
+        for x in (-0.33, 0.33)
+    ]
+    stone.join(*rims)
+    trim.block(0, -0.774, 0.244, 0.682, 0.037, 0.026, HONEY, 0.008)
+    trim.block(0, -0.911, 0.091, 0.667, 0.041, 0.042, HONEY, 0.011)
+    for level in range(1, 4):
+        angle = tau * (3 / 8 - level / 4)
+
+        def face(x, d):
+            return (
+                x,
+                -0.774 + cos(angle) * 0.116 + d * sin(angle),
+                0.113 + sin(angle) * 0.116 - d * cos(angle),
+            )
+
+        for i in range(level):
+            x = (i - (level - 1) * 0.5) * 0.201
+            marks.faces.append(
+                marks.ring([face(x - 0.063, 0), face(x, -0.081), face(x + 0.063, 0), face(x, 0.081)], IVORY)
+            )
+    loop(pivot(marks.object(), (0, -0.774, 0.113)), 4, turn=(1, 0, 0))
     for batch in (stone, trim, light):
         batch.object()
     export_glb(path)
