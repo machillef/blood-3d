@@ -30,6 +30,17 @@ Leave it out when evaluating gameplay. With `--native build/arcane`, the
 tool compares each tick, pose and game state against one native rehearsal.
 At 16:9 it also checks cameras if both builds report them.
 
+For example, move over a tower site, click it once and buy the first
+tower. The four-tick segment clicks on tick 64, including when sampled
+twice. Movement uses normalized viewport coordinates. A trailing
+`:right` sends a right click. The pointer stays put during later key
+presses. Use the real browser input tests for DOM buttons and tooltips.
+
+```sh
+node tools/web-frame.mjs dist/arcane.html build/site --native build/arcane \
+  --keys "1 n, 60, 2 @0.448:0.613, 4 @0.448:0.613:left, 1 1" --at 63,64,67,68
+```
+
 The optional comparison script uses NumPy and Pillow. It checks the
 framing, pose and game state before reporting errors in displayed RGB
 units. For new artwork use `--art` to allow pose changes. Older games

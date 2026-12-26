@@ -37,10 +37,20 @@ assert.ok(!values.script || !values.keys, "Use either --keys or --script");
 const keys = values.script ? readFileSync(values.script, "utf8").trim() : values.keys ?? "";
 assert.ok(!values.at || (!values.frames && !values.step), "--at replaces --frames and --step");
 const actions = keys ? keys.split(",").map(item => {
-  const match = /^(\d+)(?: ([^ A-Z]+))?$/.exec(item.trim());
+  const words = item.trim().split(" ");
+  let pointer;
+  if (words.length > 1 && /^@.*:/.test(words.at(-1))) {
+    const [x,y,button,...extra] = words.pop().slice(1).split(":");
+    if (extra.length || ![undefined, "left", "right"].includes(button) ||
+        ![x,y].every(s => /^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s) && +s <= 1)) {
+      throw new Error("Expected @x:y in the unit square, optionally followed by :left or :right");
+    }
+    pointer = { x:+x, y:+y, button };
+  }
+  const match = /^(\d+)(?: ([^ A-Z]+))?$/.exec(words.join(" "));
   if (!match || +match[1] < 1 || +match[1] > 100000) throw new Error("Invalid --keys segment " + item);
   const held = [...(match[2] ?? "")].map(c => ({ "<":1, ">":2, "^":3, v:4, _:32 })[c] ?? c.charCodeAt(0));
-  return { ticks: +match[1], held };
+  return { ticks: +match[1], held, pointer };
 }) : [];
 const end = actions.reduce((t, a) => t + a.ticks, 0);
 const offsets = values.at === undefined ? Array.from({ length: frames }, (_, i) => end + i * step)
@@ -133,7 +143,8 @@ try {
     const steps = [];
     while (elapsed < stop) {
       const a = actions[cursor], ticks = Math.min(stop - elapsed, a.ticks);
-      steps.push({ ticks, down: a.held.filter(k => !held.includes(k)), up: held.filter(k => !a.held.includes(k)) });
+      steps.push({ ticks, pointer:a.pointer, down: a.held.filter(k => !held.includes(k)), up: held.filter(k => !a.held.includes(k)) });
+      a.pointer = undefined;
       held = a.held;
       elapsed += ticks;
       a.ticks -= ticks;
@@ -141,10 +152,16 @@ try {
     }
     const state = await page.evaluate(({ steps, release, first }) => {
       const b = window.__B3D;
-      for (const { ticks, down, up } of steps) {
+      for (const { ticks, down, up, pointer } of steps) {
         for (const k of up) b.key(k, false);
         for (const k of down) b.key(k, true);
-        b.advance(ticks, false);
+        if (pointer?.button) {
+          b.click(pointer.x, pointer.y, pointer.button === "left" ? 0 : 2);
+          if (ticks > 1) b.advance(ticks - 1, false);
+        } else {
+          if (pointer) b.move(pointer.x, pointer.y);
+          b.advance(ticks, false);
+        }
       }
       for (const k of release) b.key(k, false);
       if (first) {

@@ -54,10 +54,25 @@ impl Game for Counter {
     fn tick(mut g: Counter, mut s: Stage, i: Input) {
         let _ = s.scene.tick
         g.ticks += 1
-        if i.down('e') || i.down(' ') { g.held += 1 }
+        if i.down('e') || i.down(' ') || i.mouse == math.Vec2.new(0.25,0.75) { g.held += 1 }
         if i.hit('e') || i.hit(' ') { g.hits += 1 }
+        if i.left_hit() && i.left_down() && i.down('e') { g.hits += 1 }
+        if i.right_hit() && i.right_down() && i.mouse == math.Vec2.new(0.0,1.0) { g.hits += 1 }
     }
     fn tell(g: Counter) -> std.json.Value { list([count(g.ticks), count(g.held), count(g.hits)]) }
+}
+test "a replay moves the pointer, clicks once and keeps its position across samples" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = hall()?
+        let script = "1 @0.25:0.75, 4 e @0.25:0.75:left, 3, 1 @0:1:right"
+        let frames = items(s.replay<Counter>(script, "", [1, 2, 5, 8, 9])?)
+        for (k, want) in [(0u64,"[1,1,0]"), (1,"[2,2,2]"), (2,"[5,5,2]"), (3,"[8,8,2]"), (4,"[9,8,3]")] {
+            assert at(frames[k], "game").encode() == want
+        }
+        for wrong in ["1 @1.1:0", "1 @0:-1", "1 @x:0", "1 @0:", "1 @:0", "1 @0:0:tap", "1 @0:1:left:right"] {
+            assert (try rehearse<Counter>("/hall.json", wrong, "")).is_err()
+        }
+    }
 }
 test "a script holds keys down and presses them once" {
     provide { std.sys.MemFs, NoGpu } {
