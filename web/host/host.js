@@ -7,9 +7,6 @@ if (!gl) {
   document.getElementById("loading-status").textContent = "This browser cannot draw the game: WebGL2 is off or missing. Turn on hardware acceleration, or try another browser.";
   throw new Error("WebGL2 is required");
 }
-const maxSide = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
-const fullFloat = !!gl.getExtension("EXT_color_buffer_float");
-const hasFloatColor = fullFloat || !!gl.getExtension("EXT_color_buffer_half_float");
 const views = ["lit", "depth", "normal", "ao", "shadow", "roughness", "indirect", "bloom", "albedo", "haze", "lights"];
 let view = 0, hovered = null;
 const hud = document.getElementById("hud");
@@ -28,9 +25,6 @@ quality.addEventListener("change", () => {
   if (!manual) try { localStorage.setItem("blood-3d.quality", quality.value); } catch {}
   quality.blur();
 });
-const anisoExt = gl.getExtension("EXT_texture_filter_anisotropic");
-const maxAniso = anisoExt ? Math.min(gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT), 8) : 1;
-
 const dec = new TextDecoder();
 const enc = new TextEncoder();
 const qs = new Map();
@@ -38,7 +32,8 @@ const $ = (s) => qs.get(s) ?? qs.set(s, document.querySelector(s)).get(s);
 
 let wasm, handle = 0n, activeProg = 0;
 const progs = [], locs = [], fbos = {}, texs = new Map(), vaosByBase = new Map();
-let vbo = null, ibo = null, emptyVao = gl.createVertexArray();
+let vbo, ibo, emptyVao, motesVao, motesBuf, jointsTex, jointCapacity, casterDepth;
+let maxSide, fullFloat, hasFloatColor, anisoExt, maxAniso, generation = 0;
 const barEls = [], popEls = [];
 
 const str = (p, n) => dec.decode(new Uint8Array(wasm.memory.buffer, p, n));
@@ -61,17 +56,6 @@ function makeWhiteTex() {
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
   return t;
 }
-texs.set(0, makeWhiteTex());
-
-let jointCapacity = 1;
-const jointsTex = gl.createTexture();
-gl.bindTexture(gl.TEXTURE_2D, jointsTex);
-gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, 1, 0, gl.RGBA, gl.FLOAT, new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0]));
-gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-
 function getVao(baseVertex) {
   let vao = vaosByBase.get(baseVertex);
   if (vao) return vao;
@@ -154,11 +138,6 @@ function makeFbo(kind, w, h) {
   return (fbos[kind] = { fb, tex, depth, w, h });
 }
 
-// Two views of the sun map: hardware comparisons and the underlying caster depth.
-const casterDepth = gl.createSampler();
-for (const key of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.samplerParameteri(casterDepth, key, gl.NEAREST);
-for (const key of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.samplerParameteri(casterDepth, key, gl.CLAMP_TO_EDGE);
-
 // Sampler objects follow the unit, even when a subsequent pass replaces
 // its texture. Restore the texture's own filter and comparison settings.
 const samplers = [];
@@ -171,7 +150,59 @@ function bindTexture(unit, texture, sampler = null) {
   gl.bindTexture(gl.TEXTURE_2D, texture);
 }
 
-let motesVao = null, motesBuf = null;
+// A restored context invalidates every GL object, including extension handles.
+// Blood sees a new generation and resends the assets on the next draw.
+function createResources() {
+  progs.length = locs.length = samplers.length = 0;
+  for (const key in fbos) delete fbos[key];
+  texs.clear();
+  vaosByBase.clear();
+  vbo = ibo = motesVao = motesBuf = null;
+  maxSide = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
+  fullFloat = !!gl.getExtension("EXT_color_buffer_float");
+  hasFloatColor = fullFloat || !!gl.getExtension("EXT_color_buffer_half_float");
+  anisoExt = gl.getExtension("EXT_texture_filter_anisotropic");
+  maxAniso = anisoExt ? Math.min(gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT), 8) : 1;
+  emptyVao = gl.createVertexArray();
+  texs.set(0, makeWhiteTex());
+
+  jointCapacity = 1;
+  jointsTex = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, jointsTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, 1, 0, gl.RGBA, gl.FLOAT, new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  // Two views of the sun map: hardware comparisons and the underlying caster depth.
+  casterDepth = gl.createSampler();
+  gl.samplerParameteri(casterDepth, gl.TEXTURE_COMPARE_MODE, gl.NONE);
+  for (const key of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.samplerParameteri(casterDepth, key, gl.NEAREST);
+  for (const key of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.samplerParameteri(casterDepth, key, gl.CLAMP_TO_EDGE);
+  generation++;
+}
+
+function restored() {
+  return new Promise(resolve => canvas.addEventListener("webglcontextrestored", resolve, { once: true }));
+}
+createResources();
+canvas.addEventListener("webglcontextlost", event => {
+  event.preventDefault();
+  if (handle) wasm.b3d_web_blur(handle);
+  actx?.suspend();
+  $("#loading").classList.remove("hidden");
+  $("#loading-status").textContent = "Waiting for your browser to restore graphics…";
+});
+canvas.addEventListener("webglcontextrestored", () => {
+  createResources();
+  if (window.__B3D) {
+    wasm.b3d_web_blur(handle);
+    wasm.b3d_web_advance(handle, 0, 1);
+    if (!document.hidden) actx?.resume();
+    $("#loading").classList.add("hidden");
+  }
+});
+
 
 // Made-up tones, and the sounds that the game brings. Browsers stay silent until the first press.
 let actx = null, noiseBuf = null, audioMuted = false, master = null;
@@ -234,6 +265,7 @@ function showError(err) {
 function checkLink(p) {
   if (p.linked) return;
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    if (gl.isContextLost()) return;
     const errors = (gl.getAttachedShaders(p) ?? []).map(s => gl.getShaderInfoLog(s));
     const fault = new Error(`${p.bloodName}: ${[gl.getProgramInfoLog(p), ...errors].filter(Boolean).join("\n")}`);
     showError(fault);
@@ -243,8 +275,10 @@ function checkLink(p) {
 }
 
 const calls = {
+  gl_generation: () => gl.isContextLost() ? 0 : generation,
   gl_program(np, nn, vp, vn, fp, fn) {
     const p = gl.createProgram();
+    if (!p) throw new Error("WebGL could not allocate a program.");
     p.bloodName = str(np, nn);
     for (const [kind, ptr, len] of [[gl.VERTEX_SHADER, vp, vn], [gl.FRAGMENT_SHADER, fp, fn]]) {
       const sh = gl.createShader(kind);
@@ -564,6 +598,7 @@ async function loadWasm(bytes) {
   });
   wasm = inst.exports;
   wasm.__wasm_call_ctors?.();
+  if (gl.isContextLost()) await restored();
   handle = wasm.b3d_web_create();
   gl.flush();
 }
@@ -633,6 +668,7 @@ async function boot() {
   addEventListener("resize", resize);
 
   await decoding;
+  if (gl.isContextLost()) await restored();
   const sp = enc.encode(bundle.scene);
   const spPtr = allocBytes(sp);
   const ok = wasm.b3d_web_start(handle, spPtr, sp.length);
@@ -719,7 +755,7 @@ async function boot() {
 
   if (!manual) {
     requestAnimationFrame(function loop(now) {
-      wasm.b3d_web_frame(handle, now);
+      if (!gl.isContextLost()) wasm.b3d_web_frame(handle, now);
       requestAnimationFrame(loop);
     });
   }

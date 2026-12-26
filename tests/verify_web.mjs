@@ -282,6 +282,35 @@ try {
       assert.deepEqual(water[level][17], water.high[2].map(n => Math.ceil(n / divisor)));
     }
     assert.ok(!water.medium[17]);
+    // A restored context has no programs, extensions, textures or buffers.
+    // Restore while a secondary camera is active, without a simulation tick.
+    const recovered = await page.evaluate(async () => {
+      const b = window.__B3D, canvas = document.querySelector("#gl");
+      const gl = canvas.getContext("webgl2"), loss = gl.getExtension("WEBGL_lose_context");
+      if (!loss) return "unsupported";
+      const once = type => new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error(type)), 10000);
+        canvas.addEventListener(type, e => { clearTimeout(timeout); resolve(e); }, { once: true });
+      });
+      const quality = b.quality();
+      b.quality("high");
+      b.advance(0, true);
+      const before = b.tell(), pixel = canvas.toDataURL();
+      const lost = once("webglcontextlost");
+      loss.loseContext();
+      if (!(await lost).defaultPrevented) return "unhandled";
+      const ready = once("webglcontextrestored");
+      // Wait until the browser has finished dispatching the loss event.
+      setTimeout(() => loss.restoreContext(), 0);
+      await ready;
+      const same = before.hash === b.tell().hash && before.tick === b.tell().tick;
+      b.advance(0, true);
+      const match = pixel === canvas.toDataURL() && gl.getError() === 0 && !!b.targets()[17];
+      b.quality(quality);
+      b.advance(0, true);
+      return same && match;
+    });
+    assert.ok(recovered === "unsupported" || recovered === true, String(recovered));
     assert.ok(!water.high[21] && !water.high[22]);
     await page.screenshot({ path: resolve(outDir, "arcane-harbor.png") });
     assert.equal((await press("b")).chapter, 1);
