@@ -112,6 +112,28 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     let title = if g.phase == .Title { 1.0 } else { g.arrival*g.arrival*(3.0-2.0*g.arrival) }
     s.scene.lamps[g.dawn].intensity = 10.8 * title
     s.scene.lamps[g.rim].intensity = 25.36 * title
+    if title > 0.0 {
+        // Follow every other corner of the upper girdle through the dawn
+        // light. The glass and its satellites turn and bob once in 4 s.
+        let turn = (s.scene.tick % 240).to_f32() * 0.026179939
+        for i in 0u64..4 {
+            let (z,x) = std.f32.sin_cos(turn + 0.8094 + i.to_f32()*1.5707963)
+            let incidence = ((-0.694*x - 0.72*z - 0.946)*18.4).max(0.0)
+            if incidence > 0.0 {
+                let spot = math.Vec3.new(10.2 + x*0.467, 1.97 + 0.119*std.f32.sin(turn), -z*0.467)
+                s.fx.glint(spot, 0x98ddff, 0.388, (5.1+1.12*std.f32.cos(turn))*incidence*incidence*title)
+            }
+        }
+        // Moving particles of pollen pick out the shaft behind the glass.
+        for i in 0u64..44 {
+            let k = i.to_f32()
+            let time = (t*0.21 + k*0.618034)%1.0
+            let (x,z) = std.f32.sin_cos(19.85*k)
+            let at = math.Vec3.new(9.46 + x*2.54 + 0.82*time, 0.5+2.8*time, 0.07+1.62*z+0.46*std.f32.cos(k*1.178+t))
+            let power = (0.46+0.36*std.f32.sin(k*3.07+t*2.7))*std.f32.sin(time*3.141593)
+            s.fx.glint(at, 0xffd881, 0.059 + 0.032*z, title*power*power*4.6)
+        }
+    }
     s.scene.lamps[g.spell_light].position = g.glare_at
     s.scene.lamps[g.spell_light].color = g.glare_color
     s.scene.lamps[g.spell_light].intensity = g.glare * 18.0
@@ -205,6 +227,15 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         if !boss(e.breed) && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: e.at.add(up(e.lift + b.tall + 0.15)), pct: e.hp / e.full, color: if e.chill > 0.0 { 0x5fd8ff } else { 0xcee978 } }) }
     }
 
+    // One glint follows a combined bounty even when a blast hit a whole pack.
+    for p in g.pops {
+        if p.gold <= 0 { continue }
+        let hop = (1.0-p.life)*2.25
+        if hop >= 1.0 { continue }
+        let arc = std.f32.sin(hop*3.141593)
+        let bead = p.at.add(math.Vec3.new(-0.38*arc, -0.41+0.48*hop, 0.03))
+        s.fx.glint(bead, 0xffc041, 0.46, 5.8*arc*arc)
+    }
     for f in g.fallen {
         let e = f.body
         let b = BREEDS[e.breed.to_u64()]
