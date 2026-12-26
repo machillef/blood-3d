@@ -39,8 +39,8 @@ fn play_through(careful: bool) -> Courtyard needs { std.sys.Fs, std.sys.Stdio } 
         if g.phase == .Boon { press(mut s, mut g, '1'); continue }
         if careful && n % 30 == 0 {
             let done = for (p, kind) in plan { if g.towers[p].kind == 0 { let _ = g.gold >= power(kind, 1).cost && g.build(mut s, p, kind); break false } 
-                if g.towers[p].level < 2 { let _ = g.gold >= power(kind, 2).cost && g.upgrade(mut s, p); break false } } else { true }
-            if done { for (p, kind) in plan { if g.towers[p].level < 3 { let _ = g.gold >= power(kind, 3).cost && g.upgrade(mut s, p); break } } }
+                if g.towers[p].level < 2 { let _ = g.gold >= power(kind, 2).cost && g.upgrade(mut s, p, false); break false } } else { true }
+            if done { for (p, kind) in plan { if g.towers[p].level < 3 { let _ = g.gold >= power(kind, 3).cost && g.upgrade(mut s, p, false); break } } }
             if g.meteor_wait <= 0.0 && g.enemies.len() > 4 && g.front() is .Some(at) { g.meteor(mut s, at) }
         } else if !careful && n % 30 == 0 {
             for (p, _) in plan { if g.towers[p].kind == 0 { let _ = g.gold >= 60 && g.build(mut s, p, ARCANE); break } }
@@ -101,5 +101,43 @@ test "repelling the last wave and killing the king are distinct outcomes" {
             for _ in 0..70u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
             assert g.fallen.len() == 0 && g.enemies.len() == 0
         }
+    }
+}
+
+test "rank three trades crowd control for focus and locks in one choice" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g, 'n')
+        g.gold = 2000
+        for k in 1u8..5 {
+            let p = k.to_u64()
+            assert g.build(mut s, p, k)
+            assert !g.upgrade(mut s, p, true)
+            assert g.upgrade(mut s, p, false)
+            let before = g.gold
+            assert g.upgrade(mut s, p, true) && !g.upgrade(mut s, p, false)
+            let t = g.towers[p]
+            let a = g.stats(t)
+            let b = power(k, 3)
+            assert t.focused && t.level == 3 && g.gold == before-b.cost
+            if k == ARCANE { assert a.range > b.range && a.wait > b.wait && a.pierce }
+            if k == PYRO { assert a.splash < b.splash && a.damage > b.damage }
+            if k == FROST { assert a.slow > b.slow && a.splash < b.splash }
+            if k == STORM { assert a.jumps < b.jumps && a.damage > b.damage }
+        }
+        g.chosen = .Some(1)
+        let (at, _) = g.road.sample(2.0)
+        let a = Enemy { id: 12, gone: 3.0, at, yaw: 0.0, breed: WING, hp: 100.0, full: 100.0 }
+        let b = Enemy { id: 13, gone: 1.0, at, yaw: 0.0, breed: SIEGE, hp: 120.0, full: 245.0 }
+        for key in [1u8, 2, 0] {
+            press(mut s, mut g, 't')
+            let t = g.towers[1]
+            assert t.priority == key && (t.worth(a, 20.0) > t.worth(b, 20.0)) == (key != 1)
+        }
+        g.chosen = .Some(2)
+        press(mut s, mut g, 't')
+        press(mut s, mut g, 't')
+        assert g.towers[2].priority == 0
     }
 }

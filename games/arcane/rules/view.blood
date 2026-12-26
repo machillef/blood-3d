@@ -1,0 +1,177 @@
+/// Pooled scene nodes, camera and environmental motion.
+namespace courtyard
+
+/// The seven fixed fire bowls light the court through its baked maps. All
+/// movement here uses the effects stream, leaving the wave and boon dice alone.
+fn embers(mut s: b3d.Stage) {
+    let tick = s.scene.tick
+    let t = (tick % 6000).to_f32()
+    if tick % 5 == 0 {
+        for (x,y,z) in [(-3.43f32,2.0f32,6.32f32),(0.8,1.77,6.32),(-8.58,2.71,-6.94),(-1.55,2.65,-9.05),(2.55,2.65,-9.05),(4.95,2.37,-7.18),(12.08,2.58,-7.16)] {
+            let at = math.Vec3.new(x,y,z)
+            let wind = std.f32.sin(t * 0.11 + x)
+            let foot = at.add(math.Vec3.new(wind*0.066, -0.023, 0.0))
+            s.fx.flame(foot, 0xff6413, 0.71 + 0.22*std.f32.sin(t * 0.33 + z + x), 0.28)
+            s.fx.flame(foot.add(math.Vec3.new(-0.136*wind,0.0,0.07)),0xffaf48,0.41,0.21)
+            if tick % 15 == 0 {
+                s.fx.drift(at, up(0.20), 0xff7d21, 0.87, 0.59, 0.22)
+                s.fx.drift(at, math.Vec3.new(0.23, 0.96 + std.f32.sin(x + t)*0.28, 0.0), 0xffb043, 0.042, 0.81, 2.25)
+            }
+        }
+    }
+    if tick % 8 == 0 {
+        let spot = math.Vec3.new((t*1.73)%23.0 - 11.5, (t*0.33)%2.9 + 0.5, (t*1.17)%14.0 - 7.0)
+        s.fx.drift(spot, math.Vec3.new(0.22, 0.24, std.f32.sin(t)*0.23), 0xffdf8c, 0.044, 2.8, 1.35)
+        for x in [-0.31f32, 0.54, 1.39] {
+            let spray = math.Vec3.new(x+std.f32.sin(t+x)*0.3,0.03,-7.31+std.f32.sin(0.74*t)*0.19)
+            s.fx.smoke(spray,0x95cbcf,1,0.46)
+            s.fx.drift(spray,math.Vec3.new(0.0,0.13,0.41),0x82cfdf,0.34,0.56,0.33)
+        }
+    }
+}
+
+/// Fixed, from above. It leans a little with the pointer, so that near things pass in front of far ones.
+fn Courtyard.look(g: Courtyard, mut s: b3d.Stage, aspect: f32) {
+    let far = (1.76 / aspect.max(0.5)).max(1.0) * g.zoom
+    let part = (1.0 - g.zoom) * 1.6
+    let shake = g.shake * g.shake * 0.172
+    let to = math.Vec3.new(g.aim.x * part * 0.35 + std.f32.sin(g.clock * 51.0) * shake, 0.2, 0.2 + g.aim.z * part * 0.35 + std.f32.sin(g.clock * 32.0) * shake)
+    let back = if g.flat { math.Vec3.new(0.0, 21.0, 22.0) } else { math.Vec3.new(g.sway, 20.5, 22.5) }
+    let table = b3d.Camera { eye: to.add(back.scale(far)), target: to, fov: 26.0, ortho: if g.flat { 7.1 * far } else { 0.0 } }
+    if g.phase == .Title || g.arrival > 0.0 {
+        let focus = math.Vec3.new(8.06, 1.43, -0.57)
+        let side = -1.84 + std.f32.sin(g.clock * 0.24) * 0.65 + g.sway
+        let offset = math.Vec3.new(side, 5.96, 8.43).scale((1.6/aspect.max(0.6)).max(1.0))
+        let first = b3d.Camera { eye: focus.add(offset), target: focus, fov: 26.0 }
+        s.scene.camera = if g.phase == .Title { first } else { first.transition(table, 1.0-g.arrival, .Smooth) }
+    } else { s.scene.camera = table }
+}
+
+/// Shows one more of a look this tick.
+priv fn Courtyard.put(mut g: Courtyard, mut s: b3d.Stage, look: u64, at: math.Vec3, turn: math.Vec3, size: math.Vec3) -> u64 {
+    if g.used[look] == g.copies[look].len() { let more = s.spawn(g.copies[look][0]); g.copies[look].push(more) }
+    let n = g.copies[look][g.used[look]]
+    g.used[look] += 1
+    s.scene.nodes[n].hidden = false
+    s.scene.nodes[n].position = at
+    s.scene.nodes[n].rotation = turn
+    s.scene.nodes[n].scale = size
+    n
+}
+/// The same, for something that shines.
+priv fn Courtyard.shine(mut g: Courtyard, mut s: b3d.Stage, look: u64, at: math.Vec3, turn: math.Vec3, size: math.Vec3, color: u32, strength: f32) -> u64 {
+    let n = g.put(mut s, look, at, turn, size)
+    s.scene.nodes[n].paint.color = .Some(color)
+    s.scene.nodes[n].paint.glow = .Some(color)
+    s.scene.nodes[n].paint.strength = strength
+    n
+}
+
+fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
+    for k in 0..g.used.len() { g.used[k] = 0 }
+    let t = g.clock
+    s.scene.lamps[g.sanctum_light].color = if g.hurt > 0.0 { 0xff4a5a } else { 0x7fe6ff }
+    s.scene.lamps[g.sanctum_light].intensity = 14.0 + std.f32.sin(t * 2.4) * 2.0 + g.hurt * 22.0
+    s.scene.lamps[g.spell_light].position = g.glare_at
+    s.scene.lamps[g.spell_light].color = g.glare_color
+    s.scene.lamps[g.spell_light].intensity = g.glare * 18.0
+
+    for p in 0..g.sites.len() {
+        let (w, at) = (g.towers[p], g.sites[p])
+        let color = COLORS[w.kind.to_u64()]
+        if w.kind > 0 {
+            let model = TOWER_LOOK + w.kind.to_u64() + 4 * (w.level.to_u64() - 1)
+            let kick = w.kick * w.kick
+            let rise = w.pop * w.pop * (2.28 - 3.28*w.pop)
+            let height = 1.0 + rise*(if w.level == 1 { 0.94 } else { 0.25 }) + w.charge*0.044 - kick*0.115
+            let width = 1.0 + kick*0.04 - w.charge*0.025
+            let turn = if w.kind == PYRO { w.yaw } else { std.f32.sin(w.yaw/DEGREES)*24.0 }
+            let n = g.put(mut s, model, at.add(up(0.099)), math.Vec3.new(0.0, turn, 0.0), math.Vec3.new(width, height, width))
+            s.scene.nodes[n].paint = b3d.Paint { strength: 0.89 + w.charge * w.charge * 1.17 + kick*1.49 }
+            if w.focused {
+                s.scene.nodes[n].paint.rim = .Some(0xffbe56)
+                s.scene.nodes[n].paint.rim_strength = 0.39 + w.charge*0.41
+            }
+        }
+        let chosen = g.chosen == .Some(p)
+        let focus = g.phase == .Play && !g.aiming && g.hover == .Some(p)
+        let pad = g.pads[p]
+        s.scene.nodes[pad].clip_time = .Some(w.level.to_f32() - w.pop*w.pop)
+        s.scene.nodes[pad].paint.strength = if chosen { 3.7 + std.f32.sin(t * 5.5) } else if focus { 2.4 } else { 1.0 }
+        if !chosen && focus { let _ = g.shine(mut s, HALO, at.add(up(0.17)), math.Vec3.ZERO, math.Vec3.splat(0.91 + std.f32.sin(t * 3.0) * 0.015), 0xbbf9e9, 2.2) }
+        if chosen && w.kind > 0 {
+            let tower = w
+            if w.level < 3 && (g.inspect == 'u' || g.inspect == 'e' && w.level == 2) {
+                tower.level += 1
+                tower.focused = g.inspect == 'e'
+            }
+            s.marks[0] = b3d.GroundRing { center: at, radius: g.stats(tower).range, color }
+        } else if chosen && g.preview > 0 {
+            let sample = Tower { kind: g.preview, level: 1 }
+            s.marks[0] = b3d.GroundRing { center: at, radius: g.stats(sample).range, color: COLORS[g.preview.to_u64()] }
+        }
+        if chosen { s.marks[1] = b3d.GroundRing { center: at, radius: 0.94, color: 0xffdb84 } }
+    }
+    if g.aiming { s.marks[0] = b3d.GroundRing { center: g.aim, radius: 2.7, color: 0xff7a2a } }
+
+    s.hud.bars.clear()
+    for e in g.enemies {
+        let b = BREEDS[e.breed.to_u64()]
+        let born = b3d.Ease.Out.sample((e.gone * 1.3 + 0.16).min(1.0)) * b.size
+        let size = math.Vec3.new(1.0+e.flash*0.052, 1.0-e.flash*0.064, 1.0+e.flash*0.052).scale(born)
+        let ease = e.flash * e.flash
+        let n = g.put(mut s, b.body, e.at.add(up(e.lift + 0.049)), math.Vec3.new(-ease*6.7, e.yaw, -ease*e.lane*11.0), size)
+        // The stride follows distance travelled. A chilled creature shortens its pace.
+        s.scene.nodes[n].clip_time = .Some(if b.body == 0 { e.age * b.speed / (2.0 * b.size) } else { e.age })
+        let hit = e.flash*e.flash*e.flash
+        let cold = if e.chill > 0.0 { e.chill.min(1.0) } else { 0.0 }
+        let look = b3d.Paint {
+            rim: .Some(if e.breed == WING { 0xff9267 } else { 0xfad5b2 })
+            rim_strength: if e.breed == WING || b.body == 0 { 0.28 } else { 0.16 }
+        }
+        if e.breed == BROOD { look.tint = .Some(0xffbb88) }
+        if cold > 0.0 { look.tint = .Some(0x77d4ff) }
+        if hit > 0.12 || cold > 0.0 {
+            look.rim = .Some(if hit > 0.12 { 0xffc477 } else { 0x48baff })
+            look.rim_strength = (if e.breed == KING { 0.49 } else { 1.0 }) * (0.79*cold + 1.21*hit)
+        }
+        s.scene.nodes[n].paint = look
+        if e.breed != KING && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: e.at.add(up(e.lift + b.tall + 0.15)), pct: e.hp / e.full, color: if e.chill > 0.0 { 0x5fd8ff } else { 0xcee978 } }) }
+    }
+
+    for f in g.fallen {
+        let e = f.body
+        let b = BREEDS[e.breed.to_u64()]
+        let u = f.age / f.duration
+        let sink = b3d.Ease.In.sample(u)
+        let side: f32 = if e.id % 2 == 0 { 1.0 } else { -1.0 }
+        let tilt = math.Vec3.new(-56.0*u, e.yaw + side*17.0*u, side*44.0*u)
+        let at = e.at.add(up(0.052 + e.lift*(1.0-sink) + b.tall*(0.10*u-0.46*sink)))
+        let n = g.put(mut s, b.body, at, tilt, math.Vec3.splat((1.0 - 0.81*sink)*b.size))
+        s.scene.nodes[n].clip_time = .Some(if b.body == 0 { e.age*b.speed/(2.0*b.size) } else { e.age })
+        s.scene.nodes[n].paint = b3d.Paint { tint: .Some(0x967272), rim: .Some(0xff833a), rim_strength: 1.17 * (1.0-u), strength: 1.0-u }
+    }
+
+    for q in g.shots {
+        let tangent = q.to.sub(q.from).add(up(q.arc*4.0*(1.0-2.0*q.t)))
+        let turn = b3d.aim_z(tangent, q.t*344.0)
+        let look = if q.kind == PYRO { CINDER } else if q.kind == FROST { ICICLE } else { NEEDLE }
+        let size = if q.kind == PYRO { math.Vec3.splat(0.473) } else { math.Vec3.new(0.418,0.418,0.58) }
+        let _ = g.put(mut s, look, q.at, turn, size)
+    }
+    for m in g.stars {
+        let turn = math.Vec3.new(m.t*219.0, m.t*314.0, 0.0)
+        let _ = g.put(mut s, CINDER, star_at(m), turn, math.Vec3.splat(1.49))
+        s.marks[1] = b3d.GroundRing { center: m.at, radius: 2.7, color: 0xff5a20 }
+    }
+    for b in g.beams {
+        let d = b.to.sub(b.from)
+        let distance = d.length()
+        if distance < 0.01 { continue }
+        let width = distance.max(1.42).min(2.5) * (0.51 + b.life * 3.1)
+        let flash: f32 = if b.life > 0.16 || b.life < 0.11 && b.life > 0.065 { 10.0 } else { 2.2 }
+        let _ = g.shine(mut s, BOLT, b.from, b3d.aim_z(d, b.seed * 40.0), math.Vec3.new(width, width, distance), 0xffca65, flash * (b.life * 16.0).min(1.0))
+    }
+    for k in 0..g.copies.len() { for j in g.used[k]..g.copies[k].len() { s.scene.nodes[g.copies[k][j]].hidden = true } }
+    g.words(mut s)
+}

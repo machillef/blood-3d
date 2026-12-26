@@ -78,9 +78,9 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
             else if !g.aiming && g.chosen.is_none() && g.hover is .Some(p) {
                 let w = g.towers[p]
                 if w.kind > 0 {
-                    let cost = if w.level < 3 { g.power(w.kind, w.level+1).cost } else { 0 }
+                    let cost = if w.level < 3 { power(w.kind, w.level+1).cost } else { 0 }
                     let rank = if cost == 0 { "Max rank" } else if g.gold < cost { "Need ${cost-g.gold} gold" } else { "Upgrade for $cost gold" }
-                    h.hint = "${TOWERS[w.kind.to_u64()]}  ${w.level}   ·   $rank"
+                    h.hint = "${w.name()}  ${w.level}   ·   $rank"
                 }
             }
             if !g.fighting {
@@ -99,6 +99,11 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
     if s.music != music { s.music = music }
 }
 
+fn Tower.name(t: Tower) -> str {
+    let k = t.kind.to_u64()
+    if t.level < 3 { TOWERS[k].clone() } else if t.focused { FOCUS[k].clone() } else { RANKS[k].clone() }
+}
+
 priv fn Courtyard.pad_menu(g: Courtyard, mut h: b3d.Hud, p: u64) {
     let w = g.towers[p]
     h.menu_low = true
@@ -112,14 +117,23 @@ priv fn Courtyard.pad_menu(g: Courtyard, mut h: b3d.Hud, p: u64) {
         }
         return
     }
-    let current = g.power(w.kind, w.level)
+    let current = g.stats(w)
     h.menu_style = "tower"
-    h.menu_title = "${TOWERS[w.kind.to_u64()]}   ·   ${if w.level == 1 { "I" } else if w.level == 2 { "II" } else { "III" }}"
-    h.menu_text = "${short(current.damage)} damage   ·   ${short(current.range)} range   ·   ${w.kills} kills"
+    h.menu_title = "${w.name()}   ·   ${if w.level == 1 { "I" } else if w.level == 2 { "II" } else { "III" }}"
+    h.menu_text = "${short(current.damage)} dmg   ·   ${short(current.range)} reach   ·   ${w.kills} kills"
     if w.level < 3 {
-        let next = g.power(w.kind, w.level+1)
-        let note = if g.gold < next.cost { "Need ${next.cost-g.gold} more gold" } else { "${short(next.damage)} damage   ·   ${short(next.range)} range" }
-        h.menu.push(b3d.HudButton { key: 'u', label: "Upgrade", price: "${next.cost}", ready: g.gold >= next.cost, note })
+        for alt in [false, true] {
+            if alt && w.level == 1 { break }
+            let t = Tower { kind: w.kind, level: w.level+1, focused: alt }
+            let next = g.stats(t)
+            let k = t.kind.to_u64()
+            let label = if t.level == 2 { "Upgrade" } else { t.name() }
+            let detail = if alt { SPECIALTY[k].clone() } else { "${short(next.damage)} damage   ·   ${short(next.range)} range" }
+            let note = if g.gold < next.cost { "$detail   ·   Need ${next.cost-g.gold} gold" } else { detail.clone() }
+            h.menu.push(b3d.HudButton { key: if alt { 'e' } else { 'u' }, label, price: "${next.cost}", ready: g.gold >= next.cost, note })
+        }
     }
+    let key = w.priority.to_u64()
+    h.menu.push(b3d.HudButton { key: 't', label: TARGETS[key].clone(), note: "${PREFER[key]}   ·   Change target" })
     h.menu.push(b3d.HudButton { key: 'x', label: "Sell", price: "+${w.spent * 7 / 10}", note: "Recover 70% of the gold spent" })
 }
