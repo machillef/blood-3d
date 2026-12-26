@@ -69,6 +69,35 @@ from `-light-1`. The report includes the changes. The profiler always
 measures the game's lighting. A different sun direction rebuilds local
 reflections if the scene uses them. Baked illumination remains fixed.
 
+## Choosing a WebGL preset
+
+Use the selector in the browser or call `__B3D.quality("high")` before
+the next draw. The world keeps the window aspect ratio and the HUD stays
+at display resolution. At 16:9 the fixed presets have these budgets.
+
+| Preset | World pixels | Sun map | Bloom levels | Additional lighting when enabled in the scene |
+| --- | --- | ---: | ---: | --- |
+| Low | Up to 1152 × 648 | 1024² | 2 | Analytical sky, dynamic lights and baked light |
+| Medium | Up to 1440 × 810 | 1536² | 3 | Filtered sky probe and a wider sun filter |
+| High | Window | 2048² | 4 | Local probes, contact shade, local shadows, reflections and refraction |
+| Ultra | Window with supersampling when it fits | 3072² | 4 | More shadow and contact samples, larger reflections and sharper underwater detail |
+
+On Low, the composite pass estimates edge coverage from five HDR samples
+under a luminance shoulder. Medium and High filter the tone-mapped image.
+The composite stores luma in alpha. A 3 × 3 neighbourhood gives four
+directions for reconstructing thin lines. Weighting both the slope and
+the second difference keeps a bright wire distinct from the dark pixels
+on either side. Follow long edges only where the colours on both sides
+are consistent. Two more pairs of samples locate the nearest turns.
+This needs no history across camera cuts, fast projectiles or menu changes.
+
+A single sample can still miss a subpixel wire. On Ultra the scene gets
+two samples per axis up to 1440 × 810 or 1.5 per axis up to 1920 × 1080,
+subject to device limits. Resolve the graded colours in linear light.
+At higher resolutions use the same edge filter as High. Diagnostics bypass
+both filters. The wire test in `tests/verify_renderer.py` measures the
+brightness and coverage of sloped geometry at known pixel widths.
+
 ## Automatic quality
 
 Auto starts on High, with at most 1920 × 1080 pixels. Use a fixed setting

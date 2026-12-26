@@ -1003,8 +1003,8 @@ void main() {
 }
 "#
 
-/// FXAA-style subpixel coverage. Search along the edge in display luminance,
-/// then move across it. The HUD is composited by the browser after this pass.
+/// Display-space coverage at a 1:1 resolve. The composite leaves luma
+/// in alpha. The browser draws the HUD independently at display resolution.
 pub const AA_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
@@ -1013,57 +1013,83 @@ uniform sampler2D u_tex;
 out vec4 out_col;
 
 float luma(vec2 p) { return textureLod(u_tex, p, 0.0).a; }
-#define LUMA_AT(i,j) textureLodOffset(u_tex,v_uv,0.0,ivec2(i,j)).a
+#define SAMPLE(i,j) textureLodOffset(u_tex, v_uv, 0.0, ivec2(i,j))
 
 void main() {
-    vec2 px = 1.0 / vec2(textureSize(u_tex, 0));
-    vec2 x = vec2(px.x, 0.0), y = vec2(0.0, px.y);
-    vec4 mid = texture(u_tex, v_uv);
-    float a = LUMA_AT(-1,0), b = LUMA_AT(1,0);
-    float c = LUMA_AT(0,-1), d = LUMA_AT(0,1);
-    float lo = min(mid.a, min(min(a,b), min(c,d)));
-    float hi = max(mid.a, max(max(a,b), max(c,d)));
+    vec4 m = SAMPLE(0,0);
+    vec4 a = SAMPLE(-1,0), b = SAMPLE(1,0), c = SAMPLE(0,-1), d = SAMPLE(0,1);
+    float lo = min(m.a, min(min(a.a,b.a), min(c.a,d.a)));
+    float hi = max(m.a, max(max(a.a,b.a), max(c.a,d.a)));
     float span = hi - lo;
-    if (span < max(0.045, hi * 0.13)) {
-        out_col = vec4(mid.rgb, 1.0);
+    if (span <= 0.032) {
+        out_col = vec4(m.rgb,1.0);
         return;
     }
-    float ac = LUMA_AT(-1,-1), bc = LUMA_AT(1,-1);
-    float ad = LUMA_AT(-1,1), bd = LUMA_AT(1,1);
-    float gx = abs(ac + bc - 2.0*c) + 2.0*abs(a + b - 2.0*mid.a) + abs(ad + bd - 2.0*d);
-    float gy = abs(ac + ad - 2.0*a) + 2.0*abs(c + d - 2.0*mid.a) + abs(bc + bd - 2.0*b);
-    vec2 across = gx > gy ? x : y;
-    vec2 along = gx > gy ? y : x;
-    vec2 jumps = (gx > gy ? vec2(a,b) : vec2(c,d)) - mid.a;
-    bool neg = abs(jumps.x) > abs(jumps.y);
-    across *= neg ? -1.0 : 1.0;
-    float delta = neg ? jumps.x : jumps.y;
-    float boundary = mid.a + delta * 0.5;
-    vec2 start = v_uv + 0.5 * across;
-    // The first search taps sit halfway between two known neighbours.
-    vec2 pair = gx > gy ? vec2(c,d) : vec2(a,b);
-    vec2 corners = gx > gy ? (neg ? vec2(ac,ad) : vec2(bc,bd)) : (neg ? vec2(ac,bc) : vec2(ad,bd));
-    vec2 change = 0.5*(pair+corners) - boundary;
-    vec2 dist = vec2(1.0);
-    float cutoff = max(0.01, abs(delta) * 0.25);
-    for (int i = 1; i < 5; ++i) {
-        float stepSize = i < 2 ? 1.0 : (i < 4 ? 1.5 : 3.0);
-        if (abs(change.x) < cutoff) {
-            dist.x += stepSize;
-            change.x = luma(start - along * dist.x) - boundary;
-        }
-        if (abs(change.y) < cutoff) {
-            dist.y += stepSize;
-            change.y = luma(start + along * dist.y) - boundary;
-        }
-        if (min(abs(change.x),abs(change.y)) >= cutoff) break;
+
+    // Prefer pairs that continue the centre's colour along an edge.
+    // A one-pixel wire has equal neighbours on both sides, so slope
+    // alone would mistake the direction across the wire for a flat area.
+    vec4 ac = SAMPLE(-1,-1), bc = SAMPLE(1,-1);
+    vec4 ad = SAMPLE(-1, 1), bd = SAMPLE(1, 1);
+    vec4 left = vec4(a.a,c.a,ac.a,ad.a);
+    vec4 right = vec4(b.a,d.a,bd.a,bc.a);
+    vec4 slope = abs(left-right);
+    vec4 bend = abs(left+right - 2.0*m.a);
+    vec4 w = vec4(1.0,1.0,0.44,0.44) / (0.21*span + 0.28*slope + 0.72*bend);
+    vec3 sum = w.x*(a.rgb+b.rgb) + w.y*(c.rgb+d.rgb) + w.z*(ac.rgb+bd.rgb) + w.w*(ad.rgb+bc.rgb);
+    float gain = smoothstep(0.032,0.14,span) * (0.39 + 0.17*smoothstep(0.09,0.43,span));
+    vec3 local = mix(m.rgb,sum*(0.5/dot(w,vec4(1))),gain);
+
+    // Long shallow steps have two consistent sides. Confirm at least
+    // one adjacent pair before following their boundary any farther.
+    vec2 cross_edge = 2.0*slope.xy + abs(vec2(ac.a+ad.a-bc.a-bd.a, ac.a+bc.a-ad.a-bd.a));
+    bool horizontal = cross_edge.y > cross_edge.x;
+    vec4 minus = horizontal ? c : a;
+    vec4 plus = horizontal ? d : b;
+    bool neg = abs(minus.a-m.a) > abs(plus.a-m.a);
+    vec4 other = neg ? minus : plus;
+    vec2 far = horizontal ? (neg ? vec2(ac.a,bc.a) : vec2(ad.a,bd.a)) : (neg ? vec2(ac.a,ad.a) : vec2(bc.a,bd.a));
+    vec2 near = horizontal ? vec2(a.a,b.a) : vec2(c.a,d.a);
+    vec2 err = abs(far-other.a) + abs(near-m.a);
+    float jump = abs(minus.a-plus.a);
+    float trust = smoothstep(max(0.12,0.82*span), max(0.22,0.98*span), jump);
+    trust *= 1.0-smoothstep(0.04,0.19,min(err.x,err.y)/span);
+    if (trust <= 0.0) {
+        out_col = vec4(local,1.0);
+        return;
     }
-    float edge = 0.5 - min(dist.x,dist.y) / (dist.x + dist.y);
-    if ((dist.x < dist.y ? change.x : change.y) * delta <= 0.0) edge = 0.0;
-    float mean = (2.0 * (a+b+c+d) + ac+bc+ad+bd) / 12.0;
-    float sub = smoothstep(0.0, 1.0, abs(mean - mid.a) / span);
-    vec2 uv = v_uv + across * max(edge, 0.65 * sub * sub);
-    out_col = vec4(textureLod(u_tex, uv, 0.0).rgb, 1.0);
+
+    // The first two midpoint samples already lie in the 3x3 window.
+    // Bound the cost to two more pairs, one bilinear fetch per midpoint.
+    vec2 px = 1.0 / vec2(textureSize(u_tex,0));
+    vec2 across = horizontal ? vec2(0.0,px.y) : vec2(px.x,0.0);
+    vec2 along = px-across;
+    vec2 start = v_uv + across*(neg ? -0.5 : 0.5);
+    float level = (other.a+m.a)*0.5;
+    vec2 change = (far+near)*0.5-level;
+    float delta = other.a-m.a;
+    vec2 cutoff = vec2(0.25*abs(delta));
+    // A neighbouring turn is half a pixel away. At 2.5 pixels a
+    // bilinear sample sees either half or all of the next step, so
+    // distinguish endpoints at 2.5 and 1.5 pixels. The final probe
+    // brackets more distant turns between 3 and 5 pixels.
+    vec2 dist = vec2(0.5);
+    for (int i=1; i<=2; i++) {
+        float stepSize = 2.5*float(i);
+        vec2 probe = vec2(luma(start - along*stepSize), luma(start + along*stepSize)) - level;
+        bvec2 openSide = lessThan(abs(change),cutoff);
+        change = mix(change,probe,openSide);
+        vec2 reach = i == 1 ? mix(vec2(1.5),vec2(2.5),lessThan(abs(probe),1.5*cutoff)) : vec2(4.0);
+        dist = mix(dist,reach,openSide);
+    }
+    bvec2 unbroken = lessThan(abs(change),cutoff);
+    dist = mix(dist,vec2(8.0),unbroken);
+    float turn = dist.x < dist.y ? change.x : change.y;
+    float cover = turn*delta > 0.0 ? 0.5 - min(dist.x,dist.y)/(dist.x+dist.y) : 0.0;
+    // With no visible turn the slope is unknown. Leave the edge
+    // mostly sharp. Always keep the centre as the majority sample.
+    if (all(unbroken)) cover = 0.10;
+    out_col = vec4(mix(local,mix(m.rgb,other.rgb,min(cover,0.42)),trust),1.0);
 }
 "#
 

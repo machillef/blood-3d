@@ -42,6 +42,36 @@ class Renderer(unittest.TestCase):
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
 
+    def test_thin_bright_wires_keep_coverage_on_a_shallow_diagonal(self):
+        # One metre spans 100 pixels. Each wire crosses many pixel phases
+        # along its length. Normalize against the broad wire's interior
+        # so the test measures coverage independently of the tone curve.
+        wires = [(1, 6), (1.3, 9), (12, 5)]
+        for i, (width, angle) in enumerate(wires):
+            slope = math.tan(math.radians(angle))
+            self.nodes.append(dict(id=f"wire{i}", position=[i - 1 + 1.4*slope, -1.4, 0],
+                                   rotation=[0, 0, angle], shape=dict(kind="box", size=[width/100, 3.4, .05], bevel=0),
+                                   material=dict(glow="#ffffff", strength=1.8)))
+        rows = self.picture("400x240", "50,40,300,160", camera=dict(eye=[0, 0, 5], target=[0, 0, 0], ortho=1.2),
+                            sun=dict(intensity=0))
+        black, white = rows[80][0][0], rows[80][250][0]
+        self.assertGreater(white - black, 150)
+        for i, (width, angle) in enumerate(wires):
+            slope = math.tan(math.radians(angle))
+            half = .5 * width / math.cos(math.radians(angle))
+            error, coverage = 0, 0
+            for y, row in enumerate(rows):
+                center = 50 + i*100 + (y - 79.5)*slope
+                for x in range(int(center)-9, int(center)+10):
+                    actual = (row[x][0]-black)/(white-black)
+                    # At this angle the horizontal overlap at mid-row
+                    # approximates the covered area of a square pixel.
+                    expected = max(0, min(x+1, center+half) - max(x, center-half))
+                    error += (actual - expected)**2
+                    coverage += actual
+            self.assertAlmostEqual(coverage / len(rows), 2*half, delta=.16)
+            self.assertLess(math.sqrt(error / len(rows)), .27 if i == 0 else .19)
+
     def test_silhouettes_do_not_accumulate_or_cover_visible_actors(self):
         actors, scene = behind_wall()
         self.nodes.extend(actors)
