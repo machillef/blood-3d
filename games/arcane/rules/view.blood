@@ -100,6 +100,7 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     s.scene.lamps[g.spell_light].position = g.glare_at
     s.scene.lamps[g.spell_light].color = g.glare_color
     s.scene.lamps[g.spell_light].intensity = g.glare * 18.0
+    for i in g.flares..s.scene.lamps.len() { s.scene.lamps[i].intensity = 0.0 }
 
     for p in 0..g.sites.len() {
         let (w, at) = (g.towers[p], g.sites[p])
@@ -113,6 +114,10 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             let turn = if w.kind == PYRO { w.yaw } else { std.f32.sin(w.yaw/DEGREES)*24.0 }
             let n = g.put(mut s, model, at.add(up(0.099)), math.Vec3.new(0.0, turn, 0.0), math.Vec3.new(width, height, width))
             s.scene.nodes[n].paint = b3d.Paint { strength: 0.89 + w.charge * w.charge * 1.17 + kick*1.49 }
+            let k = g.flares + p
+            s.scene.lamps[k].position = at.add(w.tip().scale(height))
+            s.scene.lamps[k].color = color
+            s.scene.lamps[k].intensity = 1.9 + w.charge*w.charge*3.0 + 6.6*kick + w.pop*4.8
             if w.focused {
                 s.scene.nodes[n].paint.rim = .Some(0xffbe56)
                 s.scene.nodes[n].paint.rim_strength = 0.39 + w.charge*0.41
@@ -177,12 +182,20 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         s.scene.nodes[n].paint = b3d.Paint { tint: .Some(0x967272), rim: .Some(0xff833a), rim_strength: 1.17 * (1.0-u), strength: 1.0-u }
     }
 
+    let k = g.flares + g.sites.len()
     for q in g.shots {
         let tangent = q.to.sub(q.from).add(up(q.arc*4.0*(1.0-2.0*q.t)))
         let turn = b3d.aim_z(tangent, q.t*344.0)
         let look = if q.kind == PYRO { CINDER } else if q.kind == FROST { ICICLE } else { NEEDLE }
         let size = if q.kind == PYRO { math.Vec3.splat(0.473) } else { math.Vec3.new(0.418,0.418,0.58) }
         let _ = g.put(mut s, look, q.at, turn, size)
+        if k < s.scene.lamps.len() {
+            s.scene.lamps[k].position = q.at
+            s.scene.lamps[k].color = COLORS[q.kind.to_u64()]
+            let power: f32 = if q.kind == PYRO { 7.3 } else { 2.3 }
+            s.scene.lamps[k].intensity = power * (q.t*5.0).min(1.0)
+            k += 1
+        }
     }
     for m in g.meteors {
         let turn = math.Vec3.new(m.t*219.0, m.t*314.0, 0.0)
