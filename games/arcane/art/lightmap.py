@@ -14,8 +14,12 @@ import numpy as np
 from materials import hex_to_linear, make_image
 
 
-def irradiance(points, normals, lights):
+def irradiance(points, normals, lights, surface):
     """Approximate a broad source with a soft core and a little wrap for spill."""
+    # Sample a tetrahedron inside the flame. Any two axes see it as a
+    # square. Trace only texels in range and on the light-facing side.
+    offsets = [Vector(v) for v in [(1, 1, 1), (-1, -1, 1), (1, -1, -1), (-1, 1, -1)]]
+    origins = (points + normals * 0.005).reshape(-1, 3)
     energy = np.zeros_like(points)
     for position, power, radius in lights:
         delta = np.array(position, np.float32) - points
@@ -23,12 +27,22 @@ def irradiance(points, normals, lights):
         facing = np.sum(delta * normals, axis=-1) / np.sqrt(distance2 + 0.035)
         cutoff = np.maximum(0, 1 - (distance2 / (radius * radius)) ** 2)
         weight = cutoff**2 * np.maximum(0, 0.21 + 0.79 * facing) / (math.pi * (distance2 + 0.25))
+        ends = [Vector(position) + d * (0.031 * radius) for d in offsets]
+        flat = weight.ravel()
+        for i in np.flatnonzero(flat > 1e-6):
+            origin = Vector(origins[i])
+            clear = 0
+            for end in ends:
+                ray = end - origin
+                if surface.ray_cast(origin, ray, ray.length)[2] is None:
+                    clear += 1
+            flat[i] *= clear / len(ends)
         energy += weight[..., None] * np.array(power, np.float32)
     return energy
 
 
-def radiance(points, normals, albedo, lights, bounce=0.0):
-    light = np.clip((irradiance(points, normals, lights) + bounce) * albedo, 0, 1)
+def radiance(light):
+    light = np.clip(light, 0, 1)
     return np.where(light < 0.0031308, 12.92 * light, 1.055 * light ** (1 / 2.4) - 0.055)
 
 
@@ -59,25 +73,18 @@ def emission(material, pixels, *, lossless=False):
     shader.inputs["Emission Strength"].default_value = 1
 
 
-def exchange(batch, lights, corners, normals, sky, ground, ambient):
+def exchange(surface, direct, albedo, corners, normals, sky, ground, ambient):
     """Gather one diffuse bounce and sky visibility on permanent stone.
 
     Each corner looks out over a cosine-weighted hemisphere. The struck face
     returns its diffuse response to fixed lamps and a broad sky. No mutable
     light or actor participates. The direct sun stays entirely dynamic.
     """
-    surface = BVHTree.FromPolygons(batch.points, batch.faces)
-    centres = np.array(corners.mean(axis=1), np.float32)
-    # Use each source patch's mean reflectance. Emission at the receiver is
-    # multiplied by its own albedo later, just like diffuse direct light.
-    colours = np.asarray(batch.colours, np.float32)
-    albedo = np.asarray([colours[list(f)].mean(axis=0) for f in batch.faces]) * 0.76
+    centres = corners.mean(axis=1)
     # Approximate the map's broad diffuse probe with two hemispheres.
     upper = 0.5 + 0.5 * normals[:, 2:3]
     top, bottom = np.array([hex_to_linear(sky), hex_to_linear(ground)], np.float32) * ambient
     skylight = upper * top + (1 - upper) * bottom * 0.5
-    sources = albedo * (skylight + irradiance(centres, normals, lights))
-    sources = np.vstack([sources, np.zeros((1, 3), np.float32)])
     count = 32
     rays = []
     for i in range(count):
@@ -104,9 +111,14 @@ def exchange(batch, lights, corners, normals, sky, ground, ambient):
                     continue
                 hits[i, k, r] = face
                 weights[i, k, r] = (1 - dist / 4) ** 2
+    visibility = 1.0 - weights.mean(axis=2)
+    # A sheltered patch reflects only the sky and lamp light it can see.
+    # Average its exitance, preserving variations in tint along the face.
+    incident = direct + (skylight * visibility.mean(axis=1, keepdims=True))[:, None, :]
+    sources = (incident * albedo).mean(axis=1)
+    sources = np.vstack([sources, np.zeros((1, 3), np.float32)])
     bounce = (sources[hits] * weights[..., None]).mean(axis=2)
-    visibility = np.maximum(0.16, 1.0 - weights.mean(axis=2))
-    return visibility, bounce
+    return np.maximum(0.16, visibility), bounce
 
 
 def masonry(batch, lights, *, sky, ground, ambient):
@@ -160,7 +172,12 @@ def masonry(batch, lights, *, sky, ground, ambient):
             .reshape(size[1], size[0], channels)
         )
 
-    visibility, bounce = exchange(batch, lights, corners, normals, sky, ground, ambient)
-    light = radiance(points, normals[:, None, :], albedo, lights, weights @ bounce)
+    surface = BVHTree.FromPolygons(batch.points, batch.faces)
+    # Inset the perimeter a little so rays start on the intended face.
+    sites = 0.95 * points + 0.05 * corners.mean(axis=1, keepdims=True)
+    direct = irradiance(sites, normals[:, None, :], lights, surface)
+    visibility, bounce = exchange(surface, direct, albedo, corners, normals, sky, ground, ambient)
+    light = radiance((direct + weights @ bounce) * albedo)
     emission(batch.mat, pack(light), lossless=True)
     occlusion(batch.mat, pack(weights @ visibility[..., None])[..., 0])
+    return surface

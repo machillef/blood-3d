@@ -192,7 +192,7 @@ def garden(path):
     clear_scene()
     rng = random.Random(948)
     site = Site()
-    heights = terrain(site, False)
+    heights = terrain(site)
     ground = lambda x, y: ground_z(heights, x, y)
     wood = Batch("Root and bough", grain("Bark", 603, 128), 1.1)
     leaves = Sprigs(spray())

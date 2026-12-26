@@ -32,11 +32,12 @@ result = {"built": True}
 - The ground uses a 512-square occlusion atlas. Sixteen horizon searches
   account for permanent obstacles. The sun, moving branches, combatants
   and player buildings are absent from this bake. `lightmap.py` evaluates
-  local diffuse spill from the fixed fire bowls and water onto the terrace
-  and into individual charts for the arcade stones. The masonry in all three
-  maps also receives one diffuse bounce. Each corner sends 32 cosine-weighted
-  rays into permanent stone. Hits return the facing patch's tint, lamp spill
-  and a two-hemisphere approximation to the map's ambient light. When changing
+  diffuse spill from fixed fire bowls and water on the terrace and stone.
+  Four visibility rays per receiver sample different parts of each local
+  source. The masonry in all three maps also receives one diffuse bounce.
+  Each corner sends 32 cosine-weighted rays into permanent stone. Hits
+  return the facing patch's tint, visible lamp light and the portion of
+  the two-hemisphere sky that reaches that patch. When changing
   a chapter's sky or ground colour, update the bake in its builder too.
   This light is fixed. Sun shadows and actor lights remain dynamic.
   UV1 carries the standard glTF emission and occlusion maps. Both masonry

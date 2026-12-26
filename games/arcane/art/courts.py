@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from craft import Batch, radial, tint
-from lightmap import emission, occlusion, masonry, radiance
+from lightmap import emission, irradiance, masonry, occlusion, radiance
 from materials import (
     clear_scene,
     export_glb,
@@ -314,7 +314,7 @@ def flagstones(site, stone, inlay, rng):
         site.solid(*site.point(d, 0), 0.63, 1.75, 0.085)
 
 
-def terrain(site, surface=True):
+def terrain(site, casters=None):
     x0, y0, w, h = BOUNDS
     nx, ny = 132, 108
     y, x = np.mgrid[:ny, :nx].astype(float)
@@ -340,7 +340,7 @@ def terrain(site, surface=True):
     pool = ((x - 0.5) / 3.49) ** 2 + ((y - 8.1) / 2.05) ** 2
     relief -= (1 - smoothstep(0.84, 1.45, pool)) * 0.85
     relief -= 0.51 * smoothstep(5.35, 7.82, -y)
-    if not surface:
+    if casters is None:
         return relief
     colour = np.where((pool < 1.18)[..., None], rgb("#364748"), colour)
     colour *= (0.84 + 0.16 * smoothstep(0.4, 1.8, line))[..., None]
@@ -356,7 +356,8 @@ def terrain(site, surface=True):
         np.float32
     )
     colour_map = colour[rows, cols] * 0.72
-    emission(ground, radiance(points, [0, 0, 1], colour_map, site.lights))
+    light = irradiance(points, np.array([0, 0, 1], np.float32), site.lights, casters)
+    emission(ground, radiance(light * colour_map))
     lawn = Batch("Terrace", ground, 0.215, True)
     lawn.points = np.stack([x, y, relief], axis=-1).reshape(-1, 3).tolist()
     lawn.colours = colour.reshape(-1, 3).tolist()
@@ -655,10 +656,10 @@ def courtyard(path):
     aqueduct(site, stone, iron, light, rng)
     water()
     site.lights.append(((0.5, 7.1, 0.51), (0.17, 1.72, 2.22), 3.5))
-    terrain(site)
-    masonry(
+    casters = masonry(
         stone, site.lights, sky=site.air["zenith"], ground=site.air["ground"], ambient=site.air["ambient"]
     )
+    terrain(site, casters)
     for batch in (iron, light):
         batch.object()
     export_glb(path, charts=stone.mat)
