@@ -80,6 +80,17 @@ fn Courtyard.look(g: Courtyard, mut s: b3d.Stage, aspect: f32) {
         let focus = math.Vec3.new(0.0, 0.0, 1.3)
         let arc = math.Vec3.new(1.34*std.f32.sin(g.clock*0.27),18.18,23.66)
         s.scene.camera = b3d.Camera { eye: focus.add(arc.scale((1.76 / aspect.max(0.6)).max(1.0))), target: focus, fov: 28.0 }
+    } else if g.phase == .Won || g.phase == .Lost {
+        // Leave the left half for the result. The glass stays on the
+        // focal plane even as the camera glides around the dial.
+        let a = -0.26 + 0.087*std.f32.sin(g.ending.to_f32()*0.0042)
+        let (x,z) = std.f32.sin_cos(a)
+        let wide = aspect.max(0.6)
+        let scale = (1.62 / wide).max(1.0)
+        let target = math.Vec3.new(10.2,1.65,0.0).sub(math.Vec3.new(z,0.0,-x).scale(0.977*wide*scale))
+        let eye = target.add(math.Vec3.new(8.72*x,3.93,8.72*z).scale(scale))
+        let end = b3d.Camera { eye, target, fov: 26.0, aperture: 0.19, ortho: if g.flat { 2.21*scale } else { 0.0 } }
+        s.scene.camera = table.transition(end,g.ending.to_f32() / 78.0,.Smooth)
     } else if g.phase == .Title || g.arrival > 0.0 {
         let focus = math.Vec3.new(8.06, 1.43, -0.57)
         let side = -1.84 + std.f32.sin(g.clock * 0.24) * 0.65 + g.sway
@@ -119,6 +130,52 @@ fn Enemy.shield(e: Enemy, mut s: b3d.Stage, broken: bool) {
     s.fx.shell(e.at.add(up(1.12)), 0x50ffe4, 2.24, power, age, broken)
 }
 
+const BREAK_AT: u64 = 67
+
+/// The break clip begins at the intact stone's exact spin and height.
+/// The field holds the pieces apart while the last recoil dies away.
+priv fn Courtyard.ending_shot(g: Courtyard, mut s: b3d.Stage) {
+    let rig = g.fixtures
+    let lost = g.phase == .Lost
+    let broken = lost && g.ending >= BREAK_AT
+    s.scene.nodes[rig.heart].hidden = broken
+    s.scene.nodes[rig.shards].hidden = !broken
+    s.scene.nodes[rig.heart].paint = b3d.Paint {}
+    if !lost && g.phase != .Won { return }
+    let age = (g.ending.to_f32()-BREAK_AT.to_f32()) * DT
+    let pulse = (1.0 - age.abs()*2.5).max(0.0)
+    let power = b3d.Ease.Smooth.sample(g.ending.to_f32()/76.0)
+    let center = math.Vec3.new(10.2,1.71,0.0)
+    let color: u32 = if lost { 0xff3925 } else { 0xffc55f }
+    if lost {
+        // Drain the daylight. Re-entering a court restores its authored sky.
+        s.scene.sun.intensity = g.fields[g.chapter].sun.intensity * (1.0 - power*0.88)
+        s.scene.air.ambient = g.fields[g.chapter].air.ambient * (1.0 - power*0.68)
+    }
+    s.scene.lamps[rig.sanctum_light].color = color
+    s.scene.lamps[rig.sanctum_light].intensity = 14.0 + 46.0*pulse*pulse
+    s.scene.lamps[rig.dawn].intensity = (if lost { 6.0 } else { 16.0 }) * power
+    s.scene.lamps[rig.rim].intensity = (if lost { 8.0 } else { 38.0 }) * power
+    if g.ending == BREAK_AT {
+        s.fx.sparks(center, color, 42, 4.2)
+        s.fx.ripple(center, color, 1.9, 0.74)
+        if lost { s.sample(b3d.Sample { id: "crackle", gain: 0.84, pan: 0.36, rate: 0.79 }) }
+    }
+    if pulse > 0.0 { s.fx.glint(center,0xfff3df,1.14,pulse*pulse*9.0) }
+    if broken {
+        let at = (s.scene.tick-(g.ending-BREAK_AT)) % 240
+        let angle = at.to_f32()*0.026179939 + age*(0.09+1.48/(1.0+age*3.7))
+        let n = rig.shards
+        s.scene.nodes[n].position.y = 0.119*std.f32.sin(angle)
+        s.scene.nodes[n].rotation.y = (angle*DEGREES)%360.0
+        s.scene.nodes[n].clip_time = .Some(age.min(1.99))
+        s.scene.nodes[n].paint = b3d.Paint { strength: 0.34+pulse, rim: .Some(0xff521d), rim_strength: 0.24 }
+        s.fx.glint(center,0xff4827,0.99,3.6+0.7*std.f32.sin(age*2.0))
+    } else {
+        s.scene.nodes[rig.heart].paint.strength = 1.0 + power*0.21 + pulse*pulse*3.3
+    }
+}
+
 fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     for k in 0..g.used.len() { g.used[k] = 0 }
     let t = g.clock
@@ -136,7 +193,9 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     s.scene.lamps[rig.sanctum_light].color = if g.hurt > 0.0 { 0xff4a5a } else { 0x549aff }
     s.scene.lamps[rig.sanctum_light].intensity = 12.5 + std.f32.sin(t * 2.4) * 1.85 + g.hurt * 22.0
     // Rake the engraved dial at sunrise, fading into the time of day of the chosen court.
-    let title = if g.phase == .Title { 1.0 } else { g.arrival*g.arrival*(3.0-2.0*g.arrival) }
+    let title = if g.phase == .Title { 1.0 } else if g.phase == .Won {
+        b3d.Ease.Smooth.sample(g.ending.to_f32()/76.0)
+    } else { g.arrival*g.arrival*(3.0-2.0*g.arrival) }
     s.scene.lamps[rig.dawn].intensity = 10.8 * title
     s.scene.lamps[rig.rim].intensity = 25.36 * title
     if title > 0.0 {
@@ -161,6 +220,7 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             s.fx.glint(at, 0xffd881, 0.059 + 0.032*z, title*power*power*4.6)
         }
     }
+    g.ending_shot(mut s)
     s.scene.lamps[rig.spell_light].position = g.glare_at
     s.scene.lamps[rig.spell_light].color = g.glare_color
     s.scene.lamps[rig.spell_light].intensity = g.glare * 18.0
@@ -297,7 +357,7 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             look.rim_strength += 0.8 + 0.22*std.f32.sin(t*6.0)
         }
         s.scene.nodes[n].paint = look
-        if marked || !boss(e.breed) && e.hp < e.full && e.hp > 0.0 {
+        if g.phase != .Lost && (marked || !boss(e.breed) && e.hp < e.full && e.hp > 0.0) {
             s.hud.bars.push(b3d.HudBar { world: e.overhead(), pct: e.hp / e.full, lost: e.lost, marked, color: if e.chill > 0.0 { 0x5fd8ff } else { 0xcee978 } })
         }
     }

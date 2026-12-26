@@ -304,7 +304,10 @@ try {
     if (process.env.B3D_LDR) assert.ok(!config.hdr && !config.targets.ultra[15]);
     // With a real mouse: the buttons of the page, and a circle in the world.
     const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);
-    const press = async (key) => { await page.locator(`#hud button[data-key="${key.charCodeAt()}"]`).click(); return step(2); };
+    const press = async (key) => {
+      await page.locator(`#hud button[data-key="${key.charCodeAt()}"]:visible`).click();
+      return step(2);
+    };
     assert.equal((await press("m")).phase, "campaign");
     await page.locator('#hud button[data-key="100"]').click();
     const scout = await page.evaluate(() => {
@@ -603,6 +606,18 @@ try {
     await page.evaluate(() => localStorage.setItem("blood-3d.test", "{"));
     await page.reload();
     assert.equal((await again()).towers, 0);
+    // Leave the road undefended through the first draft. The result
+    // identifies the last leak and retries from the wave's build window.
+    await press("n");
+    assert.equal((await step(4500)).phase, "boon");
+    await press("1");
+    const breach = await step(2000);
+    assert.deepEqual([breach.phase, breach.wave, breach.breach], ["lost", 3, "bloodwing"]);
+    assert.match(await page.locator("#menu-guide").textContent(), /bloodwing.*Pyro/);
+    assert.ok(await page.locator("#menu-guide small").isVisible());
+    const retry = await press("n");
+    assert.deepEqual([retry.phase, retry.wave, retry.fighting, retry.lives], ["play", 2, false, 2]);
+    assert.ok(await page.locator("#menu-guide").isHidden());
     await page.addInitScript(() => {
       Object.defineProperty(window, "localStorage", { get() { throw new DOMException("Storage disabled"); } });
     });

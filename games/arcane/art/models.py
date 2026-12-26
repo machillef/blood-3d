@@ -9,7 +9,7 @@ from grove import garden
 from harbor import harbor
 from portal import portal
 from relics import pad
-from sanctum import sanctum
+from sanctum import heart, sanctum, shards
 from salvo import cinder, dart, rime, scorch
 from towers import POWER, tower
 from wardens import admiral, wyrm
@@ -23,6 +23,8 @@ STATIC = {
     "pad": pad,
     "portal": portal,
     "sanctum": sanctum,
+    "heart": heart,
+    "shards": shards,
     "cinder": cinder,
     "scorch": scorch,
     "rime": rime,

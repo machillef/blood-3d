@@ -73,6 +73,7 @@ struct Pop { at: math.Vec3, text: str, color: u32, life: f32, gold: i32 = 0, ris
 /// together so a reset cannot quietly retarget a light or effect to index 0.
 @derive(Copy) struct Fixtures {
     portal: u64, portal_light: u64, spell_light: u64, sanctum_light: u64
+    heart: u64, shards: u64
     dawn: u64, rim: u64, rain: u64, scorch: b3d.DecalSource, rime: b3d.DecalSource
     cradles: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
     /// One light per site and six shared by the boss and shots.
@@ -96,6 +97,9 @@ pub struct Courtyard {
     /// Restored checkpoints wait for an explicit start, with at most one call bonus.
     prepared: Option<i32> = .None
     phase: Phase = Phase.Title
+    /// Presentation ticks since the outcome. Independent of combat speed.
+    ending: u64 = 0
+    breach: u8 = 0
     scout: u64 = 0
     gold: i32 = 170
     lives: i32 = 20
@@ -151,6 +155,7 @@ pub struct Courtyard {
 pub impl b3d.Game for Courtyard {
     fn start(mut s: b3d.Stage) -> Courtyard fails { b3d.Fault } {
         let fixtures = Fixtures {
+            heart: s.node("heart")?, shards: s.node("shards")?
             scorch: s.decal_source("scorch")?, rime: s.decal_source("rime")?
             spell_light: s.lamp("spell-light")?, sanctum_light: s.lamp("sanctum-light")?
             portal: s.node("portal")?, portal_light: s.lamp("portal-light")?
@@ -181,6 +186,7 @@ pub impl b3d.Game for Courtyard {
     }
 
     fn tick(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
+        if g.phase == .Won || g.phase == .Lost { g.ending += 1 }
         if !g.phase.stopped() {
             g.clock += DT
             g.arrival = (g.arrival - DT * 1.25).max(0.0)
@@ -200,6 +206,15 @@ pub impl b3d.Game for Courtyard {
             if g.fast && g.phase == .Play {
                 s.step_fx()
                 g.step(mut s)
+            }
+            if g.phase == .Won || g.phase == .Lost {
+                // Never pin an arrow, a spell preview or a crater warning
+                // to the final shot. Airborne particles finish normally.
+                g.aiming = false
+                g.shots.clear()
+                g.meteors.clear()
+                g.beams.clear()
+                g.pops.clear()
             }
         } else { g.fade() }
         if g.chapter == 0 { g.fields[g.chapter].embers(mut s) } else if g.chapter == 2 { g.fields[g.chapter].furnace(mut s) }
@@ -244,6 +259,7 @@ pub impl b3d.Game for Courtyard {
             .put("fighting", b3d.flag(g.fighting))
             .put("seconds", b3d.count(g.time.to_u64()))
         if g.phase == .Scout { return state.put("scout_wave", b3d.count(g.scout+1)).done() }
+        if g.phase == .Lost { return state.put("breach", b3d.text(BREEDS[g.breach.to_u64()].name)).done() }
         state.done()
     }
 }

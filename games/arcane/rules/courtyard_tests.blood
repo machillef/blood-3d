@@ -161,10 +161,45 @@ test "repelling the last wave and killing the king are distinct outcomes" {
             s.tick<Courtyard>(mut g, b3d.Input {})
             assert g.phase == .Won && g.crown == slay
             assert s.hud.menu_caption == (if slay { "The king has fallen" } else { "The crystal held" })
+            assert g.stars == (if slay { 3 } else { 1 }) && s.hud.guide.len() == 3
+            assert s.hud.guide[0].value == "Earned" && s.hud.guide[1].value == (if slay { "Earned" } else { "Missed" })
             assert g.fallen.len() == (if slay { 1 } else { 0 }) && g.lives == (if slay { 20 } else { 10 })
             for _ in 0..70u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
             assert g.fallen.len() == 0 && g.enemies.len() == 0
+            assert !s.scene.nodes[g.fixtures.heart].hidden && s.scene.nodes[g.fixtures.shards].hidden
         }
+    }
+}
+
+test "the fatal breach breaks the crystal once and retry restores the whole court" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g, 'n')
+        press(mut s, mut g, 'n')
+        let light = s.scene.sun.intensity
+        let sky = s.scene.air.ambient
+        let rig = g.fixtures
+        // Two crossings in one tick. Only the first cost us the last life.
+        g.lives = 1
+        let gone = g.fields[0].roads[0].length - 0.001
+        for kind in [WING, HOUND] {
+            g.enemies.push(Enemy { id: 1+g.enemies.len().to_u32(), breed: kind, gone, hp: 20.0, full: 20.0 })
+        }
+        s.tick<Courtyard>(mut g, b3d.Input {})
+        assert g.phase == .Lost && g.breach == WING && s.hud.guide[0].label == "bloodwing"
+        for _ in 1..BREAK_AT { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        assert !s.scene.nodes[rig.heart].hidden && s.scene.nodes[rig.shards].hidden
+        s.tick<Courtyard>(mut g, b3d.Input {})
+        assert s.scene.nodes[rig.heart].hidden && !s.scene.nodes[rig.shards].hidden
+        assert s.sockets(rig.shards, "Shard").len() == 32 && s.scene.sun.intensity < light
+        assert s.samples.len() == 1 && s.samples[0].id == "crackle"
+        s.tick<Courtyard>(mut g, b3d.Input {})
+        assert s.samples.len() == 0
+        press(mut s, mut g, 'n')
+        assert g.phase == .Play && g.ending == 0 && g.lives == 20 && !g.fighting
+        assert !s.scene.nodes[rig.heart].hidden && s.scene.nodes[rig.shards].hidden
+        assert s.scene.sun.intensity == light && s.scene.air.ambient == sky
     }
 }
 

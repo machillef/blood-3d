@@ -1,7 +1,9 @@
 """The heliostat which holds the last shard of the Crown."""
 
-from math import cos, sin, tau
+from math import cos, exp, sin, tau
+import bpy
 import numpy as np
+from mathutils import Quaternion, Vector
 
 from craft import Batch, radial, tint, weather
 from courts import grain
@@ -85,8 +87,6 @@ def sanctum(path):
     altar = Batch("Dawnstone", grain("Warm calcite", 353, 192), 1.4)
     trim = Batch("Metalwork", alloy(), 1.52)
     light = Batch("Cold fire", mat_simple_gloss("Aether", "#3a83a8", 0.17, 0.25, "#47d7fd", 1.86))
-    heart = Batch("Heart of dawn", jewel("Celestite", "#073766", "#85deff", 1.54, 256), 0.86)
-    heart.mat["blood_prism"] = {"ior": 2.21, "filter": "#39abf1", "core": 0.051}
     # Two concentric orders of stepped masonry, with a shadow gap
     # between the pilasters and a calibrated plate at the top.
     altar.lathe(
@@ -370,7 +370,23 @@ def sanctum(path):
             (0, 0.102, 0),
         )
 
+    weather(altar, trim)
+    altar.object(polish=0.62)
+    trim.object(polish=0.84)
+    light.object()
+    export_glb(path)
+
+
+def stone():
+    heart = Batch("Heart of dawn", jewel("Celestite", "#073766", "#85deff", 1.54, 256), 0.86)
+    heart.mat["blood_prism"] = {"ior": 2.21, "filter": "#39abf1", "core": 0.051}
     crystal(heart, 0.954, (1.724, 0.457), (1.95, 0.418), 2.598)
+    return heart
+
+
+def heart(path):
+    clear_scene()
+    gem = stone()
     escort = Batch("Orbit", jewel("Flares", "#034f85", "#8ce7ff", 2.81), 1.1)
     for k in range(3):
         a = k * tau / 3
@@ -380,9 +396,44 @@ def sanctum(path):
             x, y, [(0.005, z - 0.29), (0.091, z + 0.012), (0.074, z + 0.077), (0.004, z + 0.25)], "#c7fff9", 5
         )
     loop(pivot(escort.object(), (0, 0, 1.68)), 4, turn=(0, 0, 1), lift=0.119)
-    weather(altar, trim)
-    altar.object(polish=0.62)
-    trim.object(polish=0.84)
-    light.object()
-    loop(pivot(heart.object(), (0, 0, 1.68)), 4, turn=(0, 0, 1), lift=0.119)
+    loop(pivot(gem.object(), (0, 0, 1.68)), 4, turn=(0, 0, 1), lift=0.119)
+    export_glb(path)
+
+
+def shards(path):
+    """Split the cut stone through an off-centre flaw. Each closed tetrahedron
+    has one original facet. The ring's field arrests the flying pieces."""
+    clear_scene()
+    gem = stone()
+    scene = bpy.context.scene
+    # Thin splinters otherwise scatter almost white over their short paths.
+    gem.mat["blood_prism"] = {"ior": 1.88, "filter": "#071577", "core": 0}
+    scene.render.fps = 24
+    scene.frame_start, scene.frame_end = 1, 49
+    rng = np.random.default_rng(463)
+    flaw = Vector((0.12, -0.075, 1.69))
+    for k, face in enumerate(gem.faces):
+        chip = Batch(f"Shard {k:02}", gem.mat, gem.tile)
+        for n in face:
+            chip.vertex(gem.points[n], gem.colours[n])
+        chip.vertex(flaw, "#779aff")
+        chip.faces = [(0, 1, 2), (1, 0, 3), (2, 1, 3), (0, 2, 3)]
+        center = sum(map(Vector, chip.points), Vector()) * 0.25
+        obj = pivot(chip.object(), center)
+        obj.rotation_mode = "QUATERNION"
+        direction = (center - Vector((0, 0, 1.77))).normalized()
+        axis = Vector(rng.normal(size=3)).normalized()
+        angle = rng.uniform(-1.35, 1.35)
+        flight = direction * rng.uniform(0.24, 0.68)
+        flight.z *= 0.54
+        loss = rng.uniform(0.26, 0.58)
+        for f in range(0, 49, 2):
+            t = f / 24
+            travel = 1 - exp(-4.6 * t) * cos(4 * t)
+            obj.location = center + flight * travel
+            obj.rotation_quaternion = Quaternion(axis, angle * (1 - exp(-2.9 * t)))
+            obj.scale = [1 - loss * travel] * 3
+            obj.keyframe_insert("location", frame=f + 1)
+            obj.keyframe_insert("rotation_quaternion", frame=f + 1)
+            obj.keyframe_insert("scale", frame=f + 1)
     export_glb(path)

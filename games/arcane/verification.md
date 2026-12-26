@@ -59,6 +59,22 @@ Add `--states` to skip screenshots. A match checks the game state, pose and
 without changing who gets hit. Keep splash centres and chain distances on
 the road even when a target leaps.
 
+## Breaking the crystal
+
+Leave the court undefended and choose the first boon. A bloodwing takes
+the last life at tick 6016. The camera moves to the astrolabe, the stone
+splits at 6083 and the red light catches the fragments. Retry at 6099.
+
+```sh
+node tools/web-frame.mjs dist/arcane.html build/retry --native build/arcane \
+  --keys '1 n,1,1 n,4500,1 1,1594,1 n,6' --quality high --size 1280x720 \
+  --at 6015,6016,6078,6083,6098,6099,6105
+```
+
+Check for the intact crystal, daylight and two lives before wave three.
+Substitute `1 c` for the second segment and `1 r` for the penultimate
+segment to check the orthographic shot and a fresh start with 20 lives.
+
 ## Scouting
 
 Run `tools/build.sh test courtyard -k 'scout'` to compare the report with

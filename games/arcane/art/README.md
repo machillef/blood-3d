@@ -63,8 +63,13 @@ result = {"built": True}
 - `relics.py` builds the compass pad and cuts the two rings of a closed
   refractive crystal. The four-second pad clip takes the tower rank as
   its cursor in seconds. At zero the enamel plate and all three jewels
-  sit below the dial. The clip unfolds them one rank at a time. `portal.py` builds the gate and its polar flow map. `sanctum.py`
-  hangs the sapphire above a geared bronze and enamel astrolabe.
+  sit below the dial. The clip unfolds them one rank at a time.
+- `portal.py` builds the gate and its polar flow map. `sanctum.py` hangs
+  the sapphire (`heart`) above a geared bronze and enamel astrolabe
+  (`sanctum`). Build `shards` with the stone. Each triangular facet
+  connects to a common fracture point so all 32 pieces are closed
+  prisms. The two-second clip starts at the intact rest pose. Blood
+  applies the spin and vertical offset of the orbit on the break tick.
 - `towers.py` makes `arcane`, `pyro`, `frost` and `storm`. Append `-2` for the
   second tier, then `-3` or `-focus` for the two final branches. Keep the
   bombards facing Blender -Y and align the muzzle and lightning contacts
@@ -100,7 +105,7 @@ result = {"built": True}
 
 The original vector illustrations in `icons.svg` form a strip of 128 px
 squares. Keep the first nine in the order defined in the game tables.
-The tenth is the compass rose on the title screen. The remaining nine
-are scout portraits in the order of `BREEDS`. With librsvg installed,
+The tenth is the compass rose on the title screen. Nine scout portraits
+follow in the order of `BREEDS`, then the earned and empty stars. With librsvg installed,
 run `rsvg-convert games/arcane/art/icons.svg -o games/arcane/icons.png`
 from the repository root. No network or font downloads are needed.
