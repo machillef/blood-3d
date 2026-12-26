@@ -266,6 +266,7 @@ uniform vec4 u_ray_y;
 out vec2 v_at;
 out vec4 v_light;
 flat out float v_seed;
+flat out float v_age;
 
 void main() {
     vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4 ? 1.0 : -1.0, gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5 ? 1.0 : -1.0);
@@ -283,6 +284,11 @@ void main() {
         along = vec2(cos(turn), sin(turn));
     }
     vec2 flat_at = along * c.x * stretch + vec2(-along.y, along.x) * c.y;
+    v_age = a_flight.x;
+    if (a_flight.w >= 3.0) {
+        float grow = 0.73 + 0.27 * sin(v_age*4.7 + a_flight.w*7.0);
+        flat_at = vec2(c.x * 0.39, (c.y+0.92) * 0.5 * grow);
+    }
     vec4 clip = u_view_proj * vec4(a_spot.xyz + (right * flat_at.x + up * flat_at.y) * a_spot.w, 1.0);
     clip.z = clip.z * 2.0 - clip.w;
     gl_Position = clip;
@@ -297,6 +303,7 @@ precision highp float;
 in vec2 v_at;
 in vec4 v_light;
 flat in float v_seed;
+flat in float v_age;
 out vec4 out_col;
 
 float dot_noise(vec2 p) {
@@ -307,6 +314,16 @@ float dot_noise(vec2 p) {
 }
 
 void main() {
+    if (v_seed >= 3.0) {
+        float y = v_at.y*0.5 + 0.5;
+        float bend = (dot_noise(vec2(y*3.0-v_age*4.0,v_seed*21.0)) - 0.5) * (0.24 + 0.93*y);
+        float x = abs(v_at.x + bend);
+        float r = x + 0.76*y*y + dot_noise(v_at*2.9-vec2(v_seed*23.0,v_age*5.4))*0.24;
+        float shape = (1.0-smoothstep(0.47,0.86,r)) * smoothstep(0.0,0.17,y) * (1.0-smoothstep(0.64,0.98,y));
+        float core = 1.0-smoothstep(0.05,0.61,r+y*0.31);
+        out_col = vec4(v_light.rgb + core*vec3(1.65,1.03,0.23)*v_light.a*3.0, v_light.a) * shape;
+        return;
+    }
     float r = length(v_at);
     if (r >= 1.0) discard;
     float thick;
