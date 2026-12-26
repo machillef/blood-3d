@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 2368, SLOTS = 4096, MAPS = 8, DRAW = MAPS + 4, HALVES = 7, SKY_SAMPLED = 63, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
+enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 2752, SLOTS = 4096, MAPS = 8, DRAW = MAPS + 4, HALVES = 7, SKY_SAMPLED = 63, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
 #define STR(s) (WGPUStringView){s, WGPU_STRLEN}
 #define HDR WGPUTextureFormat_RGBA16Float
 #define DEPTH WGPUTextureFormat_Depth32Float

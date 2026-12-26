@@ -23,6 +23,7 @@ struct Globals {
   marks: array<vec4f, 4>,
   shower: vec4f, grid: vec4f,
   volume: array<vec4f, 3>, drops: array<vec4f, 64>,
+  cones: array<vec4f, 24>,
 }
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> parts: array<vec4f>;
@@ -315,7 +316,8 @@ fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, 
     let to = lamp.xyz - at;
     let d2 = max(dot(to, to), 1e-4);
     let l = to / sqrt(d2);
-    let fade = pow(saturate(1. - pow(d2 / (lamp.w * lamp.w), 2.)), 2.);
+    let angle = saturate(dot(g.cones[i],vec4f(-l,1.)));
+    let fade = pow(angle*saturate(1. - pow(d2 / (lamp.w * lamp.w), 2.)), 2.);
     let front = dot(n, l);
     let face = select(flat, -flat, thin.a > 0. && dot(flat,l) < 0.);
     let enamel = coat.weight > 0. && dot(coat.n,l) > 0.;
@@ -576,7 +578,7 @@ fn through_glass(row: u32, at: vec3f, v: vec3f, n: vec3f, rough: f32, glow: vec3
       if (all(bulb.rgb == vec3f(0.))) { continue; }
       let to = lamp.xyz-hit;
       let d2 = max(1e-4,dot(to,to));
-      let fall = saturate(1.-pow(d2/(lamp.w*lamp.w),2.));
+      let fall = saturate(dot(g.cones[i],vec4f(-to*inverseSqrt(d2),1.)))*saturate(1.-pow(d2/(lamp.w*lamp.w),2.));
       let cone = max(0.,1.-dot(leave,to*inverseSqrt(d2)));
       beam += bulb.rgb*fall*fall*exp2(-cone/(blur+abs(bulb.w)/d2))/max(.01,d2+abs(bulb.w));
     }

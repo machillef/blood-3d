@@ -558,6 +558,18 @@ pub fn Lamp.active(l: Lamp, s: Scene, posed: Posed) -> bool {
 priv fn centre(s: Scene, posed: Posed, l: Lamp) -> math.Vec3 {
     if l.parent != "" && s.find(l.parent) is .Some(p) { posed.worlds[p].transform_point3(l.position) } else { l.position }
 }
+/// Multiply and offset a world-space cosine so the penumbra runs
+/// from zero at the outside to one on the inner cone. Ordinary bulbs
+/// return one in every direction with the same dot product.
+priv fn cone(s: Scene, posed: Posed, l: Lamp) -> math.Vec4 {
+    let .Some(b) = l.spot else { return math.Vec3.ZERO.extend(1.0) }
+    let axis = if l.parent != "" && s.find(l.parent) is .Some(p) {
+        posed.worlds[p].transform_vector3(b.direction)
+    } else { b.direction }
+    let outer = std.f32.cos(b.outer * PI / 180.0).max(0.0)
+    let scale = 1.0 / (std.f32.cos(b.inner * PI / 180.0) - outer).max(1.0e-6)
+    axis.normalize_or_zero().scale(scale).extend(-outer * scale)
+}
 /// One shadow cube takes its turn each pass, from another point of its bulb.
 priv fn bulb(s: Scene, posed: Posed, cubes: [u64], k: u64, i: u32) -> math.Vec3 {
     let l = s.lamps[cubes[k]]
@@ -613,7 +625,8 @@ priv fn casts(s: Scene, posed: Posed, cubes: [u64], all: [math.Aabb], i: u32, pa
 /// The colour grade and ground marks follow MAX_LIGHTS pairs of vec4.
 pub const GRADE: u64 = 104 + 8 * MAX_LIGHTS
 pub const SHOWER: u64 = GRADE + 20
-pub const GLOBAL_WORDS: u64 = SHOWER + (2 + 3 + 64)*4
+pub const CONES: u64 = SHOWER + (2 + 3 + 64)*4
+pub const GLOBAL_WORDS: u64 = CONES + 4*MAX_LIGHTS
 
 /// Everything the shader reads for pass `i`, in the order of its `Globals`. `rays` is how many passes one with rays stands for, below zero in the others.
 priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, rays: f32, cubes: [u64]) -> Vec<f32> {
@@ -696,9 +709,11 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
         ahead.add(right.scale(lens.z_axis.x * tall * wide)).add(up.scale(lens.z_axis.y * tall))
     } else { ahead }
     put3(mut out, axis, far)
+    let cones = Vec.with_capacity<math.Vec4>(s.lamps.len())
     // Cube indices must stay stable, even for lamps which are currently dark.
     for k in 0..cubes.len() {
         let l = s.lamps[cubes[k]]
+        cones.push(cone(s,posed,l))
         put3(mut out, bulb(s, posed, cubes, k, i), l.range)
         // Preserve the sign for shadowed points too. The separate 10 cm
         // attenuation floor in the shader must not broaden the highlight.
@@ -706,6 +721,7 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     }
     for l in s.lamps {
         if (cubes.len() > 0 && l.shadows) || !l.active(s,posed) { continue }
+        cones.push(cone(s,posed,l))
         put3(mut out, centre(s, posed, l), l.range)
         put3(mut out, linear(l.color).scale(l.intensity), 0.25 * l.size * l.size)
     }
@@ -733,6 +749,8 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
             }
         }
     }
+    while out.len() < CONES { out.push(0.0) }
+    for c in cones { put3(mut out,c.truncate(),c.w) }
     while out.len() < GLOBAL_WORDS { out.push(0.0) }
     out
 }

@@ -95,7 +95,14 @@ pub struct Sun { pub azimuth: f32 = 40.0, pub elevation: f32 = 42.0, pub color: 
 /// Light lists share a 24-bit mask in the live renderer. A shadowed
 /// point light also occupies six depth maps on Vulkan and higher WebGL tiers.
 pub const MAX_LIGHTS: u64 = 24
-pub struct Lamp { pub id: str, pub shadows: bool = true, pub parent: str = "", pub position: math.Vec3 = math.Vec3.ZERO, pub color: u32 = 0xffd9a0, pub intensity: f32 = 10.0, pub range: f32 = 10.0, pub size: f32 = 0.1 }
+/// Angles in degrees from the centre line, expressed in the parent's space.
+@derive(Copy)
+pub struct Spot { pub direction: math.Vec3, pub inner: f32 = 0.0, pub outer: f32 = 45.0 }
+pub struct Lamp {
+    pub id: str, pub shadows: bool = true, pub parent: str = "", pub position: math.Vec3 = math.Vec3.ZERO
+    pub color: u32 = 0xffd9a0, pub intensity: f32 = 10.0, pub range: f32 = 10.0, pub size: f32 = 0.1
+    pub spot: Option<Spot> = .None
+}
 @derive(Copy)
 pub struct Floor { pub show: bool = true, pub height: f32 = 0.0, pub color: u32 = 0xb9b4aa, pub roughness: f32 = 0.9 }
 /// Neutral keeps colours as they were chosen. Filmic has softer highlights and more contrast, like a photograph.
@@ -564,13 +571,25 @@ pub fn sun_json(s: Sun) -> std.json.Value {
 pub fn read_lamp(v: std.json.Value) -> Lamp fails { Fault } {
     let id = name_of(v, "light")?
     let where = "light $id"
-    known(v, where, "id parent position color intensity range size shadows")?
-    Lamp { id, shadows: bool_of(v, "shadows", where, true)?, parent: text_of(v, "parent", where)?, position: triple(v, "position", where, math.Vec3.ZERO)?, color: tint(v, "color", where)? ?? 0xffd9a0, intensity: number(v, "intensity", where, 10.0)?.max(0.0), range: above(v, "range", where, 10.0)?, size: number(v, "size", where, 0.1)?.max(0.0).min(10.0) }
+    known(v, where, "id parent position color intensity range size shadows spot")?
+    let cone = at(v,"spot")
+    let spot: Option<Spot> = .None
+    if !cone.is_null() {
+        known(cone,where,"direction inner outer")?
+        spot = .Some(Spot {
+            direction: triple(cone,"direction",where,math.Vec3.new(0.0,0.0,-1.0))?
+            inner: number(cone,"inner",where,0.0)?, outer: number(cone,"outer",where,45.0)?
+        })
+    }
+    Lamp { id, spot, shadows: bool_of(v, "shadows", where, true)?, parent: text_of(v, "parent", where)?, position: triple(v, "position", where, math.Vec3.ZERO)?, color: tint(v, "color", where)? ?? 0xffd9a0, intensity: number(v, "intensity", where, 10.0)?.max(0.0), range: above(v, "range", where, 10.0)?, size: number(v, "size", where, 0.1)?.max(0.0).min(10.0) }
 }
 pub fn lamp_json(l: Lamp) -> std.json.Value {
     let o = obj().put("id", text(l.id))
     if l.parent != "" { o = (move o).put("parent", text(l.parent)) }
     if !l.shadows { o = (move o).put("shadows", flag(false)) }
+    if l.spot is .Some(b) {
+        o = (move o).put("spot",obj().put("direction",exact3(b.direction)).put("inner",exact(b.inner)).put("outer",exact(b.outer)).done())
+    }
     (move o).put("position", exact3(l.position)).put("color", hex(l.color)).put("intensity", exact(l.intensity)).put("range", exact(l.range)).put("size", exact(l.size)).done()
 }
 
@@ -634,10 +653,17 @@ pub fn read_scene(v: std.json.Value) -> Scene fails { Fault } {
 /// Games can add lights between draws. Verify the same packed limits for
 /// live frames as for scenes arriving from a file or a tool.
 fn Scene.light_limits(s: Scene) fails { Fault } {
-    if s.lamps.len() <= 8 { return }
     if s.lamps.len() > MAX_LIGHTS { fail wrong("scene", "at most $MAX_LIGHTS point lights, not ${s.lamps.len()}") }
     let shadows: u64 = 0
-    for l in s.lamps { if l.shadows { shadows += 1 } }
+    for l in s.lamps {
+        if l.shadows { shadows += 1 }
+        if l.spot is .Some(b) {
+            if !(b.direction.length() > 0.000001 && b.direction.length().is_finite()) { fail wrong("light ${l.id}","spot needs a nonzero direction") }
+            if !(b.inner >= 0.0 && b.inner < b.outer && b.outer <= 90.0) {
+                fail wrong("light ${l.id}","spot needs 0 <= inner < outer <= 90 degrees")
+            }
+        }
+    }
     if shadows > 8 { fail wrong("scene", "at most 8 point lights with shadows, not $shadows. Set shadows to false on the others") }
 }
 

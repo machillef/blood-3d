@@ -254,8 +254,15 @@ pub fn write_glb(s: Scene, lib: Library, posed: Posed) -> Vec<u8> fails { Fault 
     write_glb_ex(s, lib, empty_cast, posed, ExportOptions {})?
 }
 
+/// A glTF punctual light shines along its local -Z.
+priv fn lamp_frame(z: math.Vec3, position: math.Vec3) -> math.Transform {
+    let up = if z.y.abs() > 0.99 { math.Vec3.X } else { math.Vec3.Y }
+    let x = up.cross(z).normalize_or_zero()
+    math.Transform.from_cols(x, z.cross(x), z, position)
+}
+
 /// Writes a full glTF 2.0 GLB scene with optional live skeletons/skins, animation clips, procedural motion tracks,
-/// scene camera, and KHR_lights_punctual directional & point lights.
+/// scene camera, and KHR_lights_punctual directional, point and spot lights.
 pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: ExportOptions) -> Vec<u8> fails { Fault } {
     let w = Writer3 { bin: std.bytes.Bytes.new(), views: [], accessors: [], images: [], textures: [], places: Map.new<str, u64>() }
     let (nodes, meshes, materials): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [])
@@ -457,17 +464,13 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
         extra_nodes.push(obj().put("name", text("camera")).put("camera", count(0)).put("matrix", matrix_json(cam_t)).done())
     }
 
-    // 5. KHR_lights_punctual: directional sun + point lights.
+    // 5. KHR_lights_punctual: directional sun and local lights.
     if opt.lights {
         if s.sun.intensity > 0.0 {
             let sc = linear(s.sun.color)
             let li = lights.len()
             lights.push(obj().put("name", text("sun")).put("type", text("directional")).put("color", exact3(sc)).put("intensity", exact(s.sun.intensity)).done())
-            let z = sun_dir(s.sun)
-            let ref_up = if z.y.abs() > 0.99 { math.Vec3.X } else { math.Vec3.Y }
-            let x = ref_up.cross(z).normalize_or_zero()
-            let y = z.cross(x)
-            let sun_t = math.Transform.from_cols(x, y, z, math.Vec3.ZERO)
+            let sun_t = lamp_frame(sun_dir(s.sun), math.Vec3.ZERO)
             roots.push(s.nodes.len() + extra_nodes.len())
             extra_nodes.push(obj().put("name", text("sun")).put("matrix", matrix_json(sun_t)).put("extensions", obj().put("KHR_lights_punctual", obj().put("light", count(li)).done()).done()).done())
         }
@@ -475,10 +478,23 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
             if !l.shown(s,posed) { continue }
             let lc = linear(l.color)
             let li = lights.len()
-            lights.push(obj().put("name", text(l.id)).put("type", text("point")).put("color", exact3(lc)).put("intensity", exact(l.intensity)).put("range", exact(l.range)).done())
+            let spec = obj().put("name",text(l.id)).put("color",exact3(lc)).put("intensity",exact(l.intensity)).put("range",exact(l.range))
+            let node = obj().put("name",text(l.id))
+            if l.spot is .Some(b) {
+                let radians = 0.017453292519943295f64
+                let spot = obj().put("innerConeAngle",std.json.Value.from_f64(b.inner.to_f64()*radians))
+                    .put("outerConeAngle",std.json.Value.from_f64(b.outer.to_f64()*radians)).done()
+                spec = (move spec).put("type",text("spot")).put("spot",move spot)
+                let t = lamp_frame(b.direction.normalize_or_zero().scale(-1.0),l.position)
+                node = (move node).put("matrix",matrix_json(t))
+            } else {
+                spec = (move spec).put("type",text("point"))
+                node = (move node).put("translation",exact3(l.position))
+            }
+            lights.push((move spec).done())
             let l_node_idx = s.nodes.len() + extra_nodes.len()
             if s.find(l.parent) is .Some(p) { children[p].push(l_node_idx) } else { roots.push(l_node_idx) }
-            extra_nodes.push(obj().put("name", text(l.id)).put("translation", exact3(l.position)).put("extensions", obj().put("KHR_lights_punctual", obj().put("light", count(li)).done()).done()).done())
+            extra_nodes.push((move node).put("extensions", obj().put("KHR_lights_punctual", obj().put("light", count(li)).done()).done()).done())
         }
     }
 

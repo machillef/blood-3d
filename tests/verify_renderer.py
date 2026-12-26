@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 from test_program import (ROOT, atlas_pair, board, channel, check_channel, check_rain, inclined_glass,
-                          lacquer, light_chart, pixels, rain_plate, reflector)
+                          lacquer, light_chart, pixels, rain_plate, reflector, check_spot, spotlight)
 
 
 class Renderer(unittest.TestCase):
@@ -39,6 +39,11 @@ class Renderer(unittest.TestCase):
                         "--quality", quality, "--views", view, "--size", size, "--clip", clip],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
+
+    def test_spotlight_follows_parent(self):
+        nodes, scene = spotlight()
+        self.nodes.extend(nodes)
+        check_spot(self, self.picture("800x480", "0,240,800,2", **scene)[0])
 
     def test_procedural_floor_after_haze_without_local_reflections(self):
         # The haze pass leaves the camera depth texture on unit zero.

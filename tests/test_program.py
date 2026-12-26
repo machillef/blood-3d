@@ -247,7 +247,35 @@ def check_rain(test, row):
     test.assertGreater(sum(x < 85 for x in values[40:87]), 12)
 
 
+def spotlight():
+    # 100 pixels per metre at 800x480. A rotated bracket points the
+    # local +X axis down -Z, at a wall two metres from the lamp.
+    rig = [dict(id="bracket", position=[0, 0, 2], rotation=[0, 90, 0]),
+           dict(id="card", position=[0, -2, -.1], shape=dict(kind="box", size=[8, 4, .2]),
+                material=dict(color="#aaaaaa", roughness=.92))]
+    beam = dict(id="beam", parent="bracket", position=[0, 0, 0], color="#ffffff", intensity=13,
+                size=0, range=7, spot=dict(direction=[2, 0, 0], inner=14, outer=32))
+    return rig, dict(sun=dict(intensity=0), lights=[beam],
+                     camera=dict(eye=[0, 0, 5], target=[0, 0, 0], ortho=2.4))
+
+
+def check_spot(test, row):
+    # Inner radius is 50 px, outer radius 125 px.
+    r = [p[0] for p in row]
+    test.assertGreater(r[400], 135)
+    test.assertGreater(r[450], r[400] - 12)
+    test.assertTrue(10 < r[500] < r[450] - 25)
+    test.assertLess(max(r[:267] + r[533:]), 4)
+    test.assertAlmostEqual(r[299], r[500], delta=4)
+
+
 class Pictures(Program):
+    def test_spotlight_follows_parent(self):
+        nodes, scene = spotlight()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=nodes, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        check_spot(self, pixels(self.draw(width=800, height=480, passes=1))[240])
+
     def test_rain_lands_on_the_coat(self):
         nodes, scene = rain_plate()
         self.scene.write_text(json.dumps(dict(blood3d=1, nodes=nodes, floor=dict(show=False),
@@ -821,7 +849,9 @@ class Doors(Program):
                                   BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]},
                                   {"do": "update", "id": "ball", "material": {"translucency": 0.3, "transmission_color": "#d07744", "clearcoat": 0.8, "coat_roughness": 0.2}}]}),
             ("camera", {"fit": "scene", "azimuth": 40, "aperture": 0.16, "focus": 6}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
-            ("light", {"id": "firefly", "parent": "top", "position": [1, 1, 1], "range": 3, "shadows": False}),
+            ("light", {"id": "firefly", "parent": "top", "position": [1, 1, 1], "range": 3, "shadows": False,
+                       "spot": {"direction": [0, -2, 1], "inner": 8, "outer": 16}}),
+            ("light", {"id": "firefly", "spot": {"outer": 28}}),
             ("environment", {"fog": [8, 40], "look": "filmic", "bloom": 2, "floor": {"roughness": 0.2},
                              "bloom_threshold": 1.2, "contrast": 1.1, "warmth": -0.3, "saturation": 0.9, "probe": 1, "contact": 0.5,
                              "haze": 0.01, "haze_height": 2.6, "clouds": 0.4}),
@@ -1113,6 +1143,8 @@ class Live(Program):
             {"do": "add", "id": "crystal", "position": [0, 0.5, 0], "shape": {"kind": "box", "size": [0.4, 0.8, 0.4]},
              "motion": [{"kind": "spin", "axis": [0, 1, 0], "amount": 180}]},
             {"do": "light", "id": "torch", "position": [0, 2, 0], "color": "#ffaa44", "intensity": 12, "range": 8},
+            {"do": "light", "id": "beam", "parent": "crystal", "position": [1, 2, 3],
+             "spot": {"direction": [0, -4, 0], "inner": 15, "outer": 90}},
         )
         out_glb = self.dir / "level.glb"
         res = cli("export", self.scene, "--out", out_glb, "--preset", "unreal")
@@ -1123,7 +1155,16 @@ class Live(Program):
         n = struct.unpack_from("<I", raw, 12)[0]
         gltf = json.loads(raw[20 : 20 + n].decode("utf-8"))
         self.assertEqual(len(gltf["cameras"]), 1)
-        self.assertEqual(len(gltf["extensions"]["KHR_lights_punctual"]["lights"]), 2)
+        lights = gltf["extensions"]["KHR_lights_punctual"]["lights"]
+        self.assertEqual([l["type"] for l in lights], ["directional", "point", "spot"])
+        self.assertAlmostEqual(lights[2]["spot"]["innerConeAngle"], math.pi / 12)
+        self.assertLessEqual(lights[2]["spot"]["outerConeAngle"], math.pi / 2)
+        beam = next(i for i, n in enumerate(gltf["nodes"]) if n.get("name") == "beam")
+        parent = next(n for n in gltf["nodes"] if n.get("name") == "crystal")
+        self.assertIn(beam, parent["children"])
+        matrix = gltf["nodes"][beam]["matrix"]
+        self.assertEqual(matrix[8:11], [0, 1, 0])
+        self.assertEqual(matrix[12:15], [1, 2, 3])
         self.assertEqual(len(gltf["animations"]), 1)
         mf = json.loads(manifest.read_text())
         self.assertEqual(mf["blood3d_manifest"], 1)

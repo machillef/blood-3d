@@ -31,7 +31,20 @@ pub fn Packed.light_tiles(p: Packed, cols: u64, rows: u64) -> Vec<f32> {
     for i in 0..p.lamps.to_u64() {
         let j = 104 + 8*i
         let offset = math.Vec3.new(g[j],g[j+1],g[j+2]).sub(eye)
-        let (z,r) = (offset.dot(dir),g[j+3])
+        let r = g[j+3]
+        let k = CONES+4*i
+        if g[k+3] <= 0.0 {
+            // The smallest sphere containing the sector touches both
+            // its tip and its far rim up to 45 degrees. Beyond that the
+            // rim's own sphere also contains the tip.
+            let axis = math.Vec3.new(g[k],g[k+1],g[k+2])
+            let inv = 1.0 / axis.length().max(1.0e-6)
+            let cos = (-g[k+3]*inv).min(1.0)
+            let shift = if cos > 0.7071068 { r/(2.0*cos) } else { r*cos }
+            offset = offset.add(axis.scale(shift*inv))
+            r = if cos > 0.7071068 { shift } else { r*(1.0-cos*cos).sqrt() }
+        }
+        let z = offset.dot(dir)
         if !ortho && z+r <= 0.0 { continue }
         let bit = (1u32 << i.to_u32()).to_f32()
         for (axis,first,n) in [(right,0u64,cols),(up,cols,rows)] {

@@ -420,6 +420,36 @@ test "unshadowed lamps use no cube and never shift the cubes of their neighbours
     }
 }
 
+test "a spotlight restricts its tiles and keeps its cone when shadowed lamps move to the front" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of("")?
+        let lib = Library.new()
+        let posed = pose(s,lib,lib.cast(s,""))
+        let sent = Sent.new()
+        let camera = Camera { eye: math.Vec3.new(0.0,0.0,5.0), target: math.Vec3.ZERO, ortho: 3.0 }
+        let shot = Shot { w: 96, h: 48, passes: 1, camera }
+        s.lamps = [Lamp { id: "beam", range: 4.0, shadows: false }, Lamp { id: "point" }]
+        let cone = Spot { direction: math.Vec3.X, inner: 15.0, outer: 24.0 }
+        for outer in [24.0f32, 44.0f32, 47.0f32, 59.0f32, 90.0f32] {
+            s.lamps[0].spot = .Some(Spot { outer, ..cone })
+            let p = pack_live(s,lib,posed,mut sent,shot)?
+            let tiles = p.light_tiles(48,24)
+            assert (tiles[24].to_u32() & 1) != 0 && (tiles[39].to_u32() & 1) != 0
+            if outer < 45.0 { assert (tiles[15].to_u32() & 1) == 0 }
+            let rim = 3.999 * std.f32.sin(outer*PI/180.0)
+            assert (tiles[48+((3.0+rim)*4.0).min(23.0).to_u64()].to_u32() & 1) != 0
+            let n = globals(s,posed,nothing(),shot,0,1.0,[1])
+            assert n[CONES+3] == 1.0 && n[CONES+4] == p.globals[CONES] && n[CONES+7] == p.globals[CONES+3]
+        }
+        for invalid in [Spot { direction: math.Vec3.ZERO, ..cone }, Spot { inner: -0.1, ..cone },
+            Spot { inner: 24.0, ..cone }, Spot { outer: 91.0, ..cone }] {
+            s.lamps[0].spot = .Some(invalid)
+            assert refused(scene_json(s).encode()).contains("spot")
+            assert (try pack_live(s,lib,posed,mut sent,shot)).is_err()
+        }
+    }
+}
+
 test "light tiles keep the nearer tangent when a lamp almost cuts the eye plane" {
     let (left, right) = lamp_span(1.5, 1.0000001, 1.0, 1.0, false)
     assert (left - 1.25/3.0).abs() < 0.00001 && right > 100000.0
