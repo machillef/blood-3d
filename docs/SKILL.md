@@ -52,6 +52,28 @@ blood-3d export room.json --out room.glb --preset unreal
 - `edit` with `dry` tells what would happen and leaves the file alone.
 - A failure is `{"error": {"code", "says", "hint"}}`. Read `hint` before you try again.
 
+## Scenery and motion
+
+Use `add` and `update` with a `shape` object. Keep the seed fixed when comparing camera angles. For a small island, start with the following changes in one `edit`.
+
+```json
+[
+  {"do":"environment","floor":{"show":false},"fog":[14,28]},
+  {"do":"add","id":"sea","position":[0,-0.5,0],"shape":{"kind":"water","size":[24,20],"height":0.18,"period":5,"seed":31},"material":{"color":"#287da5","roughness":0.3}},
+  {"do":"add","id":"land","position":[0,-1,0],"shape":{"kind":"terrain","island":true,"size":[9,7],"height":1,"steps":48,"seed":12}},
+  {"do":"add","id":"trail","position":[0,0.02,0],"shape":{"kind":"road","points":[[-2,0,1],[0,0,0],[2,0,0.5]],"width":0.6}},
+  {"do":"add","id":"pine","position":[1,0,-1],"shape":{"kind":"tree","height":2,"seed":3}},
+  {"do":"add","id":"crate","position":[-1,0,-1],"shape":{"kind":"box"},"fracture":{"tick":72,"seed":5,"speed":2}},
+  {"do":"camera","eye":[0,6,10],"target":[0,0.5,0],"intro":{"from":{"eye":[-4,2,5]},"via":[[-2,4,7]],"ticks":180,"ease":"smooth"}}
+]
+```
+
+- `tree`, `rock`, `terrain`, `water`, `rain` and `bolt` accept a seed. A bolt points along +Z and spans one metre before scaling. Rain falls through a volume whose base is at its node.
+- Road points are local XYZ positions. Use 1 step per span for a polyline or 2–32 for a smooth curve. An island has a level centre at its full height. The terrain and water overlap at the shoreline by design.
+- `render` with `tick` seeks without changing the file. `step` saves the new tick. A box splits into eight pieces at its fracture tick. The pieces disappear 90 ticks later.
+- The saved camera is the destination. `intro.from` inherits any omitted fields. `ease` can be `linear`, `in`, `out`, `smooth` or `hold`. Pass `intro: {}` to clear it. `filmstrip` follows the move unless given a node or angle to frame.
+- Water, rain, the intro camera and broken boxes export at their current pose. Keep the scene JSON to replay those effects.
+
 ## Blender loop
 
 Needs `tools/blender_export.py` from the blood-3d repository.

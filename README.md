@@ -127,7 +127,8 @@ build/lamplighter --keys "40 w, 1 e, 60" --out end.png # the same game from a sc
 tools/build-web.sh lamplighter_web games/lamplighter/scene.json lamplighter "The Lamplighter"
 tools/build-web.sh sunstone_web games/sunstone/scene.json sunstone "Sunstone Citadel"
 tools/build-web.sh arcane_web games/arcane/scene.json arcane "Arcane Courtyard"
-# Open dist/lamplighter.html or dist/sunstone.html directly in any WebGL2 browser.
+tools/build-web.sh tempest_web games/tempest/scene.json tempest "Tempest Ridge"
+# Open the single HTML file in dist/ directly in a WebGL2 browser.
 ```
 
 [`games/sunstone`](games/sunstone) (**Sunstone Citadel**) is a 2.5D/3D pure-Blood action-tactics courtyard defense game (press `C` to toggle live between 2.5D Isometric Orthographic and 3D Perspective Orbit, `WASD` to move, Click/`Space` for Solar Bolts, `Q` for Solar Nova, `Shift` to Dash, `1`/`2`/`3` to build Arcane/Ember/Frost turrets, `U` to upgrade, `N` for next wave). Both `games/lamplighter` and `games/sunstone` run from the exact same Blood rules on native Vulkan, headless scripted tests, and browser WebGL2 (`0.03–0.27 ms/tick` in Chromium Wasm).
@@ -137,7 +138,7 @@ tools/build-web.sh arcane_web games/arcane/scene.json arcane "Arcane Courtyard"
 [`games/arcane`](games/arcane) (**Arcane Courtyard**) is a tower defense to play in the browser with the mouse, from start to end in about seven minutes: four towers with three levels, ten waves, a blessing to choose after every second wave, a meteor, and the Golem King. All its numbers are in [`tables.blood`](games/arcane/rules/tables.blood), and [`models.py`](games/arcane/art/models.py) makes all its models.
 
 - **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. Their pictures come from `icons.png` beside the scene, a row of squares picked by number (Arcane Courtyard makes its own in [`icons.py`](games/arcane/art/icons.py)), and a button's note shows only under the pointer. The native window does not show the HUD yet.
-- **`Stage.fx`** has effects that are ready to use: `sparks`, `smoke`, `fire`, `flash`, `trail` and `blast`, for example `s.fx.blast(at, 0xff7a20, 2.0)`. The card draws all of them, up to 1500 spots, in one call. No rule can read them and they are not in the hash. They are drawn after see-through models, so one behind glass looks as if it were in front. Browser only for now.
+- **`Stage.fx`** offers `sparks`, `smoke`, `fire`, `flash`, `trail`, `streak` and `blast`, as in `s.fx.blast(at, 0xff7a20, 2.0)`. The card draws all of them, up to 1500 spots, in one call. No rule can read them and they are not in the hash. They are drawn after see-through models, so one behind glass looks as if it were in front. Browser only for now.
 
 ![A meteor strikes in Arcane Courtyard](docs/renders/web-effects.png)
 
@@ -145,6 +146,38 @@ tools/build-web.sh arcane_web games/arcane/scene.json arcane "Arcane Courtyard"
 - **`Stage.spawn`** puts one more of a node in the scene while the game runs.
 - Not there yet: moving obstacles and ray-traced reflections in the WebGL2 backend.
 - `blood-3d pace SCENE` measures how fast a scene plays. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
+
+### Tempest Ridge
+
+In [Tempest Ridge](games/tempest), drive a salvage crane through a storm. Recover three crystals and return to the lighthouse. The shrinking circle warns you where the next bolt will land. Leave the red ring before it strikes. Three hits wreck the crane.
+
+- Click a crystal to drive around the rocks and lift it. You can queue the next trip while the arm is busy. Click the lighthouse to deliver the cargo.
+- Or steer with WASD or the arrows and hold Space near a case. Space also skips the opening. R restarts the run.
+- The three lights on the cab show remaining health. The lights over the lighthouse door count the crystals. The browser adds a HUD, sound effects and particles.
+
+The [island](games/tempest/scene.json) uses only built-in geometry. The [rules](games/tempest/rules) run on both platforms. From the repository root, after building the native programs and the web game above, try these commands.
+
+```bash
+build/tempest
+build/tempest --keys "1 _, 179" --out strike.png
+build/tempest --keys "26 aw_, 46 a_, 55, 58 w_, 55, 43 d_, 69 sd_, 36 d_, 54, 36 a, 59 w, 180" --out beacon.png
+# With Playwright and Chromium installed, run the offline page through a win, a restart and a loss.
+node tests/verify_web.mjs dist/tempest.html build/web-verify tempest
+```
+
+### Reusing the game tools
+
+Use the [sample scene changes](docs/SKILL.md#scenery-and-motion) with `edit` on either CLI or MCP. The following functions live in `b3d` and run without a window.
+
+| Task | Scene and runtime |
+| --- | --- |
+| Draw lightning | A seeded `bolt` spans one metre along local +Z, with up to eight forks in one mesh. Place it at the source, rotate by `aim_z(delta, roll)` in degrees and scale Z by the distance. For a moving projectile, `s.fx.streak(previous, current, color, size)` fills the gap between ticks. |
+| Build a course | Use `tree`, `rock`, `terrain` and `road` shapes. `terrain_height` takes normalized coordinates. `noise2(seed, x, z)` returns smooth values from −1 to 1. `Route.through(points, steps)` samples a centripetal Catmull–Rom curve. Use one step per span for a polyline. `s.route(id)` takes a world-space snapshot of a road, even a hidden one. `route.sample(metres)` returns position and heading. Arcane Courtyard uses the same road points for the flagstones and enemy movement. |
+| Direct a shot | A camera `intro` flies from a starting view through optional eye positions to the saved camera. `CameraPath.sample(tick)` seeks directly. `scene.skip_intro()` cuts to the destination without advancing physics. Apply `camera.shaken(seed, age, duration, metres)` to a fresh view each tick. `Camera.transition` and `Air.transition` share `Ease.sample` curves. |
+| Navigate and reach | Omit the ground when building walls. `WalkMap.new(walls, walker)` expands obstacle bounds by the walker's radius on one level. `hit(a, b)` returns the first node and distance, and `hit(a, a)` tests occupancy. `path(a, b)` uses A* over visible corners on small maps. When a walker touches a rock, `exit(at)` finds a clear starting point. Filter `corners` to a convex play area and follow the route with `Walker.walk`. `two_link(pivot, goal, pole, upper, lower)` returns the joint and closest reachable tip. |
+| Animate a storm | `water` and `rain` use the existing skinning path. `Waves.level(x, z, tick)` follows the rendered triangles in local space. A box with `fracture` or a call to `s.shatter(node, seed, speed)` releases its wall when it breaks. Rebuild the walk map then. Eight visual fragments tumble above local Y=0 and disappear after 90 ticks. |
+
+Scene time runs at 60 ticks per second. `render --tick` and `filmstrip` sample the scene without playing the game rules. Use `--keys` for game actions. GLB export captures the current camera, waves, rain and fragments as a snapshot, including with `--rig`.
 
 ## Usage log
 
