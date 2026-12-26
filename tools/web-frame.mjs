@@ -201,11 +201,21 @@ async function profile({ count, passes }) {
     const queue = [], samples = {};
     const use = gl.useProgram.bind(gl), bind = gl.bindFramebuffer.bind(gl);
     let group, target, frame;
-    gl.bindFramebuffer = (kind, fb) => { target = fb?.bloodTarget; bind(kind, fb); };
+    gl.bindFramebuffer = (kind, fb) => {
+      // Close the sun query before switching to the camera target and clearing it.
+      if (group && target === 1 && fb?.bloodTarget !== 1) {
+        gl.endQuery(timer.TIME_ELAPSED_EXT);
+        group = null;
+      }
+      target = fb?.bloodTarget;
+      bind(kind, fb);
+    };
     gl.useProgram = program => {
       if (group) gl.endQuery(timer.TIME_ELAPSED_EXT);
       group = gl.createQuery();
-      group.stage = program.bloodName === "shadow" && target === 2 ? "depth" : (program.bloodName ?? "unnamed");
+      const name = program.bloodName ?? "unnamed";
+      group.stage = name === "cutout" ? (target === 1 ? "shadow_cutout" : "depth_cutout")
+        : name === "shadow" && target === 2 ? "depth" : name;
       group.frame = frame;
       queue.push(group);
       gl.beginQuery(timer.TIME_ELAPSED_EXT, group);

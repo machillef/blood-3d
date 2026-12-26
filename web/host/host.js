@@ -56,6 +56,7 @@ function makeWhiteTex() {
 }
 texs.set(0, makeWhiteTex());
 
+let jointCapacity = 1;
 function ensureJointsTex() {
   if (jointsTex) return jointsTex;
   jointsTex = gl.createTexture();
@@ -249,6 +250,7 @@ const calls = {
     gl.drawArrays(mode, first, count);
   },
   gl_upload_texture(slot, data, w, h, levels, pp, pn) {
+    gl.activeTexture(gl.TEXTURE15);
     if (texs.has(slot) && slot !== 0) gl.deleteTexture(texs.get(slot));
     const t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, t);
@@ -275,6 +277,7 @@ const calls = {
     gl.bindTexture(gl.TEXTURE_2D, texs.get(slot) ?? texs.get(0));
   },
   gl_reset_resources() {
+    gl.activeTexture(gl.TEXTURE15);
     for (const t of texs.values()) gl.deleteTexture(t);
     texs.clear();
     texs.set(0, makeWhiteTex());
@@ -283,7 +286,11 @@ const calls = {
     gl.activeTexture(gl.TEXTURE15);
     const count = Math.max(1, (jn / 12) | 0);
     gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex());
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, count, 0, gl.RGBA, gl.FLOAT, f32v(jp, count * 12));
+    if (count > jointCapacity) {
+      jointCapacity = Math.min(maxSide, 2 ** Math.ceil(Math.log2(count)));
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, jointCapacity, 0, gl.RGBA, gl.FLOAT, null);
+    }
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 3, count, gl.RGBA, gl.FLOAT, f32v(jp, count * 12));
   },
   gl_max_side: () => maxSide,
   gl_canvas(w, h) {
