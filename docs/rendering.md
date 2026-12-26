@@ -75,7 +75,11 @@ Auto starts on High, with at most 1920 × 1080 pixels. Use a fixed setting
 for reproducible captures. Only live frames supply intervals to
 `FrameBudget`. It excludes the slowest interval in each window of 45
 frames or 900 ms, caps each at 45 ms and ignores long tab suspensions.
-Above 18.5 ms on average, reduce the quality by one step.
+Above 18.5 ms on average, reduce the quality by one step. If even Low
+averages more than 17.9 ms, Auto keeps the Low shaders and 1024 shadow
+map and trims the canvas budget from 1152 × 648 to 1024 × 576. Neither
+the HUD nor the fixed Low preset changes. The live profiler splits the
+trace at every change of scene size as well as shadow size.
 
 A 60 Hz display cannot reveal headroom by presenting sooner. After
 twelve consecutive windows averaging at most 17.35 ms, try one step up.

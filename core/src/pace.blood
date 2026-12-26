@@ -42,6 +42,7 @@ priv fn pace(mut s: Session, args: std.json.Value) -> std.json.Value needs { std
 /// Automatic quality only reads live frame intervals. Fixed-rate replays
 /// have no wall clock and never change resolution during a capture.
 pub struct FrameBudget {
+    /// 2 High, 1 Medium, 0 Low, -1 Low at a smaller pixel budget.
     pub level: i32 = 2
     samples: u32 = 0
     total: f64 = 0.0
@@ -61,13 +62,13 @@ pub fn FrameBudget.observe(mut p: FrameBudget, ms: f64) {
     // Test a higher tier briefly. Offload a slow one promptly, but
     // leave a single program link or buffer allocation out of the mean.
     let average = (p.total-p.peak) / std.num.max(p.samples-1,1).to_f64()
-    let too_slow = average > 18.5
+    let too_slow = average > if p.level == 0 { 17.9 } else { 18.5 }
     if p.samples < 45 && p.total < 900.0 && !(p.trial > 30 && p.samples >= 12 && too_slow) { return }
     p.samples = 0
     p.total = 0.0
     p.peak = 0.0
     if too_slow {
-        if p.level > 0 { p.level -= 1 }
+        if p.level > -1 { p.level -= 1 }
         if p.trial > 0 { p.wait = std.num.min(96, p.wait*2) }
         p.fast = 0
         p.trial = 0
@@ -144,4 +145,18 @@ test "auto backs off when a wave overwhelms a tier after a quiet opening" {
         for _ in 0..28 { p.observe(33.33) }
         assert p.level == 0
     }
+}
+
+test "auto sheds pixels under sustained load on Low and recovers without skipping a tier" {
+    let p = FrameBudget { level: 0 }
+    for _ in 0..45 { p.observe(17.5) }
+    assert p.level == 0
+    for _ in 0..45 { p.observe(18.1) }
+    assert p.level == -1
+    for _ in 0..90 { p.observe(20.0) }
+    assert p.level == -1
+    for _ in 0..540 { p.observe(16.67) }
+    assert p.level == 0
+    for _ in 0..12 { p.observe(19.0) }
+    assert p.level == -1
 }

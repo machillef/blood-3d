@@ -373,8 +373,8 @@ async function profile({ count, passes, live }) {
     if (i >= 6) {
       raf.push(now - prev);
       if (live) {
-        const t = b.targets();
-        if (segments.at(-1)?.shadow !== t[1][0]) {
+        const t = b.targets(), last = segments.at(-1);
+        if (last?.shadow !== t[1][0] || last.scene[0] !== t[2][0] || last.scene[1] !== t[2][1]) {
           segments.push({ start: i - 6, scene: t[2], shadow: t[1][0], samples: [] });
         }
         segments.at(-1).samples.push(now - prev);
