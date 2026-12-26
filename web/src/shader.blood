@@ -512,35 +512,29 @@ void main() {
 }
 "#
 
-pub const BRIGHT_FS: str = r#"#version 300 es
+/// A half-size bright image followed by progressively wider footprints.
+/// The return trip adds a fraction of the coarser image to the finer one.
+pub const BLOOM_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
 in vec2 v_uv;
 uniform sampler2D u_tex;
-uniform vec4 u_params; // x=exposure
+uniform vec4 u_params; // exposure (0 after extraction), threshold, step in source pixels, weight
 out vec4 out_col;
-void main() {
-    vec3 c = texture(u_tex, v_uv).rgb * u_params.x;
-    float peak = max(c.r, max(c.g, c.b));
-    float over = max(peak - 1.0, 0.0);
-    out_col = vec4(c * min(over, 8.0) / max(peak, 1e-4), 1.0);
-}
-"#
 
-pub const BLUR_FS: str = r#"#version 300 es
-precision highp float;
-precision highp sampler2D;
-in vec2 v_uv;
-uniform sampler2D u_tex;
-uniform vec4 u_dir; // xy=texel step
-out vec4 out_col;
 void main() {
-    vec3 sum = texture(u_tex, v_uv).rgb * 0.227027;
-    sum += texture(u_tex, v_uv + u_dir.xy * 1.3846).rgb * 0.316216;
-    sum += texture(u_tex, v_uv - u_dir.xy * 1.3846).rgb * 0.316216;
-    sum += texture(u_tex, v_uv + u_dir.xy * 3.2307).rgb * 0.070270;
-    sum += texture(u_tex, v_uv - u_dir.xy * 3.2307).rgb * 0.070270;
-    out_col = vec4(sum, 1.0);
+    vec2 t = u_params.z / vec2(textureSize(u_tex, 0));
+    vec3 a = texture(u_tex, v_uv + t).rgb + texture(u_tex, v_uv - t).rgb;
+    vec3 b = texture(u_tex, v_uv + vec2(t.x,-t.y)).rgb + texture(u_tex, v_uv - vec2(t.x,-t.y)).rgb;
+    vec3 c = (a + b) * 0.25;
+    if (u_params.x > 0.0) {
+        c *= u_params.x;
+        float peak = max(c.r, max(c.g, c.b));
+        float over = max(peak - u_params.y, 0.0);
+        float ramp = smoothstep(0.0, max(0.001, 0.45 * u_params.y), over);
+        c *= ramp * min(over, 8.0) / max(peak, 0.0001);
+    }
+    out_col = vec4(c * u_params.w, 1.0);
 }
 "#
 
@@ -550,7 +544,8 @@ precision highp sampler2D;
 in vec2 v_uv;
 uniform sampler2D u_scene;
 uniform sampler2D u_bloom;
-uniform vec4 u_params; // x=exposure, y=bloom_strength, z=look (1=filmic, 0=neutral)
+uniform vec4 u_params; // exposure, bloom strength, cinematic look, debug view
+uniform vec4 u_grade; // contrast, saturation, warmth, threshold
 out vec4 out_col;
 
 vec3 develop_neutral(vec3 light) {
@@ -586,13 +581,79 @@ vec3 develop_agx(vec3 light) {
 }
 
 void main() {
-    vec3 light = texture(u_scene, v_uv).rgb * u_params.x;
-    if (u_params.y > 0.0) {
-        light += texture(u_bloom, v_uv).rgb * u_params.y * 0.22;
+    vec3 source = texture(u_scene, v_uv).rgb;
+    vec3 light = source * u_params.x;
+    if (u_params.w > 0.0 && u_params.w != 6.0 && u_params.w != 7.0) {
+        out_col = vec4(source, 1.0);
+        return;
     }
-    vec3 c = (u_params.z > 0.5) ? clamp(develop_agx(light), 0.0, 1.0) : clamp(develop_neutral(light), 0.0, 1.0);
-    vec3 s = mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThanEqual(c, vec3(0.0031308))));
+    if (u_params.w == 7.0) light = vec3(0.0);
+    if (u_params.y > 0.0) light += texture(u_bloom, v_uv).rgb * u_params.y * 0.16;
+    light *= 1.0 + vec3(0.22, 0.015, -0.26) * u_grade.z;
+    vec3 c = clamp(u_params.z > 0.5 ? develop_agx(light) : develop_neutral(light), 0.0, 1.0);
+    c += 3.0 * (u_grade.x - 1.0) * c * (1.0 - c) * (c - 0.25);
+    c = clamp(mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, u_grade.y), 0.0, 1.0);
+    vec3 s = mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));
     float grain = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
-    out_col = vec4(s + grain / 255.0, 1.0);
+    out_col = vec4(s + grain / 255.0, dot(s, vec3(0.299,0.587,0.114)));
+}
+"#
+
+/// FXAA-style subpixel coverage. Search along the edge in display luminance,
+/// then move across it. The HUD is composited by the browser after this pass.
+pub const AA_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 out_col;
+
+float luma(vec2 p) { return textureLod(u_tex, p, 0.0).a; }
+
+void main() {
+    vec2 px = 1.0 / vec2(textureSize(u_tex, 0));
+    vec2 x = vec2(px.x, 0.0), y = vec2(0.0, px.y);
+    vec4 mid = texture(u_tex, v_uv);
+    float a = luma(v_uv - x), b = luma(v_uv + x);
+    float c = luma(v_uv - y), d = luma(v_uv + y);
+    float lo = min(mid.a, min(min(a,b), min(c,d)));
+    float hi = max(mid.a, max(max(a,b), max(c,d)));
+    float span = hi - lo;
+    if (span < max(0.045, hi * 0.13)) {
+        out_col = vec4(mid.rgb, 1.0);
+        return;
+    }
+    float ac = luma(v_uv - x - y), bc = luma(v_uv + x - y);
+    float ad = luma(v_uv - x + y), bd = luma(v_uv + x + y);
+    float gx = abs(ac + bc - 2.0*c) + 2.0*abs(a + b - 2.0*mid.a) + abs(ad + bd - 2.0*d);
+    float gy = abs(ac + ad - 2.0*a) + 2.0*abs(c + d - 2.0*mid.a) + abs(bc + bd - 2.0*b);
+    vec2 across = gx > gy ? x : y;
+    vec2 along = gx > gy ? y : x;
+    vec2 jumps = (gx > gy ? vec2(a,b) : vec2(c,d)) - mid.a;
+    bool neg = abs(jumps.x) > abs(jumps.y);
+    across *= neg ? -1.0 : 1.0;
+    float delta = neg ? jumps.x : jumps.y;
+    float boundary = mid.a + delta * 0.5;
+    vec2 start = v_uv + 0.5 * across;
+    vec2 dist = vec2(0.0), change = vec2(0.0);
+    float cutoff = max(0.01, abs(delta) * 0.25);
+    for (int i = 0; i < 5; ++i) {
+        float stepSize = i < 2 ? 1.0 : (i < 4 ? 1.5 : 3.0);
+        if (abs(change.x) < cutoff) {
+            dist.x += stepSize;
+            change.x = luma(start - along * dist.x) - boundary;
+        }
+        if (abs(change.y) < cutoff) {
+            dist.y += stepSize;
+            change.y = luma(start + along * dist.y) - boundary;
+        }
+        if (min(abs(change.x),abs(change.y)) >= cutoff) break;
+    }
+    float edge = 0.5 - min(dist.x,dist.y) / (dist.x + dist.y);
+    if ((dist.x < dist.y ? change.x : change.y) * delta <= 0.0) edge = 0.0;
+    float mean = (2.0 * (a+b+c+d) + ac+bc+ad+bd) / 12.0;
+    float sub = smoothstep(0.0, 1.0, abs(mean - mid.a) / span);
+    vec2 uv = v_uv + across * max(edge, 0.65 * sub * sub);
+    out_col = vec4(textureLod(u_tex, uv, 0.0).rgb, 1.0);
 }
 "#

@@ -8,6 +8,14 @@ if (!gl) {
   throw new Error("WebGL2 is required");
 }
 const hasFloatColor = !!gl.getExtension("EXT_color_buffer_float");
+const views = ["lit", "depth", "normal", "ao", "shadow", "roughness", "indirect", "bloom", "albedo"];
+let view = 0;
+const quality = document.querySelector("#quality");
+try { const q = localStorage.getItem("blood-3d.quality"); if ([...quality.options].some(o => o.value === q)) quality.value = q; } catch {}
+quality.addEventListener("change", () => {
+  try { localStorage.setItem("blood-3d.quality", quality.value); } catch {}
+  quality.blur();
+});
 const anisoExt = gl.getExtension("EXT_texture_filter_anisotropic");
 const maxAniso = anisoExt ? Math.min(gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT), 8) : 1;
 
@@ -75,46 +83,53 @@ function getVao(baseVertex) {
   return vao;
 }
 
+// Blood chooses the pass order, resolution and texture units. Keep the allocations across frames.
+function releaseTarget(kind) {
+  const prev = fbos[kind];
+  if (!prev) return;
+  gl.deleteFramebuffer(prev.fb);
+  gl.deleteTexture(prev.tex);
+  if (prev.depth) gl.deleteTexture(prev.depth);
+  delete fbos[kind];
+}
+
+function attachment(point, format, filter, w, h) {
+  const t = gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texStorage2D(gl.TEXTURE_2D, 1, format, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, point, gl.TEXTURE_2D, t, 0);
+  return t;
+}
+
 function makeFbo(kind, w, h) {
   const prev = fbos[kind];
   if (prev && prev.w === w && prev.h === h) return prev;
-  if (prev) {
-    gl.deleteFramebuffer(prev.fb);
-    gl.deleteTexture(prev.tex);
-    if (prev.rb) gl.deleteRenderbuffer(prev.rb);
-  }
+  releaseTarget(kind);
   const fb = gl.createFramebuffer();
-  const tex = gl.createTexture();
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
-  gl.bindTexture(gl.TEXTURE_2D, tex);
-  let rb = null;
+  gl.activeTexture(gl.TEXTURE15);
+  let tex, depth;
   if (kind === 1) {
-    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.DEPTH_COMPONENT24, w, h);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    tex = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.LINEAR, w, h);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.TEXTURE_2D, tex, 0);
     gl.drawBuffers([gl.NONE]);
+    gl.readBuffer(gl.NONE);
   } else {
-    // Bright colours without alpha, in half the memory of RGBA16F.
-    gl.texStorage2D(gl.TEXTURE_2D, 1, hasFloatColor ? gl.R11F_G11F_B10F : gl.RGBA8, w, h);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-    if (kind === 2) {
-      rb = gl.createRenderbuffer();
-      gl.bindRenderbuffer(gl.RENDERBUFFER, rb);
-      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT24, w, h);
-      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, rb);
-    }
+    const format = !hasFloatColor || kind === 13 ? gl.RGBA8 :
+      kind === 7 || kind === 8 ? gl.RG16F : gl.R11F_G11F_B10F;
+    tex = attachment(gl.COLOR_ATTACHMENT0, format, gl.LINEAR, w, h);
+    if (kind === 2) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);
   }
-  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
-  return (fbos[kind] = { fb, tex, rb, w, h });
+  gl.bindTexture(gl.TEXTURE_2D, null);
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+    throw new Error(`Incomplete WebGL target ${kind} (${w} × ${h})`);
+  }
+  return (fbos[kind] = { fb, tex, depth, w, h });
 }
 
 let motesVao = null, motesBuf = null;
@@ -250,7 +265,7 @@ const calls = {
     gl.bindTexture(gl.TEXTURE_2D, texs.get(slot) ?? texs.get(0));
   },
   gl_reset_resources() {
-    for (const [slot, t] of texs.entries()) { if (slot !== 0) gl.deleteTexture(t); }
+    for (const t of texs.values()) gl.deleteTexture(t);
     texs.clear();
     texs.set(0, makeWhiteTex());
   },
@@ -259,12 +274,17 @@ const calls = {
     gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex());
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, count, 0, gl.RGBA, gl.FLOAT, f32v(jp, count * 12));
   },
+  gl_quality: () => quality.selectedIndex,
+  gl_view: () => view,
+  gl_hdr: () => hasFloatColor,
+  gl_release: releaseTarget,
   gl_target(kind, w, h) {
     if (kind === 0) { gl.bindFramebuffer(gl.FRAMEBUFFER, null); return; }
     gl.bindFramebuffer(gl.FRAMEBUFFER, makeFbo(kind, w, h).fb);
   },
   gl_bind_fbo_tex(unit, kind) {
     gl.activeTexture(gl.TEXTURE0 + unit);
+    if (kind === 6) { gl.bindTexture(gl.TEXTURE_2D, fbos[2].depth); return; }
     if (kind === 5) { gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex()); return; }
     gl.bindTexture(gl.TEXTURE_2D, fbos[kind]?.tex ?? texs.get(0));
   },
@@ -499,6 +519,7 @@ async function boot() {
 
   addEventListener("keydown", (e) => {
     // Enter and Space press the button that has the focus.
+    if (e.target === quality) return;
     if ((e.code === "Enter" || e.code === "Space") && e.target.closest?.("button")) return;
     const k = keyToB3d(e.code);
     if (!k) return;
@@ -552,6 +573,21 @@ async function boot() {
     },
     move: (u, v, dx = 0, dy = 0) => wasm.b3d_web_pointer_move(handle, u, v, dx, dy),
     wheel: (dy) => wasm.b3d_web_wheel(handle, dy),
+    quality: (name) => {
+      if (name !== undefined) {
+        if (![...quality.options].some(o => o.value === name)) throw new RangeError("Unknown quality");
+        quality.value = name;
+      }
+      return quality.value;
+    },
+    view: (name) => {
+      if (name !== undefined) {
+        if (!views.includes(name)) throw new RangeError("Unknown view");
+        view = views.indexOf(name);
+      }
+      return views[view];
+    },
+    targets: () => Object.fromEntries(Object.entries(fbos).map(([id, t]) => [id, [t.w, t.h]])),
     sound: () => ({ loaded: takes.size, music: tune?.id ?? "", heard }),
   };
 

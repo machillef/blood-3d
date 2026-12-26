@@ -14,7 +14,10 @@ priv const ONE_MINUS_SRC_ALPHA: u32 = 0x0303
 priv const COLOR_BIT: u32 = 0x4000
 priv const DEPTH_BIT: u32 = 0x0100
 priv const TRIANGLES: u32 = 4
-priv const SHADOW_RES: i32 = 2048
+priv const SHADOW: i32 = 1
+priv const SCENE: i32 = 2
+priv const BLOOM: i32 = 9
+priv const DISPLAY: i32 = 13
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -23,8 +26,8 @@ pub struct Progs {
     pub shadow: u32 = 0
     pub floor: u32 = 0
     pub sky: u32 = 0
-    pub bright: u32 = 0
-    pub blur: u32 = 0
+    pub bloom: u32 = 0
+    pub aa: u32 = 0
     pub comp: u32 = 0
     pub mote: u32 = 0
     pub ready: bool = false
@@ -36,8 +39,8 @@ pub fn Progs.compile() -> Progs needs { Gl } {
         shadow: Gl.program(SHADOW_VS, SHADOW_FS)
         floor: Gl.program(FLOOR_VS, FLOOR_FS)
         sky: Gl.program(POST_VS, SKY_FS)
-        bright: Gl.program(POST_VS, BRIGHT_FS)
-        blur: Gl.program(POST_VS, BLUR_FS)
+        bloom: Gl.program(POST_VS, BLOOM_FS)
+        aa: Gl.program(POST_VS, AA_FS)
         comp: Gl.program(POST_VS, COMP_FS)
         mote: Gl.program(MOTE_VS, MOTE_FS)
         ready: true
@@ -67,16 +70,19 @@ priv fn u4(name: str, g: [f32], at: u64) needs { Gl } {
 /// Renders one `b3d.Packed` frame through WebGL2: sun shadow map -> HDR PBR scene -> bloom -> Neutral/AgX tone mapping.
 /// `motes` are the rows of `b3d.Fx`.
 pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
-    let w = p.w.to_i32()
-    let h = p.h.to_i32()
+    let quality = Gl.quality()
+    let view = Gl.view()
+    let shadow_res = if quality == 0 { 1024i32 } else if quality == 3 { 4096 } else { 2048 }
+    let scale: i32 = if quality == 0 { 68 } else if quality == 1 { 85 } else { 100 }
+    let w = std.num.max(p.w.to_i32() * scale / 100, 1)
+    let h = std.num.max(p.h.to_i32() * scale / 100, 1)
     let g = p.globals
     let draw_count = p.draws.len() / 9
 
     if p.joints.len() > 0 { Gl.upload_joints(p.joints) }
 
     // 1. Directional Sun Shadow Pass
-    Gl.target(1, SHADOW_RES, SHADOW_RES)
-    Gl.viewport(0, 0, SHADOW_RES, SHADOW_RES)
+    target(SHADOW, shadow_res, shadow_res)
     Gl.enable(DEPTH_TEST)
     Gl.depth_func(LEQUAL)
     Gl.depth_mask(true)
@@ -99,8 +105,7 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
     }
 
     // 2. HDR Scene Pass
-    Gl.target(2, w, h)
-    Gl.viewport(0, 0, w, h)
+    target(SCENE, w, h)
     Gl.clear_color(0.0, 0.0, 0.0, 1.0)
     Gl.clear(COLOR_BIT | DEPTH_BIT)
 
@@ -216,51 +221,58 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
     }
     Gl.depth_mask(true)
 
-    // 3. Bloom Pass (Bright Extract + Dual Separable Blur)
-    let exposure = g[79].to_f64()
-    let bloom_strength = if p.bloom { g[67].to_f64() } else { 0.0 }
-    if bloom_strength > 0.0 {
-        let bw = std.num.max(w / 2, 1)
-        let bh = std.num.max(h / 2, 1)
-        Gl.disable(DEPTH_TEST)
-        Gl.depth_mask(false)
-        Gl.target(3, bw, bh)
-        Gl.viewport(0, 0, bw, bh)
-        Gl.use_program(progs.bright)
-        Gl.bind_fbo_tex(0, 2)
-        Gl.uniform_int("u_tex", 0)
-        Gl.uniform_vec4("u_params", exposure, 0.0, 0.0, 0.0)
-        Gl.draw_arrays(TRIANGLES, 0, 3)
-
-        let dx = 1.0 / bw.to_f64()
-        let dy = 1.0 / bh.to_f64()
-        Gl.use_program(progs.blur)
-        Gl.uniform_int("u_tex", 0)
-        for _ in 0u64..2 {
-            Gl.target(4, bw, bh)
-            Gl.bind_fbo_tex(0, 3)
-            Gl.uniform_vec4("u_dir", dx, 0.0, 0.0, 0.0)
-            Gl.draw_arrays(TRIANGLES, 0, 3)
-
-            Gl.target(3, bw, bh)
-            Gl.bind_fbo_tex(0, 4)
-            Gl.uniform_vec4("u_dir", 0.0, dy, 0.0, 0.0)
-            Gl.draw_arrays(TRIANGLES, 0, 3)
-        }
-    }
-
-    // 4. Final Composite + Tone Mapping to Canvas
-    Gl.target(0, w, h)
-    Gl.viewport(0, 0, w, h)
     Gl.disable(DEPTH_TEST)
     Gl.depth_mask(false)
+    let bloom = if Gl.hdr() && (view == 0 || view == 7) { g[67].to_f64() } else { 0.0 }
+    let levels: i32 = if bloom <= 0.0 { 0 } else if quality == 0 { 2 } else if quality == 1 { 3 } else { 4 }
+    for i in levels..4 { Gl.release(BLOOM + i) }
+    if levels > 0 {
+        Gl.use_program(progs.bloom)
+        Gl.uniform_int("u_tex", 0)
+        for i in 0i32..levels {
+            let size = 2i32 << i
+            target(BLOOM + i, std.num.max(w / size, 1), std.num.max(h / size, 1))
+            Gl.bind_fbo_tex(0, if i == 0 { SCENE } else { BLOOM + i - 1 })
+            Gl.uniform_vec4("u_params", if i == 0 { g[79].to_f64() } else { 0.0 }, g[171].to_f64(), if i == 0 { 0.5 } else { 1.0 }, 1.0)
+            Gl.draw_arrays(TRIANGLES, 0, 3)
+        }
+        // Read only the smaller neighbour. Blending keeps the fine detail in the destination.
+        Gl.enable(BLEND)
+        Gl.blend_func(ONE, ONE)
+        Gl.uniform_vec4("u_params", 0.0, 0.0, 0.75, 0.72)
+        for n in 1i32..levels {
+            let i = levels - n
+            let size = 1i32 << i
+            target(BLOOM + i - 1, std.num.max(w / size, 1), std.num.max(h / size, 1))
+            Gl.bind_fbo_tex(0, BLOOM + i)
+            Gl.draw_arrays(TRIANGLES, 0, 3)
+        }
+        Gl.disable(BLEND)
+    }
+
+    // Only the edge filter needs a display-space intermediate. Diagnostics show raw values.
+    let aa = quality >= 1 && view == 0
+    if aa { target(DISPLAY, w, h) } else { Gl.release(DISPLAY); target(0, p.w.to_i32(), p.h.to_i32()) }
     Gl.use_program(progs.comp)
-    Gl.bind_fbo_tex(0, 2)
-    Gl.bind_fbo_tex(1, 3)
+    Gl.bind_fbo_tex(0, SCENE)
+    Gl.bind_fbo_tex(1, BLOOM)
     Gl.uniform_int("u_scene", 0)
     Gl.uniform_int("u_bloom", 1)
-    Gl.uniform_vec4("u_params", exposure, bloom_strength, g[91].to_f64(), 0.0)
+    u4("u_grade", g, 168)
+    Gl.uniform_vec4("u_params", g[79].to_f64(), bloom, g[91].to_f64(), view.to_f64())
     Gl.draw_arrays(TRIANGLES, 0, 3)
+    if aa {
+        target(0, p.w.to_i32(), p.h.to_i32())
+        Gl.use_program(progs.aa)
+        Gl.bind_fbo_tex(0, DISPLAY)
+        Gl.uniform_int("u_tex", 0)
+        Gl.draw_arrays(TRIANGLES, 0, 3)
+    }
+}
+
+priv fn target(kind: i32, w: i32, h: i32) needs { Gl } {
+    Gl.target(kind, w, h)
+    Gl.viewport(0, 0, w, h)
 }
 
 priv fn part_dist_sq(parts: [f32], n: u64, eye: math.Vec3) -> f32 {
