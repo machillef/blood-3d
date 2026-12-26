@@ -289,22 +289,22 @@ priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
 
     let aspect = a.width.to_f32() / a.height.to_f32().max(1.0)
     let bar_data: Vec<f32> = []
-    for (b, uv) in a.stages[0].hud.project_bars(a.stages[0].scene.camera, aspect) {
+    let bars = a.stages[0].hud.project_bars(a.stages[0].scene.camera, aspect)
+    for (b, uv) in bars {
         let (r, g, bl) = hex_rgb(b.color)
         bar_data.push(uv.x); bar_data.push(uv.y); bar_data.push(b.pct.max(0.0).min(1.0))
         bar_data.push(r); bar_data.push(g); bar_data.push(bl)
     }
     Page.set_bars(bar_data, (bar_data.len()/6).to_i32())
 
-    let count = std.num.min(16u64, a.stages[0].hud.pops.len())
-    for i in 0..std.num.max(count,a.active_pops) {
-        if i < a.stages[0].hud.pops.len() {
-            let pop = a.stages[0].hud.pops[i]
-            if b3d.project(a.stages[0].scene.camera, aspect, pop.world) is .Some(uv) {
-                Page.set_pop(i.to_i32(), true, uv.x.to_f64(), uv.y.to_f64(), pop.alpha.to_f64(), pop.text, hex_str(pop.color))
-                continue
-            }
-        }
+    let labels = a.stages[0].hud.project_pops(a.stages[0].scene.camera, aspect, a.width.to_f32(), bars)
+    let count = labels.len()
+    for i in 0..count {
+        let (index, uv) = labels[count-1-i]
+        let pop = a.stages[0].hud.pops[index]
+        Page.set_pop(i.to_i32(), true, uv.x.to_f64(), uv.y.to_f64(), pop.alpha.to_f64(), pop.text, hex_str(pop.color))
+    }
+    for i in count..a.active_pops {
         Page.set_pop(i.to_i32(), false, 0.0, 0.0, 0.0, "", "#ffffff")
     }
     a.active_pops = count

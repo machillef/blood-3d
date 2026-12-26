@@ -433,13 +433,21 @@ priv fn Courtyard.wound(mut g: Courtyard, mut s: b3d.Stage, k: u64, damage: f32,
     g.score += b.gold * 10
     g.kills += 1
     if pad < g.towers.len() { g.towers[pad].kills += 1 }
-    let pay = e.centre().add(up(b.tall * 0.37))
+    let pay = e.overhead().add(up(if e.breed == BROOD { 0.71 } else { 0.18 }))
+    // Start above the whole knot of enemies. At the angle of the table
+    // a metre toward the far edge projects about as high as a metre up.
+    let high = pay.y + 1.55
+    for other in g.enemies {
+        if other.hp <= 0.0 || flat_gap(e.at, other.at) > 1.65 { continue }
+        let top = other.overhead()
+        pay.y = pay.y.max((top.y + 0.92*(pay.z-top.z) + 0.48).min(high))
+    }
     // Hits on one cluster still pay per enemy but make one readable amount.
     let together = for j in 0..g.pops.len() {
         let pop = g.pops[j]
-        if pop.gold > 0 && pop.life > 0.83 && flat_gap(pop.at, pay) < 1.08 {
+        if pop.gold > 0 && pop.life > 0.44 && flat_gap(pop.at, pay) < 1.65 {
             let worth = pop.gold + gold
-            g.pops[j] = Pop { at: pop.at, text: "+$worth", color: 0xffe6a0, life: 1.0, gold: worth }
+            g.pops[j] = Pop { at: pop.at, text: "+$worth", color: 0xffe6a0, life: 1.0, gold: worth, rise: pop.rise }
             break true
         }
     } else { false }
@@ -501,8 +509,10 @@ fn Courtyard.fade(mut g: Courtyard) {
     let keep: Vec<Pop> = []
     for p in g.pops {
         if p.life <= DT { continue }
-        let rise = 0.56 + 1.86*p.life*p.life*p.life
-        keep.push(Pop { at: p.at.add(up(DT * rise)), text: p.text.clone(), color: p.color, life: p.life - DT, gold: p.gold })
+        // Adding to a reward renews the glint, but not its upward
+        // momentum. A long volley must not lift it out of the frame.
+        keep.push(Pop { at: p.at.add(up(DT*p.rise)), text: p.text.clone(), color: p.color
+            life: p.life-DT, gold: p.gold, rise: p.rise*0.96 })
     }
     g.pops = keep
     g.glare = (g.glare - DT * 4.0).max(0.0)

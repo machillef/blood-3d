@@ -61,7 +61,16 @@ pub struct Sample {
 /// World-space projected bar (e.g. HP or progress meter).
 @derive(Copy) pub struct HudBar { pub world: math.Vec3, pub pct: f32, pub color: u32 = 0x58e28c }
 /// World-space projected floating popup label.
-pub struct HudPop { pub world: math.Vec3, pub text: str, pub color: u32 = 0xffe078, pub alpha: f32 = 1.0 }
+pub struct HudPop {
+    pub world: math.Vec3
+    pub text: str
+    pub color: u32 = 0xffe078
+    pub alpha: f32 = 1.0
+    /// Reserve a rectangle around this label, in viewport widths like
+    /// Hud.bar_space. The optional lower limit follows a CSS minimum font size.
+    pub space: math.Vec2 = math.Vec2.ZERO
+    pub min_px: math.Vec2 = math.Vec2.ZERO
+}
 /// A short value at the top of the page, such as gold or lives.
 /// `icon` counts from 1 along `icons.png`, a row of square pictures beside the scene file. 0 is no picture.
 pub struct HudStat { pub text: str, pub caption: str = "", pub color: u32 = 0xf3f6ff, pub icon: u8 = 0 }
@@ -125,6 +134,58 @@ pub fn Hud.project_bars(h: Hud, camera: Camera, aspect: f32) -> Vec<(HudBar, mat
         shown[i] = (bar,p)
     }
     shown
+}
+
+/// Place the newest labels first, leaving the health bars where they
+/// were. Lifting past one row may put an older reward over the next.
+pub fn Hud.project_pops(h: Hud, camera: Camera, aspect: f32, width: f32, bars: [(HudBar, math.Vec2)]) -> Vec<(u64, math.Vec2)> {
+    let shown: Vec<(u64, math.Vec2)> = []
+    let taken: Vec<(math.Vec2, math.Vec2)> = []
+    let i = std.num.min(16u64,h.pops.len())
+    if i > 0 && h.bar_space.x > 0.0 {
+        for (_, uv) in bars { taken.push((uv,h.bar_space)) }
+    }
+    while i > 0 {
+        i -= 1
+        let pop = h.pops[i]
+        if project(camera, aspect, pop.world) is .Some(p) {
+            let uv = math.Vec2.new(p.x,p.y)
+            let size = math.Vec2.new(pop.space.x.max(pop.min_px.x/width.max(1.0)), pop.space.y.max(pop.min_px.y/width.max(1.0)))
+            if size.x > 0.0 && size.y > 0.0 {
+                for _ in 0..taken.len() {
+                    let y = uv.y
+                    for (at,box) in taken {
+                        let gap = 0.5*(box.y+size.y)*aspect
+                        if (uv.x-at.x).abs() < 0.5*(box.x+size.x) && uv.y < at.y+gap {
+                            uv.y = uv.y.min(at.y-gap)
+                        }
+                    }
+                    if y == uv.y { break }
+                }
+                taken.push((uv,size))
+            }
+            shown.push((i,uv))
+        }
+    }
+    shown
+}
+
+test "projected rewards clear stacked bars and newer labels at desktop and minimum size" {
+    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let bar = HudBar { world: math.Vec3.ZERO, pct: 1.0 }
+    let h = Hud { bars: [bar, bar], bar_space: math.Vec2.new(0.04,0.01) }
+    for _ in 0..2 {
+        h.pops.push(HudPop { world: math.Vec3.ZERO, text: "+1", space: math.Vec2.new(0.02,0.02), min_px: math.Vec2.new(20.0,20.0) })
+    }
+    h.pops.push(HudPop { world: math.Vec3.ZERO, text: "fixed" })
+    let bars = h.project_bars(cam,2.0)
+    for width in [800.0f32, 1600.0] {
+        let labels = h.project_pops(cam,2.0,width,bars)
+        assert labels[0].1.y == 0.5 && labels[1].0 == 1
+        let side = 0.02f32.max(20.0/width)
+        assert (labels[1].1.y - (0.47-side)).abs() < 0.0001
+        assert (labels[2].1.y - (0.47-3.0*side)).abs() < 0.0001
+    }
 }
 
 test "projected bars only move to clear neighbours and retain their health" {
