@@ -26,8 +26,14 @@ result = {"built": True}
   individually chipped courses of flagstones. The ribbons in the spillway
   accelerate by spacing their UVs further apart in world space. Their
   `blood_scroll` material property animates them in both renderers.
-- `grove.py` lays down roots, bark, translucent-looking cutout sprays,
-  fallen leaves and weeds. A fixed seed and a four-second wind loop keep the
+  `regalia` weaves the same sun crest into hanging banners and the stair
+  runner. Each course of cloth folds over the lip of a step.
+- The courtyard and forge place `Brazier` empties at the coals. The game
+  reads these once with `Stage.sockets` when loading a field. Move the
+  fire bowl, bake source and marker together in the builder. The live
+  flame, sparks and heat distortion then follow the new position.
+- `grove.py` lays down roots, bark, translucent cutout sprays,
+  fallen leaves and weeds. A fixed seed and a six-second wind loop keep the
   same view reproducible. Rebuild both files after changing the ground.
 - The ground uses a 512-square occlusion atlas. Sixteen horizon searches
   account for permanent obstacles. The sun, moving branches, combatants

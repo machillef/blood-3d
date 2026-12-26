@@ -16,10 +16,10 @@ from craft import Batch, radial, tint
 from lightmap import bake, emission, irradiance, occlusion, radiance
 from materials import (
     clear_scene,
+    socket,
     export_glb,
     fbm,
     mat_bronze,
-    mat_simple_gloss,
     mix,
     pbr_surface,
     rgb,
@@ -409,31 +409,64 @@ def aqueduct(site, stone, iron, light, rng):
         for sign in (-1, 1):
             stone.block(x + 0.57 * r * sign, y - 0.85 * r, 0.42, 0.31 * r, 0.33 * r, h - 0.25, rock())
         if lit:
-            site.lights.append(((x, y, h + 0.99), (8.6, 2.69, 0.52), 4.35))
+            # Set the far bowls on projecting brackets. The crown stones
+            # of each arch occupy the top of its pier.
+            if y > 0:
+                h -= 0.54
+                for side in [-1, 1]:
+                    u = x + side * 0.126
+                    iron.beam((u, y - 0.41, h + 0.2), (u, y - 1.07, h + 0.2), 0.057, BRASS, 0.04, 5)
+                    iron.beam((u, y - 0.41, h - 0.18), (u, y - 0.965, h + 0.18), 0.046, BRASS, 0.058, 5)
+                y -= 0.97
+            site.lights.append(((x, y, h + 1.06), (8.6, 2.69, 0.52), 4.35))
             iron.lathe(
                 x,
                 y,
-                [(0.23, h + 0.25), (0.17, h + 0.39), (0.31, h + 0.64), (0.35, h + 0.68), (0.35, h + 0.75)],
-                "#a89b89",
-                8,
+                [
+                    (0.226, h + 0.221),
+                    (0.25, h + 0.29),
+                    (0.128, h + 0.39),
+                    (0.147, h + 0.465),
+                    (0.31, h + 0.64),
+                    (0.35, h + 0.68),
+                    (0.35, h + 0.75),
+                ],
+                "#aa9786",
+                10,
             )
-            # Slivers of hot coals show between the blackened logs. The
-            # flame is a separate live emitter, clear of the rim.
-            light.lathe(x, y, [(0.284, h + 0.742), (0.243, h + 0.787), (0.143, h + 0.79)], "#ffa848", 12)
-            for i in range(4):
-                a = i * 2.38 + x
+            iron.lathe(
+                x,
+                y,
+                [
+                    (0.35, h + 0.67),
+                    (0.371, h + 0.687),
+                    (0.369, h + 0.729),
+                    (0.35, h + 0.754),
+                    (0.304, h + 0.754),
+                ],
+                BRASS,
+                10,
+                caps=False,
+            )
+            light.lathe(x, y, [(0.316, h + 0.75), (0.227, h + 0.78), (0.12, h + 0.795)], "#ffac54", 10)
+            for i in range(6):
+                a = i * 2.381 + x
+                u, v, w = radial(x, y, 0.219, a, h + 0.801)
                 iron.beam(
-                    radial(x, y, 0.231, a, h + 0.781),
-                    radial(x, y, 0.169, a + 2.88, h + 0.789 + i * 0.021),
-                    0.067,
-                    "#30201d",
-                    0.041,
-                    6,
+                    (u, v, w - 0.043), radial(x, y, 0.089, a - 0.81, w + 0.064), 0.051, "#3d2521", 0.041, 5
+                )
+                light.beam(
+                    (u, v, w + 0.005), radial(x, y, 0.126, a - 0.73, w + 0.069), 0.017, "#ffffff", 0.007, 4
                 )
             for k in range(5):
                 a = k * tau / 5
                 iron.beam(
-                    radial(x, y, 0.27, a, h + 0.58), radial(x, y, 0.33, a, h + 0.95), 0.041, BRASS, 0.015, 4
+                    radial(x, y, 0.287, a, h + 0.59),
+                    radial(x, y, 0.364, a, h + 0.951),
+                    0.044,
+                    BRASS,
+                    0.016,
+                    4,
                 )
 
     def arch(x, y, z, r, segments=13, fallen=False):
@@ -648,6 +681,104 @@ def build_walls(site, road, stone, iron, light):
     return paving
 
 
+def coals():
+    # A fire bed with cool crust, hot embers and thin incandescent cracks.
+    grit = fbm(1033, 18, 47, n=128)
+    bed = fbm(161, 6, 13, 23, n=128)
+    crust = smoothstep(0.015, 0.066, abs(bed + grit * 0.16 - 0.534))
+    heat = np.maximum(1 - crust, smoothstep(0.39, 0.71, bed) * 0.93)
+    glow = mix(rgb("#721008"), rgb("#ff9c32"), heat**0.72)
+    glow += ((1 - crust) * 0.48)[..., None]
+    dye = mix(rgb("#301a19"), rgb("#78311c"), bed)
+    return pbr_surface(
+        "Banked coals",
+        dye,
+        bed * 0.069 - grit * 0.023,
+        0.91 - glow[..., 0] * 0.33,
+        glow=glow,
+        glow_strength=2.68,
+    )
+
+
+def regalia(iron):
+    """A runner and the two surviving lengths of the same sun brocade."""
+    n = 256
+    v, u = (np.mgrid[:n, :n] + 0.5) / n
+    fleck = fbm(39, 6, 19, 81, n=n)
+    stain = fbm(119, 7, 31, 99, n=n)
+    x, y = np.abs(u - 0.5), (v - 0.54) * 1.73
+    # Stitched rays and a cut diamond. The thread wears through first on the fold.
+    r, a = np.hypot(x, y), np.arctan2(y, x)
+    sun = (r > 0.151) & (r < 0.18)
+    sun |= (r > 0.181) & (r < 0.222 + 0.103 * np.maximum(np.cos(8 * a), 0) ** 7)
+    sun &= np.cos(16 * a) > -0.78
+    gem = x + abs(y) * 0.52
+    sun |= (gem < 0.117) & (gem > 0.084)
+    sun |= gem < 0.056
+    band = (np.abs(x - 0.44) < 0.021) | (np.abs(x - 0.369) < 0.009) | (np.abs(y + 0.806) < 0.026)
+    band |= np.abs(x - 0.406) + abs((v * 12.0 % 1.0) - 0.5) * 0.076 < 0.019
+    thread = (band | sun) * smoothstep(0.24, 0.46, stain)
+    warp = np.sin(113 * tau * u) * np.cos(89 * tau * v)
+    silk = mix(rgb("#122633"), rgb("#296866"), stain)
+    gold = mix(rgb("#a36327"), rgb("#ffdd87"), fleck)
+    faded = mix(silk, gold, thread)
+    dye = mix(faded, rgb("#64564a"), smoothstep(0.58, 0.81, fleck) * 0.76)
+    weave = dye * (0.86 + fleck * 0.24 + warp * 0.12)[..., None]
+    cloth = Batch(
+        "House of the spring",
+        pbr_surface(
+            "Tarnished thread",
+            weave,
+            0.002 * warp + thread * 0.004,
+            0.86 - thread * 0.42,
+            metal=0.62 * thread,
+        ),
+        smooth=True,
+    )
+    uv = []
+    rng = random.Random(1492)
+
+    def fold(row, v, shade):
+        for i, p in enumerate(row):
+            b = cloth.vertex(p, tint("#fff2dc", shade))
+            uv.append((i / (len(row) - 1), v))
+            if i and v > 0:
+                cloth.faces.append((b - len(row) - 1, b - len(row), b, b - 1))
+
+    # Conform to the tread, then roll over each riser.
+    for i in range(7):
+        edge = -8.61 + i * 0.33
+        top = 0.04 + 0.055 * i
+        for j, (advance, dz, shade) in enumerate(
+            [(-0.065, -0.042, 0.71), (0.028, 0.014, 1.05), (0.222, 0.012, 0.91)]
+        ):
+            v = (i * 3 + j) / 20
+            row = []
+            for k in range(-6, 7):
+                x = -1.292 + k * 0.094 + 0.03 * sin(0.61 * i) + rng.uniform(-0.011, 0.011)
+                y = edge + advance + 0.011 * cos(k + 0.47 * i)
+                if i == 6 and j == 2:
+                    y += rng.uniform(-0.12, 0.05)
+                z = top + dz + (1 - cos(k * 2.5 + i * 0.73)) * 0.005
+                row.append((x, y, z))
+            fold(row, v, shade)
+    for x, y, z, w, h in [(-5.08, 6.31, 1.08, 0.67, 0.96), (8.52, 6.52, 1.99, 0.78, 1.62)]:
+        iron.beam((x - 0.63 * w, y, z), (x + 0.63 * w, y, z), 0.044, BRASS, sides=8)
+        for sign in (-1, 1):
+            iron.beam((x + 0.55 * w * sign, y, z), (x + 0.55 * w * sign, y + 0.27, z), 0.052, BRASS, sides=6)
+        for j in range(9):
+            row = []
+            for k in range(15):
+                u, v = k / 14, j / 8
+                drop = h * (1 - v)
+                if j == 0:
+                    drop -= h * (0.29 * abs(u - 0.5) + rng.uniform(0, 0.094))
+                d = 0.057 + 0.088 * (1 - v) + 0.064 * sin(u * 16 + x + v * 1.6) * (1 - 0.81 * v)
+                row.append((x + w * (u - 0.5) + 0.082 * (1 - v), y - d, z - drop))
+            fold(row, v, 0.87 + v * 0.13)
+    return cloth, uv
+
+
 def courtyard(path):
     clear_scene()
     site = Site()
@@ -660,12 +791,15 @@ def courtyard(path):
     road = Batch("Warrior's way", quartzite())
     stone = Batch("Old masonry", grain("Limestone", 43), 0.59)
     iron = Batch("Patinated brass", mat_bronze(), 1.25)
-    light = Batch("Beacon fires", mat_simple_gloss("Lamp fire", "#ff6123", 0.77, 0, "#ff7c23", 2.45))
+    light = Batch("Beacon fires", coals(), 1.35)
     paving = build_walls(site, road, stone, iron, light)
+    for (x, y, z), _, _ in site.lights:
+        socket("Brazier", (x, y, z - 0.219))
+    cloth, stitches = regalia(iron)
     water()
     site.lights.append(((0.5, 7.1, 0.51), (0.17, 1.72, 2.22), 3.5))
     casters = bake(
-        {stone: None, road: paving},
+        {stone: None, road: paving, cloth: stitches},
         site.lights,
         sky=site.air["zenith"],
         ground=site.air["ground"],
@@ -674,4 +808,4 @@ def courtyard(path):
     terrain(site, casters)
     for batch in (iron, light):
         batch.object()
-    export_glb(path, charts=(stone.mat, road.mat))
+    export_glb(path, charts=(stone.mat, road.mat, cloth.mat))

@@ -12,6 +12,7 @@ from grove import boulder
 from lightmap import bake, emission
 from materials import (
     clear_scene,
+    socket,
     export_glb,
     fbm,
     mat_bronze,
@@ -656,6 +657,7 @@ def foundry(stone, metal, heat, lights, rng):
             metal.beam(radial(x, y, 0.597, a, h - 0.96), foot, 0.046, IRON, 0.072, 4)
             stud = radial(x, y, 0.665, a, h - 0.17)
             metal.beam(stud, radial(x, y, 0.81, a, h - 0.17), 0.081, GILT, 0.051, 6)
+        socket("Brazier", (x, y, h + 0.23))
         lights.append(((x, y, h + 0.46), (9, 1.9, 0.27), 3.46))
 
 

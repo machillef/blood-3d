@@ -269,6 +269,13 @@ def loop(obj, seconds, turn=(0, 0, 0), sway=(0, 0, 0), lift=0.0, grow=0.0):
             obj.keyframe_insert(path, frame=f)
 
 
+def socket(name, at):
+    """A named empty. Blood can attach effects to it without a mesh or draw call."""
+    point = bpy.data.objects.new(name, None)
+    bpy.context.scene.collection.objects.link(point)
+    point.location = at
+
+
 def pivot(obj, at):
     """Moves the point an object turns around, and leaves the object where it is."""
     obj.data.transform(Matrix.Translation(-Vector(at)))
