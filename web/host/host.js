@@ -314,7 +314,7 @@ const calls = {
   },
   gl_quality: () => quality.selectedIndex,
   gl_view: () => view,
-  gl_hdr: () => hasFloatColor,
+  gl_float_bits: () => fullFloat ? 32 : hasFloatColor ? 16 : 0,
   gl_allocated: kind => !!fbos[kind],
   gl_release: releaseTarget,
   gl_target(kind, w, h) {

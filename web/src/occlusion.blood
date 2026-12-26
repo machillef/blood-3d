@@ -25,7 +25,7 @@ pub const HALF_DEPTH_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
 uniform sampler2D u_depth;
-out float distance_out;
+out vec2 distance_out;
 #include_lens
 
 void main() {
@@ -36,9 +36,17 @@ void main() {
     float c = eye_depth(texelFetch(u_depth,min(size-1,p+ivec2(0,1)),0).r);
     float d = eye_depth(texelFetch(u_depth,min(size-1,p+ivec2(1,1)),0).r);
     float lo = min(min(a,b),min(c,d)), hi = max(max(a,b),max(c,d));
-    // Only RGBA16F is available on half-float devices. Orthographic
-    // projections can also see points behind the camera origin.
-    distance_out = clamp(hi - lo < radius(lo) * 0.28 ? (a + b + c + d) * 0.25 : lo, -65000.0, 65000.0);
+    float z = hi - lo < radius(lo) * 0.28 ? (a + b + c + d) * 0.25 : lo;
+#ifdef HALF_ONLY
+    // Quantisation at courtyard scale is enough to tilt a reconstructed
+    // normal. Keep the residual in a second half channel. Ortho may see
+    // points behind the camera, so bound both ends before splitting.
+    z = clamp(z, -65000.0, 65000.0);
+    float high = unpackHalf2x16(packHalf2x16(vec2(z,0.0))).x;
+    distance_out = vec2(high, z-high);
+#else
+    distance_out = vec2(z, 0.0);
+#endif
 }
 "#
 
@@ -53,7 +61,8 @@ out vec2 shade;
 
 vec3 position_at(ivec2 at, ivec2 size) {
     at = clamp(at, ivec2(0), size - 1);
-    float distance = texelFetch(u_depth, at, 0).r;
+    vec2 pair = texelFetch(u_depth, at, 0).rg;
+    float distance = pair.x + pair.y; // R32F supplies zero green.
     vec2 uv = (vec2(at) + 0.5) / vec2(size);
     vec2 xy = (2.0 * uv - 1.0) * u_lens.xy;
     return vec3(xy * (u_lens.z < 0.0 ? 1.0 : distance), -distance);
