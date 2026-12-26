@@ -124,7 +124,7 @@ let actx = null, noiseBuf = null, audioMuted = false, master = null;
 let bank = null, wanted = "", tune = null;
 const takes = new Map(), heard = {};
 const voices = new Set(), buses = new Map();
-let ducking;
+let ducking, muteGain;
 function bus(id) {
   if (id === "master") return master;
   if (!buses.has(id)) {
@@ -133,6 +133,11 @@ function bus(id) {
     buses.set(id, gain);
   }
   return buses.get(id);
+}
+function volume(id, value) {
+  if (!actx || !Number.isFinite(value)) return false;
+  bus(id).gain.setTargetAtTime(Math.max(0, Math.min(1, value)), actx.currentTime, 0.01);
+  return true;
 }
 function duckMusic() {
   const amount = Math.max(0, ...Array.from(voices, v => v.duck));
@@ -163,7 +168,8 @@ async function decodeBank() {
   const reader = new OfflineAudioContext(1, 1, 48000);
   await Promise.all(Object.entries({ ...bank.manifest.sounds, ...bank.manifest.music }).map(async ([id, entry]) => {
     const buffers = await Promise.all(entry.files.map((f) => reader.decodeAudioData(bank.files[f.file].buffer)));
-    takes.set(id, { ...entry, buffers, last: -1, at: -Infinity });
+    const polyphony = Number.isInteger(entry.polyphony) && entry.polyphony > 0 ? entry.polyphony : 16;
+    takes.set(id, { ...entry, polyphony, buffers, last: -1, at: -Infinity });
   }));
   bank.files = null;
 }
@@ -172,10 +178,11 @@ function unlockAudio() {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return;
     actx = new Ctx();
-    master = new GainNode(actx, { gain: audioMuted ? 0 : 1 });
+    master = new GainNode(actx);
+    muteGain = new GainNode(actx, { gain: audioMuted ? 0 : 1 });
     // Holds back the peaks when a lot happens at once.
     const peak = 10 ** (-1.5/20);
-    master.connect(new DynamicsCompressorNode(actx, { threshold: -6, knee: 4, ratio: 12, attack: 0.002, release: 0.15 }))
+    master.connect(muteGain).connect(new DynamicsCompressorNode(actx, { threshold: -6, knee: 4, ratio: 12, attack: 0.002, release: 0.15 }))
       .connect(new WaveShaperNode(actx, { curve: new Float32Array([-peak, -0.5, 0, 0.5, peak]) })).connect(actx.destination);
     ducking = new GainNode(actx);
     ducking.connect(bus("music"));
@@ -367,7 +374,7 @@ const calls = {
   audio_unlock: unlockAudio,
   audio_muted(m) {
     audioMuted = !!m;
-    if (master) master.gain.value = m ? 0 : 1;
+    if (muteGain) muteGain.gain.value = m ? 0 : 1;
   },
   audio_music(ip, in_) {
     wanted = str(ip, in_);
@@ -382,7 +389,7 @@ const calls = {
     // Right after the first press the context still wakes up, and plays what it was given then.
     if (audioMuted || !sound || !actx || actx.currentTime - sound.at < (sound.cooldown ?? 40) / 1000) return;
     const same = [...voices].filter(v => v.id === id);
-    const full = same.length >= (sound.polyphony ?? 16);
+    const full = same.length >= sound.polyphony;
     const priority = sound.priority ?? 50;
     if (full || voices.size >= 32) {
       const pool = full ? same : [...voices];
@@ -416,7 +423,7 @@ const calls = {
     g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
     p.pan.value = Math.max(-1, Math.min(1, pan));
-    osc.connect(g).connect(p).connect(master);
+    osc.connect(g).connect(p).connect(bus("sfx"));
     osc.start(t); osc.stop(t + dur + 0.02);
   },
   audio_noise(cutoff, dur, gain, pan) {
@@ -428,7 +435,7 @@ const calls = {
     g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
     p.pan.value = Math.max(-1, Math.min(1, pan));
-    src.connect(flt).connect(g).connect(p).connect(master);
+    src.connect(flt).connect(g).connect(p).connect(bus("sfx"));
     src.start(t); src.stop(t + dur + 0.02);
   },
 };
@@ -588,11 +595,7 @@ async function boot() {
     move: (u, v, dx = 0, dy = 0) => wasm.b3d_web_pointer_move(handle, u, v, dx, dy),
     wheel: (dy) => wasm.b3d_web_wheel(handle, dy),
     sound: () => ({ loaded: takes.size, music: tune?.id ?? "", heard }),
-    volume: (id, value) => {
-      if (!actx || !Number.isFinite(value)) return false;
-      bus(id).gain.setTargetAtTime(Math.max(0, Math.min(1, value)), actx.currentTime, 0.01);
-      return true;
-    },
+    volume,
   };
 
   if (location.hash !== "#manual") {
