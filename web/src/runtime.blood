@@ -97,6 +97,7 @@ pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl
         return 0
     }
     a.files.clear()
+    a.pose_dirty = true
     Page.show("#loading", false)
     Page.show("#hud", true)
     a.draw_now()
@@ -213,13 +214,11 @@ priv fn App.step_one<G: b3d.Game>(mut a: App<G>) needs { Page, Audio } {
     if a.stages[0].music != a.music { a.music = a.stages[0].music.clone(); Audio.music(a.music) }
 }
 
-priv fn draw_stage(mut progs: Progs, mut s: b3d.Stage, w: u32, h: u32, pace: b3d.FrameBudget) -> str needs { Gl } {
-    let posed = b3d.pose(s.scene, s.set.lib, s.cast)
-    let hash = posed.hash.clone()
+priv fn draw_stage(mut progs: Progs, mut s: b3d.Stage, w: u32, h: u32, pace: b3d.FrameBudget) needs { Gl } {
+    let posed = b3d.pose_frame(s.scene, s.set.lib, s.cast, false)
     let shot = b3d.Shot { w, h, passes: 1, camera: s.scene.camera, quick: true, marks: s.marks }
     let packed = provide { WebGlUpload } { try b3d.pack_live(s.scene, s.set.lib, posed, mut s.set.sent, shot) }
     if packed is .Ok(p) { render_packed(mut progs, p, mut s, posed, pace) }
-    hash
 }
 
 priv fn App.draw_now<G: b3d.Game>(mut a: App<G>) needs { Gl } {
@@ -230,8 +229,7 @@ priv fn App.draw_now<G: b3d.Game>(mut a: App<G>) needs { Gl } {
         a.stages[0].set.sent = b3d.Sent.new()
         a.last_ms = -1.0
     }
-    a.last_hash = draw_stage(mut a.progs, mut a.stages[0], a.width, a.height, a.pace)
-    a.pose_dirty = false
+    draw_stage(mut a.progs, mut a.stages[0], a.width, a.height, a.pace)
 }
 
 priv fn hex_rgb(c: u32) -> (f32, f32, f32) {
@@ -342,7 +340,18 @@ pub fn App.frame<G: b3d.Game>(mut a: App<G>, now_ms: f64) needs { Gl, Page, Audi
     }
 }
 
-priv fn App.show_stats<G: b3d.Game>(a: App<G>) needs { Page } {
+/// The debug overlay and tell() share one digest per requested pose.
+/// It includes every animated bone, even for hidden instances in a pool.
+priv fn App.sample_hash<G: b3d.Game>(mut a: App<G>) {
+    if a.pose_dirty {
+        a.last_hash = b3d.pose(a.stages[0].scene, a.stages[0].set.lib, a.stages[0].cast).hash
+        a.pose_dirty = false
+    }
+}
+
+priv fn App.show_stats<G: b3d.Game>(mut a: App<G>) needs { Page } {
+    if !Page.debug() { return }
+    a.sample_hash()
     let us = (a.tick_ms_ema * 1000.0).round().to_i32()
     let ms_i = us / 1000
     let ms_f = us % 1000
@@ -388,12 +397,7 @@ pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { G
 /// Writes the current JSON status (tick, hash, fps, tick_ms, game.tell()) into `out` and returns byte length.
 pub fn App.tell_json<G: b3d.Game>(mut a: App<G>, mut out: [u8]) -> u32 {
     if a.stages.len() == 0 || a.games.len() == 0 { return 0 }
-    // A manual replay can skip thousands of draws between two samples.
-    // Hash the requested pose, not the last one sent to the card.
-    if a.pose_dirty {
-        a.last_hash = b3d.pose(a.stages[0].scene, a.stages[0].set.lib, a.stages[0].cast).hash
-        a.pose_dirty = false
-    }
+    a.sample_hash()
     let msg = a.stages[0].snapshot(a.last_hash, a.games[0].tell())
         .put("fps", b3d.count(a.last_fps.to_u64()))
         .put("tick_ms", b3d.about(a.tick_ms_ema.to_f32()))

@@ -15,6 +15,7 @@ hud.addEventListener("pointerout", () => { hovered = null; });
 // Replays are isolated from player preferences and saves, including on file: URLs.
 const options = new URLSearchParams(location.hash.slice(1));
 const manual = options.has("manual");
+const debug = location.hash.includes("debug");
 const persist = !manual || options.has("save");
 const saveKey = (p, n) => manual ? "blood-3d.test" : "blood-3d.save." + str(p, n);
 if (manual) document.body.classList.add("manual");
@@ -527,6 +528,7 @@ const calls = {
   },
   page_cursor(pointer) { canvas.style.cursor = pointer ? "pointer" : "default"; },
   page_now: () => performance.now(),
+  page_debug: () => debug,
   page_bars(dp, dn, count) {
     const wrap = $("#world-bars");
     const arr = f32v(dp, dn);
@@ -793,7 +795,7 @@ async function boot() {
   $("#btn-audio")?.addEventListener("click", () => wasm.b3d_web_mute(handle));
 
   const tellBuf = wasm.blood_alloc(8192, 8) >>> 0;
-  if (location.hash.includes("debug")) document.body.classList.add("debug");
+  if (debug) document.body.classList.add("debug");
   window.__B3D = {
     tell: () => {
       const n = wasm.b3d_web_tell(handle, tellBuf, 8192);

@@ -130,7 +130,11 @@ pub fn Stage.sockets(s: Stage, node: u64, prefix: str) -> Vec<math.Transform> {
 }
 
 /// Everything at the scene's tick. The hash covers the tick, every node and bone, and every body.
-pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
+pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed { pose_frame(s, lib, cast, true) }
+
+/// A render that does not need a digest can skip sampling hidden rigs.
+/// All world transforms remain available for sockets, lights and children.
+pub fn pose_frame(s: Scene, lib: Library, cast: Cast, digest: bool) -> Posed {
     let out = Posed { shown: [true for _ in s.nodes], worlds: [], draws: [], joints: [], hash: "" }
     let d = Digest {}
     d.word(s.tick)
@@ -151,13 +155,15 @@ pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
         }
     }
     for i in 0..s.nodes.len() {
-        for b in 0..s.nodes[i].id.len() { d.word(s.nodes[i].id.byte(b).to_u64()) }
-        d.place(out.worlds[i])
-        if s.nodes[i].body is .Some(b) { d.vec(b.velocity) }
+        if digest {
+            for b in 0..s.nodes[i].id.len() { d.word(s.nodes[i].id.byte(b).to_u64()) }
+            d.place(out.worlds[i])
+            if s.nodes[i].body is .Some(b) { d.vec(b.velocity) }
+        } else if !out.shown[i] { continue }
         let .Some(k) = cast.models[i] else { continue }
         let m = lib.models[k]
         let (bones, animated) = m.sample_pose(s.nodes[i],s.tick)
-        if animated { for b in bones { d.place(b) } }
+        if digest && animated { for b in bones { d.place(b) } }
         if !out.shown[i] { continue }
         for b in 0..bones.len() {
             let .Some(mesh) = m.bones[b].mesh else { continue }
@@ -173,7 +179,7 @@ pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
                 joints = .Some(out.joints.len())
                 for j in 0..m.skins[k].joints.len() { out.joints.push(out.worlds[i].mul(bones[m.skins[k].joints[j]]).mul(m.skins[k].inverse[j])) }
             }
-            if m.bones[b].skin.is_none() && joints is .Some(start) {
+            if digest && m.bones[b].skin.is_none() && joints is .Some(start) {
                 for j in start..out.joints.len() { d.place(out.joints[j]) }
             }
             for p in 0..m.meshes[mesh].parts.len() {
@@ -184,6 +190,7 @@ pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
             }
         }
     }
+    if !digest { return out }
     let bytes: [u8; 8] = [0; 8]
     for k in 0u64..8 { bytes[k] = ((d.h >> (56 - k * 8)) & 255).to_u8() }
     out.hash = std.enc.hex_str(bytes)

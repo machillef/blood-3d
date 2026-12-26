@@ -39,7 +39,7 @@ try {
     const proto = WebGL2RenderingContext.prototype, get = proto.getExtension;
     proto.getExtension = function(name) { return /^EXT_color_buffer_(half_)?float$/.test(name) ? null : get.call(this, name); };
   });
-  await page.goto(pathToFileURL(htmlPath).href + "#manual");
+  await page.goto(pathToFileURL(htmlPath).href + (mode === "starter" ? "#manual&debug" : "#manual"));
   await page.waitForFunction(() => !!window.__B3D, null, { timeout: 20000 });
 
   const initial = await page.evaluate(() => window.__B3D.tell());
@@ -63,10 +63,14 @@ try {
       };
       b.quality("auto");
       for (; frame <= 45; frame++) b.frame(frame * 46);
-      return { linked, used, error: gl.getError() };
+      b.advance(2, true);
+      const shown = document.querySelector("#perf-hash").textContent;
+      return { linked, used, error: gl.getError(), shown, hash: b.tell().hash };
     });
     assert.ok(warm.linked >= 0 && warm.linked < warm.used, JSON.stringify(warm));
     assert.equal(warm.error, 0);
+    assert.notEqual(warm.hash, initial.hash);
+    assert.equal(warm.shown, "#" + warm.hash.slice(0, 8));
     assert.deepEqual(errors, []);
   } else if (mode === "lamplighter") {
     // Walk to standing lantern, light it, walk to hanging, light it, walk to barrel lantern, light it -> dawn!
