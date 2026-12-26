@@ -12,7 +12,7 @@ pub service Gpu {
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault }
     /// The trees and triangles that rays meet, and square pictures of `size` pixels, one after the other. They stay until the next `forget`.
     fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault }
-    /// Starts a picture. A part is 48 numbers, a joint 12, and a draw is (first index, count, first vertex, the slots for colour, normals, roughness, glow and occlusion, and 1 if it mirrors the scene).
+    /// Starts a picture. A part is 52 numbers, a joint 12, and a draw is (first index, count, first vertex, the slots for colour, normals, roughness, glow and occlusion, and 1 if it mirrors the scene).
     /// `tree` holds what rays meet in this pose. It is empty when nothing mirrors. `floor` is 1 when the floor mirrors.
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault }
     /// Adds a pass. `rays` is 1 when smooth surfaces send out rays in it. `casts` lists the sides of the lamps' shadow cubes to draw again: (side, how many, the parts it sees).
@@ -284,6 +284,8 @@ pub fn painted(m: Material, p: Paint) -> Material {
     if p.mirror_y.is_some() { out.mirror_y = p.mirror_y }
     if p.roughness is .Some(x) { out.roughness = x }
     if p.glow is .Some(c) { out.glow = linear(c) }
+    if p.translucency is .Some(t) { out.translucency = t }
+    if p.transmission_color is .Some(c) { out.transmission_color = .Some(linear(c)) }
     if p.glow_depth is .Some(d) { out.glow_depth = d }
     out.glow = out.glow.scale(p.strength)
     if p.opacity is .Some(x) { out.color.w = out.color.w * x; out.blend = out.blend || x < 1.0 }
@@ -328,8 +330,8 @@ priv fn offsets(material: Material, tick: u64) -> math.Vec3 {
     math.Vec3.new((material.scroll.x.to_f64() * t % 1.0).to_f32(), (material.scroll.y.to_f64() * t % 1.0).to_f32(), atlas)
 }
 
-/// Twelve vec4s, shared with ROWS in shader.blood.
-pub const PART_WORDS: u64 = 48
+/// Thirteen vec4s, shared with ROWS in shader.blood.
+pub const PART_WORDS: u64 = 52
 
 /// Packed live-frame draw data ready for any single-pass renderer (such as b3d_web WebGL2).
 pub struct Packed {
@@ -372,6 +374,8 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, sent: Sent, reflection: Re
         let paint = s.nodes[d.node].paint
         let rim = if paint.rim is .Some(c) { linear(c).scale(paint.rim_strength.max(0.0)) } else { math.Vec3.ZERO }
         put3(mut parts, rim, if k.glow_map.is_some() && !k.glow_uv1 { k.glow_depth } else { 0.0 })
+        // Negative colour selects the pigment on the sampled surface.
+        put3(mut parts, k.transmission_color ?? math.Vec3.new(-1.0,-1.0,-1.0), k.translucency)
         let (index, vertex) = sent.first[place_of(lib, d, sent)]
         draws.push(index)
         draws.push(p.index.len().to_u32())

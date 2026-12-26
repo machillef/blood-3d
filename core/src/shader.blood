@@ -40,7 +40,7 @@ struct Globals {
 @group(1) @binding(5) var shade_map: texture_2d<f32>;
 // Of `parts` for each draw: its place, colour, glow and roughness, (metallic, cutoff, skin, kind),
 // (relief, occlusion, swatches of colour and glow), the way back into the part, then the UV shift, atlas flags, tree and rim light.
-const ROWS = 12u;
+const ROWS = 13u;
 
 struct Vertex {
   @location(0) at: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
@@ -223,34 +223,42 @@ fn around(r: vec3f, rough: f32) -> vec3f {
 }
 // `v` leads to the eye. `n` includes the normal map, `flat` does not. `shade` is the occlusion map, which dims only the light from all around.
 // `mirror` is what a ray found, and its w how much of the reflection that makes up.
-fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, rough: f32, shade: f32, mirror: vec4f) -> vec3f {
-  let diffuse = albedo * (1. - metal);
+fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, rough: f32, shade: f32, mirror: vec4f, thin: vec4f) -> vec3f {
+  // A leaf transmits more light than its twice-traversed reflected colour.
+  // glTF colour factors instead specify the transmitted light directly.
+  let pigment = select(thin.rgb, albedo * (1. + .63 * (1. - saturate(albedo))), thin.r < 0.);
+  let through = pigment * ((1. - metal) * thin.a);
+  let diffuse = albedo * (1. - metal) * (1. - thin.a);
   let f0 = mix(vec3f(.04), albedo, metal);
   let sun = g.sun_dir.xyz;
   var sum = vec3f(0);
-  let nl = max(dot(n, sun), 0.);
-  if (nl > 0.) {
-    let side = clamp(dot(flat, sun), .01, 1.);
+  let nl = dot(n, sun);
+  if (nl > 0. || (thin.a > 0. && nl < 0.)) {
+    let face = select(flat, -flat, nl < 0.);
+    let side = clamp(dot(face, sun), .01, 1.);
     let slope = min(sqrt(1. - side * side) / side, 3.);
-    let above = at + flat * g.sun_dir.w * (1. + slope);
+    let above = at + face * g.sun_dir.w * (1. + slope);
     let seen = lit_at(sun_map, g.sun_vp * vec4f(above, 1.), select(1.5, 3., g.sun_color.w > 0.));
-    sum += seen * g.sun_color.rgb * (diffuse / 3.14159 * nl + shine(n, v, sun, rough, f0));
+    var response = through / 3.14159 * (-nl);
+    if (nl > 0.) { response = diffuse / 3.14159 * nl + shine(n, v, sun, rough, f0); }
+    sum += seen * g.sun_color.rgb * response;
   }
   // Light from the sky: one direction of many, or the average of all when there is only this pass.
   var open = 1.;
   if (g.sky_dir.w > 0.) {
-    let up = max(dot(n, g.sky_dir.xyz), 0.);
-    let side = clamp(dot(flat, g.sky_dir.xyz), .01, 1.);
+    let up = dot(n, g.sky_dir.xyz);
+    let face = select(flat, -flat, thin.a > 0. && up < 0.);
+    let side = clamp(dot(face, g.sky_dir.xyz), .01, 1.);
     let slope = min(sqrt(1. - side * side) / side, 3.);
-    let seen = lit_at(sky_map, g.sky_vp * vec4f(at + flat * g.sun_dir.w * (1.5 + slope), 1.), 4.);
-    open = seen * 2. * up;
-    sum += diffuse * g.sky_color.rgb * open * shade;
+    let seen = lit_at(sky_map, g.sky_vp * vec4f(at + face * g.sun_dir.w * (1.5 + slope), 1.), 4.);
+    let reflected = diffuse * max(up, 0.) + through * max(-up, 0.);
+    sum += reflected * g.sky_color.rgb * (seen * 2.) * shade;
     open = mix(seen, 1., .25);
   } else {
-    sum += diffuse * mix(g.horizon.rgb, g.zenith.rgb, .4) * (.5 + .5 * n.y) * shade;
+    sum += (diffuse * (.5 + .5 * n.y) + through * (.5 - .5 * n.y)) * mix(g.horizon.rgb, g.zenith.rgb, .4) * shade;
   }
   // Light thrown back up by the ground.
-  sum += diffuse * g.ground.rgb * (.5 - .5 * n.y) * mix(open, 1., .3) * shade;
+  sum += (diffuse * (.5 - .5 * n.y) + through * (.5 + .5 * n.y)) * g.ground.rgb * mix(open, 1., .3) * shade;
   // Smooth surfaces look out of a dent in one direction, rough ones in all.
   let nv = max(dot(n, v), 0.);
   let out = saturate(pow(nv + shade, exp2(-16. * rough - 1.)) - 1. + shade);
@@ -266,11 +274,14 @@ fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, 
     let d2 = max(dot(to, to), 1e-4);
     let l = to / sqrt(d2);
     let fade = pow(saturate(1. - pow(d2 / (lamp.w * lamp.w), 2.)), 2.);
-    let front = max(dot(n, l), 0.);
-    if (front * fade <= 0. || dot(flat, l) <= 0.) { continue; }
+    let front = dot(n, l);
+    let face = select(flat, -flat, front < 0.);
+    if (fade <= 0. || (front <= 0. && thin.a == 0.) || dot(face, l) <= 0.) { continue; }
     var visible = 1.;
-    if (bulb.w < 0.) { visible = lamp_at(i, lamp, at, flat); }
-    sum += visible * bulb.rgb * fade / max(d2, max(.01, abs(bulb.w))) * (diffuse / 3.14159 * front + shine(n, v, l, rough, f0));
+    if (bulb.w < 0.) { visible = lamp_at(i, lamp, at, face); }
+    var response = through / 3.14159 * (-front);
+    if (front > 0.) { response = diffuse / 3.14159 * front + shine(n, v, l, rough, f0); }
+    sum += visible * bulb.rgb * fade / max(d2, max(.01, abs(bulb.w))) * response;
   }
   return sum;
 }
@@ -397,7 +408,7 @@ fn marked(c: vec3f, at: vec3f, facing: f32) -> vec3f {
 }
 
 fn floor_light(v: vec3f, at: vec3f, mirror: vec4f) -> vec3f {
-  let c = light(v, at, vec3f(0, 1, 0), vec3f(0, 1, 0), g.floor.rgb, 0., max(g.floor.w, .04), 1., mirror);
+  let c = light(v, at, vec3f(0, 1, 0), vec3f(0, 1, 0), g.floor.rgb, 0., max(g.floor.w, .04), 1., mirror, vec4f(0));
   return mix(misty(marked(c, at, 1.), at), g.horizon.rgb, smoothstep(1.6, 12., distance(at.xz, g.center.xz) / g.center.w));
 }
 // How much a surface mirrors the scene instead of only the sky.
@@ -437,7 +448,7 @@ fn mirrored(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, rough: f32, seen: f32, c
   let k = unpack4x8snorm(fetch(hit.row).w).xyz * side.x + unpack4x8snorm(fetch(hit.row + 1u).w).xyz * side.y + unpack4x8snorm(fetch(hit.row + 2u).w).xyz * side.z;
   var face = unit(parts[o + 7u].xyz * k.x + parts[o + 8u].xyz * k.y + parts[o + 9u].xyz * k.z, -r);
   if (dot(face, r) > 0.) { face = -face; }
-  let c = light(-r, place, face, face, hit_paint(hit, false).rgb, parts[o + 5u].x, max(parts[o + 4u].w, .3), 1., vec4f(0)) + hit_paint(hit, true).rgb;
+  let c = light(-r, place, face, face, hit_paint(hit, false).rgb, parts[o + 5u].x, max(parts[o + 4u].w, .3), 1., vec4f(0), parts[o + 12u]) + hit_paint(hit, true).rgb;
   // A single pixel must not outshine the average of all passes.
   return vec4f(min(misty(c, place), vec3f(8)) * weight, some);
 }
@@ -487,7 +498,7 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   }
   let edge = 1. - clamp(dot(v, flat), 0., 1.);
   let halo = rim.rgb * (.026 + edge * edge * edge);
-  return passed(misty(marked(light(v, p.at, n, flat, c.rgb, extra.x * grit.b, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror) + shining + halo, p.at, flat.y), p.at));
+  return passed(misty(marked(light(v, p.at, n, flat, c.rgb, extra.x * grit.b, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror, parts[o + 12u]) + shining + halo, p.at, flat.y), p.at));
 }
 // Two of each, so that surfaces which mirror nothing do not pay for the others.
 @fragment fn part_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, false); }

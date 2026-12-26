@@ -148,13 +148,15 @@ pub fn read_glb(file: [u8]) -> Model fails { Fault } {
     gather(doc.root(), bin)?
 }
 
-const KNOWN: str = "KHR_materials_emissive_strength KHR_mesh_quantization"
+const KNOWN: str = "KHR_materials_emissive_strength KHR_materials_diffuse_transmission KHR_mesh_quantization"
 priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
     if !root.is_object() { fail broken("its JSON is not an object") }
+    let needs_transmission = false
     if root.get("extensionsRequired") is .Some(all) {
         if !all.is_array() { fail broken("\"extensionsRequired\" must be a list") }
         for i in 0..all.len() {
             let name = if all.at(i) is .Some(e) { e.as_str() ?? "" } else { "" }
+            if name == "KHR_materials_diffuse_transmission" { needs_transmission = true }
             if !KNOWN.split(" ").contains(name) { fail broken("it needs the extension $name, which is not supported") }
         }
     }
@@ -162,7 +164,7 @@ priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
     // The place of each used image in the model.
     let places: Vec<Option<u64>> = [Option<u64>.None for _ in 0..size_of(root, "images")]
     for i in 0..size_of(root, "materials") {
-        let one = read_material(root, bin, i, mut m, mut places)?
+        let one = read_material(root, bin, i, needs_transmission, mut m, mut places)?
         m.materials.push(one)
     }
     // Used by parts that name no material.
@@ -198,7 +200,7 @@ priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
 
 priv fn note(mut all: Vec<str>, says: str) { if !all.contains(says) { all.push(says.clone()) } }
 
-priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, mut places: Vec<Option<u64>>) -> Material fails { Fault } {
+priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, needs_transmission: bool, mut m: Model, mut places: Vec<Option<u64>>) -> Material fails { Fault } {
     let v = element(member(root, "materials")?, i)?
     let out = Material { name: label(v, "material $i"), metallic: 1.0, roughness: 1.0 }
     let what = "material \"${out.name}\""
@@ -218,7 +220,21 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
     let glow: [f32; 3] = [0.0; 3]
     reals(v, "emissiveFactor", what, mut glow)?
     let strength: f32 = 1.0
-    if v.get("extensions") is .Some(all) { if all.get("KHR_materials_emissive_strength") is .Some(e) { strength = real(e, "emissiveStrength", what, 1.0)? } }
+    if v.get("extensions") is .Some(all) {
+        if all.get("KHR_materials_emissive_strength") is .Some(e) { strength = real(e, "emissiveStrength", what, 1.0)? }
+        if all.get("KHR_materials_diffuse_transmission") is .Some(e) {
+            if e.get("diffuseTransmissionTexture").is_some() || e.get("diffuseTransmissionColorTexture").is_some() {
+                if needs_transmission { fail broken("$what requires diffuse transmission textures, which are not supported") }
+                note(mut m.warnings, "$what uses textures for diffuse transmission, so it is drawn without transmission")
+            } else {
+                let c: [f32; 3] = [1.0; 3]
+                reals(e, "diffuseTransmissionColorFactor", what, mut c)?
+                for k in 0..3 { c[k] = c[k].max(0.0).min(1.0) }
+                out.transmission_color = .Some(math.Vec3.new(c[0],c[1],c[2]))
+                out.translucency = real(e, "diffuseTransmissionFactor", what, 0.0)?.max(0.0).min(1.0)
+            }
+        }
+    }
     out.glow = math.Vec3.new(glow[0], glow[1], glow[2]).scale(strength)
     if v.get("normalTexture") is .Some(t) {
         out.normal_map = read_image(root, bin, t, "$what: its normal texture", false, mut m, mut places)?
@@ -237,6 +253,9 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
         out.shade = real(t, "strength", what, 1.0)?.max(0.0).min(1.0)
     }
     if v.get("extras") is .Some(extras) && extras.is_object() {
+        if out.transmission_color.is_none() {
+            out.translucency = real(extras, "blood_translucency", what, 0.0)?.max(0.0).min(1.0)
+        }
         out.glow_depth = real(extras, "blood_glow_depth", what, 0.0)?.max(0.0).min(1.0)
         if extras.get("blood_mirror_y").is_some() { out.mirror_y = .Some(real(extras, "blood_mirror_y", what, 0.0)?) }
         let speed: [f32; 2] = [0.0, 0.0]

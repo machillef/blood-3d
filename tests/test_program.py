@@ -209,6 +209,20 @@ class Pictures(Program):
             self.assertIn(width(sharp), range(4, 7))
             self.assertGreater(width(soft), width(sharp) + 6)
 
+    def test_translucent_sail_takes_light_from_behind(self):
+        board(self.dir / "sail.glb", doubleSided=True, pbrMetallicRoughness={"metallicFactor": 0})
+        self.start({"do": "add", "id": "sail", "shape": {"kind": "model", "file": "sail.glb"}},
+                   {"do": "camera", "eye": [0, 1, 5], "target": [0, 1, 0]},
+                   {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}},
+                   {"do": "light", "id": "sun", "azimuth": 180, "elevation": 25, "intensity": 3})
+        self.assertLess(max(pixels(self.draw(passes=1))[48][80]), 4)
+        cli("update", self.scene, "--id", "sail", "--material", '{"translucency":0.5,"transmission_color":"#ffa030"}')
+        r, g, b = pixels(self.draw(passes=1))[48][80]
+        self.assertGreater(r, 130)
+        self.assertGreater(g, b * 2)
+        cli("update", self.scene, "--id", "sail", "--material", '{"metallic":1}')
+        self.assertLess(max(pixels(self.draw(passes=1))[48][80]), 4)
+
     def test_sky_rays_share_the_lens_sample(self):
         self.start({"do": "camera", "eye": [0, 1, 0], "target": [0, 1, -1], "fov": 51},
                    {"do": "environment", "zenith": "#ffffff", "horizon": "#000000",
@@ -581,7 +595,10 @@ class Doors(Program):
             ("open", {"new": True, "name": "two doors"}),
             ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2}),
             ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "motion": [{"kind": "spin", "amount": 90}]}),
-            ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]}, {"do": "update", "id": "rock", "material": {"color": "#667788"}}, BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]}]}),
+            ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]},
+                                  {"do": "update", "id": "rock", "material": {"color": "#667788"}},
+                                  BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]},
+                                  {"do": "update", "id": "ball", "material": {"translucency": 0.3, "transmission_color": "#d07744"}}]}),
             ("camera", {"fit": "scene", "azimuth": 40, "aperture": 0.16, "focus": 6}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
             ("light", {"id": "firefly", "parent": "top", "position": [1, 1, 1], "range": 3, "shadows": False}),
             ("environment", {"fog": [8, 40], "look": "filmic", "bloom": 2, "floor": {"roughness": 0.2},

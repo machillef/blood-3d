@@ -325,3 +325,21 @@ test "emissive inlays keep their depth and tangent frame without a normal map" {
     assert back.materials[0].glow_depth == 0.375 && back.meshes[0].parts[0].tangent(0).w.abs() == 1.0
     assert read_scene(scene_json(s))?.nodes[0].paint.glow_depth == .Some(0.375)
 }
+
+test "diffuse transmission factors survive the scene and both kinds of glTF light" {
+    let s = scene_of(r##"{"id":"sail","shape":{"kind":"model","file":"cloth.glb"},"material":{"translucency":0.375,"transmission_color":"#80ff00"}}"##)?
+    let paint = read_scene(scene_json(s))?.nodes[0].paint
+    assert paint.translucency == .Some(0.375) && paint.transmission_color == .Some(0x80ff00)
+    let cloth = r#""emissiveFactor":[1,1,1],"extensions":{"KHR_materials_diffuse_transmission":{"diffuseTransmissionFactor":0.5,"diffuseTransmissionColorFactor":[1,0,0]},"KHR_materials_emissive_strength":{"emissiveStrength":2}}"#
+    let lib = Library.new()
+    lib.models.push(read_glb(square_glb(false, "", cloth))?)
+    assert lib.models[0].materials[0].transmission_color == .Some(math.Vec3.X)
+    let cast = Cast { models: [Option.Some(0u64)], troubles: [] }
+    let back = read_glb(write_glb(s, lib, pose(s,lib,cast))?)?
+    let m = back.materials[0]
+    assert m.translucency == 0.375 && m.transmission_color == .Some(linear(0x80ff00))
+    assert m.glow == math.Vec3.new(2.0,2.0,2.0)
+    let tex = r#""extensions":{"KHR_materials_diffuse_transmission":{"diffuseTransmissionFactor":1,"diffuseTransmissionTexture":{"index":0}}}"#
+    let fallback = read_glb(square_glb(false,"",tex))?
+    assert fallback.warnings.len() == 1 && fallback.materials[0].translucency == 0.0
+}
