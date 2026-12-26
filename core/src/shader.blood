@@ -7,7 +7,7 @@ struct Globals {
   view_proj: mat4x4f, sun_vp: mat4x4f, sky_vp: mat4x4f,
   eye: vec4f,        // w: number of this pass
   sun_dir: vec4f,    // w: size of a shadow texel
-  sun_color: vec4f,  // w: 1 when this is the only pass
+  sun_color: vec4f,  // w: sine squared of the sun's radius, zero if already sampled
   sky_dir: vec4f,    // w: 1 when the sky is sampled from sky_dir
   sky_color: vec4f,  // the light from sky_dir, w: strength of the bloom
   zenith: vec4f,     // w: number of lamps
@@ -208,17 +208,32 @@ fn lamp_at(i: u32, lamp: vec4f, at: vec3f, flat: vec3f) -> f32 {
   return 1. - sum * .25;
 }
 
-fn shine(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f) -> vec3f {
+// Same half-vector disc integral as the live renderer. A zero radius
+// keeps point sources and individual stochastic samples sharp.
+fn distribution(d: f32, a2: f32, nv: f32, alignment: f32, aperture: f32) -> f32 {
+  if (aperture <= 0.) { return a2 / (d*d); }
+  let s = min(1.,aperture);
+  let area = 2. / (1. + sqrt(1.-s));
+  let stretch = (1.-a2) / max(nv,.05);
+  let b2 = .25*s*area*stretch;
+  let radial = a2 + .5*stretch*max(0.,1.-alignment);
+  let t = mix(d,radial,b2/(3.*a2+b2)) - b2;
+  let r = sqrt(t*t + 4.*a2*b2);
+  if (t >= 0.) { return area / r * (2.*a2/(r+t)); }
+  return area / r * (.5*(r-t)/b2);
+}
+fn shine(n: vec3f, v: vec3f, l: vec3f, rough: f32, f0: vec3f, aperture: f32) -> vec3f {
   let h = normalize(v + l);
   let nl = max(dot(n, l), 0.);
   let nv = max(dot(n, v), 1e-3);
   let nh = max(dot(n, h), 0.);
-  let a = max(rough * rough, .003);
+  let a = clamp(rough * rough, .003, 1.);
   let d = nh * nh * (a * a - 1.) + 1.;
+  let peak = distribution(d,a*a,nv,dot(l,reflect(-v,n)),aperture);
   let k = a * .5;
   let vis = .25 / ((nl * (1. - k) + k) * (nv * (1. - k) + k));
   let f = f0 + (1. - f0) * pow(1. - max(dot(v, h), 0.), 5.);
-  return f * min(a * a / (3.14159 * d * d) * vis * nl, 60.);
+  return f * min(peak * (1. / 3.14159) * vis * nl, 60.);
 }
 
 // The sky and the ground as a surface sees them in direction `r`, blurred by its roughness.
@@ -247,9 +262,9 @@ fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, 
     let side = clamp(dot(face, sun), .01, 1.);
     let slope = min(sqrt(1. - side * side) / side, 3.);
     let above = at + face * g.sun_dir.w * (1. + slope);
-    let seen = lit_at(sun_map, g.sun_vp * vec4f(above, 1.), select(1.5, 3., g.sun_color.w > 0.));
+    let seen = lit_at(sun_map, g.sun_vp * vec4f(above, 1.), select(1.5, 3., g.fog.z == 1.));
     var response = through / 3.14159 * (-nl);
-    if (nl > 0.) { response = diffuse / 3.14159 * nl + shine(n, v, sun, rough, f0); }
+    if (nl > 0.) { response = diffuse / 3.14159 * nl + shine(n, v, sun, rough, f0, g.sun_color.w); }
     sum += seen * g.sun_color.rgb * response;
   }
   // Light from the sky: one direction of many, or the average of all when there is only this pass.
@@ -290,7 +305,11 @@ fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, 
     var visible = 1.;
     if (bulb.w < 0.) { visible = lamp_at(i, lamp, at, face); }
     var response = through / 3.14159 * (-front);
-    if (front > 0.) { response = diffuse / 3.14159 * front + shine(n, v, l, rough, f0); }
+    if (front > 0.) {
+      // Only shadow cubes move across the emitter between passes.
+      let aperture = select(abs(bulb.w)/d2, 0., bulb.w < 0. && g.fog.z > 1.);
+      response = diffuse / 3.14159 * front + shine(n, v, l, rough, f0, aperture);
+    }
     sum += visible * bulb.rgb * fade / max(d2, max(.01, abs(bulb.w))) * response;
   }
   return sum;
@@ -430,7 +449,7 @@ fn mirrored(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, rough: f32, seen: f32, c
   if (some == 0.) { return vec4f(0); }
   let grain = fract(52.9829189 * fract(dot(floor(clip.xy), vec2f(.06711056, .00583715))));
   var m = n;
-  if (g.sun_color.w == 0.) {
+  if (g.fog.z > 1.) {
     // Counts only the passes that send out rays.
     let turn = floor(g.eye.w / round(g.ray_x.w));
     let a = rough * rough;

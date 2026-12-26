@@ -561,7 +561,10 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     put_mat(mut out, light_view(overhead, center, r))
     put3(mut out, eye, i.to_f32())
     put3(mut out, sun, span * 2.0 / SHADOW_SIZE)
-    put3(mut out, linear(s.sun.color).scale(s.sun.intensity), if many { 0.0 } else { 1.0 })
+    // A single pass integrates the solar disc in the BRDF. In a long
+    // exposure each pass already points at a different part of the disc.
+    let sine = if many { 0.0 } else { std.f32.sin(s.sun.size * PI / 360.0) }
+    put3(mut out, linear(s.sun.color).scale(s.sun.intensity), sine*sine)
     put3(mut out, overhead, if many { 1.0 } else { 0.0 })
     put3(mut out, horizon.lerp(zenith, t * t * (3.0 - 2.0 * t)), s.air.bloom)
     put3(mut out, zenith, 0.0)
@@ -581,8 +584,9 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     for k in 0..cubes.len() {
         let l = s.lamps[cubes[k]]
         put3(mut out, bulb(s, posed, cubes, k, i), l.range)
-        // The sign selects cube visibility. Keep the same finite emitter radius.
-        put3(mut out, linear(l.color).scale(l.intensity), -(0.25 * l.size * l.size).max(0.01))
+        // Preserve the sign for shadowed points too. The separate 10 cm
+        // attenuation floor in the shader must not broaden the highlight.
+        put3(mut out, linear(l.color).scale(l.intensity), -(0.25 * l.size * l.size).max(1.0e-12))
     }
     for l in s.lamps {
         if (cubes.len() > 0 && l.shadows) || l.intensity == 0.0 || l.color == 0 { continue }

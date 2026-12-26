@@ -117,19 +117,37 @@ float sunlight(vec3 at, vec3 flat_n, vec2 broad) {
     return clear_sun(at) * (broad.x + (1.0 - broad.y) * sun_vis(at,flat_n));
 }
 
-vec3 ggx_spec(vec3 n, vec3 v, vec3 l, float rough, vec3 f0) {
+// Average the GGX peak over a disc in half-vector space. aperture is
+// sine squared of the angular radius, area converts projected to solid angle.
+// As the light overtakes the lobe, use distance from the reflection ray
+// so a round emitter stays round at grazing angles.
+float distribution(float d, float a2, float nv, float alignment, float aperture) {
+    if (settings.z < 2.0 || aperture <= 0.0) return a2 / (d*d);
+    float s = min(1.0,aperture);
+    float area = 2.0 / (1.0 + sqrt(1.0-s));
+    float stretch = (1.0-a2) / max(nv,0.05);
+    float b2 = 0.25*s*area*stretch;
+    float radial = a2 + 0.5*stretch*max(0.0,1.0-alignment);
+    float t = mix(d,radial,b2/(3.0*a2+b2)) - b2;
+    float r = sqrt(t*t + 4.0*a2*b2);
+    // Rationalize the disc integral on the side where r-t cancels.
+    return area / r * (t >= 0.0 ? 2.0*a2/(r+t) : 0.5*(r-t)/b2);
+}
+
+vec3 ggx_spec(vec3 n, vec3 v, vec3 l, float rough, vec3 f0, float aperture) {
     vec3 h = normalize(v + l);
     float nl = max(dot(n, l), 0.0);
     float nv = max(dot(n, v), 1e-3);
     float nh = max(dot(n, h), 0.0);
-    float a = max(rough * rough, 0.003);
+    float a = clamp(rough * rough, 0.003, 1.0);
     float d = nh * nh * (a * a - 1.0) + 1.0;
+    float peak = distribution(d,a*a,nv,dot(l,reflect(-v,n)),aperture);
     float k = a * 0.5;
     float vis = 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
     float edge = 1.0 - clamp(dot(v,h), 0.0, 1.0);
     float edge2 = edge*edge;
     vec3 f = f0 + (1.0 - f0) * (edge2*edge2*edge);
-    return f * min(a * a / (3.14159265 * d * d) * vis * nl, 60.0);
+    return f * min(peak * (1.0 / 3.14159265) * vis * nl, 60.0);
 }
 
 vec3 env_around(vec3 r, float rough) {
@@ -274,7 +292,7 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
     float nl = dot(n,u_sun_dir.xyz);
     if (nl > 0.0 || u_thin.a > 0.0) {
         float vis = sunlight(at,face,penumbra);
-        vec3 response = nl > 0.0 ? diffuse / 3.14159265 * nl + ggx_spec(n,v,u_sun_dir.xyz,rough,f0)
+        vec3 response = nl > 0.0 ? diffuse / 3.14159265 * nl + ggx_spec(n,v,u_sun_dir.xyz,rough,f0,u_sun_color.w)
             : through / 3.14159265 * -nl;
         sum += vis * u_sun_color.rgb * response;
     }
@@ -297,7 +315,7 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
             sum += lc.rgb * fade / max(d2,max(0.01,lc.w)) * (through / 3.14159265 * -dot(n,l));
         }
         if (front <= 0.0 || (u_thin.a == 0.0 && dot(flat_n, l) <= -0.05)) continue;
-        sum += lc.rgb * fade / max(d2, max(0.01,lc.w)) * (diffuse / 3.14159265 * front + ggx_spec(n, v, l, rough, f0));
+        sum += lc.rgb * fade / max(d2, max(0.01,lc.w)) * (diffuse / 3.14159265 * front + ggx_spec(n,v,l,rough,f0,lc.w/d2));
     }
     if (view == 10) return sqrt(max(sum,vec3(0.0)));
     sum = ground_mark(sum, at, flat_n.y, u_marks[0], u_marks[1]);

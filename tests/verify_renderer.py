@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_program import ROOT, atlas_pair, board, pixels
+from test_program import ROOT, atlas_pair, board, pixels, reflector
 
 
 class Renderer(unittest.TestCase):
@@ -38,6 +38,14 @@ class Renderer(unittest.TestCase):
                         "--quality", quality, "--views", view, "--size", size, "--clip", clip],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
+
+    def test_gloss_resolves_the_size_of_a_lamp(self):
+        plate, scene = reflector()
+        self.nodes.append(plate)
+        row = [p[0] for p in self.picture("800x480", "0,238,800,4", **scene)[2]]
+        self.assertGreater(row[240], row[560] + 35)
+        self.assertLess(row[200], 40)
+        self.assertGreater(row[520], 90)
 
     def test_linear_sampler_does_not_filter_across_light_charts(self):
         self.nodes.extend(atlas_pair(self.dir))

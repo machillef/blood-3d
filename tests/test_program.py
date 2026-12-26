@@ -153,7 +153,26 @@ BALL = {"do": "add", "id": "ball", "shape": {"kind": "sphere", "radius": 0.5}, "
 LOOK = {"do": "camera", "eye": [0, 0.5, 4], "target": [0, 0.5, 0], "fov": 30}
 
 
+def reflector():
+    # Equal power at the same distance. Only the apparent emitter size changes.
+    plate = dict(id="plate", shape=dict(kind="box", size=[7, 4, 0.08]), position=[0, -2, 0],
+                 material=dict(roughness=0.15, metallic=1, color="#ffffff"))
+    lamps = [dict(id=f"lamp{i}", position=[x, 0, 1.34], size=size, color="#ffffff",
+                  intensity=0.27, range=2.9) for i, (x, size) in enumerate([(-1.6, 0), (1.6, 1.2)])]
+    return plate, dict(lights=lamps, camera=dict(eye=[0, 0, 7], target=[0, 0, 0], ortho=2.4),
+                       sun=dict(intensity=0))
+
+
 class Pictures(Program):
+    def test_single_pass_gloss_resolves_the_size_of_a_lamp(self):
+        plate, scene = reflector()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[plate], floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        row = [p[0] for p in pixels(self.draw(passes=1))[48]]
+        self.assertGreater(row[48], row[112] + 35)
+        self.assertLess(row[40], 40)
+        self.assertGreater(row[104], 90)
+
     def test_what_is_drawn_is_what_the_scene_says(self):
         self.start(BALL, LOOK)
         first = self.draw()
