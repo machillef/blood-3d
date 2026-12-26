@@ -117,7 +117,9 @@ def light_chart(folder):
     # samples below the Neutral highlight roll-off to test purity.
     paint = png(16, 16, lambda x, y: (250, 1, 1) if x < 8 else (1, 250, 1))
     light = png(16, 16, lambda x, y: (255, 255, 255) if x >= 8 else (137, 137, 137))
-    board(folder / "wall.glb", [paint, light], atlas=True, min_filter=9729,
+    ao = png(16, 16, lambda x, y: (64 if x >= 8 else 192, 0, 0))
+    board(folder / "wall.glb", [paint, light, ao], atlas=True, min_filter=9729,
+          occlusionTexture=dict(index=2, texCoord=1),
           pbrMetallicRoughness=dict(baseColorTexture=dict(index=0), metallicFactor=0),
           emissiveFactor=[.6, .6, .6], emissiveTexture=dict(index=1, texCoord=1), extras=dict(blood_irradiance=True))
     return dict(id="wall", shape=dict(kind="model", file="wall.glb"))

@@ -215,6 +215,11 @@ class Renderer(unittest.TestCase):
         self.assertAlmostEqual(row[44][0], 198, delta=4)
         self.assertAlmostEqual(row[76][1], 106, delta=4)
         self.assertLess(max(row[44][1], row[76][0]), 5)
+        # Red occlusion runs in the same UV direction but stays linear.
+        ao = self.picture("800x480", "340,237,120,6", camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=7.5),
+                          sun=dict(intensity=0), view="ao")[3]
+        self.assertAlmostEqual(ao[44][0], 64, delta=1)
+        self.assertAlmostEqual(ao[76][0], 192, delta=1)
 
     def test_reflected_irradiance_reads_the_metal_texture(self):
         nodes, camera = reflected_chart(self.dir)

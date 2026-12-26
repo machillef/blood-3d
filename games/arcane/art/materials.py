@@ -227,10 +227,23 @@ def export_glb(path, skin=False, charts=()):
         filters = scene.setdefault("samplers", [])
         sampler = len(filters)
         filters.append({"minFilter": 9729, "magFilter": 9729})
+        textures = scene["textures"]
+        tiled = {
+            m["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"]
+            for m in scene["materials"]
+            if "metallicRoughnessTexture" in m.get("pbrMetallicRoughness", {})
+        }
         for mat in charts:
             material = next(m for m in scene["materials"] if m["name"] == mat.name)
             for key in ("emissiveTexture", "occlusionTexture"):
-                scene["textures"][material[key]["index"]]["sampler"] = sampler
+                slot = material[key]["index"]
+                # Blender packs equal-sized UV1 occlusion and UV0 roughness
+                # into one image. Share the bytes, but keep the tiled mips.
+                if slot in tiled:
+                    material[key]["index"] = len(textures)
+                    textures.append(dict(textures[slot], sampler=sampler))
+                else:
+                    textures[slot]["sampler"] = sampler
         text = json.dumps(scene, separators=(",", ":"), ensure_ascii=False).encode()
         text += b" " * (-len(text) % 4)
         header = bytearray(data[:20])
