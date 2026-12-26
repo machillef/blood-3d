@@ -63,6 +63,21 @@ from `-light-1`. The report includes the changes. The profiler always
 measures the game's lighting. A different sun direction rebuilds local
 reflections if the scene uses them. Baked illumination remains fixed.
 
+## Automatic quality
+
+Auto starts on High, with at most 1920 × 1080 pixels. Use a fixed setting
+for reproducible captures. Only live frames supply intervals to
+`FrameBudget`. It excludes the slowest interval in each window of 45
+frames or 900 ms, caps each at 45 ms and ignores long tab suspensions.
+Above 18.5 ms on average, reduce the quality by one step.
+
+A 60 Hz display cannot reveal headroom by presenting sooner. After
+twelve consecutive windows averaging at most 17.35 ms, try one step up.
+Windows below 12.5 ms count twice. During the first two windows on the
+new tier, roll back as soon as twelve samples establish an overrun.
+Double the required run of good windows on failure, up to 96. A
+successful trial restores the initial interval. Auto never selects Ultra.
+
 ## Light sources
 
 `light --id sun --size 3` sets a three-degree angular **diameter**. For a

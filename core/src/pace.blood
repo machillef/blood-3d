@@ -45,22 +45,45 @@ pub struct FrameBudget {
     pub level: i32 = 2
     samples: u32 = 0
     total: f64 = 0.0
+    peak: f64 = 0.0
     fast: u32 = 0
+    wait: u32 = 12
+    trial: u32 = 0
 }
 
 pub fn FrameBudget.observe(mut p: FrameBudget, ms: f64) {
     // Switching tabs or recompiling a shader is not a measure of throughput.
     if ms <= 0.0 || ms > 1000.0 { return }
-    p.total += ms.min(45.0)
+    let frame = ms.min(45.0)
+    p.total += frame
+    p.peak = p.peak.max(frame)
     p.samples += 1
-    if p.samples < 45 && p.total < 900.0 { return }
-    let average = p.total / p.samples.to_f64()
+    // Test a higher tier briefly. Offload a slow one promptly, but
+    // leave a single program link or buffer allocation out of the mean.
+    let average = (p.total-p.peak) / std.num.max(p.samples-1,1).to_f64()
+    let too_slow = average > 18.5
+    if p.samples < 45 && p.total < 900.0 && !(p.trial > 0 && p.samples >= 12 && too_slow) { return }
     p.samples = 0
     p.total = 0.0
-    p.fast = if average < 12.5 { p.fast + 1 } else { 0 }
-    if average > 18.5 && p.level > 0 { p.level -= 1 }
-    if p.fast >= 6 {
-        p.level = std.num.min(2, p.level + 1)
+    p.peak = 0.0
+    if too_slow {
+        if p.level > 0 { p.level -= 1 }
+        if p.trial > 0 { p.wait = std.num.min(96, p.wait*2) }
+        p.fast = 0
+        p.trial = 0
+        return
+    }
+    if p.trial > 0 {
+        p.trial -= 1
+        if p.trial == 0 { p.wait = 12 }
+    }
+    // A 60 Hz display can't expose intervals shorter than 16.7 ms.
+    // Probe after nine seconds at that cadence, sooner on fast screens.
+    if p.level >= 2 || average > 17.35 { p.fast = 0; return }
+    p.fast += if average < 12.5 { 2 } else { 1 }
+    if p.fast >= p.wait {
+        p.level += 1
+        p.trial = 2
         p.fast = 0
     }
 }
@@ -79,4 +102,29 @@ test "automatic quality tolerates a hitch and needs sustained headroom to rise" 
     assert p.level == 1
     for _ in 0..135 { p.observe(16.67) }
     assert p.level == 1
+}
+
+test "auto recovers on a 60 Hz clock and backs off after a failed promotion" {
+    let p = FrameBudget {}
+    for _ in 0..42 { p.observe(16.67) }
+    for _ in 0..3 { p.observe(77.0) }
+    assert p.level == 2
+    for _ in 0..32 { p.observe(29.0) }
+    assert p.level == 1
+    // Stable vsync can hide any amount of headroom.
+    for _ in 0..540 { p.observe(16.67) }
+    assert p.level == 2
+    for _ in 0..12 { p.observe(26.0) }
+    assert p.level == 1
+    for _ in 0..1079 { p.observe(16.67) }
+    assert p.level == 1
+    p.observe(16.67)
+    assert p.level == 2
+    // A single long frame can be the cost of a new shader or target.
+    p.observe(175.0)
+    for _ in 0..89 { p.observe(16.67) }
+    assert p.level == 2
+    for _ in 0..32 { p.observe(29.0) }
+    for _ in 0..540 { p.observe(16.67) }
+    assert p.level == 2
 }
