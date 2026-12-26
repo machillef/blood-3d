@@ -302,3 +302,36 @@ test "Frost brings the Wyrm into Pyro range while the brood flanks the other sid
         assert g.enemies[0].airborne() && g.enemies[0].hp < 739.0 && g.enemies.len() == 3
     }
 }
+
+test "a rank three surge accelerates reload once per wave and cannot be sold or saved" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g, 'n')
+        g.gold = 301
+        assert g.build(mut s, 0, ARCANE) && g.upgrade(mut s, 0, false) && g.upgrade(mut s, 0, true)
+        press(mut s, mut g, b3d.RIGHT)
+        press(mut s, mut g, 'b')
+        assert g.towers[0].surge == 0 && g.gold == 91
+        press(mut s, mut g, 'n')
+        let muster = s.progress.clone()
+        g.towers[0].wait = 1.0
+        press(mut s, mut g, 'b')
+        assert g.towers[0].surging() && g.towers[0].wait < 0.975 && g.gold == 1
+        assert s.progress == muster && g.towers[0].spent == 210
+        g.gold += 100
+        for _ in 1..SURGE_TICKS { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        assert !g.towers[0].surging() && g.towers[0].surge > 0
+        let before = g.gold
+        press(mut s, mut g, 'b')
+        assert g.gold == before
+        g.left = ""
+        g.enemies.clear()
+        g.step(mut s)
+        assert !g.fighting && g.towers[0].surge == 0
+        press(mut s, mut g, 'n')
+        g.gold = SURGE_COST - 1
+        press(mut s, mut g, 'b')
+        assert g.towers[0].surge == 0 && g.gold < SURGE_COST
+    }
+}

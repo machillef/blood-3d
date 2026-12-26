@@ -1,8 +1,10 @@
-/// Arcane Courtyard: build towers beside the road, hold out for ten waves and beat the Hollow King.
+/// Arcane Courtyard: defend the crystal through ten waves in each of three courts.
 /// Everything the player can do has a key, so a script can play it as well as a mouse can.
 namespace courtyard
 
 const DT: f32 = 1.0 / 60.0
+const SURGE_COST: i32 = 90
+const SURGE_TICKS: u32 = 480
 const DEGREES: f32 = 57.29578
 
 @derive(Copy, Eq) enum Phase { Title, Campaign, Play, Pause, Boon, Won, Lost }
@@ -16,12 +18,16 @@ const DEGREES: f32 = 57.29578
     wait: f32 = 0.0
     yaw: f32 = 0.0
     charge: f32 = 0.0
+    /// Zero is ready, 1..480 is active, then exhausted until the wave ends.
+    surge: u32 = 0
     /// Both go from 1 to 0: right after a shot, and right after building.
     kick: f32 = 0.0
     pop: f32 = 0.0
     spent: i32 = 0
     kills: u32 = 0
 }
+fn Tower.surging(t: Tower) -> bool { t.surge > 0 && t.surge <= SURGE_TICKS }
+
 @derive(Copy) struct Enemy {
     id: u32, breed: u8, hp: f32, full: f32
     /// How far along the road, in metres.
@@ -154,8 +160,11 @@ pub impl b3d.Game for Courtyard {
     }
 
     fn tell(g: Courtyard) -> std.json.Value {
-        let built: u64 = 0
-        for t in g.towers { if t.kind > 0 { built += 1 } }
+        let (built, surging): (u64, u64) = (0, 0)
+        for t in g.towers {
+            if t.kind > 0 { built += 1 }
+            if t.surging() { surging += 1 }
+        }
         let (foe, health, stance) = for e in g.enemies {
             if boss(e.breed) {
                 let state = if e.ward > 0.0 { "shielded" } else if e.airborne() { "flying" } else { "ground" }
@@ -170,6 +179,7 @@ pub impl b3d.Game for Courtyard {
             .put("kills", b3d.count(g.kills.to_u64()))
             .put("enemies", b3d.count(g.enemies.len()))
             .put("towers", b3d.count(built))
+            .put("surging", b3d.count(surging))
             .put("score", b3d.count(g.score.to_u64()))
             .put("king_slain", b3d.flag(g.chapter == 0 && g.crown))
             .put("boss_slain", b3d.flag(g.crown))
@@ -279,6 +289,17 @@ priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
     if g.chosen is .Some(p) {
         for k in 1u8..5u8 { if i.hit('0' + k) { let _ = g.build(mut s, p, k) } }
         if i.hit('u') || i.hit('e') { let _ = g.upgrade(mut s, p, i.hit('e')) }
+        if i.hit('b') && g.fighting && g.towers[p].level == 3 && g.towers[p].surge == 0 {
+            if g.gold < SURGE_COST { g.poor(mut s, p) } else {
+                // A battle expense. No resale credit, no charge against a retry.
+                g.gold -= SURGE_COST
+                g.towers[p].surge = 1
+                let at = g.sites[p]
+                s.fx.ripple(at.add(up(0.17)), 0xffce6d, 1.84, 0.39)
+                s.fx.sparks(at.add(up(1.2)), 0xffcd50, 13, 4.0)
+                s.sample(b3d.Sample { id: "upgrade", gain: 0.76, pan: pan(at.x), rate: 1.31 })
+            }
+        }
         if i.hit('t') && g.towers[p].kind > 0 {
             let cycle: u8 = if g.towers[p].kind == PYRO { 2 } else { 3 }
             g.towers[p].priority = (g.towers[p].priority + 1) % cycle
