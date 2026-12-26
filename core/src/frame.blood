@@ -443,6 +443,7 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     let c = shot.camera
     let (right, up, ahead) = axes(c)
     let gap = c.eye.distance(center)
+    let eye = c.eye
     // Close to the eye, since the floor reaches further forward than the scene.
     let near = (c.eye.distance(c.target) * 0.02).max(0.001)
     let wide = shot.w.to_f32() / shot.h.to_f32()
@@ -461,6 +462,17 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
         } else {
             lens.z_axis.x += (spread(i, 0.7548777) - 0.5) * 2.0 / shot.w.to_f32()
             lens.z_axis.y += (spread(i, 0.5698403) - 0.5) * 2.0 / shot.h.to_f32()
+            if c.aperture > 0.0 && i/2 < shot.passes/2 {
+                // Opposite points on the lens keep even short exposures centred.
+                // Offset the frustum to bring them back together at the focus plane.
+                let radius = 0.5 * c.aperture * spread(i/2, 0.41421356).sqrt()
+                let (a,b) = std.f32.sin_cos(spread(i/2, 0.618034) * PI)
+                let scale = if i%2 == 0 { radius } else { -radius }
+                let (dx, dy) = (scale*a, scale*b)
+                eye = eye.add(right.scale(dx)).add(up.scale(dy))
+                lens.z_axis.x -= dx / (c.focus_distance()*tall*wide)
+                lens.z_axis.y -= dy / (c.focus_distance()*tall)
+            }
         }
     }
     // The sun is a disc, so every pass takes another point of it.
@@ -480,10 +492,10 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     let fixed = s.sun.shadow_radius > 0.0
     let span = if fixed { s.sun.shadow_radius } else { r }
     let out = Vec.with_capacity<f32>(GRADE + 20)
-    put_mat(mut out, lens.mul(math.Mat4.look_to_rh(c.eye, ahead, up)))
+    put_mat(mut out, lens.mul(math.Mat4.look_to_rh(eye, ahead, up)))
     put_mat(mut out, light_view(sun, if fixed { s.sun.shadow_center } else { center }, span))
     put_mat(mut out, light_view(overhead, center, r))
-    put3(mut out, c.eye, i.to_f32())
+    put3(mut out, eye, i.to_f32())
     put3(mut out, sun, span * 2.0 / SHADOW_SIZE)
     put3(mut out, linear(s.sun.color).scale(s.sun.intensity), if many { 0.0 } else { 1.0 })
     put3(mut out, overhead, if many { 1.0 } else { 0.0 })
@@ -541,6 +553,6 @@ pub fn fitted(points: [math.Vec3], azimuth: f32, elevation: f32, like: Camera, w
     }
     let far = ((left + east) / (2.0 * tall * wide)).max((low + high) / (2.0 * tall)).max(0.01)
     let target = center.add(right.scale((east - left) * 0.5)).add(up.scale((high - low) * 0.5))
-    if flat { return Camera { eye: target.add(dir.scale(size(b).length().max(0.01))), target, fov: like.fov, ortho: far } }
-    Camera { eye: target.add(dir.scale(far)), target, fov: like.fov }
+    if flat { return Camera { eye: target.add(dir.scale(size(b).length().max(0.01))), target, ortho: far, ..like } }
+    Camera { eye: target.add(dir.scale(far)), target, ..like }
 }

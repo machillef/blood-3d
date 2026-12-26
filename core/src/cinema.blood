@@ -9,6 +9,8 @@ pub fn Camera.transition(a: Camera, b: Camera, progress: f32, ease: Ease) -> Cam
     Camera {
         eye: a.eye.lerp(b.eye, t), target: a.target.lerp(b.target, t), fov: a.fov + (b.fov - a.fov) * t
         ortho: if a.ortho > 0.0 && b.ortho > 0.0 { a.ortho + (b.ortho - a.ortho) * t } else { a.ortho }
+        aperture: a.aperture + (b.aperture - a.aperture) * t
+        focus: if a.focus == 0.0 && b.focus == 0.0 { 0.0 } else { a.focus_distance() * (1.0-t) + b.focus_distance() * t }
     }
 }
 
@@ -59,7 +61,7 @@ fn Scene.set_camera(mut s: Scene, to: Camera, intro: std.json.Value) fails { Fau
     let name = text_of(intro, "ease", "camera intro")?
     let ease = for (curve, key) in EASING { if key == name || name == "" && curve == .Smooth { break curve } } else { fail wrong("camera intro", "ease must be linear, in, out, smooth or hold") }
     let first = at(intro, "from")
-    known(first, "camera intro from", "eye target fov ortho")?
+    known(first, "camera intro from", "eye target fov ortho aperture focus")?
     let from = read_camera(merged(camera_json(to), first))?
     let via = [vec3_of(v, "via", "camera intro")? for v in list_of(intro, "via", "camera intro")?]
     if via.len() > 64 { fail wrong("camera intro", "at most 64 intermediate points") }
@@ -72,7 +74,11 @@ fn Scene.set_camera(mut s: Scene, to: Camera, intro: std.json.Value) fails { Fau
 
 fn intro_json(p: CameraPath) -> std.json.Value {
     let ease = for (curve, key) in EASING { if curve == p.ease { break key.clone() } } else { "smooth" }
-    // An omitted lens inherits the destination, so keep an explicit switch from perspective.
-    let from = if p.from.ortho == 0.0 && p.to.ortho > 0.0 { merged(camera_json(p.from), obj().put("ortho", count(0)).done()) } else { camera_json(p.from) }
+    // Omitted fields inherit the destination. A zero at the start may override it.
+    let reset = obj()
+    if p.from.ortho == 0.0 && p.to.ortho > 0.0 { reset = (move reset).put("ortho", count(0)) }
+    if p.from.focus == 0.0 && p.to.focus > 0.0 { reset = (move reset).put("focus", count(0)) }
+    if p.from.aperture == 0.0 && p.to.aperture > 0.0 { reset = (move reset).put("aperture", count(0)) }
+    let from = merged(camera_json(p.from), (move reset).done())
     obj().put("from", from).put("via", list([exact3(v) for v in p.via])).put("ticks", count(p.ticks)).put("ease", text(ease)).done()
 }

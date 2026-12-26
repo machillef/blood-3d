@@ -191,6 +191,24 @@ class Pictures(Program):
         self.assertGreater(a[48][100][0], a[48][60][0] + 80)
         self.assertGreater(b[48][60][0], b[48][100][0] + 80)
 
+    def test_lens_keeps_only_the_selected_plane_sharp(self):
+        def strip(name, x, scale):
+            return {"do": "add", "id": name, "position": [x, 1, 5-5*scale],
+                    "shape": {"kind": "box", "size": [0.12*scale, scale, 0.01]},
+                    "material": {"glow": "#ffffff"}}
+
+        self.start(strip("near", -1, 1), strip("far", 2, 2),
+                   {"do": "camera", "eye": [0, 1, 5], "target": [0, 1, 0], "aperture": 0.9, "fov": 30},
+                   {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}},
+                   {"do": "light", "id": "sun", "intensity": 0})
+        # Two equally wide bars as seen by a pinhole. Only the defocused one spreads.
+        for distance, sharp, soft in [(0, 44, 116), (10, 116, 44)]:
+            cli("camera", self.scene, "--focus", str(distance))
+            row = pixels(self.draw(passes=24))[48]
+            width = lambda center: sum(r > 20 for r, g, b in row[center-14:center+14])
+            self.assertIn(width(sharp), range(4, 7))
+            self.assertGreater(width(soft), width(sharp) + 6)
+
     def test_emission_under_glass_shifts_toward_the_eye_on_both_axes(self):
         dot = png(64, 64, lambda x, y: (255, 0, 0) if (x - 31.5)**2 + (y - 31.5)**2 < 25 else (0, 0, 0))
         board(self.dir / "b.glb", [dot], emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0},
@@ -547,7 +565,7 @@ class Doors(Program):
             ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2}),
             ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "motion": [{"kind": "spin", "amount": 90}]}),
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]}, {"do": "update", "id": "rock", "material": {"color": "#667788"}}, BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]}]}),
-            ("camera", {"fit": "scene", "azimuth": 40}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
+            ("camera", {"fit": "scene", "azimuth": 40, "aperture": 0.16, "focus": 6}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
             ("light", {"id": "firefly", "parent": "top", "position": [1, 1, 1], "range": 3, "shadows": False}),
             ("environment", {"fog": [8, 40], "look": "filmic", "bloom": 2, "floor": {"roughness": 0.2},
                              "bloom_threshold": 1.2, "contrast": 1.1, "warmth": -0.3, "saturation": 0.9, "probe": 1, "contact": 0.5,

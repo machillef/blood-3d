@@ -58,7 +58,17 @@ pub struct Node {
     pub allow: Vec<str> = []
 }
 @derive(Copy)
-pub struct Camera { pub eye: math.Vec3 = math.Vec3 { x: 6.0, y: 4.0, z: 8.0 }, pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, pub fov: f32 = 35.0, pub ortho: f32 = 0.0 }
+pub struct Camera {
+    pub eye: math.Vec3 = math.Vec3 { x: 6.0, y: 4.0, z: 8.0 }
+    pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub fov: f32 = 35.0, pub ortho: f32 = 0.0
+    /// Diameter of the entrance pupil and distance to the focus plane in metres.
+    pub aperture: f32 = 0.0, pub focus: f32 = 0.0
+}
+
+pub fn Camera.focus_distance(c: Camera) -> f32 {
+    if c.focus > 0.0 { c.focus } else { c.eye.distance(c.target).max(0.001) }
+}
 @derive(Copy)
 pub struct Sun { pub azimuth: f32 = 40.0, pub elevation: f32 = 42.0, pub color: u32 = 0xfff1dc, pub intensity: f32 = 3.0, pub size: f32 = 2.0,
     /// Optional fixed shadow projection. Zero radius fits the scene.
@@ -439,17 +449,22 @@ pub fn node_json(n: Node) -> std.json.Value {
 
 pub fn read_camera(v: std.json.Value) -> Camera fails { Fault } {
     if v.is_null() { return Camera {} }
-    known(v, "camera", "eye target fov ortho")?
+    known(v, "camera", "eye target fov ortho aperture focus")?
     let or = Camera {}
     let fov = number(v, "fov", "camera", or.fov)?
     if !(fov >= 1.0 && fov <= 150.0) { fail wrong("camera", "\"fov\" must be between 1 and 150 degrees") }
     let ortho = number(v, "ortho", "camera", 0.0)?
     if !(ortho >= 0.0 && ortho < 1.0e5) { fail wrong("camera", "\"ortho\" must be 0 (perspective) or a positive half-height") }
-    Camera { eye: triple(v, "eye", "camera", or.eye)?, target: triple(v, "target", "camera", or.target)?, fov, ortho }
+    let aperture = bounded(v, "aperture", "camera", 0.0, 0.0, 1000.0)?
+    let focus = bounded(v, "focus", "camera", 0.0, 0.0, 1.0e6)?
+    if focus > 0.0 && focus < 0.001 { fail wrong("camera", "focus must be zero or at least 0.001") }
+    Camera { eye: triple(v, "eye", "camera", or.eye)?, target: triple(v, "target", "camera", or.target)?, fov, ortho, aperture, focus }
 }
 pub fn camera_json(c: Camera) -> std.json.Value {
     let o = obj().put("eye", exact3(c.eye)).put("target", exact3(c.target)).put("fov", exact(c.fov))
     if c.ortho > 0.0 { o = (move o).put("ortho", exact(c.ortho)) }
+    if c.aperture > 0.0 { o = (move o).put("aperture", exact(c.aperture)) }
+    if c.focus > 0.0 { o = (move o).put("focus", exact(c.focus)) }
     (move o).done()
 }
 
