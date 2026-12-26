@@ -32,7 +32,7 @@ const $ = (s) => qs.get(s) ?? qs.set(s, document.querySelector(s)).get(s);
 
 let wasm, handle = 0n, activeProg = 0;
 const progs = [], locs = [], fbos = {}, texs = new Map(), vaosByBase = new Map();
-let vbo, ibo, emptyVao, motesVao, motesBuf, jointsTex, jointCapacity, casterDepth;
+let vbo, ibo, surfaceStart, emptyVao, motesVao, motesBuf, jointsTex, jointCapacity, casterDepth;
 let maxSide, fullFloat, hasFloatColor, anisoExt, maxAniso, generation = 0;
 const barEls = [], popEls = [];
 
@@ -63,15 +63,15 @@ function getVao(baseVertex) {
   gl.bindVertexArray(vao);
   gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
   gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-  const stride = 56, off = baseVertex * stride;
-  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, stride, off + 0);
-  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, off + 12);
-  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, stride, off + 24);
-  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, stride, off + 32);
-  gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, stride, off + 36);
-  gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 4, gl.UNSIGNED_BYTE, true, stride, off + 40);
-  gl.enableVertexAttribArray(6); gl.vertexAttribPointer(6, 4, gl.BYTE, true, stride, off + 44);
-  gl.enableVertexAttribArray(7); gl.vertexAttribPointer(7, 2, gl.FLOAT, false, stride, off + 48);
+  const pose = 20 * baseVertex, surface = surfaceStart + 36 * baseVertex;
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, pose);
+  gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 36, surface);
+  gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 36, surface + 12);
+  gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, 36, surface + 20);
+  gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, 20, pose + 12);
+  gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 4, gl.UNSIGNED_BYTE, true, 20, pose + 16);
+  gl.enableVertexAttribArray(6); gl.vertexAttribPointer(6, 4, gl.BYTE, true, 36, surface + 24);
+  gl.enableVertexAttribArray(7); gl.vertexAttribPointer(7, 2, gl.FLOAT, false, 36, surface + 28);
   vaosByBase.set(baseVertex, vao);
   return vao;
 }
@@ -334,6 +334,7 @@ const calls = {
     if (!ibo) ibo = gl.createBuffer();
     gl.bindVertexArray(null);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
+    surfaceStart = (vn / 14) * 20;
     gl.bufferData(gl.ARRAY_BUFFER, u32v(vp, vn), gl.STATIC_DRAW);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, u32v(ip, in_), gl.STATIC_DRAW);

@@ -113,7 +113,21 @@ pub fn Progs.compile() -> Progs needs { Gl } {
 /// Stateless `b3d.Gpu` uploader that forwards geometry and textures from `b3d.pack_live` to WebGL2.
 pub layer WebGlUpload: b3d.Gpu needs { Gl } {
     fn open(shader: str) -> str fails { b3d.Fault } { let _ = shader; "webgl2" }
-    fn geometry(verts: [u32], index: [u32]) fails { b3d.Fault } { Gl.upload_geometry(verts, index) }
+    fn geometry(verts: [u32], index: [u32]) fails { b3d.Fault } {
+        // Shadows and camera depth fetch only position, joints and weights.
+        // Keep material attributes in a second stream within the same VBO.
+        let streams = Vec.with_capacity<u32>(verts.len())
+        let n = verts.len() / b3d.STRIDE
+        for i in 0..n {
+            let b = i*b3d.STRIDE
+            for j in [0u64,1,2,9,10] { streams.push(verts[b+j]) }
+        }
+        for i in 0..n {
+            let b = i*b3d.STRIDE
+            for j in [3u64,4,5,6,7,8,11,12,13] { streams.push(verts[b+j]) }
+        }
+        Gl.upload_geometry(streams, index)
+    }
     fn forget() fails { b3d.Fault } { Gl.reset_resources() }
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { b3d.Fault } {
         Gl.upload_texture(slot, data, w, h, levels, pixels)
