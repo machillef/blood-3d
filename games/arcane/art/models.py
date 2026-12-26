@@ -4,6 +4,7 @@ from pathlib import Path
 
 from courts import courtyard
 from creatures import bastion, hound, skitter, wing
+from forge import forge
 from grove import garden
 from harbor import harbor
 from relics import pad, portal, sanctum
@@ -14,6 +15,7 @@ from towers import POWER, tower
 STATIC = {
     "arena": courtyard,
     "harbor": harbor,
+    "forge": forge,
     "decor": garden,
     "pad": pad,
     "portal": portal,

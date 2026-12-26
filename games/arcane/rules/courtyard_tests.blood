@@ -90,8 +90,8 @@ test "repelling the last wave and killing the king are distinct outcomes" {
             press(mut s, mut g, 'n')
             g.wave = WAVES.len()
             g.fighting = true
-            let gone = if slay { 1.0f32 } else { g.fields[g.chapter].road.length - 0.001 }
-            let (at, _) = g.fields[g.chapter].road.sample(gone)
+            let gone = if slay { 1.0f32 } else { g.fields[g.chapter].roads[0].length - 0.001 }
+            let (at, _) = g.fields[g.chapter].roads[0].sample(gone)
             g.enemies.push(Enemy { id: 1, breed: KING, gone, at, hp: 80.0, full: 80.0 })
             if slay { g.meteors.push(Star { at, t: 0.999 }) }
             s.tick<Courtyard>(mut g, b3d.Input {})
@@ -127,13 +127,13 @@ test "rank three trades crowd control for focus and locks in one choice" {
             if k == STORM { assert a.jumps < b.jumps && a.damage > b.damage }
         }
         g.chosen = .Some(1)
-        let (at, _) = g.fields[g.chapter].road.sample(2.0)
+        let (at, _) = g.fields[g.chapter].roads[0].sample(2.0)
         let a = Enemy { id: 12, gone: 3.0, at, yaw: 0.0, breed: WING, hp: 100.0, full: 100.0 }
         let b = Enemy { id: 13, gone: 1.0, at, yaw: 0.0, breed: SIEGE, hp: 120.0, full: 245.0 }
         for key in [1u8, 2, 0] {
             press(mut s, mut g, 't')
             let t = g.towers[1]
-            assert t.priority == key && (t.worth(a, 20.0) > t.worth(b, 20.0)) == (key != 1)
+            assert t.priority == key && (t.worth(a, g.fields[0]) > t.worth(b, g.fields[0])) == (key != 1)
         }
         g.chosen = .Some(2)
         press(mut s, mut g, 't')
@@ -214,7 +214,7 @@ test "a locked map can be scouted and a win opens its route on the next load" {
         assert g.phase == .Won && Journal.read(s.progress).unlocked() == 2
         press(mut s, mut g, 'n')
         assert g.phase == .Play && g.chapter == 1 && g.sites[0] == pier
-        assert g.fields[1].road.length > g.fields[0].road.length * 1.6
+        assert g.fields[1].length > g.fields[0].length * 1.6
         press(mut s, mut g, 'p')
         press(mut s, mut g, 'm')
         press(mut s, mut g, 'm')
@@ -223,5 +223,34 @@ test "a locked map can be scouted and a win opens its route on the next load" {
         assert g.phase == .Play && g.veteran && g.lives == 12 && g.record() == 3
         let back = Courtyard.start(mut s)?
         assert back.chapter == 1 && back.veteran && back.book.results[0].stars == 2
+    }
+}
+
+test "Cinder Gate divides the wave but both roads lead to the same crystal" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        g.book.results[0].stars = 1
+        g.book.results[3].stars = 2
+        press(mut s, mut g, 'm')
+        press(mut s, mut g, 'a')
+        press(mut s, mut g, 'n')
+        assert g.phase == .Play && g.chapter == 2 && Journal.read(s.progress).camp.is_some()
+        press(mut s, mut g, 'n')
+        for _ in 0..100u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        let (a,b) = (g.enemies[0],g.enemies[1])
+        assert a.road == 0 && b.road == 1 && a.at.z*b.at.z < 0.0
+        let field = g.fields[2]
+        // B has walked farther. A still has less road to cover.
+        a.gone = field.roads[0].length - 0.001
+        b.gone = a.gone + 0.40
+        g.enemies = [a,b]
+        let t = Tower { kind: ARCANE }
+        assert b.gone < field.roads[1].length && t.worth(a,field) > t.worth(b,field)
+        assert g.front() == .Some(a.at)
+        s.tick<Courtyard>(mut g, b3d.Input {})
+        assert g.enemies.len() == 1 && g.enemies[0].road == 1 && g.lives == 19
+        for _ in 0..22u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        assert g.lives == 18
     }
 }
