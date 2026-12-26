@@ -16,6 +16,12 @@ Build a clean, reusable, agent-native 3D scene runtime and renderer in Blood wit
 - Every scene mutation and render check must be reproducible and scriptable headlessly so tests and visual audits run without a human in the loop.
 - Keep tests fast, deterministic, and verifiable by rerunning from a clean checkout.
 
+## Arcane verification
+
+For changes to tower purchases, pricing, or the input path, follow
+[the Arcane checks](games/arcane/verification.md). Keep the purchase model and the
+real `Courtyard.build` replay in the existing workspace test run.
+
 ## Public Repository Hygiene (Strict)
 
 This is a **public** GitHub repository:
