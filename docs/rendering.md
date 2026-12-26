@@ -599,7 +599,12 @@ s.fx.heat(foot.add(math.Vec3.Y.scale(0.6)), 0.37, 0.78, 1.6)
   the same pass. Its width and height are half-extents in metres and
   strength is the maximum shift in thousandths of picture height. Only
   the affected quads are shaded again, before the final edge filter.
-- `drift`, `sparks`, `smoke`, `flash`, `blast`, `trail` and `streak` take
+- `s.fx.streak(previous, current, color, radius)` joins two positions
+  with one camera-facing strip that tapers over 0.18 s. Call it each
+  tick along a path. Soft caps share light at the join. A long shot
+  still uses one instance and tests depth along its length. Skip the
+  call when teleporting. Use `trail` for loose drifting embers.
+- `drift`, `sparks`, `smoke`, `flash`, `blast` and `trail` take
   one call per event. See [the effect definitions](../core/src/fx.blood)
   for sizes, lifetimes and speeds.
 

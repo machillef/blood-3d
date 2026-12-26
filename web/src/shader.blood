@@ -328,6 +328,26 @@ void shell(vec2 corner) {
 void main() {
     vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4 ? 1.0 : -1.0, gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5 ? 1.0 : -1.0);
     v_shell = vec4(0.0);
+    v_width = clamp(a_spot.w * 0.5, 0.004, 0.35);
+    if (a_flight.w == -3.0) {
+        // Project the line direction at its midpoint. Only the soft
+        // caps face the camera. Interpolate the true depth of the axis.
+        vec4 mid = u_view_proj * vec4(a_spot.xyz,1.0);
+        vec4 axis = u_view_proj * vec4(a_flight.xyz,0.0);
+        vec2 projected = (axis.xy*mid.w - mid.xy*axis.w)*u_lens.xy;
+        float span = length(projected);
+        vec2 dir = span > 0.0001 ? projected/span : vec2(1,0);
+        vec2 offset = (dir*c.y+vec2(-dir.y,dir.x)*c.x)*a_spot.w;
+        vec4 p = mid + axis*(0.5*c.y);
+        p.xy += offset/u_lens.xy;
+        p.z = p.z*2.0-p.w;
+        gl_Position = p;
+        v_age = 0.5*span / (a_spot.w*max(0.0001,abs(mid.w)));
+        v_at = vec2(c.x,c.y*(v_age+1.0));
+        v_seed = -3.0;
+        v_light = a_light;
+        return;
+    }
     if (a_flight.w >= 9.0 && a_flight.w < 11.0) {
         v_light = a_light;
         v_age = a_flight.x;
@@ -351,7 +371,6 @@ void main() {
     }
     vec2 flat_at = along * c.x * stretch + vec2(-along.y, along.x) * c.y;
     v_age = a_flight.x;
-    v_width = clamp(a_spot.w * 0.5, 0.004, 0.35);
     if (a_flight.w >= 11.0) {
         // Keep the axis in world space. A tipped plume can pass behind
         // a tower halfway along its length or almost face the eye.
@@ -474,6 +493,17 @@ void main() {
     // Preserve hard occlusion for ground waves. Else fade both colour
     // and coverage together over part of the billboard's world radius.
     float wall = texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;
+    if (v_seed == -3.0) {
+        float px = max(0.2,0.66*fwidth(v_at.x));
+        if (gl_FragCoord.z >= wall) discard;
+        float visible = smoothstep(0.0,v_width,eye_depth(wall)-eye_depth(gl_FragCoord.z));
+        float cap = smoothstep(-0.8,0.8,v_at.y+v_age)-smoothstep(-0.8,0.8,v_at.y-v_age);
+        float w = v_at.x*v_at.x;
+        float core = exp2(-w/(px*px))*(0.2/px);
+        vec3 line = 0.86*v_light.rgb*exp2(-w*5.0)+sqrt(v_light.rgb)*(1.56*core);
+        out_col = u_write*vec4(line*(visible*cap),0.0);
+        return;
+    }
     if (v_seed == 11.0) {
         if (gl_FragCoord.z >= wall) discard;
         float y = v_at.y*0.5+0.5;
