@@ -6,10 +6,20 @@ from courts import courtyard
 from creatures import bastion, hound, skitter, wing
 from grove import garden
 from relics import pad, portal, sanctum
+from salvo import cinder, dart
 from towers import POWER, tower
 
 # Keep the original filenames for scenes that already reference these assets.
-STATIC = {"arena": courtyard, "decor": garden, "pad": pad, "portal": portal, "sanctum": sanctum}
+STATIC = {
+    "arena": courtyard,
+    "decor": garden,
+    "pad": pad,
+    "portal": portal,
+    "sanctum": sanctum,
+    "cinder": cinder,
+    "needle": dart,
+    "icicle": lambda path: dart(path, ice=True),
+}
 CREATURES = {
     "slime": skitter,
     "goblin": hound,

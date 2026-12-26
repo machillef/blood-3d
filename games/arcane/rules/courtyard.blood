@@ -35,7 +35,11 @@ const DEGREES: f32 = 57.29578
     lane: f32 = 0.0
 }
 @derive(Copy) struct Shot { kind: u8, pad: u64, target: u32, from: math.Vec3, to: math.Vec3, t: f32 = 0.0, time: f32, arc: f32, at: math.Vec3, p: Power }
-@derive(Copy) struct Beam { from: math.Vec3, to: math.Vec3, life: f32, seed: f32 }
+@derive(Copy) struct Beam {
+    from: math.Vec3, to: math.Vec3, life: f32, seed: f32
+    // Keep both contacts attached as the chain moves. A dead target leaves its last position behind.
+    source: u32, target: u32
+}
 @derive(Copy) struct Star { at: math.Vec3, t: f32 = 0.0 }
 struct Pop { at: math.Vec3, text: str, color: u32, life: f32 }
 
@@ -501,7 +505,11 @@ priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
             t.kick = 1.0
             let from = g.sites[p].add(t.tip())
             let to = e.centre()
-            s.fx.flash(from, COLORS[t.kind.to_u64()], if t.kind == PYRO { 0.28 } else { 0.16 })
+            s.fx.flash(from, COLORS[t.kind.to_u64()], if t.kind == PYRO { 0.42 } else { 0.22 })
+            if t.kind == PYRO {
+                s.fx.smoke(from, 0xb4aca0, 3, 0.37)
+                s.fx.sparks(from, 0xff7617, 5, 2.9)
+            }
             let (speed, arc): (f32, f32) = if t.kind == ARCANE { (13.5, 0.35) } else if t.kind == PYRO { (8.2, 2.4) } else { (12.0, 0.2) }
             if t.kind == STORM { g.strike(mut s, p, from, e.id, w) } else {
                 // Measure travel from the weapon's mount. Barrel pose is cosmetic.
@@ -528,7 +536,8 @@ priv fn Courtyard.strike(mut g: Courtyard, mut s: b3d.Stage, p: u64, from: math.
             at = g.enemies[i].centre()
             g.wound(mut s, i, damage, p, STORM)
         } }
-        g.beams.push(Beam { from: start, to: at, life: 0.22, seed: g.roll() * 9.0 })
+        let source = if hit.len() == 0 { 0u32 } else { hit[hit.len()-1] }
+        g.beams.push(Beam { from: start, to: at, life: 0.22, seed: g.roll() * 9.0, source, target })
         s.fx.sparks(at, COLORS[4], 4, 2.5)
         s.fx.flash(at, 0xffe9ab, 0.32)
         hit.push(target)
@@ -557,9 +566,31 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
         q.at = q.from.add(q.to.sub(q.from).scale(u)).add(up(q.arc * 4.0 * u * (1.0 - u)))
         g.shots[i] = q
         let color = COLORS[q.kind.to_u64()]
-        s.fx.streak(previous, q.at, color, if q.kind == PYRO { 0.28 } else { 0.15 })
+        if q.kind == PYRO {
+            s.fx.streak(previous, q.at, 0xff7322, 0.173)
+            s.fx.trail(previous, 0xff5713, 0.13)
+            if s.scene.tick % 3 == 0 { s.fx.smoke(previous, 0x766d6a, 1, 0.29) }
+        } else {
+            let twist = q.t * 16.0
+            let tail = math.Vec3.new(std.f32.cos(twist), std.f32.sin(twist), 0.0).scale(0.113)
+            s.fx.streak(previous, q.at, color, 0.128)
+            s.fx.trail(q.at.add(tail), if q.kind == FROST { 0xa8edff } else { 0xf4baff }, 0.051)
+        }
         if q.t < 1.0 { continue }
-        if q.kind == PYRO { s.fx.blast(q.at, color, q.p.splash * 0.45) } else { s.fx.flash(q.at, color, 0.35); s.fx.sparks(q.at, color, 6, 2.6) }
+        if q.kind == PYRO {
+            s.fx.blast(q.at, color, q.p.splash * 0.31)
+        } else {
+            s.fx.flash(q.at, color, 0.39)
+            s.fx.sparks(q.at, color, 6, 2.6)
+            if q.kind == FROST {
+                for j in 0..9u64 {
+                    let (x, z) = std.f32.sin_cos(j.to_f32()*0.698)
+                    let ray = math.Vec3.new(x, 0.0, z).scale(q.p.splash)
+                    let foot = math.Vec3.new(q.at.x, 0.16, q.at.z)
+                    s.fx.drift(foot.add(ray.scale(0.44)), ray.scale(1.5).add(up(0.58)), 0x81ebff, 0.088, 0.47, 2.64)
+                }
+            }
+        }
         if q.p.splash > 0.0 { s.fx.ripple(math.Vec3.new(q.at.x, 0.148, q.at.z), color, q.p.splash, if q.kind == FROST { 0.53 } else { 0.34 }) }
         if q.kind == PYRO {
             g.flare(q.at, color, 1.0)
@@ -582,16 +613,28 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
     for i in 0..g.stars.len() {
         g.stars[i].t += DT / 0.75
         let at = g.stars[i].at
-        s.fx.fire(star_at(g.stars[i]), 0xff7a20, 3, 1.1)
-        s.fx.smoke(star_at(g.stars[i]), 0xb5a898, 1, 0.9)
+        let head = star_at(g.stars[i])
+        let trail = head.add(math.Vec3.new(-0.27, 0.75, -0.16))
+        s.fx.streak(trail, head, 0xff6819, 0.49)
+        s.fx.fire(trail, 0xff4c12, 1, 0.92)
+        if s.scene.tick % 3 == 0 {
+            s.fx.smoke(trail, 0x746364, 1, 0.85)
+            s.fx.sparks(trail, 0xffaf54, 2, 3.2)
+        }
         if g.stars[i].t < 1.0 { continue }
         for k in 0..g.enemies.len() {
             let d = flat_gap(g.enemies[k].at, at)
             if d < 2.7 && g.enemies[k].hp > 0.0 { g.wound(mut s, k, (150.0 + 34.0 * g.wave.to_f32()) * (if g.boons[7] { 1.5 } else { 1.0 }) * (1.0 - 0.3 * d / 2.7), 99, METEOR) }
         }
-        s.fx.blast(at.add(up(0.4)), 0xff7a20, 2.2)
-        s.fx.sparks(at.add(up(0.4)), 0xffa040, 30, 7.0)
-        s.fx.smoke(at.add(up(0.3)), 0xb5a898, 8, 2.2)
+        s.fx.blast(at.add(up(0.33)), 0xff5314, 1.37)
+        s.fx.sparks(at.add(up(0.4)), 0xffa040, 26, 7.0)
+        // The eye can follow the front without a wall of smoke hiding the survivors.
+        for j in 0..14u64 {
+            let (x, z) = std.f32.sin_cos(j.to_f32() * 0.449)
+            let dir = math.Vec3.new(x, 0.0, z)
+            s.fx.drift(at.add(dir.scale(0.51)).add(up(0.21)), dir.scale(5.5).add(up(0.7)), 0xff4d0a, 0.36, 0.43, 2.14)
+            if j % 2 == 0 { s.fx.flame(at.add(dir.scale(1.5)).add(up(0.09)), 0xff4d0a, 0.76, 0.54) }
+        }
         s.fx.ripple(at.add(up(0.148)), 0xff8a30, 2.9, 0.47)
         s.fx.ripple(at.add(up(0.148)), 0xffe08a, 1.8, 0.47)
         g.flare(at.add(up(1.2)), 0xff8a30, 2.6)
@@ -641,7 +684,15 @@ priv fn Courtyard.say(mut g: Courtyard, at: math.Vec3, text: str, color: u32) {
     g.pops.push(Pop { at, text: text.clone(), color, life: 1.0 })
 }
 priv fn Courtyard.fade(mut g: Courtyard) {
-    for i in 0..g.beams.len() { g.beams[i].life -= DT }
+    for i in 0..g.beams.len() {
+        let b = g.beams[i]
+        b.life -= DT
+        for e in g.enemies {
+            if e.id == b.source { b.from = e.centre() }
+            if e.id == b.target { b.to = e.centre() }
+        }
+        g.beams[i] = b
+    }
     g.beams = [b for b in g.beams if b.life > 0.0]
     let keep: Vec<Pop> = []
     for p in g.pops { if p.life > DT { keep.push(Pop { at: p.at.add(up(DT * 0.9)), text: p.text.clone(), color: p.color, life: p.life - DT }) } }
@@ -686,8 +737,8 @@ priv fn embers(mut s: b3d.Stage) {
 priv fn Courtyard.look(g: Courtyard, mut s: b3d.Stage, aspect: f32) {
     let far = (1.76 / aspect.max(0.5)).max(1.0) * g.zoom
     let part = (1.0 - g.zoom) * 1.6
-    let shake = g.shake * g.shake * 0.5
-    let to = math.Vec3.new(g.aim.x * part * 0.35 + std.f32.sin(g.clock * 71.0) * shake, 0.2, 0.2 + g.aim.z * part * 0.35 + std.f32.sin(g.clock * 53.0) * shake)
+    let shake = g.shake * g.shake * 0.172
+    let to = math.Vec3.new(g.aim.x * part * 0.35 + std.f32.sin(g.clock * 51.0) * shake, 0.2, 0.2 + g.aim.z * part * 0.35 + std.f32.sin(g.clock * 32.0) * shake)
     let back = if g.flat { math.Vec3.new(0.0, 21.0, 22.0) } else { math.Vec3.new(g.sway, 20.5, 22.5) }
     let table = b3d.Camera { eye: to.add(back.scale(far)), target: to, fov: 26.0, ortho: if g.flat { 7.1 * far } else { 0.0 } }
     if g.phase == .Title || g.arrival > 0.0 {
@@ -778,14 +829,15 @@ priv fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     }
 
     for q in g.shots {
-        let d = q.to.sub(q.from)
-        let turn = b3d.aim_z(d, t * 700.0)
-        let color = COLORS[q.kind.to_u64()]
-        let _ = if q.kind == FROST { g.shine(mut s, SHARD, q.at, turn, math.Vec3.new(0.15, 0.15, 0.55), color, 1.4) }
-            else { g.shine(mut s, ORB, q.at, turn, math.Vec3.splat(if q.kind == PYRO { 0.5 } else { 0.32 }), color, 1.1) }
+        let tangent = q.to.sub(q.from).add(up(q.arc*4.0*(1.0-2.0*q.t)))
+        let turn = b3d.aim_z(tangent, q.t*344.0)
+        let look = if q.kind == PYRO { CINDER } else if q.kind == FROST { ICICLE } else { NEEDLE }
+        let size = if q.kind == PYRO { math.Vec3.splat(0.473) } else { math.Vec3.new(0.418,0.418,0.58) }
+        let _ = g.put(mut s, look, q.at, turn, size)
     }
     for m in g.stars {
-        let _ = g.shine(mut s, ORB, star_at(m), math.Vec3.ZERO, math.Vec3.splat(1.5), 0xff5a0a, 2.2)
+        let turn = math.Vec3.new(m.t*219.0, m.t*314.0, 0.0)
+        let _ = g.put(mut s, CINDER, star_at(m), turn, math.Vec3.splat(1.49))
         s.marks[1] = b3d.GroundRing { center: m.at, radius: 2.7, color: 0xff5a20 }
     }
     for b in g.beams {

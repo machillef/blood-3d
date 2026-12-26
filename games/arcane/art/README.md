@@ -43,6 +43,10 @@ result = {"built": True}
   map. `towers.py` makes `arcane`, `pyro`, `frost` and `storm`. Append `-2` or
   `-3` for each later tier. Each rank uses four mesh draws. Keep the bombards
   facing Blender -Y and align their muzzle height with `Tower.tip` in Blood.
+  One second of the pad's clip turns its rank drum through one quarter.
+- `salvo.py` makes the `needle`, `icicle` and `cinder` projectiles. A warped
+  spherical Voronoi field lets the magma show through the coals without a
+  seam at the back. Both the meteors and the bombards use this shell.
 - `creatures.py` skins the scarab, hound, siege beast, bloodwing and Hollow
   King. The rest pose faces Blender -Y. Two-bone chains solve a planted
   stance and a lifted recovery. The game samples each clip at its creature's
