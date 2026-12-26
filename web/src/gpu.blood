@@ -87,7 +87,7 @@ pub struct Progs {
 }
 
 priv fn lighting() -> str {
-    LIGHT.replace("#include_lens", LENS).replace("#include_probe", "$FACE_UV\n$PROBE_SAMPLE").replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_cubes", LAMP_FILTER).replace("#include_transmission", TRANSMISSION)
+    LIGHT.replace("#include_lens", LENS).replace("#include_atmosphere", ATMOSPHERE).replace("#include_probe", "$FACE_UV\n$PROBE_SAMPLE").replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_cubes", LAMP_FILTER).replace("#include_transmission", TRANSMISSION)
 }
 
 pub fn Progs.compile() -> Progs needs { Gl } {
@@ -182,17 +182,28 @@ priv fn weather(v: View) needs { Gl } {
     Gl.uniform_vec4("u_weather", v.clouds.to_f64(), 0.36+2.0*v.drift, 0.50-v.drift, 34.2)
 }
 
-priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
-    weather(v)
-    Gl.uniform_mat4("u_view_proj", g[0..16])
-    Gl.uniform_mat4("u_sun_vp", g[16..32])
+priv fn atmosphere(g: [f32], v: View) needs { Gl } {
     u4("u_eye", g, 48)
     u4("u_sun_dir", g, 52)
     u4("u_sun_color", g, 56)
-    u4("u_zenith", g, 68)
     u4("u_horizon", g, 72)
-    u4("u_ground", g, 76)
     u4("u_fog", g, 88)
+    Gl.uniform_int("u_haze", 11)
+    if v.haze > 0.0 {
+        let h = (g[49] - g[75]) / v.height
+        let origin = h.min(0.0) - std.f32.exp(-h.max(0.0).min(4.0))
+        Gl.uniform_vec4("u_air", (v.haze*v.height).to_f64(), 1.0/v.height.to_f64(), origin.to_f64(), v.haze.to_f64())
+    } else { Gl.uniform_vec4("u_air", 0.0,0.0,0.0,0.0) }
+    Gl.uniform_vec4("u_frame", 1.0 / v.w.to_f64(), 1.0 / v.h.to_f64(), v.map.to_f64(), v.sun_size.to_f64())
+}
+
+priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
+    weather(v)
+    atmosphere(g,v)
+    Gl.uniform_mat4("u_view_proj", g[0..16])
+    Gl.uniform_mat4("u_sun_vp", g[16..32])
+    u4("u_zenith", g, 68)
+    u4("u_ground", g, 76)
     Gl.uniform_vec4v("u_lamps", g[104..b3d.GRADE])
     Gl.uniform_vec4v("u_cones",g[b3d.CONES..b3d.GLOBAL_WORDS])
     Gl.uniform_vec4v("u_tiles", tiles)
@@ -202,13 +213,7 @@ priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_int("u_contact", 7)
     Gl.uniform_int("u_footprint", if v.contact > 0.0 || v.penumbra > 0.0 { v.footprint } else { 0 })
-    Gl.uniform_int("u_haze", 11)
     u4("u_forward", g, 100)
-    if v.haze > 0.0 {
-        let h = (g[49] - g[75]) / v.height
-        let origin = h.min(0.0) - std.f32.exp(-h.max(0.0).min(4.0))
-        Gl.uniform_vec4("u_air", (v.haze*v.height).to_f64(), 1.0/v.height.to_f64(), origin.to_f64(), v.haze.to_f64())
-    } else { Gl.uniform_vec4("u_air", 0.0,0.0,0.0,0.0) }
     Gl.uniform_int("u_probe", 8)
     // A sampler stays active when its run-time weight is zero. Unit
     // zero may still name scene depth from the preceding haze pass.
@@ -218,7 +223,6 @@ priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
         Gl.uniform_vec4("u_half", 0.5*b.size.x.to_f64(), 0.5*b.size.y.to_f64(), 0.5*b.size.z.to_f64(), 0.0)
     } else { Gl.uniform_vec4("u_box", 0.0, 0.0, 0.0, 0.0) }
     output_gain(v)
-    Gl.uniform_vec4("u_frame", 1.0 / v.w.to_f64(), 1.0 / v.h.to_f64(), v.map.to_f64(), v.sun_size.to_f64())
     Gl.uniform_vec4("u_surface", v.contact.to_f64(), v.probe.to_f64(), v.quality.to_f64(), v.debug.to_f64())
     lens(g)
 }
@@ -356,7 +360,7 @@ priv fn variant(mut programs: [u32], family: Surface, index: u64) -> u32 needs {
 /// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
 pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, posed: b3d.Posed, pace: b3d.FrameBudget) needs { Gl } {
     if stage.fx.projects && progs.decal == 0 {
-        progs.decal = Gl.program("decal",DECAL_VS,DECAL_FS.replace("#include_lens",LENS))
+        progs.decal = Gl.program("decal",DECAL_VS,DECAL_FS.replace("#include_lens",LENS).replace("#include_atmosphere",ATMOSPHERE))
     }
     let (air, sun_size, tick) = (stage.scene.air,stage.scene.sun.size,stage.scene.tick)
     let requested = Gl.quality()

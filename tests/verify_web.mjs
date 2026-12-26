@@ -441,6 +441,9 @@ try {
       try {
         b.advance(85,true);
         const on = read();
+        const fog = {environment:{fog:[0,1]}};
+        b.relight(fog);
+        const veiled = read();
         gl.drawArraysInstanced = function(...args) {
           if (gl.getParameter(gl.CURRENT_PROGRAM)?.bloodName !== "decal") draw.apply(this, args);
         };
@@ -450,7 +453,13 @@ try {
         for (let i=0; i<on.length; i+=4) {
           if (Math.abs(on[i]-off[i])+Math.abs(on[i+1]-off[i+1])+Math.abs(on[i+2]-off[i+2]) > 18) changed++;
         }
-        return { changed, straight, error: gl.getError() };
+        // The same projector must disappear in opaque fog. Otherwise
+        // an unlit overlay can punch a dark hole through the atmosphere.
+        b.relight(fog);
+        const blank = read();
+        let leak = 0;
+        for (let i=0; i<blank.length; i++) leak = Math.max(leak,Math.abs(blank[i]-veiled[i]));
+        return { changed, straight, leak, error: gl.getError() };
       } finally {
         gl.drawArraysInstanced = draw;
         gl.drawElements = elements;
@@ -458,6 +467,7 @@ try {
     });
     assert.equal(impact.error, 0);
     assert.equal(impact.straight, true, JSON.stringify(impact));
+    assert.ok(impact.leak <= 2, JSON.stringify(impact));
     assert.ok(impact.changed > 700 && impact.changed < 40000, JSON.stringify(impact));
     // A normal replay never writes to either player or test storage. The opt-in
     // slot exercises real browser reloads without touching a player's records.

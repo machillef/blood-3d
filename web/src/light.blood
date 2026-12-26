@@ -12,10 +12,8 @@ pub const LIGHT_LIST: str = r#"
 precision highp int;
 #ifdef BULB_VIEW
 const bool beams = false;
-#define parallel_view false
 #else
 const bool beams = true;
-#define parallel_view (u_lens.z < 0.0)
 #endif
 uniform vec4 u_lamps[48];  // position and range, linear colour and squared radius
 uniform vec4 u_cones[24];
@@ -83,15 +81,65 @@ float from_lamp(int i, vec3 to, vec3 normal, vec3 direction) {
 #endif
 "#
 
-pub const LIGHT: str = r#"
-uniform mat4 u_sun_vp;
+/// Receivers and projected ink share a light path. The layer's
+/// premultiplied coverage controls how much scattered light to restore.
+priv const ATMOSPHERE: str = r#"
 uniform vec4 u_eye;
 uniform vec4 u_sun_dir;    // xyz=dir, w=texel_world
 uniform vec4 u_sun_color;
-uniform vec4 u_zenith;     // xyz=zenith, w=lamp_count
 uniform vec4 u_horizon;    // xyz=horizon, w=floor_y
-uniform vec4 u_ground;     // xyz=ground, w=exposure
 uniform vec4 u_fog;        // x=start, y=end, z=passes, w=look
+uniform vec4 u_frame;   // inverse resolution, shadow resolution, sun size
+uniform sampler2D u_haze;
+uniform vec4 u_air; // vertical optical depth, inverse scale height, camera column, density
+#ifdef BULB_VIEW
+#define parallel_view false
+#else
+#define parallel_view (u_lens.z < 0.0)
+#endif
+#define aerial (u_air.x > 0.0)
+
+// Analytic extinction removes low-resolution stair steps at silhouettes.
+// The normalised scattering colour varies much more slowly than visibility.
+float column(float height) {
+    return min(0.0,height) - exp(-clamp(height,0.0,4.0));
+}
+float extinction(vec3 at, float depth, float slope) {
+    float end = (at.y-u_horizon.w)*u_air.y;
+    float start = parallel_view ? column(end + max(depth,0.0)*u_air.y*slope) : u_air.z;
+    float air;
+    if (abs(slope) < 0.0001) {
+        float d = parallel_view ? max(0.0,depth) : distance(at,u_eye.xyz);
+        air = end > 4.0 ? 0.0 : d*u_air.w*exp(-max(end,0.0));
+    } else {
+        air = (start-column(end))*u_air.x/slope;
+    }
+    return 1.0-exp(-max(air,0.0));
+}
+
+vec3 through_air(vec3 sum, float cover, vec3 at, float depth, vec3 v, int view) {
+    if (aerial) {
+        vec4 haze = textureLod(u_haze,gl_FragCoord.xy*u_frame.xy,0.0);
+        float amount = extinction(at,depth,v.y);
+        // A nearby silhouette can contribute almost no optical depth
+        // but still catch an entire point light. Do not stretch that
+        // light along a much longer ray. Fill the gap with sky and sun.
+        float scale = min(1.5, amount / max(0.0001, haze.a));
+        float phase = 0.106 / (1.16 + 0.8*dot(v,u_sun_dir.xyz));
+        vec3 sky = 0.38*u_horizon.rgb + 0.5*phase*u_sun_color.rgb;
+        vec3 in_light = haze.rgb*scale + sky*max(0.0, amount-haze.a*scale);
+        if (view == 9) return 6.0*in_light;
+        sum = sum*(1.0-amount) + cover*in_light;
+    } else if (view == 9) return vec3(0.0);
+    if (u_fog.y > 0.0) sum = mix(sum, cover*u_horizon.rgb, smoothstep(u_fog.x,u_fog.y,distance(at,u_eye.xyz)));
+    return sum;
+}
+"#
+
+pub const LIGHT: str = r#"
+uniform mat4 u_sun_vp;
+uniform vec4 u_zenith;     // xyz=zenith, w=lamp_count
+uniform vec4 u_ground;     // xyz=ground, w=exposure
 uniform vec4 u_marks[4];   // centre and radius, then colour and height
 #include_tiles
 
@@ -99,12 +147,9 @@ uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digi
 
 uniform sampler2D u_contact;
 uniform int u_footprint;
-uniform sampler2D u_haze;
-uniform vec4 u_air; // vertical optical depth, inverse scale height, camera column, density
 uniform vec4 u_forward;
 uniform vec4 u_maps; // relief, shade, packed ORM, polished
 uniform vec4 u_surface; // contact strength, probe mix, quality, diagnostic
-uniform vec4 u_frame;   // inverse resolution, shadow resolution, sun size
 #ifdef TIER
 #define settings vec4(u_surface.x, float(TIER > 0), float(TIER), 0.0)
 const float solar_size = 1.0;
@@ -122,13 +167,13 @@ const bool backlit = true;
 #else
 #define backlit (u_thin.a > 0.0)
 #endif
-#define aerial (u_air.x > 0.0)
 #if defined(TIER) && TIER < 2
 const bool contacts = false;
 #else
 #define contacts (u_footprint > 0)
 #endif
 #include_lens
+#include_atmosphere
 #include_probe
 #include_filter
 #include_transmission
@@ -374,24 +419,6 @@ vec3 ground_mark(vec3 c, vec3 at, float facing, vec4 ring, vec4 ink) {
     return c + cover * (ink.rgb * field + (ink.rgb+0.115) * line * 1.39);
 }
 
-// Analytic extinction removes low-resolution stair steps at silhouettes.
-// The normalised scattering colour varies much more slowly than visibility.
-float column(float height) {
-    return min(0.0,height) - exp(-clamp(height,0.0,4.0));
-}
-float extinction(vec3 at, float depth, float slope) {
-    float end = (at.y-u_horizon.w)*u_air.y;
-    float start = parallel_view ? column(end + max(depth,0.0)*u_air.y*slope) : u_air.z;
-    float air;
-    if (abs(slope) < 0.0001) {
-        float d = parallel_view ? max(0.0,depth) : distance(at,u_eye.xyz);
-        air = end > 4.0 ? 0.0 : d*u_air.w*exp(-max(end,0.0));
-    } else {
-        air = (start-column(end))*u_air.x/slope;
-    }
-    return 1.0-exp(-max(air,0.0));
-}
-
 #if defined(COAT) || defined(PLANAR)
 uniform vec4 u_shower; // local extents, splash radius
 uniform vec4 u_grid; // columns, rows, streak count, strength
@@ -553,20 +580,6 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
     if (view == 10) return sqrt(max(sum,vec3(0.0)));
     sum = ground_mark(sum, at, flat_n.y, u_marks[0], u_marks[1]);
     sum = ground_mark(sum, at, flat_n.y, u_marks[2], u_marks[3]);
-    if (aerial) {
-        vec4 haze = textureLod(u_haze,gl_FragCoord.xy*u_frame.xy,0.0);
-        float amount = extinction(at,depth,v.y);
-        // A nearby silhouette can contribute almost no optical depth
-        // but still catch an entire point light. Do not stretch that
-        // light along a much longer ray. Fill the gap with sky and sun.
-        float scale = min(1.5, amount / max(0.0001, haze.a));
-        float phase = 0.106 / (1.16 + 0.8*dot(v,u_sun_dir.xyz));
-        vec3 sky = 0.38*u_horizon.rgb + 0.5*phase*u_sun_color.rgb;
-        vec3 in_light = haze.rgb*scale + sky*max(0.0, amount-haze.a*scale);
-        if (view == 9) return 6.0*in_light;
-        sum = sum*(1.0-amount) + in_light;
-    } else if (view == 9) return vec3(0.0);
-    if (u_fog.y > 0.0) sum = mix(sum, u_horizon.rgb, smoothstep(u_fog.x,u_fog.y,distance(at,u_eye.xyz)));
-    return sum;
+    return through_air(sum,1.0,at,depth,v,view);
 }
 "#

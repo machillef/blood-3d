@@ -28,6 +28,12 @@ void main() {
     vec4 p = u_view_proj * vec4(v_at,1.0);
     vec4 r = (abs(u_view_proj*vec4(u,0)) + abs(u_view_proj*vec4(v,0))) * a_at.w
            + abs(u_view_proj*vec4(n,0)) * a_n.w;
+    // Blood's projection maps near to 0 and far to w. Reject a
+    // slab behind the eye before clamping its screen rectangle.
+    if (p.z+r.z < 0.0 || p.z-r.z > p.w+r.w) {
+        gl_Position = vec4(2,2,2,1);
+        return;
+    }
     vec2 corner = vec2(gl_VertexID==1 || gl_VertexID==2 || gl_VertexID==4 ? 1.0 : -1.0,
                        gl_VertexID==2 || gl_VertexID==4 || gl_VertexID==5 ? 1.0 : -1.0);
     vec2 edge = p.xy + r.xy*corner;
@@ -40,7 +46,8 @@ priv const DECAL_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
 #include_lens
-uniform vec4 u_eye,u_ray_x,u_ray_y,u_ray_z,u_write;
+#include_atmosphere
+uniform vec4 u_ray_x,u_ray_y,u_ray_z,u_write;
 uniform sampler2D u_depth,u_ink;
 flat in vec3 v_at,v_u,v_v,v_n;
 flat in vec3 v_ink;
@@ -76,7 +83,9 @@ void main() {
     // Cover all four corners at full reveal, including the soft edge.
     float edge = v_ink.z*0.83;
     mask *= 1.0-smoothstep(edge-0.11,edge,length(uv-0.5));
-    out_col = vec4(sampleInk.rgb*(v_ink.y*mask),v_ink.x*mask)*u_write;
+    float cover = v_ink.x*mask;
+    vec3 ink = through_air(sampleInk.rgb*(v_ink.y*mask),cover,p+v_at,distance,-normalize(ray),0);
+    out_col = vec4(ink,cover)*u_write;
 }
 "#
 
@@ -89,7 +98,7 @@ priv fn draw_decals(program: u32, groups: [b3d.DecalBatch], g: [f32], v: View) n
     Gl.use_program(program)
     lens(g)
     output_gain(v)
-    u4("u_eye",g,48)
+    atmosphere(g,v)
     u4("u_ray_x",g,92)
     u4("u_ray_y",g,96)
     u4("u_ray_z",g,100)

@@ -543,7 +543,8 @@ projector plane so unrelated depths across a silhouette cannot spoil the
 mip level. See [Bart Wronski's analysis of deferred decal
 edges](https://bartwronski.com/2015/03/12/fixing-screen-space-deferred-decals/).
 Adjacent prints from one texture share an instanced draw. The queue
-holds 96 active prints and preserves their order. `s.fx.clear()` removes
+holds 96 active prints in order, replacing the oldest at capacity.
+Both ink and glow fade into haze and fog with their receiver. `s.fx.clear()` removes
 them. Like the particles, these effects are WebGL only.
 
 ### Attach effects to a model
