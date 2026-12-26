@@ -152,3 +152,17 @@ test "a fitted camera sees every corner and fills the picture" {
         assert edge <= 0.9201 && edge > 0.9199
     } }
 }
+
+test "light bounds and colour controls round trip, blend and reject impossible values" {
+    let a = read_air(js(r#"{"bloom_threshold":1.45,"warmth":-0.5,"contrast":1.1,"saturation":0.8,"probe":0.4,"contact":0.6}"#))?
+    let b = read_air(air_json(a))?
+    assert b.bloom_threshold == 1.45 && b.warmth == -0.5 && b.contrast == 1.1 && b.saturation == 0.8 && b.probe == 0.4 && b.contact == 0.6
+    let c = b.transition(Air {}, 0.5, .Linear)
+    assert c.warmth == -0.25 && c.probe == 0.2 && c.contact == 0.8
+    let sun = read_sun(sun_json(Sun { shadow_radius: 18.0, shadow_center: math.Vec3.X }))?
+    assert sun.shadow_radius == 18.0 && sun.shadow_center == math.Vec3.X
+    for field in [r#""bloom_threshold":-1"#, r#""warmth":2"#, r#""contrast":0"#, r#""saturation":3"#, r#""probe":2"#, r#""contact":-1"#] {
+        assert (try read_air(js("{$field}"))).is_err()
+    }
+    assert (try read_sun(js(r#"{"shadow_radius":-1}"#))).is_err()
+}

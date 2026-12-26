@@ -363,6 +363,14 @@ class Pictures(Program):
         self.assertEqual(plain, self.draw().read_bytes())
         self.assertIn("between 0 and 10", cli("environment", self.scene, "--bloom", 11, ok=False)["error"]["says"])
 
+    def test_colour_grade_changes_light_before_display(self):
+        self.start(BALL, LOOK, {"do": "environment", "saturation": 0})
+        grey = pixels(self.draw())[48][80]
+        self.assertLessEqual(max(grey) - min(grey), 1)
+        cli("environment", self.scene, "--saturation", 1, "--warmth", 0.5, "--contrast", 1.15)
+        warm = pixels(self.draw())[48][80]
+        self.assertGreater(warm[0], 2 * warm[2])
+
     def test_the_filmic_look_is_a_choice(self):
         self.start(BALL, LOOK)
         before, plain = self.scene.read_text(), self.draw().read_bytes()
@@ -485,7 +493,9 @@ class Doors(Program):
             ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2}),
             ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "motion": [{"kind": "spin", "amount": 90}]}),
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]}, {"do": "update", "id": "rock", "material": {"color": "#667788"}}, BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]}]}),
-            ("camera", {"fit": "scene", "azimuth": 40}), ("light", {"id": "sun", "elevation": 25}), ("environment", {"fog": [8, 40], "look": "filmic", "bloom": 2, "floor": {"roughness": 0.2}}),
+            ("camera", {"fit": "scene", "azimuth": 40}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
+            ("environment", {"fog": [8, 40], "look": "filmic", "bloom": 2, "floor": {"roughness": 0.2},
+                             "bloom_threshold": 1.2, "contrast": 1.1, "warmth": -0.3, "saturation": 0.9, "probe": 1, "contact": 0.5}),
             ("step", {"ticks": 45}), ("validate", {}), ("inspect", {}), ("remove", {"id": "ball"}),
             ("render", {"width": 200, "height": 120, "passes": 8}), ("turnaround", {"width": 80, "height": 60, "passes": 4}), ("add", {"id": "top"}),
         ]

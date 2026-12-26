@@ -50,7 +50,10 @@ pub struct Node {
 @derive(Copy)
 pub struct Camera { pub eye: math.Vec3 = math.Vec3 { x: 6.0, y: 4.0, z: 8.0 }, pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, pub fov: f32 = 35.0, pub ortho: f32 = 0.0 }
 @derive(Copy)
-pub struct Sun { pub azimuth: f32 = 40.0, pub elevation: f32 = 42.0, pub color: u32 = 0xfff1dc, pub intensity: f32 = 3.0, pub size: f32 = 2.0 }
+pub struct Sun { pub azimuth: f32 = 40.0, pub elevation: f32 = 42.0, pub color: u32 = 0xfff1dc, pub intensity: f32 = 3.0, pub size: f32 = 2.0,
+    /// Optional fixed shadow projection. Zero radius fits the scene.
+    pub shadow_center: math.Vec3 = math.Vec3.ZERO, pub shadow_radius: f32 = 0.0
+}
 pub struct Lamp { pub id: str, pub parent: str = "", pub position: math.Vec3 = math.Vec3.ZERO, pub color: u32 = 0xffd9a0, pub intensity: f32 = 10.0, pub range: f32 = 10.0, pub size: f32 = 0.1 }
 @derive(Copy)
 pub struct Floor { pub show: bool = true, pub height: f32 = 0.0, pub color: u32 = 0xb9b4aa, pub roughness: f32 = 0.9 }
@@ -65,6 +68,10 @@ pub struct Air {
     pub look: Look = Look.Neutral
     /// How far bright spots glow into their surroundings. 0 for not at all.
     pub bloom: f32 = 1.0
+    pub bloom_threshold: f32 = 1.0
+    pub contrast: f32 = 1.0, pub saturation: f32 = 1.0, pub warmth: f32 = 0.0
+    /// WebGL indirect light. A probe blends in the procedural environment. Contact shade needs a depth pass.
+    pub probe: f32 = 0.0, pub contact: f32 = 1.0
     /// Whether smooth surfaces mirror the scene, or only the sky.
     pub reflections: bool = true
 }
@@ -412,13 +419,28 @@ pub fn camera_json(c: Camera) -> std.json.Value {
     (move o).done()
 }
 
+priv fn bounded(v: std.json.Value, key: str, where: str, or: f32, low: f32, high: f32) -> f32 fails { Fault } {
+    let x = number(v, key, where, or)?
+    if !(x >= low && x <= high) { fail wrong(where, "\"$key\" must be between ${exact(low).encode()} and ${exact(high).encode()}") }
+    x
+}
+
 pub fn read_sun(v: std.json.Value) -> Sun fails { Fault } {
     if v.is_null() { return Sun {} }
-    known(v, "sun", "azimuth elevation color intensity size")?
+    known(v, "sun", "azimuth elevation color intensity size shadow_center shadow_radius")?
     let or = Sun {}
-    Sun { azimuth: number(v, "azimuth", "sun", or.azimuth)?, elevation: number(v, "elevation", "sun", or.elevation)?.max(2.0).min(90.0), color: tint(v, "color", "sun")? ?? or.color, intensity: number(v, "intensity", "sun", or.intensity)?.max(0.0), size: number(v, "size", "sun", or.size)?.max(0.0).min(30.0) }
+    let center = triple(v, "shadow_center", "sun", or.shadow_center)?
+    if !center.is_finite() || center.length() > 1.0e6 { fail wrong("sun", "invalid shadow_center") }
+    let radius = bounded(v, "shadow_radius", "sun", 0.0, 0.0, 1.0e6)?
+    if radius > 0.0 && radius < 0.01 { fail wrong("sun", "shadow_radius must be zero or at least 0.01") }
+    Sun { shadow_center: center, shadow_radius: radius, azimuth: number(v, "azimuth", "sun", or.azimuth)?, elevation: number(v, "elevation", "sun", or.elevation)?.max(2.0).min(90.0), color: tint(v, "color", "sun")? ?? or.color, intensity: number(v, "intensity", "sun", or.intensity)?.max(0.0), size: number(v, "size", "sun", or.size)?.max(0.0).min(30.0) }
 }
-pub fn sun_json(s: Sun) -> std.json.Value { obj().put("azimuth", exact(s.azimuth)).put("elevation", exact(s.elevation)).put("color", hex(s.color)).put("intensity", exact(s.intensity)).put("size", exact(s.size)).done() }
+pub fn sun_json(s: Sun) -> std.json.Value {
+    let o = obj().put("azimuth", exact(s.azimuth)).put("elevation", exact(s.elevation)).put("color", hex(s.color)).put("intensity", exact(s.intensity)).put("size", exact(s.size))
+    if s.shadow_center != math.Vec3.ZERO { o = (move o).put("shadow_center", exact3(s.shadow_center)) }
+    if s.shadow_radius != 0.0 { o = (move o).put("shadow_radius", exact(s.shadow_radius)) }
+    (move o).done()
+}
 
 pub fn read_lamp(v: std.json.Value) -> Lamp fails { Fault } {
     let id = name_of(v, "light")?
@@ -434,22 +456,35 @@ pub fn lamp_json(l: Lamp) -> std.json.Value {
 
 pub fn read_air(v: std.json.Value) -> Air fails { Fault } {
     if v.is_null() { return Air {} }
-    known(v, "environment", "zenith horizon ground ambient exposure fog look bloom reflections")?
+    known(v, "environment", "zenith horizon ground ambient exposure fog look bloom bloom_threshold contrast saturation warmth probe contact reflections")?
     let or = Air {}
     let fog = pair(v, "fog", "environment", or.fog)?
     if fog != math.Vec2.ZERO && !(fog.x >= 0.0 && fog.y > fog.x) { fail wrong("environment", "\"fog\" needs two rising distances [start, end], or [0, 0] for none") }
     let look = word(v, "look")
     if !at(v, "look").is_null() && look != "neutral" && look != "filmic" { fail wrong("environment", "\"look\" must be \"neutral\" or \"filmic\", not ${at(v, "look").encode()}") }
-    let bloom = number(v, "bloom", "environment", or.bloom)?
-    if !(bloom >= 0.0 && bloom <= 10.0) { fail wrong("environment", "\"bloom\" must be between 0 and 10") }
-    if !at(v, "reflections").is_null() && at(v, "reflections").as_bool().is_none() { fail wrong("environment", "\"reflections\" must be true or false, not ${at(v, "reflections").encode()}") }
-    Air { zenith: tint(v, "zenith", "environment")? ?? or.zenith, horizon: tint(v, "horizon", "environment")? ?? or.horizon, ground: tint(v, "ground", "environment")? ?? or.ground, ambient: number(v, "ambient", "environment", or.ambient)?.max(0.0), exposure: above(v, "exposure", "environment", or.exposure)?, fog, look: if look == "filmic" { Look.Filmic } else { Look.Neutral }, bloom, reflections: at(v, "reflections").as_bool() ?? true }
+    Air {
+        zenith: tint(v, "zenith", "environment")? ?? or.zenith, horizon: tint(v, "horizon", "environment")? ?? or.horizon
+        ground: tint(v, "ground", "environment")? ?? or.ground, ambient: number(v, "ambient", "environment", or.ambient)?.max(0.0)
+        exposure: above(v, "exposure", "environment", or.exposure)?, fog, look: if look == "filmic" { Look.Filmic } else { Look.Neutral }
+        bloom: bounded(v, "bloom", "environment", or.bloom, 0.0, 10.0)?
+        bloom_threshold: bounded(v, "bloom_threshold", "environment", or.bloom_threshold, 0.0, 10.0)?
+        contrast: bounded(v, "contrast", "environment", or.contrast, 0.5, 1.5)?
+        saturation: bounded(v, "saturation", "environment", or.saturation, 0.0, 2.0)?
+        warmth: bounded(v, "warmth", "environment", or.warmth, -1.0, 1.0)?
+        probe: unit(v, "probe", "environment")? ?? or.probe
+        contact: bounded(v, "contact", "environment", or.contact, 0.0, 2.0)?
+        reflections: bool_of(v, "reflections", "environment", true)?
+    }
 }
 pub fn air_json(a: Air) -> std.json.Value {
     let o = obj().put("zenith", hex(a.zenith)).put("horizon", hex(a.horizon)).put("ground", hex(a.ground)).put("ambient", exact(a.ambient)).put("exposure", exact(a.exposure))
     if a.fog != math.Vec2.ZERO { o = (move o).put("fog", list([exact(a.fog.x), exact(a.fog.y)])) }
     if a.look == .Filmic { o = (move o).put("look", text("filmic")) }
-    if a.bloom != 1.0 { o = (move o).put("bloom", exact(a.bloom)) }
+    for (key, value, default) in [("bloom", a.bloom, 1.0f32), ("bloom_threshold", a.bloom_threshold, 1.0),
+        ("contrast", a.contrast, 1.0), ("saturation", a.saturation, 1.0), ("warmth", a.warmth, 0.0),
+        ("probe", a.probe, 0.0), ("contact", a.contact, 1.0)] {
+        if value != default { o = (move o).put(key, exact(value)) }
+    }
     if !a.reflections { o = (move o).put("reflections", flag(false)) }
     (move o).done()
 }

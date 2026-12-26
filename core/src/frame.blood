@@ -344,12 +344,14 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     let overhead = math.Vec3.new(a * flat, high, b * flat)
     let (zenith, horizon) = (linear(s.air.zenith).scale(s.air.ambient), linear(s.air.horizon).scale(s.air.ambient))
     let t = (high / 0.7).min(1.0)
-    let out = Vec.with_capacity<f32>(168)
+    let fixed = s.sun.shadow_radius > 0.0
+    let span = if fixed { s.sun.shadow_radius } else { r }
+    let out = Vec.with_capacity<f32>(172)
     put_mat(mut out, lens.mul(math.Mat4.look_to_rh(c.eye, ahead, up)))
-    put_mat(mut out, light_view(sun, center, r))
+    put_mat(mut out, light_view(sun, if fixed { s.sun.shadow_center } else { center }, span))
     put_mat(mut out, light_view(overhead, center, r))
     put3(mut out, c.eye, i.to_f32())
-    put3(mut out, sun, r * 2.0 / SHADOW_SIZE)
+    put3(mut out, sun, span * 2.0 / SHADOW_SIZE)
     put3(mut out, linear(s.sun.color).scale(s.sun.intensity), if many { 0.0 } else { 1.0 })
     put3(mut out, overhead, if many { 1.0 } else { 0.0 })
     put3(mut out, horizon.lerp(zenith, t * t * (3.0 - 2.0 * t)), s.air.bloom)
@@ -368,6 +370,7 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
         put3(mut out, linear(l.color).scale(l.intensity), 0.0)
     }
     while out.len() < 168 { out.push(0.0) }
+    for x in [s.air.contrast, s.air.saturation, s.air.warmth, s.air.bloom_threshold] { out.push(x) }
     out
 }
 

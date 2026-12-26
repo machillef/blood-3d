@@ -19,6 +19,7 @@ struct Globals {
   ray_x: vec4f,      // w: in a pass with rays how many passes it stands for, in the others the same below zero
   ray_y: vec4f, ray_z: vec4f,
   lamps: array<vec4f, 16>,  // position and range, colour
+  grade: vec4f,      // contrast, saturation, warmth, bloom threshold
 }
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> parts: array<vec4f>;
@@ -507,7 +508,9 @@ fn dabs(p: Screen, wide: f32) -> vec3f {
 @fragment fn bright_fs(p: Screen) -> @location(0) vec4f {
   let c = finite(dabs(p, .5), 65504.) / g.fog.z * g.ground.w;
   let peak = max(c.r, max(c.g, c.b));
-  let over = max(peak - 1., 0.);
+  let knee = max(g.grade.w * .45, .001);
+  let extra = max(peak - g.grade.w, 0.);
+  let over = extra * smoothstep(0., knee, extra);
   return vec4f(c * min(over, 8.) / max(peak, 1e-4), 1.);
 }
 @fragment fn down_fs(p: Screen) -> @location(0) vec4f { return vec4f(dabs(p, 1.), 1.); }
@@ -521,8 +524,11 @@ fn dabs(p: Screen, wide: f32) -> vec3f {
     let edge = .5 / vec2f(textureDimensions(normal_map));
     light += textureSampleLevel(normal_map, smooth_repeat, clamp(p.at * vec2f(.5, -.5) + .5, edge, 1. - edge), 0.).rgb * g.sky_color.w * .14;
   }
+  light *= vec3f(1.) + vec3f(.22, .015, -.26) * g.grade.z;
   var c = vec3f(0);
   if (g.fog.w > 0.) { c = saturate(film(light)); } else { c = saturate(develop(light)); }
+  c += 3. * (g.grade.x - 1.) * c * (1. - c) * (c - .25);
+  c = saturate(mix(vec3f(dot(c, vec3f(.2126, .7152, .0722))), c, g.grade.y));
   let s = select(1.055 * pow(c, vec3f(1. / 2.4)) - .055, c * 12.92, c <= vec3f(.0031308));
   // A fixed grain hides the steps between eight-bit colours in soft gradients.
   let grain = fract(52.9829189 * fract(dot(floor(p.clip.xy), vec2f(.06711056, .00583715)))) - .5;
