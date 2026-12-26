@@ -63,6 +63,7 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
     let verts: Vec<u32> = []
     let index: Vec<u32> = []
     let slot: u32 = 1
+    let table = srgb_table()
     for i in 0..used.len() {
         u.starts.push(u.first.len())
         u.images.push(u.slots.len())
@@ -80,8 +81,11 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
                 if data == 0 && (m.normal_map == .Some(k) || m.rough_map == .Some(k) || m.shade_map == .Some(k)) { data = slot; slot += 1 }
             }
             let img = lib.models[i].images[k]
-            let (levels, pixels) = shrunk(img)
-            for (s, kind) in [(colors, 0u32), (data, 1)] { if s > 0 { Gpu.texture(s, kind, img.w, img.h, levels, pixels)? } }
+            for (s, kind) in [(colors, 0u32), (data, 1)] {
+                if s == 0 { continue }
+                let (levels, pixels) = shrunk(img, kind == 0, table)
+                Gpu.texture(s, kind, img.w, img.h, levels, pixels)?
+            }
             u.slots.push((colors, data))
             let least: u8 = 255
             if (for m in lib.models[i].materials { if m.rough_map == .Some(k) { break true } } else { false }) { for x in 0..img.pixels.len() / 4 { least = std.num.min(least, img.pixels[x * 4 + 1]) } }
@@ -92,16 +96,39 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
     u.key = key
 }
 
+/// Colour textures are stored in sRGB. Average their light, not their encoded bytes.
+/// A 12-bit linear index keeps the table small and the expensive powers out of the pixel loop.
+priv struct Transfers { light: Vec<u32>, code: Vec<u8> }
+
+priv fn srgb_table() -> Transfers {
+    let light = [(linear(i).z * 4095.0).round().to_u32() for i in 0u32..256]
+    let code: Vec<u8> = []
+    let at = 0u64
+    for n in 0u32..4096 {
+        while at < 255 && light[at] + light[at + 1] < n * 2 { at += 1 }
+        code.push(at.to_u8())
+    }
+    Transfers { light, code }
+}
+
 /// The image followed by its half-size versions down to a single pixel.
-priv fn shrunk(img: image.Image) -> (u32, Vec<u8>) {
+priv fn shrunk(img: image.Image, colour: bool, table: Transfers) -> (u32, Vec<u8>) {
     let out = img.pixels.clone()
     let (w, h, from, levels) = (img.w.to_u64(), img.h.to_u64(), 0u64, 1u32)
     while w > 1 || h > 1 {
         let (nw, nh) = (std.num.max(w / 2, 1), std.num.max(h / 2, 1))
         for y in 0..nh { for x in 0..nw { for c in 0u64..4 {
             let (x1, y1) = (std.num.min(x * 2 + 1, w - 1), std.num.min(y * 2 + 1, h - 1))
-            let sum = out[from + (y * 2 * w + x * 2) * 4 + c].to_u32() + out[from + (y * 2 * w + x1) * 4 + c].to_u32() + out[from + (y1 * w + x * 2) * 4 + c].to_u32() + out[from + (y1 * w + x1) * 4 + c].to_u32()
-            out.push(((sum + 2) / 4).to_u8())
+            let a = out[from + (y * 2 * w + x * 2) * 4 + c]
+            let b = out[from + (y * 2 * w + x1) * 4 + c]
+            let d = out[from + (y1 * w + x * 2) * 4 + c]
+            let e = out[from + (y1 * w + x1) * 4 + c]
+            if colour && c < 3 {
+                let total = table.light[a.to_u64()] + table.light[b.to_u64()] + table.light[d.to_u64()] + table.light[e.to_u64()]
+                out.push(table.code[((total + 2) / 4).to_u64()])
+            } else {
+                out.push(((a.to_u32() + b.to_u32() + d.to_u32() + e.to_u32() + 2) / 4).to_u8())
+            }
         } } }
         from += w * h * 4
         w = nw
@@ -109,6 +136,16 @@ priv fn shrunk(img: image.Image) -> (u32, Vec<u8>) {
         levels += 1
     }
     (levels, out)
+}
+
+test "colour mips average linear light while data and alpha stay linear" {
+    let img = image.Image { w: 2, h: 1, pixels: [0, 0, 0, 0, 255, 255, 255, 255] }
+    let table = srgb_table()
+    let (levels, colour) = shrunk(img, true, table)
+    let (_, data) = shrunk(img, false, table)
+    assert levels == 2 && colour[8] == 188 && colour[11] == 128
+    assert data[8] == 128 && data[11] == 128
+    for n in 0u64..256 { assert table.code[table.light[n].to_u64()] == n.to_u8() }
 }
 
 fn put3(mut out: Vec<f32>, v: math.Vec3, w: f32) { out.push(v.x); out.push(v.y); out.push(v.z); out.push(w) }
