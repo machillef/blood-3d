@@ -270,7 +270,7 @@ priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
             }
             if w.pierce { s.fx.ripple(from, 0xf0c7ff, 0.86, 0.23) }
             if t.kind == STORM { g.strike(mut s, p, from, e.id, w) } else {
-                g.shots.push(Shot { kind: t.kind, pad: p, target: e.id, from, to, time, arc, at: from, p: w })
+                g.shots.push(Shot { kind: t.kind, pad: p, target: e.id, from, to, ground: if t.kind == PYRO { to } else { e.at }, time, arc, at: from, p: w })
                 let tone = (s.scene.tick % 13).to_f32() * 0.009 - 0.054
                 s.sample(b3d.Sample { id: SHOTS[t.kind.to_u64()].clone(), gain: 0.79, pan: pan(from.x), rate: 1.063 - t.level.to_f32()*0.046 + tone })
             }
@@ -287,8 +287,10 @@ priv fn Courtyard.strike(mut g: Courtyard, mut s: b3d.Stage, p: u64, from: math.
     let damage = w.damage
     loop {
         let at = start
+        let ground = start
         for i in 0..g.enemies.len() { if g.enemies[i].id == target {
             at = g.enemies[i].centre()
+            ground = g.enemies[i].at
             g.wound(mut s, i, damage, p, STORM)
         } }
         let source = if hit.len() == 0 { 0u32 } else { hit[hit.len()-1] }
@@ -300,7 +302,7 @@ priv fn Courtyard.strike(mut g: Courtyard, mut s: b3d.Stage, p: u64, from: math.
         damage = damage * 0.82
         let (next, near): (Option<u32>, f32) = (.None, 3.0)
         for e in g.enemies {
-            let d = flat_gap(e.at, at)
+            let d = flat_gap(e.at, ground)
             if e.hp > 0.0 && d < near && !hit.contains(e.id) { next = .Some(e.id); near = d }
         }
         let .Some(id) = next else { break }
@@ -315,7 +317,7 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
     for i in 0..g.shots.len() {
         let q = g.shots[i]
         let previous = q.at
-        if q.kind != PYRO { for e in g.enemies { if e.id == q.target && e.hp > 0.0 { q.to = e.centre() } } }
+        if q.kind != PYRO { for e in g.enemies { if e.id == q.target && e.hp > 0.0 { q.to = e.centre(); q.ground = e.at } } }
         q.t += DT / q.time
         let u = q.t.min(1.0)
         q.at = q.from.add(q.to.sub(q.from).scale(u)).add(up(q.arc * 4.0 * u * (1.0 - u)))
@@ -341,12 +343,12 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
                 for j in 0..9u64 {
                     let (x, z) = std.f32.sin_cos(j.to_f32()*0.698)
                     let ray = math.Vec3.new(x, 0.0, z).scale(q.p.splash)
-                    let foot = math.Vec3.new(q.at.x, 0.16, q.at.z)
+                    let foot = math.Vec3.new(q.ground.x, 0.16, q.ground.z)
                     s.fx.drift(foot.add(ray.scale(0.44)), ray.scale(1.5).add(up(0.58)), 0x81ebff, 0.088, 0.47, 2.64)
                 }
             }
         }
-        if q.p.splash > 0.0 { s.fx.ripple(math.Vec3.new(q.at.x, 0.148, q.at.z), color, q.p.splash, if q.kind == FROST { 0.53 } else { 0.34 }) }
+        if q.p.splash > 0.0 { s.fx.ripple(math.Vec3.new(q.ground.x, 0.148, q.ground.z), color, q.p.splash, if q.kind == FROST { 0.53 } else { 0.34 }) }
         if q.kind == PYRO {
             g.flare(q.at, color, 1.0)
             s.sample(b3d.Sample { id: "blast", gain: 0.83, pan: pan(q.at.x), rate: 1.11 - q.p.splash*0.076 })
@@ -356,7 +358,7 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
         }
         for k in 0..g.enemies.len() {
             let e = g.enemies[k]
-            let d = flat_gap(e.at, q.to)
+            let d = flat_gap(e.at, q.ground)
             let main = e.id == q.target
             if e.hp <= 0.0 || !main && (q.p.splash <= 0.0 || d > q.p.splash) || q.kind == PYRO && (d > q.p.splash || e.airborne()) { continue }
             let part: f32 = if q.kind == PYRO { 1.0 - 0.35 * d / q.p.splash } else if main { 1.0 } else { 0.55 }
@@ -451,7 +453,16 @@ priv fn Courtyard.wound(mut g: Courtyard, mut s: b3d.Stage, k: u64, damage: f32,
     s.fx.sparks(e.centre(), spark, if boss(e.breed) { 40 } else { 7 }, if boss(e.breed) { 8.0 } else { 3.2 })
     let pitch = (1.29 - b.size*0.28 + (e.id%7).to_f32()*0.027) * (if e.breed == SIEGE { 0.66 } else { 1.0 })
     s.sample(b3d.Sample { id: "pop", gain: if e.breed == HATCHLING { 0.52 } else { 0.86 }, rate: pitch, pan: pan(e.at.x) })
-    if e.breed == BROOD { for j in 0..3u64 { let kid = g.enemy(HATCHLING, (e.gone - 0.45 * j.to_f32()).max(0.0),e.road); g.births.push(kid) } }
+    if e.breed == BROOD {
+        let (x,z) = std.f32.sin_cos(e.yaw/DEGREES)
+        for j in 0..g.fixtures.cradles.len() {
+            let kid = g.enemy(HATCHLING, (e.gone - 0.45*j.to_f32()).max(0.0), e.road)
+            let a = g.fixtures.cradles[j]
+            kid.nest = .Some(e.at.add(math.Vec3.new(a.x*z+a.z*x,a.y,a.z*z-a.x*x).scale(b.size)))
+            kid.emergence = 1.0
+            g.births.push(kid)
+        }
+    }
     if boss(e.breed) {
         g.crown = true
         g.shake = 0.87

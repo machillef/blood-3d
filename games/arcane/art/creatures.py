@@ -247,6 +247,153 @@ def skitter(path):
     rig.export(path)
 
 
+def brood(path, young=False):
+    """A violet brood beetle and the amber-striped runners carried between its wings."""
+    # One stance is half a clip. Distances are model space before the game scales each breed.
+    rig = Rig(
+        "#ffae27",
+        10 if young else 18,
+        0.023 if young else 0.039,
+        0.094 if young else 0.064,
+        3.3,
+        core=None if young else "#b3280a",
+    )
+    hide, chitin, light = rig.flesh, rig.armour, rig.fire
+    shell(hide, (0, 0.095, 0.381), (0.321 if young else 0.422, 0.51, 0.247), COAL, 9)
+    shell(chitin, (0, -0.367, 0.424), (0.285, 0.233, 0.206), "#795078")
+    for s in (-1, 1):
+        # A short, hooked pincer and paired feelers swept back along the casque.
+        hide.curved(
+            [
+                (s * 0.165, -0.449, 0.434),
+                (s * 0.249, -0.583, 0.318),
+                (s * 0.248, -0.716, 0.307),
+                (s * 0.137, -0.835, 0.418),
+                (s * 0.071, -0.838, 0.498),
+            ],
+            [0.098, 0.079, 0.063, 0.038, 0.004],
+            BONE,
+            6,
+            2,
+        )
+        chitin.sweep(
+            [
+                (s * 0.107, -0.533, 0.498),
+                (s * 0.235, -0.511, 0.591),
+                (s * 0.338, -0.371, 0.631),
+                (s * 0.371, -0.195, 0.815),
+            ],
+            [0.044, 0.085, 0.063, 0.003],
+            GOLD,
+            5,
+        )
+        # The smaller lenses sit back from the pale forward pair.
+        for k in range(2):
+            x, y, z = s * (0.118 + 0.105 * k), -0.576 + 0.047 * k, 0.442 + 0.043 * k
+            shell(hide, (x, y, z), (0.104 - 0.03 * k, 0.063, 0.086 - 0.019 * k), COAL, 6)
+            shell(light, (x, y - 0.043, z), (0.073 - 0.032 * k, 0.04, 0.051 - 0.021 * k), IVORY, 6)
+    chitin.blade(
+        (0, -0.679, 0.322),
+        (-0.094, -0.555, 0.536),
+        (0, -0.336, 0.693),
+        (0.094, -0.555, 0.536),
+        (0, -0.601, 0.571),
+        HONEY,
+        (0, 0.116, -0.158),
+    )
+    if young:
+        # The glowing segments repeat the colour of the parent's three eggs.
+        for k in range(3):
+            y = 0.012 + 0.192 * k
+            shell(chitin, (0, y, 0.56 - 0.03 * k), (0.332 - 0.035 * k, 0.212, 0.202), "#ae5432", 7)
+            light.sweep(
+                [
+                    (-0.271 + 0.029 * k, y, 0.548),
+                    (0, y - 0.092, 0.762 - 0.029 * k),
+                    (0.271 - 0.029 * k, y, 0.548),
+                ],
+                [0.026, 0.071, 0.037],
+                IVORY,
+                5,
+            )
+    else:
+        # A copper head shield splits into two long prongs.
+        for s in (-1, 1):
+            chitin.blade(
+                (s * 0.022, -0.602, 0.456),
+                (s * 0.017, -0.473, 0.64),
+                (s * 0.234, -0.174, 0.803),
+                (s * 0.294, -0.328, 0.488),
+                (s * 0.15, -0.43, 0.663),
+                GOLD,
+                (0, 0, -0.227),
+            )
+        shell(hide, (0, 0.158, 0.568), (0.4, 0.464, 0.248), "#7b364e", 10)
+        for j in range(2):
+            y = 0.178 + 0.287 * j
+            chitin.sweep(
+                [(-0.434, y, 0.508), (0, y + 0.16, 0.743), (0.434, y, 0.508)],
+                [0.071, 0.093, 0.071],
+                "#47304b",
+            )
+    weather(hide, chitin)
+    rig.bind("Thorax", (0, 0, 0.424), rig.body)
+    if young:
+        hide.sweep(
+            [(0, 0.358, 0.421), (0, 0.68, 0.413), (0, 0.891, 0.681)], [0.154, 0.08, 0.008], "#6e2746", 6
+        )
+        rig.hinge("Tail", "Thorax", (0, 0.354, 0.403), (0, 0, 1), lambda t: 0.39 * sin(t * tau))
+    else:
+        # Each pivot marks the centre of a golden sac for the game's release arc.
+        for i, (x, y, z) in enumerate(((0, -0.141, 0.794), (-0.175, 0.19, 0.844), (0.175, 0.19, 0.844))):
+            chitin.lathe(x, y, [(0.111, z - 0.155), (0.187, z - 0.086), (0.179, z - 0.034)], HONEY, 8)
+            shell(light, (x, y, z), (0.156, 0.183, 0.209), IVORY)
+            rig.hinge(f"Cradle {i}", "Thorax", (x, y, z), (0, 1, 0), lambda t: 0)
+        for s in (-1, 1):
+            # Three overlapping fans catch a narrow highlight at each wing edge.
+            for k in range(3):
+                y = k * 0.214 - 0.285
+                x = s * (0.525 - 0.039 * k)
+                base = (s * 0.235, y - 0.139, 0.448)
+                rim = (s * 0.421, y - 0.053, 0.747)
+                tip = (x, y + 0.347, 0.931 - 0.042 * k)
+                chitin.blade(
+                    base,
+                    rim,
+                    tip,
+                    (x, y + 0.205, 0.346),
+                    (x, y + 0.088, 0.66),
+                    ["#ab5c93", "#7d4483", "#573559"][k],
+                    (-s * 0.227, 0, -0.12),
+                )
+                chitin.sweep([base, rim, tip], [0.058, 0.037, 0.007], GOLD, 5)
+                light.beam((x, y + 0.024, 0.637), (x, y + 0.163, 0.774), 0.035, IVORY, 0.008, 4)
+            rig.hinge(
+                "Right" if s > 0 else "Left",
+                "Thorax",
+                (s * 0.279, -0.164, 0.431),
+                (0, 1, 0),
+                lambda t, sign=s: sign * (0.095 + 0.087 * sin(2 * t * tau)),
+            )
+    for s in (-1, 1):
+        for k in range(3):
+            y = (k - 1) * 0.268
+            breadth = 0.397 if young else 0.548
+            rig.leg(
+                str((s, k)),
+                (s * 0.224, y, 0.414),
+                (s * breadth, y * 1.41, 0.551),
+                (s * (breadth + 0.065), y * 1.646, 0.058),
+                0.5 * (k + (s > 0)),
+                0.708 if young else 0.381,
+                0.176,
+                0.079 if young else 0.096,
+                COAL,
+                "#b76933" if young else "#955583",
+            )
+    rig.export(path)
+
+
 def hound(path):
     """A low silhouette, a red hackle and a whip tail distinguish the runners."""
     rig = Rig("#ff6021", 12, 0.057, 0.075)

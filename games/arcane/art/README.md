@@ -70,8 +70,11 @@ result = {"built": True}
 - `salvo.py` makes the `needle`, `icicle` and `cinder` projectiles. A warped
   spherical Voronoi field lets the magma show through the coals without a
   seam at the back. Both the meteors and the bombards use this shell.
-- `creatures.py` skins the scarab, hound, siege beast, bloodwing and Hollow
-  King. The rest pose faces Blender -Y. Bind the torso first. The two-bone
+- `creatures.py` skins the scarab, brood carrier and hatchling, hound,
+  siege beast, bloodwing and Hollow King. Keep the three `Cradle` joints
+  on the carrier. Their local positions supply the launch points for the
+  young. The wings pivot on `Left` and `Right` when the shell splits.
+  The rest pose faces Blender -Y. Bind the torso first. The two-bone
   solver follows the rolling hip and a third joint plants the toes. For
   a constant-speed gait set the stride to half the distance travelled in
   one clip, in model space. Check all phases after moving a knee. The

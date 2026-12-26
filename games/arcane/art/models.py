@@ -3,7 +3,7 @@
 from pathlib import Path
 
 from courts import courtyard
-from creatures import bastion, hound, skitter, wing
+from creatures import bastion, brood, hound, skitter, wing
 from forge import forge
 from grove import garden
 from harbor import harbor
@@ -31,6 +31,8 @@ CREATURES = {
     "admiral": admiral,
     "wyrm": wyrm,
     "slime": skitter,
+    "brood": brood,
+    "hatchling": lambda path: brood(path, young=True),
     "goblin": hound,
     "bat": wing,
     "golem": bastion,

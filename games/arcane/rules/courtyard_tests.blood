@@ -320,7 +320,7 @@ test "Storm cracks the Admiral's shield before it absorbs the hit" {
         g.fighting = true
         let (at, yaw) = g.along(4.0, 0.0, 0)
         g.enemies.push(Enemy { id: 1, breed: ADMIRAL, gone: 4.0, at, yaw, hp: 749.0, full: 1000.0 })
-        g.shots.push(Shot { kind: ARCANE, pad: 0, target: 1, from: at, to: at, at, time: DT, arc: 0.0, p: power(ARCANE, 3) })
+        g.shots.push(Shot { kind: ARCANE, pad: 0, target: 1, from: at, to: at, ground: at, at, time: DT, arc: 0.0, p: power(ARCANE, 3) })
         s.tick<Courtyard>(mut g, b3d.Input {})
         assert g.enemies[0].ward > 0.0 && g.enemies[0].hp == 749.0 - (64.0-13.0)*0.25
         g.sites[0] = at
@@ -347,7 +347,7 @@ test "Frost brings the Wyrm into Pyro range while the brood flanks the other sid
         s.tick<Courtyard>(mut g, b3d.Input {})
         assert g.shots.len() == 0 && g.enemies[0].airborne() && g.enemies.len() == 3
         assert g.enemies[1].road == 0 && g.enemies[2].breed == WING
-        g.shots.push(Shot { kind: FROST, pad: 1, target: 1, from: at, to: at, at, time: DT, arc: 0.0, p: power(FROST, 1) })
+        g.shots.push(Shot { kind: FROST, pad: 1, target: 1, from: at, to: at, ground: at, at, time: DT, arc: 0.0, p: power(FROST, 1) })
         for _ in 0..2u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
         assert !g.enemies[0].airborne() && g.shots.len() == 1 && g.shots[0].target == 1
         for _ in 0..115u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
@@ -385,5 +385,66 @@ test "a rank three surge accelerates reload once per wave and cannot be sold or 
         g.gold = SURGE_COST - 1
         press(mut s, mut g, 'b')
         assert g.towers[0].surge == 0 && g.gold < SURGE_COST
+    }
+}
+
+test "a brood carrier releases three young from the saddle onto its own road" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        g.chapter = 2
+        g.enter(mut s, .Play)
+        g.wave = 4
+        g.fighting = true
+        g.next_id = 6
+        let (at,yaw) = g.along(5.0,0.0,1)
+        g.enemies.push(Enemy { id: 6, breed: BROOD, gone: 5.0, road: 1, at, yaw, hp: 2.0, full: 100.0 })
+        g.show(mut s)
+        let carrier = g.copies[BREEDS[BROOD.to_u64()].body][0]
+        let eggs = s.sockets(carrier, "Cradle")
+        assert eggs.len() == 3
+        g.shots.push(Shot { kind: ARCANE, pad: 0, target: 6, from: at, to: at, ground: at, at, time: DT, arc: 0.0, p: power(ARCANE, 1) })
+        s.tick<Courtyard>(mut g, b3d.Input {})
+        assert g.enemies.len() == 3 && g.fallen.len() == 1 && g.kills == 1
+        assert s.scene.nodes[g.fixtures.portal].paint.strength < 1.1
+        for j in 0..3u64 {
+            let e = g.enemies[j]
+            let (origin,size) = e.body()
+            assert e.breed == HATCHLING && e.road == 1 && size < 0.5
+            assert origin.sub(eggs[j].translation).length() < 0.06
+        }
+        // The next live carrier can reuse the same node as the spent shell.
+        g.enemies.push(Enemy { id: 10, breed: BROOD, gone: 2.0, road: 1, hp: 100.0, full: 100.0 })
+        for _ in 0..21 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        assert s.scene.nodes[carrier].bone_offsets.len() == 0
+        for i in 0..3u64 {
+            let e = g.enemies[i]
+            let (foot,size) = e.body()
+            assert e.gone > 4.8 && foot == e.at && size == 1.0
+        }
+        assert g.kills == 1 && s.scene.nodes[g.fixtures.portal].paint.strength < 1.1
+    }
+}
+
+test "a hatchling's release arc leaves frost splash and storm targeting on the road" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g,'n')
+        g.fighting = true
+        g.wave = 4
+        let (from,_) = g.along(3.91,0.0,0)
+        let (at,_) = g.along(5.0,0.0,0)
+        g.enemies = [
+            Enemy { id: 1, breed: HATCHLING, gone: 5.0, hp: 120.0, full: 120.0, emergence: 1.0, nest: .Some(from.add(up(1.0))) },
+            Enemy { id: 2, breed: SIEGE, gone: 5.71, hp: 110.0, full: 110.0 },
+            Enemy { id: 3, breed: SIEGE, gone: 3.91, hp: 110.0, full: 110.0 }
+        ]
+        g.sites[0] = at
+        g.towers[0] = Tower { kind: STORM, level: 1, priority: 1 }
+        g.shots.push(Shot { kind: FROST, pad: 1, target: 1, from: at, to: at, ground: at, at, time: DT, arc: 0.0, p: power(FROST,1) })
+        s.tick<Courtyard>(mut g,b3d.Input {})
+        assert g.enemies[0].chill > 0.0 && g.enemies[1].chill > 0.0
+        assert g.beams[0].target == 1 && g.beams[1].target == 2
     }
 }

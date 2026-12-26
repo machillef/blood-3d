@@ -39,8 +39,9 @@ fn Tower.surging(t: Tower) -> bool { t.surge > 0 && t.surge <= SURGE_TICKS }
     slow: f32 = 0.0
     chill: f32 = 0.0
     flash: f32 = 0.0
-    /// Travel out of the well. Hatchlings born on the road skip it.
+    /// Travel out of the well, or from one of the brood carrier's cradles.
     emergence: f32 = 0.0
+    nest: Option<math.Vec3> = .None
     age: f32 = 0.0
     /// Last quarter of health crossed by a boss.
     rage: u8 = 0
@@ -48,7 +49,11 @@ fn Tower.surging(t: Tower) -> bool { t.surge > 0 && t.surge <= SURGE_TICKS }
     lift: f32 = 0.0
     lane: f32 = 0.0
 }
-@derive(Copy) struct Shot { kind: u8, pad: u64, target: u32, from: math.Vec3, to: math.Vec3, t: f32 = 0.0, time: f32, arc: f32, at: math.Vec3, p: Power }
+@derive(Copy) struct Shot {
+    kind: u8, pad: u64, target: u32, from: math.Vec3, to: math.Vec3
+    /// Area damage stays on the road even when the target leaps.
+    ground: math.Vec3, t: f32 = 0.0, time: f32, arc: f32, at: math.Vec3, p: Power
+}
 @derive(Copy) struct Beam {
     from: math.Vec3, to: math.Vec3, life: f32, seed: f32
     // Keep both contacts attached as the chain moves. A dead target leaves its last position behind.
@@ -64,6 +69,7 @@ struct Pop { at: math.Vec3, text: str, color: u32, life: f32, gold: i32 = 0 }
 @derive(Copy) struct Fixtures {
     portal: u64, portal_light: u64, spell_light: u64, sanctum_light: u64
     dawn: u64, rim: u64, rain: u64
+    cradles: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
     /// One light per site and six shared by the boss and shots.
     flares: [u64; 14] = [0; 14]
 }
@@ -141,6 +147,9 @@ pub impl b3d.Game for Courtyard {
             portal: s.node("portal")?, portal_light: s.lamp("portal-light")?
             dawn: s.lamp("dawn")?, rim: s.lamp("rim")?, rain: s.node("squall")?
         }
+        let joints = s.sockets(s.node("brood")?, "Cradle")
+        if joints.len() != fixtures.cradles.len() { fail b3d.bad("The brood carrier needs three Cradle joints.") }
+        for j in 0..joints.len() { fixtures.cradles[j] = joints[j].translation }
         for k in 0..fixtures.flares.len() {
             let id = "flare-$k"
             fixtures.flares[k] = s.scene.lamp(id) ?? s.scene.lamps.len()
@@ -238,6 +247,9 @@ fn Courtyard.along(g: Courtyard, gone: f32, lane: f32, branch: u64) -> (math.Vec
 /// paths and strikes follow the animated body, range always uses the road.
 fn Enemy.body(e: Enemy) -> (math.Vec3, f32) {
     let u = e.emergence
+    if u > 0.0 && e.nest is .Some(origin) {
+        return (e.at.lerp(origin,u).add(up(2.46*u*(1.0-u))), 1.0-0.68*u*u)
+    }
     let lift = e.lift + (1.31 - e.lift)*u*(1.76-0.76*u)
     (e.at.add(up(lift)), 1.0 - 0.86*u*u)
 }

@@ -216,24 +216,24 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         let b = BREEDS[e.breed.to_u64()]
         let (at, scale) = e.body()
         let born = scale*b.size
-        pulse = pulse.max(e.emergence)
+        if e.nest.is_none() { pulse = pulse.max(e.emergence) }
         let size = math.Vec3.new(1.0+e.flash*0.052, 1.0-e.flash*0.064, 1.0+e.flash*0.052).scale(born)
         let ease = e.flash * e.flash
         let n = g.put(mut s, b.body, at.add(up(0.049)), math.Vec3.new(-ease*6.7 + 21.0*e.emergence, e.yaw, -ease*e.lane*11.0), size)
         // The stride follows distance travelled. A chilled creature shortens its pace.
-        s.scene.nodes[n].clip_time = .Some(if b.body == 0 { e.age * b.speed / (2.0 * b.size) } else { e.age })
+        s.scene.nodes[n].clip_time = .Some(e.age)
+        if e.breed == BROOD { s.scene.nodes[n].bone_offsets = [] }
         let hit = e.flash*e.flash*e.flash
         let cold = if e.chill > 0.0 { e.chill.min(1.0) } else { 0.0 }
         let look = b3d.Paint {
             silhouette: .Some(if cold > 0.0 { 0x8ed4ee } else { 0xff7c43 })
             rim: .Some(if e.breed == WING { 0xff9267 } else { 0xfad5b2 })
-            rim_strength: if e.breed == WING || b.body == 0 { 0.28 } else { 0.16 }
+            rim_strength: if e.breed == WING || e.breed == SCARAB { 0.28 } else { 0.16 }
         }
         if e.emergence > 0.0 {
-            look.rim = .Some(0xe580ff)
+            look.rim = .Some(if e.nest.is_some() { 0xffa22c } else { 0xe580ff })
             look.rim_strength += 2.8 * e.emergence
         }
-        if e.breed == BROOD { look.tint = .Some(0xffbb88) }
         if cold > 0.0 { look.tint = .Some(if boss(e.breed) { 0xd3e7ff } else { 0x77d4ff }) }
         if hit > 0.12 || cold > 0.0 {
             look.rim = .Some(if hit > 0.12 { 0xffc477 } else { 0x48baff })
@@ -293,7 +293,15 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         let (body, scale) = e.body()
         let at = body.lerp(e.at, sink).add(up(0.052 + b.tall*(0.10*u-0.46*sink)))
         let n = g.put(mut s, b.body, at, tilt, math.Vec3.splat((1.0 - 0.81*sink)*b.size*scale))
-        s.scene.nodes[n].clip_time = .Some(if b.body == 0 { e.age*b.speed/(2.0*b.size) } else { e.age })
+        s.scene.nodes[n].clip_time = .Some(e.age)
+        if e.breed == BROOD {
+            let open = b3d.Ease.Out.sample((u*2.8).min(1.0)) * 61.0
+            let offsets = [b3d.BoneOffset { bone: "Right", rotation: up(open) }, b3d.BoneOffset { bone: "Left", rotation: up(-open) }].to_vec()
+            for i in 0..rig.cradles.len() {
+                offsets.push(b3d.BoneOffset { bone: "Cradle $i", position: math.Vec3.new(0.0,0.0,-0.42) })
+            }
+            s.scene.nodes[n].bone_offsets = move offsets
+        }
         s.scene.nodes[n].paint = b3d.Paint { tint: .Some(0x967272), rim: .Some(0xff833a), rim_strength: 1.17 * (1.0-u), strength: 1.0-u }
     }
 
