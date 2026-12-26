@@ -299,7 +299,7 @@ const calls = {
     if (kind === 5) { gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex()); return; }
     gl.bindTexture(gl.TEXTURE_2D, fbos[kind]?.tex ?? texs.get(0));
   },
-  page_text(sp, sn, tp, tn) { const el = $(str(sp, sn)); if (el) el.textContent = str(tp, tn); },
+  page_text(sp, sn, tp, tn) { const el = $(str(sp, sn)); if (el) { const value = str(tp, tn); if (el.textContent !== value) el.textContent = value; } },
   page_show(sp, sn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle("hidden", !on); },
   page_flag(sp, sn, cp, cn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle(str(cp, cn), !!on); },
   page_items(sp, sn, tp, tn) {
@@ -324,6 +324,13 @@ const calls = {
       cost.textContent = price;
       tip.textContent = note;
       if (!+key) { item.style.color = last; return; }
+      if (+key >= 33 && +key <= 126) {
+        item.dataset.shortcut = String.fromCharCode(+key).toUpperCase();
+        item.setAttribute("aria-keyshortcuts", item.dataset.shortcut);
+      } else {
+        delete item.dataset.shortcut;
+        item.removeAttribute("aria-keyshortcuts");
+      }
       item.disabled = last !== "1";
       item.dataset.key = key;
       item.setAttribute("aria-label", [label, price, note].filter(Boolean).join(", "));
@@ -332,7 +339,7 @@ const calls = {
   },
   page_place(sp, sn, cp, cn, part) {
     const el = $(str(sp, sn));
-    if (cn) el.className = str(cp, cn);
+    if (cn && el.className !== str(cp, cn)) el.className = str(cp, cn);
     el.style.width = part > 0 ? `${part * 100}%` : cn ? "" : "0";
   },
   page_cursor(pointer) { canvas.style.cursor = pointer ? "pointer" : "default"; },
