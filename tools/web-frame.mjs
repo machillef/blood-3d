@@ -218,16 +218,18 @@ async function profile({ count, passes, live }) {
   fence();
   const bytes = window.finishTracking();
   let draws = 0, triangles = 0;
-  for (const method of ["drawArrays","drawArraysInstanced","drawElements"]) {
+  const drawing = ["drawArrays", "drawArraysInstanced", "drawElements", "drawElementsInstanced"];
+  for (const method of drawing) {
     const orig = gl[method];
     gl[method] = function(...args) {
       ++draws;
-      triangles += (method === "drawElements" ? args[1] : args[2]) * (args[3] && method === "drawArraysInstanced" ? args[3] : 1) / 3;
+      const vertices = method.startsWith("drawElements") ? args[1] : args[2];
+      triangles += vertices * (method.endsWith("Instanced") ? args.at(-1) : 1) / 3;
       return orig.apply(this, args);
     };
   }
   b.advance(0,true);
-  for (const method of ["drawArrays","drawArraysInstanced","drawElements"]) delete gl[method];
+  for (const method of drawing) delete gl[method];
   fence();
   await next();
   const cpu = [], wall = [], gpu = [], queries = [], raf = [];

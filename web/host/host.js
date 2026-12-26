@@ -311,9 +311,10 @@ const calls = {
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
     gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, u32v(ip, in_), gl.STATIC_DRAW);
   },
-  gl_draw_elements(count, firstIndex, baseVertex) {
+  gl_draw_elements(count, firstIndex, baseVertex, instances = 1) {
     gl.bindVertexArray(getVao(baseVertex));
-    gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, firstIndex * 4);
+    if (instances === 1) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, firstIndex * 4);
+    else gl.drawElementsInstanced(gl.TRIANGLES, count, gl.UNSIGNED_INT, firstIndex * 4, instances);
   },
   gl_motes(dp, dn, count) {
     if (!motesVao) {

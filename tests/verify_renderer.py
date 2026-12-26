@@ -39,6 +39,18 @@ class Renderer(unittest.TestCase):
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
 
+    def test_repeated_meshes_keep_their_paint_and_winding_across_draws(self):
+        # Cross the instance limit twice and reverse just one of the boxes.
+        for k in range(20):
+            self.nodes.append(dict(id=f"block{k}", shape=dict(kind="box", size=[0.75, 1, 1]),
+                                   scale=[-1 if k == 17 else 1, 1, 1], position=[k - 9.5, 0, 0],
+                                   material=dict(color=("#ff0000", "#00ff00", "#0000ff")[k % 3])))
+        row = self.picture("800x480", "0,218,800,4", view="albedo", quality="low", sun=dict(intensity=0),
+                           camera=dict(eye=[0, 0, 9], target=[0, 0, 0], ortho=6, fov=45))[2]
+        for k in range(20):
+            for channel, level in enumerate(row[k * 40 + 20][:3]):
+                self.assertLess(abs(level - (255 if channel == k % 3 else 0)), 3, (k, channel))
+
     def test_gloss_resolves_the_size_of_a_lamp(self):
         plate, scene = reflector()
         self.nodes.append(plate)
