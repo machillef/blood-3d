@@ -18,7 +18,6 @@ from materials import (
     clear_scene,
     export_glb,
     fbm,
-    make_image,
     mat_bronze,
     mat_simple_gloss,
     mix,
@@ -190,8 +189,63 @@ class Site:
         return np.maximum(0.22, 1.0 - 1.52 * blocked)
 
 
+def quartzite():
+    """A bank of hand-cut flags. The top four rows meet the grass along +V."""
+    n = 512
+    y, x = np.mgrid[:n, :n] + 0.5
+    u, v = (x % 128 - 5) / 118, (y % 64 - 5) / 54
+    tile = (y // 64) * 4 + x // 128
+    vein = fbm(236, (9, 20), 31, 74, 190, n=n)
+    grit = fbm(713, 68, 154, 301, n=n)
+    ruin = fbm(53, 18, 53, 181, n=n)
+    joint = np.minimum(np.minimum(u, 1 - u) * 1.7, np.minimum(v, 1 - v))
+    # A few stones have a deep, meandering cleft starting at one joint.
+    line = (
+        0.5
+        + 0.24 * np.cos(tile * 9)
+        + np.sin(tile * 5.3) * (0.38 - 0.74 * v)
+        + 0.29 * (vein - 0.5)
+        + 0.073 * (grit - 0.5)
+    )
+    split = (1 - smoothstep(0.003, 0.018, np.abs(u - line))) * smoothstep(0.68, 0.93, v + 0.69 * np.cos(tile))
+    pits = smoothstep(0.64, 0.86, grit) * smoothstep(0.46, 0.69, ruin)
+    edge = 1 - smoothstep(0.014, 0.17, joint + 0.22 * (grit - 0.5))
+    moss = smoothstep(
+        0.69, 0.94, v + 0.18 * np.sin(tile * 4.7) + 0.92 * (ruin - 0.52) + 0.61 * (grit - 0.55)
+    ) * (y >= n / 2)
+    stain = smoothstep(0.42, 0.75, vein + 0.23 * (ruin - 0.4))
+    rock = mix(rgb("#d0c5b8"), rgb("#fffdf7"), 0.21 + 0.67 * stain)
+    rock *= (1.02 + 0.23 * (grit - 0.5) - 0.31 * edge - 0.59 * split - 0.31 * pits)[..., None]
+    colour = mix(rock, mix(rgb("#41492d"), rgb("#97aa54"), grit), moss)
+    relief = vein * 0.005 + grit * 0.002 - edge * 0.004 - pits * 0.003 - split * 0.008 + moss * 0.005
+    flags = pbr_surface(
+        "Ochre quartzite", colour, relief, 0.63 - 0.24 * stain + 0.21 * grit + 0.22 * moss, depth=0.72
+    )
+    flags.use_backface_culling = True
+    return flags
+
+
 def flagstones(site, stone, inlay, rng):
     """Broken staggered courses follow the local tangent of the actual route."""
+
+    tiles = random.Random(524)
+    uv = []
+
+    def pave(outline, z, colour, side):
+        first = len(stone.points)
+        stone.slab(outline, -0.055, z, colour, 0.023)
+        # Rotate the local patch along the course. Mirror its banks so all
+        # grass grows in from the soil and the clear stripe follows the route.
+        tile = tiles.randrange(16) + (16 if side else 0)
+        a = np.asarray(outline[1]) - outline[0]
+        coords = np.asarray(stone.points[first:])[:, :2] @ np.array([[a[0], -a[1]], [a[1], a[0]]])
+        coords = (coords - coords.min(axis=0)) / np.maximum(np.ptp(coords, axis=0), 0.0001)
+        coords[: len(outline)] = 0.5 + 1.05 * (coords[: len(outline)] - 0.5)
+        if side < 0:
+            coords[:, 1] = 1 - coords[:, 1]
+        if tiles.randrange(2):
+            coords[:, 0] = 1 - coords[:, 0]
+        uv.extend(((tile % 4 * 128 + 5, tile // 4 * 64 + 5) + coords * (118, 54)) / 512)
 
     def seam(row, d):
         return (row / 3 * 2 - 1) * site.half + 0.049 * sin(1.9 * d + row * 3) + 0.022 * cos(d * 4 + row)
@@ -220,24 +274,23 @@ def flagstones(site, stone, inlay, rng):
             height = rng.uniform(0.047, 0.079)
             # Worn tops sit above the darker, lichen-stained haunch.
             value = rng.uniform(0.84, 1.09)
-            stone.slab(poly, -0.055, height, tint(colour, value), 0.023)
-            if row != 1 and int(111 * d) % 3 == 0:
-                u = 0.041 if row == 0 else 0.954
-                for j in range(3):
-                    t = 0.191 + 0.194 * j
-                    moss = [at(t, u), at(t + 0.091, u - 0.039), at(t + 0.134, u), at(t + 0.057, u + 0.067)]
-                    stone.slab(
-                        moss, height - 0.004, height + 0.008, ("#516440", "#7d853f", "#796d4a")[j], 0.0
-                    )
-            if row == 1 and int(d * 10) % 7 == 0:
+            pave(poly, height, tint(colour, value), row - 1)
+            if row == 1 and int(d / 5.4) != int(end / 5.4) and end < site.length - 1:
                 for sign in (-1, 1):
                     arrow = [
-                        at(0.32, 0.5 + sign * 0.32),
-                        at(0.46, 0.5 + sign * 0.32),
-                        at(0.71, 0.5),
+                        at(0.27, 0.5 + sign * 0.34),
+                        at(0.39, 0.5 + sign * 0.39),
+                        at(0.8, 0.5),
                         at(0.55, 0.5),
                     ]
-                    inlay.slab(arrow, height, height + 0.008, BRASS, 0)
+                    inlay.slab(arrow, height, height + 0.018, "#edcf8b", 0.008)
+                inlay.slab(
+                    [at(0.23, 0.5), at(0.34, 0.64), at(0.46, 0.5), at(0.34, 0.36)],
+                    height,
+                    height + 0.016,
+                    "#fff3b5",
+                    0.006,
+                )
             d = end
     for side in (-1, 1):
         d = 0
@@ -252,8 +305,9 @@ def flagstones(site, stone, inlay, rng):
                     site.point(d + length - 0.04, offset + w),
                     site.point(d + 0.025, offset + w),
                 ]
-                stone.slab(poly, -0.064, rng.uniform(0.054, 0.114), rng.choice(SLATE), 0.02)
+                pave(poly, rng.uniform(0.054, 0.114), rng.choice(SLATE), side)
             d += length
+    stone.object(uvs=uv)
     for d in np.arange(0, site.length, 0.3):
         site.solid(*site.point(d, 0), 0.63, 1.75, 0.085)
 
@@ -563,7 +617,7 @@ def courtyard(path):
         site.solid(x, y, 1.6, 1.6, 0.22)
     for x in (-10.1, 10.2):
         site.solid(x, 0, 2.6, 2.55, 1.42)
-    road = Batch("Warrior's way", grain("Ochre quartzite", 73), 0.69)
+    road = Batch("Warrior's way", quartzite())
     stone = Batch("Old masonry", grain("Limestone", 43), 0.59)
     iron = Batch("Patinated brass", mat_bronze(), 1.25)
     light = Batch("Beacon fires", mat_simple_gloss("Lamp fire", "#ff6123", 0.77, 0, "#ff7c23", 2.45))
@@ -573,6 +627,6 @@ def courtyard(path):
     site.lights.append(((0.5, 7.1, 0.51), (0.17, 1.72, 2.22), 3.5))
     terrain(site)
     masonry(stone, site.lights)
-    for batch in (road, iron, light):
+    for batch in (iron, light):
         batch.object()
     export_glb(path)
