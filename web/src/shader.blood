@@ -528,7 +528,7 @@ uniform sampler2D u_scene;
 uniform sampler2D u_bloom;
 uniform vec4 u_params; // exposure, bloom strength, cinematic look, debug view
 uniform sampler2D u_look;
-uniform int u_linear;
+uniform int u_output; // 0 display, 1 linear supersamples, 2 filter in place
 out vec4 out_col;
 
 #include_grade
@@ -556,8 +556,31 @@ vec3 filmic(vec3 light) {
     return mix(slice(p.rg, i), slice(p.rg, i+1.0), p.b-i);
 }
 
+// Low has no display-sized intermediate. Estimate unresolved coverage
+// from the centre's deviation from its four neighbours. Blend under a
+// luminance shoulder, so a single HDR spark can't bleach the whole cross.
+vec3 coverage(vec3 centre) {
+    vec2 px = 1.0 / vec2(textureSize(u_scene,0));
+    vec3 a = texture(u_scene, v_uv - vec2(px.x,0)).rgb;
+    vec3 b = texture(u_scene, v_uv + vec2(px.x,0)).rgb;
+    vec3 c = texture(u_scene, v_uv - vec2(0,px.y)).rgb;
+    vec3 d = texture(u_scene, v_uv + vec2(0,px.y)).rgb;
+    vec3 luma = vec3(0.299,0.587,0.114) * u_params.x;
+    vec4 w = 1.0 / (0.18 + vec4(dot(a,luma),dot(b,luma),dot(c,luma),dot(d,luma)));
+    float mid = 1.0 / (0.18 + dot(centre,luma));
+    float lo = min(mid,min(min(w.x,w.y),min(w.z,w.w)));
+    float hi = max(mid,max(max(w.x,w.y),max(w.z,w.w)));
+    float span = hi - lo;
+    float sub = abs(dot(w,vec4(0.25)) - mid) / max(0.0001,span);
+    float mixin = 0.42 * smoothstep(0.11,0.25,span) * smoothstep(0.0,0.18,sub);
+    mid *= 1.0 - mixin;
+    w *= 0.25 * mixin;
+    return (centre*mid + a*w.x + b*w.y + c*w.z + d*w.w) / (mid+dot(w,vec4(1.0)));
+}
+
 void main() {
     vec3 source = texture(u_scene, v_uv).rgb;
+    if (u_output == 2) source = coverage(source);
     if (u_circle.z > 0.0) {
         vec4 blur = texture(u_defocus,v_uv);
         float amount = smoothstep(0.36,1.6,abs(disc(v_uv)));
@@ -572,7 +595,7 @@ void main() {
     if (u_params.y > 0.0) light += texture(u_bloom, v_uv).rgb * u_params.y * 0.40;
     light *= 1.0 + vec3(0.22, 0.015, -0.26) * u_grade.z;
     vec3 s = u_params.z > 0.5 ? filmic(light) : display(develop_neutral(light));
-    if (u_linear == 1) {
+    if (u_output == 1) {
         // The target encodes sRGB on write and decodes BEFORE filtering.
         // Convert the display LUT result back to linear light for it.
         out_col = vec4(mix(pow((s+0.055)/1.055,vec3(2.4)),s/12.92,lessThanEqual(s,vec3(0.04045))),1.0);
