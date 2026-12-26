@@ -288,6 +288,37 @@ test "instances seek a shared clip independently and can return to the scene clo
     assert a.hash != b.hash && b.joints[1].x_axis == b.joints[3].x_axis
 }
 
+test "rig export preserves the offsets on an animated joint and its parent" {
+    let lib = Library.new()
+    lib.models.push(read_glb(bending_strip())?)
+    let cast = Cast { models: [.Some(0)], troubles: [] }
+    let s = Scene { name: "rig", nodes: [
+        Node { id: "arm", shape: Shape.Model { file: "a.glb", clip: "Bend" }, bone_offsets: [
+            BoneOffset { bone: "low", rotation: math.Vec3.new(0.0,35.0,0.0) }
+            BoneOffset { bone: "high", position: math.Vec3.new(0.0,0.0,-0.25), rotation: math.Vec3.new(0.0,0.0,22.0) }
+        ] }
+    ] }
+    let copy = Library.new()
+    copy.models.push(read_glb(write_glb_ex(s,lib,cast,pose(s,lib,cast), ExportOptions { rig: true })?)?)
+    assert copy.models[0].clips.len() == 1
+    let exported = s.clone()
+    exported.nodes[0].bone_offsets.clear()
+    for tick in [0u64, 17, 30, 45] {
+        s.tick = tick
+        exported.tick = tick
+        let a = pose(s,lib,cast)
+        let b = pose(exported,copy,cast)
+        assert b.joints.len() == 2
+        for k in 0..2u64 {
+            let (left,right) = (a.joints[k],b.joints[k])
+            assert left.translation.distance(right.translation) < 0.00001
+            assert left.x_axis.distance(right.x_axis) < 0.00001
+            assert left.y_axis.distance(right.y_axis) < 0.00001
+            assert left.z_axis.distance(right.z_axis) < 0.00001
+        }
+    }
+}
+
 test "a local bone offset follows its clip and carries children on its own instance" {
     let lib = Library.new()
     lib.models.push(read_glb(bending_strip())?)

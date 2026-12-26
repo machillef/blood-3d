@@ -243,6 +243,15 @@ pub fn Model.pose_blend(m: Model, clip_a: Option<u64>, time_a: f32, clip_b: Opti
     m.placed(clip_a, time_a, clip_b, time_b, weight, [])
 }
 
+fn Bone.offset(b: Bone, offsets: [BoneOffset]) -> Option<math.Transform> {
+    for o in offsets {
+        if b.name == o.bone {
+            return .Some(math.Transform.from_scale_rotation_translation(math.Vec3.ONE, orientation(o.rotation), o.position))
+        }
+    }
+    .None
+}
+
 /// Apply local, instance-specific offsets between clip sampling and parenting.
 /// A sight attached to an animated arm follows the arm and takes its children
 /// with it. The source clips, bind matrices and other instances stay untouched.
@@ -262,12 +271,7 @@ fn Model.placed(m: Model, clip_a: Option<u64>, time_a: f32, clip_b: Option<u64>,
     let out: Vec<math.Transform> = []
     for i in 0..m.bones.len() {
         let own = m.bones[i].fixed ?? math.Transform.from_scale_rotation_translation(scales[i], turns[i], moves[i])
-        for o in offsets {
-            if m.bones[i].name == o.bone {
-                own = own.mul(math.Transform.from_scale_rotation_translation(math.Vec3.ONE, orientation(o.rotation), o.position))
-                break
-            }
-        }
+        if m.bones[i].offset(offsets) is .Some(delta) { own = own.mul(delta) }
         out.push(if m.bones[i].parent is .Some(p) { out[p].mul(own) } else { own })
     }
     out

@@ -321,7 +321,18 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
             meshes.push(obj().put("name", text(m.meshes[mesh_i].name)).put("primitives", list(prims)).done())
             mesh_ids.push(meshes.len() - 1)
         }
-        // Build glTF skins referencing the bone glTF node indices.
+        // Clips target the original TRS. A constant child composes the
+        // instance offset after sampling, even for a rotating parent or
+        // non-uniform scale. Meshes, skin joints and children follow it.
+        let offsets = [bone.offset(s.nodes[i].bone_offsets) for bone in m.bones]
+        let attached: Vec<u64> = []
+        let next = base_node + m.bones.len()
+        for b in 0..m.bones.len() {
+            if offsets[b].is_some() {
+                attached.push(next)
+                next += 1
+            } else { attached.push(base_node + b) }
+        }
         let skin_ids: Vec<u64> = []
         for sk in m.skins {
             let ibm = std.bytes.Bytes.new()
@@ -331,7 +342,7 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
                 }
             }
             let acc = w.numbers(ibm, sk.inverse.len(), 5126, "MAT4", .None)
-            skins.push(obj().put("joints", list([count(base_node + j) for j in sk.joints])).put("inverseBindMatrices", count(acc)).done())
+            skins.push(obj().put("joints", list([count(attached[j]) for j in sk.joints])).put("inverseBindMatrices", count(acc)).done())
             skin_ids.push(skins.len() - 1)
         }
         // Bone children lists
@@ -339,6 +350,7 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
         for b in 0..m.bones.len() {
             if m.bones[b].parent is .Some(p) { bone_kids[p].push(base_node + b) } else { children[i].push(base_node + b) }
         }
+        let adjusted: Vec<std.json.Value> = []
         for b in 0..m.bones.len() {
             let bone = m.bones[b]
             let o = obj().put("name", text(if bone.name != "" { bone.name.clone() } else { "${s.nodes[i].id}_bone_$b" }))
@@ -349,11 +361,17 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
                 if bone.turn != math.Quat.IDENTITY { o = (move o).put("rotation", quat_json(bone.turn)) }
                 if bone.scale != math.Vec3.ONE { o = (move o).put("scale", exact3(bone.scale)) }
             }
+            if offsets[b] is .Some(delta) {
+                extra_nodes.push((move o).put("children", list([count(attached[b])])).done())
+                o = obj().put("matrix", matrix_json(delta))
+            }
             if bone.mesh is .Some(k) { o = (move o).put("mesh", count(mesh_ids[k])) }
             if bone.skin is .Some(k) { o = (move o).put("skin", count(skin_ids[k])) }
             if bone_kids[b].len() > 0 { o = (move o).put("children", list([count(c) for c in bone_kids[b]])) }
-            extra_nodes.push((move o).done())
+            if offsets[b].is_some() { adjusted.push((move o).done()) }
+            else { extra_nodes.push((move o).done()) }
         }
+        for o in move adjusted { extra_nodes.push(o) }
         // Export every animation clip of the model
         for clip in m.clips {
             let (channels, samplers): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
