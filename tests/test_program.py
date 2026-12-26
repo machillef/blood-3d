@@ -163,6 +163,15 @@ class Pictures(Program):
         cli("update", self.scene, "--id", "ball", "--material", '{"opacity":0.3,"glow":null}')
         self.assertLess(pixels(self.draw())[48][80][1], 150)
 
+    def test_rim_light_keeps_the_centre_dark(self):
+        self.start({**BALL, "material": {"color": "#000000", "rim": "#00ccff", "rim_strength": 2}}, LOOK,
+                   {"do": "light", "id": "sun", "intensity": 0},
+                   {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}})
+        pic = pixels(self.draw())
+        centre, edge = pic[48][80], pic[48][101]
+        self.assertGreater(edge[2], centre[2]+50, (edge, centre))
+        self.assertLess(edge[0], 35)
+
     def test_moving_albedo_with_static_baked_light(self):
         dark = (0, 0, 0)
         red = png(8, 8, lambda x, y: dark if x < 4 else (255, 0, 0))

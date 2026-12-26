@@ -12,7 +12,7 @@ pub service Gpu {
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault }
     /// The trees and triangles that rays meet, and square pictures of `size` pixels, one after the other. They stay until the next `forget`.
     fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault }
-    /// Starts a picture. A part is 44 numbers, a joint 12, and a draw is (first index, count, first vertex, the slots for colour, normals, roughness, glow and occlusion, and 1 if it mirrors the scene).
+    /// Starts a picture. A part is 48 numbers, a joint 12, and a draw is (first index, count, first vertex, the slots for colour, normals, roughness, glow and occlusion, and 1 if it mirrors the scene).
     /// `tree` holds what rays meet in this pose. It is empty when nothing mirrors. `floor` is 1 when the floor mirrors.
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault }
     /// Adds a pass. `rays` is 1 when smooth surfaces send out rays in it. `casts` lists the sides of the lamps' shadow cubes to draw again: (side, how many, the parts it sees).
@@ -207,6 +207,7 @@ priv fn put_mat(mut out: Vec<f32>, m: math.Mat4) { for c in [m.x_axis, m.y_axis,
 pub fn painted(m: Material, p: Paint) -> Material {
     let out = m.clone()
     if p.color is .Some(c) { out.color = linear(c).extend(out.color.w) }
+    if p.tint is .Some(c) { out.color = out.color.truncate().mul(linear(c)).extend(out.color.w) }
     if p.metallic is .Some(x) { out.metallic = x }
     if p.scroll is .Some(speed) { out.scroll = speed }
     if p.roughness is .Some(x) { out.roughness = x }
@@ -245,58 +246,20 @@ priv fn offsets(material: Material, tick: u64) -> math.Vec3 {
     math.Vec3.new((material.scroll.x.to_f64() * t % 1.0).to_f32(), (material.scroll.y.to_f64() * t % 1.0).to_f32(), atlas)
 }
 
+/// Twelve vec4s, shared with ROWS in shader.blood.
+pub const PART_WORDS: u64 = 48
+
 /// Packed live-frame draw data ready for any single-pass renderer (such as b3d_web WebGL2).
 pub struct Packed {
     pub w: u32, pub h: u32, pub lamps: u32, pub bloom: bool
     pub parts: Vec<f32>, pub joints: Vec<f32>, pub draws: Vec<u32>, pub globals: Vec<f32>
 }
 
-/// Uploads scene geometry/textures through `Gpu` and packs a single live frame without raytracing.
-pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
-    sent.upload(lib, posed, true)?
-    let parts: Vec<f32> = []
-    let draws: Vec<u32> = []
-    for n in 0..posed.draws.len() {
-        let d = posed.draws[n]
-        let m = lib.models[d.model]
-        let p = m.meshes[d.mesh].parts[d.part]
-        let k = painted(m.materials[p.material], s.nodes[d.node].paint)
-        put_rows(mut parts, d.world)
-        put3(mut parts, k.color.truncate(), k.color.w)
-        put3(mut parts, k.glow, k.roughness)
-        let kind: f32 = (if k.double_sided { 1.0 } else { 2.0 }) + (if k.blend { 2.0 } else { 0.0 })
-        let mirrored = d.world.matrix3().determinant() < 0.0
-        for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }, if k.normal_map.is_some() { k.relief } else { 0.0 }, if k.shade_map.is_some() { k.shade } else { 0.0 }, 0.0, 0.0] { parts.push(x) }
-        put_rows(mut parts, math.Transform.IDENTITY)
-        put3(mut parts, offsets(k, s.tick), 0.0)
-        let first = sent.images[d.model]
-        let (index, vertex) = sent.first[place_of(lib, d, sent)]
-        draws.push(index)
-        draws.push(p.index.len().to_u32())
-        draws.push(vertex)
-        draws.push(if k.image is .Some(i) { sent.slots[first + i].0 } else { 0 })
-        for map in [k.normal_map, k.rough_map] { draws.push(if map is .Some(i) { sent.slots[first + i].1 } else { 0 }) }
-        draws.push(if k.glow_map is .Some(i) { sent.slots[first + i].0 } else { 0 })
-        draws.push(if k.shade_map is .Some(i) { sent.slots[first + i].1 } else { 0 })
-        draws.push(0)
-    }
-    let joints: Vec<f32> = []
-    for j in posed.joints { put_rows(mut joints, j) }
-    let whole = sent.seen.around(posed, lib)
-    let live = Shot { passes: 1, quick: true, ..shot }
-    Packed { w: live.w, h: live.h, lamps: s.lamps.len().to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: globals(s, posed, whole, live, 0, 1.0) }
-}
-
-/// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
-pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
-    let card = Gpu.open(SHADER)?
-    sent.upload(lib, posed, false)?
-    let smooth: Vec<bool> = if shot.quick { [] } else { mirrors(s, lib, posed, sent) }
-    let roots: Vec<f32> = []
-    let tree: Vec<u32> = []
-    if smooth.len() > 0 { sent.weave(lib)?; if sent.roots.len() > 0 { tree = canopy(lib, posed, all, sent, mut roots) } }
-    let parts: Vec<f32> = []
-    let draws: Vec<u32> = []
+/// A single material layout for Vulkan and WebGL. A live frame does not need
+/// inverse transforms, reflection swatches or trees of triangles.
+priv fn batches(s: Scene, lib: Library, posed: Posed, sent: Sent, rays: bool, roots: [f32], smooth: [bool]) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+    let parts = Vec.with_capacity<f32>(posed.draws.len() * PART_WORDS)
+    let draws = Vec.with_capacity<u32>(posed.draws.len() * 9)
     for n in 0..posed.draws.len() {
         let d = posed.draws[n]
         let m = lib.models[d.model]
@@ -310,10 +273,12 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
         let mirrored = d.world.matrix3().determinant() < 0.0
         for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }, if k.normal_map.is_some() { k.relief } else { 0.0 }, if k.shade_map.is_some() { k.shade } else { 0.0 }] { parts.push(x) }
         let first = sent.images[d.model]
-        for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) && tree.len() > 0 { sent.layers[first + i].to_f32() } else { 0.0 }) }
+        for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) && rays { sent.layers[first + i].to_f32() } else { 0.0 }) }
         // A skinned part lies in its tree as it stands in the scene.
-        put_rows(mut parts, if d.joints.is_some() { math.Transform.IDENTITY } else { d.world.try_inverse() ?? math.Transform.IDENTITY })
-        put3(mut parts, offsets(k, s.tick), if tree.len() > 0 { roots[n] } else { 0.0 })
+        put_rows(mut parts, if !rays || d.joints.is_some() { math.Transform.IDENTITY } else { d.world.try_inverse() ?? math.Transform.IDENTITY })
+        put3(mut parts, offsets(k, s.tick), if rays { roots[n] } else { 0.0 })
+        let paint = s.nodes[d.node].paint
+        put3(mut parts, if paint.rim is .Some(c) { linear(c) } else { math.Vec3.ZERO }, if paint.rim.is_some() { paint.rim_strength.max(0.0) } else { 0.0 })
         let (index, vertex) = sent.first[place_of(lib, d, sent)]
         draws.push(index)
         draws.push(p.index.len().to_u32())
@@ -322,10 +287,31 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
         for map in [k.normal_map, k.rough_map] { draws.push(if map is .Some(i) { sent.slots[first + i].1 } else { 0 }) }
         draws.push(if k.glow_map is .Some(i) { sent.slots[first + i].0 } else { 0 })
         draws.push(if k.shade_map is .Some(i) { sent.slots[first + i].1 } else { 0 })
-        draws.push(if tree.len() > 0 && smooth[n] { 1 } else { 0 })
+        draws.push(if rays && smooth[n] { 1 } else { 0 })
     }
-    let joints: Vec<f32> = []
+    let joints = Vec.with_capacity<f32>(posed.joints.len() * 12)
     for j in posed.joints { put_rows(mut joints, j) }
+    (parts, joints, draws)
+}
+
+/// Uploads scene geometry/textures through `Gpu` and packs a single live frame without raytracing.
+pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
+    sent.upload(lib, posed, true)?
+    let (parts,joints,draws) = batches(s,lib,posed,sent,false,[],[])
+    let whole = sent.seen.around(posed, lib)
+    let live = Shot { passes: 1, quick: true, ..shot }
+    Packed { w: live.w, h: live.h, lamps: s.lamps.len().to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: globals(s, posed, whole, live, 0, 1.0) }
+}
+
+/// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
+pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
+    let card = Gpu.open(SHADER)?
+    sent.upload(lib, posed, false)?
+    let smooth: Vec<bool> = if shot.quick { [] } else { mirrors(s, lib, posed, sent) }
+    let roots: Vec<f32> = []
+    let tree: Vec<u32> = []
+    if smooth.len() > 0 { sent.weave(lib)?; if sent.roots.len() > 0 { tree = canopy(lib, posed, all, sent, mut roots) } }
+    let (parts,joints,draws) = batches(s,lib,posed,sent,tree.len() > 0,roots,smooth)
     let whole = around(s, posed, all, .None)
     Gpu.begin(shot.w, shot.h, s.lamps.len().to_u32(), if tree.len() > 0 && s.floor.show && s.floor.roughness < SMOOTH { 1 } else { 0 }, parts, joints, draws, tree)?
     // After a failure nobody knows what the cubes hold, so they count as unknown until the picture is done.
@@ -370,8 +356,8 @@ priv fn casts(s: Scene, posed: Posed, all: [math.Aabb], i: u32, parts: [f32], dr
         let bends = false
         for n in near {
             d.word(n)
-            // All of a part but its tree, which is for rays, and all of a draw but whether it mirrors.
-            for x in parts[n * 44..n * 44 + 43] { d.float(x) }
+            // The tree, rim light and mirror flag do not affect a shadow.
+            for x in parts[n * PART_WORDS..n * PART_WORDS + 43] { d.float(x) }
             for x in draws[n * 9..n * 9 + 8] { d.word(x.to_u64()) }
             bends = bends || posed.draws[n].joints.is_some()
         }

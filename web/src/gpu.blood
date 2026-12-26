@@ -235,7 +235,7 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air, su
 
     let trans: Vec<u64> = []
     for n in 0..draw_count {
-        let po = n * 44
+        let po = n * b3d.PART_WORDS
         if p.parts[po + 23].abs() >= 2.5 { trans.push(n); continue }
         draw_part(p, n)
     }
@@ -345,14 +345,14 @@ priv fn target(kind: i32, w: i32, h: i32) needs { Gl } {
 }
 
 priv fn part_dist_sq(parts: [f32], n: u64, eye: math.Vec3) -> f32 {
-    let po = n * 44
+    let po = n * b3d.PART_WORDS
     let pos = math.Vec3.new(parts[po + 3], parts[po + 7], parts[po + 11])
     pos.sub(eye).length_sq()
 }
 
 /// The shaders throw away the wrong side of a one-sided part. Here the card skips it before that.
 priv fn skip_backs(p: b3d.Packed, n: u64) needs { Gl } {
-    let kind = p.parts[n * 44 + 23]
+    let kind = p.parts[n * b3d.PART_WORDS + 23]
     if kind.abs().round().to_i32() % 2 == 1 { Gl.disable(CULL_FACE); return }
     Gl.enable(CULL_FACE)
     Gl.cull_face(if kind > 0.0 { BACK } else { FRONT })
@@ -370,7 +370,7 @@ priv fn shapes(progs: Progs, p: b3d.Packed, sun: bool) needs { Gl } {
         Gl.uniform_int("u_joints", 6)
         if mask { Gl.uniform_int("u_albedo", 0) }
         for n in 0..p.draws.len() / 9 {
-            let po = n * 44
+            let po = n * b3d.PART_WORDS
             if p.parts[po + 23].abs() >= 2.5 { continue }
             if sun && p.parts[po + 16].max(p.parts[po + 17]).max(p.parts[po + 18]) > 0.5 { continue }
             let holes = p.parts[po + 21] > 0.0
@@ -384,14 +384,14 @@ priv fn shapes(progs: Progs, p: b3d.Packed, sun: bool) needs { Gl } {
 }
 
 priv fn surface(p: b3d.Packed, n: u64) needs { Gl } {
-    u4("u_color", p.parts, n * 44 + 12)
-    u4("u_extra", p.parts, n * 44 + 20)
-    u4("u_scroll", p.parts, n * 44 + 40)
+    u4("u_color", p.parts, n * b3d.PART_WORDS + 12)
+    u4("u_extra", p.parts, n * b3d.PART_WORDS + 20)
+    u4("u_scroll", p.parts, n * b3d.PART_WORDS + 40)
     Gl.bind_texture(0, p.draws[n * 9 + 3])
 }
 
 priv fn draw_shape(p: b3d.Packed, n: u64) needs { Gl } {
-    let po = n * 44
+    let po = n * b3d.PART_WORDS
     let doff = n * 9
     u4("u_m0", p.parts, po)
     u4("u_m1", p.parts, po + 4)
@@ -401,10 +401,11 @@ priv fn draw_shape(p: b3d.Packed, n: u64) needs { Gl } {
 }
 
 priv fn draw_part(p: b3d.Packed, n: u64) needs { Gl } {
-    let po = n * 44
+    let po = n * b3d.PART_WORDS
     let doff = n * 9
     skip_backs(p, n)
     surface(p, n)
+    u4("u_rim", p.parts, po + 44)
     u4("u_glow", p.parts, po + 16)
     u4("u_maps", p.parts, po + 24)
     for k in 1u64..5 { Gl.bind_texture(k.to_i32(), p.draws[doff + 3 + k]) }
