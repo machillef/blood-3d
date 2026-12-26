@@ -1,6 +1,6 @@
 # blood-3d
 
-A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 20 commands edit, check, audit, export and draw it from the **command line** and over **MCP**, without a window.
+A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 21 commands edit, check, audit, export and draw it from the **command line** and over **MCP**, without a window.
 
 > Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
 
@@ -153,7 +153,7 @@ Run the default build again before sharing or verifying the offline file.
 - **`Stage.sound`** plays a sound by name, and `Stage.music` selects a piece. Use [blood-audio](https://github.com/machillef/blood-audio) `export` to write `sounds` beside the scene. WAV is the default; `--codec opus` reduces download size for browsers with Ogg Opus decoding. Both pack modes use the manifest. The browser respects `bus`, `cooldown` (ms, 40 if absent), `polyphony`, `priority` and `duck` (music attenuation in dB). Up to 32 effects play concurrently. After unlocking audio, `__B3D.volume("music", 0.5)` adjusts a bus from 0 to 1; custom effect buses feed `sfx`. `Stage.tone` and `Stage.noise` need no files.
 - **`Stage.spawn`** puts one more of a node in the scene while the game runs.
 - Not there yet: moving obstacles and ray-traced reflections in the WebGL2 backend.
-- `blood-3d pace SCENE` measures how fast a scene plays. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
+- `blood-3d pace SCENE` measures how fast a scene plays. The same `pace` call is available over MCP. It samples the live pose, bounds and draw work after ten warm-up frames. Run one measurement at a time. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
 
 ### Tempest Ridge
 

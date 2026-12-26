@@ -532,11 +532,17 @@ pub fn Stage.scenery(mut stage: Stage, root: u64) -> Packed needs { Gpu } fails 
     pack_live(s,stage.set.lib,posed,mut stage.set.sent,Shot { w: 1, h: 1, passes: 1, camera: s.camera })?
 }
 
+/// During playback, keep exact scene limits and conservative per-draw
+/// bounds. A ray tree for a still picture wants every exact box.
+pub fn Sent.bounds(mut sent: Sent, posed: Posed, lib: Library, quick: bool) -> Vec<math.Aabb> {
+    if quick { sent.seen.measure(posed,lib).1 } else { boxes(posed,lib) }
+}
+
 /// Present a game tick in a native window. The same conservative bounds
 /// as WebGL keep the camera and shadow range exact round the whole stage.
 pub fn Stage.present(mut s: Stage, w: u32, h: u32) needs { Gpu } fails { Fault } {
     let posed = pose_frame(s.scene,s.set.lib,s.cast,false)
-    let (_,all) = s.set.sent.seen.measure(posed,s.set.lib)
+    let all = s.set.sent.bounds(posed,s.set.lib,true)
     let shot = Shot { w, h, passes: 1, camera: s.scene.camera, quick: true, resident: true, marks: s.marks }
     let pixels: [u8; 0] = []
     let _ = draw(s.scene,s.set.lib,posed,all,mut s.set.sent,shot,mut pixels)?

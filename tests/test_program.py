@@ -971,7 +971,7 @@ class Doors(Program):
         listed = json.loads(subprocess.run([PROGRAM, "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True).stdout)["result"]["tools"]
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
-        self.assertEqual(len(listed), 20)
+        self.assertEqual(len(listed), 21)
         for name, words in (("watch", ["times number", "passes number"]), ("view", ["frames number", "Drag to turn"]), ("pace", ["frames number", "rays flag"])):
             for flag in ("--help", "-h"):
                 r = subprocess.run([PROGRAM, name, flag], capture_output=True, text=True, timeout=10)
@@ -1157,6 +1157,13 @@ class Live(Program):
         got = cli("pace", self.scene, "--frames", 5, "--width", 160, "--height", 96)
         self.assertEqual((got["frames"], got["width"], got["height"]), (5, 160, 96))
         self.assertTrue(0 < got["frame_ms"] <= got["slow_frame_ms"] and got["fps"] > 0, got)
+        timed = mcp([("pace", {"scene": str(self.scene), "frames": 5, "width": 160, "height": 96})])[0]
+        self.assertFalse(timed.get("isError"), timed)
+        live = json.loads(timed["content"][0]["text"])
+        self.assertEqual(live.keys(), got.keys())
+        for field in ("scene", "frames", "width", "height", "card"):
+            self.assertEqual(live[field], got[field])
+        self.assertTrue(0 < live["frame_ms"] <= live["slow_frame_ms"] and live["fps"] > 0, live)
         self.assertEqual(self.scene.read_bytes(), before)
 
     def game(self, *args):

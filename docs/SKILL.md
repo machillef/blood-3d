@@ -5,7 +5,7 @@ description: Build, check and render 3D scenes without a window using blood-3d, 
 
 # blood-3d
 
-A scene is one JSON file. Editing commands read it, apply their change and write it back; read-only commands (`inspect`, `validate`, `audit`, `render`, `turnaround`, `filmstrip`, `export`, `usage`) leave it unchanged. MCP tools and CLI commands have the same names, arguments and answers.
+A scene is one JSON file. Editing commands read it, apply their change and write it back; read-only commands (`inspect`, `validate`, `audit`, `render`, `turnaround`, `filmstrip`, `export`, `pace`, `usage`) leave it unchanged. MCP tools and CLI commands have the same names, arguments and answers.
 
 - **MCP tools listed?** Use them. `render` and `turnaround` show you the picture directly. Give `out` as well to keep a PNG.
 - **Otherwise** run `blood-3d COMMAND SCENE [--argument value]`. The picture goes to a PNG that you then open. `blood-3d COMMAND --help` lists every argument.

@@ -103,7 +103,7 @@ test "the tool table is sound" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
         let s = Session.new()
         let listed = at(at(respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")) ?? .Null, "result"), "tools")
-        assert listed.len() == tools().len() && listed.len() == 20
+        assert listed.len() == tools().len() && listed.len() == 21
         for t in tools() {
             assert t.says.len() > 10 && !t.says.contains("'do'")
             for a in t.args { let k = a.kind; assert a.says.len() > 4 && (k == "text" || k == "number" || k == "flag" || k == "vec" || k == "list" || k == "object") }
@@ -218,6 +218,13 @@ test "the card forgets the textures of the scene before" {
                 let _ = run(mut s, "render", js("{\"scene\":\"$file\",\"width\":16,\"height\":16,\"passes\":1}"))?
                 assert std.sync.Shared.with_mutex<Vec<u32>, u64>(slots, |mut all: Vec<u32>| -> u64 { all.len() }) == want
             }
+        }
+        // A profiling run has its own game assets. Rendering the
+        // previous scene again must restore its bindings on the card.
+        for (command,path,want) in [("pace","one",2u64),("render","many",6)] {
+            let args = obj().put("scene",text("/$path.json")).put("width",count(16)).put("height",count(16))
+            let _ = run(mut s,command,args.put(if command == "pace" { "frames" } else { "passes" },count(1)).done())?
+            assert std.sync.Shared.with_mutex<Vec<u32>, u64>(slots, |mut all: Vec<u32>| -> u64 { all.len() }) == want
         }
     }
 }
