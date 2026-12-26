@@ -71,7 +71,11 @@ try {
   assert.deepEqual(errors, []);
   const info = await page.evaluate(quality => {
     const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
-    if (quality) b.quality(quality);
+    if (quality) {
+      b.quality(quality);
+      // The selected tier changes the canvas and offscreen sizes on the next draw.
+      b.advance(0, true);
+    }
     const debug = gl.getExtension("WEBGL_debug_renderer_info");
     return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER),
       viewport: [innerWidth,innerHeight], width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
