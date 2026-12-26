@@ -43,3 +43,13 @@ result = {"built": True}
   map. `towers.py` makes `arcane`, `pyro`, `frost` and `storm`. Append `-2` or
   `-3` for each later tier. Each rank uses four mesh draws. Keep the bombards
   facing Blender -Y and align their muzzle height with `Tower.tip` in Blood.
+- `creatures.py` skins the scarab, hound, siege beast, bloodwing and Hollow
+  King. The rest pose faces Blender -Y. Two-bone chains solve a planted
+  stance and a lifted recovery. The game samples each clip at its creature's
+  movement time, so slowing an enemy also slows the feet. The files retain
+  their original names to keep existing scenes working.
+- To regenerate all models, use `for name in (*models.STATIC, *models.TIERS,
+  *models.CREATURES): models.build(name)` in the same scratch operation.
+  Start the animations at zero on export. A frame of lead-in on a short
+  loop is visible as a hitch. After a rebuild, validate the scene and
+  inspect a moving sequence in the browser at game scale.
