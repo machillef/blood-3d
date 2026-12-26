@@ -12,6 +12,7 @@ const { chromium } = createRequire(import.meta.url)("playwright");
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   keys: string, script: string, at: string, load: string, save: string, size: string, quality: string, views: string,
+  states: { type: "boolean" },
   frames: string, step: string, profile: string, native: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
 const [file, dir] = positionals;
@@ -20,6 +21,7 @@ const [width, height] = (values.size ?? "1280x720").split("x").map(Number);
 const frames = Number(values.frames ?? 1), step = Number(values.step ?? 1), count = Number(values.profile ?? 0);
 assert.ok([width, height, frames, step, count + 1].every(n => Number.isSafeInteger(n) && n > 0));
 assert.ok(!values.live || count > 0, "--live needs --profile <frames>");
+assert.ok(!values.states || (!count && !values.views), "--states skips captures and profiling");
 assert.ok(!values.half || !values.ldr, "Choose --ldr or --half");
 assert.ok(!values.script || !values.keys, "Use either --keys or --script");
 const keys = values.script ? readFileSync(values.script, "utf8").trim() : values.keys ?? "";
@@ -37,7 +39,8 @@ assert.ok(offsets.every((n,i) => Number.isSafeInteger(n) && (!values.at || n <= 
   "--at must list increasing offsets within the script");
 const tail = offsets.at(-1) - end;
 if (tail > 0) actions.push({ ticks: tail, held: [] });
-const views = (values.views ?? "lit").split(",");
+const views = values.states ? [] : (values.views ?? "lit").split(",");
+assert.ok(views.every(name => /^[a-z]+$/.test(name)), "Invalid view");
 const software = !!process.env.B3D_SOFTWARE || !process.env.B3D_HEADED;
 const flags = software ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [];
 if (process.env.B3D_NO_VSYNC) flags.push("--disable-gpu-vsync");
@@ -96,7 +99,7 @@ try {
       a.ticks -= ticks;
       if (!a.ticks) ++cursor;
     }
-    const state = await page.evaluate(({ steps, release }) => {
+    const state = await page.evaluate(({ steps, release, first }) => {
       const b = window.__B3D;
       for (const { ticks, down, up } of steps) {
         for (const k of up) b.key(k, false);
@@ -104,13 +107,15 @@ try {
         b.advance(ticks, false);
       }
       for (const k of release) b.key(k, false);
-      b.advance(0, true);
+      if (first) {
+        if (first !== "lit" || b.view) b.view(first);
+        b.advance(0, true);
+      }
       return b.tell();
-    }, { steps, release: i === offsets.length - 1 ? held : [] });
+    }, { steps, release: i === offsets.length - 1 ? held : [], first: views[0] });
     report.frames.push(state);
-    for (const view of views) {
-      if (!/^[a-z]+$/.test(view)) throw new Error("Invalid view");
-      await page.evaluate(name => {
+    for (const [index, view] of views.entries()) {
+      if (index) await page.evaluate(name => {
         const b = window.__B3D;
         if (name !== "lit" || b.view) b.view(name);
         b.advance(0, true);

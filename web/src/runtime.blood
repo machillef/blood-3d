@@ -32,6 +32,7 @@ pub struct App<G: b3d.Game> {
     pace: b3d.FrameBudget = b3d.FrameBudget {}
     tick_ms_ema: f64 = 0.0
     last_hash: str = "0000000000000000"
+    pose_dirty: bool = false
     active_pops: u64 = 0
     muted: bool = false
     music: str = ""
@@ -191,6 +192,7 @@ priv fn App.step_one<G: b3d.Game>(mut a: App<G>) needs { Page, Audio } {
     let inp = a.take_input()
     let t0 = Page.now_ms()
     a.stages[0].tick<G>(mut a.games[0], inp)
+    a.pose_dirty = true
     if a.stages[0].save_pending {
         a.stages[0].save_failed = !Page.save(a.stages[0].scene.name, a.stages[0].progress)
         a.stages[0].save_pending = false
@@ -223,6 +225,7 @@ priv fn draw_stage(mut progs: Progs, mut s: b3d.Stage, w: u32, h: u32, level: i3
 priv fn App.draw_now<G: b3d.Game>(mut a: App<G>) needs { Gl } {
     if !a.progs.ready || a.stages.len() == 0 { return }
     a.last_hash = draw_stage(mut a.progs, mut a.stages[0], a.width, a.height, a.pace.level)
+    a.pose_dirty = false
 }
 
 priv fn hex_rgb(c: u32) -> (f32, f32, f32) {
@@ -356,6 +359,12 @@ pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { G
 /// Writes the current JSON status (tick, hash, fps, tick_ms, game.tell()) into `out` and returns byte length.
 pub fn App.tell_json<G: b3d.Game>(mut a: App<G>, mut out: [u8]) -> u32 {
     if a.stages.len() == 0 || a.games.len() == 0 { return 0 }
+    // A manual replay can skip thousands of draws between two samples.
+    // Hash the requested pose, not the last one sent to the card.
+    if a.pose_dirty {
+        a.last_hash = b3d.pose(a.stages[0].scene, a.stages[0].set.lib, a.stages[0].cast).hash
+        a.pose_dirty = false
+    }
     let msg = b3d.obj()
         .put("tick", b3d.count(a.stages[0].scene.tick))
         .put("hash", b3d.text(a.last_hash))

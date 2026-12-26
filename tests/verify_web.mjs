@@ -255,7 +255,17 @@ try {
     const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);
     const press = async (key) => { await page.locator(`#hud button[data-key="${key.charCodeAt()}"]`).click(); return step(2); };
     assert.equal((await press("m")).phase, "campaign");
-    const scouting = await press("d");
+    await page.locator('#hud button[data-key="100"]').click();
+    const scout = await page.evaluate(() => {
+      const b = window.__B3D, before = b.tell().hash;
+      b.advance(2, false);
+      const state = b.tell();
+      b.advance(0, true);
+      return { before, state, drawn: b.tell().hash };
+    });
+    assert.notEqual(scout.state.hash, scout.before);
+    assert.equal(scout.state.hash, scout.drawn);
+    const scouting = scout.state.game;
     assert.equal(scouting.chapter, 2);
     assert.equal(scouting.unlocked, 1);
     assert.ok(await page.locator('#menu-items button[data-key="110"]').isDisabled());
