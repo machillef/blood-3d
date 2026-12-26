@@ -66,12 +66,28 @@ float density(float height) {
     return u_volume.x * exp(-max(0.0,height - u_horizon.w)/u_volume.y);
 }
 
+// The vertical integral of density divided by ground density. Below the
+// floor the air stays at ground density. March equal amounts of air, so
+// changing the jitter changes sun visibility but never total attenuation.
+float column(float y) {
+    float h = (y-u_horizon.w)/u_volume.y;
+    return h < 0.0 ? h : 1.0-exp(-h);
+}
+// Attenuate the lamp only by the air in front of it. Interpolating
+// from the end of the ray would change a shaft when a wall behind it
+// moved farther away or gave way to sky.
+float through(float h0, float h1, float slope, float path) {
+    float air = abs(slope)*path < 0.001*u_volume.y ? density(0.5*(h0+h1))*path
+        : u_volume.x*u_volume.y*(column(h1)-column(h0))/slope;
+    return exp(-max(0.0,air));
+}
+
 // Express the ray in a plane through the lamp, with t=0 at the
 // nearest point. A direction in that plane has components (d,t)
 // before normalization. Project the cone axis into the plane to find
 // both boundary directions without squaring a nearly parallel slope.
 float beam(int i, vec3 ray, vec3 separation, float d2, float lo, float hi,
-           float start, float span, float transmission) {
+           float start, float altitude0) {
     vec4 cone = u_cones[i];
     float d = sqrt(max(d2,1e-10));
     float x = -dot(separation,cone.xyz)/d;
@@ -100,18 +116,11 @@ float beam(int i, vec3 ray, vec3 separation, float d2, float lo, float hi,
         float gain = clamp(dot(p,cone.xyz)*inversesqrt(d_sq)-z,0.0,1.0);
         float ratio = min(1.0,d_sq/(at.w*at.w));
         gain *= 1.0 - ratio*ratio;
-        float through = mix(1.0,transmission,(t-start)/span);
+        float light = through(altitude0,at.y+p.y,ray.y,t-start);
         float visibility = from_lamp(i,-p,vec3(0.0),vec3(0.0));
-        sum += visibility * through * density(at.y + p.y) * gain*gain * phase(-t*inversesqrt(d_sq));
+        sum += visibility * light * density(at.y + p.y) * gain*gain * phase(-t*inversesqrt(d_sq));
     }
     return sum*(b-a)/(r*float(taps));
-}
-// The vertical integral of density divided by ground density. Below the
-// floor the air stays at ground density. March equal amounts of air, so
-// changing the jitter changes sun visibility but never total attenuation.
-float column(float y) {
-    float h = (y-u_horizon.w)/u_volume.y;
-    return h < 0.0 ? h : 1.0-exp(-h);
 }
 float altitude(float amount) {
     return u_horizon.w+u_volume.y*(amount < 0.0 ? amount : -log(max(1e-6,1.0-amount)));
@@ -122,7 +131,9 @@ void main() {
     vec3 origin = ortho ? u_eye.xyz + span * (-u_lens.z/length(u_ray_y.xyz)) : u_eye.xyz;
     vec3 sight = ortho ? u_ray_z.xyz : u_ray_z.xyz + span;
     float depth = texture(u_depth,v_uv).r;
-    if (depth == 1.0) { out_col = vec4(0.0); return; }
+    bool sky = depth == 1.0;
+    uint lamps = candidates(v_uv);
+    if (sky && lamps == 0u) { out_col = vec4(0.0); return; }
     float distance_to_scene = max(0.0,eye_depth(depth) * length(sight));
     vec3 ray = normalize(sight);
     float top = u_horizon.w + 4.0*u_volume.y;
@@ -131,7 +142,8 @@ void main() {
     else if (ray.y > 0.0001) last = min(last,(top-origin.y)/ray.y);
     last = min(last,first + 18.0*u_volume.y);
     if (last <= first || (abs(ray.y) <= 0.0001 && origin.y > top)) { out_col = vec4(0.0); return; }
-    float start = column(origin.y+first*ray.y), end = column(origin.y+last*ray.y);
+    float altitude0 = origin.y+first*ray.y;
+    float start = column(altitude0), end = column(origin.y+last*ray.y);
     bool flat_path = abs(ray.y)*(last-first) < 0.001*u_volume.y;
     float air = flat_path ? density(origin.y+first*ray.y)*(last-first)
         : u_volume.x*u_volume.y*(end-start)/ray.y;
@@ -142,7 +154,7 @@ void main() {
     vec2 clouds = cloud_projection(origin)+u_weather.yz, drift = cloud_projection(ray);
     vec2 light = vec2(0.0,1.0);
     for (int i=0; i<16; i++) {
-        if (float(i) >= u_volume.z) break;
+        if (sky || float(i) >= u_volume.z) break;
         float f = (float(i)+offset)/u_volume.z;
         float t = flat_path ? mix(first,last,f) : (altitude(mix(start,end,f))-origin.y)/ray.y;
         vec3 texel = a+t*b;
@@ -156,7 +168,6 @@ void main() {
     vec3 haze = u_horizon.rgb * (0.38*(1.0-light.y)) + u_sun_color.rgb * phase(dot(ray,u_sun_dir.xyz)) * light.x;
     // Integrate a softened inverse square over the part of the light
     // sphere inside this ray segment. Fade emitters behind an obstacle.
-    uint lamps = candidates(v_uv);
     while (lamps != 0u) {
         int i = next_lamp(lamps);
         vec4 at = u_lamps[2*i];
@@ -171,15 +182,15 @@ void main() {
         float lo = max(first-center,-span), hi = min(last-center,span);
         if (hi <= lo) continue;
         if (spot) {
-            float lit = beam(i,ray,separation,d2,lo,hi,first-center,last-first,light.y);
+            float lit = beam(i,ray,separation,d2,lo,hi,first-center,altitude0);
             haze += u_lamps[2*i+1].rgb * lit;
             continue;
         }
         float inv = inversesqrt(0.21+d2);
         float integral = inv*(atan(hi*inv)-atan(lo*inv));
         float fade = 1.0-d2/(at.w*at.w);
-        float through = mix(1.0,light.y,clamp((center-first)/(last-first),0.0,1.0));
-        float hit = through*smoothstep(-0.23,0.12,last-center);
+        float t = clamp(center,first,last);
+        float hit = through(altitude0,origin.y+ray.y*t,ray.y,t-first)*smoothstep(-0.23,0.12,last-center);
         haze += u_lamps[2*i+1].rgb * (0.043*density(at.y)*integral*fade*fade*hit);
     }
     // Store premultiplied radiance. The surface computes exact extinction

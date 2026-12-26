@@ -131,7 +131,10 @@ Measure signed distance t along the ray from its closest point to the lamp.
 For softened perpendicular distance r, the change of variable to
 `atan(t/r)` absorbs the inverse-square factor `1/(r² + t²)`. Five samples
 of the remaining visibility, density, scattering phase and falloff cover
-even the sliver of a beam grazing the edge of a wall. This is single
+even the sliver of a beam grazing the edge of a wall. Attenuation stops
+at each sample, so moving the background cannot darken a shaft. Sky
+pixels keep their authored colour and add local scattering. A four-tap
+filter excludes foreground sun haze at the silhouette. This is single
 scattering. Native surface lighting uses the cone without a volume pass.
 
 ### Shadows from a local light

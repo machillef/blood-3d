@@ -508,6 +508,9 @@ pub const SKY_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
 in vec2 v_ndc;
+in vec2 v_uv;
+uniform sampler2D u_haze;
+uniform bool u_scatter;
 uniform vec4 u_zenith;
 uniform vec4 u_horizon;
 uniform vec4 u_ray_x;
@@ -516,14 +519,31 @@ uniform vec4 u_ray_z;
 uniform int u_view;
 uniform vec4 u_write;
 out vec4 out_col;
+// Sky texels hold only local in-scatter and have zero extinction.
+// Exclude haze on geometry so sunlit silhouettes cannot bleed into sky.
+vec3 shafts() {
+    vec2 size = vec2(textureSize(u_haze,0));
+    vec2 at = v_uv*size-0.5;
+    vec2 f = fract(at);
+    vec4 sum = vec4(0.0);
+    for (int i=0;i<4;i++) {
+        vec2 c = vec2(i%2,i/2);
+        vec2 w = mix(1.0-f,f,c);
+        vec2 p = (floor(at)+c+0.5)/size;
+        vec4 tap = textureLod(u_haze,p,0.0);
+        if (tap.a == 0.0) sum += vec4(tap.rgb,1.0)*w.x*w.y;
+    }
+    return sum.rgb/max(sum.a,0.0001);
+}
 void main() {
-    if (u_view != 0 && u_view != 7) {
+    if (u_view != 0 && u_view != 7 && u_view != 9) {
         out_col = vec4(vec3(u_view == 1 || u_view == 3 || u_view == 4 ? 1.0 : 0.0),1.0);
         return;
     }
     vec3 dir = normalize(u_ray_x.xyz * v_ndc.x + u_ray_y.xyz * v_ndc.y + u_ray_z.xyz);
     vec3 c = mix(u_horizon.rgb, u_zenith.rgb, smoothstep(0.0, 0.7, dir.y));
-    out_col = u_write * vec4(c, 1.0);
+    vec3 light = u_scatter ? shafts() : vec3(0.0);
+    out_col = u_write * vec4(u_view == 9 ? 6.0*light : c+light, 1.0);
 }
 "#
 

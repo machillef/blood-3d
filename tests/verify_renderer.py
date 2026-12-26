@@ -88,6 +88,19 @@ class Renderer(unittest.TestCase):
         self.assertGreater(low[119][462][0], 15)
         self.assertLess(low[1][462][0], 3)
 
+    def test_haze_beam_crosses_the_skyline(self):
+        # The lower half of a horizontal beam has a black wall behind
+        # it. The upper half has open sky. Neither blocks any of the light.
+        self.nodes.append(dict(id="wall", position=[0, -4, -8], shape=dict(kind="box", size=[10, 5, .3]),
+                               material=dict(color="#000000")))
+        lamp = dict(id="lamp", position=[-2.6, 1, 1], intensity=45, range=6, size=.5, shadows=False,
+                    spot=dict(direction=[1, 0, 0], inner=12, outer=18))
+        rows = self.picture("800x480", "395,200,10,80", view="haze", haze=.1, lights=[lamp],
+                            sun=dict(intensity=0), camera=dict(eye=[0, 1, 5], target=[0, 1, 0], ortho=2.4))
+        top, bottom = rows[20][5][0], rows[59][5][0]
+        self.assertGreater(min(top, bottom), 45, (top, bottom))
+        self.assertAlmostEqual(top, bottom, delta=9)
+
     def test_procedural_floor_after_haze_without_local_reflections(self):
         # The haze pass leaves the camera depth texture on unit zero.
         # The floor has no albedo texture that would replace it.
