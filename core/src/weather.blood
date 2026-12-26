@@ -1,0 +1,120 @@
+/// Crossing waves use the same joint matrices as an animated model. A vertex
+/// belongs to its column, row and diagonal. Only 4 * steps + 3 matrices move.
+namespace b3d
+
+@derive(Copy) pub struct Waves {
+    pub size: math.Vec2
+    pub height: f32 = 0.15
+    pub period: f32 = 6.0
+    pub steps: u64 = 48
+    pub seed: u64 = 0
+}
+
+fn Waves.mesh(w: Waves, mut p: Part) {
+    let stride = (w.steps + 1).to_u32()
+    p.skinned = true
+    for j in 0..stride { for i in 0..stride {
+        let (u, v) = (i.to_f32() / w.steps.to_f32(), j.to_f32() / w.steps.to_f32())
+        let joints = i | ((stride + j) << 8) | ((2 * stride + i + j) << 16)
+        let tint = pigment(0xffffff, 0.82 + noise2(w.seed, u * 9.0, v * 17.0) * 0.18)
+        p.vertex(math.Vec3.new((u - 0.5) * w.size.x, 0.0, (v - 0.5) * w.size.y), math.Vec3.Y, u, v, tint, joints, 0x555555)
+        if i + 1 == stride || j + 1 == stride { continue }
+        let k = j * stride + i
+        for n in [k, k + stride, k + 1, k + 1, k + stride, k + stride + 1] { p.index.push(n) }
+    } }
+}
+
+/// Height and derivative along one axis of the grid. Integer rates make the loop seamless.
+priv fn Waves.wave(w: Waves, layer: u64, i: u64, tick: u64) -> (f32, f32) {
+    let t = ((tick.to_f64() / TICKS % w.period.to_f64()) / w.period.to_f64()).to_f32()
+    let (cycles, rate, amp) = [(4.0f32, -2.0f32, 0.30f32), (7.0, 3.0, 0.46), (10.0, 4.0, 0.24)][layer]
+    let k = cycles.min(w.steps.to_f32() * 0.20) * 2.0 * PI
+    let phase = 2.0 * PI * (t * rate + sample01(w.seed, layer, 0))
+    let (s, c) = std.f32.sin_cos(k * i.to_f32() / w.steps.to_f32() + phase)
+    (s * amp * w.height, c * k * amp * w.height)
+}
+
+/// Height at a local XZ point. Interpolate on the same diagonals as the triangles.
+pub fn Waves.level(w: Waves, x: f32, z: f32, tick: u64) -> f32 {
+    let u = (x / w.size.x + 0.5).max(0.0).min(1.0) * w.steps.to_f32()
+    let v = (z / w.size.y + 0.5).max(0.0).min(1.0) * w.steps.to_f32()
+    let height: f32 = 0.0
+    for (layer, p) in [(0u64, u), (1, v), (2, u + v)] {
+        let i = p.floor().to_u64()
+        let (a, _) = w.wave(layer, i, tick)
+        let (b, _) = w.wave(layer, i + 1, tick)
+        height += a + (b - a) * (p - i.to_f32())
+    }
+    height
+}
+
+fn Waves.pose(w: Waves, world: math.Transform, tick: u64, mut joints: Vec<math.Transform>) {
+    for layer in 0..3u64 {
+        let n = if layer == 2 { w.steps * 2 } else { w.steps }
+        for i in 0..=n {
+            let (height, slope) = w.wave(layer, i, tick)
+            // Each joint carries 1/3 of the weight. The shear turns the normal
+            // to match the slope without moving the vertex away from its height.
+            let dx = if layer == 1 { 0.0 } else { 3.0 * slope / w.size.x }
+            let dz = if layer == 0 { 0.0 } else { 3.0 * slope / w.size.y }
+            let at = (i.to_f32() - n.to_f32() * 0.5) / w.steps.to_f32()
+            let shift = math.Vec3.Y.scale(3.0 * (height - slope * at))
+            joints.push(world.mul(math.Transform.from_cols(math.Vec3.new(1.0, dx, 0.0), math.Vec3.Y, math.Vec3.new(0.0, dz, 1.0), shift)))
+        }
+    }
+}
+
+/// Change weather in linear light. A fog bank can approach from beyond the view.
+pub fn Air.transition(a: Air, b: Air, progress: f32, ease: Ease) -> Air {
+    let t = ease.sample(progress)
+    if t == 0.0 { return a }
+    if t == 1.0 { return b }
+    let colors: [u32; 3] = [0; 3]
+    let ends = [(a.zenith, b.zenith), (a.horizon, b.horizon), (a.ground, b.ground)]
+    for i in 0..3u64 {
+        let (x, y) = ends[i]
+        let rgb = linear(x).lerp(linear(y), t)
+        for v in [rgb.x, rgb.y, rgb.z] {
+            let s = if v <= 0.0031308 { v * 12.92 } else { 1.055 * std.f32.pow(v, 1.0 / 2.4) - 0.055 }
+            colors[i] = (colors[i] << 8) | (s * 255.0).round().to_u32()
+        }
+    }
+    let fog = a.fog.lerp(b.fog, t)
+    if a.fog.y == 0.0 && b.fog.y > 0.0 { fog = math.Vec2.new(b.fog.y / t - (b.fog.y - b.fog.x), b.fog.y / t) }
+    if b.fog.y == 0.0 && a.fog.y > 0.0 { fog = math.Vec2.new(a.fog.y / (1.0 - t) - (a.fog.y - a.fog.x), a.fog.y / (1.0 - t)) }
+    Air { zenith: colors[0], horizon: colors[1], ground: colors[2], fog, ambient: a.ambient + (b.ambient - a.ambient) * t,
+        exposure: a.exposure + (b.exposure - a.exposure) * t, bloom: a.bloom + (b.bloom - a.bloom) * t, ..a }
+}
+
+/// Rain falls through a box with its base at the node. Staggered groups
+/// wrap at the bottom. One mesh and a small palette draw the whole shower.
+@derive(Copy) pub struct Rain {
+    pub size: math.Vec3
+    pub seed: u64 = 0
+    pub drops: u64 = 300
+    pub speed: f32 = 10.0
+}
+
+fn Rain.mesh(r: Rain, mut p: Part) {
+    p.skinned = true
+    for i in 0..r.drops {
+        let x = (sample01(r.seed, i, 0) - 0.5) * r.size.x
+        let z = (sample01(r.seed, i, 1) - 0.5) * r.size.z
+        let h = (0.12 + sample01(r.seed, i, 2) * 0.23).min(r.size.y)
+        let a = math.Vec3.new(x, 0.0, z)
+        for off in [math.Vec3.X.scale(-0.012), math.Vec3.X.scale(0.012), math.Vec3.new(-0.25 * h, h, 0.0)] {
+            p.index.push(p.count().to_u32())
+            p.vertex(a.add(off), math.Vec3.Z, 0.0, 0.0, WHITE, (i % 64).to_u32(), 255)
+        }
+    }
+}
+
+fn Rain.pose(r: Rain, world: math.Transform, tick: u64, mut joints: Vec<math.Transform>) {
+    for i in 0..std.num.min(64u64, r.drops) {
+        let speed = r.speed * (0.8 + 0.4 * sample01(r.seed, i, 3))
+        let t = tick.to_f64() / TICKS * speed.to_f64() / r.size.y.to_f64() + sample01(r.seed, i, 4).to_f64()
+        let y = (1.0 - (t % 1.0).to_f32()) * r.size.y
+        let shift = math.Vec3.new(0.25 * (0.5 * r.size.y - y), y, 0.0)
+        joints.push(world.mul(math.Transform.from_translation(shift)))
+    }
+}

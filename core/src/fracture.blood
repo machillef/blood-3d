@@ -1,0 +1,50 @@
+/// Break a box into eight tumbling pieces of the same mesh. The cut planes,
+/// launch speeds and spins depend only on the seed. No extra nodes or bodies.
+namespace b3d
+
+@derive(Copy) pub struct Fracture { pub tick: u64, pub seed: u64 = 0, pub speed: f32 = 3.0 }
+
+/// Release the intact wall immediately. The loose pieces are only scenery.
+pub fn Stage.shatter(mut s: Stage, node: u64, seed: u64, speed: f32) -> bool {
+    if node >= s.scene.nodes.len() || !(s.scene.nodes[node].shape is .Box { .. }) || !(speed > 0.0 && speed < 1.0e6) { return false }
+    if s.scene.nodes[node].fracture is .Some(f) && f.tick <= s.scene.tick { return false }
+    s.scene.nodes[node].fracture = .Some(Fracture { tick: s.scene.tick, seed, speed })
+    s.clear_broken()
+    true
+}
+
+/// Scheduled fractures from a scene file release the same collision geometry.
+fn Stage.clear_broken(mut s: Stage) {
+    let i = s.walls.len()
+    while i > 0 {
+        i -= 1
+        if s.scene.nodes[s.walls[i].node].fracture is .Some(f) && f.tick <= s.scene.tick { let _ = try s.walls.remove(i) }
+    }
+}
+
+fn Fracture.pieces(f: Fracture, size: math.Vec3, tick: u64, draw: Draw, mut out: Vec<Draw>, mut hash: Digest) {
+    let age = tick - f.tick
+    if age >= 90 { return }
+    let time = age.to_f32() / 60.0
+    let shrink = 1.0 - Ease.Smooth.sample((time - 0.85) / 0.65)
+    let cut = math.Vec3.new(sample01(f.seed, 0, 0), sample01(f.seed, 0, 1), sample01(f.seed, 0, 2)).scale(0.4).add(math.Vec3.splat(0.3))
+    let mid = math.Vec3.Y.scale(size.y * 0.5)
+    for k in 0..8u64 {
+        let high = math.Vec3.new((k & 1).to_f32(), ((k >> 1) & 1).to_f32(), (k >> 2).to_f32())
+        let scale = high.sub(cut).abs()
+        let offset = high.add(cut).sub(math.Vec3.ONE).mul(size).scale(0.5)
+        let speed = f.speed * (0.55 + sample01(f.seed, k, 3) * 0.45)
+        let v = offset.normalize_or_zero().scale(speed * 0.75).add(math.Vec3.Y.scale(speed))
+        let axis = math.Vec3.new(sample01(f.seed, k, 4) - 0.5, 0.3, sample01(f.seed, k, 5) - 0.5).normalize_or_zero()
+        let spin = math.Quat.from_axis_angle(axis, time * (4.0 + sample01(f.seed, k, 6) * 9.0))
+        let part = math.Transform.from_scale_rotation_translation(scale.scale(shrink), spin, math.Vec3.ZERO)
+        // Spin about the piece's centre. The lowest rotated corner rests on local Y=0.
+        let low = (part.x_axis.y.abs() * size.x + part.y_axis.y.abs() * size.y + part.z_axis.y.abs() * size.z) * 0.5
+        let center = mid.add(offset).add(v.scale(time))
+        center.y = (center.y - 4.905 * time * time).max(low)
+        part.translation = center.sub(part.transform_vector3(mid))
+        let world = draw.world.mul(part)
+        hash.place(world)
+        out.push(Draw { world, ..draw })
+    }
+}

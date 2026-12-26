@@ -139,11 +139,22 @@ pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
         for b in 0..bones.len() {
             let .Some(mesh) = m.bones[b].mesh else { continue }
             let joints: Option<u64> = .None
-            if m.bones[b].skin is .Some(k) {
+            if s.nodes[i].shape is .Water(w) {
+                joints = .Some(out.joints.len())
+                w.pose(out.worlds[i], s.tick, mut out.joints)
+            } else if s.nodes[i].shape is .Rain(r) {
+                joints = .Some(out.joints.len())
+                r.pose(out.worlds[i], s.tick, mut out.joints)
+            } else if m.bones[b].skin is .Some(k) {
                 joints = .Some(out.joints.len())
                 for j in 0..m.skins[k].joints.len() { out.joints.push(out.worlds[i].mul(bones[m.skins[k].joints[j]]).mul(m.skins[k].inverse[j])) }
             }
-            for p in 0..m.meshes[mesh].parts.len() { out.draws.push(Draw { node: i, model: k, mesh, part: p, world: out.worlds[i].mul(bones[b]), joints: if m.meshes[mesh].parts[p].skinned { joints } else { .None } }) }
+            for p in 0..m.meshes[mesh].parts.len() {
+                let draw = Draw { node: i, model: k, mesh, part: p, world: out.worlds[i].mul(bones[b]), joints: if m.meshes[mesh].parts[p].skinned { joints } else { .None } }
+                if s.nodes[i].fracture is .Some(f) && s.tick >= f.tick && s.nodes[i].shape is .Box { size, .. } {
+                    f.pieces(size, s.tick, draw, mut out.draws, mut d)
+                } else { out.draws.push(draw) }
+            }
         }
     }
     let bytes: [u8; 8] = [0; 8]
