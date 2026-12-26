@@ -32,6 +32,7 @@ pub struct App<G: b3d.Game> {
     pace: b3d.FrameBudget = b3d.FrameBudget {}
     tick_ms_ema: f64 = 0.0
     last_hash: str = "0000000000000000"
+    active_pops: u64 = 0
     muted: bool = false
     music: str = ""
     ready_ok: bool = false
@@ -248,15 +249,6 @@ priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
     Page.show("#hud-hint", a.stages[0].hud.hint != "")
     Page.show("#hud-banner", a.stages[0].hud.banner != "")
     if a.stages[0].hud.banner != "" { Page.text("#hud-banner", a.stages[0].hud.banner) }
-    Page.text("#perf-hash", "#${a.last_hash[0..8]}")
-    if a.tick_ms_ema > 0.0 {
-        let us = (a.tick_ms_ema * 1000.0).round().to_i32()
-        let ms_i = us / 1000
-        let ms_f = us % 1000
-        let pad = if ms_f < 10 { "00$ms_f" } else if ms_f < 100 { "0$ms_f" } else { "$ms_f" }
-        Page.text("#perf-tick", "$ms_i.$pad ms/tick")
-    }
-
     let stats = ""
     for t in a.stages[0].hud.stats { stats = "${stats}0\t${t.text}\t\t${t.caption}\t${t.icon}\t${hex_str(t.color)}\n" }
     Page.items("#hud-stats", stats)
@@ -288,21 +280,15 @@ priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
 
     let aspect = a.width.to_f32() / a.height.to_f32().max(1.0)
     let bar_data: Vec<f32> = []
-    let bar_count: i32 = 0
-    for b in a.stages[0].hud.bars {
-        if b3d.project(a.stages[0].scene.camera, aspect, b.world) is .Some(uv) {
-            if uv.x >= -0.05 && uv.x <= 1.05 && uv.y >= -0.05 && uv.y <= 1.05 {
-                let (r, g, bl) = hex_rgb(b.color)
-                bar_data.push(uv.x); bar_data.push(uv.y); bar_data.push(b.pct.max(0.0).min(1.0))
-                bar_data.push(r); bar_data.push(g); bar_data.push(bl)
-                bar_count += 1
-            }
-        }
+    for (b, uv) in a.stages[0].hud.project_bars(a.stages[0].scene.camera, aspect) {
+        let (r, g, bl) = hex_rgb(b.color)
+        bar_data.push(uv.x); bar_data.push(uv.y); bar_data.push(b.pct.max(0.0).min(1.0))
+        bar_data.push(r); bar_data.push(g); bar_data.push(bl)
     }
-    Page.set_bars(bar_data, bar_count)
+    Page.set_bars(bar_data, (bar_data.len()/6).to_i32())
 
-    let max_pops: u64 = 16
-    for i in 0..max_pops {
+    let count = std.num.min(16u64, a.stages[0].hud.pops.len())
+    for i in 0..std.num.max(count,a.active_pops) {
         if i < a.stages[0].hud.pops.len() {
             let pop = a.stages[0].hud.pops[i]
             if b3d.project(a.stages[0].scene.camera, aspect, pop.world) is .Some(uv) {
@@ -312,6 +298,7 @@ priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
         }
         Page.set_pop(i.to_i32(), false, 0.0, 0.0, 0.0, "", "#ffffff")
     }
+    a.active_pops = count
 }
 
 /// One browser animation frame.
@@ -338,17 +325,21 @@ pub fn App.frame<G: b3d.Game>(mut a: App<G>, now_ms: f64) needs { Gl, Page, Audi
     a.fps_accum += dt * 1000.0
     if a.fps_accum >= 400.0 {
         a.last_fps = (a.fps_frames.to_f64() * 1000.0 / a.fps_accum).round().to_u32()
-        let us = (a.tick_ms_ema * 1000.0).round().to_i32()
-        let ms_i = us / 1000
-        let ms_f = us % 1000
-        let pad = if ms_f < 10 { "00$ms_f" } else if ms_f < 100 { "0$ms_f" } else { "$ms_f" }
         let suffix = if Gl.quality() == 4 { match a.pace.level { 0 => " Low", 1 => " Medium", _ => " High" } } else { "" }
         Page.text("#perf-fps", "${a.last_fps} FPS$suffix")
-        Page.text("#perf-tick", "$ms_i.$pad ms/tick")
-        Page.text("#perf-hash", "#${a.last_hash[0..8]}")
+        a.show_stats()
         a.fps_frames = 0
         a.fps_accum = 0.0
     }
+}
+
+priv fn App.show_stats<G: b3d.Game>(a: App<G>) needs { Page } {
+    let us = (a.tick_ms_ema * 1000.0).round().to_i32()
+    let ms_i = us / 1000
+    let ms_f = us % 1000
+    let pad = if ms_f < 10 { "00$ms_f" } else if ms_f < 100 { "0$ms_f" } else { "$ms_f" }
+    Page.text("#perf-tick", "$ms_i.$pad ms/tick")
+    Page.text("#perf-hash", "#${a.last_hash[0..8]}")
 }
 
 /// Deterministic test helper: advances `ticks` simulation ticks and optionally renders one frame.
@@ -358,6 +349,7 @@ pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { G
     if draw {
         a.draw_now()
         a.sync_hud()
+        a.show_stats()
     }
 }
 

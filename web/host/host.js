@@ -401,10 +401,9 @@ const calls = {
       if (i >= count) { el.style.display = "none"; continue; }
       const o = i * 6;
       el.style.display = "block";
-      el.style.left = `${(arr[o] * 100).toFixed(2)}%`;
-      el.style.top = `${(arr[o + 1] * 100).toFixed(2)}%`;
+      el.style.transform = `translate3d(${arr[o]*100}vw,${arr[o+1]*100}vh,0) translate(-50%,-50%)`;
       const fill = el.firstChild;
-      fill.style.width = `${(arr[o + 2] * 100).toFixed(1)}%`;
+      fill.style.transform = `scaleX(${arr[o+2]})`;
       fill.style.background = `rgb(${Math.round(arr[o + 3] * 255)},${Math.round(arr[o + 4] * 255)},${Math.round(arr[o + 5] * 255)})`;
     }
   },
@@ -419,11 +418,11 @@ const calls = {
     const el = popEls[slot];
     if (!show) { el.style.display = "none"; return; }
     el.style.display = "block";
-    el.style.left = `${(u * 100).toFixed(2)}%`;
-    el.style.top = `${(v * 100).toFixed(2)}%`;
+    el.style.transform = `translate3d(${u*100}vw,${v*100}vh,0) translate(-50%,-50%)`;
     el.style.opacity = alpha.toFixed(2);
     el.style.color = str(cp, cn);
-    el.textContent = str(tp, tn);
+    const label = str(tp, tn);
+    if (el.textContent !== label) el.textContent = label;
   },
   audio_unlock: unlockAudio,
   audio_muted(m) {

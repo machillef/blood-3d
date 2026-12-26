@@ -75,6 +75,9 @@ pub struct Hud {
     pub hint: str = ""
     pub banner: str = ""
     pub bars: Vec<HudBar> = []
+    /// Minimum screen spacing for crowded bars. Both axes are fractions
+    /// of viewport width, like vw. Zero preserves their exact projections.
+    pub bar_space: math.Vec2 = math.Vec2.ZERO
     pub pops: Vec<HudPop> = []
     pub stats: Vec<HudStat> = []
     /// A wide bar at the top while it has a name, such as the life of a boss.
@@ -92,6 +95,52 @@ pub struct Hud {
     pub guide: Vec<(str, str)> = []
     pub menu: Vec<HudButton> = []
     pub menu_low: bool = false
+}
+
+/// Start with the lowest bar and lift neighbours just enough to separate
+/// them. Ties retain their input order. This only moves labels on screen.
+pub fn Hud.project_bars(h: Hud, camera: Camera, aspect: f32) -> Vec<(HudBar, math.Vec2)> {
+    let shown: Vec<(HudBar, math.Vec2)> = []
+    for b in h.bars {
+        if project(camera, aspect, b.world) is .Some(p) {
+            if p.x < -0.05 || p.x > 1.05 || p.y < -0.05 || p.y > 1.05 { continue }
+            shown.push((b, math.Vec2.new(p.x, p.y)))
+            if h.bar_space.x <= 0.0 { continue }
+            let at = shown.len() - 1
+            while at > 0 && shown[at-1].1.y < p.y {
+                let old = shown[at-1]
+                shown[at-1] = shown[at]
+                shown[at] = old
+                at -= 1
+            }
+        }
+    }
+    if h.bar_space.x <= 0.0 { return shown }
+    for i in 0..shown.len() {
+        let (bar, p) = shown[i]
+        for j in 0..i {
+            let q = shown[j].1
+            if (q.x-p.x).abs() < h.bar_space.x { p.y = p.y.min(q.y - h.bar_space.y * aspect) }
+        }
+        shown[i] = (bar,p)
+    }
+    shown
+}
+
+test "projected bars only move to clear neighbours and retain their health" {
+    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let h = Hud { bars: [
+        HudBar { world: math.Vec3.ZERO, pct: 0.2 },
+        HudBar { world: math.Vec3.new(1.0,0.0,0.0), pct: 0.3 },
+        HudBar { world: math.Vec3.new(0.0,-0.01,0.0), pct: 0.4 },
+        HudBar { world: math.Vec3.ZERO, pct: 0.5 }
+    ] }
+    assert h.project_bars(cam, 2.0)[0].1.y == 0.5
+    h.bar_space = math.Vec2.new(0.04,0.01)
+    let bars = h.project_bars(cam,2.0)
+    assert bars.len() == 4 && bars[0].0.pct == 0.4
+    assert bars[2].1.y == 0.5 && bars[2].0.pct == 0.3
+    assert bars[1].1.y < 0.486 && bars[3].1.y < 0.466
 }
 
 /// The game owns the format. Hosts move one bounded UTF-8 record at a time.
