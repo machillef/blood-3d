@@ -321,7 +321,18 @@ try {
       b.advance(0, true);
       const before = b.tell(), pixel = canvas.toDataURL();
       const lost = once("webglcontextlost");
-      loss.loseContext();
+      // Lose the context inside a Wasm call, when the tier switch
+      // reallocates the shadow target. A JS throw here strands the game.
+      const create = gl.createFramebuffer;
+      gl.createFramebuffer = function() {
+        delete gl.createFramebuffer;
+        const fb = create.call(this);
+        loss.loseContext();
+        return fb;
+      };
+      b.quality("low");
+      b.advance(0, true);
+      b.quality("high");
       if (!(await lost).defaultPrevented) return "unhandled";
       const ready = once("webglcontextrestored");
       // Wait until the browser has finished dispatching the loss event.

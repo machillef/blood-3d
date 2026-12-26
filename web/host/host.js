@@ -44,6 +44,7 @@ const f32v = (p, n) => new Float32Array(wasm.memory.buffer, p, n);
 // Uniform names are constants of the program, so where one lies says which it is.
 const uloc = (p, n) => {
   const known = locs[activeProg];
+  if (!known && gl.isContextLost()) return null;
   let loc = known.get(p);
   if (loc === undefined) known.set(p, loc = gl.getUniformLocation(progs[activeProg], str(p, n)));
   return loc;
@@ -105,6 +106,10 @@ function makeFbo(kind, w, h) {
   if (prev && prev.w === w && prev.h === h) return prev;
   releaseTarget(kind);
   const fb = gl.createFramebuffer();
+  // A context can be lost between two GL calls. Finish the current
+  // Wasm invocation so Blood can release its frame state. Restoration
+  // discards the entire generation, including any partial allocations.
+  if (!fb && gl.isContextLost()) return (fbos[kind] = { w, h, fb: null, tex: null, depth: null });
   fb.bloodTarget = kind;
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   gl.activeTexture(gl.TEXTURE15);
@@ -134,7 +139,7 @@ function makeFbo(kind, w, h) {
     if (kind === 2 || kind === 17 || kind === 26 || kind === 28) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);
   }
   gl.bindTexture(gl.TEXTURE_2D, null);
-  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE && !gl.isContextLost()) {
     throw new Error(`Incomplete WebGL target ${kind} (${w} × ${h})`);
   }
   return (fbos[kind] = { fb, tex, depth, w, h });
@@ -306,10 +311,12 @@ const calls = {
   gl_generation: () => gl.isContextLost() ? 0 : generation,
   gl_program(np, nn, vp, vn, fp, fn) {
     const p = gl.createProgram();
+    if (!p && gl.isContextLost()) return 0;
     if (!p) throw new Error("WebGL could not allocate a program.");
     p.bloodName = str(np, nn);
     for (const [kind, ptr, len] of [[gl.VERTEX_SHADER, vp, vn], [gl.FRAGMENT_SHADER, fp, fn]]) {
       const sh = gl.createShader(kind);
+      if (!sh && gl.isContextLost()) return 0;
       gl.shaderSource(sh, str(ptr, len));
       gl.compileShader(sh);
       gl.attachShader(p, sh);
@@ -321,6 +328,7 @@ const calls = {
   },
   gl_program_use(id) {
     const p = progs[activeProg = id];
+    if (!p && gl.isContextLost()) return;
     checkLink(p);
     gl.useProgram(p);
   },
@@ -428,6 +436,7 @@ const calls = {
       const t = makeFbo(2, w, h);
       if (!t.overlay) {
         t.overlay = gl.createFramebuffer();
+        if (!t.overlay && gl.isContextLost()) return;
         t.overlay.bloodTarget = kind;
         gl.bindFramebuffer(gl.FRAMEBUFFER, t.overlay);
         gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
