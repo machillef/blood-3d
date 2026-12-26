@@ -111,6 +111,7 @@ function makeFbo(kind, w, h) {
   if (prev && prev.w === w && prev.h === h) return prev;
   releaseTarget(kind);
   const fb = gl.createFramebuffer();
+  fb.bloodTarget = kind;
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   gl.activeTexture(gl.TEXTURE15);
   let tex, depth;
@@ -186,17 +187,18 @@ function unlockAudio() {
 
 const WAVES = ["sine", "triangle", "sawtooth", "square"];
 const calls = {
-  gl_program(vp, vn, fp, fn) {
+  gl_program(np, nn, vp, vn, fp, fn) {
     const p = gl.createProgram();
+    p.bloodName = str(np, nn);
     for (const [kind, ptr, len] of [[gl.VERTEX_SHADER, vp, vn], [gl.FRAGMENT_SHADER, fp, fn]]) {
       const sh = gl.createShader(kind);
       gl.shaderSource(sh, str(ptr, len));
       gl.compileShader(sh);
-      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(`${p.bloodName}: ${gl.getShaderInfoLog(sh)}`);
       gl.attachShader(p, sh);
     }
     gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(`${p.bloodName}: ${gl.getProgramInfoLog(p)}`);
     locs.push(new Map());
     return progs.push(p) - 1;
   },

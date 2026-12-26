@@ -19,17 +19,22 @@ const browser = await chromium.launch({
   headless: !process.env.B3D_HEADED,
   chromiumSandbox: true,
   executablePath: process.env.B3D_CHROME,
-  args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+  args: !process.env.B3D_HEADED || process.env.B3D_SOFTWARE ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [],
 });
 
 try {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 720 } });
+  const page = await browser.newPage({ offline: true, viewport: { width: 1280, height: 720 } });
   const errors = [];
+  page.on("request", r => { if (/^https?:/.test(r.url())) errors.push(r.url()); });
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
   page.on("console", (m) => {
     if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
   });
 
+  if (process.env.B3D_LDR) await page.addInitScript(() => {
+    const proto = WebGL2RenderingContext.prototype, get = proto.getExtension;
+    proto.getExtension = function(name) { return name === "EXT_color_buffer_float" ? null : get.call(this, name); };
+  });
   await page.goto(pathToFileURL(htmlPath).href + "#manual");
   await page.waitForFunction(() => !!window.__B3D, null, { timeout: 20000 });
 
@@ -191,6 +196,30 @@ try {
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ mode, won, hit, lost, errors }, null, 2));
   } else if (mode === "arcane") {
+    const config = await page.evaluate(() => {
+      const b = window.__B3D, gl = document.querySelector("#gl").getContext("webgl2");
+      const initial = b.quality(), hash = b.tell().hash;
+      const targets = {};
+      for (const level of ["ultra", "high", "low", "medium"]) {
+        b.quality(level);
+        b.advance(0, true);
+        targets[level] = b.targets();
+      }
+      b.quality(initial);
+      for (const view of ["normal","depth","ao","shadow","roughness","indirect","albedo","bloom","lit"]) {
+        b.view(view);
+        b.advance(0,true);
+      }
+      return { targets, same: hash === b.tell().hash, error: gl.getError(), hdr: !!gl.getExtension("EXT_color_buffer_float") };
+    });
+    assert.ok(config.same);
+    assert.equal(config.error, 0);
+    assert.equal(!!config.targets.high[8], config.hdr);
+    assert.equal(!!config.targets.low[8], false);
+    assert.equal(!!config.targets.low[13], false);
+    assert.equal(!!config.targets.medium[13], true);
+    assert.ok(config.targets.low[2][0] < config.targets.high[2][0]);
+    if (process.env.B3D_LDR) assert.ok(!config.hdr && !config.targets.ultra[9]);
     // With a real mouse: the buttons of the page, and a circle in the world.
     const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);
     const press = async (key) => { await page.locator(`#hud button[data-key="${key.charCodeAt()}"]`).click(); return step(2); };

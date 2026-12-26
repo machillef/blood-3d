@@ -1,0 +1,239 @@
+// Replay the native --keys notation in a real browser. All probes live in this test process.
+// node tools/web-frame.mjs dist/arcane.html build/frame --keys "1 n, 60" --views lit,ao --profile 90
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const string = { type: "string" };
+const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+  keys: string, script: string, size: string, quality: string, views: string,
+  frames: string, step: string, profile: string, native: string, passes: { type: "boolean" }, ldr: { type: "boolean" },
+} });
+const [file, dir] = positionals;
+assert.ok(file && dir, "Use web-frame.mjs <game.html> <out-dir> [--keys '1 n, 60'] [--profile 90]");
+const [width, height] = (values.size ?? "1280x720").split("x").map(Number);
+const frames = Number(values.frames ?? 1), step = Number(values.step ?? 1), count = Number(values.profile ?? 0);
+assert.ok([width, height, frames, step, count + 1].every(n => Number.isSafeInteger(n) && n > 0));
+assert.ok(!values.script || !values.keys, "Use either --keys or --script");
+const keys = values.script ? readFileSync(values.script, "utf8").trim() : values.keys ?? "";
+const views = (values.views ?? "lit").split(",");
+const software = !!process.env.B3D_SOFTWARE || !process.env.B3D_HEADED;
+const flags = software ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [];
+if (process.env.B3D_NO_VSYNC) flags.push("--disable-gpu-vsync");
+mkdirSync(dir, { recursive: true });
+const browser = await chromium.launch({
+  headless: !process.env.B3D_HEADED, executablePath: process.env.B3D_CHROME,
+  chromiumSandbox: true, args: flags,
+});
+
+try {
+  const page = await browser.newPage({ viewport: { width, height }, offline: true });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
+  page.on("request", r => { if (/^https?:/.test(r.url())) errors.push(r.url()); });
+  if (values.ldr) await page.addInitScript(() => {
+    const proto = WebGL2RenderingContext.prototype, get = proto.getExtension;
+    proto.getExtension = function(name) { return name === "EXT_color_buffer_float" ? null : get.call(this, name); };
+  });
+  if (count) await page.addInitScript(trackStorage);
+  await page.goto(pathToFileURL(resolve(file)).href + "#manual");
+  await page.waitForFunction(() => window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error"), null, { timeout: 45000 });
+  assert.deepEqual(errors, []);
+  const info = await page.evaluate(({ keys, quality }) => {
+    const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
+    if (quality) b.quality(quality);
+    let held = [];
+    if (keys) for (const item of keys.split(",")) {
+      const match = /^(\d+)(?: ([^ A-Z]+))?$/.exec(item.trim());
+      if (!match || +match[1] < 1 || +match[1] > 100000) throw new Error("Invalid --keys segment " + item);
+      const now = [...(match[2] ?? "")].map(c => ({ "<":1, ">":2, "^":3, v:4, _:32 })[c] ?? c.charCodeAt(0));
+      for (const k of held) if (!now.includes(k)) b.key(k, false);
+      for (const k of now) if (!held.includes(k)) b.key(k, true);
+      b.advance(+match[1], false);
+      held = now;
+    }
+    for (const k of held) b.key(k, false);
+    b.advance(0, true);
+    const debug = gl.getExtension("WEBGL_debug_renderer_info");
+    return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER),
+      width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
+      hdr: !!gl.getExtension("EXT_color_buffer_float"), timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
+  }, { keys, quality: values.quality });
+  const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, frames: [] };
+  for (let i = 0; i < frames; ++i) {
+    const state = await page.evaluate(n => { window.__B3D.advance(n, true); return window.__B3D.tell(); }, i ? step : 0);
+    report.frames.push(state);
+    if (!i && values.native) {
+      const native = JSON.parse(execFileSync(values.native, ["--keys", keys], { encoding: "utf8" }));
+      assert.deepEqual({ tick: state.tick, hash: state.hash, game: state.game }, native);
+      report.nativeMatch = true;
+    }
+    for (const view of views) {
+      if (!/^[a-z]+$/.test(view)) throw new Error("Invalid view");
+      await page.evaluate(name => {
+        const b = window.__B3D;
+        if (name !== "lit" || b.view) b.view(name);
+        b.advance(0, true);
+      }, view);
+      await page.screenshot({ path: resolve(dir, view + "-" + String(i).padStart(4,"0") + ".png") });
+    }
+  }
+  if (count) report.profile = await page.evaluate(profile, { count, passes: values.passes });
+  assert.equal(await page.evaluate(() => document.querySelector("#gl").getContext("webgl2").getError()), 0);
+  assert.deepEqual(errors, []);
+  writeFileSync(resolve(dir,"report.json"), JSON.stringify(report, null, 2) + "\n");
+  console.log(JSON.stringify({ ...report, frames: frames > 1 ? [report.frames[0], report.frames.at(-1)] : report.frames }));
+} finally {
+  await browser.close();
+}
+
+// Live allocations, not total uploads. The host uses RGBA8, RGB11/11/10, RG16F and D24
+// (estimate 4 B/pixel each), except for the RGBA32F joint palette.
+function trackStorage() {
+  const proto = WebGL2RenderingContext.prototype, restore = [];
+  const textures = new Map(), buffers = new Map(), targets = new Map(), bound = [], boundBuffer = {};
+  let unit = 0, wasm;
+  function hook(method, before) {
+    const original = proto[method];
+    proto[method] = function(...args) { before(...args); return original.apply(this, args); };
+    restore.push(() => { proto[method] = original; });
+  }
+  hook("activeTexture", u => { unit = u - proto.TEXTURE0; });
+  hook("bindTexture", (_,tex) => { bound[unit] = tex; });
+  hook("texImage2D", (_,level,format,w,h) => {
+    const tex = bound[unit], old = level ? textures.get(tex) : 0;
+    textures.set(tex, old + w * h * (format === proto.RGBA32F ? 16 : 4));
+  });
+  hook("texStorage2D", (_,levels,format,w,h) => targets.set(bound[unit], w*h*4));
+  hook("deleteTexture", tex => { textures.delete(tex); targets.delete(tex); });
+  hook("bindRenderbuffer", (_,rb) => { boundBuffer.rb = rb; });
+  hook("renderbufferStorage", (_,format,w,h) => targets.set(boundBuffer.rb, w*h*4));
+  hook("deleteRenderbuffer", rb => targets.delete(rb));
+  hook("bindBuffer", (target,buf) => { boundBuffer[target] = buf; });
+  hook("bufferData", (target,data) => buffers.set(boundBuffer[target], data.byteLength ?? data));
+  hook("deleteBuffer", b => buffers.delete(b));
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = async (...args) => {
+    const built = await instantiate(...args);
+    wasm = (built.instance ?? built).exports.memory;
+    return built;
+  };
+  const sum = map => [...map.values()].reduce((a,b) => a+b, 0);
+  window.finishTracking = () => {
+    for (const undo of restore) undo();
+    WebAssembly.instantiate = instantiate;
+    return { wasm: wasm?.buffer.byteLength, textures: sum(textures), targets: sum(targets), buffers: sum(buffers) };
+  };
+}
+
+// Separate static GPU queries from animation frame spacing. A readback bounds the
+// queue and gives us a wall-clock fallback when the timer extension is unavailable.
+async function profile({ count, passes }) {
+  const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
+  const timer = gl.getExtension("EXT_disjoint_timer_query_webgl2"), pixel = new Uint8Array(4);
+  const fence = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  const next = () => new Promise(r => requestAnimationFrame(() => r(performance.now())));
+  const stats = samples => {
+    if (!samples.length) return null;
+    samples.sort((a,b) => a-b);
+    const pct = p => +samples[Math.floor(samples.length * p)].toFixed(3);
+    return { n: samples.length, p50: pct(.5), p95: pct(.95), p99: pct(.99),
+      mean: +(samples.reduce((a,b) => a+b,0)/samples.length).toFixed(3) };
+  };
+  b.view?.("lit");
+  for (let i = 0; i < 18; ++i) b.advance(0,true);
+  fence();
+  const bytes = window.finishTracking();
+  let draws = 0, triangles = 0;
+  for (const method of ["drawArrays","drawArraysInstanced","drawElements"]) {
+    const orig = gl[method];
+    gl[method] = function(...args) {
+      ++draws;
+      triangles += (method === "drawElements" ? args[1] : args[2]) * (args[3] && method === "drawArraysInstanced" ? args[3] : 1) / 3;
+      return orig.apply(this, args);
+    };
+  }
+  b.advance(0,true);
+  for (const method of ["drawArrays","drawArraysInstanced","drawElements"]) delete gl[method];
+  fence();
+  await next();
+  const cpu = [], wall = [], gpu = [], queries = [], raf = [];
+  if (timer) gl.getParameter(timer.GPU_DISJOINT_EXT);
+  for (let i = 0; i < count; ++i) {
+    if (timer) {
+      const q = gl.createQuery();
+      gl.beginQuery(timer.TIME_ELAPSED_EXT,q);
+      queries.push(q);
+    }
+    const start = performance.now();
+    b.advance(0,true);
+    cpu.push(performance.now() - start);
+    if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
+    fence();
+    wall.push(performance.now() - start);
+  }
+  async function collect(queue, add) {
+    for (let i = 0; queue.length && i < 60; ++i) {
+      await next();
+      if (gl.getParameter(timer.GPU_DISJOINT_EXT)) return false;
+      while (queue.length && gl.getQueryParameter(queue[0],gl.QUERY_RESULT_AVAILABLE)) {
+        const q = queue.shift();
+        add(q, gl.getQueryParameter(q,gl.QUERY_RESULT) / 1e6);
+        gl.deleteQuery(q);
+      }
+    }
+    return true;
+  }
+  const disjoint = !await collect(queries, (_,ms) => gpu.push(ms));
+  if (disjoint) gpu.length = 0;
+  for (const q of queries) gl.deleteQuery(q);
+
+  // Time program groups on separate draws, never nesting elapsed queries.
+  // Per-pass numbers include transitions and should not be summed as a frame time.
+  const passMs = {};
+  if (passes && timer) {
+    const queue = [], samples = {};
+    const use = gl.useProgram.bind(gl), bind = gl.bindFramebuffer.bind(gl);
+    let group, target, frame;
+    gl.bindFramebuffer = (kind, fb) => { target = fb?.bloodTarget; bind(kind, fb); };
+    gl.useProgram = program => {
+      if (group) gl.endQuery(timer.TIME_ELAPSED_EXT);
+      group = gl.createQuery();
+      group.stage = program.bloodName === "shadow" && target === 2 ? "depth" : (program.bloodName ?? "unnamed");
+      group.frame = frame;
+      queue.push(group);
+      gl.beginQuery(timer.TIME_ELAPSED_EXT, group);
+      use(program);
+    };
+    const n = Math.min(count, 30);
+    for (frame = 0; frame < n; ++frame) {
+      b.advance(0,true);
+      if (group) gl.endQuery(timer.TIME_ELAPSED_EXT);
+      group = null;
+      fence();
+    }
+    delete gl.useProgram;
+    delete gl.bindFramebuffer;
+    const valid = await collect(queue, (q,ms) => {
+      samples[q.stage] ??= Array(n).fill(0);
+      samples[q.stage][q.frame] += ms;
+    });
+    if (valid && !queue.length) for (const [key, samplesMs] of Object.entries(samples)) passMs[key] = stats(samplesMs);
+    for (const q of queue) gl.deleteQuery(q);
+  }
+  let prev = await next();
+  for (let i = 0; i < count + 6; ++i) {
+    b.advance(1,true);
+    const now = await next();
+    if (i >= 6) raf.push(now - prev);
+    prev = now;
+  }
+  return { bytes, draws, triangles, targets: b.targets?.(), cpuMs: stats(cpu), readbackMs: stats(wall),
+    gpuMs: stats(gpu), passMs, disjoint, missedQueries: queries.length, animationMs: stats(raf), endTick: b.tell().tick };
+}
