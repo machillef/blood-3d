@@ -100,8 +100,11 @@ vec3 reflected(vec3 light, vec3 n, float rough) {
     // Project the change of normal onto the camera axes. A short screen-space
     // offset breaks up the image on wavelets. Fade back to the sky at the edge.
     vec2 uv = gl_FragCoord.xy * u_frame.xy;
-    vec2 delta = (u_view_proj * vec4(n.x,0.0,n.z,0.0)).xy * 0.011;
-    vec2 at = uv + clamp(delta,vec2(-0.025),vec2(0.025));
+    // Divide the projected world-space displacement by clip.w. A single
+    // limit in pixel space keeps steep waves round on a wide canvas.
+    vec2 delta = (u_view_proj * vec4(n.x,0.0,n.z,0.0)).xy * (0.32 * gl_FragCoord.w);
+    vec2 pixels = delta * vec2(u_frame.y / u_frame.x, 1.0);
+    vec2 at = uv + delta * (0.025 * inversesqrt(max(0.025*0.025,dot(pixels,pixels))));
     vec4 scene = texture(u_mirror,at);
     vec2 edge = min(at,1.0-at);
     float weight = smoothstep(0.0,0.035,min(edge.x,edge.y)) * (1.0-smoothstep(0.30,0.76,rough));

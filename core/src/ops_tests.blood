@@ -278,3 +278,20 @@ test "the box around a scene in motion is the one that measuring everything find
         }
     }
 }
+
+test "live lighting skips dark lamps while native shadow indices remain stable" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r#"{"id":"rock","shape":{"kind":"box"}}"#)?
+        s.lamps = [Lamp { id: "unlit", intensity: 0.0, size: 0.0 }, Lamp { id: "lit", position: math.Vec3.new(3.0,4.0,5.0), size: 0.0 }]
+        let lib = Library.new()
+        let posed = pose(s, lib, lib.cast(s, ""))
+        let sent = Sent.new()
+        let shot = Shot { w: 64, h: 64, camera: s.camera, passes: 1 }
+        let p = pack_live(s, lib, posed, mut sent, shot)?
+        assert p.lamps == 1 && p.globals[104] == 3.0
+        let native = globals(s, posed, boxes(posed, lib)[0], shot, 0, 1.0, true)
+        assert native[71] == 2.0 && native[104] == 0.0 && native[112] == 3.0
+        s.lamps[0].intensity = 9.0
+        assert pack_live(s, lib, posed, mut sent, shot)?.lamps == 2
+    }
+}

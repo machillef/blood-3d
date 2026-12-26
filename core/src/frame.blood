@@ -337,7 +337,8 @@ pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Sho
     let (parts,joints,draws) = batches(s, lib, posed, sent, if s.air.reflections { .Plane } else { .Sky }, [], [])
     let whole = sent.seen.around(posed, lib)
     let live = Shot { passes: 1, quick: true, ..shot }
-    Packed { w: live.w, h: live.h, lamps: s.lamps.len().to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: globals(s, posed, whole, live, 0, 1.0) }
+    let frame = globals(s, posed, whole, live, 0, 1.0, false)
+    Packed { w: live.w, h: live.h, lamps: frame[71].to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: frame }
 }
 
 /// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
@@ -359,7 +360,7 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
     for i in 0..shot.passes {
         // The passes with rays stand in for the others too.
         let weight: f32 = if tree.len() == 0 { 1.0 } else { (if i % step == 0 { 1.0 } else { -1.0 }) * shot.passes.to_f32() / ((shot.passes + step - 1) / step).to_f32() }
-        Gpu.shade(if tree.len() > 0 && i % step == 0 { 1 } else { 0 }, globals(s, posed, whole, shot, i, weight), casts(s, posed, all, i, parts, draws, mut lit))?
+        Gpu.shade(if tree.len() > 0 && i % step == 0 { 1 } else { 0 }, globals(s, posed, whole, shot, i, weight, true), casts(s, posed, all, i, parts, draws, mut lit))?
     }
     sent.lit = lit
     Gpu.finish(if s.air.bloom > 0.0 { 1 } else { 0 }, mut pixels)?
@@ -420,7 +421,7 @@ priv fn casts(s: Scene, posed: Posed, all: [math.Aabb], i: u32, parts: [f32], dr
 }
 
 /// Everything the shader reads for pass `i`, in the order of its `Globals`. `rays` is how many passes one with rays stands for, below zero in the others.
-priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, rays: f32) -> Vec<f32> {
+priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, rays: f32, lamp_cubes: bool) -> Vec<f32> {
     let center = if some(whole) { whole.min.add(whole.max).scale(0.5) } else { math.Vec3.ZERO }
     let r = if some(whole) { (size(whole).length() * 0.51).max(0.01) } else { 1.0 }
     let many = shot.passes > 1
@@ -472,7 +473,7 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     put3(mut out, linear(s.sun.color).scale(s.sun.intensity), if many { 0.0 } else { 1.0 })
     put3(mut out, overhead, if many { 1.0 } else { 0.0 })
     put3(mut out, horizon.lerp(zenith, t * t * (3.0 - 2.0 * t)), s.air.bloom)
-    put3(mut out, zenith, s.lamps.len().to_f32())
+    put3(mut out, zenith, 0.0)
     put3(mut out, horizon, s.floor.height)
     put3(mut out, linear(s.air.ground).scale(s.air.ambient), s.air.exposure)
     put3(mut out, linear(s.floor.color), if s.floor.show { s.floor.roughness } else { -1.0 })
@@ -483,9 +484,13 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     put3(mut out, ahead, far)
     for k in 0..s.lamps.len() {
         let l = s.lamps[k]
+        // A dark lamp still owns its native shadow cube. In a live frame
+        // no other buffer depends on its index, so skip the lighting work.
+        if !lamp_cubes && (l.intensity == 0.0 || l.color == 0) { continue }
         put3(mut out, bulb(s, posed, k, i), l.range)
         put3(mut out, linear(l.color).scale(l.intensity), 0.0)
     }
+    out[71] = ((out.len() - 104) / 8).to_f32()
     while out.len() < 168 { out.push(0.0) }
     for x in [s.air.contrast, s.air.saturation, s.air.warmth, s.air.bloom_threshold] { out.push(x) }
     for mark in shot.marks {
