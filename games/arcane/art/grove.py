@@ -263,6 +263,31 @@ def garden(path):
                 col,
             )
         )
+    # Spreading clumps of wood sorrel grow from sheltered joints on one
+    # side of each pad, disturbed by the traffic on the other side.
+    for i, (px, py) in enumerate(site.pads):
+        angle = i * 2.4 + 0.864
+        for _ in range(24):
+            a = angle + rng.gauss(0, 0.422)
+            x, y = radial(px, py, rng.uniform(0.864, 1.2), a, 0)[:2]
+            z = ground(x, y)
+            size = rng.uniform(0.048, 0.156)
+            if site.distance(x, y) < site.half + 0.13:
+                continue
+            if rng.random() < 0.2:
+                boulder(rocks, rng, x, y, z - 0.018, size * 0.81, size * 0.57, "#8f8869")
+            for k in range(5):
+                b = a + 2.41 * k
+                m = size * rng.uniform(0.71, 1.32)
+                color = rng.choice(["#5d8140", "#628845", "#9ca946", "#87a94a", "#427351"])
+                tuft.faces.append(
+                    [
+                        tuft.vertex((x, y, z - 0.018), "#32482b"),
+                        tuft.vertex(radial(x, y, m * 0.65, b - 0.62, z + m * 0.39), tint(color, 0.82)),
+                        tuft.vertex(radial(x, y, m, b, z + m * 0.68), tint(color, 1.46)),
+                        tuft.vertex(radial(x, y, m * 0.65, b + 0.62, z + m * 0.41), color),
+                    ]
+                )
     for part in (wood, rocks, tuft):
         part.object()
     # A four-second breeze. Roots and the static lighting stay in place.

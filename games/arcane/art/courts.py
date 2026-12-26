@@ -56,6 +56,28 @@ TREES = [
 ]
 
 
+def turf(seed, n):
+    """A tile of tapered brush strokes. Vary their direction with the local lie."""
+    rng = np.random.default_rng(seed)
+    blades = np.zeros((n, n))
+    field = fbm(seed, 6, 14, 33, n=n)
+    for _ in range(14):
+        x, y = rng.integers(n, size=(2, 520))
+        angle = field[y, x] * tau + rng.normal(0, 0.64, len(x))
+        width = rng.uniform(0.65, 1.79, len(x))[:, None]
+        length = rng.uniform(4, 17, len(x))[:, None]
+        tint = rng.uniform(-0.78, 0.61, len(x))[:, None]
+        u, v = np.mgrid[-2:3, 0:15].reshape(2, -1)
+        t = v / length
+        off = u + t * t * 2
+        a, b = np.cos(angle[:, None]), np.sin(angle[:, None])
+        px = np.rint(x[:, None] + v * a + off * b).astype(int) % n
+        py = np.rint(y[:, None] + v * b - off * a).astype(int) % n
+        alpha = np.clip(width * (1 - t) - np.abs(u) * 0.58, 0, 1)
+        np.add.at(blades, (py, px), alpha * tint)
+    return np.clip(blades, -0.61, 0.49)
+
+
 def grain(name, seed, n=256, moss=False):
     """Fine repeating mineral or soil relief. Vertex paint carries the broad colours."""
     bed = fbm(seed, 3, 9, 18, n=n)
@@ -66,10 +88,14 @@ def grain(name, seed, n=256, moss=False):
     wear = 0.42 * bed + 0.41 * grit + 0.17 * stain
     start = "#938c76" if moss else "#a8a297"
     albedo = mix(rgb(start), rgb("#fffef4"), np.clip(wear * 1.35, 0, 1))
-    albedo *= (1 - crack * 0.37)[..., None]
-    height = (
-        bed * 0.018 + grit * 0.011 if moss else bed * 0.009 + grit * 0.004 + stain * 0.003 - crack * 0.006
-    )
+    if moss:
+        # Soil and moss carry no stone fractures.
+        stroke = turf(seed, n) if n >= 512 else np.zeros_like(bed)
+        albedo *= (0.99 + stroke * 0.64 + (grit - 0.5) * 0.27)[..., None]
+        height = bed * 0.016 + grit * 0.013 + stroke * 0.0037
+    else:
+        albedo *= (1 - crack * 0.31)[..., None]
+        height = bed * 0.009 + grit * 0.004 + stain * 0.003 - crack * 0.006
     mat = pbr_surface(name, albedo, height, 0.56 + 0.32 * grit, depth=0.86)
     mat.use_backface_culling = True
     return mat
@@ -198,9 +224,19 @@ def flagstones(site, stone, inlay, rng):
                 at(0.48, 0.993),
                 at(0.012, 0.981),
             ]
-            colour = rng.choice(["#d6bd92", "#c2ae90", "#ccb792", "#b9a587", "#d7bf9b", "#cbb18a"])
+            colour = rng.choice(["#b9a689", "#b2a48d", "#bfa889", "#a89981", "#c8b79d", "#bfaa8d"])
             height = rng.uniform(0.047, 0.079)
-            stone.slab(poly, -0.055, height, tint(colour, rng.uniform(0.80, 1.10)), 0.018)
+            # Worn tops sit above the darker, lichen-stained haunch.
+            value = rng.uniform(0.84, 1.09)
+            stone.slab(poly, -0.055, height, tint(colour, value), 0.023)
+            if row != 1 and int(111 * d) % 3 == 0:
+                u = 0.041 if row == 0 else 0.954
+                for j in range(3):
+                    t = 0.191 + 0.194 * j
+                    moss = [at(t, u), at(t + 0.091, u - 0.039), at(t + 0.134, u), at(t + 0.057, u + 0.067)]
+                    stone.slab(
+                        moss, height - 0.004, height + 0.008, ("#516440", "#7d853f", "#796d4a")[j], 0.0
+                    )
             if row == 1 and int(d * 10) % 7 == 0:
                 for sign in (-1, 1):
                     arrow = [
@@ -245,7 +281,9 @@ def terrain(site, surface=True):
     grass = mix(rgb("#254544"), rgb("#92a350"), smoothstep(0.25, 0.73, value))
     grass = mix(grass, rgb("#527b55"), smoothstep(0.51, 0.84, canopy) * 0.7)
     soil = mix(rgb("#463b32"), rgb("#997253"), grain_map)
-    colour = mix(soil, grass, smoothstep(0.0, 0.64, clear + 0.69 * grain_map - 0.35))
+    wear = clear + 1.21 * (grain_map - 0.46) + 0.74 * (canopy - 0.43)
+    colour = mix(soil, grass, smoothstep(-0.04, 0.51, wear))
+    colour = mix(colour, rgb("#798650"), smoothstep(0.51, 0.82, roll) * 0.46)
     fringe = smoothstep(4.2, 9.3, np.maximum(abs(y), abs(x) - 5))
     colour *= (1.0 - 0.37 * fringe)[..., None]
     relief = margin * ((roll - 0.3) * 0.31 + (grain_map - 0.5) * 0.105 + fringe * canopy * 1.14)
@@ -271,7 +309,7 @@ def terrain(site, surface=True):
     )
     colour_map = colour[rows, cols] * 0.72
     emission(ground, radiance(points, [0, 0, 1], colour_map, site.lights))
-    lawn = Batch("Terrace", ground, 0.32, True)
+    lawn = Batch("Terrace", ground, 0.215, True)
     lawn.points = np.stack([x, y, relief], axis=-1).reshape(-1, 3).tolist()
     lawn.colours = colour.reshape(-1, 3).tolist()
     for row in range(ny - 1):
@@ -328,7 +366,19 @@ def aqueduct(site, stone, iron, light, rng):
                 "#a89b89",
                 8,
             )
-            light.lathe(x, y, [(0.265, h + 0.73), (0.18, h + 0.84), (0.055, h + 0.91)], "#ffbc64", 7)
+            # Slivers of hot coals show between the blackened logs. The
+            # flame is a separate live emitter, clear of the rim.
+            light.lathe(x, y, [(0.284, h + 0.742), (0.243, h + 0.787), (0.143, h + 0.79)], "#ffa848", 12)
+            for i in range(4):
+                a = i * 2.38 + x
+                iron.beam(
+                    radial(x, y, 0.231, a, h + 0.781),
+                    radial(x, y, 0.169, a + 2.88, h + 0.789 + i * 0.021),
+                    0.067,
+                    "#30201d",
+                    0.041,
+                    6,
+                )
             for k in range(5):
                 a = k * tau / 5
                 iron.beam(
@@ -443,62 +493,72 @@ def aqueduct(site, stone, iron, light, rng):
 
 def water():
     rng = random.Random(8430)
-    surge = fbm(641, (11, 55), (19, 90), (32, 127), n=256)
-    foam = smoothstep(0.45, 0.88, surge)
+    # The bed shoals around its banks. Interference between the lip and
+    # shore lays down ripples across the pool, brighter under the cataract.
+    surge = fbm(641, (7, 37), (19, 88), (32, 131), n=256)
+    foam = smoothstep(0.46, 0.94, surge)
     flood = pbr_surface(
         "Spring",
-        mix(rgb("#084546"), rgb("#58b5ad"), foam),
-        surge * 0.012,
-        0.19,
-        0.27,
-        depth=1.02,
-        glow=mix(rgb("#082025"), rgb("#488e90"), foam),
-        glow_strength=0.4,
+        mix(rgb("#105052"), rgb("#61afaa"), foam),
+        surge * 0.021,
+        0.11 + 0.19 * foam,
+        0.34,
+        depth=1.33,
+        glow=mix(rgb("#0a2b2c"), rgb("#70d2cd"), foam),
+        glow_strength=0.28,
     )
-    flood["blood_scroll"] = [-0.029, -0.112]
+    flood["blood_scroll"] = [-0.022, -0.093]
     pool = Batch("Reflecting pool", flood, 0.39, True)
-    pool.slab([(-3.3, 5.69), (4.24, 5.69), (4.24, 10.5), (-3.3, 10.5)], -0.42, -0.104, "#daeff7", 0)
+    nx, ny = 53, 35
+    for j in range(ny):
+        for i in range(nx):
+            x, y = i / (nx - 1) * 7.54 - 3.3, j / (ny - 1) * 4.81 + 5.69
+            edge = ((x - 0.5) / 3.49) ** 2 + ((y - 8.1) / 2.05) ** 2
+            ripples = math.hypot(max(0, abs(x - 0.5) - 0.94), y - 7.25)
+            spray = math.exp(-3 * ripples)
+            factor = 0.37 + 0.48 * edge**2 + 1.23 * spray
+            z = -0.12 + 0.014 * cos(ripples * 15) + 0.013 * sin(y * 7.5 + x * 2)
+            pool.vertex((x, y, z), tint("#c6efff", factor))
+            if i * j:
+                k = j * nx + i
+                pool.faces.append((k - nx - 1, k - nx, k, k - 1))
     pool.object()
-    # Layers of falling ribbons. Travel per V grows as the water accelerates.
-    spray = fbm(68, (64, 4), (81, 14), (90, 36), n=256)
-    strands = smoothstep(0.35, 0.765, spray)
-    dye = mix(rgb("#095665"), rgb("#e4ffff"), strands)
+
+    # A broad sheet falls over the lip, with narrower, faster rivulets.
+    t, s = np.mgrid[:256, :256] / 256
+    chop = fbm(68, (21, 5), (36, 12), (94, 37), n=256)
+    streams = fbm(928, (51, 3), (85, 19), (107, 41), n=256)
+    r = np.mod(s + 0.023 * np.sin(tau * t) + chop * 0.041, 1.0)
+    strands = streams[np.arange(256)[:, None], (r * 256).astype(int)]
+    crest = smoothstep(0.16, 0.86, 0.54 * chop + 0.46 * strands)
+    dye = mix(rgb("#175e67"), rgb("#c7eff0"), crest)
     m = pbr_surface(
-        "Runnels", dye, spray * 0.014, 0.15 + 0.21 * strands, 0.11, depth=0.98, glow=dye, glow_strength=0.64
+        "Runnels", dye, crest * 0.011, 0.22 + 0.21 * strands, 0.14, depth=0.74, glow=dye, glow_strength=0.54
     )
-    m["blood_scroll"] = [0.0, -0.85]
-    streams = Batch("Spillway", m, smooth=True)
-    uvs = []
-    for k in range(24):
-        x = -0.67 + 0.099 * k + rng.uniform(-0.039, 0.035)
-        width = rng.uniform(0.022, 0.094)
-        reach = rng.uniform(1.12, 1.60)
-        if k in (0, 3, 17, 23):
-            reach += 0.225
+    m["blood_scroll"] = [0, -0.925]
+    water = Batch("Spillway", m, smooth=True)
+    uv = []
+    for k in range(29):
+        x = -0.735 + 0.087 * k
         start = rng.uniform(0, 1)
-        offset = rng.uniform(0.002, 0.053)
-        for idx in range(9):
-            t = idx / 8
-            y = 8.72 - reach * t
-            z = 1.155 + offset - 1.45 * t * t
-            w = width * (0.89 + t * 0.18)
-            for side in (-1, 1):
-                px = x + w * side + 0.039 * sin(t * 3.2 + k)
-                streams.vertex((px, y, z), tint("#def6ff", 0.56 + 0.42 * t))
-                uvs.append((px * 0.55, start - t * 0.66))
-            if idx:
-                a = len(uvs) - 4
-                streams.faces.append((a, a + 2, a + 3, a + 1))
-    streams.object(uvs=uvs)
-    swash = Batch("Foam", mat_simple_gloss("Foam", "#86d4d7", 0.33, 0.24, "#93e4de", 0.53))
-    for _ in range(184):
-        x, y = rng.uniform(-0.84, 1.88), rng.gauss(7.29, 0.215)
-        w, h = rng.uniform(0.014, 0.153), rng.uniform(0.011, 0.056)
-        z = -0.098 + rng.uniform(0.001, 0.043)
-        swash.faces.append(
-            swash.ring([(x - w, y, z), (x, y - h, z), (x + w, y, z), (x, y + h, z + 0.008)], "#b4e4d9")
-        )
-    swash.object()
+        offset = rng.uniform(-0.012, 0.015)
+        reach = 1.644 + 0.059 * sin(k * 0.55) + rng.uniform(-0.061, 0.076)
+        if k in (0, 4, 5, 12, 21, 26, 28):
+            reach += 0.163
+        w = rng.uniform(0.046, 0.073)
+        for i in range(17):
+            u = i / 16
+            y = 9.01 - reach * u
+            z = 1.175 + offset - 1.46 * u**2.97
+            v = 0.6 + 0.33 * abs(2 * u - 0.78) ** 2 + 0.27 * max(0, sin(k * 0.37))
+            for sign in (-1, 1):
+                px = x + w * sign * (1 + 0.27 * u) + 0.033 * sin(u * 3.1 + k * 0.67)
+                water.vertex((px, y, z), tint("#c9ffff", v))
+                uv.append((px * 0.38 + 0.021 * sin(3 * u), start - 0.817 * u))
+            if i:
+                a = len(uv) - 4
+                water.faces.append((a, a + 2, a + 3, a + 1))
+    water.object(uvs=uv)
 
 
 def courtyard(path):
@@ -514,7 +574,7 @@ def courtyard(path):
     road = Batch("Warrior's way", grain("Ochre quartzite", 73), 0.69)
     stone = Batch("Old masonry", grain("Limestone", 43), 0.59)
     iron = Batch("Patinated brass", mat_bronze(), 1.25)
-    light = Batch("Beacon fires", mat_simple_gloss("Lamp fire", "#ffa552", 0.75, 0, "#ff922d", 4.0))
+    light = Batch("Beacon fires", mat_simple_gloss("Lamp fire", "#ff6123", 0.77, 0, "#ff7c23", 2.45))
     flagstones(site, road, iron, rng)
     aqueduct(site, stone, iron, light, rng)
     water()
