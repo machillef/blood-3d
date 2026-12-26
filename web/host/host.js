@@ -10,7 +10,7 @@ if (!gl) {
 const maxSide = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
 const fullFloat = !!gl.getExtension("EXT_color_buffer_float");
 const hasFloatColor = fullFloat || !!gl.getExtension("EXT_color_buffer_half_float");
-const views = ["lit", "depth", "normal", "ao", "shadow", "roughness", "indirect", "bloom", "albedo", "haze"];
+const views = ["lit", "depth", "normal", "ao", "shadow", "roughness", "indirect", "bloom", "albedo", "haze", "lights"];
 let view = 0, hovered = null;
 const hud = document.getElementById("hud");
 hud.addEventListener("pointerover", e => { hovered = e.target.closest("button[data-key]"); });

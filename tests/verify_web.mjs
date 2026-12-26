@@ -211,7 +211,7 @@ try {
       }
       const haze = new Uint8Array(4);
       b.quality("high");
-      for (const view of ["normal","depth","ao","shadow","roughness","indirect","albedo","bloom","haze","lit"]) {
+      for (const view of ["normal","depth","ao","shadow","roughness","indirect","albedo","bloom","haze","lights","lit"]) {
         b.view(view);
         b.advance(0,true);
         if (view === "haze") gl.readPixels(gl.drawingBufferWidth >> 1, gl.drawingBufferHeight >> 1, 1,1,gl.RGBA,gl.UNSIGNED_BYTE,haze);

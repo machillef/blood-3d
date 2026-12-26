@@ -1,6 +1,25 @@
 /// One lighting model for meshes and the procedural plane.
 namespace b3d_web
 
+pub const LIGHT_LIST: str = r#"
+precision highp int;
+uniform vec4 u_lamps[48];  // position and range, linear colour and squared radius
+uniform vec4 u_tiles[19];  // 48 column masks followed by 28 row masks
+
+uint candidates(vec2 screen) {
+    ivec2 q = clamp(ivec2(screen*vec2(48.0,28.0)),ivec2(0),ivec2(47,27));
+    return uint(u_tiles[q.x>>2][q.x&3]) & uint(u_tiles[12+(q.y>>2)][q.y&3]);
+}
+
+int next_lamp(inout uint mask) {
+    // GLSL ES 3.00 has no findLSB. A single set bit converts exactly
+    // to a power of two. Its unbiased exponent is the lamp's index.
+    uint bit = mask & (0u-mask);
+    mask ^= bit;
+    return (floatBitsToInt(float(bit)) >> 23) - 127;
+}
+"#
+
 pub const LIGHT: str = r#"
 uniform mat4 u_sun_vp;
 uniform vec4 u_eye;
@@ -11,7 +30,7 @@ uniform vec4 u_horizon;    // xyz=horizon, w=floor_y
 uniform vec4 u_ground;     // xyz=ground, w=exposure
 uniform vec4 u_fog;        // x=start, y=end, z=passes, w=look
 uniform vec4 u_marks[4];   // centre and radius, then colour and height
-uniform vec4 u_lamps[48];  // pairs: (pos.xyz, range), (color.rgb, radius squared)
+#include_tiles
 
 uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digits it has.
 
@@ -229,9 +248,10 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
         sum += vis * u_sun_color.rgb * (diffuse / 3.14159265 * nl + ggx_spec(n,v,u_sun_dir.xyz,rough,f0));
     }
 
-    int lamp_count = int(u_zenith.w + 0.5);
-    for (int i = 0; i < 24; i++) {
-        if (i >= lamp_count) break;
+    if (view == 10) sum = vec3(0.0);
+    uint lamps = candidates(gl_FragCoord.xy*u_frame.xy);
+    while (lamps != 0u) {
+        int i = next_lamp(lamps);
         vec4 lp = u_lamps[i * 2];
         vec4 lc = u_lamps[i * 2 + 1];
         vec3 to = lp.xyz - at;
@@ -245,6 +265,7 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
         if (front <= 0.0 || dot(flat_n, l) <= -0.05) continue;
         sum += lc.rgb * fade / max(d2, max(0.01,lc.w)) * (diffuse / 3.14159265 * front + ggx_spec(n, v, l, rough, f0));
     }
+    if (view == 10) return sqrt(max(sum,vec3(0.0)));
     sum = ground_mark(sum, at, flat_n.y, u_marks[0], u_marks[1]);
     sum = ground_mark(sum, at, flat_n.y, u_marks[2], u_marks[3]);
     if (aerial) {

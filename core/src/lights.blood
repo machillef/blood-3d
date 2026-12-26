@@ -1,0 +1,41 @@
+/// Screen-space bounds for forward lighting. Each axis needs one bit per
+/// point light. Intersect a column and a row to get all candidates for a tile.
+namespace b3d
+
+/// The tangents from the eye to the circle (p,z,r), as slopes. If the
+/// eye plane cuts the sphere, use the entire axis. Orthographic cameras
+/// have parallel rays and need no division by depth.
+priv fn lamp_span(p: f32, z: f32, r: f32, half: f32, ortho: bool) -> (f32,f32) {
+    if ortho { return ((p-r)/half, (p+r)/half) }
+    if z <= r { return (-1.0,1.0) }
+    let d = (z-r)*(z+r)
+    let h = r * (p*p+d).sqrt()
+    ((p*z-h)/(d*half), (p*z+h)/(d*half))
+}
+
+/// Row zero is the bottom. All masks through 0xffffff fit exactly in f32.
+pub fn Packed.light_tiles(p: Packed, cols: u64, rows: u64) -> Vec<f32> {
+    let bits = Vec.filled(cols + rows, 0.0f32)
+    let g = p.globals
+    let eye = math.Vec3.new(g[48],g[49],g[50])
+    let right = math.Vec3.new(g[92],g[93],g[94])
+    let up = math.Vec3.new(g[96],g[97],g[98])
+    let dir = math.Vec3.new(g[100],g[101],g[102])
+    let ortho = g[99] < 0.0
+    let scale = if ortho { -g[99] / up.length() } else { 1.0 }
+    for i in 0..p.lamps.to_u64() {
+        let j = 104 + 8*i
+        let offset = math.Vec3.new(g[j],g[j+1],g[j+2]).sub(eye)
+        let (z,r) = (offset.dot(dir),g[j+3])
+        if !ortho && z+r <= 0.0 { continue }
+        let bit = (1u32 << i.to_u32()).to_f32()
+        for (axis,first,n) in [(right,0u64,cols),(up,cols,rows)] {
+            let half = axis.length()
+            let (lo,hi) = lamp_span(offset.dot(axis)/half, z, r, half*scale, ortho)
+            let start = ((lo*0.5+0.49999)*n.to_f32()).max(0.0).min(n.to_f32()).to_u64()
+            let end = ((hi*0.5+0.50001)*n.to_f32()).ceil().max(0.0).min(n.to_f32()).to_u64()
+            for k in start..end { bits[first+k] += bit }
+        }
+    }
+    bits
+}

@@ -58,7 +58,7 @@ pub struct Progs {
 }
 
 priv fn lighting() -> str {
-    LIGHT.replace("#include_lens", LENS).replace("#include_probe", PROBE_SAMPLE).replace("#include_filter", SKY_FILTER)
+    LIGHT.replace("#include_lens", LENS).replace("#include_probe", PROBE_SAMPLE).replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST)
 }
 
 pub fn Progs.compile() -> Progs needs { Gl } {
@@ -135,7 +135,7 @@ priv fn weather(v: View) needs { Gl } {
     Gl.uniform_vec4("u_weather", v.clouds.to_f64(), 0.36+2.0*v.drift, 0.50-v.drift, 34.2)
 }
 
-priv fn light(g: [f32], v: View) needs { Gl } {
+priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
     weather(v)
     Gl.uniform_mat4("u_view_proj", g[0..16])
     Gl.uniform_mat4("u_sun_vp", g[16..32])
@@ -147,6 +147,7 @@ priv fn light(g: [f32], v: View) needs { Gl } {
     u4("u_ground", g, 76)
     u4("u_fog", g, 88)
     Gl.uniform_vec4v("u_lamps", g[104..b3d.GRADE])
+    Gl.uniform_vec4v("u_tiles", tiles)
     Gl.uniform_vec4v("u_marks", g[b3d.GRADE+4..b3d.GRADE+20])
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_int("u_contact", 7)
@@ -198,11 +199,11 @@ priv fn contacts(progs: Progs, v: View, g: [f32]) needs { Gl } {
 
 /// Use the depth prepass even on scenes without contact shade. In-scatter
 /// affects reflections on surfaces, translucent meshes and bloom sources.
-priv fn scatter(mut progs: Progs, v: View, g: [f32]) needs { Gl } {
+priv fn scatter(mut progs: Progs, v: View, g: [f32], tiles: [f32]) needs { Gl } {
     Gl.disable(DEPTH_TEST)
     Gl.disable(CULL_FACE)
     if progs.haze == 0 {
-        progs.haze = Gl.program("haze", POST_VS, HAZE_FS.replace("#include_lens", LENS).replace("#include_filter", SKY_FILTER))
+        progs.haze = Gl.program("haze", POST_VS, HAZE_FS.replace("#include_lens", LENS).replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST))
     }
     let div = if v.quality == 3 { 4i32 } else { 6i32 }
     target(HAZE, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
@@ -212,6 +213,7 @@ priv fn scatter(mut progs: Progs, v: View, g: [f32]) needs { Gl } {
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_mat4("u_sun_vp", g[16..32])
     Gl.uniform_vec4v("u_lamps", g[104..b3d.GRADE])
+    Gl.uniform_vec4v("u_tiles", tiles)
     Gl.uniform_vec4("u_volume", v.haze.to_f64(), v.height.to_f64(), if v.quality == 3 { 16.0 } else { 8.0 }, 0.0)
     weather(v)
     lens(g)
@@ -312,7 +314,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     if plane is .Some(y) {
         if progs.reflected == 0 {
             let source = lighting()
-            progs.reflected = Gl.program("reflection", PART_VS, REFLECT_FS.replace("#include_filter", SKY_FILTER))
+            progs.reflected = Gl.program("reflection", PART_VS, REFLECT_FS.replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST))
             progs.planar = Gl.program("planar", PART_VS, PART_FS.replace("#include_light", "#define PLANAR\n$source"))
         }
         mirror(progs.reflected, p, v, y)
@@ -343,13 +345,14 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     Gl.bind_fbo_tex(6, 5)
     Gl.bind_fbo_tex(7, CONTACT)
     Gl.bind_fbo_tex(8, PROBE)
-    if v.haze > 0.0 { scatter(mut progs, v, g) } else { Gl.release(HAZE) }
+    let tiles = p.light_tiles(48,28)
+    if v.haze > 0.0 { scatter(mut progs, v, g, tiles) } else { Gl.release(HAZE) }
     Gl.bind_fbo_tex(11, HAZE)
     // The plane is coplanar with some games' own ground. Draw it first at equal depth.
     if g[83] >= 0.0 {
         Gl.disable(CULL_FACE)
         Gl.use_program(progs.floor)
-        light(g, v)
+        light(g, v, tiles)
         u4("u_floor", g, 80)
         u4("u_center", g, 84)
         Gl.draw_arrays(TRIANGLES, 0, 6)
@@ -358,11 +361,11 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     let fast = view == 0 && (quality == 0 || (v.probe == 1.0 && (if quality == 3 { sun_size > 0.5 } else { sun_size > 0.0 })))
     let solid = if fast { progs.tier[quality.to_u64()] } else { progs.part }
     if plane.is_some() {
-        materials(progs.planar, g, v)
+        materials(progs.planar, g, v, tiles)
         Gl.uniform_int("u_mirror", 9)
         Gl.bind_fbo_tex(9, MIRROR)
     }
-    materials(solid, g, v)
+    materials(solid, g, v, tiles)
     let active = solid
     let masked = false
     Gl.blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
@@ -593,9 +596,9 @@ priv fn shapes(progs: Progs, p: b3d.Packed, sun: bool) needs { Gl } {
     }
 }
 
-priv fn materials(id: u32, g: [f32], v: View) needs { Gl } {
+priv fn materials(id: u32, g: [f32], v: View, tiles: [f32]) needs { Gl } {
     Gl.use_program(id)
-    light(g, v)
+    light(g, v, tiles)
     Gl.uniform_int("u_albedo", 0)
     Gl.uniform_int("u_normal", 1)
     Gl.uniform_int("u_rough", 2)

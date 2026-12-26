@@ -322,3 +322,39 @@ test "unshadowed lamps use no cube and never shift the cubes of their neighbours
         assert refused(scene_json(s).encode()).contains("at most 24")
     }
 }
+
+test "light tiles cover every ray crossing a bulb and keep all 24 bits" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of("")?
+        let lib = Library.new()
+        let posed = pose(s, lib, lib.cast(s, ""))
+        let sent = Sent.new()
+        let eye = math.Vec3.new(1.0,3.0,5.0)
+        s.lamps = [Lamp { id: "fill-$k", shadows: false, position: math.Vec3.ZERO, range: 0.8 } for k in 0..MAX_LIGHTS]
+        s.lamps[1].position = math.Vec3.new(-1.55,0.43,-0.85)
+        s.lamps[2].position = eye
+        s.lamps[3].position = eye.scale(1.7)
+        for height in [0.0f32,3.6f32] {
+            let camera = Camera { eye, target: math.Vec3.ZERO, fov: 53.0, ortho: height }
+            let p = pack_live(s, lib, posed, mut sent, Shot { w: 160, h: 90, passes: 1, camera })?
+            let tiles = p.light_tiles(48,28)
+            let middle = tiles[24].to_u32() & tiles[48+14].to_u32()
+            assert (middle & 0xfffff1) == 0xfffff1 && (middle & 4) != 0
+            assert (tiles[0].to_u32() & 1) == 0
+            if height == 0.0 { assert (middle & 8) == 0 }
+            for y in 0..90u64 { for x in 0..160u64 {
+                let u = (x.to_f32()+0.5)/160.0
+                let v = (y.to_f32()+0.5)/90.0
+                let (origin,dir) = screen_ray(camera, 16.0/9.0, u, 1.0-v)
+                let mask = tiles[(u*48.0).to_u64()].to_u32() & tiles[48+(v*28.0).to_u64()].to_u32()
+                for i in 0..4u64 {
+                    let l = s.lamps[i]
+                    let d = l.position.sub(origin)
+                    if (height > 0.0 || d.dot(dir) >= 0.0) && d.cross(dir).length() < l.range {
+                        assert (mask & (1u32 << i.to_u32())) != 0
+                    }
+                }
+            } }
+        }
+    }
+}
