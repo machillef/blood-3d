@@ -11,7 +11,7 @@ from mathutils.bvhtree import BVHTree
 
 from courts import Site, grain, ground_z
 from craft import Batch, radial, tint
-from materials import clear_scene, export_glb, mat_simple_gloss, smoothstep
+from materials import clear_scene, export_glb, mat_simple_gloss, smoothstep, rgb, mix
 
 
 def spray():
@@ -65,11 +65,16 @@ def spray():
                     False,
                 )
     stroke(0.48, 0.845, 0.022, 0.15, 0.048, 1.05, False)
-    image = bpy.data.images.new("Hand of ash", n, n, alpha=True)
+    return cutout("Ash leaves", rgba, 0.235)
+
+
+def cutout(name, rgba, thin):
+    n = len(rgba)
+    image = bpy.data.images.new(name, n, n, alpha=True)
     image.pixels.foreach_set(rgba.ravel())
     image.pack()
-    m = mat_simple_gloss("Ash leaves", "#ffffff", 0.82)
-    m["blood_translucency"] = 0.235
+    m = mat_simple_gloss(name, "#ffffff", 0.82)
+    m["blood_translucency"] = thin
     tree = m.node_tree
     tex = tree.nodes.new("ShaderNodeTexImage")
     tex.image = image
@@ -248,13 +253,13 @@ def breeze(plants):
                 b.location = (0.087 * cos(9 * t + a), 0.058 * sin(7 * t - a), 0.073 * cos(13 * t + a))
             b.keyframe_insert("location", frame=k + 1)
 
-    for part, flex in plants:
-        obj = part.object()
+    for obj, flex in plants:
         obj.parent = rig
         obj.modifiers.new(name="Wind", type="ARMATURE").object = rig
         groups = [obj.vertex_groups.new(name=name) for name in bones]
         buckets = {}
-        for i, ((x, y, z), w) in enumerate(zip(part.points, flex)):
+        for i, (vert, w) in enumerate(zip(obj.data.vertices, flex)):
+            x, y, z = vert.co
             wave = (0.112 * x - 0.054 * y + 0.034 * z + 0.058 * sin(1.3 * y + 0.6 * x)) * phases
             base = math.floor(wave)
             f = wave - base
@@ -272,6 +277,77 @@ def breeze(plants):
     scene.frame_set(1)
 
 
+def meadow(site, walls, ground):
+    """Small combs of bent grass, in loose drifts along the damp verges."""
+    n = 256
+    rgba = np.zeros((n, n, 4), np.float32)
+    rng = random.Random(871)
+    v, u = (np.mgrid[:n, :n] + 0.5) / n
+    for i in range(17):
+        # Individual leaves fan out from one crown. Paint a fold
+        # down the centre and let the blade tip catch more sky.
+        side = rng.uniform(-0.95, 0.95)
+        off = 0.5 + side * 0.138 + rng.uniform(-0.067, 0.067)
+        stride = side * 0.31
+        arch = rng.uniform(-0.091, 0.091)
+        h = min(0.939, rng.uniform(0.46, 1.083) * (1 - 0.28 * abs(side)))
+        w = rng.uniform(0.021, 0.044)
+        t = v / h
+        x = off + stride * t**1.26 + arch * np.sin(t * math.pi)
+        r = w * (1 - 0.72 * t) * smoothstep(1, 0.85, t)
+        q = (u - x) / np.maximum(0.0001, r)
+        mask = (np.abs(q) < 1) & (u > 0.024) & (u < 0.976) & (v > 0.024)
+        light = (0.61 + 0.31 * t + 0.16 * (q > 0) + 0.056 * (q < -0.62)) * rng.uniform(0.76, 1.12)
+        col = mix(
+            rgb("#5d7549"),
+            rgb(rng.choice(["#d4d367", "#e2e68b", "#7ead52", "#94bd69"])),
+            smoothstep(0.008, 0.76, t),
+        )
+        rgba[mask, :3] = np.clip((col * light[..., None])[mask], 0, 1)
+        rgba[mask, 3] = 1
+    mat = cutout("Oat grass", rgba, 0.28)
+    blades = Batch("Orchard grass", mat)
+    uv = []
+    flex = []
+    x, y = np.random.default_rng(316).uniform([-12.4, -6.1], [12.4, 6.2], (9000, 2)).T
+    gaps = site.clear(x, y)
+    for px, py, gap in zip(x, y, gaps):
+        density = (
+            0.235
+            + 0.3 * cos(px * 2.51 + py)
+            + 0.28 * sin(py * 4.51 - px * 0.73)
+            + 0.24 * cos(px * 5.61 + py * 4.27)
+            + 0.28 * math.exp(-gap * 2)
+        )
+        if gap < 0.17 or rng.random() > density or ((px - 0.5) / 3.81) ** 2 + ((py - 8.1) / 2.34) ** 2 < 1:
+            continue
+        size = rng.uniform(0.235, 0.566) * min(1.0, 0.63 + 0.51 * gap)
+        z = ground(px, py)
+        if walls.find_nearest((px, py, z), size * 0.69)[0] is not None:
+            continue
+        heading = rng.uniform(-1.23, 1.23)
+        w = Vector((cos(heading), sin(heading), 0)) * size
+        lean = rng.uniform(0.14, 0.51)
+        lift = Vector((-0.077, lean, rng.uniform(0.48, 0.78))) * size
+        base = Vector((px, py, z - size * 0.105))
+        corners = [(0.13, 0.0), (0.87, 0.0), (1.0, 1.0), (0.0, 1.0)]
+        points = [tuple(base + (u - 0.5) * w + v * lift) for u, v in corners]
+        q = rng.uniform(0.52, 0.97)
+        blades.faces.append(blades.ring(points, (q, q, q * 0.94)))
+        uv.extend(corners)
+        flex.extend([0, 0, size * 0.61, size * 0.61])
+    obj = blades.object(uvs=uv)
+    # A cluster stands in for many slender leaves with different
+    # orientations. Give the cluster as a whole a domed normal.
+    normals = []
+    for pg in obj.data.polygons:
+        for i in pg.vertices:
+            u, v = uv[i]
+            normals.append((pg.normal * 0.37 + Vector((0.86 * (u - 0.5), 0.1, 0.67 + 0.42 * v))).normalized())
+    obj.data.normals_split_custom_set(normals)
+    return (obj, flex)
+
+
 def garden(path):
     from courts import TREES, terrain, build_walls
 
@@ -286,7 +362,7 @@ def garden(path):
     wood = Batch("Root and bough", grain("Bark", 603, 128), 1.1)
     leaves = Sprigs("Ash fronds", spray(), walls, 0.16, 0.95)
     fern = Sprigs("Bracken", leaves.mat, walls, 0, 0.39)
-    tuft = Batch("Bent grass", mat_simple_gloss("Sedges", "#ffffff", 0.88))
+    tuft = Batch("Sorrel and reeds", mat_simple_gloss("Sedges", "#ffffff", 0.88))
     rocks = Batch("Basalt drift", grain("Moss", 497, 256, True), 0.97)
     for x, y, s, kind in TREES:
         tree(wood, leaves, rng, x, y, ground(x, y), s, kind)
@@ -320,19 +396,6 @@ def garden(path):
                 col = rng.choice(["#628245", "#899e4a", "#487953", "#5f8e61", "#96b751"])
                 end = radial(px, py, rng.uniform(0.3, 0.87) * size, a, z + rng.uniform(0.41, 0.96) * size)
                 fern.fan((px, py, z - 0.04), end, size * 0.84, a + tau / 4, col)
-        size = rng.uniform(0.12, 0.33)
-        for k in range(9):
-            a = 2.399 * k
-            ox = px + size * rng.uniform(-0.7, 0.7)
-            oy = py + size * rng.uniform(-0.7, 0.7)
-            tip = radial(ox, oy, size * 0.49, a, z + size * rng.uniform(0.51, 1.27))
-            left = radial(ox, oy, 0.031, a + 1.57, z - 0.066)
-            right = radial(ox, oy, 0.031, a - 1.57, z - 0.066)
-            col = rng.choice(["#778e49", "#c9b254", "#86a858", "#a4bb63"])
-            tuft.faces.append(
-                [tuft.vertex(left, "#385739"), tuft.vertex(right, "#365538"), tuft.vertex(tip, col)]
-            )
-
     # Broken joint stones, little slivers of slate and fern heads between courses.
     for k in range(220):
         cx, cy = site.point(rng.uniform(0, site.length), rng.choice([-1, 1]) * rng.uniform(1.075, 1.49))
@@ -418,5 +481,5 @@ def garden(path):
                 tuft.beam(mid, tip, 0.026, "#be9244", 0.017, 5)
     for part in (wood, rocks, tuft):
         part.object()
-    breeze([(leaves, leaves.flex()), (fern, fern.flex())])
+    breeze([(leaves.object(), leaves.flex()), (fern.object(), fern.flex()), meadow(site, walls, ground)])
     export_glb(path, skin=True)
