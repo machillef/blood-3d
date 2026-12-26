@@ -204,7 +204,7 @@ try {
       const b = window.__B3D, gl = document.querySelector("#gl").getContext("webgl2");
       const initial = b.quality(), hash = b.tell().hash;
       const targets = {};
-      for (const level of ["ultra", "high", "low", "medium"]) {
+      for (const level of ["ultra", "high", "low", "auto", "medium"]) {
         b.quality(level);
         b.advance(0, true);
         targets[level] = b.targets();
@@ -222,6 +222,7 @@ try {
     });
     assert.ok(config.same);
     assert.equal(config.error, 0);
+    assert.deepEqual(config.targets.auto[2], config.targets.high[2]);
     assert.equal(!!config.targets.high[8], config.hdr);
     assert.equal(!!config.targets.low[8], false);
     assert.equal(!!config.targets.low[13], false);

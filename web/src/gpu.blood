@@ -221,15 +221,20 @@ priv fn scatter(mut progs: Progs, v: View, g: [f32]) needs { Gl } {
 }
 
 /// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
-pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air, sun_size: f32, tick: u64) needs { Gl } {
-    let quality = Gl.quality()
+pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air, sun_size: f32, tick: u64, auto_level: i32) needs { Gl } {
+    let requested = Gl.quality()
+    let quality = if requested == 4 { auto_level } else { requested }
     let view = Gl.view()
     let limit = Gl.max_side()
     let edge: i32 = match quality { 0 => 1024, 1 => 1536, 2 => 2048, _ => 3072 }
     let shadow_res = std.num.min(limit, edge)
     // Let the browser scale the finished canvas. FXAA must see exact texel centres.
     // Small windows are already cheap, so use every pixel they have.
-    let budget: f32 = match quality { 0 => 1152.0 * 648.0, 1 => 1440.0 * 810.0, _ => p.w.to_f32() * p.h.to_f32() }
+    let budget: f32 = match quality {
+        0 => 1152.0 * 648.0
+        1 => 1440.0 * 810.0
+        _ => if requested == 4 { 1920.0 * 1080.0 } else { p.w.to_f32() * p.h.to_f32() }
+    }
     let scale = (budget / (p.w.to_f32() * p.h.to_f32())).sqrt().min(1.0).min(limit.to_f32() / std.num.max(p.w, p.h).to_f32())
     let out_w = std.num.max((p.w.to_f32() * scale).round().to_i32(), 1)
     let out_h = std.num.max((p.h.to_f32() * scale).round().to_i32(), 1)

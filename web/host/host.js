@@ -22,7 +22,8 @@ const persist = !manual || options.has("save");
 const saveKey = (p, n) => manual ? "blood-3d.test" : "blood-3d.save." + str(p, n);
 if (manual) document.body.classList.add("manual");
 const quality = document.querySelector("#quality");
-if (!manual) try { const q = localStorage.getItem("blood-3d.quality"); if ([...quality.options].some(o => o.value === q)) quality.value = q; } catch {}
+if (manual) quality.value = "medium";
+else try { const q = localStorage.getItem("blood-3d.quality"); if ([...quality.options].some(o => o.value === q)) quality.value = q; } catch {}
 quality.addEventListener("change", () => {
   if (!manual) try { localStorage.setItem("blood-3d.quality", quality.value); } catch {}
   quality.blur();

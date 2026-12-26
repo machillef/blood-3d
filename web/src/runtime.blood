@@ -29,6 +29,7 @@ pub struct App<G: b3d.Game> {
     fps_accum: f64 = 0.0
     fps_frames: u32 = 0
     last_fps: u32 = 60
+    pace: b3d.FrameBudget = b3d.FrameBudget {}
     tick_ms_ema: f64 = 0.0
     last_hash: str = "0000000000000000"
     muted: bool = false
@@ -209,18 +210,18 @@ priv fn App.step_one<G: b3d.Game>(mut a: App<G>) needs { Page, Audio } {
     if a.stages[0].music != a.music { a.music = a.stages[0].music.clone(); Audio.music(a.music) }
 }
 
-priv fn draw_stage(mut progs: Progs, mut s: b3d.Stage, w: u32, h: u32) -> str needs { Gl } {
+priv fn draw_stage(mut progs: Progs, mut s: b3d.Stage, w: u32, h: u32, level: i32) -> str needs { Gl } {
     let posed = b3d.pose(s.scene, s.set.lib, s.cast)
     let hash = posed.hash.clone()
     let shot = b3d.Shot { w, h, passes: 1, camera: s.scene.camera, quick: true, marks: s.marks }
     let packed = provide { WebGlUpload } { try b3d.pack_live(s.scene, s.set.lib, posed, mut s.set.sent, shot) }
-    if packed is .Ok(p) { render_packed(mut progs, p, s.fx.rows(s.scene), s.scene.air, s.scene.sun.size, s.scene.tick) }
+    if packed is .Ok(p) { render_packed(mut progs, p, s.fx.rows(s.scene), s.scene.air, s.scene.sun.size, s.scene.tick, level) }
     hash
 }
 
 priv fn App.draw_now<G: b3d.Game>(mut a: App<G>) needs { Gl } {
     if !a.progs.ready || a.stages.len() == 0 { return }
-    a.last_hash = draw_stage(mut a.progs, mut a.stages[0], a.width, a.height)
+    a.last_hash = draw_stage(mut a.progs, mut a.stages[0], a.width, a.height, a.pace.level)
 }
 
 priv fn hex_rgb(c: u32) -> (f32, f32, f32) {
@@ -317,6 +318,9 @@ priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
 pub fn App.frame<G: b3d.Game>(mut a: App<G>, now_ms: f64) needs { Gl, Page, Audio } {
     if !a.ready_ok { return }
     let dt = if a.last_ms < 0.0 { DT } else { ((now_ms - a.last_ms) / 1000.0).max(0.001).min(0.1) }
+    if Gl.quality() == 4 {
+        if a.last_ms >= 0.0 { a.pace.observe(now_ms-a.last_ms) }
+    } else { a.pace = b3d.FrameBudget {} }
     a.last_ms = now_ms
     a.accum += dt
     let steps: u32 = 0
@@ -338,7 +342,8 @@ pub fn App.frame<G: b3d.Game>(mut a: App<G>, now_ms: f64) needs { Gl, Page, Audi
         let ms_i = us / 1000
         let ms_f = us % 1000
         let pad = if ms_f < 10 { "00$ms_f" } else if ms_f < 100 { "0$ms_f" } else { "$ms_f" }
-        Page.text("#perf-fps", "${a.last_fps} FPS")
+        let suffix = if Gl.quality() == 4 { match a.pace.level { 0 => " Low", 1 => " Medium", _ => " High" } } else { "" }
+        Page.text("#perf-fps", "${a.last_fps} FPS$suffix")
         Page.text("#perf-tick", "$ms_i.$pad ms/tick")
         Page.text("#perf-hash", "#${a.last_hash[0..8]}")
         a.fps_frames = 0
