@@ -264,6 +264,13 @@ priv fn moves(script: str) -> Vec<(u64, Vec<u8>)> fails { Fault } {
     }
     out
 }
+/// The pose hash covers actors and geometry. Report the camera separately
+/// so a change of framing is visible even in a replay with no pictures.
+pub fn Stage.snapshot(s: Stage, hash: str, move game: std.json.Value) -> Obj {
+    obj().put("tick", count(s.scene.tick)).put("hash", text(hash))
+        .put("camera", camera_json(s.scene.camera)).put("game", move game)
+}
+
 /// Plays a script and tells how the game stands. Saves a picture of the end when `out` names a file.
 pub fn rehearse<G: Game>(path: str, script: str, out: str) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
     let s = Stage.open(path)?
@@ -289,7 +296,7 @@ pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]
         for t in 0..std.num.min(ticks,stop-elapsed) {
             if frames.len() < offsets.len() && elapsed == offsets[frames.len()] {
                 let hash = pose(s.scene, s.set.lib, s.cast).hash
-                frames.push(obj().put("tick", count(s.scene.tick)).put("hash", text(hash)).put("game", g.tell()).done())
+                frames.push(s.snapshot(hash, g.tell()).done())
             }
             let i = Input {}
             for k in keys { i.keys[k.to_u64()] = if t == 0 && !before.contains(k) { 3 } else { 1 } }
@@ -306,7 +313,7 @@ pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]
         let png = try { image.png_encode(shot)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
         write_file(out, png)?
     }
-    let end = obj().put("tick", count(s.scene.tick)).put("hash", text(posed.hash)).put("game", g.tell()).done()
+    let end = s.snapshot(posed.hash, g.tell()).done()
     if offsets.len() == 0 { return end }
     frames.push(move end)
     list(move frames)

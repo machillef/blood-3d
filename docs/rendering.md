@@ -6,6 +6,35 @@ WGSL pipeline with stochastic sampling and ray intersections. Compare game
 state and geometry across backends and use each backend's own images to
 judge its lighting.
 
+## Compare two runs
+
+Capture the same script with two builds. For example, save the first
+game as `build/before.html`, build the next one and run this pair.
+
+```sh
+node tools/web-frame.mjs build/before.html build/before --keys "1 n, 60" --frames 8 --step 1 --quality high --no-hud
+node tools/web-frame.mjs dist/arcane.html build/after --keys "1 n, 60" --frames 8 --step 1 --quality high --no-hud
+python3 tools/compare-frames.py build/before build/after --view lit
+```
+
+The capture tool isolates the script from desktop input. In a headed
+browser even a stationary pointer can move the camera during a screenshot.
+`--no-hud` hides the overlay, including bars, damage numbers and gradients.
+Leave it out when evaluating gameplay. With `--native build/arcane`, the
+tool compares each tick, pose and game state against one native rehearsal.
+At 16:9 it also checks cameras if both builds report them.
+
+The optional comparison script uses NumPy and Pillow. It checks the
+framing, pose and game state before reporting errors in displayed RGB
+units. For new artwork use `--art` to allow pose changes. Older games
+may omit camera data. Check `cameraChecked` in the report. A larger
+reference must have an integer scale factor and the same framing. Each
+output pixel then averages its patch of reference pixels. Use
+`--clip x,y,width,height` at the corresponding scale to compare a detail.
+`motionRms` measures how much the RGB error changes from the previous
+capture. For a strict regression check, `--limit 0` fails on any changed
+channel. Use the same browser and GPU when judging small differences.
+
 ## Compare lighting at a frozen tick
 
 In an offline build at `#manual`, run

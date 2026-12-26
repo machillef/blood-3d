@@ -12,7 +12,7 @@ const { chromium } = createRequire(import.meta.url)("playwright");
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
-  states: { type: "boolean" },
+  states: { type: "boolean" }, "no-hud": { type: "boolean" },
   frames: string, step: string, profile: string, native: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
 const [file, dir] = positionals;
@@ -68,6 +68,16 @@ try {
   page.on("pageerror", e => errors.push(e.message));
   page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
   page.on("request", r => { if (/^https?:/.test(r.url())) errors.push(r.url()); });
+  // A headed screenshot can dispatch pointermove at the desktop cursor,
+  // even if the operator never touches it. Keep the camera, hover state
+  // and held keys driven solely by the script. Interactive #manual pages
+  // and the browser input tests still use the normal event handlers.
+  await page.addInitScript(() => {
+    for (const type of ["pointermove", "pointerover", "pointerout", "pointerdown", "pointerup",
+                        "pointercancel", "click", "wheel", "keydown", "keyup", "blur"]) {
+      addEventListener(type, e => e.stopImmediatePropagation(), true);
+    }
+  });
   if (values.ldr || values.half) await page.addInitScript(ldr => {
     const proto = WebGL2RenderingContext.prototype, get = proto.getExtension;
     proto.getExtension = function(name) {
@@ -82,6 +92,9 @@ try {
   }
   if (count) await page.addInitScript(trackStorage);
   await page.goto(pathToFileURL(resolve(file)).href + (values.load || values.save ? "#manual&save" : "#manual"));
+  const hud = !values["no-hud"];
+  await page.addStyleTag({ content: "body * { pointer-events: none !important }" +
+    (hud ? "" : "#hud, #world-bars, #world-pops { visibility: hidden !important }") });
   await page.waitForFunction(() => window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error"), null, { timeout: 45000 });
   assert.deepEqual(errors, []);
   const info = await page.evaluate(quality => {
@@ -98,7 +111,7 @@ try {
       timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
   }, values.quality);
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
-  const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, clip, relight, frames: [] };
+  const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, hud, clip, relight, frames: [] };
   let cursor = 0, elapsed = 0, held = [];
   for (const [i, stop] of offsets.entries()) {
     // Split holds at sample boundaries without turning them into repeated presses.
@@ -146,8 +159,14 @@ try {
     const args = ["--keys", script.join(", ") || "1", "--at", offsets.join(",")];
     if (values.load) args.push("--load", values.load);
     const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8", maxBuffer: 16 << 20 }));
-    assert.deepEqual(report.frames.map(({ tick, hash, game }) => ({ tick, hash, game })), native);
+    const state = ({ tick, hash, game }) => ({ tick, hash, game });
+    assert.deepEqual(report.frames.map(state), native.map(state));
     report.nativeMatch = true;
+    // Native rehearsals use 16:9. Other viewports can frame the same pose differently.
+    if (width*9 === height*16 && native[0].camera && report.frames[0].camera) {
+      assert.deepEqual(report.frames.map(f => f.camera), native.map(f => f.camera));
+      report.cameraMatch = true;
+    }
   }
   if (values.save) {
     const save = await page.evaluate(key => localStorage.getItem(key), slot);
