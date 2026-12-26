@@ -53,17 +53,21 @@ pub fn Sent.new() -> Sent { Sent { key: "", first: [], materials: [], slots: [],
 /// bytes to find a candidate, then check every byte before sharing its slot.
 /// Different encodings and alpha coverage rules require different mip chains.
 priv struct Uploads { next: u32 = 1, shared: Map<str, (u64, u64, u32)> }
-priv fn Uploads.texture(mut u: Uploads, lib: Library, model: u64, k: u64, kind: u32, cut: u32, table: Transfers) -> u32 needs { Gpu } fails { Fault } {
+priv fn Uploads.texture(mut u: Uploads, lib: Library, model: u64, k: u64, kind: u32, cut: u32, single: bool, table: Transfers) -> u32 needs { Gpu } fails { Fault } {
     let img = lib.models[model].images[k]
     let d = Digest {}
     for i in 0..16u64 { d.word(img.pixels[(img.pixels.len() - 1) * i / 15].to_u64()) }
-    let key = "${img.w} ${img.h} $kind $cut ${d.h}"
+    let key = "${img.w} ${img.h} $kind $cut $single ${d.h}"
     if u.shared.lookup(key) is .Some(hit) {
         if (model == hit.0 && k == hit.1) || lib.models[hit.0].images[hit.1].pixels == img.pixels { return hit.2 }
     }
-    let (levels, pixels) = shrunk(img, kind != 1, cut, table)
     let slot = u.next
-    Gpu.texture(slot, kind, img.w, img.h, levels, pixels)?
+    if single {
+        Gpu.texture(slot, kind, img.w, img.h, 1, img.pixels)?
+    } else {
+        let (levels, pixels) = shrunk(img, kind != 1, cut, table)
+        Gpu.texture(slot, kind, img.w, img.h, levels, pixels)?
+    }
     u.shared.insert(key, (model, k, slot))
     u.next += 1
     slot
@@ -105,7 +109,7 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
                         (255.0 * m.cutoff / m.color.w).ceil().min(255.0).to_u32()
                     } else { 0 }
                     let kind: u32 = if cut > 0 { 2 } else if role == 0 || role == 3 { 0 } else { 1 }
-                    slots[role] = uploads.texture(lib, i, k, kind, cut, table)?
+                    slots[role] = uploads.texture(lib, i, k, kind, cut, m.single_level[role], table)?
                 }
             }
             u.slots.push(slots)

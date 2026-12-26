@@ -14,7 +14,7 @@ pub struct ExportOptions {
     pub lights: bool = true
 }
 
-priv struct Writer3 { bin: std.bytes.Bytes, views: Vec<std.json.Value>, accessors: Vec<std.json.Value>, images: Vec<std.json.Value>, places: Map<str, u64>, transmits: bool = false }
+priv struct Writer3 { bin: std.bytes.Bytes, views: Vec<std.json.Value>, accessors: Vec<std.json.Value>, images: Vec<std.json.Value>, textures: Vec<std.json.Value>, linear: bool = false, places: Map<str, u64>, transmits: bool = false }
 priv fn Writer3.view(mut w: Writer3, bytes: [u8]) -> u64 {
     while w.bin.len() % 4 != 0 { w.bin.push_byte(0) }
     w.views.push(obj().put("buffer", count(0)).put("byteOffset", count(w.bin.len())).put("byteLength", count(bytes.len())).done())
@@ -43,7 +43,7 @@ priv fn Writer3.norm_u8_vec4(mut w: Writer3, bytes: [u8], n: u64, normalized: bo
     w.accessors.len() - 1
 }
 /// Refers to image `i` of a model, and writes it the first time.
-priv fn Writer3.texture(mut w: Writer3, lib: Library, model: u64, i: u64) -> Obj fails { Fault } {
+priv fn Writer3.texture(mut w: Writer3, lib: Library, model: u64, i: u64, single: bool) -> Obj fails { Fault } {
     let name = "$model $i"
     if w.places.lookup(name).is_none() {
         let png = try { image.png_encode(lib.models[model].images[i])? } catch { _ => fail Fault { code: "bad_image", says: "a texture cannot be encoded" } }
@@ -51,7 +51,17 @@ priv fn Writer3.texture(mut w: Writer3, lib: Library, model: u64, i: u64) -> Obj
         w.images.push(obj().put("bufferView", count(view)).put("mimeType", text("image/png")).done())
         w.places.insert(name.clone(), w.images.len() - 1)
     }
-    obj().put("index", count(w.places.lookup(name) ?? 0))
+    let key = "$name $single"
+    if w.places.lookup(key).is_none() {
+        let texture = obj().put("source", count(w.places.lookup(name) ?? 0))
+        if single {
+            w.linear = true
+            texture = (move texture).put("sampler", count(0))
+        }
+        w.places.insert(key.clone(), w.textures.len())
+        w.textures.push((move texture).done())
+    }
+    obj().put("index", count(w.places.lookup(key) ?? 0))
 }
 priv fn matrix_json(t: math.Transform) -> std.json.Value {
     list([exact(x) for x in [t.x_axis.x, t.x_axis.y, t.x_axis.z, 0.0f32, t.y_axis.x, t.y_axis.y, t.y_axis.z, 0.0f32, t.z_axis.x, t.z_axis.y, t.z_axis.z, 0.0f32, t.translation.x, t.translation.y, t.translation.z, 1.0f32]])
@@ -63,8 +73,8 @@ priv fn add_material(mut w: Writer3, lib: Library, mut materials: Vec<std.json.V
     if shared.lookup(look) is .Some(existing) { return existing }
     let k = painted(lib.models[model_idx].materials[mat_idx], paint)
     let pbr = obj().put("baseColorFactor", list([exact(k.color.x), exact(k.color.y), exact(k.color.z), exact(k.color.w)])).put("metallicFactor", exact(k.metallic)).put("roughnessFactor", exact(k.roughness))
-    if k.image is .Some(i) { pbr = (move pbr).put("baseColorTexture", w.texture(lib, model_idx, i)?.done()) }
-    if k.rough_map is .Some(i) { pbr = (move pbr).put("metallicRoughnessTexture", w.texture(lib, model_idx, i)?.done()) }
+    if k.image is .Some(i) { pbr = (move pbr).put("baseColorTexture", w.texture(lib, model_idx, i, k.single_level[0])?.done()) }
+    if k.rough_map is .Some(i) { pbr = (move pbr).put("metallicRoughnessTexture", w.texture(lib, model_idx, i, k.single_level[2])?.done()) }
     let o = obj().put("name", text(k.name)).put("pbrMetallicRoughness", (move pbr).done()).put("doubleSided", flag(k.double_sided))
     let pigment = k.translucency > 0.0 && k.transmission_color.is_none()
     if k.scroll != math.Vec2.ZERO || k.mirror_y.is_some() || k.glow_depth > 0.0 || pigment {
@@ -75,14 +85,14 @@ priv fn add_material(mut w: Writer3, lib: Library, mut materials: Vec<std.json.V
         if k.mirror_y is .Some(y) { extras = (move extras).put("blood_mirror_y", exact(y)) }
         o = (move o).put("extras", (move extras).done())
     }
-    if k.normal_map is .Some(i) { o = (move o).put("normalTexture", w.texture(lib, model_idx, i)?.put("scale", exact(k.relief)).done()) }
+    if k.normal_map is .Some(i) { o = (move o).put("normalTexture", w.texture(lib, model_idx, i, k.single_level[1])?.put("scale", exact(k.relief)).done()) }
     if k.glow_map is .Some(i) {
-        let t = w.texture(lib, model_idx, i)?
+        let t = w.texture(lib, model_idx, i, k.single_level[3])?
         if k.glow_uv1 { t = (move t).put("texCoord", count(1)) }
         o = (move o).put("emissiveTexture", (move t).done())
     }
     if k.shade_map is .Some(i) {
-        let t = w.texture(lib, model_idx, i)?.put("strength", exact(k.shade))
+        let t = w.texture(lib, model_idx, i, k.single_level[4])?.put("strength", exact(k.shade))
         if k.shade_uv1 { t = (move t).put("texCoord", count(1)) }
         o = (move o).put("occlusionTexture", (move t).done())
     }
@@ -246,7 +256,7 @@ pub fn write_glb(s: Scene, lib: Library, posed: Posed) -> Vec<u8> fails { Fault 
 /// Writes a full glTF 2.0 GLB scene with optional live skeletons/skins, animation clips, procedural motion tracks,
 /// scene camera, and KHR_lights_punctual directional & point lights.
 pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: ExportOptions) -> Vec<u8> fails { Fault } {
-    let w = Writer3 { bin: std.bytes.Bytes.new(), views: [], accessors: [], images: [], places: Map.new<str, u64>() }
+    let w = Writer3 { bin: std.bytes.Bytes.new(), views: [], accessors: [], images: [], textures: [], places: Map.new<str, u64>() }
     let (nodes, meshes, materials): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [])
     let (skins, animations, cameras, lights): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [], [])
     let shared: Map<str, u64> = Map.new<str, u64>()
@@ -501,7 +511,8 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     if animations.len() > 0 { o = (move o).put("animations", list(animations)) }
     if cameras.len() > 0 { o = (move o).put("cameras", list(cameras)) }
     if lights.len() > 0 { o = (move o).put("extensions", obj().put("KHR_lights_punctual", obj().put("lights", list(lights)).done()).done()) }
-    if w.images.len() > 0 { o = (move o).put("textures", list([obj().put("source", count(i)).done() for i in 0..w.images.len()])).put("images", list(w.images)) }
+    if w.linear { o = (move o).put("samplers", list([obj().put("minFilter", count(9729)).put("magFilter", count(9729)).done()])) }
+    if w.images.len() > 0 { o = (move o).put("textures", list(w.textures)).put("images", list(w.images)) }
     let size = w.bin.len()
     let json = (move o).put("buffers", list([obj().put("byteLength", count(size)).done()])).put("bufferViews", list(w.views)).put("accessors", list(w.accessors)).done()
     pack_glb(json.encode(), w.bin)

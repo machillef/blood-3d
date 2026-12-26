@@ -74,7 +74,7 @@ def png(w, h, pixel):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, atlas=False, **material):
+def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, atlas=False, min_filter=None, **material):
     """A GLB with one upright board of 2 x 2 metres that faces +z, with one picture over all of it.
 
     `more` adds that many times 96,000 triangles without any size."""
@@ -100,9 +100,25 @@ def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=Fa
     if atlas:
         parts["TEXCOORD_1"] = len(doc["accessors"])
         doc["accessors"].append(form(len(views) - 1, "VEC2", 4))
+    if min_filter is not None:
+        doc["samplers"] = [{"minFilter": min_filter}]
+        for t in doc["textures"]:
+            t["sampler"] = 0
     text = json.dumps(doc).encode()
     text += b" " * (-len(text) % 4)
     Path(path).write_bytes(struct.pack("<5I", 0x46546C67, 2, 28 + len(text) + len(blob), len(text), 0x4E4F534A) + text + struct.pack("<2I", len(blob), 0x004E4942) + blob)
+
+
+def atlas_pair(folder):
+    """At 32 px/m each horizontal pixel spans eight texels. Only the centre four belong to the red patch."""
+    stripes = png(512, 64, lambda x, y: (255, 0, 0) if 2 <= x % 8 < 6 else (0, 255, 0))
+    nodes = []
+    for x, kind in [(-1.5, 9729), (1.5, 9987)]:
+        file = f"strip{kind}.glb"
+        board(folder / file, [stripes], atlas=True, min_filter=kind,
+              emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0, "texCoord": 1})
+        nodes.append(dict(id=f"strip{kind}", position=[x, 0, 0], shape=dict(kind="model", file=file)))
+    return nodes
 
 
 def screen(display):
@@ -306,6 +322,15 @@ class Pictures(Program):
             self.assertEqual(self.draw("given.png").read_bytes(), (self.dir / f"{name}.png").read_bytes(), name)
         self.assertGreater(max(abs(a - b) for a, b in zip(got["metal"][1], plain)), 20, got)
         self.assertTrue(got["glow"][1][1] > plain[1] + 60 and got["glow"][1][0] <= plain[0] + 40, got)
+
+    def test_linear_sampler_does_not_filter_across_light_charts(self):
+        self.start(*(dict(do="add", **n) for n in atlas_pair(self.dir)),
+                   dict(do="camera", eye=[0, 1, 7], target=[0, 1, 0], ortho=1.5),
+                   dict(do="light", id="sun", intensity=0),
+                   dict(do="environment", ambient=0, bloom=0, floor=dict(show=False)))
+        row = pixels(self.draw(passes=1))[48]
+        self.assertGreater(row[32][0] - row[32][1], 155)
+        self.assertLess(abs(row[128][0] - row[128][1]), 8)
 
     def test_an_occlusion_map_dims_only_the_light_from_all_around(self):
         plain = {"baseColorFactor": [0.5, 0.5, 0.5, 1], "metallicFactor": 0, "roughnessFactor": 1}

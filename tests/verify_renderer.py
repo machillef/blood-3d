@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_program import ROOT, board, pixels
+from test_program import ROOT, atlas_pair, board, pixels
 
 
 class Renderer(unittest.TestCase):
@@ -38,6 +38,13 @@ class Renderer(unittest.TestCase):
                         "--quality", quality, "--views", view, "--size", size, "--clip", clip],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
+
+    def test_linear_sampler_does_not_filter_across_light_charts(self):
+        self.nodes.extend(atlas_pair(self.dir))
+        row = self.picture("800x480", "340,237,120,6", camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=7.5),
+                           sun=dict(intensity=0))[3]
+        self.assertGreater(row[12][0] - row[12][1], 155)
+        self.assertLess(abs(row[108][0] - row[108][1]), 8)
 
     def test_lens_crosses_half_a_pixel_without_popping(self):
         # Project the same high-contrast comb at two depths just either

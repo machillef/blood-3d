@@ -93,7 +93,7 @@ fn square_and(mirror: bool, more: str, look: str, extra: u64) -> Vec<u8> {
     k.accessors.push("{\"componentType\":5126,\"count\":$extra,\"type\":\"VEC3\"}")
     k.floats([0.1, 0.7, 0.65, 0.7, 0.65, 0.15, 0.1, 0.15], "VEC2", 2)
     let second = if extra > 0 { ",{\"indices\":4,\"attributes\":{\"POSITION\":6,\"NORMAL\":6}}" } else { "" }
-    k.pack("\"nodes\":[{\"mesh\":0}],\"images\":[{\"bufferView\":5}],\"textures\":[{\"source\":0}],\"materials\":[{\"name\":\"look\",$look}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":4,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2$more}}$second]}]")
+    k.pack("\"nodes\":[{\"mesh\":0}],\"images\":[{\"bufferView\":5}],\"textures\":[{\"source\":0},{\"source\":0,\"sampler\":0}],\"samplers\":[{\"minFilter\":9729}],\"materials\":[{\"name\":\"look\",$look}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":4,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2$more}}$second]}]")
 }
 const BUMPY: str = "\"normalTexture\":{\"index\":0,\"scale\":0.5}"
 test "tangents come from the file, or from how the picture lies" {
@@ -129,13 +129,15 @@ test "the report names what is not drawn and nothing else" {
     assert complaint(triangle(PLAIN, "[{\"mesh\":0}],\"extensionsRequired\":[\"EXT_meshopt_compression\"]")).contains("EXT_meshopt_compression")
 }
 test "independent occlusion UVs survive mirrored seams and export" {
-    let look = "\"occlusionTexture\":{\"index\":0,\"texCoord\":1},\"emissiveTexture\":{\"index\":0,\"texCoord\":1},\"emissiveFactor\":[0.1,0.2,0.3],\"extras\":{\"blood_scroll\":[0.25,-0.5],\"blood_mirror_y\":-0.125},$BUMPY"
+    let look = "\"occlusionTexture\":{\"index\":1,\"texCoord\":1},\"emissiveTexture\":{\"index\":0,\"texCoord\":1},\"emissiveFactor\":[0.1,0.2,0.3],\"extras\":{\"blood_scroll\":[0.25,-0.5],\"blood_mirror_y\":-0.125},$BUMPY"
     let lib = Library.new()
     lib.models.push(read_glb(square_glb(true, ",\"TEXCOORD_1\":7", look))?)
     let s = Scene { name: "atlas", nodes: [Node { id: "square", shape: Shape.Model { file: "a.glb", clip: "", speed: 1.0 } }] }
     let back = read_glb(write_glb(s, lib, pose(s, lib, Cast { models: [Option.Some(0u64)], troubles: [] }))?)?
     let p = back.meshes[0].parts[0]
     assert back.warnings.len() == 0 && back.materials[0].shade_uv1 && back.materials[0].glow_uv1 && p.count() == 6
+    // One source image may be sampled with and without mipmaps.
+    assert back.images.len() == 1 && back.materials[0].single_level[4] && !back.materials[0].single_level[3]
     assert back.materials[0].scroll == math.Vec2.new(0.25, -0.5)
     assert back.materials[0].mirror_y == .Some(-0.125)
     for c in [0u64, 3] {

@@ -210,9 +210,9 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, needs_transmiss
         out.color = math.Vec4.new(c[0], c[1], c[2], c[3])
         out.metallic = real(pbr, "metallicFactor", what, 1.0)?.max(0.0).min(1.0)
         out.roughness = real(pbr, "roughnessFactor", what, 1.0)?.max(0.0).min(1.0)
-        if pbr.get("baseColorTexture") is .Some(t) { out.image = read_image(root, bin, t, "$what: its colour texture", false, mut m, mut places)? }
+        if pbr.get("baseColorTexture") is .Some(t) { out.image = read_image(root, bin, t, "$what: its colour texture", false, mut out.single_level[0], mut m, mut places)? }
         if pbr.get("metallicRoughnessTexture") is .Some(t) {
-            out.rough_map = read_image(root, bin, t, "$what: its metallic-roughness texture", false, mut m, mut places)?
+            out.rough_map = read_image(root, bin, t, "$what: its metallic-roughness texture", false, mut out.single_level[2], mut m, mut places)?
             // Without the texture the factors alone would turn most surfaces into metal.
             if out.rough_map.is_none() { out.metallic = 0.0; out.roughness = 0.6 }
         }
@@ -241,18 +241,18 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, needs_transmiss
     }
     out.glow = math.Vec3.new(glow[0], glow[1], glow[2]).scale(strength)
     if v.get("normalTexture") is .Some(t) {
-        out.normal_map = read_image(root, bin, t, "$what: its normal texture", false, mut m, mut places)?
+        out.normal_map = read_image(root, bin, t, "$what: its normal texture", false, mut out.single_level[1], mut m, mut places)?
         out.relief = real(t, "scale", what, 1.0)?
     }
     if v.get("emissiveTexture") is .Some(t) {
         out.glow_uv1 = natural(t, "texCoord", what, .Some(0))? == 1
-        out.glow_map = read_image(root, bin, t, "$what: its glow texture", out.glow_uv1, mut m, mut places)?
+        out.glow_map = read_image(root, bin, t, "$what: its glow texture", out.glow_uv1, mut out.single_level[3], mut m, mut places)?
         // The factor alone would light up all of it.
         if out.glow_map.is_none() { out.glow = math.Vec3.ZERO; out.glow_uv1 = false }
     }
     if v.get("occlusionTexture") is .Some(t) {
         out.shade_uv1 = natural(t, "texCoord", what, .Some(0))? == 1
-        out.shade_map = read_image(root, bin, t, "$what: its occlusion texture", out.shade_uv1, mut m, mut places)?
+        out.shade_map = read_image(root, bin, t, "$what: its occlusion texture", out.shade_uv1, mut out.single_level[4], mut m, mut places)?
         if out.shade_map.is_none() { out.shade_uv1 = false }
         out.shade = real(t, "strength", what, 1.0)?.max(0.0).min(1.0)
     }
@@ -273,11 +273,16 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, needs_transmiss
     out
 }
 
-priv fn read_image(root: std.json.DocNode, bin: [u8], t: std.json.DocNode, what: str, second: bool, mut m: Model, mut places: Vec<Option<u64>>) -> Option<u64> fails { Fault } {
+priv fn read_image(root: std.json.DocNode, bin: [u8], t: std.json.DocNode, what: str, second: bool, mut single: bool, mut m: Model, mut places: Vec<Option<u64>>) -> Option<u64> fails { Fault } {
     if !second && natural(t, "texCoord", what, .Some(0))? != 0 { note(mut m.warnings, "$what uses a second UV map, so it is not drawn"); return .None }
     if t.get("extensions") is .Some(all) && all.get("KHR_texture_transform") is .Some(_) { note(mut m.warnings, "$what is drawn without its KHR_texture_transform") }
     let .Some(tex) = index_in(t, "index", what, size_of(root, "textures"))? else { fail broken("$what has no index") }
-    let .Some(i) = index_in(element(member(root, "textures")?, tex)?, "source", "texture $tex", places.len())? else { note(mut m.warnings, "$what has no PNG or JPEG image, so it is not drawn"); return .None }
+    let texture = element(member(root, "textures")?, tex)?
+    if index_in(texture, "sampler", "texture $tex", size_of(root, "samplers"))? is .Some(j) {
+        let sampler = element(member(root, "samplers")?, j)?
+        single = natural(sampler, "minFilter", "sampler $j", .Some(9987))? == 9729
+    }
+    let .Some(i) = index_in(texture, "source", "texture $tex", places.len())? else { note(mut m.warnings, "$what has no PNG or JPEG image, so it is not drawn"); return .None }
     if places[i].is_some() { return places[i] }
     let v = element(member(root, "images")?, i)?
     let .Some(view_id) = index_in(v, "bufferView", "image $i", size_of(root, "bufferViews"))? else { fail broken("image $i is a separate file, not inside the GLB") }

@@ -135,8 +135,15 @@ fn finite(c: vec3f, top: f32) -> vec3f {
 // A colour of this pass. The sum of all must stay below 65504, the most its texture can hold.
 fn passed(c: vec3f) -> vec4f { return vec4f(finite(c, 6e4 / g.fog.z), 1.); }
 
+// A single-level image may be a tightly packed light atlas. Implicit
+// derivatives can still reach into a neighbouring chart through anisotropy.
+fn surface_texel(tex: texture_2d<f32>, uv: vec2f) -> vec4f {
+  if (textureNumLevels(tex) == 1u) { return textureSampleLevel(tex, smooth_repeat, uv, 0.); }
+  return textureSample(tex, smooth_repeat, uv);
+}
+
 fn base(p: Point) -> vec4f {
-  return parts[p.part * ROWS + 3u] * p.color * textureSample(paint, smooth_repeat, p.uv);
+  return parts[p.part * ROWS + 3u] * p.color * surface_texel(paint, p.uv);
 }
 // See-through surfaces drop a share of their pixels, a different one in each pass. Together they blend in any order.
 // `turn` grows with each pass. Its step must differ from the ones that pick the sun and
@@ -164,7 +171,7 @@ fn share(alpha: f32, part: u32, clip: vec4f) -> f32 {
 // lighting atlas on UV1 can illuminate opaque walls and must not cut holes.
 @fragment fn lamp_fs(p: Point) {
   let o = p.part * ROWS;
-  let glow = parts[o + 4u].rgb * textureSample(glow_map, smooth_repeat, p.uv).rgb;
+  let glow = parts[o + 4u].rgb * surface_texel(glow_map, p.uv).rgb;
   let casing = parts[o + 10u].z < 2. && max(glow.r, max(glow.g, glow.b)) > .05;
   if (dropped(base(p).a, p.part, p.clip, g.eye.w * .41421356) || casing) { discard; }
 }
@@ -461,9 +468,9 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   let glow = parts[o + 4u];
   let extra = parts[o + 5u];
   let c = base(p);
-  let bump = textureSample(normal_map, smooth_repeat, p.uv).xyz * (255. / 127.) - 128. / 127.;
-  let grit = textureSample(rough_map, smooth_repeat, p.uv);
-  let crease = textureSample(shade_map, smooth_repeat, select(p.uv, p.shade_uv, parts[o + 10u].z % 2. > 0.)).r;
+  let bump = surface_texel(normal_map, p.uv).xyz * (255. / 127.) - 128. / 127.;
+  let grit = surface_texel(rough_map, p.uv);
+  let crease = surface_texel(shade_map, select(p.uv, p.shade_uv, parts[o + 10u].z % 2. > 0.)).r;
   // A negative kind marks a mirrored part, whose triangles run the other way round.
   let outside = front == (extra.w > 0.);
   let v = select(normalize(g.eye.xyz - p.at), -g.ray_z.xyz, g.ray_y.w < 0.);
@@ -480,7 +487,7 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
     uv += vec2f(-dot(t,v),dot(b,v)) * (rim.w * inverseSqrt(1.25 + nv*nv));
     gain = .14 + 1.26*nv*nv;
   }
-  let shining = glow.rgb * gain * textureSample(glow_map, smooth_repeat, uv).rgb;
+  let shining = glow.rgb * gain * surface_texel(glow_map, uv).rgb;
   if (dropped(c.a, p.part, p.clip, g.eye.w * .14)) { discard; }
   let relief = parts[o + 6u].x;
   var rough = max(glow.w * grit.g, .04);
