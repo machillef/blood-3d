@@ -11,13 +11,22 @@ import { parseArgs } from "node:util";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-  keys: string, script: string, at: string, load: string, save: string, size: string, quality: string, views: string,
+  keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string,
   states: { type: "boolean" },
   frames: string, step: string, profile: string, native: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
 const [file, dir] = positionals;
 assert.ok(file && dir, "Use web-frame.mjs <game.html> <out-dir> [--keys '1 n, 60'] [--profile 90]");
 const [width, height] = (values.size ?? "1280x720").split("x").map(Number);
+let clip;
+if (values.clip !== undefined) {
+  const box = values.clip.split(",").map(n => /^\d+$/.test(n.trim()) ? Number(n) : NaN);
+  const [x,y,w,h] = box;
+  assert.ok(!values.states && box.length === 4 && box.every(Number.isSafeInteger)
+    && x >= 0 && y >= 0 && w > 0 && h > 0 && x+w <= width && y+h <= height,
+    "--clip x,y,width,height must be inside the viewport and requires screenshots");
+  clip = { x, y, width: w, height: h };
+}
 const frames = Number(values.frames ?? 1), step = Number(values.step ?? 1), count = Number(values.profile ?? 0);
 assert.ok([width, height, frames, step, count + 1].every(n => Number.isSafeInteger(n) && n > 0));
 assert.ok(!values.live || count > 0, "--live needs --profile <frames>");
@@ -86,7 +95,7 @@ try {
       timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
   }, values.quality);
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
-  const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, frames: [] };
+  const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, clip, frames: [] };
   let cursor = 0, elapsed = 0, held = [];
   for (const [i, stop] of offsets.entries()) {
     // Split holds at sample boundaries without turning them into repeated presses.
@@ -120,7 +129,7 @@ try {
         if (name !== "lit" || b.view) b.view(name);
         b.advance(0, true);
       }, view);
-      await page.screenshot({ path: resolve(dir, view + "-" + String(i).padStart(4,"0") + ".png") });
+      await page.screenshot({ clip, path: resolve(dir, view + "-" + String(i).padStart(4,"0") + ".png") });
     }
   }
   if (values.native) {
