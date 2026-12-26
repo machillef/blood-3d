@@ -591,55 +591,136 @@ def hound(path):
 
 
 def wing(path):
-    """Finger bones and webbing are one rigid fan on each side of a small torso."""
-    rig = Rig("#ff625f", 17, 0.026, 0.043)
+    """A bloodwing. The wrist lags behind the arm and the thumb claws into the downstroke."""
+    rig = Rig("#ff4c4e", 17, 0.037, 0.071, 3.8)
     hide, plate, ember = rig.flesh, rig.armour, rig.fire
-    hide.mat.use_backface_culling = False
-    shell(hide, (0, 0.063, 0.33), (0.184, 0.461, 0.212), DARK)
-    shell(plate, (0, -0.212, 0.388), (0.235, 0.27, 0.189), "#74466c")
-    hide.sweep([(0, 0.239, 0.37), (0, 0.561, 0.319), (0, 0.877, 0.456)], [0.133, 0.079, 0.006], DARK, 5)
+    web = Batch("Patagium", mat_simple_gloss("Wing", "#ffffff", 0.57))
+    web.mat.use_backface_culling = False
+    web.mat["blood_translucency"] = 0.337
+    rig.groups[web] = []
+    purple, claret, garnet = "#482341", "#731837", "#d52b45"
+    shell(hide, (0, -0.043, 0.35), (0.223, 0.399, 0.218), purple)
+    shell(plate, (0, -0.157, 0.424), (0.249, 0.219, 0.164), "#692c4f")
+    hide.curved(
+        [(0, 0.13, 0.348), (0, 0.397, 0.271), (0, 0.672, 0.296), (0, 1.002, 0.524)],
+        [0.192, 0.112, 0.057, 0.004],
+        purple,
+        6,
+        2,
+    )
+    # A forked tail, folded hind feet and an ember along the spine.
+    roots = {}
     for s in (-1, 1):
-        plate.beam((s * 0.112, -0.123, 0.47), (s * 0.189, 0.084, 0.81), 0.097, BONE, 0.004, 5)
-        ember.beam((s * 0.071, -0.497, 0.392), (s * 0.218, -0.318, 0.464), 0.036, IVORY, 0.042)
-        hide.beam((s * 0.076, 0.163, 0.243), (s * 0.258, 0.36, 0.041), 0.064, DARK, 0.004)
-    rig.bind("Breast", (0, 0, 0.33), rig.body)
+        roots[s] = web.vertex((s * 0.083, 0.323, 0.279), claret)
+        hide.sweep(
+            [(0, 0.404, 0.282), (s * 0.106, 0.575, 0.257), (s * 0.293, 0.736, 0.292)],
+            [0.092, 0.054, 0.003],
+            claret,
+            5,
+        )
+        hide.sweep(
+            [(s * 0.098, 0.041, 0.31), (s * 0.212, 0.211, 0.138), (s * 0.151, 0.371, 0.095)],
+            [0.08, 0.046, 0.031],
+            DARK,
+            6,
+        )
+        for toe in (0, 1):
+            hide.beam(
+                (s * 0.154, 0.352, 0.099), (s * (0.153 + 0.077 * toe), 0.498, 0.032), 0.034, BONE, 0.005, 5
+            )
+        plate.sweep(
+            [(s * 0.05, -0.133, 0.534), (s * 0.162, 0.113, 0.504), (s * 0.112, 0.394, 0.327)],
+            [0.037, 0.052, 0.003],
+            GOLD,
+            5,
+        )
+    ember.sweep(
+        [(0, -0.184, 0.523), (0, -0.033, 0.579), (0, 0.244, 0.486), (0, 0.41, 0.326)],
+        [0.04, 0.078, 0.041, 0.006],
+        IVORY,
+    )
+    rig.bind("Breast", (0, 0, 0.342), rig.body)
+    shell(hide, (0, -0.36, 0.418), (0.211, 0.235, 0.205), DARK)
+    shell(hide, (0, -0.529, 0.336), (0.124, 0.159, 0.088), claret, 6)
     for s in (-1, 1):
-        joint = (s * 0.112, -0.125, 0.398)
-        thumb, knuckle = (s * 0.546, -0.429, 0.61), (s * 0.862, -0.348, 0.661)
-        fingers = [
-            (s * 1.292, -0.065, 0.54),
-            (s * 0.994, 0.27, 0.297),
-            (s * 0.768, 0.513, 0.276),
-            (s * 0.447, 0.556, 0.209),
-            (s * 0.109, 0.294, 0.235),
+        ear = (s * 0.318, -0.063, 0.923)
+        hide.sweep(
+            [(s * 0.139, -0.302, 0.483), (s * 0.191, -0.321, 0.658), ear], [0.085, 0.104, 0.003], purple
+        )
+        hide.beam((s * 0.187, -0.402, 0.622), ear, 0.055, garnet, 0.002, 5)
+        hide.sweep(
+            [(s * 0.116, -0.466, 0.426), (s * 0.226, -0.37, 0.429), (s * 0.312, -0.118, 0.521)],
+            [0.096, 0.092, 0.004],
+            purple,
+            6,
+        )
+        plate.sweep(
+            [(s * 0.036, -0.59, 0.468), (s * 0.16, -0.513, 0.54), (s * 0.253, -0.317, 0.634)],
+            [0.036, 0.056, 0.004],
+            HONEY,
+        )
+        ember.sweep(
+            [(s * 0.044, -0.597, 0.418), (s * 0.126, -0.544, 0.443), (s * 0.209, -0.464, 0.491)],
+            [0.01, 0.047, 0.009],
+            IVORY,
+            6,
+        )
+        hide.beam((s * 0.067, -0.62, 0.334), (s * 0.058, -0.588, 0.179), 0.039, IVORY, 0.004, 6)
+    rig.hinge("Mask", "Breast", (0, -0.214, 0.421), (1, 0, 0), lambda t: 0.057 + 0.13 * cos(t * tau - 0.35))
+    for s in (-1, 1):
+        arm = f"Arm {s}"
+        joint = (s * 0.13, -0.15, 0.433)
+        elbow = (s * 0.365, -0.158, 0.504)
+        wrist = Vector((s * 0.639, -0.458, 0.617))
+        hide.sweep([joint, elbow, wrist], [0.102, 0.081, 0.052], DARK)
+        plate.sweep(
+            [elbow, wrist, wrist + Vector((s * 0.054, -0.141, 0.084))], [0.061, 0.079, 0.003], "#a67756", 6
+        )
+        hide.sweep(
+            [wrist, wrist + Vector((s * 0.001, -0.102, 0.104)), wrist + Vector((s * -0.072, -0.166, 0.158))],
+            [0.051, 0.042, 0.003],
+            BONE,
+        )
+        inside = web.ring([joint, elbow, wrist], claret)
+        rig.hinge(arm, "Breast", joint, (0, 1, 0), lambda t, side=s: side * (-0.208 - 0.78 * sin(tau * t)))
+        # Curled digits pull a double-sided, backlit membrane out from the flanks.
+        # Keep root and wrist vertices on their own joints, including the trailing hem.
+        tips = [
+            Vector((s * x, y, z))
+            for x, y, z in [
+                (1.51, 0.085, 0.505),
+                (1.125, 0.355, 0.298),
+                (0.918, 0.538, 0.198),
+                (0.648, 0.673, 0.209),
+                (0.409, 0.708, 0.225),
+                (0.083, 0.323, 0.279),
+            ]
         ]
-        for i, (l, r) in enumerate(zip(fingers, fingers[1:])):
-            mid = tuple((a + b) * 0.41 + 0.18 * c for a, b, c in zip(l, r, thumb))
-            # Cambered web with a concave trailing edge.
-            c = Vector(thumb).lerp(Vector(mid), 0.56) + Vector((0, 0, 0.094))
-            col = ["#ab344e", "#d34654", "#a92a45", "#80263d"][i]
-            pts = [thumb, l, mid, r]
-            face = hide.ring(pts, col)
-            centre = hide.vertex(c, tint(col, 1.44))
-            for n in range(4):
-                tri = (face[n - 1], face[n], centre)
-                hide.faces.append(tri if s > 0 else tri[::-1])
-            hide.beam(thumb, l, 0.049, DARK, 0.014, 5)
-        hide.faces.append(
-            hide.ring([joint, thumb, fingers[-1]] if s > 0 else [joint, fingers[-1], thumb], "#ad334d")
+        edge = [web.vertex(p, "#492337") for p in tips[:-1]] + [roots[s]]
+        for i, v in enumerate(inside[:-1]):
+            tri = (v, inside[i + 1], roots[s])
+            web.faces.append(tri if s > 0 else tri[::-1])
+        for i, (a, b) in enumerate(zip(tips, tips[1:])):
+            col = ["#982542", garnet, "#e62545", "#b61e44", "#922445"][i]
+            notch = a.lerp(b, 0.5).lerp(wrist, 0.183)
+            bow = wrist.lerp(notch, 0.68) + Vector((0, 0, 0.107))
+            fan = (inside[-1], edge[i], web.vertex(notch, tint(col, 0.872)), edge[i + 1])
+            center = web.vertex(bow, tint(col, 1.28))
+            for k, point in enumerate(fan):
+                tri = (fan[k - 1], point, center)
+                web.faces.append(tri if s > 0 else tri[::-1])
+            hide.beam(wrist, a, 0.031, DARK, 0.011, 5)
+            hide.beam(a.lerp(wrist, 0.065), a.lerp(wrist, -0.06), 0.023, BONE, 0.003, 5)
+        knuckle = wrist + Vector((s * 0.38, 0.032, 0.109))
+        border = web.vertex(knuckle, claret)
+        tri = (inside[-1], border, edge[0])
+        web.faces.append(tri if s > 0 else tri[::-1])
+        hide.sweep([wrist, knuckle, tips[0]], [0.066, 0.052, 0.009], purple, 6)
+        ember.sweep([wrist, knuckle + Vector((0, 0, 0.032)), tips[0]], [0.004, 0.035, 0.003], IVORY, 5)
+        rig.hinge(
+            f"Hand {s}", arm, wrist, (0, 1, 0), lambda t, side=s: side * (0.136 + 0.654 * cos(tau * t - 0.16))
         )
-        hide.faces.append(
-            hide.ring([thumb, knuckle, fingers[0]] if s > 0 else [thumb, fingers[0], knuckle], DARK)
-        )
-        plate.sweep([joint, thumb, knuckle, fingers[0]], [0.095, 0.078, 0.06, 0.005], "#754359", 5)
-        plate.beam(thumb, (s * 0.583, -0.649, 0.72), 0.064, BONE, 0.004, 5)
-        ember.sweep([joint, thumb, knuckle], [0.021, 0.032, 0.007], IVORY, 4)
-
-        def flap(t, sign=s):
-            a = -0.17 - 0.89 * sin(tau * t) + 0.16 * sin(2 * tau * t)
-            return rig.body(t)[0], Quaternion((0, 1, 0), sign * a)
-
-        rig.bind(f"Wing {s}", joint, flap)
+    weather(hide, plate)
     rig.export(path)
 
 
