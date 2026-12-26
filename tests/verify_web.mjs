@@ -210,7 +210,7 @@ try {
         targets[level] = b.targets();
       }
       b.quality(initial);
-      for (const view of ["normal","depth","ao","shadow","roughness","indirect","albedo","bloom","lit"]) {
+      for (const view of ["normal","depth","ao","shadow","roughness","indirect","albedo","bloom","haze","lit"]) {
         b.view(view);
         b.advance(0,true);
       }
@@ -227,6 +227,10 @@ try {
     assert.ok(config.targets.low[2][0] < config.targets.high[2][0]);
     assert.deepEqual(config.targets.ultra[14], [96, 768]);
     assert.ok(config.targets.ultra[9]);
+    assert.deepEqual(config.targets.high[18], [256, 256]);
+    assert.equal(!!config.targets.high[19], config.hdr);
+    if (config.hdr) assert.deepEqual(config.targets.high[19], [214, 120]);
+    assert.ok(!config.targets.medium[19]);
     if (process.env.B3D_LDR) assert.ok(!config.hdr && !config.targets.ultra[15]);
     // With a real mouse: the buttons of the page, and a circle in the world.
     const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);

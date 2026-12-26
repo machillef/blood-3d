@@ -1,0 +1,123 @@
+/// The sun casts the same moving pattern through the atmosphere and onto
+/// surfaces. Bake a periodic tile once. Coordinates stay in world metres
+/// when the camera moves or the fitted shadow box changes.
+namespace b3d_web
+
+pub const CLOUD_FS: str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+out float clouds;
+
+vec4 noise4(vec4 cells) {
+    highp uvec4 v = uvec4(cells) * 747796405u + 2891336453u;
+    v = ((v >> ((v >> 28u) + 4u)) ^ v) * 277803737u;
+    return vec4((v >> 22u) ^ v) / 4294967295.0;
+}
+float lattice(float grid) {
+    vec2 at = v_uv * grid;
+    vec2 s = fract(at);
+    s = s*s*(3.0-2.0*s);
+    vec2 p = floor(at);
+    vec4 tiles = mod(p.xyxy + vec4(0.0,0.0,1.0,1.0),grid);
+    vec4 corners = noise4(tiles.xzxz + tiles.yyww*grid + grid*grid);
+    vec2 line = mix(corners.xz,corners.yw,s.x);
+    return mix(line.x,line.y,s.y);
+}
+void main() {
+    float mass = 0.55*lattice(4.0) + 0.26*lattice(9.0) + 0.13*lattice(19.0) + 0.06*lattice(43.0);
+    clouds = smoothstep(0.35,0.68,mass);
+}
+"#
+
+pub const SKY_FILTER: str = r#"
+uniform highp sampler2D u_clouds;
+uniform vec4 u_weather; // amount, U shift, V shift, metres per tile
+float clear_sun(vec3 at) {
+    if (u_weather.x <= 0.0) return 1.0;
+    vec2 ground = at.xz - at.y*u_sun_dir.xz/max(0.09,u_sun_dir.y);
+    return 1.0-u_weather.x*textureLod(u_clouds,ground/u_weather.w + u_weather.yz,0.0).r;
+}
+"#
+
+/// Integrate optical depth only in the layer between the eye and the first
+/// opaque surface. Jitter is fixed in screen space so paused scenes stay still.
+pub const HAZE_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 v_ndc;
+in vec2 v_uv;
+uniform vec4 u_ray_x, u_ray_y, u_ray_z, u_eye;
+uniform vec4 u_sun_dir, u_sun_color, u_horizon, u_zenith;
+uniform vec4 u_volume; // density at floor, scale height, sample count, reserved
+uniform mat4 u_sun_vp;
+uniform highp sampler2DShadow u_sun_map;
+uniform sampler2D u_depth;
+uniform vec4 u_lamps[16];
+out vec4 out_col;
+#include_lens
+#include_filter
+
+float density(float height) {
+    return u_volume.x * exp(-max(0.0,height - u_horizon.w)/u_volume.y);
+}
+// The vertical integral of density divided by ground density. Below the
+// floor the air stays at ground density. March equal amounts of air, so
+// changing the jitter changes sun visibility but never total attenuation.
+float column(float y) {
+    float h = (y-u_horizon.w)/u_volume.y;
+    return h < 0.0 ? h : 1.0-exp(-h);
+}
+float altitude(float amount) {
+    return u_horizon.w+u_volume.y*(amount < 0.0 ? amount : -log(max(1e-6,1.0-amount)));
+}
+void main() {
+    bool ortho = u_lens.z < 0.0;
+    vec3 span = u_ray_x.xyz * v_ndc.x + u_ray_y.xyz * v_ndc.y;
+    vec3 origin = ortho ? u_eye.xyz + span * (-u_lens.z/length(u_ray_y.xyz)) : u_eye.xyz;
+    vec3 sight = ortho ? u_ray_z.xyz : u_ray_z.xyz + span;
+    float distance_to_scene = max(0.0,eye_depth(texture(u_depth,v_uv).r) * length(sight));
+    vec3 ray = normalize(sight);
+    float top = u_horizon.w + 4.0*u_volume.y;
+    float first = 0.0, last = distance_to_scene;
+    if (ray.y < -0.0001) first = max(0.0,(top-origin.y)/ray.y);
+    else if (ray.y > 0.0001) last = min(last,(top-origin.y)/ray.y);
+    last = min(last,first + 18.0*u_volume.y);
+    if (last <= first || (abs(ray.y) <= 0.0001 && origin.y > top)) { out_col = vec4(0.0,0.0,0.0,1.0); return; }
+    float start = column(origin.y+first*ray.y), end = column(origin.y+last*ray.y);
+    bool flat_path = abs(ray.y)*(last-first) < 0.001*u_volume.y;
+    float air = flat_path ? density(origin.y+first*ray.y)*(last-first)
+        : u_volume.x*u_volume.y*(end-start)/ray.y;
+    float transmission = exp(-air/u_volume.z);
+    float offset = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy),vec2(0.06711056,0.00583715))));
+    vec3 a = (u_sun_vp*vec4(origin,1.0)).xyz;
+    vec3 b = (u_sun_vp*vec4(ray,0.0)).xyz;
+    vec2 light = vec2(0.0,1.0);
+    for (int i=0; i<16; i++) {
+        if (float(i) >= u_volume.z) break;
+        float f = (float(i)+offset)/u_volume.z;
+        float t = flat_path ? mix(first,last,f) : (altitude(mix(start,end,f))-origin.y)/ray.y;
+        vec3 texel = a+t*b;
+        float sun = clear_sun(origin+t*ray);
+        if (max(abs(texel.x),abs(texel.y)) < 1.0 && texel.z > 0.0 && texel.z < 1.0)
+            sun *= texture(u_sun_map,vec3(texel.xy*0.5+0.5,texel.z-0.00025));
+        light.x += light.y*(1.0-transmission)*sun;
+        light.y *= transmission;
+    }
+    float phase = 0.106 / (1.16 - 0.8*dot(ray,u_sun_dir.xyz));
+    vec3 haze = u_horizon.rgb * (0.38*(1.0-light.y)) + u_sun_color.rgb * phase * light.x;
+    // The closest point on the visible segment limits each local halo.
+    for (int i=0; i<8; i++) {
+        if (float(i) >= u_zenith.w) break;
+        vec4 at = u_lamps[2*i];
+        vec3 delta = at.xyz-origin;
+        float t = clamp(dot(delta,ray),first,last);
+        vec3 separation = delta - ray*t;
+        float d2 = dot(separation,separation);
+        if (d2 >= at.w*at.w) continue;
+        float fade = 1.0-d2/(at.w*at.w);
+        float integral = inversesqrt(0.21+d2)*fade*fade;
+        haze += u_lamps[2*i+1].rgb * (density(at.y)*0.10*integral);
+    }
+    out_col = vec4(haze,light.y);
+}
+"#

@@ -10,7 +10,7 @@ if (!gl) {
 const maxSide = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
 const fullFloat = !!gl.getExtension("EXT_color_buffer_float");
 const hasFloatColor = fullFloat || !!gl.getExtension("EXT_color_buffer_half_float");
-const views = ["lit", "depth", "normal", "ao", "shadow", "roughness", "indirect", "bloom", "albedo"];
+const views = ["lit", "depth", "normal", "ao", "shadow", "roughness", "indirect", "bloom", "albedo", "haze"];
 let view = 0, hovered = null;
 const hud = document.getElementById("hud");
 hud.addEventListener("pointerover", e => { hovered = e.target.closest("button[data-key]"); });
@@ -138,10 +138,15 @@ function makeFbo(kind, w, h) {
     // is filterable and renderable in core WebGL2, including the LDR path.
     // Half-float alone guarantees RGBA16F. With neither extension the scene
     // keeps headroom by storing scaled light with hardware sRGB companding.
-    const format = kind === 17 || kind === 16 || kind === 14 ? gl.RGB10_A2 : kind === 13 ? gl.RGBA8 :
+    const format = kind === 18 ? gl.R8 : kind === 19 ? gl.RGBA16F :
+      kind === 17 || kind === 16 || kind === 14 ? gl.RGB10_A2 : kind === 13 ? gl.RGBA8 :
       !hasFloatColor ? gl.SRGB8_ALPHA8 : !fullFloat ? gl.RGBA16F :
       kind === 15 ? gl.R32F : kind === 7 || kind === 8 ? gl.RG16F : gl.R11F_G11F_B10F;
     tex = attachment(gl.COLOR_ATTACHMENT0, format, kind === 15 ? gl.NEAREST : gl.LINEAR, w, h);
+    if (kind === 18) {
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
+    }
     if (kind === 2 || kind === 17) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);
   }
   gl.bindTexture(gl.TEXTURE_2D, null);

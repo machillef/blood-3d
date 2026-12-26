@@ -112,7 +112,7 @@ try {
 }
 
 // Live allocations, not total uploads. The host uses RGBA8, RGB11/11/10, RG16F and D24
-// (estimate 4 B/pixel each), except RGBA16F on half-only devices and the RGBA32F joint palette.
+// (estimate 4 B/pixel each), except R8 clouds, RGBA16F and the RGBA32F joint palette.
 function trackStorage() {
   const proto = WebGL2RenderingContext.prototype, restore = [];
   const textures = new Map(), buffers = new Map(), targets = new Map(), bound = [], boundBuffer = {};
@@ -128,7 +128,7 @@ function trackStorage() {
     const tex = bound[unit], old = level ? textures.get(tex) : 0;
     textures.set(tex, old + w * h * (format === proto.RGBA32F ? 16 : 4));
   });
-  hook("texStorage2D", (_,levels,format,w,h) => targets.set(bound[unit], w*h*(format === proto.RGBA16F ? 8 : 4)));
+  hook("texStorage2D", (_,levels,format,w,h) => targets.set(bound[unit], w*h*(format === proto.R8 ? 1 : format === proto.RGBA16F ? 8 : 4)));
   hook("deleteTexture", tex => { textures.delete(tex); targets.delete(tex); });
   hook("bindRenderbuffer", (_,rb) => { boundBuffer.rb = rb; });
   hook("renderbufferStorage", (_,format,w,h) => targets.set(boundBuffer.rb, w*h*4));

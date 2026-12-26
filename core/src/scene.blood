@@ -82,6 +82,10 @@ pub struct Air {
     pub contrast: f32 = 1.0, pub saturation: f32 = 1.0, pub warmth: f32 = 0.0
     /// WebGL indirect light. A probe blends in the procedural environment. Contact shade needs a depth pass.
     pub probe: f32 = 0.0, pub contact: f32 = 1.0
+    /// Optical density per metre at floor height and its vertical scale.
+    pub haze: f32 = 0.0, pub haze_height: f32 = 2.0
+    /// The fraction of incident sunlight a passing cloud can absorb.
+    pub clouds: f32 = 0.0
     /// Whether smooth surfaces mirror the scene, or only the sky.
     pub reflections: bool = true
 }
@@ -482,7 +486,7 @@ pub fn lamp_json(l: Lamp) -> std.json.Value {
 
 pub fn read_air(v: std.json.Value) -> Air fails { Fault } {
     if v.is_null() { return Air {} }
-    known(v, "environment", "zenith horizon ground ambient exposure fog look bloom bloom_threshold contrast saturation warmth probe contact reflections")?
+    known(v, "environment", "zenith horizon ground ambient exposure fog look bloom bloom_threshold contrast saturation warmth probe contact haze haze_height clouds reflections")?
     let or = Air {}
     let fog = pair(v, "fog", "environment", or.fog)?
     if fog != math.Vec2.ZERO && !(fog.x >= 0.0 && fog.y > fog.x) { fail wrong("environment", "\"fog\" needs two rising distances [start, end], or [0, 0] for none") }
@@ -499,6 +503,9 @@ pub fn read_air(v: std.json.Value) -> Air fails { Fault } {
         warmth: bounded(v, "warmth", "environment", or.warmth, -1.0, 1.0)?
         probe: unit(v, "probe", "environment")? ?? or.probe
         contact: bounded(v, "contact", "environment", or.contact, 0.0, 2.0)?
+        haze: unit(v, "haze", "environment")? ?? or.haze
+        haze_height: bounded(v, "haze_height", "environment", or.haze_height, 0.01, 10000.0)?
+        clouds: unit(v, "clouds", "environment")? ?? or.clouds
         reflections: bool_of(v, "reflections", "environment", true)?
     }
 }
@@ -508,7 +515,8 @@ pub fn air_json(a: Air) -> std.json.Value {
     if a.look == .Filmic { o = (move o).put("look", text("filmic")) }
     for (key, value, default) in [("bloom", a.bloom, 1.0f32), ("bloom_threshold", a.bloom_threshold, 1.0),
         ("contrast", a.contrast, 1.0), ("saturation", a.saturation, 1.0), ("warmth", a.warmth, 0.0),
-        ("probe", a.probe, 0.0), ("contact", a.contact, 1.0)] {
+        ("probe", a.probe, 0.0), ("contact", a.contact, 1.0),
+        ("haze", a.haze, 0.0), ("haze_height", a.haze_height, 2.0), ("clouds", a.clouds, 0.0)] {
         if value != default { o = (move o).put(key, exact(value)) }
     }
     if !a.reflections { o = (move o).put("reflections", flag(false)) }
