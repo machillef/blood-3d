@@ -661,4 +661,4 @@ def courtyard(path):
     )
     for batch in (iron, light):
         batch.object()
-    export_glb(path)
+    export_glb(path, charts=stone.mat)

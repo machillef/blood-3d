@@ -38,7 +38,7 @@ def occlusion(material, ao):
     links = material.node_tree.links
     output = next(n for n in nodes if n.type == "GROUP")
     tex = nodes.new("ShaderNodeTexImage")
-    tex.image = make_image("Horizon", np.repeat(ao[..., None], 3, axis=2), True)
+    tex.image = make_image("Horizon", np.repeat(ao[..., None], 3, axis=2), True, lossless=True)
     uv = nodes.new("ShaderNodeUVMap")
     uv.uv_map = "Atlas"
     links.new(uv.outputs[0], tex.inputs["Vector"])
@@ -110,17 +110,18 @@ def exchange(batch, lights, corners, normals, sky, ground, ambient):
 
 
 def masonry(batch, lights, *, sky, ground, ambient):
-    """A small padded tile per planar face, aligned with JPEG's 8x8 blocks.
+    """One small tile per planar face, sampled without mipmaps or anisotropy.
 
-    Bevels and cap stones have independent charts so that a bright edge cannot
-    bleed across the stone. A larger surface such as soil uses a whole atlas.
+    Both textures share chart coordinates, from the centre of the first texel
+    to the centre of the last. Continuous surfaces use the full atlas instead.
     """
+    edge = 4
     obj = batch.object()
     mesh = obj.data
     count = len(mesh.polygons)
     columns = math.ceil(math.sqrt(count))
     rows = math.ceil(count / columns)
-    size = np.array([columns, rows]) * 8
+    size = np.array([columns, rows]) * edge
     uv = np.empty((len(mesh.loops), 2), np.float32)
     positions = np.asarray(batch.points, np.float32)
     colours = np.asarray(batch.colours, np.float32)
@@ -131,30 +132,30 @@ def masonry(batch, lights, *, sky, ground, ambient):
     grid = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32)
     start = 0
     for i, face in enumerate(batch.faces):
-        # Non-rectangular caps sample their centroid. Two texels of padding
-        # on each side keep the bilinear footprint inside the tile at mip 2.
+        # Non-rectangular caps sample their centroid.
         ids = list(face)
         if len(face) == 4:
             corners[i], tints[i], obj_uv = positions[ids], colours[ids], grid
         else:
             corners[i], tints[i], obj_uv = positions[ids].mean(axis=0), colours[ids].mean(axis=0), 0.5
-        uv[start : start + len(face)] = (np.array([i % columns, i // columns]) * 8 + 2 + 4 * obj_uv) / size
+        uv[start : start + len(face)] = (
+            np.array([i % columns, i // columns]) * edge + 0.5 + (edge - 1) * obj_uv
+        ) / size
         start += len(face)
     mesh.uv_layers.new(name="Atlas").data.foreach_set("uv", uv.ravel())
     mesh.uv_layers[0].active_render = True
     mesh.uv_layers.active_index = 0
-    y, x = np.mgrid[:8, :8].astype(np.float32)
-    u, v = np.clip((x - 1.5) / 4, 0, 1), np.clip((y - 1.5) / 4, 0, 1)
-    weights = np.stack([(1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v], axis=-1).reshape(64, 4)
+    v, u = np.mgrid[:edge, :edge].astype(np.float32) / (edge - 1)
+    weights = np.stack([(1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v], axis=-1).reshape(edge * edge, 4)
     points = weights @ corners
     albedo = (weights @ tints) * 0.76
 
     def pack(data):
         channels = data.shape[-1]
-        pixels = np.zeros((rows * columns, 64, channels), np.float32)
+        pixels = np.zeros((rows * columns, edge * edge, channels), np.float32)
         pixels[:count] = data
         return (
-            pixels.reshape(rows, columns, 8, 8, channels)
+            pixels.reshape(rows, columns, edge, edge, channels)
             .transpose(0, 2, 1, 3, 4)
             .reshape(size[1], size[0], channels)
         )

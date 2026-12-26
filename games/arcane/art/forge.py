@@ -314,4 +314,4 @@ def forge(path):
     masonry(stone, lights, sky="#7993c3", ground="#f76229", ambient=0.83)
     metal.object()
     heat.object()
-    export_glb(path)
+    export_glb(path, charts=stone.mat)

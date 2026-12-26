@@ -539,4 +539,4 @@ def harbor(path):
     timber.object()
     bronze.object()
     lamp.object()
-    export_glb(path)
+    export_glb(path, charts=stone.mat)

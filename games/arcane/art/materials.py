@@ -1,8 +1,11 @@
 """Procedural surfaces, transform animation and glTF export shared by the court builders."""
 
+import json
 import math
 import os
 import random
+import struct
+from pathlib import Path
 
 import bpy
 import numpy as np
@@ -178,7 +181,7 @@ def mat_simple_gloss(name, color_hex, rough=0.12, metal=0.0, glow_hex=None, glow
     return m
 
 
-def export_glb(path, skin=False):
+def export_glb(path, skin=False, charts=None):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     part = path[:-4] + ".part.glb"
     bpy.ops.export_scene.gltf(
@@ -200,6 +203,22 @@ def export_glb(path, skin=False):
         export_cameras=False,
         export_lights=False,
     )
+    if charts is not None:
+        # Blender's linear filter exports as LINEAR_MIPMAP_LINEAR. These
+        # independent per-face tiles require glTF LINEAR at every distance.
+        data = Path(part).read_bytes()
+        size = struct.unpack_from("<I", data, 12)[0]
+        scene = json.loads(data[20 : 20 + size])
+        material = next(m for m in scene["materials"] if m["name"] == charts.name)
+        sampler = len(scene["samplers"])
+        scene["samplers"].append({"minFilter": 9729, "magFilter": 9729})
+        for key in ("emissiveTexture", "occlusionTexture"):
+            scene["textures"][material[key]["index"]]["sampler"] = sampler
+        text = json.dumps(scene, separators=(",", ":"), ensure_ascii=False).encode()
+        text += b" " * (-len(text) % 4)
+        header = bytearray(data[:20])
+        struct.pack_into("<II", header, 8, len(data) + len(text) - size, len(text))
+        Path(part).write_bytes(header + text + data[20 + size :])
     os.replace(part, path)
     print(f"EXPORTED: {path} ({os.path.getsize(path) / 1024:.1f} KB)")
 

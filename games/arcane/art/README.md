@@ -33,15 +33,17 @@ result = {"built": True}
   account for permanent obstacles. The sun, moving branches, combatants
   and player buildings are absent from this bake. `lightmap.py` evaluates
   local diffuse spill from the fixed fire bowls and water onto the terrace
-  and into padded charts for the arcade stones. The masonry in all three
+  and into individual charts for the arcade stones. The masonry in all three
   maps also receives one diffuse bounce. Each corner sends 32 cosine-weighted
   rays into permanent stone. Hits return the facing patch's tint, lamp spill
   and a two-hemisphere approximation to the map's ambient light. When changing
   a chapter's sky or ground colour, update the bake in its builder too.
   This light is fixed. Sun shadows and actor lights remain dynamic.
-  The standard glTF emission and occlusion maps use UV1. Each 8×8 chart has
-  a two-texel gutter and the colour charts use lossless PNG to keep adjacent
-  patches apart. Tileable surface detail uses UV0.
+  UV1 carries the standard glTF emission and occlusion maps. Both masonry
+  maps are lossless. Each 4×4 chart spans the centres of its outer texels.
+  `materials.py` sets the charts' glTF minification filter to LINEAR so
+  distant faces can't pick up light from adjacent charts. Repeating surface
+  detail uses UV0 with a full mip chain.
 - `craft.py` builds mesh batches by material and pivot. Flat face normals,
   bevels, vertex tint and tileable procedural textures give large surfaces
   their shape at typical desktop viewing distances.
