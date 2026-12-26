@@ -58,7 +58,7 @@ struct Rows { x: vec4f, y: vec4f, z: vec4f }
 fn place(v: Vertex, part: u32) -> Point {
   let o = part * ROWS;
   var m = Rows(parts[o], parts[o + 1u], parts[o + 2u]);
-  let skin = u32(parts[o + 5u].z);
+  let skin = u32(max(0., parts[o + 5u].z));
   let total = dot(v.weights, vec4f(1));
   if (skin > 0u && total > 0.) {
     m = Rows(vec4f(0), vec4f(0), vec4f(0));
@@ -482,6 +482,64 @@ fn mirrored(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, rough: f32, seen: f32, c
   return vec4f(min(misty(c, place), vec3f(8)) * weight, some);
 }
 
+// Rigid part with a negative skin slot. See prism.blood for the plane
+// table. World distances include rotation, scale and internal reflections.
+fn through_glass(row: u32, at: vec3f, v: vec3f, n: vec3f, rough: f32, glow: vec3f, core_color: vec3f) -> vec3f {
+  let origin = parts[row];
+  let medium = parts[row+1u];
+  let info = parts[row+2u];
+  let absorb = log2(max(vec3f(1e-6),medium.rgb));
+  let enter = (1.-info.y)*(1.-pow(1.-saturate(dot(v,n)),5.));
+  var point = at-origin.xyz;
+  var ray = refract(-v,n,1./medium.w);
+  var travel = 0.;
+  var source = vec3f(0);
+  var beam = vec3f(0);
+  for (var bounce = 0; bounce < 8; bounce++) {
+    var normal = vec3f(0);
+    var step_m = 1e8;
+    for (var i = 0u; i < u32(info.x); i++) {
+      let face = parts[row+3u+i];
+      let slope = dot(ray,face.xyz);
+      let t = (face.w-dot(point,face.xyz))/max(slope,1e-6);
+      if (slope > 1e-6 && t < step_m) {
+        step_m = max(0.,t);
+        normal = face.xyz;
+      }
+    }
+    if (step_m >= 1e8) { break; }
+    if (origin.w > 0.) {
+      let near_m = clamp(-dot(point,ray),0.,step_m);
+      let q = (point+ray*near_m)/origin.w;
+      let r2 = dot(q,q);
+      source += exp2(absorb*(travel+near_m))*(exp2(-r2)+.12/(1.+2.*r2));
+    }
+    point += ray*step_m;
+    travel += step_m;
+    let leave = refract(ray,-normal,medium.w);
+    if (dot(leave,leave) < .5) { ray = reflect(ray,normal); continue; }
+
+    let hit = point+origin.xyz;
+    let blur = max(.012,rough*rough);
+    let sun = max(0.,1.-dot(leave,g.sun_dir.xyz));
+    beam = around(leave,rough) + g.sun_color.rgb*exp2(-sun/blur);
+    for (var i = 0u; i < u32(g.zenith.w); i++) {
+      let lamp = g.lamps[i*2u];
+      let bulb = g.lamps[i*2u+1u];
+      if (all(bulb.rgb == vec3f(0.))) { continue; }
+      let to = lamp.xyz-hit;
+      let d2 = max(1e-4,dot(to,to));
+      let fall = saturate(1.-pow(d2/(lamp.w*lamp.w),2.));
+      let cone = max(0.,1.-dot(leave,to*inverseSqrt(d2)));
+      beam += bulb.rgb*fall*fall*exp2(-cone/(blur+abs(bulb.w)/d2))/max(.01,d2+abs(bulb.w));
+    }
+    beam *= (1.-info.y)*(1.-pow(1.-saturate(dot(normal,leave)),5.));
+    break;
+  }
+  let mid = exp2(absorb*(.5*travel));
+  return enter*(mid*mid*beam + mid*glow*travel + source*core_color);
+}
+
 fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   let o = p.part * ROWS;
   let glow = parts[o + 4u];
@@ -506,7 +564,8 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
     uv += vec2f(-dot(t,v),dot(b,v)) * (rim.w * inverseSqrt(1.25 + nv*nv));
     gain = .14 + 1.26*nv*nv;
   }
-  let shining = glow.rgb * gain * surface_texel(glow_map, uv).rgb;
+  let facet_normal = cross(dpdy(p.at),dpdx(p.at));
+  var shining = glow.rgb * gain * surface_texel(glow_map, uv).rgb;
   if (dropped(c.a, p.part, p.clip, g.eye.w * .14)) { discard; }
   let relief = parts[o + 6u].x;
   var rough = max(glow.w * grit.g, .04);
@@ -526,8 +585,18 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
     mirror = mirrored(v, p.at, n, flat, rough, seen, p.clip);
   }
   let edge = 1. - clamp(dot(v, flat), 0., 1.);
+  var color = c.rgb;
+  var metal = extra.x * grit.b;
+  if (extra.z < 0.) {
+    let row = u32(-extra.z);
+    let face = unit(facet_normal,flat);
+    shining = through_glass(row,p.at,v,select(-face,face,dot(face,v)>0.),rough,shining,glow.rgb);
+    // The entry surface reflects its dielectric F0 without a diffuse coat.
+    color = vec3f(parts[row+2u].y);
+    metal = 1.;
+  }
   let halo = rim.rgb * (.026 + edge * edge * edge);
-  return passed(misty(marked(light(v, p.at, n, flat, c.rgb, extra.x * grit.b, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror, parts[o + 12u]) + shining + halo, p.at, flat.y), p.at));
+  return passed(misty(marked(light(v, p.at, n, flat, color, metal, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror, parts[o + 12u]) + shining + halo, p.at, flat.y), p.at));
 }
 // Two of each, so that surfaces which mirror nothing do not pay for the others.
 @fragment fn part_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, false); }

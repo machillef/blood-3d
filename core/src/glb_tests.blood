@@ -372,3 +372,35 @@ test "diffuse transmission factors survive the scene and both kinds of glTF ligh
     let plain = read_glb(square_glb(false,"",empty))?
     assert plain.materials[0].translucency == 0.0 && plain.materials[0].transmission_color.is_none()
 }
+
+test "a prism packs a closed convex part and preserves world thickness" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r##"{"id":"window","shape":{"kind":"box","size":[1,2,3],"bevel":0},
+            "scale":[2,3,0.5],"rotation":[0,37,0],"position":[12,0,-3],
+            "material":{"prism":{"ior":1.53,"filter":"#50acff","core":0.06}}}"##)?
+        let lib = Library.new()
+        let cast = lib.cast(s, "")
+        let posed = pose(s, lib, cast)
+        let back = read_glb(write_glb(s,lib,posed)?)?
+        let .Some(lens) = back.materials[0].prism else { assert false; return }
+        assert lens.ior == 1.53 && lens.filter == 0x50acff && lens.core == 0.06
+        let sent = Sent.new()
+        let packed = pack_live(s,lib,posed,mut sent,Shot { w: 128, h: 128, passes: 1, camera: s.camera })?
+        let parts = packed.parts
+        assert -parts[22] == (PART_WORDS/4).to_f32() && parts.len() == PART_WORDS+4*(3+6)
+        assert parts[PART_WORDS+8] == 6.0
+        let (short,long) = (100.0f32,0.0f32)
+        for i in 0..6u64 {
+            let a = PART_WORDS+12+4*i
+            assert (math.Vec3.new(parts[a],parts[a+1],parts[a+2]).length()-1.0).abs() < 0.0001
+            short = short.min(parts[a+3]); long = long.max(parts[a+3])
+        }
+        assert (short-0.75).abs() < 0.0001 && (long-3.0).abs() < 0.0001
+        let hole = lib.models[0].meshes[0].parts[0].clone()
+        hole.index = hole.index[3..].to_vec()
+        assert hole.facets().is_none()
+        let flat = read_glb(square_glb(false,"",BUMPY))?
+        assert flat.meshes[0].parts[0].facets().is_none()
+        assert (try scene_of(r#"{"id":"bad","material":{"prism":{"ior":0.2}}}"#)).is_err()
+    }
+}

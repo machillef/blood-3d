@@ -153,6 +153,16 @@ BALL = {"do": "add", "id": "ball", "shape": {"kind": "sphere", "radius": 0.5}, "
 LOOK = {"do": "camera", "eye": [0, 0.5, 4], "target": [0, 0.5, 0], "fov": 30}
 
 
+def inclined_glass():
+    # An orthographic ray shifts 0.44 m sideways through the tilted plate.
+    # Its exit sees a small lamp outside the entry pixel's tile.
+    plate = dict(id="window", shape=dict(kind="box", size=[3.8, 1.5, 1], bevel=0), rotation=[0, 45, 0],
+                 material=dict(roughness=.055, prism=dict(ior=2)))
+    return plate, dict(lights=[dict(id="pin", position=[0, .75, -.82], size=.02, color="#ffffff",
+                                   intensity=.017, range=.19, shadows=False)],
+                       camera=dict(eye=[0, .75, 6], target=[0, .75, 0], ortho=.75), sun=dict(intensity=0))
+
+
 def reflector():
     # Equal power at the same distance. Only the apparent emitter size changes.
     plate = dict(id="plate", shape=dict(kind="box", size=[7, 4, 0.08]), position=[0, -2, 0],
@@ -164,6 +174,27 @@ def reflector():
 
 
 class Pictures(Program):
+    def test_a_prism_refracts_the_backlight(self):
+        plate, scene = inclined_glass()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[plate], floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        row = [p[0] for p in pixels(self.draw(passes=1))[48]]
+        self.assertGreater(max(row), 175)
+        self.assertAlmostEqual(row.index(max(row)), 108, delta=2)
+
+    def test_prism_filter_is_per_metre(self):
+        panels = [dict(id=f"plate{i}", shape=dict(kind="box", size=[1, 1.5, t], bevel=0),
+                       position=[(i-1)*1.5, 0, t/2], material=dict(roughness=.12,
+                       prism=dict(ior=1, filter="#80cbff"))) for i, t in enumerate((.5, 1, 2))]
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=panels, floor=dict(show=False),
+            camera=dict(eye=[0, .75, 6], target=[0, .75, 0], ortho=1.5), sun=dict(intensity=0),
+            environment=dict(bloom=0, ambient=.56, zenith="#ffffff", horizon="#ffffff", ground="#ffffff"))))
+        row = pixels(self.draw(passes=1))[48]
+        # Neutral applied to 0.56 * linear(128 / 255) ** thickness.
+        for x, red in [(32, 129), (80, 80), (128, 14)]:
+            self.assertAlmostEqual(row[x][0], red, delta=4)
+            self.assertAlmostEqual(row[x][2], 191, delta=4)
+
     def test_single_pass_gloss_resolves_the_size_of_a_lamp(self):
         plate, scene = reflector()
         self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[plate], floor=dict(show=False),
@@ -677,7 +708,7 @@ class Doors(Program):
             ("open", {"new": True, "name": "two doors"}),
             ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2,
                      "reflection_box": {"center": [0, 1, 0], "size": [8, 3, 6]}}),
-            ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "motion": [{"kind": "spin", "amount": 90}]}),
+            ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "material": {"prism": {"ior": 1.5, "filter": "#cdeeff"}}, "motion": [{"kind": "spin", "amount": 90}]}),
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]},
                                   {"do": "update", "id": "rock", "material": {"color": "#667788"}},
                                   BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]},

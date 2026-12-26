@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_program import ROOT, atlas_pair, board, pixels, reflector
+from test_program import ROOT, atlas_pair, board, inclined_glass, pixels, reflector
 
 
 class Renderer(unittest.TestCase):
@@ -46,6 +46,13 @@ class Renderer(unittest.TestCase):
         self.assertGreater(row[240], row[560] + 35)
         self.assertLess(row[200], 40)
         self.assertGreater(row[520], 90)
+
+    def test_a_prism_refracts_light_from_outside_its_tile(self):
+        plate, scene = inclined_glass()
+        self.nodes.append(plate)
+        row = [rgb[0] for rgb in self.picture("160x96", "0,46,160,4", **scene)[2]]
+        self.assertGreater(max(row), 175)
+        self.assertAlmostEqual(row.index(max(row)), 108, delta=2)
 
     def test_a_reflection_box_projects_the_set_without_game_actors(self):
         self.nodes.append(dict(id="walls", reflection_box=dict(size=[8, 6, 4])))

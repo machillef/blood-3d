@@ -41,6 +41,7 @@ pub struct Progs {
     pub part: u32 = 0
     pub tier: [u32; 4] = [0; 4]
     polished: u32 = 0
+    prism: u32 = 0
     sheet: [u32; 4] = [0; 4]
     pub reflected: u32 = 0
     pub planar: u32 = 0
@@ -464,6 +465,13 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto
         finish = progs.polished
         materials(finish, g, v, tiles)
     }
+    if p.parts.len() > draw_count*b3d.PART_WORDS {
+        if progs.prism == 0 {
+            let source = lighting()
+            progs.prism = Gl.program("prism", PART_VS, PART_FS.replace("#include_light", "#define PRISM\n$source\n$PRISM_PATH"))
+        }
+        materials(progs.prism, g, v, tiles)
+    }
     materials(solid, g, v, tiles)
     let active = solid
     let masked = false
@@ -481,7 +489,8 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto
             masked = holes
             if holes { Gl.enable(BLEND) } else { Gl.disable(BLEND) }
         }
-        let next = if water { progs.planar } else if p.parts[po+51] > 0.0 { sheet } else if finish != solid && polished(p,po) { finish } else { solid }
+        let next = if p.parts[po+22] < 0.0 { progs.prism } else if water { progs.planar }
+            else if p.parts[po+51] > 0.0 { sheet } else if finish != solid && polished(p,po) { finish } else { solid }
         if next != active { Gl.use_program(next); active = next }
         if !fast || next != solid { u4("u_thin", p.parts, po+48) }
         draw_part(p, n)
@@ -822,6 +831,11 @@ priv fn draw_part(p: b3d.Packed, n: u64) needs { Gl } {
     let doff = n * 9
     skip_backs(p, n, false)
     surface(p, n)
+    if p.parts[po+22] < 0.0 {
+        let start = (-p.parts[po+22]).to_u64()*4
+        let end = start+12+4*p.parts[start+8].to_u64()
+        Gl.uniform_vec4v("u_hull", p.parts[start..end])
+    }
     u4("u_rim", p.parts, po + 44)
     u4("u_glow", p.parts, po + 16)
     // glTF often stores occlusion, roughness and metal in one RGB image.

@@ -116,3 +116,48 @@ atlas is 576 × 192, using 864 KiB in RGBA16F or 432 KiB in sRGB8 with
 8-bit alpha on the fixed-point fallback. See
 [Filtered Importance Sampling](https://cgg.mff.cuni.cz/~jaroslav/papers/2008-egsr-fis/2008-egsr-fis-final-embedded.pdf)
 and the [Khronos IBL sampler](https://github.com/KhronosGroup/glTF-IBL-Sampler).
+
+## Solid crystals
+
+Use a prism for a cut gem, a small window with a visible thickness or a
+glass paperweight. Both renderers take the following material on a node
+or the same prism object in a glTF material's `extras.blood_prism`.
+
+```json
+{
+  "roughness": 0.12,
+  "glow": "#358ec9",
+  "strength": 1.1,
+  "prism": { "ior": 1.65, "filter": "#52bbf4", "core": 0.04 }
+}
+```
+
+* Model one closed convex solid per mesh primitive, with outward winding.
+  Split the normals and UVs as needed. Each edge must have two opposite
+  incidences at identical positions. Use at most 32 planes and 64 triangles.
+  Box faces made of two triangles count as one plane.
+* Keep the part rigid, opaque and free of cutouts, planar mirrors and thin
+  transmission. A transform animation works. Other parts, including a
+  broken or open hull, keep the ordinary surface material.
+* `ior` sets the refractive index (1 through 3, default 1.5). `filter` is the
+  colour of initially white light after one metre, expressed in sRGB. White
+  leaves it unchanged. `core` is the radius in metres of a luminous inclusion
+  near the centre, default 0. It uses the glow colour and strength. A glow
+  map also colours the body. Use small values on large solids.
+
+The shader traces from the entry triangle through successive face planes.
+Each interval contributes to the total attenuation distance, including any
+legs due to total internal reflection. The web limits are 3 crossings on
+Low, 6 on Medium and High and 8 on Ultra. Native uses 8. At the exit the
+shader sees a cone of light from the sky and lamps, with the local probe
+where available on the web. It approximates Fresnel transmission, following
+one ray through each interface. It does not trace other scene meshes behind
+the glass, scatter caustics on adjacent surfaces or model dispersion.
+
+For an optical check, look straight at an unlit one-metre pane tilted 45°
+around Y. With index 2, Snell's law gives an internal angle of 20.7°.
+A small lamp on the other side appears 0.44 m off-centre. The entry and
+exit can be in different light tiles. The browser and native tests exercise
+this arrangement. See [PBRT on dielectric interfaces](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission),
+[ray paths through faceted gems](https://andrewdetwiler.com/sdf/notes/faceted-gems)
+and the [glTF transmission and volume guide](https://github.khronos.org/glTF-Tutorials/AddingMaterialExtensions/AddingMaterialExtensions_003_TransmissionAndVolume.html).
