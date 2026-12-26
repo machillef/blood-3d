@@ -25,16 +25,18 @@ pub const HALF_DEPTH_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
 uniform sampler2D u_depth;
+uniform int u_footprint; // 2 by default, 3 or 4 with supersampling
 out vec2 distance_out;
 #include_lens
 
 void main() {
     ivec2 size = textureSize(u_depth,0);
-    ivec2 p = 2 * ivec2(gl_FragCoord.xy);
+    ivec2 p = u_footprint * ivec2(gl_FragCoord.xy);
+    ivec2 q = min(size-1,p+u_footprint-1);
     float a = eye_depth(texelFetch(u_depth,p,0).r);
-    float b = eye_depth(texelFetch(u_depth,min(size-1,p+ivec2(1,0)),0).r);
-    float c = eye_depth(texelFetch(u_depth,min(size-1,p+ivec2(0,1)),0).r);
-    float d = eye_depth(texelFetch(u_depth,min(size-1,p+ivec2(1,1)),0).r);
+    float b = eye_depth(texelFetch(u_depth,ivec2(q.x,p.y),0).r);
+    float c = eye_depth(texelFetch(u_depth,ivec2(p.x,q.y),0).r);
+    float d = eye_depth(texelFetch(u_depth,q,0).r);
     float lo = min(min(a,b),min(c,d)), hi = max(max(a,b),max(c,d));
     float z = hi - lo < radius(lo) * 0.28 ? (a + b + c + d) * 0.25 : lo;
 #ifdef HALF_ONLY

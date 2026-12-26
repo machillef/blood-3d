@@ -113,7 +113,8 @@ priv fn u4(name: str, g: [f32], at: u64) needs { Gl } {
 /// Dimensions and effects in use for this frame. Input and the HUD always use the full canvas.
 @derive(Copy)
 priv struct View {
-    w: i32, h: i32, map: i32, quality: i32, debug: i32
+    w: i32, h: i32, out_w: i32, out_h: i32, footprint: i32
+    map: i32, quality: i32, debug: i32
     contact: f32, probe: f32, sun_size: f32, store: f64, clouds: f32, drift: f64, haze: f32, height: f32
 }
 
@@ -148,6 +149,7 @@ priv fn light(g: [f32], v: View) needs { Gl } {
     Gl.uniform_vec4v("u_marks", g[172..188])
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_int("u_contact", 7)
+    Gl.uniform_int("u_footprint", v.footprint)
     Gl.uniform_int("u_haze", 11)
     u4("u_forward", g, 100)
     if v.haze > 0.0 {
@@ -165,12 +167,13 @@ priv fn light(g: [f32], v: View) needs { Gl } {
 /// The half-resolution passes read from different targets. Unbind the
 /// scene framebuffer before sampling its depth, even with depth writes off.
 priv fn contacts(progs: Progs, v: View, g: [f32]) needs { Gl } {
-    let w = (v.w + 1) / 2
-    let h = (v.h + 1) / 2
+    let w = (v.out_w + 1) / 2
+    let h = (v.out_h + 1) / 2
     Gl.disable(DEPTH_TEST)
     Gl.disable(CULL_FACE)
     target(HALF_DEPTH, w, h)
     Gl.use_program(progs.half_depth)
+    Gl.uniform_int("u_footprint", v.footprint)
     lens(g)
     Gl.uniform_int("u_depth", 0)
     Gl.bind_fbo_tex(0, DEPTH)
@@ -201,7 +204,7 @@ priv fn scatter(mut progs: Progs, v: View, g: [f32]) needs { Gl } {
         progs.haze = Gl.program("haze", POST_VS, HAZE_FS.replace("#include_lens", LENS).replace("#include_filter", SKY_FILTER))
     }
     let div = if v.quality == 3 { 4i32 } else { 6i32 }
-    target(HAZE, (v.w+div-1)/div, (v.h+div-1)/div)
+    target(HAZE, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
     Gl.use_program(progs.haze)
     Gl.bind_fbo_tex(0, DEPTH)
     Gl.uniform_int("u_depth", 0)
@@ -240,6 +243,8 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
         _ => if requested == 4 { 1920.0 * 1080.0 } else { p.w.to_f32() * p.h.to_f32() }
     }
     let scale = (budget / (p.w.to_f32() * p.h.to_f32())).sqrt().min(1.0).min(limit.to_f32() / std.num.max(p.w, p.h).to_f32())
+    // Bloom, reflection, contact and haze follow output pixels. Extra
+    // samples are for silhouette and material detail at the camera.
     let out_w = std.num.max((p.w.to_f32() * scale).round().to_i32(), 1)
     let out_h = std.num.max((p.h.to_f32() * scale).round().to_i32(), 1)
     Gl.canvas(out_w, out_h)
@@ -255,7 +260,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     // Use the same linear range for opaque, transparent, sky and premultiplied
     // particles. An sRGB attachment preserves shadow detail on fixed-point GPUs.
     let hdr = Gl.float_bits() > 0
-    let v = View { w, h, clouds: air.clouds, drift: (tick % 72000).to_f64() / 72000.0, map: shadow_res, quality, debug: view, sun_size,
+    let v = View { w, h, out_w, out_h, footprint: (2.0*zoom).to_i32(), clouds: air.clouds, drift: (tick % 72000).to_f64() / 72000.0, map: shadow_res, quality, debug: view, sun_size,
         store: if !hdr && (view == 0 || view == 6 || view == 7) { 0.25 } else { 1.0 }
         probe: if quality >= 1 { air.probe } else { 0.0 }
         haze: if hdr && quality >= 2 && (view == 0 || view == 7 || view == 9) { air.haze } else { 0.0 }
@@ -441,9 +446,9 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
         Gl.uniform_int("u_tex", 0)
         for i in 0i32..levels {
             let size = 2i32 << i
-            target(BLOOM + i, std.num.max(w / size, 1), std.num.max(h / size, 1))
+            target(BLOOM + i, std.num.max(out_w / size, 1), std.num.max(out_h / size, 1))
             Gl.bind_fbo_tex(0, if i == 0 { SCENE } else { BLOOM + i - 1 })
-            Gl.uniform_vec4("u_params", if i == 0 { g[79].to_f64() / v.store } else { 0.0 }, g[171].to_f64(), 1.0,
+            Gl.uniform_vec4("u_params", if i == 0 { g[79].to_f64() / v.store } else { 0.0 }, g[171].to_f64(), if i == 0 { zoom.to_f64() } else { 1.0 },
                 if i == 0 { bright_store } else { 1.0 })
             Gl.draw_arrays(TRIANGLES, 0, 3)
         }
@@ -455,7 +460,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
             spread = 1.0 + spread * 0.72
             let i = levels - n
             let size = 1i32 << i
-            target(BLOOM + i - 1, std.num.max(w / size, 1), std.num.max(h / size, 1))
+            target(BLOOM + i - 1, std.num.max(out_w / size, 1), std.num.max(out_h / size, 1))
             Gl.bind_fbo_tex(0, BLOOM + i)
             Gl.draw_arrays(TRIANGLES, 0, 3)
         }
@@ -522,7 +527,7 @@ priv fn skip_backs(p: b3d.Packed, n: u64, flipped: bool) needs { Gl } {
 /// normal sky probe show through. Never sample the target while drawing into it.
 priv fn mirror(id: u32, p: b3d.Packed, v: View, height: f32) needs { Gl } {
     let div = if v.quality == 3 { 2i32 } else { 4i32 }
-    target(MIRROR, (v.w+div-1)/div, (v.h+div-1)/div)
+    target(MIRROR, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
     Gl.clear_color(0.0, 0.0, 0.0, 0.0)
     Gl.clear(COLOR_BIT | DEPTH_BIT)
     Gl.bind_fbo_tex(5, SHADOW)

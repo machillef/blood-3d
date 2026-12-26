@@ -233,7 +233,11 @@ try {
     assert.deepEqual(config.targets.ultra[14], [96, 768]);
     assert.deepEqual(config.targets.ultra[2], [2560, 1440]);
     assert.deepEqual(config.targets.high[2], [1280, 720]);
-    assert.ok(config.targets.ultra[9]);
+    assert.deepEqual(config.targets.ultra[9], config.targets.high[9]);
+    if (config.hdr) {
+      assert.deepEqual(config.targets.ultra[8], [640, 360]);
+      assert.deepEqual(config.targets.ultra[19], [320, 180]);
+    }
     assert.deepEqual(config.targets.high[18], [256, 256]);
     assert.equal(!!config.targets.high[19], config.hdr);
     assert.equal(config.scatter > 0, config.hdr);
@@ -258,7 +262,7 @@ try {
     });
     assert.equal(water.error, 0);
     for (const [level, divisor] of [["high", 4], ["ultra", 2]]) {
-      assert.deepEqual(water[level][17], water[level][2].map(n => Math.ceil(n / divisor)));
+      assert.deepEqual(water[level][17], water.high[2].map(n => Math.ceil(n / divisor)));
     }
     assert.ok(!water.medium[17]);
     await page.screenshot({ path: resolve(outDir, "arcane-harbor.png") });
