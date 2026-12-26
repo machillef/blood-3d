@@ -346,6 +346,9 @@ void main() {
         right = vec3(1.0, 0.0, 0.0);
         up = vec3(0.0, 0.0, -1.0);
         flat_at = c * a_flight.y;
+    } else if (a_flight.w >= 4.25) {
+        v_width = a_spot.w * 0.135;
+        flat_at = vec2(c.x * 0.36, (c.y+0.86)*0.53);
     } else if (a_flight.w >= 3.0) {
         // Flame size is its full height. Fit the fade to the narrow base.
         v_width = max(0.004, a_spot.w * 0.22);
@@ -475,6 +478,32 @@ void main() {
     if (gl_FragCoord.z >= wall) discard;
     float gap = eye_depth(wall) - eye_depth(gl_FragCoord.z);
     float fade = smoothstep(0.0, v_width, gap);
+    if (v_seed >= 4.25) {
+        // Two rising currents fold the edge of the plume into the core.
+        float y = 0.5+0.5*v_at.y;
+        float stream = y - 1.56*v_age;
+        float gust = dot_noise(vec2(9.0, stream*2.5))-0.5;
+        float x = v_at.x + gust*(0.32+0.71*y);
+        vec2 st = vec2(4.7*x, stream*4.2);
+        float push = dot_noise(st*0.53+vec2(13.0,0.47*v_age))-0.5;
+        st += vec2((0.78+2.5*y)*push, 0.88*gust);
+        float whirl = dot_noise(st) - 0.5;
+        float flicker = dot_noise(st*2.27+vec2(1.0,1.56*v_age)) - 0.5;
+        float fine = dot_noise(st*4.2+whirl+vec2(0.0,7.1*v_age))-0.5;
+        float r = x + (0.20+0.57*y)*push;
+        float fuel = 0.54 - abs(r) - 0.96*y*y + (0.74*whirl+0.39*flicker + 0.22*fine)*(0.54+1.16*y);
+        float glow = smoothstep(-0.22,0.06,fuel);
+        float shape = smoothstep(-0.041,0.16,fuel);
+        float core = smoothstep(0.10,0.42,fuel-0.25*y);
+        float hot = smoothstep(0.10,0.25,fuel);
+        float tip = smoothstep(0.0,0.14,y)*(1.0-smoothstep(0.74,1.0,y));
+        tip *= 1.0-smoothstep(0.79,0.988,abs(v_at.x));
+        float cover = tip*shape*v_light.a;
+        vec3 heart = min(vec3(1.32), 2.76*sqrt(v_light.rgb));
+        vec3 fire = v_light.rgb*(0.86*shape+0.31*glow+0.89*hot) + heart*core;
+        out_col = u_write * vec4(fire*tip, cover) * fade;
+        return;
+    }
     if (v_seed >= 3.0) {
         float y = v_at.y*0.5 + 0.5;
         float bend = (dot_noise(vec2(y*3.0-v_age*4.0,v_seed*21.0)) - 0.5) * (0.24 + 0.93*y);

@@ -461,3 +461,41 @@ different texture. A chart may hold a static lamp's energy and the light
 reflected from permanent walls. Keep direct sunlight, actors and movable
 equipment out of the bake. A UV1 chart will not punch holes in the
 shadows as a glowing lamp casing can.
+
+## Effects in WebGL
+
+Emit from the game's fixed tick. A sustained effect needs one call each
+tick at its current position. Give different fires different offsets in
+seconds so their flames vary independently.
+
+```blood
+let seconds = s.scene.tick.to_f32()/60.0
+s.fx.torch(foot, 0xff650f, 1.0, seconds + 3.7)
+s.fx.heat(foot.add(math.Vec3.Y.scale(0.6)), 0.37, 0.78, 1.6)
+```
+
+- `torch` bends a bright core and cooler tongues using rising layers of
+  noise. The height is in metres. It needs a single camera-facing quad.
+  `flame` is a short burst with a fixed foot. `fire` scatters rising sparks
+  of colour. The moving turbulence in [NVIDIA's Perlin Fire
+  study](https://developer.download.nvidia.com/SDK/10.5/direct3d/Source/PerlinFire/doc/PerlinFire.pdf)
+  informed the effect. Here the shader evaluates a profile in two dimensions.
+- `glint` puts a thin highlight on a visible point. `shell` intersects the
+  view ray with a sphere and tests its front surface against opaque depth. To
+  break a shield, stop emitting and send a final shell with `shatter` set.
+  It expands and dissolves over 0.38 seconds.
+- `ripple` spreads along the horizontal plane. On High and Ultra, ripples
+  with radius at least 0.9 m bend the background at the crest. `heat` uses
+  the same pass. Its width and height are half-extents in metres and
+  strength is the maximum shift in thousandths of picture height. Only
+  the affected quads are shaded again, before the final edge filter.
+- `drift`, `sparks`, `smoke`, `flash`, `blast`, `trail` and `streak` take
+  one call per event. See [the effect definitions](../core/src/fx.blood)
+  for sizes, lifetimes and speeds.
+
+WebGL sorts up to 1,500 motes by depth, then draws them in one instanced
+pass. They read the opaque depth texture, which softens intersections
+with the ground. A transparent surface cannot hide a mote behind it.
+The glow feeds bloom. To illuminate objects, use a lamp or bake the light
+from a fixed source. Neither the particles nor their distortion affect
+the simulation. The native renderer omits both.
