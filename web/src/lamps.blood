@@ -1,24 +1,29 @@
-/// Omnidirectional shadow maps for local lights.
+/// Cube and perspective shadow maps for local lights.
 namespace b3d_web
 
 /// Each active local light uses its packed position, including any
-/// parent transform. Slot zero means a fill that needs no shadow map.
+/// parent transform. Positive addresses are rows for bulbs, negative
+/// addresses are individual cells for narrow beams. Zero is a fill.
 priv fn lamp_maps(mut progs: Progs, p: b3d.Packed, stage: b3d.Stage, posed: b3d.Posed, quality: i32, limit: i32) -> [f32; 24] needs { Gl } {
     let rows = [0.0f32; 24]
     let lights: Vec<u64> = []
-    // Reserve one row per shadow caster. A flash fading in and out
+    // Reserve room even for dark lights. A flash fading in and out
     // must not resize the entire atlas in the middle of a fight.
-    let capacity = 0i32
+    let (bulbs,cones) = (0i32,0i32)
     let slot = 0u64
     for lamp in stage.scene.lamps {
-        if lamp.shadows { capacity += 1 }
+        let narrow = lamp.spot is .Some(s) && s.outer <= 45.0
+        if lamp.shadows {
+            if narrow { cones += 1 } else { bulbs += 1 }
+        }
         if !lamp.active(stage.scene,posed) { continue }
         if lamp.shadows {
             lights.push(slot)
-            rows[slot] = lights.len().to_f32()
+            rows[slot] = if narrow { -cones.to_f32() } else { bulbs.to_f32() }
         }
         slot += 1
     }
+    let capacity = bulbs + (cones+5)/6
     if capacity == 0 { Gl.release(CUBES) }
     if lights.len() == 0 { return rows }
     if progs.lamp == 0 {
@@ -29,13 +34,30 @@ priv fn lamp_maps(mut progs: Progs, p: b3d.Packed, stage: b3d.Stage, posed: b3d.
     Gl.clear(DEPTH_BIT)
     let scale = 1.0-4.0/side.to_f32()
     let all = stage.set.sent.casters(stage.set.lib,posed,p)
-    for row in 0..lights.len() {
-        let j = 104 + 8*lights[row]
+    for slot in lights {
+        let j = 104 + 8*slot
         let eye = math.Vec3.new(p.globals[j],p.globals[j+1],p.globals[j+2])
-        let masks = [b3d.cube_mask(c.bounds,eye,p.globals[j+3],scale) for c in all]
-        for i in 0..6u64 {
-            let view = cube_camera(eye,i,0.004,scale)
-            Gl.viewport(i.to_i32()*side,row.to_i32()*side,side,side)
+        let focused = rows[slot] < 0.0
+        let cell = (rows[slot].to_i32()-1)*6
+        let projection: Vec<f32> = []
+        let masks = if focused {
+            rows[slot] -= (bulbs*6).to_f32()
+            cell = -rows[slot].to_i32()-1
+            // A cone up to 90 degrees across fits in one cell. Use the
+            // whole cell even when the opening is only a few degrees.
+            let k = b3d.CONES+4*slot
+            let a = math.Vec3.new(p.globals[k],p.globals[k+1],p.globals[k+2])
+            let up = if a.y.abs() > a.x.abs().max(a.z.abs()) { math.Vec3.Z } else { math.Vec3.Y }
+            let cos = -p.globals[k+3]/a.length()
+            let width = (1.0/(cos*cos)-1.0).max(0.001).sqrt()
+            projection = light_camera(eye,a.normalize_or_zero(),up,0.004,scale/width)
+            let bits = Vec.filled(all.len(),0u32)
+            for n in b3d.visible([c.bounds for c in all],projection) { bits[n] = 1 }
+            bits
+        } else { [b3d.cube_mask(c.bounds,eye,p.globals[j+3],scale) for c in all] }
+        for i in 0..(if focused { 1u64 } else { 6u64 }) {
+            let view = if focused { projection } else { cube_camera(eye,i,0.004,scale) }
+            Gl.viewport((cell%6+i.to_i32())*side,(cell/6)*side,side,side)
             let solid: Vec<b3d.Cluster> = []
             let cutout: Vec<b3d.Cluster> = []
             let bit = 1u32 << i.to_u32()

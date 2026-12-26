@@ -29,9 +29,8 @@ int next_lamp(inout uint mask) {
 "#
 
 pub const LAMP_FILTER: str = r#"
-// Each shadowed light occupies one row of six views. The two guard
-// texels around each face keep the PCF taps inside that camera even
-// when the neighbouring camera wins the next pixel.
+// A bulb uses a row of six views. A narrow spotlight uses one cell.
+// Two guard texels around each view keep the PCF taps inside.
 #if !defined(TIER) || TIER >= 2
 uniform highp sampler2DShadow u_cubes;
 uniform vec4 u_rows[6];
@@ -41,14 +40,33 @@ float from_lamp(int i, vec3 to, vec3 normal, vec3 direction) {
     vec2 atlas = vec2(textureSize(u_cubes,0));
     float w = atlas.x/6.0;
     vec3 a = abs(to);
-    float texel = 2.0*max(a.x,max(a.y,a.z))/(w-4.0);
+    bool focused = row < 0.0;
+    vec3 axis, up;
+    float width = 1.0;
+    float distance_z = max(a.x,max(a.y,a.z));
+    if (focused) {
+        vec4 cone = u_cones[i];
+        axis = normalize(cone.xyz);
+        vec3 c = abs(cone.xyz);
+        up = c.y > max(c.x,c.z) ? vec3(0,0,1) : vec3(0,1,0);
+        width = sqrt(max(0.001,dot(c,c)/(cone.w*cone.w)-1.0));
+        distance_z = dot(-to,axis);
+    }
+    float texel = 2.0*distance_z*width/(w-4.0);
     float nl = dot(normal,direction);
     float bias = 1.0+1.6*(1.0-abs(nl));
     vec3 q = (nl < 0.0 ? -normal : normal)*(texel*bias)-to;
     a = abs(q);
-    float depth = max(a.x,max(a.y,a.z));
+    float depth = focused ? dot(q,axis) : max(a.x,max(a.y,a.z));
     if (depth <= 0.004) return 1.0;
-    vec3 face = cube_face(q);
+    vec3 face;
+    if (focused) {
+        vec3 right = normalize(cross(axis,up));
+        vec2 xy = vec2(dot(q,right),dot(q,cross(right,axis))) / (depth*width);
+        float cell = -row-1.0;
+        face = vec3(clamp(xy,-1.0,1.0),mod(cell,6.0));
+        row = 1.0+floor(cell/6.0);
+    } else face = cube_face(q);
     vec2 uv = (vec2(face.z+0.5,row-0.5)*w + (0.5*w-2.0)*face.xy)/atlas;
     float z = 1.0-0.004/depth;
     vec2 t = 0.65/atlas;

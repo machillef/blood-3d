@@ -45,6 +45,27 @@ class Renderer(unittest.TestCase):
         self.nodes.extend(nodes)
         check_spot(self, self.picture("800x480", "0,240,800,2", **scene)[0])
 
+    def test_seven_spotlights_resolve_slender_shadows_in_separate_cells(self):
+        # Include a dark bulb reserving the first row. Vary the wire
+        # position so looking up a neighbouring lamp also fails the probe.
+        lights = [dict(id="off", intensity=0)]
+        self.nodes.append(dict(id="wall", position=[0, -2, -.15], shape=dict(kind="box", size=[9, 6, .3]),
+                               material=dict(color="#bfbfbf", roughness=.85)))
+        checks = []
+        for i in range(7):
+            x, y = (i % 4 - 1.5)*2, 2*(i // 4)
+            offset = (i-3)*.047
+            lights.append(dict(id=f"key{i}", position=[x-.9, y, 4], intensity=47, range=6, size=0,
+                               spot=dict(direction=[.9, 0, -4], inner=8, outer=10)))
+            self.nodes.append(dict(id=f"wire{i}", position=[x-.45+offset, y-.23, 2],
+                                   shape=dict(kind="box", size=[.015, .46, .008])))
+            checks.append((round(400+100*(x+2*offset)), 340-100*y))
+        rows = self.picture("800x480", "0,0,800,480", lights=lights, sun=dict(intensity=0),
+                            camera=dict(eye=[0, 1, 5], target=[0, 1, 0], ortho=2.4))
+        for x, y in checks:
+            self.assertLess(min(rows[y][u][0] for u in range(x-2, x+2)), 32)
+            self.assertGreater(rows[y][x+7][0], 110)
+
     def test_haze_clips_the_beam_against_a_shadow(self):
         self.nodes.extend([
             dict(id="wall", position=[0, -4, -1.15], shape=dict(kind="box", size=[10, 10, .3])),

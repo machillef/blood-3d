@@ -79,22 +79,55 @@ off on fill lamps and frequent flashes with `shadows: false`. Both backends
 allow up to eight lamps with shadows. Low and Medium keep sunlight shadows
 and treat local sources as fills.
 
-A point light with a `parent` uses the same transform and visibility as
+A lamp with a `parent` uses the same transform and visibility as
 that node. Hiding an ancestor turns the lamp off. Reopening a scene
 section restores the light with its original colour and intensity.
 
+### Sweep a spotlight
+
+```sh
+build/blood-3d light scene.json --id beacon --position 0,4,0 --intensity 72 \
+  --spot '{"direction":[0,-1,0.5],"inner":12,"outer":21}'
+```
+
+The MCP `light` operation takes the same `spot` object. Set it to `null`
+to restore a point light. The direction defaults to local −Z. Give the
+inner and outer half-angles in degrees, with `0 <= inner < outer <= 90`.
+The default is 0 and 45. Put the lamp on a moving parent to move its
+position and aim together. The Tidewatch lantern uses a swaying parent.
+Keep opaque geometry clear of the aperture.
+
+The squared cosine ramp follows
+[KHR_lights_punctual](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_lights_punctual/README.md).
+GLB export rotates the local −Z axis to match and converts the angles
+to radians. The tile masks enclose only the spherical sector of the beam.
+For a range R and outer half-angle θ up to 45 degrees, use a sphere
+centred R/(2 cos θ) along the beam, with the same radius. Above that
+angle the sphere around the far rim already encloses the tip.
+
+With HDR and `environment.haze`, the browser also lights the air. At
+each haze sample, intersect the camera ray with the range sphere and
+[clip to the cone](https://www.geometrictools.com/Documentation/IntersectionLineCone.pdf).
+Measure signed distance t along the ray from its closest point to the lamp.
+For softened perpendicular distance r, the change of variable to
+`atan(t/r)` absorbs the inverse-square factor `1/(r² + t²)`. Five samples
+of the remaining visibility, density, scattering phase and falloff cover
+even the sliver of a beam grazing the edge of a wall. This is single
+scattering. Native surface lighting uses the cone without a volume pass.
+
 ### Shadows from a local light
 
-High and Ultra render six views of the scene around each active shadowed
-light, including objects outside the main view. Each row of a depth atlas
-holds the six faces of one bulb. A pair of guard texels on each edge lets
-four hardware comparisons with bilinear filtering cross a face boundary.
+High and Ultra include casters outside the main view. Each row of a depth
+atlas holds six faces of a bulb, or up to six focused spotlights. With an
+outer half-angle of 45 degrees or less a spotlight spends all the texels
+of one square on its cone. A wider beam uses a full row like a bulb. Two
+guard texels on each edge keep four bilinear comparisons inside the view.
 WebGL uses the centre of the light for visibility. Native multipass renders
-sample different points inside the bulb. Lamp shadows affect direct surface
-lighting. The cheaper fog integration and the contents of reflection sets
-do not evaluate them.
+sample different points inside the bulb. Local shadows affect direct light
+on surfaces and the shafts of spotlights in the browser. Reflection sets
+and the cheaper point source fog approximation omit them.
 
-| Tier | Requested face width | Depth storage per lamp slot |
+| Tier | Requested face width | Depth storage per row |
 | --- | ---: | ---: |
 | High | 192 px | 864 KiB |
 | Ultra | 384 px | 3.375 MiB |
