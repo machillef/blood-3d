@@ -639,9 +639,16 @@ def water():
     water.object(uvs=uv)
 
 
+def build_walls(site, road, stone, iron, light):
+    """Share the actual masonry with the planting pass."""
+    rng = random.Random(3708)
+    paving = flagstones(site, road, iron, rng)
+    aqueduct(site, stone, iron, light, rng)
+    return paving
+
+
 def courtyard(path):
     clear_scene()
-    rng = random.Random(3708)
     site = Site()
     for x, y, size, _ in TREES:
         site.solid(x, y, 0.82 * size, 0.85 * size, 2.8 * size)
@@ -653,8 +660,7 @@ def courtyard(path):
     stone = Batch("Old masonry", grain("Limestone", 43), 0.59)
     iron = Batch("Patinated brass", mat_bronze(), 1.25)
     light = Batch("Beacon fires", mat_simple_gloss("Lamp fire", "#ff6123", 0.77, 0, "#ff7c23", 2.45))
-    paving = flagstones(site, road, iron, rng)
-    aqueduct(site, stone, iron, light, rng)
+    paving = build_walls(site, road, stone, iron, light)
     water()
     site.lights.append(((0.5, 7.1, 0.51), (0.17, 1.72, 2.22), 3.5))
     casters = bake(

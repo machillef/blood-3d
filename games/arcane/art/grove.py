@@ -7,6 +7,7 @@ from math import cos, sin, tau
 import bpy
 import numpy as np
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 
 from courts import Site, grain, ground_z
 from craft import Batch, radial, tint
@@ -83,9 +84,13 @@ def spray():
 
 
 class Sprigs(Batch):
-    def __init__(self, mat):
-        super().__init__("Ash fronds", mat)
+    def __init__(self, name, mat, walls, root, reach):
+        super().__init__(name, mat)
+        self.walls, self.root, self.reach = walls, root, reach
         self.uv = []
+
+    def flex(self):
+        return [self.root + v * (self.reach - self.root) for _, v in self.uv]
 
     def fan(self, origin, tip, width, angle, col):
         lo, hi = Vector(origin), Vector(tip)
@@ -93,9 +98,34 @@ class Sprigs(Batch):
         # The same four vertices cover 23% less area in each pass.
         right = Vector((cos(angle), sin(angle), 0)) * width
         corners = [(0.015, 0), (1, 0), (0.79, 1), (0.23, 1)]
-        points = [tuple(lo.lerp(hi, v) + right * (u - 0.5)) for u, v in corners]
-        self.faces.append(self.ring(points, col))
+        # Try the full spray first, then a smaller one in a sheltered joint.
+        # Reserve more space toward the tip, where the gust bends it furthest.
+        for scale in (1, 0.69, 0.412):
+            points = [lo + ((hi - lo) * v + right * (u - 0.5)) * scale for u, v in corners]
+            if not self.blocked(points):
+                self.faces.append(self.ring([tuple(p) for p in points], col))
+                break
+        else:
+            return
         self.uv.extend(corners)
+
+    def blocked(self, points):
+        a, b, c, d = points
+        centre = (a + b + c + d) * 0.25
+        r = max((p - centre).length for p in points)
+        if self.walls.find_nearest(centre, r + 0.214 * self.reach)[0] is None:
+            return False
+        # Check a few small sections when a bounding sphere would take
+        # away most of the plants next to the stone.
+        for j in range(3):
+            v = (j + 0.5) / 3
+            left, right = a.lerp(d, v), b.lerp(c, v)
+            margin = 0.214 * (self.root + (self.reach - self.root) * (j + 1) / 3)
+            extent = (right - left).length / 6 + ((a - d).length + (b - c).length) / 16
+            for i in range(3):
+                if self.walls.find_nearest(left.lerp(right, (i + 0.5) / 3), extent + margin)[0] is not None:
+                    return True
+        return False
 
     def object(self):
         return super().object(uvs=self.uv)
@@ -186,18 +216,76 @@ def tree(wood, leaves, rng, x, y, z, s, kind):
             leaves.fan(start, end, length * 1.32, yaw + tau / 4 + rng.uniform(-0.31, 0.31), col)
 
 
+def breeze(plants):
+    """A travelling wind field stored in a standard glTF skin.
+
+    Stem tips blend between adjacent phases of the same gust. A fourth
+    joint adds a faster, independent tremor. The rest stays on the root.
+    """
+    phases = 16
+    flutter = 6
+    bones = ["Roots"] + [f"Gust {i}" for i in range(phases)] + [f"Tremor {i}" for i in range(flutter)]
+    scene = bpy.context.scene
+    scene.frame_start, scene.frame_end, scene.render.fps = 1, 145, 24
+    rig = bpy.data.objects.new("Westerly", bpy.data.armatures.new("Westerly"))
+    scene.collection.objects.link(rig)
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    for name in bones:
+        b = rig.data.edit_bones.new(name)
+        b.head, b.tail = (0, 0, 0), (0, 0.1, 0)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    for i, name in enumerate(bones[1:]):
+        b = rig.pose.bones[name]
+        for k in range(0, 145, 2):
+            t = tau * k / 144
+            if i < phases:
+                a = i * tau / phases
+                wave = 0.65 * sin(t - a) + 0.48 * sin(2 * t - 2 * a + 0.78) + 0.28 * cos(4 * t - 3 * a)
+                b.location = (0.128 * wave, 0.071 * cos(2 * t - a) - 0.031 * wave, 0.026 * sin(4 * t - a))
+            else:
+                a = (i - phases) * tau / flutter
+                b.location = (0.087 * cos(9 * t + a), 0.058 * sin(7 * t - a), 0.073 * cos(13 * t + a))
+            b.keyframe_insert("location", frame=k + 1)
+
+    for part, flex in plants:
+        obj = part.object()
+        obj.parent = rig
+        obj.modifiers.new(name="Wind", type="ARMATURE").object = rig
+        groups = [obj.vertex_groups.new(name=name) for name in bones]
+        buckets = {}
+        for i, ((x, y, z), w) in enumerate(zip(part.points, flex)):
+            wave = (0.112 * x - 0.054 * y + 0.034 * z + 0.058 * sin(1.3 * y + 0.6 * x)) * phases
+            base = math.floor(wave)
+            f = wave - base
+            noise = int(2.72 * x + 2.01 * y + 6.71 * z) % flutter
+            for joint, weight in [
+                (0, 1 - w),
+                (1 + base % phases, (1 - f) * w * 0.8),
+                (1 + (base + 1) % phases, f * w * 0.8),
+                (1 + phases + noise, w * 0.2),
+            ]:
+                if weight > 0.005:
+                    buckets.setdefault((joint, round(126 * weight)), []).append(i)
+        for (joint, q), indices in buckets.items():
+            groups[joint].add(indices, q / 126, "REPLACE")
+    scene.frame_set(1)
+
+
 def garden(path):
-    from courts import TREES, terrain
+    from courts import TREES, terrain, build_walls
 
     clear_scene()
     rng = random.Random(948)
     site = Site()
+    stone = Batch("Footprints", None)
+    build_walls(site, Batch("", None), stone, Batch("", None), Batch("", None))
+    walls = BVHTree.FromPolygons(stone.points, stone.faces)
     heights = terrain(site)
     ground = lambda x, y: ground_z(heights, x, y)
     wood = Batch("Root and bough", grain("Bark", 603, 128), 1.1)
-    leaves = Sprigs(spray())
-    fern = Sprigs(leaves.mat)
-    fern.name = "Bracken"
+    leaves = Sprigs("Ash fronds", spray(), walls, 0.16, 0.95)
+    fern = Sprigs("Bracken", leaves.mat, walls, 0, 0.39)
     tuft = Batch("Bent grass", mat_simple_gloss("Sedges", "#ffffff", 0.88))
     rocks = Batch("Basalt drift", grain("Moss", 497, 256, True), 0.97)
     for x, y, s, kind in TREES:
@@ -330,12 +418,5 @@ def garden(path):
                 tuft.beam(mid, tip, 0.026, "#be9244", 0.017, 5)
     for part in (wood, rocks, tuft):
         part.object()
-    # A four-second breeze. Roots and the static lighting stay in place.
-    scene = bpy.context.scene
-    scene.frame_start, scene.frame_end, scene.render.fps = 1, 97, 24
-    for obj, amount, offset in [(leaves.object(), 0.073, 0), (fern.object(), 0.024, 1.3)]:
-        for frame in range(1, 98, 4):
-            t = (frame - 1) / 96 * tau + offset
-            obj.location = (amount * (sin(t) + 0.28 * sin(t * 3)), amount * 0.29 * cos(t), 0.005 * cos(t * 2))
-            obj.keyframe_insert("location", frame=frame)
-    export_glb(path)
+    breeze([(leaves, leaves.flex()), (fern, fern.flex())])
+    export_glb(path, skin=True)
