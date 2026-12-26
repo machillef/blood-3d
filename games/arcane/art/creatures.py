@@ -78,7 +78,9 @@ class Rig:
             (0, 1, 0), self.roll * sin(t * tau)
         )
 
-    def leg(self, tag, hip, knee, foot, phase, stride, lift, width, colour, plate, *, greaves=False):
+    def leg(
+        self, tag, hip, knee, foot, phase, stride, lift, width, colour, plate, *, greaves=False, paw=False
+    ):
         hip, knee, foot = Vector(hip), Vector(knee), Vector(foot)
         upper, lower = knee - hip, foot - knee
 
@@ -118,11 +120,21 @@ class Rig:
             _, mid, end = bend(t)
             return mid - knee, lower.rotation_difference(end - mid)
 
-        self.flesh.beam(hip, knee, width, colour, width * 0.71, 5)
-        self.armour.beam(hip + upper * 0.17, knee + upper * 0.06, width * 1.28, plate, width * 0.97, 5)
+        if paw:
+            self.flesh.sweep([hip, hip + upper * 0.31, knee], [width, width * 1.41, width * 0.91], plate, 6)
+            shell(self.flesh, knee, (width, width, width * 1.22), colour, 5)
+            self.flesh.beam(
+                hip + upper * 0.4, knee + Vector((0, 0.112, 0.088)), width * 1.18, plate, 0.006, 5
+            )
+        else:
+            self.flesh.beam(hip, knee, width, colour, width * 0.71, 5)
+            self.armour.beam(hip + upper * 0.17, knee + upper * 0.06, width * 1.28, plate, width * 0.97, 5)
         self.bind(tag + " upper", hip, thigh)
         self.flesh.beam(knee, foot, width * 0.91, colour, width * 0.387, 5)
-        self.armour.beam(knee + lower * 0.06, knee + lower * 0.54, width * 1.08, plate, width * 0.64, 5)
+        if paw:
+            self.flesh.beam(knee, knee + lower * 0.36, width * 0.95, plate, width * 0.83, 6)
+        else:
+            self.armour.beam(knee + lower * 0.06, knee + lower * 0.54, width * 1.08, plate, width * 0.64, 5)
         if greaves:
             # Riveted poleyn, flared cuff and two weight-bearing talons.
             sign = 1 if knee.x > 0 else -1
@@ -132,7 +144,13 @@ class Rig:
             self.armour.beam(knee + pin, knee + pin * 1.11, width * 0.44, COAL, width * 0.32)
             self.armour.beam(knee + lower * 0.61, knee + lower * 0.82, width * 0.72, plate, width * 0.82, 8)
         self.bind(tag + " lower", knee, shank)
-        if greaves:
+        if paw:
+            # The metacarpal rolls with the toes. Leave the wrist free to flex.
+            shell(self.flesh, foot + Vector((0, -0.035, 0.007)), (0.094, 0.13, 0.072), colour, 6)
+            for x in (-0.048, 0, 0.048):
+                base = foot + Vector((x, -0.098, -0.022))
+                self.flesh.beam(base, base + Vector((x * 0.25, -0.107, -0.023)), 0.032, BONE, 0.003, 5)
+        elif greaves:
             self.armour.beam(
                 foot + Vector((0, 0, 0.005)), foot + Vector((0, 0, 0.096)), 0.157, SLATE, 0.124, 7
             )
@@ -395,73 +413,180 @@ def brood(path, young=False):
 
 
 def hound(path):
-    """A low silhouette, a red hackle and a whip tail distinguish the runners."""
-    rig = Rig("#ff6021", 12, 0.057, 0.075)
+    """A rangy cinder hound with a ruff of burnt copper and a hinged jaw."""
+    rig = Rig("#ff701d", 12, 0.036, 0.063, 4.2)
     hide, plate, fire = rig.flesh, rig.armour, rig.fire
-    shell(hide, (0, 0.19, 0.532), (0.24, 0.475, 0.231), "#593138")
-    shell(hide, (0, -0.168, 0.621), (0.324, 0.414, 0.371), "#803636")
-    shell(plate, (0, -0.219, 0.751), (0.313, 0.319, 0.267), "#bd5242")
-    shell(hide, (0, -0.499, 0.687), (0.259, 0.338, 0.211), "#783d37", 7)
-    # Split muzzle and scalloped mane.
-    hide.sweep([(0, -0.53, 0.68), (0, -0.786, 0.57), (0, -0.905, 0.582)], [0.202, 0.132, 0.093], COAL)
-    fire.beam((0, -0.676, 0.471), (0, -0.882, 0.518), 0.073, IVORY, 0.067, 6)
-    for side in (-1, 1):
-        s = side
-        plate.sweep(
-            [(s * 0.13, -0.557, 0.734), (s * 0.259, -0.368, 0.893), (s * 0.25, -0.193, 1.16)],
-            [0.116, 0.08, 0.004],
-            "#b54239",
-            5,
-        )
-        plate.sweep(
-            [(s * 0.197, -0.477, 0.649), (s * 0.296, -0.589, 0.544), (s * 0.246, -0.771, 0.378)],
-            [0.096, 0.048, 0.007],
-            BONE,
-        )
-        fire.beam((s * 0.218, -0.546, 0.771), (s * 0.12, -0.792, 0.644), 0.053, IVORY, 0.023, 5)
-        for k in range(3):
-            y = -0.29 + k * 0.23
-            h = 0.829 - 0.091 * k
+    red, umber, mane, ash = "#b44022", "#60252b", "#dd5329", "#31232f"
+
+    def pelt(stations):
+        # Ribs along -Y. Pull in the belly behind the forelegs and
+        # turn the warm planes up to the key light.
+        prev = None
+        for y, z, w, h, colour in stations:
+            rim = []
+            for i in range(10):
+                a = tau * i / 10
+                rim.append(hide.vertex((w * cos(a), y, z + h * sin(a)), tint(colour, 0.8 + 0.48 * sin(a))))
+            if prev:
+                hide.join(prev, rim)
+            else:
+                hide.faces.append(rim[::-1])
+            prev = rim
+        hide.faces.append(prev)
+
+    pelt(
+        [
+            (0.58, 0.58, 0.115, 0.139, umber),
+            (0.39, 0.566, 0.238, 0.246, red),
+            (0.14, 0.587, 0.191, 0.167, umber),
+            (-0.04, 0.6, 0.23, 0.246, red),
+            (-0.27, 0.627, 0.326, 0.331, mane),
+            (-0.418, 0.651, 0.258, 0.263, red),
+            (-0.54, 0.725, 0.135, 0.201, ash),
+        ]
+    )
+    # A segmented iron collar and a broad ridge of irregular guard hairs.
+    plate.beam((0, -0.345, 0.692), (0, -0.435, 0.741), 0.332, SLATE, 0.303, 10)
+    plate.beam((0, -0.414, 0.731), (0, -0.449, 0.746), 0.317, GOLD, 0.304, 10)
+    for s in (-1, 1):
+        for k in range(4):
+            y = -0.355 + 0.138 * k
+            h = 0.882 - 0.031 * k
+            tip = (s * (0.198 + 0.039 * k), y + 0.31 + 0.043 * k, h + 0.285 - 0.064 * k)
             hide.sweep(
-                [(s * 0.129, y, h), (s * 0.237, y + 0.156, h + 0.123), (s * 0.31, y + 0.422, h + 0.317)],
-                [0.133, 0.128, 0.007],
-                ["#cf4631", "#ad3435", "#87353d"][k],
+                [(s * 0.085, y, h - 0.16), (s * 0.145, y + 0.077, h + 0.047), tip],
+                [0.164, 0.135 - 0.014 * k, 0.004],
+                [red, mane, "#b6351d", umber][k],
+                6,
+            )
+        for i in range(3):
+            y = -0.267 + 0.137 * i
+            base = Vector((s * 0.249, y, 0.682 - 0.032 * i))
+            hide.sweep(
+                [base, base + Vector((s * 0.077, 0.076, 0.087)), base + Vector((s * 0.169, 0.292, 0.022))],
+                [0.097, 0.106, 0.003],
+                [mane, red, umber][i],
                 5,
             )
-            plate.beam((s * 0.236, y - 0.09, h), (s * 0.28, y + 0.13, h + 0.108), 0.044, GOLD, 0.007, 4)
-        for j in (-1, 1):
-            plate.beam(
-                (s * (0.192 + j * 0.039), -0.719, 0.537),
-                (s * (0.173 + j * 0.039), -0.748, 0.358),
-                0.042,
-                BONE,
-                0.004,
-                4,
-            )
-    fire.sweep([(0, -0.216, 0.925), (0, 0.054, 0.878), (0, 0.414, 0.889)], [0.035, 0.054, 0.004], IVORY)
-    rig.bind("Mane", (0, 0, 0.54), rig.body)
-    hide.sweep(
-        [(0, 0.456, 0.567), (0, 0.795, 0.677), (0, 0.998, 0.94), (0, 1.176, 1.001)],
-        [0.087, 0.131, 0.091, 0.005],
-        "#962431",
+        plate.beam((s * 0.279, -0.215, 0.654), (s * 0.347, -0.215, 0.654), 0.137, "#893d23", 0.11, 8)
+        plate.beam((s * 0.34, -0.215, 0.654), (s * 0.354, -0.215, 0.654), 0.104, GOLD, 0.083, 8)
+        fire.beam((s * 0.354, -0.215, 0.654), (s * 0.363, -0.215, 0.654), 0.064, IVORY, 0.047, 6)
+        fire.sweep(
+            [(s * 0.033, -0.249, 0.94), (s * 0.082, -0.067, 1.03), (s * 0.071, 0.17, 0.94)],
+            [0.021, 0.043, 0.002],
+            IVORY,
+            5,
+        )
+    rig.bind("Chest", (0, 0, 0.54), rig.body)
+
+    pelt(
+        [
+            (-0.386, 0.754, 0.189, 0.216, umber),
+            (-0.544, 0.799, 0.25, 0.252, red),
+            (-0.657, 0.788, 0.216, 0.205, red),
+            (-0.767, 0.72, 0.147, 0.135, "#703330"),
+            (-0.967, 0.68, 0.109, 0.091, ash),
+            (-1.016, 0.664, 0.082, 0.064, COAL),
+        ]
     )
-    fire.sweep([(0, 0.782, 0.756), (0, 0.947, 0.993), (0, 1.181, 1.03)], [0.032, 0.071, 0.007], IVORY)
-    rig.bind("Tail", (0, 0.46, 0.56), lambda t: (rig.body(t)[0], Quaternion((0, 0, 1), 0.45 * sin(t * tau))))
-    for side in (-1, 1):
+    shell(hide, (0, -0.996, 0.712), (0.109, 0.068, 0.068), "#221c29", 7)
+    for s in (-1, 1):
+        # Thin, cupped ears. The dark inner plane and tip stay legible from above.
+        a = (s * 0.083, -0.63, 0.903)
+        b = (s * 0.247, -0.515, 0.8)
+        tip = (s * 0.299, -0.333, 1.243)
+        back = (s * 0.134, -0.406, 0.927)
+        rim = hide.ring([a, b, tip, back], umber)
+        mid = hide.vertex((s * 0.203, -0.54, 0.971), red)
+        for j in range(4):
+            tri = (rim[j - 1], rim[j], mid)
+            hide.faces.append(tri if s > 0 else tri[::-1])
+        hide.faces.append(rim[::-s])
+        hide.beam(a, tip, 0.053, mane, 0.005, 5)
+        hide.beam(b, tip, 0.055, ash, 0.009, 5)
+        plate.beam((s * 0.197, -0.549, 0.996), (s * 0.277, -0.392, 1.183), 0.042, "#e8a06c", 0.004, 5)
+        hide.sweep(
+            [(s * 0.097, -0.66, 0.774), (s * 0.26, -0.542, 0.703), (s * 0.386, -0.354, 0.571)],
+            [0.107, 0.13, 0.005],
+            umber,
+        )
+        hide.sweep(
+            [(s * 0.145, -0.625, 0.778), (s * 0.287, -0.522, 0.822), (s * 0.393, -0.354, 0.813)],
+            [0.082, 0.103, 0.003],
+            mane,
+            5,
+        )
+        # A dark socket frames a slanted eye below the brow.
+        socket = Vector((s * 0.164, -0.726, 0.809))
+        shell(hide, socket, (0.081, 0.081, 0.073), COAL, 7)
+        plate.sweep(
+            [(s * 0.062, -0.798, 0.875), (s * 0.195, -0.748, 0.903), (s * 0.29, -0.526, 0.962)],
+            [0.026, 0.052, 0.006],
+            HONEY,
+            6,
+        )
+        fire.curved(
+            [(s * 0.103, -0.795, 0.79), (s * 0.211, -0.789, 0.829), (s * 0.255, -0.711, 0.865)],
+            [0.014, 0.046, 0.006],
+            IVORY,
+            6,
+            2,
+        )
+        hide.beam((s * 0.079, -0.965, 0.619), (s * 0.127, -0.749, 0.623), 0.046, "#e1ab80", 0.067, 6)
+        for y, d in [(-0.909, 0.148), (-0.824, 0.074)]:
+            hide.beam((s * 0.122, y, 0.62), (s * 0.108, y + 0.042, 0.62 - d), 0.038, IVORY, 0.004, 6)
+    rig.hinge("Skull", "Chest", (0, -0.407, 0.736), (1, 0, 0), lambda t: 0.05 + 0.067 * cos(t * tau * 2))
+    hide.sweep(
+        [(0, -0.619, 0.609), (0, -0.769, 0.556), (0, -0.929, 0.524), (0, -0.991, 0.546)],
+        [0.107, 0.091, 0.073, 0.042],
+        umber,
+        7,
+    )
+    fire.sweep([(0, -0.691, 0.61), (0, -0.793, 0.617), (0, -0.932, 0.582)], [0.086, 0.087, 0.025], IVORY, 6)
+    for s in (-1, 1):
+        hide.beam((s * 0.065, -0.95, 0.549), (s * 0.094, -0.946, 0.63), 0.03, BONE, 0.003, 5)
+    rig.hinge(
+        "Jaw", "Skull", (0, -0.665, 0.611), (1, 0, 0), lambda t: 0.213 + 0.106 * sin(t * tau * 2 - 0.91)
+    )
+
+    hide.sweep([(0, 0.458, 0.613), (0, 0.674, 0.657), (0, 0.855, 0.847)], [0.082, 0.147, 0.086], umber)
+    rig.hinge("Brush", "Chest", (0, 0.46, 0.586), (0, 0, 1), lambda t: 0.433 * sin(t * tau))
+    hide.curved(
+        [(0, 0.725, 0.716), (0, 0.851, 0.828), (0, 1.061, 0.893), (0, 1.29, 0.851)],
+        [0.091, 0.134, 0.114, 0.005],
+        red,
+        7,
+        2,
+    )
+    for s in (-1, 1):
+        hide.sweep(
+            [(0, 0.76, 0.732), (s * 0.066, 0.927, 0.815), (s * 0.144, 1.147, 0.734)],
+            [0.089, 0.107, 0.007],
+            mane,
+            5,
+        )
+    fire.sweep([(0, 0.82, 0.905), (0, 1.03, 0.992), (0, 1.262, 0.862)], [0.014, 0.052, 0.003], IVORY, 5)
+    rig.hinge("Tip", "Brush", (0, 0.801, 0.785), (0, 0, 1), lambda t: 0.41 * sin(t * tau - 1.41))
+
+    # At 30 Hz the 12-frame trot travels 1.364 model units per cycle.
+    # Forefeet track outside the hind paws as the legs pass one another.
+    for s in (-1, 1):
         for pair in (-1, 1):
-            y = pair * 0.347
+            y = pair * 0.392
             rig.leg(
-                str((side, pair)),
-                (side * 0.186, y, 0.539),
-                (side * 0.364, y - 0.232, 0.318),
-                (side * 0.265, y + 0.053, 0.051),
-                0.5 * (side == pair),
+                str((s, pair)),
+                (s * 0.171, y, 0.544),
+                (s * (0.385 if pair < 0 else 0.277), y - 0.235 * pair, 0.293),
+                (s * (0.269 if pair < 0 else 0.209), pair * 0.491 - 0.017, 0.068),
+                0.5 * (s == pair),
                 0.682,
-                0.204,
-                0.136 if pair < 0 else 0.106,
-                DARK,
-                "#a34533",
+                0.17,
+                0.126 if pair < 0 else 0.113,
+                ash,
+                "#984333",
+                paw=True,
             )
+    weather(hide, plate)
     rig.export(path)
 
 
