@@ -86,3 +86,20 @@ test "a burst shares one voice and carries the louder sample's pan and pitch" {
         assert s.samples[1].id == "defeat" && s.samples[1].rate == 1.0
     }
 }
+
+test "a checkpoint stays with its stage and rejects oversized records" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = hall()?
+        s.checkpoint("one")
+        assert s.save_pending && s.progress == "one"
+        s.save_pending = false
+        let long = "x"
+        while long.len() <= SAVE_BYTES { long = "$long$long" }
+        s.checkpoint(long)
+        assert !s.save_pending && s.save_failed && s.progress == "one"
+        let _ = s.replay<Counter>("2 e", "")?
+        assert s.progress == "one"
+        let fresh = Stage.open("/hall.json")?
+        assert !fresh.save_pending && !fresh.save_failed && fresh.progress == ""
+    }
+}

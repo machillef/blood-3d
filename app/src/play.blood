@@ -1,18 +1,28 @@
 /// Runs a game in a window, or from a script of keys without one. A game's main only calls `play`.
 namespace b3d_app
 
-/// `GAME`, `GAME --scene FILE`, or `GAME --keys "60 w, 1 e" [--out PICTURE.png]`. `--frames N` closes the window by itself.
+/// A checkpoint is opt-in, so the same script always starts fresh unless given --load.
+const OPTIONS: str = "Arguments: --scene FILE, --keys SCRIPT, --out PICTURE, --frames NUMBER, --load FILE, --save FILE"
 pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window } {
     let args = std.os.args()
     if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
-        return b3d.say("$title\n\nArguments: --scene FILE, --keys SCRIPT, --out PICTURE, --frames NUMBER\n", 0)
+        return b3d.say("$title\n\n$OPTIONS\n", 0)
     }
+    let (load, save) = ("", "")
     let (path, script, out, frames) = (scene.clone(), "", "", 0u64)
     let (has_scene, has_keys, has_out, has_frames) = (false, false, false, false)
     for i in 0..args.len() / 2 {
         let value = args[i * 2 + 1].clone()
         match args[i * 2] {
             a if a == "--scene" => { if has_scene { return b3d.sorry("bad_argument", "--scene was given twice", "") }; has_scene = true; path = value }
+            a if a == "--load" => {
+                if load != "" || value == "" { return b3d.sorry("bad_argument", "--load needs a single file", "") }
+                load = value
+            }
+            a if a == "--save" => {
+                if save != "" || value == "" { return b3d.sorry("bad_argument", "--save needs a single file", "") }
+                save = value
+            }
             a if a == "--keys" => {
                 if has_keys { return b3d.sorry("bad_argument", "--keys was given twice", "") }
                 if value.trim() == "" { return b3d.sorry("bad_argument", "--keys cannot be empty", "Example: --keys \"60 w, 1 e\"") }
@@ -26,15 +36,25 @@ pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.
                 if n == 0 || n > 100000000 { return b3d.sorry("bad_argument", "--frames must be a whole number from 1 to 100000000", "") }
                 has_frames = true; frames = n
             }
-            a => return b3d.sorry("bad_argument", "unknown argument $a", "Arguments: --scene FILE, --keys SCRIPT, --out PICTURE, --frames NUMBER")
+            a => return b3d.sorry("bad_argument", "unknown argument $a", OPTIONS)
         }
     }
     if args.len() % 2 == 1 { return b3d.sorry("bad_argument", "${args[args.len() - 1]} needs a value", "") }
+    if save != "" && (save == path || save == out) { return b3d.sorry("bad_argument", "--save must be separate from the scene and picture", "") }
     let code = try {
-        if has_keys { provide { Wgpu(0) } { b3d.say(b3d.pretty(b3d.rehearse<G>(path, script, out)?), 0) } }
+        let s = b3d.Stage.open(path)?
+        if load != "" {
+            s.progress = try { std.sys.Fs.read_text(load)? } catch { _ => fail b3d.Fault { code: "bad_save", says: "cannot read a text checkpoint from $load" } }
+            if s.progress.len() > b3d.SAVE_BYTES { fail b3d.Fault { code: "bad_save", says: "checkpoint exceeds ${b3d.SAVE_BYTES} bytes" } }
+        }
+        if has_keys { provide { Wgpu(0) } {
+            let state = s.replay<G>(script, out)?
+            if save != "" && s.progress != "" { b3d.write_file(save, s.progress)? }
+            b3d.say(b3d.pretty(state), 0)
+        } }
         else {
             if Window.open(title, 1280, 720) == 0 { fail b3d.Fault { code: "no_display", says: "there is no X11 display for a window", hint: "Play a script with --keys instead." } }
-            provide { Wgpu(1) } { run<G>(path, frames)?; 0 }
+            provide { Wgpu(1) } { run<G>(mut s, frames, save)?; 0 }
         }
     } catch { b3d.Fault { code, says, hint } => b3d.sorry(code, says, hint) }
     Card.close()
@@ -42,8 +62,7 @@ pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.
     code
 }
 
-priv fn run<G: b3d.Game>(path: str, frames: u64) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Window } fails { b3d.Fault } {
-    let s = b3d.Stage.open(path)?
+priv fn run<G: b3d.Game>(mut s: b3d.Stage, frames: u64, save: str) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Window } fails { b3d.Fault } {
     let g = G.start(mut s)?
     let seen: [f32; 12] = [0.0; 12]
     let nobody: [u8; 0] = []
@@ -69,6 +88,10 @@ priv fn run<G: b3d.Game>(path: str, frames: u64) needs { std.sys.Fs, std.sys.Std
             input.drag = math.Vec2.ZERO
             input.wheel = 0.0
             input.clicked = 0
+        }
+        if s.save_pending && save != "" {
+            b3d.write_file(save, s.progress)?
+            s.save_pending = false
         }
         if seen[6] < 1.0 || seen[7] < 1.0 { continue }
         let posed = b3d.pose(s.scene, s.set.lib, s.cast)

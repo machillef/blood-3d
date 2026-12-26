@@ -15,11 +15,16 @@ let view = 0, hovered = null;
 const hud = document.getElementById("hud");
 hud.addEventListener("pointerover", e => { hovered = e.target.closest("button[data-key]"); });
 hud.addEventListener("pointerout", () => { hovered = null; });
-if (location.hash === "#manual") document.body.classList.add("manual");
+// Replays are isolated from player preferences and saves, including on file: URLs.
+const options = new URLSearchParams(location.hash.slice(1));
+const manual = options.has("manual");
+const persist = !manual || options.has("save");
+const savePrefix = manual ? "blood-3d.test." : "blood-3d.save.";
+if (manual) document.body.classList.add("manual");
 const quality = document.querySelector("#quality");
-try { const q = localStorage.getItem("blood-3d.quality"); if ([...quality.options].some(o => o.value === q)) quality.value = q; } catch {}
+if (!manual) try { const q = localStorage.getItem("blood-3d.quality"); if ([...quality.options].some(o => o.value === q)) quality.value = q; } catch {}
 quality.addEventListener("change", () => {
-  try { localStorage.setItem("blood-3d.quality", quality.value); } catch {}
+  if (!manual) try { localStorage.setItem("blood-3d.quality", quality.value); } catch {}
   quality.blur();
 });
 const anisoExt = gl.getExtension("EXT_texture_filter_anisotropic");
@@ -315,6 +320,19 @@ const calls = {
     if (kind === 6) { gl.bindTexture(gl.TEXTURE_2D, fbos[2].depth); return; }
     if (kind === 5) { gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex()); return; }
     gl.bindTexture(gl.TEXTURE_2D, fbos[kind]?.tex ?? texs.get(0));
+  },
+  page_load(np, nn, dest, capacity) {
+    if (!persist) return 0;
+    try {
+      const value = localStorage.getItem(savePrefix + str(np, nn)) ?? "";
+      const {read, written} = enc.encodeInto(value, u8v(dest, capacity));
+      return read === value.length ? written : -1;
+    } catch { return -1; }
+  },
+  page_save(np, nn, data, len) {
+    if (!persist) return true;
+    try { localStorage.setItem(savePrefix + str(np, nn), str(data, len)); return true; }
+    catch { return false; }
   },
   page_hover_key: () => hovered?.isConnected ? +hovered.dataset.key : 0,
   page_text(sp, sn, tp, tn) { const el = $(str(sp, sn)); if (el) { const value = str(tp, tn); if (el.textContent !== value) el.textContent = value; } },
@@ -625,7 +643,7 @@ async function boot() {
     sound: () => ({ loaded: takes.size, music: tune?.id ?? "", heard }),
   };
 
-  if (location.hash !== "#manual") {
+  if (!manual) {
     requestAnimationFrame(function loop(now) {
       wasm.b3d_web_frame(handle, now);
       requestAnimationFrame(loop);

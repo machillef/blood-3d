@@ -94,7 +94,13 @@ pub struct Hud {
     pub menu_low: bool = false
 }
 
+/// The game owns the format. Hosts move one bounded UTF-8 record at a time.
+pub const SAVE_BYTES: u64 = 16384
+
 pub struct Stage {
+    pub progress: str = ""
+    pub save_pending: bool = false
+    pub save_failed: bool = false
     pub scene: Scene
     pub set: Session
     pub cast: Cast
@@ -108,6 +114,12 @@ pub struct Stage {
     pub samples: Vec<Sample> = []
     /// The piece of music that plays now. An empty one is silence.
     pub music: str = ""
+}
+/// Keep the latest checkpoint in memory even when the player has disabled storage.
+pub fn Stage.checkpoint(mut s: Stage, value: str) {
+    if value.len() > SAVE_BYTES { s.save_failed = true; return }
+    s.progress = value.clone()
+    s.save_pending = true
 }
 pub fn Stage.open(path: str) -> Stage needs { std.sys.Fs } fails { Fault } {
     let scene = load(path)?
@@ -198,6 +210,10 @@ priv fn moves(script: str) -> Vec<(u64, Vec<u8>)> fails { Fault } {
 /// Plays a script and tells how the game stands. Saves a picture of the end when `out` names a file.
 pub fn rehearse<G: Game>(path: str, script: str, out: str) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
     let s = Stage.open(path)?
+    s.replay<G>(script, out)?
+}
+/// A caller can supply a checkpoint before replay and inspect the resulting one afterwards.
+pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
     let g = G.start(mut s)?
     let before: Vec<u8> = []
     for (ticks, keys) in moves(script)? {

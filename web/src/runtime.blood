@@ -73,6 +73,10 @@ pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl
                 std.sys.Fs.write_atomic(f.path, f.bytes)?
             }
             let s = b3d.Stage.open(sp)?
+            let bytes = Vec.filled(b3d.SAVE_BYTES, 0u8)
+            let size = Page.load(s.scene.name, mut bytes)
+            if size > 0 { s.progress = std.text.from_utf8_lossy(bytes[0..size.to_u64()]) }
+            s.save_failed = size < 0
             let g = G.start(mut s)?
             a.stages.clear()
             a.games.clear()
@@ -185,6 +189,10 @@ priv fn App.step_one<G: b3d.Game>(mut a: App<G>) needs { Page, Audio } {
     let inp = a.take_input()
     let t0 = Page.now_ms()
     a.stages[0].tick<G>(mut a.games[0], inp)
+    if a.stages[0].save_pending {
+        a.stages[0].save_failed = !Page.save(a.stages[0].scene.name, a.stages[0].progress)
+        a.stages[0].save_pending = false
+    }
     let t1 = Page.now_ms()
     a.tick_ms_ema = if a.tick_ms_ema == 0.0 { t1 - t0 } else { a.tick_ms_ema * 0.9 + (t1 - t0) * 0.1 }
     if !a.muted {
