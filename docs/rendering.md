@@ -17,6 +17,12 @@ node tools/web-frame.mjs dist/arcane.html build/after --keys "1 n, 60" --frames 
 python3 tools/compare-frames.py build/before build/after --view lit
 ```
 
+`report.json` records `htmlSha256` and the byte count of the input file.
+Use the standalone HTML for comparisons so this includes the assets and
+WebAssembly. `captureRevision` identifies the checkout running the tool
+when Git is available. It may differ from the revision that built the game.
+Use `--note "unmodified shadow filter"` to label a trial or local patch.
+
 The capture tool isolates the script from desktop input. In a headed
 browser even a stationary pointer can move the camera during a screenshot.
 `--no-hud` hides the overlay, including bars, damage numbers and gradients.

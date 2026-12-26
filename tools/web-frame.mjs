@@ -1,8 +1,9 @@
 // Replay the native --keys notation in a real browser. All probes live in this test process.
 // node tools/web-frame.mjs dist/arcane.html build/frame --keys "1 n, 60" --views lit,ao --profile 90
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -11,7 +12,7 @@ import { parseArgs } from "node:util";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-  keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
+  note: string, keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
   states: { type: "boolean" }, "no-hud": { type: "boolean" },
   frames: string, step: string, profile: string, native: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
@@ -56,6 +57,19 @@ if (relight !== undefined) assert.ok(!values.states && Array.isArray(relight) &&
 const software = !!process.env.B3D_SOFTWARE || !process.env.B3D_HEADED;
 const flags = software ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [];
 if (process.env.B3D_NO_VSYNC) flags.push("--disable-gpu-vsync");
+// A saved build can predate the checkout by many commits. Fingerprint
+// the actual input separately from the revision running this probe.
+const digest = createHash("sha256");
+let bytes = 0;
+for await (const chunk of createReadStream(file)) {
+  bytes += chunk.length;
+  digest.update(chunk);
+}
+const htmlSha256 = digest.digest("hex");
+const repo = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
+  cwd: new URL("..", import.meta.url), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+});
+const captureRevision = repo.status === 0 ? repo.stdout.trim() : undefined;
 mkdirSync(dir, { recursive: true });
 const browser = await chromium.launch({
   headless: !process.env.B3D_HEADED, executablePath: process.env.B3D_CHROME,
@@ -111,7 +125,8 @@ try {
       timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
   }, values.quality);
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
-  const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, hud, clip, relight, frames: [] };
+  const report = { browser: browser.version(), flags, bytes, htmlSha256, captureRevision, note: values.note,
+    ...info, hud, clip, relight, frames: [] };
   let cursor = 0, elapsed = 0, held = [];
   for (const [i, stop] of offsets.entries()) {
     // Split holds at sample boundaries without turning them into repeated presses.
