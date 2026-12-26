@@ -288,6 +288,7 @@ out vec2 v_at;
 out vec4 v_light;
 flat out float v_seed;
 flat out float v_age;
+flat out float v_width;
 
 void main() {
     vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4 ? 1.0 : -1.0, gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5 ? 1.0 : -1.0);
@@ -306,6 +307,7 @@ void main() {
     }
     vec2 flat_at = along * c.x * stretch + vec2(-along.y, along.x) * c.y;
     v_age = a_flight.x;
+    v_width = max(0.004, a_spot.w * 0.63);
     if (a_flight.w >= 5.0) {
         // One-sided strip of light travelling just above the ground.
         right = vec3(1.0, 0.0, 0.0);
@@ -331,8 +333,11 @@ in vec2 v_at;
 in vec4 v_light;
 flat in float v_seed;
 flat in float v_age;
+flat in float v_width;
+uniform highp sampler2D u_depth;
 uniform vec4 u_write;
 out vec4 out_col;
+#include_lens
 
 float dot_noise(vec2 p) {
     vec2 i = floor(p), f = fract(p);
@@ -342,6 +347,10 @@ float dot_noise(vec2 p) {
 }
 
 void main() {
+    // Preserve hard occlusion for ground waves. Else fade both colour
+    // and coverage together over part of the billboard's world radius.
+    float wall = texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;
+    float gap = eye_depth(wall) - eye_depth(gl_FragCoord.z);
     if (v_seed >= 5.0) {
         float r = length(v_at);
         float pixel = max(fwidth(r), 0.003);
@@ -349,9 +358,10 @@ void main() {
         float d = 0.903 - r + (noise-0.5)*0.079;
         float crest = 1.0 - smoothstep(0.0, 0.026 + pixel, abs(d));
         float wake = smoothstep(-pixel, 0.075, d) * (1.0-smoothstep(0.07,0.32,d));
-        out_col = u_write * v_light * (0.29+0.95*noise) * (crest + 0.33*wake);
+        out_col = u_write * v_light * step(gl_FragCoord.z, wall) * (0.29+0.95*noise) * (crest + 0.33*wake);
         return;
     }
+    float fade = smoothstep(0.0, v_width, gap);
     if (v_seed >= 3.0) {
         float y = v_at.y*0.5 + 0.5;
         float bend = (dot_noise(vec2(y*3.0-v_age*4.0,v_seed*21.0)) - 0.5) * (0.24 + 0.93*y);
@@ -359,7 +369,7 @@ void main() {
         float r = x + 0.76*y*y + dot_noise(v_at*2.9-vec2(v_seed*23.0,v_age*5.4))*0.24;
         float shape = (1.0-smoothstep(0.47,0.86,r)) * smoothstep(0.0,0.17,y) * (1.0-smoothstep(0.64,0.98,y));
         float core = 1.0-smoothstep(0.05,0.61,r+y*0.31);
-        out_col = u_write * vec4(v_light.rgb + core*vec3(1.65,1.03,0.23)*v_light.a*3.0, v_light.a) * shape;
+        out_col = u_write * vec4(v_light.rgb + core*vec3(1.65,1.03,0.23)*v_light.a*3.0, v_light.a) * (shape * fade);
         return;
     }
     float r = length(v_at);
@@ -372,7 +382,7 @@ void main() {
         float lumps = dot_noise(p) * 0.65 + dot_noise(p * 2.3) * 0.35;
         thick = (1.0 - smoothstep(0.35, 1.0, r + (lumps - 0.5) * 0.9)) * (1.0 - smoothstep(0.8, 1.0, r));
     }
-    out_col = u_write * v_light * thick;
+    out_col = u_write * v_light * (thick * fade);
 }
 "#
 

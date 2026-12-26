@@ -101,6 +101,7 @@ function getVao(baseVertex) {
 function releaseTarget(kind) {
   const prev = fbos[kind];
   if (!prev) return;
+  if (prev.overlay) gl.deleteFramebuffer(prev.overlay);
   gl.deleteFramebuffer(prev.fb);
   gl.deleteTexture(prev.tex);
   if (prev.depth) gl.deleteTexture(prev.depth);
@@ -320,6 +321,17 @@ const calls = {
   gl_release: releaseTarget,
   gl_target(kind, w, h) {
     if (kind === 0) { gl.bindFramebuffer(gl.FRAMEBUFFER, null); return; }
+    // A colour-only view lets a draw read the scene depth without a feedback loop.
+    if (kind === 23) {
+      const t = makeFbo(2, w, h);
+      if (!t.overlay) {
+        t.overlay = gl.createFramebuffer();
+        t.overlay.bloodTarget = kind;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, t.overlay);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, t.tex, 0);
+      } else gl.bindFramebuffer(gl.FRAMEBUFFER, t.overlay);
+      return;
+    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, makeFbo(kind, w, h).fb);
   },
   gl_bind_fbo_tex(unit, kind) {
