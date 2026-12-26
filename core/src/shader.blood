@@ -20,6 +20,7 @@ struct Globals {
   ray_y: vec4f, ray_z: vec4f,
   lamps: array<vec4f, 16>,  // position and range, colour
   grade: vec4f,      // contrast, saturation, warmth, bloom threshold
+  marks: array<vec4f, 4>,
 }
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> parts: array<vec4f>;
@@ -373,9 +374,29 @@ fn meet(start: vec3f, dir: vec3f, far: f32, clip: vec4f) -> Hit {
   }
   return hit;
 }
+fn marked(c: vec3f, at: vec3f, facing: f32) -> vec3f {
+  var sum = c;
+  for (var i = 0u; i <= 2u; i += 2u) {
+    let ring = g.marks[i];
+    if (ring.w <= 0.) { continue; }
+    let ink = g.marks[i + 1u];
+    let p = at - ring.xyz;
+    let d = ring.w - length(p.xz);
+    let a = clamp(.68 * fwidth(d), .009, .057);
+    let cover = (1. - smoothstep(.53 * ink.w, ink.w, abs(p.y))) * smoothstep(.32, .73, facing);
+    let q = abs(p.xz);
+    let cut = min(min(q.x, q.y), .7071 * abs(q.x-q.y));
+    let tick = 1. - smoothstep(.013, .013+a, cut);
+    let line = max(1. - smoothstep(.014, .014+a, abs(d)), tick * (1. - smoothstep(.11, .12+a, abs(d-.047))));
+    let field = smoothstep(-a, a, d) * (.034 + .17*(1. - smoothstep(0., .33, d)));
+    sum += cover * (ink.rgb * field + (ink.rgb + vec3f(.115)) * line * 1.39);
+  }
+  return sum;
+}
+
 fn floor_light(v: vec3f, at: vec3f, mirror: vec4f) -> vec3f {
   let c = light(v, at, vec3f(0, 1, 0), vec3f(0, 1, 0), g.floor.rgb, 0., max(g.floor.w, .04), 1., mirror);
-  return mix(misty(c, at), g.horizon.rgb, smoothstep(1.6, 12., distance(at.xz, g.center.xz) / g.center.w));
+  return mix(misty(marked(c, at, 1.), at), g.horizon.rgb, smoothstep(1.6, 12., distance(at.xz, g.center.xz) / g.center.w));
 }
 // How much a surface mirrors the scene instead of only the sky.
 fn mirroring(rough: f32) -> f32 { return 1. - smoothstep(.35, .5, rough); }
@@ -454,7 +475,7 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   let rim = parts[o + 11u];
   let edge = 1. - clamp(dot(v, flat), 0., 1.);
   let halo = rim.rgb * rim.w * (.026 + edge * edge * edge);
-  return passed(misty(light(v, p.at, n, flat, c.rgb, extra.x * grit.b, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror) + shining + halo, p.at));
+  return passed(misty(marked(light(v, p.at, n, flat, c.rgb, extra.x * grit.b, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror) + shining + halo, p.at, flat.y), p.at));
 }
 // Two of each, so that surfaces which mirror nothing do not pay for the others.
 @fragment fn part_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, false); }

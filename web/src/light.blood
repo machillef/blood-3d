@@ -10,6 +10,7 @@ uniform vec4 u_zenith;     // xyz=zenith, w=lamp_count
 uniform vec4 u_horizon;    // xyz=horizon, w=floor_y
 uniform vec4 u_ground;     // xyz=ground, w=exposure
 uniform vec4 u_fog;        // x=start, y=end, z=passes, w=look
+uniform vec4 u_marks[4];   // centre and radius, then colour and height
 uniform vec4 u_lamps[16];  // pairs: (pos.xyz, range), (color.rgb, 0)
 
 uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digits it has.
@@ -124,6 +125,23 @@ float contact_at(float z) {
     return sum.x / max(0.08,sum.y);
 }
 
+// Ground markings follow steps and banks. The centre stays clear, with a
+// thin line and eight short ticks at the limit. Derivatives adapt it to zoom.
+vec3 ground_mark(vec3 c, vec3 at, float facing, vec4 ring, vec4 ink) {
+    if (ring.w <= 0.0) return c;
+    vec3 p = at - ring.xyz;
+    float d = ring.w - length(p.xz);
+    float a = clamp(0.68 * fwidth(d), 0.009, 0.057);
+    float cover = (1.0-smoothstep(0.53*ink.w, ink.w, abs(p.y))) * smoothstep(0.32,0.73,facing);
+    float line = 1.0 - smoothstep(0.014, 0.014+a, abs(d));
+    vec2 q = abs(p.xz);
+    float cut = min(min(q.x,q.y),0.7071*abs(q.x-q.y));
+    float tick = 1.0 - smoothstep(0.013,0.013+a,cut);
+    line = max(line, tick * (1.0-smoothstep(0.11,0.12+a,abs(d-0.047))));
+    float field = smoothstep(-a, a, d) * (0.034 + 0.17*(1.0-smoothstep(0.0,0.33,d)));
+    return c + cover * (ink.rgb * field + (ink.rgb+0.115) * line * 1.39);
+}
+
 vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, float rough, float ao, vec3 emission, bool solid) {
     float depth = eye_depth(gl_FragCoord.z);
     if (solid && u_surface.x > 0.0) {
@@ -165,6 +183,8 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
         if (front * fade <= 0.0 || dot(flat_n, l) <= -0.05) continue;
         sum += lc * fade / max(d2, 0.01) * (diffuse / 3.14159265 * front + ggx_spec(n, v, l, rough, f0));
     }
+    sum = ground_mark(sum, at, flat_n.y, u_marks[0], u_marks[1]);
+    sum = ground_mark(sum, at, flat_n.y, u_marks[2], u_marks[3]);
     if (u_fog.y > 0.0) sum = mix(sum, u_horizon.rgb, smoothstep(u_fog.x,u_fog.y,distance(at,u_eye.xyz)));
     return sum;
 }

@@ -217,8 +217,17 @@ pub fn painted(m: Material, p: Paint) -> Material {
     out
 }
 
+/// A circular area projected on upward-facing surfaces near its height. A zero
+/// radius hides the mark. The two slots allow a preview and a pending impact.
+@derive(Copy) pub struct GroundRing {
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 0.0
+    pub color: u32 = 0xffffff
+    pub height: f32 = 0.42
+}
+
 /// One view of the scene. A quick one leaves out the rays, so that smooth surfaces mirror only the sky, for a window in motion.
-@derive(Copy) pub struct Shot { pub w: u32, pub h: u32, pub passes: u32, pub camera: Camera, pub quick: bool = false }
+@derive(Copy) pub struct Shot { pub w: u32, pub h: u32, pub passes: u32, pub camera: Camera, pub quick: bool = false, pub marks: [GroundRing; 2] = [GroundRing {}; 2] }
 
 /// The camera directions right, up and forward.
 pub fn axes(c: Camera) -> (math.Vec3, math.Vec3, math.Vec3) {
@@ -426,7 +435,7 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     let t = (high / 0.7).min(1.0)
     let fixed = s.sun.shadow_radius > 0.0
     let span = if fixed { s.sun.shadow_radius } else { r }
-    let out = Vec.with_capacity<f32>(172)
+    let out = Vec.with_capacity<f32>(188)
     put_mat(mut out, lens.mul(math.Mat4.look_to_rh(c.eye, ahead, up)))
     put_mat(mut out, light_view(sun, if fixed { s.sun.shadow_center } else { center }, span))
     put_mat(mut out, light_view(overhead, center, r))
@@ -451,6 +460,10 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     }
     while out.len() < 168 { out.push(0.0) }
     for x in [s.air.contrast, s.air.saturation, s.air.warmth, s.air.bloom_threshold] { out.push(x) }
+    for mark in shot.marks {
+        put3(mut out, mark.center, mark.radius)
+        put3(mut out, linear(mark.color), mark.height.max(0.001))
+    }
     out
 }
 
