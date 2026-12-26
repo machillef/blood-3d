@@ -6,21 +6,22 @@ priv const DECAL_VS: str = r#"#version 300 es
 precision highp float;
 layout(location=0) in vec4 a_at;   // centre and half-width
 layout(location=1) in vec4 a_n;    // outward normal and half-depth
-layout(location=2) in vec4 a_ink;  // sin, cos, cover and light
+layout(location=2) in vec4 a_ink;  // oriented reveal radius, cover and light
 uniform mat4 u_view_proj;
 flat out vec3 v_at, v_u, v_v, v_n;
-flat out vec2 v_ink;
+flat out vec3 v_ink;
 
 void main() {
     vec3 n = a_n.xyz;
     vec3 right = normalize(abs(n.y)>0.99 ? cross(n,vec3(0,0,1)) : cross(vec3(0,1,0),n));
-    vec3 u = right*a_ink.y + cross(right,n)*a_ink.x;
+    float reveal = length(a_ink.xy);
+    vec3 u = (right*a_ink.y + cross(right,n)*a_ink.x)/reveal;
     vec3 v = cross(u,n);
     v_at = a_at.xyz;
     v_u = u*(0.5/a_at.w);
     v_v = v*(0.5/a_at.w);
     v_n = n/a_n.w;
-    v_ink = a_ink.zw;
+    v_ink = vec3(a_ink.zw,reveal);
 
     // Project the support intervals in homogeneous coordinates. At the
     // near plane divide by a positive w, including for an eye in the box.
@@ -42,7 +43,7 @@ precision highp sampler2D;
 uniform vec4 u_eye,u_ray_x,u_ray_y,u_ray_z,u_write;
 uniform sampler2D u_depth,u_ink;
 flat in vec3 v_at,v_u,v_v,v_n;
-flat in vec2 v_ink;
+flat in vec3 v_ink;
 out vec4 out_col;
 
 vec2 coords(vec3 p) { return vec2(dot(p,v_u),dot(p,v_v)); }
@@ -72,6 +73,9 @@ void main() {
     vec2 dy = coords(y-ray*(dot(v_n,y)/den))*delta.y;
     vec4 sampleInk = textureGrad(u_ink,uv,dx,dy);
     float mask = sampleInk.a * (1.0-smoothstep(0.55,1.0,height));
+    // Cover all four corners at full reveal, including the soft edge.
+    float edge = v_ink.z*0.83;
+    mask *= 1.0-smoothstep(edge-0.11,edge,length(uv-0.5));
     out_col = vec4(sampleInk.rgb*(v_ink.y*mask),v_ink.x*mask)*u_write;
 }
 "#

@@ -52,6 +52,9 @@ pub fn Stage.decal_source(mut s: Stage, id: str) -> DecalSource fails { Fault } 
 @derive(Copy) pub struct Decal {
     pub source: DecalSource, pub at: math.Vec3, pub radius: f32, pub life: f32
     pub normal: math.Vec3 = math.Vec3.Y, pub reach: f32 = 0.1, pub angle: f32 = 0.0
+    /// Seconds to reveal the image outwards from the centre, without
+    /// sliding the projected texture over the surface.
+    pub spread: f32 = 0.0
     /// Cover controls how much scene colour is removed. Light is the
     /// linear brightness left when the short initial flash cools.
     pub cover: f32 = 1.0, pub light: f32 = 1.0, pub flash: f32 = 0.0
@@ -81,11 +84,13 @@ pub fn Stage.decal_batches(s: Stage) -> Vec<DecalBatch> {
         let hot = 1.0-u
         let fade = 1.0-u*u*(3.0-2.0*u)
         let (sin,cos) = std.f32.sin_cos(d.angle*PI/180.0)
+        // Send the growing radius as the length of the rotation vector.
+        let reveal = if d.spread > 0.0 { (0.05+d.age/d.spread).min(1.0) } else { 1.0 }
         if groups.len() == 0 || groups[groups.len()-1].slot != slot { groups.push(DecalBatch { slot }) }
         let n = groups.len()-1
         put3(mut groups[n].rows,d.at,d.radius)
         put3(mut groups[n].rows,d.normal.normalize_or_zero(),d.reach)
-        put3(mut groups[n].rows,math.Vec3.new(sin,cos,d.cover.max(0.0).min(1.0)*fade),(d.light+d.flash*hot*hot*hot).max(0.0)*fade)
+        put3(mut groups[n].rows,math.Vec3.new(sin*reveal,cos*reveal,d.cover.max(0.0).min(1.0)*fade),(d.light+d.flash*hot*hot*hot).max(0.0)*fade)
     }
     groups
 }

@@ -174,7 +174,11 @@ test "projected colour keeps order, fades on ticks and shares consecutive images
         let p = pose(s.scene,s.set.lib,s.cast)
         let _ = pack_live(s.scene,s.set.lib,p,mut s.set.sent,shot)?
         let first = s.fx.dice
-        assert !s.fx.projects
+        let image = s.set.lib.models[0].materials[0].image
+        s.set.lib.models[0].materials[0].image = .None
+        let rejected = try { let _ = s.decal_source("a")?; false } catch { Fault { .. } => true }
+        assert rejected && !s.fx.projects
+        s.set.lib.models[0].materials[0].image = image
         let a = s.decal_source("a")?
         let b = s.decal_source("b")?
         assert s.fx.projects
@@ -191,7 +195,12 @@ test "projected colour keeps order, fades on ticks and shares consecutive images
         assert (late[10]-0.5).abs() < 0.001 && (late[11]-0.25).abs() < 0.001
         for _ in 0..32 { s.fx.step(0.0) }
         assert s.decal_batches().len() == 0 && s.fx.dice == first
-        s.fx.decal(mark)
+        s.fx.decal(Decal { spread: 0.5, ..mark })
+        let start = s.decal_batches()[0].rows
+        assert start[8] < 0.06 && start[3] == 0.25
+        for _ in 0..15 { s.fx.step(0.0) }
+        let half = s.decal_batches()[0].rows
+        assert half[8] > 0.54 && half[8] < 0.56 && half[3] == start[3]
         s.fx.clear()
         assert s.decal_batches().len() == 0
     }

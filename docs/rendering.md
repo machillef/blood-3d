@@ -527,7 +527,9 @@ its centre. Anything inside that slab can receive the print, including
 the feet of an actor. The texture alpha masks both `cover`, the fraction
 of existing light removed, and the added linear colour. `flash` falls
 off cubically over `life` seconds, leaving `light` as the whole print
-fades. Set `cover` to zero for light alone. These are unlit surface
+fades. Set `cover` to zero for light alone. A positive `spread` reveals the
+texture from the centre over that many seconds. Its pattern stays fixed
+to the world as the visible area grows. These are unlit surface
 effects. They do not change the material, shadows, physics or pose hash.
 
 The renderer draws a rectangle around each projected box after opaque
