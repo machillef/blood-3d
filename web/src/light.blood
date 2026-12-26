@@ -78,7 +78,9 @@ vec3 ggx_spec(vec3 n, vec3 v, vec3 l, float rough, vec3 f0) {
     float d = nh * nh * (a * a - 1.0) + 1.0;
     float k = a * 0.5;
     float vis = 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
-    vec3 f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+    float edge = 1.0 - clamp(dot(v,h), 0.0, 1.0);
+    float edge2 = edge*edge;
+    vec3 f = f0 + (1.0 - f0) * (edge2*edge2*edge);
     return f * min(a * a / (3.14159265 * d * d) * vis * nl, 60.0);
 }
 
@@ -182,12 +184,13 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
         vec3 lc = u_lamps[i * 2 + 1].rgb;
         vec3 to = lp.xyz - at;
         float d2 = max(dot(to, to), 1e-4);
-        vec3 l = to / sqrt(d2);
+        if (d2 >= lp.w * lp.w) continue;
+        vec3 l = to * inversesqrt(d2);
         float ratio = d2 / (lp.w * lp.w);
-        float fade = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+        float fade = 1.0 - ratio * ratio;
         fade *= fade;
         float front = max(dot(n, l), 0.0);
-        if (front * fade <= 0.0 || dot(flat_n, l) <= -0.05) continue;
+        if (front <= 0.0 || dot(flat_n, l) <= -0.05) continue;
         sum += lc * fade / max(d2, 0.01) * (diffuse / 3.14159265 * front + ggx_spec(n, v, l, rough, f0));
     }
     sum = ground_mark(sum, at, flat_n.y, u_marks[0], u_marks[1]);

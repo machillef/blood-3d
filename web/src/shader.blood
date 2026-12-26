@@ -151,7 +151,7 @@ in vec2 v_shade_uv;
 uniform vec4 u_color;      // linear rgb, alpha
 uniform vec4 u_glow;       // linear emissive rgb, roughness
 uniform vec4 u_extra;      // x=metallic, y=cutoff, z=skin, w=kind
-uniform vec4 u_maps;       // x=relief, y=shade
+uniform vec4 u_maps;       // x=relief, y=shade, z=packed ORM
 uniform vec4 u_scroll;     // xy=flow, z=atlas flags
 uniform vec4 u_rim;
 
@@ -164,6 +164,9 @@ out vec4 out_col;
 
 #include_light
 vec3 safe_unit(vec3 v, vec3 fallback) {
+    float d = dot(v,v);
+    if (d > 1e-30 && d < 1e30) return v * inversesqrt(d);
+    // Cofactors can overflow a squared length with extreme non-uniform scales.
     float m = max(abs(v.x), max(abs(v.y), abs(v.z)));
     if (!(m > 0.0)) return fallback;
     return normalize(v / m);
@@ -175,10 +178,15 @@ void main() {
     if (u_extra.y > 0.0 && base.a < u_extra.y) discard;
 #endif
 
-    vec3 bump = texture(u_normal, v_uv).xyz * (255.0 / 127.0) - (128.0 / 127.0);
     vec4 grit = texture(u_rough, v_uv);
-    float crease = texture(u_ao_map, mod(u_scroll.z, 2.0) > 0.0 ? v_shade_uv : v_uv).r;
-    vec3 emissive = u_glow.rgb * texture(u_glow_map, u_scroll.z >= 2.0 ? v_shade_uv : v_uv).rgb;
+    float crease = grit.r;
+    if (u_maps.y != 0.0 && u_maps.z == 0.0) {
+        crease = texture(u_ao_map, mod(u_scroll.z, 2.0) > 0.0 ? v_shade_uv : v_uv).r;
+    }
+    vec3 emissive = u_glow.rgb;
+    if (any(notEqual(emissive, vec3(0.0)))) {
+        emissive *= texture(u_glow_map, u_scroll.z >= 2.0 ? v_shade_uv : v_uv).rgb;
+    }
 
     bool outside = gl_FrontFacing == (u_extra.w > 0.0);
     vec3 v = normalize(u_eye.xyz - v_world);
@@ -186,12 +194,13 @@ void main() {
     vec3 n = flat_n;
     float rough = max(u_glow.w * grit.g, 0.04);
     float relief = u_maps.x;
-    if (relief != 0.0 && dot(v_tangent.xyz, v_tangent.xyz) > 1e-6) {
+    if (relief != 0.0) {
+        vec3 bump = texture(u_normal, v_uv).xyz * (255.0 / 127.0) - (128.0 / 127.0);
         vec3 t = safe_unit(v_tangent.xyz - flat_n * dot(flat_n, v_tangent.xyz), vec3(0.0));
-        if (dot(t, t) > 0.5) {
+        if (dot(v_tangent.xyz, v_tangent.xyz) > 1e-6 && dot(t, t) > 0.5) {
             n = normalize(t * bump.x * relief + cross(flat_n, t) * sign(v_tangent.w) * bump.y * relief + flat_n * max(bump.z, 0.01));
             float wild = max(0.98 - length(bump), 0.0) * relief * relief;
-            rough = min(pow(pow(rough, 4.0) + min(wild, 0.3), 0.25), 1.0);
+            rough = min(sqrt(sqrt(rough*rough*rough*rough + min(wild, 0.3))), 1.0);
         }
     }
     float akind = abs(u_extra.w);
