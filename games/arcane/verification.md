@@ -75,3 +75,22 @@ The third wave should list six bloodwings while the battle is still on
 wave zero. The game reports `phase: "scout"` and `scout_wave: 3` until you
 return to the board. The next and previous controls stay in place as the
 number of rows changes.
+
+## Audio in battle
+
+[The sound bank](sounds/audio.json) is a blood-audio project. Export into
+a scratch directory before copying the manifest and any changed WAVs.
+
+```sh
+blood-audio export games/arcane/sounds/audio.json --out build/arcane-audio --strict
+```
+
+An ordinary shot, its impact, a warning and a purchase use separate buses.
+In the browser, unlock sound with a key or click. Use
+`__B3D.volume("weapons", 0)` to isolate impacts, then restore the bus with
+`__B3D.volume("weapons", 1)`. At normal speed, check that the whoosh leads
+the meteor impact. Press F and repeat at double speed. A boss plays its
+long call on entry and a short clash when it changes tactics. Inspect
+`__B3D.sound().heard` to count the takes that reached the mixer.
+Cool-downs are in real milliseconds. Advancing a whole wave in one browser
+frame coalesces its voices, even though the game resolves every hit.
