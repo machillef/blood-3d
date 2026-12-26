@@ -46,6 +46,17 @@ class Renderer(unittest.TestCase):
         self.assertGreater(row[12][0] - row[12][1], 155)
         self.assertLess(abs(row[108][0] - row[108][1]), 8)
 
+    def test_low_draws_sorted_glass_after_the_sky(self):
+        board(self.dir / "pane.glb", alphaMode="BLEND")
+        for z, glow in [(1, "#0000ff"), (0, "#ff0000")]:
+            self.nodes.append(dict(id=f"pane{z}", shape=dict(kind="model", file="pane.glb"),
+                                   position=[0, 0, z], material=dict(glow=glow, opacity=0.5,
+                                                                    translucency=0.2*z)))
+        pixel = self.picture("800x480", "398,238,4,4", quality="low", sun=dict(intensity=0),
+                             camera=dict(eye=[0, 1, 7], target=[0, 1, 0], fov=33))[2][2]
+        self.assertGreater(pixel[0], pixel[1] + 45, pixel)
+        self.assertGreater(pixel[2], pixel[0] + 15, pixel)
+
     def test_lens_crosses_half_a_pixel_without_popping(self):
         # Project the same high-contrast comb at two depths just either
         # side of a half-pixel foreground disc. It must stay equally sharp.
