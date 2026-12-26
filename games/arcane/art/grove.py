@@ -1,0 +1,221 @@
+"""Original cutout sprays, broken rock, leafy crowns, firs and undergrowth."""
+
+import math
+import random
+from math import cos, sin, tau
+
+import bpy
+import numpy as np
+from mathutils import Vector
+
+from courts import Site, grain, ground_z
+from craft import Batch, radial, tint
+from materials import clear_scene, export_glb, mat_simple_gloss, smoothstep
+
+
+def spray():
+    """Paint a branching spray in its own UV square with a folded leaf on each twig."""
+    n = 256
+    rgba = np.zeros((n,n,4),np.float32)
+    rgba[...,:3] = .79
+    rng = random.Random(315)
+
+    def stroke(x,y,dx,dy,r,light,twig):
+        # Local coordinates along and across this leaf or stem.
+        i,j = max(0,int((min(x,x+dx)-r)*n)-1), max(0,int((min(y,y+dy)-r)*n)-1)
+        right,top = int((max(x,x+dx)+r)*n)+2,int((max(y,y+dy)+r)*n)+2
+        box = rgba[j:top,i:right]
+        h,w = box.shape[:2]
+        v,u = np.mgrid[:h,:w]
+        u,v = (u+i+.5)/n-x, (v+j+.5)/n-y
+        d2 = dx*dx+dy*dy
+        t,q = (u*dx+v*dy)/d2, (v*dx-u*dy)/(r*math.sqrt(d2))
+        mask = (t>=0)&(t<1)
+        if twig:
+            mask &= np.abs(q)<1.-.58*t
+            value = np.full_like(t,.51)
+        else:
+            mask &= np.abs(q)<np.sin(np.clip(t,0,1)*math.pi)**.73*(1.15-.33*t+.07*np.sin(38*t))
+            value = light*(.68 + .29*t + .12*(q>0) + .13*(abs(q)<.075))
+        box[mask,:3] = np.minimum(1,value[mask,None])
+        box[mask,3] = 1
+
+    stroke(.5,.01,-.018,.88,.014,1,True)
+    for side in (-1,1):
+        for k in range(5):
+            y = .09+.153*k+.032*side
+            x = .5-.018*y
+            dx,dy = side*(.343-.049*k), .12+.007*k+rng.uniform(-.042,.055)
+            stroke(x,y,dx,dy,.008,1,True)
+            for i in range(7):
+                t = .13+i*.134
+                sign = 1 if i%2 else -1
+                a = rng.uniform(.28,.94)+sign*.81
+                r = rng.uniform(.081,.153)
+                stroke(x+dx*t,y+dy*t,side*cos(a)*r,sin(a)*r,.038*rng.uniform(.64,1.25),rng.uniform(.75,1.17),False)
+    stroke(.48,.845,.022,.15,.048,1.05,False)
+    image = bpy.data.images.new("Hand of ash", n, n, alpha=True)
+    image.pixels.foreach_set(rgba.ravel())
+    image.pack()
+    m = mat_simple_gloss("Ash leaves","#ffffff",.82)
+    tree = m.node_tree
+    tex = tree.nodes.new("ShaderNodeTexImage")
+    tex.image = image
+    bsdf = tree.nodes["Principled BSDF"]
+    tree.links.new(tex.outputs["Color"],bsdf.inputs["Base Color"])
+    cutoff = tree.nodes.new("ShaderNodeMath")
+    cutoff.operation = "GREATER_THAN"
+    cutoff.inputs[1].default_value = .4
+    tree.links.new(tex.outputs["Alpha"],cutoff.inputs[0])
+    tree.links.new(cutoff.outputs[0],bsdf.inputs["Alpha"])
+    return m
+
+
+class Sprigs(Batch):
+    def __init__(self, mat):
+        super().__init__("Ash fronds", mat)
+        self.uv = []
+
+    def fan(self, origin, tip, width, angle, col):
+        lo,hi = Vector(origin), Vector(tip)
+        right = Vector((cos(angle),sin(angle),0))*.5*width
+        points = [lo-right,lo+right,hi+right,hi-right]
+        self.faces.append(self.ring([tuple(p) for p in points],col))
+        self.uv.extend([(0,0),(1,0),(1,1),(0,1)])
+
+    def object(self):
+        return super().object(uvs=self.uv)
+
+
+def boulder(stone, rng, x, y, base, r, h, colour):
+    n = rng.randint(5,8)
+    shift = rng.uniform(-.4,.4)
+    radius = [r*rng.uniform(.71,1.11) for _ in range(n)]
+    rings = []
+    for level,size,value in [(-.22,.91,.42),(.44,1,.71),(.92,.62,1.0)]:
+        points = [radial(x+r*.22*level,y,radius[i]*size,shift+tau*i/n+rng.uniform(-.17,.17),
+                         base+h*(level+rng.uniform(-.16,.15))) for i in range(n)]
+        rings.append(stone.ring(points,tint(colour,value)))
+    stone.join(rings[0],rings[1])
+    stone.join(rings[1],rings[2])
+    stone.faces.append(rings[2])
+
+
+def tree(wood, leaves, rng, x, y, z, s, kind):
+    bark = rng.choice(["#644232","#593e35","#604334"])
+    p = (x,y,z-.19)
+    fork = (x+rng.uniform(-.23,.25),y+.06,z+s*1.33)
+    wood.beam(p,fork,s*.31,bark,s*.18,8)
+    for i in range(5):
+        wood.beam((x,y,z+.73*s),radial(x,y,s*rng.uniform(.45,.87),i*1.25,z-.1),s*.145,bark,s*.04,5)
+    if kind == 2:
+        wood.beam(fork,(x,y,z+4.56*s),s*.18,bark,.018,7)
+        for k in range(8):
+            width = s*(1.48-.15*k)
+            for j in range(8):
+                a = j*tau/8+k*.72+rng.uniform(-.21,.21)
+                start = (x,y,z+s*(1.84+k*.35))
+                end = radial(x,y,width*rng.uniform(.76,1.09),a,start[2]-width*.41)
+                colour = tint(rng.choice(["#56845f","#69905c","#366157"]),.7+k*.086)
+                leaves.fan(start,end,width*1.39,a+tau/4,colour)
+                if (k+j)%3 == 0:
+                    leaves.fan((x,y,start[2]+.38*s),end,width*1.15,a+tau/4-.7,colour)
+        return
+    palette = (["#f39a3e","#cd5231","#ab422b","#ed7836","#edb650"] if kind == 0 else
+               ["#679646","#48815b","#57833a","#92a947","#498073"])
+    # The silhouette comes from overlapping fans on individual forks. Keep gaps between masses.
+    for i in range(8):
+        t = i/7
+        a = i*2.4
+        r = (1.17-t*.98)*s
+        root = radial(fork[0],fork[1],r*.52,a,fork[2]+s*(.34+t*.75))
+        centre = radial(fork[0],fork[1],r,a+.24,fork[2]+s*(.7+1.26*t+rng.uniform(-.18,.26)))
+        wood.beam(fork,root,s*(.124-t*.054),bark,s*.072,5)
+        wood.beam(root,centre,s*.076,bark,.026,5)
+        for k in range(12):
+            yaw = k*2.4 + t*4.7
+            length = s*rng.uniform(.57,1.06)
+            tilt = rng.uniform(-.77,1.25)
+            start = radial(centre[0],centre[1],length*.13,yaw+.6,centre[2]+rng.uniform(-.12,.16))
+            end = radial(centre[0],centre[1],cos(tilt)*length,yaw,centre[2]+sin(tilt)*length+.1*s)
+            col = tint(rng.choice(palette),.77+.33*t+.23*sin(tilt))
+            leaves.fan(start,end,length*1.32,yaw+tau/4+rng.uniform(-.31,.31),col)
+
+
+def garden(path):
+    from courts import TREES, terrain
+    clear_scene()
+    rng = random.Random(948)
+    site = Site()
+    heights = terrain(site,False)
+    ground = lambda x,y: ground_z(heights,x,y)
+    wood = Batch("Root and bough",grain("Bark",603,128),1.1)
+    leaves = Sprigs(spray())
+    fern = Sprigs(leaves.mat)
+    fern.name = "Bracken"
+    tuft = Batch("Bent grass",mat_simple_gloss("Sedges","#ffffff",.88))
+    rocks = Batch("Basalt drift",grain("Moss",497,256,True),.97)
+    for x,y,s,kind in TREES:
+        tree(wood,leaves,rng,x,y,ground(x,y),s,kind)
+
+    # Concentrate the detail in sheltered pockets and leave the lane clear.
+    x,y = np.random.default_rng(152).uniform([-14,-9],[14,10],(2010,2)).T
+    space = site.clear(x,y)
+    for px,py,d in zip(x,y,space):
+        if d < .13 or ((px-.5)/4.1)**2+((py-8.1)/2.41)**2 < 1 or (3.3 < px < 5.9 and -7.0 < py < -4.6):
+            continue
+        edge = ((abs(py)>5.36 or abs(px)>11) and not (-3.14 < px < .39 and py<0))
+        density = .48 + .25*sin(px*2+py*.51)+.22*cos(py*3.37+px*.72)
+        if rng.random() > density*(1.63 if edge else .47):
+            continue
+        z = ground(px,py)
+        if rng.random() < (.38 if edge else .085):
+            size = rng.uniform(.17,.69) if edge else rng.uniform(.09,.28)
+            for _ in range(rng.randint(1,3)):
+                ox,oy = rng.uniform(-.32,.32),rng.uniform(-.32,.32)
+                c = rng.choice(["#60645d","#536154","#7e7b6a","#8f917c","#697077"])
+                boulder(rocks,rng,px+ox,py+oy,z-.04,size,rng.uniform(.52,1.29)*size,c)
+                size *= .6
+        if rng.random() < (.64 if edge else .24):
+            size = rng.uniform(.46,1.12) if edge else rng.uniform(.21,.54)
+            for k in range(rng.randint(4,7)):
+                a = k*2.4
+                col = rng.choice(["#628245","#899e4a","#487953","#5f8e61","#96b751"])
+                end = radial(px,py,rng.uniform(.3,.87)*size,a,z+rng.uniform(.41,.96)*size)
+                fern.fan((px,py,z-.04),end,size*.84,a+tau/4,col)
+        size = rng.uniform(.12,.33)
+        for k in range(9):
+            a = 2.399*k
+            ox = px+size*rng.uniform(-.7,.7)
+            oy = py+size*rng.uniform(-.7,.7)
+            tip = radial(ox,oy,size*.49,a,z+size*rng.uniform(.51,1.27))
+            left = radial(ox,oy,.031,a+1.57,z-.066)
+            right = radial(ox,oy,.031,a-1.57,z-.066)
+            col = rng.choice(["#778e49","#c9b254","#86a858","#a4bb63"])
+            tuft.faces.append([tuft.vertex(left,"#385739"),tuft.vertex(right,"#365538"),tuft.vertex(tip,col)])
+
+    # Broken joint stones, little slivers of slate and fern heads between courses.
+    for k in range(220):
+        cx,cy = site.point(rng.uniform(0,site.length),rng.choice([-1,1])*rng.uniform(1.075,1.49))
+        r = rng.uniform(.023,.101)
+        h = ground(cx,cy)+.014
+        ring = [radial(cx,cy,r*rng.uniform(.65,1.32),a*tau/5,h)[:2] for a in range(5)]
+        rocks.slab(ring,h-.041,h+r*.57,rng.choice(["#a99c7b","#756550","#b8afa0"]),0)
+    for k in range(345):
+        px,py = rng.choice([(-10.4,2.2),(8.5,2.1),(-5.7,-4.01),(5,-5.68),(1.01,5.35)])
+        x,y = px+rng.gauss(0,1.17),py+rng.gauss(0,1.04)
+        z = max(.083,ground(x,y)+.013)
+        a = rng.random()*tau
+        col = rng.choice(["#d2772f","#bc6538","#d99341","#caaa47"])
+        tuft.faces.append(tuft.ring([radial(x,y,r,a+t,z) for r,t in [(.078,0),(.034,1.58),(.043,3.14),(.022,4.7)]],col))
+    for part in (wood,rocks,tuft):
+        part.object()
+    # A four-second breeze. Roots and the static lighting stay in place.
+    scene = bpy.context.scene
+    scene.frame_start,scene.frame_end,scene.render.fps = 1,97,24
+    for obj,amount,offset in [(leaves.object(),.073,0),(fern.object(),.024,1.3)]:
+        for frame in range(1,98,4):
+            t = (frame-1)/96*tau+offset
+            obj.location = (amount*(sin(t)+.28*sin(t*3)),amount*.29*cos(t),.005*cos(t*2))
+            obj.keyframe_insert("location",frame=frame)
+    export_glb(path)

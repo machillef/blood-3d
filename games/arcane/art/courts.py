@@ -1,0 +1,410 @@
+"""Build the static court from the same centreline and foundations as the game.
+
+Run in the Blender MCP background operator via models.build. No external images.
+The walkable strip stays level. All world-space pairs below are Blender (X, Y).
+"""
+
+import json
+import math
+import random
+from math import cos, sin, tau
+from pathlib import Path
+
+import numpy as np
+
+from craft import Batch, radial, tint
+from lightmap import emission, masonry, radiance
+from materials import (clear_scene, export_glb, fbm, make_image, mat_bronze,
+                       mat_simple_gloss, mix, pbr_surface, rgb, smooth_noise, smoothstep)
+
+HERE = Path(__file__).resolve().parent
+BOUNDS = (-20, -13, 40, 32)
+SLATE = ("#aaa89c", "#969688", "#aaa698", "#b5b2a4", "#8d958e", "#a39e95")
+BRASS = "#d4ae70"
+
+# The ash on the west bank is turning, the far bank still has its summer leaves.
+TREES = [
+    (-12.15,3.32,1.28,0), (-10.51,7.63,1.18,2), (-6.95,6.33,.86,1),
+    (-5.58,9.62,1.15,2), (-3.08,10.6,.99,2), (3.27,10.78,1.17,2),
+    (5.85,9.44,1.35,1), (8.23,8.44,1.36,2), (11.21,4.11,1.17,0),
+    (13.55,.87,.97,2), (-13.49,-1.49,1.37,2), (-10.75,-6.86,.96,1),
+    (-8.56,-8.36,1.02,0), (10.69,-7.45,1.33,1), (12.73,-3.98,.86,2),
+    (8.13,-8.42,.87,0), (-14.76,6.91,1.38,1), (14.83,6.6,1.5,2),
+]
+
+
+def grain(name, seed, n=256, moss=False):
+    """Fine repeating mineral or soil relief. Vertex paint carries the broad colours."""
+    bed = fbm(seed, 3, 9, 18, n=n)
+    grit = fbm(seed+1, 31, 80, 142, n=n)
+    stain = fbm(seed+2, (11,4), (32,14), n=n)
+    split = np.abs(stain - .49)
+    crack = (1-smoothstep(.003, .021, split))*smoothstep(.49,.61,bed)
+    wear = .42*bed + .41*grit + .17*stain
+    start = "#938c76" if moss else "#a8a297"
+    albedo = mix(rgb(start), rgb("#fffef4"), np.clip(wear*1.35, 0, 1))
+    albedo *= (1 - crack*.37)[...,None]
+    height = (bed*.018 + grit*.011 if moss else bed*.009 + grit*.004 + stain*.003 - crack*.006)
+    mat = pbr_surface(name, albedo, height, .56+.32*grit, depth=.86)
+    mat.use_backface_culling = True
+    return mat
+
+
+def atlas(material, ao):
+    """A grey, independent UV1 map. The repeating roughness and normals stay on UV0."""
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    output = next(n for n in nodes if n.type == "GROUP")
+    tex = nodes.new("ShaderNodeTexImage")
+    tex.image = make_image("Horizon", np.repeat(ao[...,None], 3, axis=2), True)
+    uv = nodes.new("ShaderNodeUVMap")
+    uv.uv_map = "Atlas"
+    links.new(uv.outputs[0], tex.inputs["Vector"])
+    split = nodes.new("ShaderNodeSeparateColor")
+    links.new(tex.outputs["Color"], split.inputs[0])
+    links.new(split.outputs["Red"], output.inputs["Occlusion"])
+
+
+class Site:
+    def __init__(self, road="road"):
+        nodes = {n["id"]: n for n in json.loads((HERE.parent / "scene.json").read_text())["nodes"]}
+        data = nodes[road]["shape"]
+        if data["steps"] != 1:
+            raise ValueError("Bake the route samples before laying stones")
+        self.path = np.array([(x,-z) for x,_,z in data["points"]])
+        self.half = data["width"]/2
+        self.steps = np.r_[0,np.cumsum(np.linalg.norm(np.diff(self.path,axis=0),axis=1))]
+        self.length = self.steps[-1]
+        self.pads = [(nodes[f"pad-{i}"]["position"][0], -nodes[f"pad-{i}"]["position"][2]) for i in range(8)]
+        self.obstacles = []
+        self.lights = []
+
+    def point(self, distance, lateral):
+        i = max(0,min(len(self.path)-2, int(np.searchsorted(self.steps,distance))-1))
+        start = self.path[i]
+        dx,dy = (self.path[i+1]-start) / (self.steps[i+1]-self.steps[i])
+        return (start[0]+(distance-self.steps[i])*dx-lateral*dy,
+                start[1]+(distance-self.steps[i])*dy+lateral*dx)
+
+    def distance(self, x, y):
+        nearest = np.full_like(x, np.inf, dtype=float)
+        for a, b in zip(self.path, self.path[1:]):
+            dx,dy = b-a
+            u,v = x-a[0], y-a[1]
+            k = np.clip((u*dx+v*dy)/(dx*dx+dy*dy),0,1)
+            nearest = np.minimum(nearest,(u-dx*k)**2+(v-dy*k)**2)
+        return np.sqrt(nearest)
+
+    def clear(self, x, y):
+        d = self.distance(x,y) - self.half
+        for px,py in self.pads:
+            d = np.minimum(d, np.hypot(x-px,y-py)-.86)
+        for px in (-10.1,10.2):
+            d = np.minimum(d,np.hypot(x-px,y)-1.28)
+        return d
+
+    def solid(self, x, y, w, d, height):
+        self.obstacles.append((x,y,w*.5,d*.5,height))
+
+    def ambient(self):
+        """Integrate the visible hemisphere above each patch of soil.
+
+        The height field contains fixed stone, curbs and roots. It never sees a
+        tower, a changing canopy, a creature, a spell or a directional shadow.
+        """
+        x0,y0,w,h = BOUNDS
+        n = 512
+        y,x = np.mgrid[:n,:n].astype(np.float32)
+        x = (x+.5)*w/n+x0
+        y = (y+.5)*h/n+y0
+        heights = np.zeros_like(x)
+        for cx,cy,rx,ry,z in self.obstacles:
+            i,j = int((cx-x0-rx)/w*n)-1, int((cy-y0-ry)/h*n)-1
+            box = np.s_[max(0,j):max(0,j+int(2*ry*n/h)+4), max(0,i):max(0,i+int(2*rx*n/w)+4)]
+            r2 = ((x[box]-cx)/rx)**2+((y[box]-cy)/ry)**2
+            heights[box] = np.maximum(heights[box], z*np.clip((1.-r2)*3,0,1))
+        blocked = np.zeros_like(x)
+        for angle in np.arange(16)*tau/16:
+            horizon = np.zeros_like(x)
+            for dist in (.09,.17,.29,.44,.65,.95,1.35,1.9,2.65,3.65,5):
+                dx,dy = round(cos(angle)*dist*n/w),round(sin(angle)*dist*n/h)
+                dz = np.maximum(0,np.roll(heights,(dy,dx),(0,1))-.018)
+                if dy>0: dz[:dy] = 0
+                if dy<0: dz[dy:] = 0
+                if dx>0: dz[:,:dx] = 0
+                if dx<0: dz[:,dx:] = 0
+                horizon = np.maximum(horizon, dz*dz/(dist*dist+dz*dz)/(1+.47*dist))
+            blocked += horizon/16
+        return np.maximum(.22,1.0-1.52*blocked)
+
+
+def flagstones(site, stone, inlay, rng):
+    """Broken staggered courses follow the local tangent of the actual route."""
+    def seam(row,d):
+        return (row/3*2-1)*site.half + .049*sin(1.9*d+row*3) + .022*cos(d*4+row)
+    for row in range(3):
+        d = -rng.uniform(0,.64)
+        while d < site.length:
+            end = d + rng.uniform(.64,1.19)
+            def at(t,u):
+                s = d+(end-d)*t
+                return site.point(s,seam(row,s)*(1-u)+seam(row+1,s)*u)
+            chip = rng.uniform(.04,.16)
+            poly = [at(.011,.026), at(.53,.007), at(.962,.014), at(.991,.071),
+                    at(.988,1-chip), at(.99-chip,.982), at(.48,.993), at(.012,.981)]
+            colour = rng.choice(["#d6bd92","#c2ae90","#ccb792","#b9a587","#d7bf9b","#cbb18a"])
+            height = rng.uniform(.047,.079)
+            stone.slab(poly,-.055,height,tint(colour,rng.uniform(.80,1.10)),.018)
+            if row == 1 and int(d*10)%7 == 0:
+                for sign in (-1,1):
+                    arrow = [at(.32,.5+sign*.32),at(.46,.5+sign*.32),at(.71,.5),at(.55,.5)]
+                    inlay.slab(arrow,height,height+.008,BRASS,0)
+            d = end
+    for side in (-1,1):
+        d = 0
+        while d < site.length:
+            length = rng.uniform(.38,.83)
+            if rng.random() < .87:
+                offset = side*(site.half+rng.uniform(.02,.065))
+                w = side*rng.uniform(.1,.2)
+                poly = [site.point(d+.018,offset),site.point(d+length-.02,offset),
+                        site.point(d+length-.04,offset+w),site.point(d+.025,offset+w)]
+                stone.slab(poly,-.064,rng.uniform(.054,.114),rng.choice(SLATE),.02)
+            d += length
+    for d in np.arange(0,site.length,.3):
+        site.solid(*site.point(d,0),.63,1.75,.085)
+
+
+def terrain(site, surface=True):
+    x0,y0,w,h = BOUNDS
+    nx,ny = 132,108
+    y,x = np.mgrid[:ny,:nx].astype(float)
+    x,y = x*w/(nx-1)+x0, y*h/(ny-1)+y0
+    clear = site.clear(x,y)
+    line = site.distance(x,y)
+    grain_map = smooth_noise(nx,ny,44,38,21)
+    roll = smooth_noise(nx,ny,13,12,697)
+    canopy = smooth_noise(nx,ny,6,5,905)
+    margin = smoothstep(.01,.5,clear)
+    value = .46*grain_map+.35*roll+.19*canopy
+    grass = mix(rgb("#254544"),rgb("#92a350"),smoothstep(.25,.73,value))
+    grass = mix(grass, rgb("#527b55"), smoothstep(.51,.84,canopy)*.7)
+    soil = mix(rgb("#463b32"),rgb("#997253"),grain_map)
+    colour = mix(soil,grass,smoothstep(.0,.64,clear+.69*grain_map-.35))
+    fringe = smoothstep(4.2,9.3,np.maximum(abs(y),abs(x)-5))
+    colour *= (1.0-.37*fringe)[...,None]
+    relief = margin * ((roll-.3)*.31 + (grain_map-.5)*.105 + fringe*canopy*1.14)
+    relief -= .045*(1-margin)
+    # Sunken reflecting pool at the foot of the old aqueduct.
+    pool = ((x-.5)/3.49)**2+((y-8.1)/2.05)**2
+    relief -= (1-smoothstep(.84,1.45,pool))*.85
+    relief -= .51*smoothstep(5.35,7.82,-y)
+    if not surface:
+        return relief
+    colour = np.where((pool<1.18)[...,None],rgb("#364748"),colour)
+    colour *= (.84+.16*smoothstep(.4,1.8,line))[...,None]
+    colour = np.where(colour<.04045,colour/12.92,((colour+.055)/1.055)**2.4)
+    ground = grain("Lichen",552,512,True)
+    shade = site.ambient()
+    atlas(ground,shade)
+    # Use the underlying terrain tint and elevation at each lightmap texel.
+    n = len(shade)
+    j,i = np.mgrid[:n,:n].astype(np.float32)
+    cols,rows = np.rint(i*(nx-1)/n).astype(int), np.rint(j*(ny-1)/n).astype(int)
+    points = np.stack([x0+(i+.5)*w/n,y0+(j+.5)*h/n,relief[rows,cols]],axis=2).astype(np.float32)
+    colour_map = colour[rows,cols]*.72
+    emission(ground,radiance(points,[0,0,1],colour_map,site.lights))
+    lawn = Batch("Terrace",ground,.32,True)
+    lawn.points = np.stack([x,y,relief],axis=-1).reshape(-1,3).tolist()
+    lawn.colours = colour.reshape(-1,3).tolist()
+    for row in range(ny-1):
+        for col in range(nx-1):
+            i = row*nx + col
+            lawn.faces.append((i,i+1,i+nx+1,i+nx))
+    lawn.object(atlas=BOUNDS)
+    return relief
+
+
+def ground_z(heights, x, y):
+    x0,y0,w,h = BOUNDS
+    ny,nx = heights.shape
+    i,j = (x-x0)/w*(nx-1),(y-y0)/h*(ny-1)
+    col,row = int(i),int(j)
+    a,b = i-col,j-row
+    return ((1-a)*heights[row,col]+a*heights[row,col+1])*(1-b) + ((1-a)*heights[row+1,col]+a*heights[row+1,col+1])*b
+
+
+def aqueduct(site, stone, iron, light, rng):
+    """The old spillway at the head of the pool and a pair of ruined arcades."""
+    rock = lambda: rng.choice(SLATE)
+
+    def pier(x,y,r,h,lit=False):
+        site.solid(x,y,2.28*r,2.28*r,h)
+        stone.block(x,y,-.14,2.34*r,2.30*r,.48,rock(),.065)
+        stone.block(x,y,.33,2.02*r,2.0*r,.18,rock())
+        n = max(2,round((h-.6)/.48))
+        step = (h-.55)/n
+        for k in range(n):
+            stone.block(x,y,.5+k*step,1.66*r,1.66*r,step-.016,rock(),.031,rng.uniform(-.029,.029))
+        stone.block(x,y,h-.05,1.98*r,1.98*r,.16,rock())
+        stone.block(x,y,h+.1,2.28*r,2.28*r,.16,rock())
+        for sign in (-1,1):
+            stone.block(x+.57*r*sign,y-.85*r,.42,.31*r,.33*r,h-.25,rock())
+        if lit:
+            site.lights.append(((x,y,h+.99),(8.6,2.69,.52),4.35))
+            iron.lathe(x,y,[(.23,h+.25),(.17,h+.39),(.31,h+.64),(.35,h+.68),(.35,h+.75)],"#a89b89",8)
+            light.lathe(x,y,[(.265,h+.73),(.18,h+.84),(.055,h+.91)],"#ffbc64",7)
+            for k in range(5):
+                a = k*tau/5
+                iron.beam(radial(x,y,.27,a,h+.58),radial(x,y,.33,a,h+.95),.041,BRASS,.015,4)
+
+    def arch(x,y,z,r,segments=13,fallen=False):
+        for i in range(segments):
+            if fallen and 2 <= i < segments-3:
+                continue
+            a,b = (i+.018)*math.pi/segments,(i+.982)*math.pi/segments
+            stone.wedge(x,y,z,r,r+.38,a,b,.75,rock())
+            stone.wedge(x,y-.37,z,r-.04,r+.09,a,b,.15,tint(rock(),1.22))
+            if i == segments//2:
+                iron.wedge(x,y-.48,z,r-.12,r+.43,a-.02,b+.02,.12,"#c7b08b")
+        if not fallen:
+            for k in range(-3,4):
+                stone.block(x+k*(2*r+1)/7,y,z+r+.36,(2*r+1)/7-.017,.92,.19,rock())
+
+    # The dark recess behind the central cascade makes the water read from a distance.
+    for x in (-1.55,2.55):
+        pier(x,9.05,.55,1.82,True)
+    arch(.5,9.07,1.66,1.55)
+    stone.block(.5,9.55,-.48,3.32,.49,3.56,"#343f45")
+    # Caged springhead. Bronze tracery catches light in the mouth of the arch.
+    for i in range(-4,5):
+        x = .5 + i*.32
+        top = 1.68 + math.sqrt(1.55**2-(i*.32)**2)
+        iron.beam((x,9.25,.7),(x,9.25,top),.046,BRASS,.056,5)
+    for i in range(18):
+        a,b = i*tau/18,(i+1)*tau/18
+        iron.wedge(.5,9.12,2.01,.473,.545,a,b,.094,BRASS)
+        if i%2 == 0:
+            iron.wedge(.5,9.13,2.01,.53,.81,a-.06,a+.06,.108,BRASS)
+    for i in range(3):
+        stone.block(.5,8.97-.48*i,.51-.23*i,3.12+i*.23,.59,.29,rock())
+    stone.block(.5,8.91,.73,2.68,.5,.39,"#556565")
+    for x in (-1.0,2.0):
+        for k in range(3):
+            stone.block(x,8.41-.54*k,-.13,.34,.53,1.10-.25*k,rock())
+    # Flank the court asymmetrically. Leave the skyward silhouette of each tower unobstructed.
+    for x,y,height in [(-12,6.92,2.38),(-8.58,6.94,1.88),(-5.08,6.95,1.12),
+                       (4.95,7.18,1.54),(8.52,7.16,2.09),(12.08,7.16,1.75)]:
+        pier(x,y,.49,height, x in (-8.58,4.95,12.08))
+    arch(-10.29,6.94,1.89,1.26,11)
+    arch(-6.85,6.95,1.39,1.28,11,True)
+    arch(6.73,7.17,1.79,1.35,11,True)
+    arch(10.28,7.17,1.92,1.34,11)
+    for x,y in [(-10.25,6.94),(-6.84,6.94),(6.7,7.17),(10.35,7.17)]:
+        for k in range(4):
+            stone.block(x+(k-1.5)*.72,y,-.21,.702,.69,.72+rng.uniform(-.15,.24),rock())
+            site.solid(x+(k-1.5)*.72,y,.83,.75,.55)
+    # A second stair, almost reclaimed by the hill.
+    for k in range(7):
+        for j in (-1,0,1):
+            stone.block(-3.2+.15*k+j*.65,6.35+.37*k,-.04,.63,.41,.23+.104*k,rock(),.03,-.12)
+
+    # Foreground landing. Leave room for the controls, silhouettes and the last pad.
+    for i in range(7):
+        for k in (-1,0,1):
+            stone.block(-1.3+k*1.13,-8.4+.33*i,-.21,1.11,.42,.25+.055*i,rock(),.025)
+    for x,y,h in [(-10.5,-6.12,1.1),(-6.82,-6.34,.66),(-3.43,-6.32,1.17),
+                  (.8,-6.32,.94),(7.14,-6.65,.68),(10.3,-5.75,1.35)]:
+        pier(x,y,.53,h, x in (-3.43,.8))
+    for start,end,y,angle in [(-10.5,-6.82,-6.27,-.055),(-6.82,-3.43,-6.3,.003),
+                                (.8,3.0,-6.46,-.08),(7.14,10.3,-6.21,.27)]:
+        count = round((end-start)/.72)
+        pitch = (end-start)/count
+        for i in range(count):
+            x = start + (i+.5)*pitch
+            cy = y+angle*(x-(end+start)/2)
+            h = rng.uniform(.48,.67)
+            stone.block(x,cy,-.11,pitch-.016,.64,h,rock(),.034,angle)
+            stone.block(x,cy,h-.11,pitch-.02,.82,.16,rock(),.033,angle)
+            site.solid(x,cy,pitch*1.29,.85,h)
+    # Fallen fluted column and displaced drums at the old breach.
+    for i in range(4):
+        a = (3.26+i*.76,-6.48-.42*i,.45)
+        b = (a[0]+.73,a[1]-.39,.45)
+        stone.beam(a,b,.49,rock(),.47,10)
+        stone.beam(a,(a[0]+.1,a[1]-.05,.45),.54,rock(),.54,10)
+        site.solid(a[0],a[1],1.3,1,.55)
+
+
+def water():
+    rng = random.Random(8430)
+    surge = fbm(641,(11,55),(19,90),(32,127),n=256)
+    foam = smoothstep(.45,.88,surge)
+    flood = pbr_surface("Spring",mix(rgb("#084546"),rgb("#58b5ad"),foam),
+                        surge*.012,.19,.27,depth=1.02,
+                        glow=mix(rgb("#082025"),rgb("#488e90"),foam),glow_strength=.4)
+    flood["blood_scroll"] = [-.029,-.112]
+    pool = Batch("Reflecting pool",flood,.39,True)
+    pool.slab([(-3.3,5.69),(4.24,5.69),(4.24,10.5),(-3.3,10.5)],-.42,-.104,"#daeff7",0)
+    pool.object()
+    # Layers of falling ribbons. Travel per V grows as the water accelerates.
+    spray = fbm(68,(64,4),(81,14),(90,36),n=256)
+    strands = smoothstep(.35,.765,spray)
+    dye = mix(rgb("#095665"),rgb("#e4ffff"),strands)
+    m = pbr_surface("Runnels",dye,spray*.014,.15+.21*strands,.11,
+                    depth=.98,glow=dye,glow_strength=.64)
+    m["blood_scroll"] = [0.,-.85]
+    streams = Batch("Spillway",m,smooth=True)
+    uvs = []
+    for k in range(24):
+        x = -.67+.099*k + rng.uniform(-.039,.035)
+        width = rng.uniform(.022,.094)
+        reach = rng.uniform(1.12,1.60)
+        if k in (0,3,17,23): reach += .225
+        start = rng.uniform(0,1)
+        offset = rng.uniform(.002,.053)
+        for idx in range(9):
+            t = idx/8
+            y = 8.72 - reach*t
+            z = 1.155 + offset - 1.45*t*t
+            w = width*(.89+t*.18)
+            for side in (-1,1):
+                px = x + w*side + .039*sin(t*3.2+k)
+                streams.vertex((px,y,z),tint("#def6ff",.56+.42*t))
+                uvs.append((px*.55,start-t*.66))
+            if idx:
+                a = len(uvs)-4
+                streams.faces.append((a,a+2,a+3,a+1))
+    streams.object(uvs=uvs)
+    swash = Batch("Foam",mat_simple_gloss("Foam","#86d4d7",.33,.24,"#93e4de",.53))
+    for _ in range(184):
+        x,y = rng.uniform(-.84,1.88),rng.gauss(7.29,.215)
+        w,h = rng.uniform(.014,.153),rng.uniform(.011,.056)
+        z = -.098 + rng.uniform(.001,.043)
+        swash.faces.append(swash.ring([(x-w,y,z),(x,y-h,z),(x+w,y,z),(x,y+h,z+.008)],"#b4e4d9"))
+    swash.object()
+
+
+def courtyard(path):
+    clear_scene()
+    rng = random.Random(3708)
+    site = Site()
+    for x,y,size,_ in TREES:
+        site.solid(x,y,.82*size,.85*size,2.8*size)
+    for x,y in site.pads:
+        site.solid(x,y,1.6,1.6,.22)
+    for x in (-10.1,10.2):
+        site.solid(x,0,2.6,2.55,1.42)
+    road = Batch("Warrior's way",grain("Ochre quartzite",73),.69)
+    stone = Batch("Old masonry",grain("Limestone",43),.59)
+    iron = Batch("Patinated brass",mat_bronze(),1.25)
+    light = Batch("Beacon fires",mat_simple_gloss("Lamp fire","#ffa552",.75,0,"#ff922d",4.0))
+    flagstones(site,road,iron,rng)
+    aqueduct(site,stone,iron,light,rng)
+    water()
+    site.lights.append(((.5,7.1,.51),(.17,1.72,2.22),3.5))
+    terrain(site)
+    masonry(stone,site.lights)
+    for batch in (road,iron,light):
+        batch.object()
+    export_glb(path)

@@ -531,6 +531,8 @@ def export_glb(path):
         export_image_format="JPEG",
         export_image_quality=88,
         export_draco_mesh_compression_enable=False,
+        export_extras=True,
+        export_vertex_color="ACTIVE",
         export_cameras=False,
         export_lights=False,
     )
