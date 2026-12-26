@@ -1,6 +1,7 @@
 """Projectiles built at one metre across, pointing down -Y (along +Z in Blood)."""
 
 from math import cos, sin, tau
+import bpy
 import numpy as np
 from mathutils import Vector
 
@@ -90,4 +91,78 @@ def dart(path, ice=False):
             )
     body.object()
     tip.object()
+    export_glb(path)
+
+
+def scorch(path):
+    """Fractures radiate through a field of soot. The cooling curve lives in Blood."""
+    clear_scene()
+    n = 320
+    rng = np.random.default_rng(91)
+    y, x = (np.mgrid[:n, :n] + 0.5) / n * 2 - 1
+    r = np.hypot(x, y)
+    grit = fbm(702, 21, 48, 95, 165, n=n)
+    soot = fbm(140, 6, 11, 23, 48, n=n)
+    dust = rng.random((n, n))
+    edge = r + (soot - 0.5) * 0.46 + (grit - 0.5) * 0.33
+    fissure = np.full_like(x, 1.0)
+
+    # Short forks and lacunae break up the radial pattern.
+    def fracture(start, angle, reach, width, split=True):
+        count = 13 if split else 5
+        a = start
+        for i in range(count):
+            phi = angle + rng.uniform(-0.84, 0.84)
+            b = a + np.array([cos(phi), sin(phi)]) * (reach / count) * rng.uniform(0.66, 1.64)
+            u, v = b - a
+            t = np.clip(((x - a[0]) * u + (y - a[1]) * v) / (u * u + v * v), 0, 1)
+            dist = np.hypot(x - a[0] - t * u, y - a[1] - t * v)
+            fissure[:] = np.minimum(fissure, dist - width * (0.23 + 0.77 * (1 - (i + t) / count)))
+            if split and i in (3, 6, 8):
+                fracture(
+                    b,
+                    angle + rng.choice([-1, 1]) * rng.uniform(0.62, 1.31),
+                    rng.uniform(0.09, 0.26),
+                    width * 0.58,
+                    False,
+                )
+            a = b
+
+    for j in range(11):
+        fracture(
+            np.zeros(2),
+            (j + rng.uniform(-0.31, 0.31)) * tau / 11,
+            rng.uniform(0.53, 0.96),
+            rng.uniform(0.003, 0.010),
+        )
+    field = fissure + 0.032 * (grit - 0.5) + 0.005 * (dust - 0.5)
+    ash = smoothstep(0.81, 0.20, edge) * (0.71 + 0.26 * grit + 0.092 * dust)
+    plates = smoothstep(0.043, 0.003, field) * smoothstep(0.97, 0.67, r)
+    sparks = smoothstep(0.969, 1, dust) * smoothstep(0.73, 0.11, edge)
+    seam = smoothstep(0.009, -0.003, field) * smoothstep(0.87, 0.19, edge)
+    glow = np.maximum(seam * (0.26 + 0.82 * smoothstep(0.31, 0.64, grit)) * (0.73 + 0.4 * dust), sparks)
+    halo = np.exp(-np.maximum(0.0, field) * 23) * smoothstep(1.02, 0.1, r)
+    glow = np.maximum(glow, halo * (0.16 + 0.23 * grit**2))
+    colour = mix(rgb("#100b11"), rgb("#24160c"), 0.5 * grit + 0.43 * smoothstep(0.08, 0.0, field))
+    colour = mix(colour, rgb("#ff4700"), smoothstep(0.01, 0.81, glow))
+    colour = mix(colour, rgb("#ffe47c"), smoothstep(0.72, 1.05, glow + 0.19 * (grit - 0.5)))
+    alpha = np.maximum(np.maximum(plates, ash), sparks) * smoothstep(0.987, 0.91, r)
+    print_card(path, "Starfall", colour, alpha)
+
+
+def print_card(path, name, colour, alpha):
+    image = bpy.data.images.new(name, len(alpha), len(alpha), alpha=True)
+    image.pixels.foreach_set(np.dstack([colour, np.clip(alpha, 0, 1)]).astype(np.float32).ravel())
+    image.pack()
+    mat = mat_simple_gloss(name, "#ffffff", 1.0)
+    tree = mat.node_tree
+    tex = tree.nodes.new("ShaderNodeTexImage")
+    tex.image = image
+    bsdf = tree.nodes["Principled BSDF"]
+    tree.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    tree.links.new(tex.outputs["Alpha"], bsdf.inputs["Alpha"])
+    card = Batch(name, mat)
+    uv = [(0, 0), (1, 0), (1, 1), (0, 1)]
+    card.faces.append(card.ring([(x - 0.5, y - 0.5, 0.0) for x, y in uv], "#ffffff"))
+    card.object(uvs=uv)
     export_glb(path)

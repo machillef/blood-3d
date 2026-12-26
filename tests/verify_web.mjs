@@ -419,6 +419,37 @@ try {
       console.error("Expected a tower built, enemies beaten and the tower sold, all with the mouse");
       process.exit(1);
     }
+    // Aim at a point on the path. Toggle just the projector for a second
+    // draw of the same tick and check its footprint in the final image.
+    await press("q");
+    await page.mouse.click(551, 327);
+    const impact = await page.evaluate(() => {
+      const b = window.__B3D, gl = document.querySelector("#gl").getContext("webgl2");
+      const draw = gl.drawArraysInstanced;
+      const read = () => {
+        const pixels = new Uint8Array(320*280*4);
+        gl.readPixels(391,253,320,280,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+        return pixels;
+      };
+      try {
+        b.advance(85,true);
+        const on = read();
+        gl.drawArraysInstanced = function(...args) {
+          if (gl.getParameter(gl.CURRENT_PROGRAM)?.bloodName !== "decal") draw.apply(this, args);
+        };
+        b.advance(0,true);
+        const off = read();
+        let changed = 0;
+        for (let i=0; i<on.length; i+=4) {
+          if (Math.abs(on[i]-off[i])+Math.abs(on[i+1]-off[i+1])+Math.abs(on[i+2]-off[i+2]) > 18) changed++;
+        }
+        return { changed, error: gl.getError() };
+      } finally {
+        gl.drawArraysInstanced = draw;
+      }
+    });
+    assert.equal(impact.error, 0);
+    assert.ok(impact.changed > 700 && impact.changed < 40000, JSON.stringify(impact));
     // A normal replay never writes to either player or test storage. The opt-in
     // slot exercises real browser reloads without touching a player's records.
     assert.equal(await page.evaluate(() => localStorage.getItem("blood-3d.test")), null);

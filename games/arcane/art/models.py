@@ -10,7 +10,7 @@ from harbor import harbor
 from portal import portal
 from relics import pad
 from sanctum import sanctum
-from salvo import cinder, dart
+from salvo import cinder, dart, scorch
 from towers import POWER, tower
 from wardens import admiral, wyrm
 
@@ -24,6 +24,7 @@ STATIC = {
     "portal": portal,
     "sanctum": sanctum,
     "cinder": cinder,
+    "scorch": scorch,
     "needle": dart,
     "icicle": lambda path: dart(path, ice=True),
 }
