@@ -81,7 +81,8 @@ def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=Fa
     corners = [(-1, 0), (1, 0), (1, 2), (-1, 2)]
     parts = [struct.pack("<12f", *[v for x, y in corners for v in (x, y, 0)]), struct.pack("<12f", *[*normal] * 4), struct.pack("<8f", 0, 1, 1, 1, 1, 0, 0, 0), struct.pack("<6I", 0, 1, 2, 0, 2, 3), *images, struct.pack("<16f", *(tangent or (1, 0, 0, 1)) * 4), bytes(16), struct.pack("<16f", *(1, 0, 0, 0) * 4), bytes(288000)]
     if atlas:
-        parts.append(struct.pack("<8f", 1, 1, 0, 1, 0, 0, 1, 0))
+        coords = (1, 1, 0, 1, 0, 0, 1, 0) if atlas is True else atlas
+        parts.append(struct.pack("<8f", *coords))
     views, blob = [], b""
     for p in parts:
         views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(p)})
@@ -331,6 +332,23 @@ class Pictures(Program):
         row = pixels(self.draw(passes=1))[48]
         self.assertGreater(row[32][0] - row[32][1], 155)
         self.assertLess(abs(row[128][0] - row[128][1]), 8)
+
+    def test_partial_msaa_coverage_stays_inside_the_light_chart(self):
+        # Cover one or two MSAA samples without covering the pixel centre.
+        # UV1 spans exactly the four red texels between two green charts.
+        atlas = png(8, 4, lambda x, y: (252, 0, 0) if 2 <= x < 6 else (0, 255, 0))
+        board(self.dir / "edge.glb", [atlas], min_filter=9729,
+              atlas=(.3125, .875, .6875, .875, .6875, .125, .3125, .125),
+              emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0, "texCoord": 1})
+        cards = [dict(do="add", id=f"edge{i}", shape=dict(kind="model", file="edge.glb"),
+                      scale=[(1.2 + .157*i)/64, 1, 1], position=[(-70 + 9.108*i)/32, 0, 0]) for i in range(16)]
+        self.start(*cards, dict(do="camera", eye=[0, 1, 7], target=[0, 1, 0], ortho=1.5),
+                   dict(do="light", id="sun", intensity=0),
+                   dict(do="environment", ambient=0, bloom=0, exposure=.7, floor=dict(show=False),
+                        zenith="#000000", horizon="#000000"))
+        row = pixels(self.draw(passes=1))[48]
+        self.assertGreater(sum(r > 20 for r, g, b in row), 30)
+        self.assertLess(max(g for r, g, b in row), 8)
 
     def test_an_occlusion_map_dims_only_the_light_from_all_around(self):
         plain = {"baseColorFactor": [0.5, 0.5, 0.5, 1], "metallicFactor": 0, "roughnessFactor": 1}
