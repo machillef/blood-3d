@@ -7,7 +7,8 @@ from creatures import bastion, hound, skitter, wing
 from forge import forge
 from grove import garden
 from harbor import harbor
-from relics import pad, portal, sanctum
+from relics import pad, portal
+from sanctum import sanctum
 from salvo import cinder, dart
 from towers import POWER, tower
 from wardens import admiral, wyrm
