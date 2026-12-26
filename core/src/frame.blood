@@ -12,7 +12,7 @@ pub service Gpu {
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault }
     /// The trees and triangles that rays meet, and square pictures of `size` pixels, one after the other. They stay until the next `forget`.
     fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault }
-    /// Starts a picture. A part is 52 numbers, a joint 12, and a draw is (first index, count, first vertex, the slots for colour, normals, roughness, glow and occlusion, and 1 if it mirrors the scene).
+    /// Starts a picture. A part is 56 numbers, a joint 12, and a draw is (first index, count, first vertex, the slots for colour, normals, roughness, glow and occlusion, and 1 if it mirrors the scene).
     /// `tree` holds what rays meet in this pose. It is empty when nothing mirrors. `floor` is 1 when the floor mirrors.
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault }
     /// Adds a pass. `rays` is 1 when smooth surfaces send out rays in it. `casts` lists the sides of the lamps' shadow cubes to draw again: (side, how many, the parts it sees).
@@ -307,6 +307,7 @@ pub fn painted(m: Material, p: Paint) -> Material {
     if p.glow is .Some(c) { out.glow = linear(c) }
     if p.translucency is .Some(t) { out.translucency = t }
     if p.transmission_color is .Some(c) { out.transmission_color = .Some(linear(c)) }
+    if p.water.is_some() { out.water = p.water }
     if p.prism.is_some() { out.prism = p.prism }
     if p.glow_depth is .Some(d) { out.glow_depth = d }
     out.glow = out.glow.scale(p.strength)
@@ -352,8 +353,8 @@ priv fn offsets(material: Material, tick: u64) -> math.Vec3 {
     math.Vec3.new((material.scroll.x.to_f64() * t % 1.0).to_f32(), (material.scroll.y.to_f64() * t % 1.0).to_f32(), atlas)
 }
 
-/// Thirteen vec4s, shared with ROWS in shader.blood.
-pub const PART_WORDS: u64 = 52
+/// Fourteen vec4s, shared with ROWS in shader.blood.
+pub const PART_WORDS: u64 = 56
 
 /// Packed live-frame draw data ready for any single-pass renderer (such as b3d_web WebGL2).
 pub struct Packed {
@@ -423,9 +424,11 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
         // A live camera can reuse the native ray tree slots for a planar
         // reflection. The water primitive has a horizontal rest plane
         // even though its waves move on joints.
-        let plane = reflection == .Plane && k.mirror_y.is_some() && k.cutoff <= 0.0 && !k.blend
+        let horizontal = k.cutoff <= 0.0 && !k.blend
             && (d.joints.is_none() || s.nodes[d.node].shape is .Water(_))
             && d.world.x_axis.y.abs() < 0.0001 && d.world.z_axis.y.abs() < 0.0001
+        let wet = horizontal && k.water.is_some() && k.translucency == 0.0 && k.prism.is_none()
+        let plane = reflection == .Plane && horizontal && (k.mirror_y.is_some() || wet)
         let height = if plane { d.world.translation.y + (k.mirror_y ?? 0.0)*d.world.y_axis.y } else { 0.0 }
         put3(mut parts, offsets(k, s.tick), if rays { roots[n] } else { height })
         let paint = s.nodes[d.node].paint
@@ -433,6 +436,11 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
         put3(mut parts, rim, if k.glow_map.is_some() && !k.glow_uv1 { k.glow_depth } else { 0.0 })
         // Negative colour selects the pigment on the sampled surface.
         put3(mut parts, k.transmission_color ?? math.Vec3.new(-1.0,-1.0,-1.0), k.translucency)
+        // Positive w identifies a refractive surface. Its colour
+        // describes transmission per world metre in linear light.
+        if wet && reflection != .Sky && k.water is .Some(w) {
+            put3(mut parts, linear(w.filter), 1.0+w.caustics)
+        } else { put3(mut parts,math.Vec3.ZERO,0.0) }
         let place = place_of(lib, d, sent)
         if k.prism is .Some(prism) && !plane && d.joints.is_none() && !k.blend && k.cutoff <= 0.0 && k.translucency == 0.0 {
             if sent.facets[place].is_none() { sent.facets[place] = .Some(p.facets() ?? Facets {}) }
@@ -563,6 +571,7 @@ priv fn casts(s: Scene, posed: Posed, cubes: [u64], all: [math.Aabb], i: u32, pa
             d.word(n)
             // The tree, rim light and mirror flag do not affect a shadow.
             for x in parts[n * PART_WORDS..n * PART_WORDS + 43] { d.float(x) }
+            d.float(parts[n * PART_WORDS + 55])
             for x in draws[n * 9..n * 9 + 8] { d.word(x.to_u64()) }
             bends = bends || posed.draws[n].joints.is_some()
         }

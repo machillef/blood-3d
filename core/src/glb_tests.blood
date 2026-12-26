@@ -373,6 +373,28 @@ test "diffuse transmission factors survive the scene and both kinds of glTF ligh
     assert plain.materials[0].translucency == 0.0 && plain.materials[0].transmission_color.is_none()
 }
 
+test "water absorption survives scene and GLB round trips with the height in world space" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r##"{"id":"pool","shape":{"kind":"plane","size":[5,8]},"scale":[2,3,1],
+            "position":[0,1,-3],"material":{"water":{"filter":"#58adfc","caustics":0.48},"mirror_y":0.5}}"##)?
+        let lib = Library.new()
+        let cast = lib.cast(s, "")
+        let posed = pose(s, lib, cast)
+        let back = read_glb(write_glb(s,lib,posed)?)?
+        let .Some(water) = back.materials[0].water else { assert false; return }
+        assert water.filter == 0x58adfc && water.caustics == 0.48
+        let sent = Sent.new()
+        let shot = Shot { w: 64, h: 64, passes: 1, camera: s.camera }
+        let p = pack_live(s,lib,posed,mut sent,shot)?
+        assert p.draws[8] == 1 && p.parts[43] == 2.5
+        assert p.parts[52] == linear(0x58adfc).x && p.parts[55] == 1.0+0.48
+        s.air.reflections = false
+        let dry = pack_live(s,lib,posed,mut sent,shot)?
+        assert dry.draws[8] == 0 && dry.parts[55] == 0.0
+        assert (try scene_of(r#"{"id":"bad","material":{"water":{"caustics":1.04}}}"#)).is_err()
+    }
+}
+
 test "a prism packs a closed convex part and preserves world thickness" {
     provide { std.sys.MemFs, NoGpu } {
         let s = scene_of(r##"{"id":"window","shape":{"kind":"box","size":[1,2,3],"bevel":0},

@@ -189,3 +189,62 @@ exit can be in different light tiles. The browser and native tests exercise
 this arrangement. See [PBRT on dielectric interfaces](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission),
 [ray paths through faceted gems](https://andrewdetwiler.com/sdf/notes/faceted-gems)
 and the [glTF transmission and volume guide](https://github.khronos.org/glTF-Tutorials/AddingMaterialExtensions/AddingMaterialExtensions_003_TransmissionAndVolume.html).
+
+## Water
+
+Use a horizontal mesh with the opaque render mode. Keep the surface normal
+pointing up. Its base colour is the water seen at great depth. Give it a
+low roughness, a scrolling normal map, and a second set of coordinates for
+anything fixed to the shore such as foam. Put sand, stones and the submerged
+parts of the piers in the scene as ordinary meshes. A plane works too.
+
+```json
+{
+  "id": "pool",
+  "shape": {"kind": "plane", "size": [8, 6]},
+  "material": {
+    "color": "#14495b", "roughness": 0.18, "mirror_y": 0,
+    "water": {"filter": "#398eaf", "caustics": 0.83}
+  }
+}
+```
+
+`mirror_y` selects the local reflecting height. On its own it gives a
+mirror with no transmission. Adding `water` enables transmission and
+defaults the plane to local zero. `filter` is the sRGB colour of white
+light after one metre inside the water. Convert it to linear light before
+raising each channel to the distance travelled. For GLB materials use the
+same values in `extras.blood_mirror_y` and `extras.blood_water`. Keep
+skinned meshes, thin sheets and optical solids separate. The built-in
+animated water primitive has a known horizontal rest plane.
+
+High and Ultra use one surface height per view, the first visible mirror
+below the camera. A second camera reflected across this plane reverses
+winding, discards submerged fragments and supplies the specular image.
+Parts below the surface are also drawn from the original side at their
+apparent depth. This gives the camera a view *under* the boardwalk even
+where the main colour buffer only shows a plank. For a ray at angle θ from
+vertical, Snell's law gives `sin(wet) = 0.75 sin(θ)`. A point one metre down
+appears `tan(wet) / tan(θ)` metres down. Solve this per vertex in perspective
+and once per view in orthographic projection. Use reasonably small triangles
+on the bottom, especially near the camera. A wave normal shifts the sample
+by the remaining difference between the two rays. Position and thickness
+are approximate near steep faces and at the edge of the screen.
+
+The submerged view holds colour and depth for meshes at half display width
+and height on High and full display resolution on Ultra. Use explicit
+geometry for the bottom, since the web pass skips the procedural floor.
+A 256² tile collects sunlight refracted by a moving wave field. Each
+triangle contributes in inverse proportion to its projected area and
+folds accumulate additively. The first water material on this plane sets
+the caustic strength from zero to one. Only direct sun receives this
+pattern. Its focal depth is one metre, fading toward both the surface and
+deep water. The waves are procedural, independent of the normal texture.
+
+Low and Medium retain the lit surface, foam and scrolling normals. Turning
+off `environment.reflections` also removes refraction. Native stills with a
+ray tree trace the transmitted ray to the first solid hit, including the
+floor, without the animated caustics. Quick native renders keep the
+surface material. For background on the optics see [GPU Gems on underwater
+caustics](https://developer.nvidia.com/gpugems/gpugems/part-i-natural-effects/chapter-2-rendering-water-caustics)
+and [WebGL Water](https://madebyevan.com/webgl-water/).

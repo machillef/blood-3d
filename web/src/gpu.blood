@@ -35,6 +35,8 @@ priv const CASTERS: i32 = 24
 priv const LOCAL: i32 = 25
 priv const FACES: i32 = 26
 priv const CUBES: i32 = 27
+priv const BOTTOM: i32 = 28
+priv const LATTICE: i32 = 29
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -45,6 +47,8 @@ pub struct Progs {
     prism: u32 = 0
     sheet: [u32; 4] = [0; 4]
     pub reflected: u32 = 0
+    bottom: u32 = 0
+    lattice: u32 = 0
     pub planar: u32 = 0
     pub clouds: u32 = 0
     pub haze: u32 = 0
@@ -395,13 +399,23 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
             if p.draws[n*9+8] != 0 && y < g[49] { plane = .Some(y); break }
         }
     }
+    let bottom = false
     if plane is .Some(y) {
         if progs.planar == 0 {
             let source = lighting()
             progs.planar = Gl.program("planar", PART_VS, PART_FS.replace("#include_light", "#define PLANAR\n$source"))
         }
         mirror(mut progs, p, v, y)
+        for n in seen {
+            let at = n*b3d.PART_WORDS
+            if p.parts[at+55] > 0.0 && p.parts[at+43] == y {
+                bottom = true
+                seabed(mut progs,p,v,y,p.parts[at+55]-1.0,tick)
+                break
+            }
+        }
     } else { Gl.release(MIRROR) }
+    if !bottom { Gl.release(BOTTOM); Gl.release(LATTICE) }
 
     // 2. HDR Scene Pass
     target(SCENE, w, h)
@@ -450,6 +464,8 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         materials(progs.planar, g, v, tiles)
         Gl.uniform_int("u_mirror", 9)
         Gl.bind_fbo_tex(9, MIRROR)
+        Gl.uniform_int("u_bottom",12)
+        Gl.bind_fbo_tex(12,BOTTOM)
     }
     // Compile opposite-hemisphere lighting on demand. A forest of
     // cutouts should pay only for the lighting of the selected tier.
@@ -503,6 +519,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         let next = if p.parts[po+22] < 0.0 { progs.prism } else if water { progs.planar }
             else if p.parts[po+51] > 0.0 { sheet } else if finish != solid && polished(p,po) { finish } else { solid }
         if next != active { Gl.use_program(next); active = next }
+        if water { u4("u_water",p.parts,po+52) }
         if !fast || next != solid { u4("u_thin", p.parts, po+48) }
         let end = first+1
         while end < seen.len() && end-first < INSTANCES && same_surface(p,n,seen[end]) { end += 1 }
@@ -693,7 +710,7 @@ priv fn mirror(mut progs: Progs, p: b3d.Packed, v: View, height: f32) needs { Gl
     target(MIRROR, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
     Gl.clear_color(0.0, 0.0, 0.0, 0.0)
     Gl.clear(COLOR_BIT | DEPTH_BIT)
-    reflected_view(mut progs,p.globals)
+    reflected_view(mut progs,p.globals,false)
     weather(v)
     let g = p.globals
     let flip = g[0..16].to_vec()
@@ -703,7 +720,7 @@ priv fn mirror(mut progs: Progs, p: b3d.Packed, v: View, height: f32) needs { Gl
     }
     Gl.uniform_mat4("u_view_proj", flip)
     Gl.uniform_vec4("u_eye", g[48].to_f64(), (2.0*height-g[49]).to_f64(), g[50].to_f64(), height.to_f64())
-    reflected_parts(p,flip,true)
+    reflected_parts(p,flip,true,.None)
 }
 
 /// Camera basis matches cube_face in the shaders. Extend the field
@@ -738,7 +755,7 @@ priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
     target(FACES,96*6,96)
     Gl.clear_color(0.0,0.0,0.0,0.0)
     Gl.clear(COLOR_BIT | DEPTH_BIT)
-    reflected_view(mut progs,p.globals)
+    reflected_view(mut progs,p.globals,false)
     Gl.uniform_int("u_clouds",10)
     Gl.uniform_vec4("u_weather",0.0,0.0,0.0,1.0)
     Gl.uniform_vec4("u_eye",eye.x.to_f64(),eye.y.to_f64(),eye.z.to_f64(),-1.0e8)
@@ -746,7 +763,7 @@ priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
         let frame = cube_camera(eye,i,0.01,1.0)
         Gl.viewport(i.to_i32()*96,0,96,96)
         Gl.uniform_mat4("u_view_proj",frame)
-        reflected_parts(p,frame,false)
+        reflected_parts(p,frame,false,.None)
     }
     target(LOCAL,96*6,96*2)
     Gl.disable(DEPTH_TEST)
@@ -759,12 +776,55 @@ priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
     Gl.release(FACES)
 }
 
-priv fn reflected_view(mut progs: Progs, g: [f32]) needs { Gl } {
-    if progs.reflected == 0 {
-        progs.reflected = Gl.program("reflection", PART_VS, REFLECT_FS.replace("#include_filter", SKY_FILTER).replace("#include_transmission", TRANSMISSION))
+/// Clip everything above the surface. Project what remains to its
+/// apparent depth, including parts which straddle the waterline.
+priv fn seabed(mut progs: Progs, p: b3d.Packed, v: View, y: f32, focus: f32, tick: u64) needs { Gl } {
+    let g = p.globals
+    let caustics = focus * ((g[53]-0.22)*3.0).max(0.0).min(1.0)
+    if caustics > 0.0 && g[56]+g[57]+g[58] > 0.0 {
+        if progs.lattice == 0 { progs.lattice = Gl.program("caustics",LATTICE_VS,LATTICE_FS) }
+        target(LATTICE,256,256)
+        Gl.clear_color(0.0,0.0,0.0,0.0)
+        Gl.clear(COLOR_BIT)
+        Gl.disable(CULL_FACE)
+        Gl.disable(DEPTH_TEST)
+        Gl.enable(BLEND)
+        Gl.blend_func(ONE,ONE)
+        Gl.use_program(progs.lattice)
+        let turn = (tick % 1440).to_f64()*(6.283185307179586/1440.0)
+        Gl.uniform_vec4("u_ray",g[52].to_f64(),g[53].to_f64(),g[54].to_f64(),turn)
+        Gl.draw_arrays(TRIANGLES,0,74*74*6)
+        Gl.disable(BLEND)
+        Gl.enable(DEPTH_TEST)
+    } else { Gl.release(LATTICE); caustics = 0.0 }
+    let div = if v.quality >= 3 { 1i32 } else { 2i32 }
+    target(BOTTOM,(v.out_w+div-1)/div,(v.out_h+div-1)/div)
+    Gl.clear_color(0.0,0.0,0.0,1.0)
+    Gl.clear(COLOR_BIT | DEPTH_BIT)
+    reflected_view(mut progs,g,true)
+    weather(v)
+    let cosine = g[101].abs()
+    let flat = if g[99] < 0.0 { 0.75*cosine / (0.4375+0.5625*cosine*cosine).sqrt() } else { -1.0f32 }
+    Gl.uniform_vec4("u_dive",flat.to_f64(),caustics.to_f64(),0.0,0.0)
+    Gl.uniform_int("u_lattice",11)
+    Gl.bind_fbo_tex(11,LATTICE)
+    Gl.uniform_mat4("u_view_proj",g[0..16])
+    Gl.uniform_vec4("u_eye",g[48].to_f64(),g[49].to_f64(),g[50].to_f64(),y.to_f64())
+    reflected_parts(p,g[0..16],false,.Some(y))
+}
+
+priv fn reflected_view(mut progs: Progs, g: [f32], below: bool) needs { Gl } {
+    let handle = if below { progs.bottom } else { progs.reflected }
+    if handle == 0 {
+        let fragment = REFLECT_FS.replace("#include_filter", SKY_FILTER).replace("#include_transmission", TRANSMISSION)
+        if below {
+            let version = "#version 300 es"
+            let header = "$version\n#define SUBMERGED"
+            progs.bottom = Gl.program("seabed",PART_VS.replace(version,header),fragment.replace(version,header))
+        } else { progs.reflected = Gl.program("reflection",PART_VS,fragment) }
     }
     Gl.bind_fbo_tex(5, SHADOW)
-    Gl.use_program(progs.reflected)
+    Gl.use_program(if below { progs.bottom } else { progs.reflected })
     Gl.uniform_mat4("u_sun_vp", g[16..32])
     u4("u_sun_dir", g, 52)
     u4("u_sun_color", g, 56)
@@ -778,9 +838,13 @@ priv fn reflected_view(mut progs: Progs, g: [f32]) needs { Gl } {
     Gl.uniform_int("u_joints", 6)
 }
 
-priv fn reflected_parts(p: b3d.Packed, matrix: [f32], flipped: bool) needs { Gl } {
+priv fn reflected_parts(p: b3d.Packed, matrix: [f32], flipped: bool, below: Option<f32>) needs { Gl } {
     Gl.uniform_int("u_flipped",if flipped { 1 } else { 0 })
-    for n in b3d.visible(p.bounds,matrix) {
+    // Submerged points can project into view from outside the frustum.
+    let seen = if below is .Some(y) {
+        [n for n in 0..p.bounds.len() if p.bounds[n].min.y <= y]
+    } else { b3d.visible(p.bounds,matrix) }
+    for n in seen {
         let po = n*b3d.PART_WORDS
         if p.draws[n*9+8] != 0 || p.parts[po+23].abs() >= 2.5 { continue }
         skip_backs(p,n,flipped)
@@ -801,7 +865,7 @@ priv fn shapes(progs: Progs, p: b3d.Packed, seen: [u64], sun: bool) needs { Gl }
     for n in seen {
         let po = n * b3d.PART_WORDS
         let kind = p.parts[po+23]
-        if kind.abs() >= 2.5 { continue }
+        if kind.abs() >= 2.5 || sun && p.parts[po+55] > 0.0 { continue }
         // Emission can be baked light on opaque stone. Only coverage
         // determines which texels occlude the sun.
         if p.parts[po+21] > 0.0 { masked.push(n); continue }

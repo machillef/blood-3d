@@ -17,6 +17,10 @@ layout(location=6) in vec4 a_tangent;
 layout(location=7) in vec2 a_shade_uv;
 
 uniform mat4 u_view_proj;
+#ifdef SUBMERGED
+uniform vec4 u_eye;
+uniform vec4 u_dive;
+#endif
 // The first six rows of each packed part. Eight instances per draw.
 uniform vec4 u_pose[48];
 uniform vec4 u_scroll;
@@ -64,6 +68,24 @@ void main() {
     v_color = a_color * a_color;
     v_paint = u_pose[i0+3];
 
+#ifdef SUBMERGED
+    // Flat water shortens a vertical distance by tan(wet)/tan(air).
+    // Solve Snell's law for the apparent point, since a narrow pier
+    // may not even cover the unrefracted camera ray.
+    float d = u_eye.w - at.y;
+    float k = u_dive.x;
+    if (k < 0.0) {
+        vec2 span = at.xz-u_eye.xz;
+        float h = u_eye.y-u_eye.w;
+        float q = (1.0-0.75*0.75)*dot(span,span);
+        k = 0.75;
+        for (int i=0;i<4;i++) {
+            float z = max(h+max(0.0,d)*k,0.0001);
+            k = 0.75*z*inversesqrt(z*z+q);
+        }
+    }
+    at.y = u_eye.w-d*k;
+#endif
     vec4 clip = u_view_proj * vec4(at, 1.0);
     clip.z = clip.z * 2.0 - clip.w;
     gl_Position = clip;

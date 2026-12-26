@@ -40,7 +40,7 @@ struct Globals {
 @group(1) @binding(5) var shade_map: texture_2d<f32>;
 // Of `parts` for each draw: its place, colour, glow and roughness, (metallic, cutoff, skin, kind),
 // (relief, occlusion, swatches of colour and glow), the way back into the part, then the UV shift, atlas flags, tree and rim light.
-const ROWS = 13u;
+const ROWS = 14u;
 
 struct Vertex {
   @location(0) at: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
@@ -165,7 +165,8 @@ fn share(alpha: f32, part: u32, clip: vec4f) -> f32 {
   return max(alpha * rays, 1.) / max(got, 1.);
 }
 @fragment fn shadow_fs(p: Point) {
-  if (dropped(base(p).a, p.part, p.clip, g.eye.w * .41421356)) { discard; }
+  let alpha = base(p).a;
+  if (parts[p.part * ROWS + 13u].a > 0. || dropped(alpha, p.part, p.clip, g.eye.w * .41421356)) { discard; }
 }
 // A glowing casing lets a lamp inside it shine through. An independent
 // lighting atlas on UV1 can illuminate opaque walls and must not cut holes.
@@ -173,7 +174,7 @@ fn share(alpha: f32, part: u32, clip: vec4f) -> f32 {
   let o = p.part * ROWS;
   let glow = parts[o + 4u].rgb * surface_texel(glow_map, p.uv).rgb;
   let casing = parts[o + 10u].z < 2. && max(glow.r, max(glow.g, glow.b)) > .05;
-  if (dropped(base(p).a, p.part, p.clip, g.eye.w * .41421356) || casing) { discard; }
+  if (dropped(base(p).a, p.part, p.clip, g.eye.w * .41421356) || casing || parts[o + 13u].a > 0.) { discard; }
 }
 
 fn sky(dir: vec3f) -> vec3f { return mix(g.horizon.rgb, g.zenith.rgb, smoothstep(0., .7, dir.y)); }
@@ -440,6 +441,34 @@ fn floor_light(v: vec3f, at: vec3f, mirror: vec4f) -> vec3f {
   let c = light(v, at, vec3f(0, 1, 0), vec3f(0, 1, 0), g.floor.rgb, 0., max(g.floor.w, .04), 1., mirror, vec4f(0));
   return mix(misty(marked(c, at, 1.), at), g.horizon.rgb, smoothstep(1.6, 12., distance(at.xz, g.center.xz) / g.center.w));
 }
+// Shade the first solid hit of a reflected or transmitted ray once,
+// without launching a second ray or applying air fog under the surface.
+fn hit_light(hit: Hit, place: vec3f, r: vec3f) -> vec3f {
+  let o = hit.part * ROWS;
+  let side = vec3f(1. - hit.side.x - hit.side.y, hit.side);
+  let k = unpack4x8snorm(fetch(hit.row).w).xyz * side.x + unpack4x8snorm(fetch(hit.row + 1u).w).xyz * side.y + unpack4x8snorm(fetch(hit.row + 2u).w).xyz * side.z;
+  var face = unit(parts[o + 7u].xyz * k.x + parts[o + 8u].xyz * k.y + parts[o + 9u].xyz * k.z, -r);
+  if (dot(face, r) > 0.) { face = -face; }
+  return light(-r, place, face, face, hit_paint(hit, false).rgb, parts[o + 5u].x, max(parts[o + 4u].w, .3), 1., vec4f(0), parts[o + 12u]) + hit_paint(hit, true).rgb;
+}
+
+// A horizontal boundary has one entry into the medium. A miss
+// means deep water, so there is no bottom colour to transmit.
+fn under(at: vec3f, v: vec3f, n: vec3f, flat: vec3f, clip: vec4f) -> vec4f {
+  let r = refract(-v,select(flat,n,dot(n,v)>0.),.75);
+  if (r.y >= -.001) { return vec4f(0.); }
+  let start = at - flat*g.center.w*2e-4;
+  let down = (g.horizon.w - start.y) / r.y;
+  let floored = g.floor.w >= 0. && down > 0.;
+  let hit = meet(start,r,select(1e29,down,floored),clip);
+  let place = start + r * hit.far;
+  if (hit.part == NOTHING) {
+    if (floored) { return vec4f(floor_light(-r,place,vec4f(0)),down); }
+    return vec4f(0.);
+  }
+  return vec4f(hit_light(hit,place,r),distance(at,place));
+}
+
 // How much a surface mirrors the scene instead of only the sky.
 fn mirroring(rough: f32) -> f32 { return 1. - smoothstep(.35, .5, rough); }
 // What a smooth surface shows of the scene, and how much of its reflection that is. A rough one looks a little elsewhere in each pass.
@@ -472,12 +501,7 @@ fn mirrored(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, rough: f32, seen: f32, c
     if (floored) { return vec4f(floor_light(-r, place, vec4f(0)) * weight, some); }
     return vec4f(around(r, rough) * weight, some);
   }
-  let o = hit.part * ROWS;
-  let side = vec3f(1. - hit.side.x - hit.side.y, hit.side);
-  let k = unpack4x8snorm(fetch(hit.row).w).xyz * side.x + unpack4x8snorm(fetch(hit.row + 1u).w).xyz * side.y + unpack4x8snorm(fetch(hit.row + 2u).w).xyz * side.z;
-  var face = unit(parts[o + 7u].xyz * k.x + parts[o + 8u].xyz * k.y + parts[o + 9u].xyz * k.z, -r);
-  if (dot(face, r) > 0.) { face = -face; }
-  let c = light(-r, place, face, face, hit_paint(hit, false).rgb, parts[o + 5u].x, max(parts[o + 4u].w, .3), 1., vec4f(0), parts[o + 12u]) + hit_paint(hit, true).rgb;
+  let c = hit_light(hit,place,r);
   // A single pixel must not outshine the average of all passes.
   return vec4f(min(misty(c, place), vec3f(8)) * weight, some);
 }
@@ -587,6 +611,22 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   let edge = 1. - clamp(dot(v, flat), 0., 1.);
   var color = c.rgb;
   var metal = extra.x * grit.b;
+  let water = parts[o+13u];
+  if (water.a > 0. && flat.y > 0.) {
+    metal = 0.;
+    // The same subset of passes carries all reflected and transmitted
+    // energy. The interface highlight is present on every pass.
+    if (smooth_one) {
+      let below = under(p.at,v,n,flat,p.clip);
+      if (below.a > 0.) {
+        let transmitted = exp2(log2(max(vec3f(1e-6),water.rgb))*below.a);
+        let entering = .96*(1.-pow(saturate(1.-dot(n,v)),5.));
+        color *= 1.-transmitted;
+        shining += transmitted*entering*below.rgb*g.ray_x.w;
+      }
+      color *= g.ray_x.w;
+    } else if (g.ray_x.w < 0.) { color = vec3f(0.); }
+  }
   if (extra.z < 0.) {
     let row = u32(-extra.z);
     let face = unit(facet_normal,flat);

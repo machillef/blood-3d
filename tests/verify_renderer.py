@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_program import ROOT, atlas_pair, board, inclined_glass, pixels, reflector
+from test_program import ROOT, atlas_pair, board, channel, check_channel, inclined_glass, pixels, reflector
 
 
 class Renderer(unittest.TestCase):
@@ -38,6 +38,25 @@ class Renderer(unittest.TestCase):
                         "--quality", quality, "--views", view, "--size", size, "--clip", clip],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
+
+    def test_water_bends_rays_and_filters_by_travel_distance(self):
+        strips, scene = channel()
+        self.nodes.extend(strips)
+        rows = self.picture("800x480", "0,0,800,480", **scene)
+        check_channel(self, [row[2::4] for row in rows[2::4]])
+
+    def test_sunlight_collects_in_the_shallows(self):
+        self.nodes.extend([
+            dict(id="water", shape=dict(kind="plane", size=[5, 3]),
+                 material=dict(color="#000000", water=dict(filter="#ffffff", caustics=1))),
+            dict(id="sand", position=[0, -.7, 0], shape=dict(kind="plane", size=[5, 3]),
+                 material=dict(color="#888888")),
+        ])
+        rows = self.picture("800x480", "200,129,400,198", camera=dict(eye=[0, 6, 0], target=[0, 0, 0], ortho=1.5),
+                            sun=dict(elevation=63, azimuth=140, color="#ffffff", intensity=2.85))
+        bright = [p[0] for row in rows for p in row]
+        self.assertGreater(statistics.pstdev(bright), 16)
+        self.assertTrue(85 < statistics.mean(bright) < 120)
 
     def test_repeated_meshes_keep_their_paint_and_winding_across_draws(self):
         # Cross the instance limit twice and reverse just one of the boxes.

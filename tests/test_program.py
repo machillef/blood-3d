@@ -6,6 +6,7 @@ B3D names another binary. Tests that need a graphics card, Xvfb or Blender say s
 """
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -153,6 +154,28 @@ BALL = {"do": "add", "id": "ball", "shape": {"kind": "sphere", "radius": 0.5}, "
 LOOK = {"do": "camera", "eye": [0, 0.5, 4], "target": [0, 0.5, 0], "fov": 30}
 
 
+def channel():
+    # Looking down at 45 degrees. At each depth the image moves down
+    # by cos(45) * tan(refracted angle) * depth rather than sin(45) * depth.
+    pool = dict(id="pool", shape=dict(kind="plane", size=[6, 6]),
+                material=dict(color="#000000", roughness=.09, water=dict(filter="#80cbff", caustics=0)))
+    beds = [dict(id=f"strip{i}", shape=dict(kind="plane", size=[1.3, .22]), position=[(i-1)*1.5, -d, 0],
+                 material=dict(glow="#c6c6c6")) for i, d in enumerate((.5, 1, 2))]
+    return [pool, *beds], dict(camera=dict(eye=[0, 5, 5], target=[0, 0, 0], ortho=1.5), sun=dict(intensity=0))
+
+
+def check_channel(test, rows):
+    for x, depth, red in [(40, .5, 116), (100, 1, 64), (160, 2, 6)]:
+        ys = [j for j, row in enumerate(rows) if row[x][2] > 95]
+        test.assertTrue(ys)
+        y = (ys[0] + ys[-1]) / 2
+        test.assertAlmostEqual(y, 59.5 + 40 * .75 * depth / math.sqrt(4 - 2 * .75**2), delta=1.5)
+        # Transmission acts on linear light along the entire refracted ray.
+        rgb = max((rows[j][x] for j in ys), key=lambda c: c[0])
+        test.assertAlmostEqual(rgb[0], red, delta=5)
+        test.assertAlmostEqual(rgb[2], 186, delta=6)
+
+
 def inclined_glass():
     # An orthographic ray shifts 0.44 m sideways through the tilted plate.
     # Its exit sees a small lamp outside the entry pixel's tile.
@@ -174,6 +197,13 @@ def reflector():
 
 
 class Pictures(Program):
+    def test_water_bends_rays_and_filters_by_travel_distance(self):
+        strips, scene = channel()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=strips, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        for passes in [1, 8]:
+            check_channel(self, pixels(self.draw(width=200, height=120, passes=passes)))
+
     def test_a_prism_refracts_the_backlight(self):
         plate, scene = inclined_glass()
         self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[plate], floor=dict(show=False),
@@ -708,6 +738,8 @@ class Doors(Program):
             ("open", {"new": True, "name": "two doors"}),
             ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2,
                      "reflection_box": {"center": [0, 1, 0], "size": [8, 3, 6]}}),
+            ("add", {"id": "spring", "shape": {"kind": "plane", "size": [2, 3]}, "position": [6, 0, 1],
+                     "material": {"water": {"filter": "#4795ad", "caustics": 0.38}, "mirror_y": 0.0}}),
             ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "material": {"prism": {"ior": 1.5, "filter": "#cdeeff"}}, "motion": [{"kind": "spin", "amount": 90}]}),
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]},
                                   {"do": "update", "id": "rock", "material": {"color": "#667788"}},

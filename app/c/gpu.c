@@ -171,7 +171,7 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
     WGPUTextureUsage drawn = WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding;
     for (int i = 0; i < 2; i++) maps[i] = view_of(texture(SHADOW, SHADOW, DEPTH, 1, 1, drawn));
     globals = buffer(GLOBALS, WGPUBufferUsage_Uniform);
-    grow(&parts, &parts_size, 208);
+    grow(&parts, &parts_size, 224);
     grow(&moving, &moving_size, 32);
     grow(&joints, &joints_size, 48);
     if (!b3d_texture(0, 0, 1, 1, 1, (uint8_t[]){255, 255, 255, 255}, 4)) { b3d_close(); return 0; }
