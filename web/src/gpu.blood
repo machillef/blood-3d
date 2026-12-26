@@ -146,8 +146,8 @@ priv fn light(g: [f32], v: View) needs { Gl } {
     u4("u_horizon", g, 72)
     u4("u_ground", g, 76)
     u4("u_fog", g, 88)
-    Gl.uniform_vec4v("u_lamps", g[104..168])
-    Gl.uniform_vec4v("u_marks", g[172..188])
+    Gl.uniform_vec4v("u_lamps", g[104..b3d.GRADE])
+    Gl.uniform_vec4v("u_marks", g[b3d.GRADE+4..b3d.GRADE+20])
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_int("u_contact", 7)
     Gl.uniform_int("u_footprint", v.footprint)
@@ -211,7 +211,7 @@ priv fn scatter(mut progs: Progs, v: View, g: [f32]) needs { Gl } {
     Gl.uniform_int("u_depth", 0)
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_mat4("u_sun_vp", g[16..32])
-    Gl.uniform_vec4v("u_lamps", g[104..168])
+    Gl.uniform_vec4v("u_lamps", g[104..b3d.GRADE])
     Gl.uniform_vec4("u_volume", v.haze.to_f64(), v.height.to_f64(), if v.quality == 3 { 16.0 } else { 8.0 }, 0.0)
     weather(v)
     lens(g)
@@ -449,7 +449,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
             let size = 2i32 << i
             target(BLOOM + i, std.num.max(out_w / size, 1), std.num.max(out_h / size, 1))
             Gl.bind_fbo_tex(0, if i == 0 { SCENE } else { BLOOM + i - 1 })
-            Gl.uniform_vec4("u_params", if i == 0 { g[79].to_f64() / v.store } else { 0.0 }, g[171].to_f64(), if i == 0 { zoom.to_f64() } else { 1.0 },
+            Gl.uniform_vec4("u_params", if i == 0 { g[79].to_f64() / v.store } else { 0.0 }, g[b3d.GRADE+3].to_f64(), if i == 0 { zoom.to_f64() } else { 1.0 },
                 if i == 0 { bright_store } else { 1.0 })
             Gl.draw_arrays(TRIANGLES, 0, 3)
         }
@@ -470,13 +470,13 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
 
     // Bake on first use or a grade change. Exposure and white balance
     // act on linear light before the cube so weather can animate both.
-    if g[91] > 0.5 && (!Gl.allocated(LOOK) || progs.contrast != g[168] || progs.saturation != g[169]) {
+    if g[91] > 0.5 && (!Gl.allocated(LOOK) || progs.contrast != g[b3d.GRADE] || progs.saturation != g[b3d.GRADE+1]) {
         Gl.use_program(progs.grade)
         target(LOOK, 512, 512)
-        u4("u_grade", g, 168)
+        u4("u_grade", g, b3d.GRADE)
         Gl.draw_arrays(TRIANGLES, 0, 3)
-        progs.contrast = g[168]
-        progs.saturation = g[169]
+        progs.contrast = g[b3d.GRADE]
+        progs.saturation = g[b3d.GRADE+1]
     }
 
     // Only the edge filter needs a display-space intermediate. Diagnostics show raw values.
@@ -492,7 +492,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     Gl.uniform_int("u_bloom", 1)
     Gl.bind_fbo_tex(2, LOOK)
     Gl.uniform_int("u_look", 2)
-    u4("u_grade", g, 168)
+    u4("u_grade", g, b3d.GRADE)
     Gl.uniform_vec4("u_params", g[79].to_f64() / v.store, bloom / (spread * bright_store), g[91].to_f64(), view.to_f64())
     Gl.draw_arrays(TRIANGLES, 0, 3)
     if aa {

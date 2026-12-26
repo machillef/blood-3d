@@ -431,6 +431,10 @@ class Pictures(Program):
         cli("edit", self.scene, "--changes", "-", input=json.dumps([post]))
         self.assertLess(spot(), 4)
         self.assertLess(spot(passes=1), 4, "a quick look has the shadow too")
+        cli("light", self.scene, "--id", "lamp", "--shadows", "false")
+        self.assertGreater(spot(), lit - 4, "a local fill needs no shadow cube")
+        cli("light", self.scene, "--id", "lamp", "--shadows", "true")
+        self.assertLess(spot(), 4)
         cli("update", self.scene, "--id", "post", "--material", '{"glow":"#ffffff"}')
         self.assertGreater(spot(), lit - 4, "what glows blocks no lamp")
         cli("update", self.scene, "--id", "post", "--material", "null", "--position", "0,0,2")
@@ -527,8 +531,10 @@ class Doors(Program):
             ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "motion": [{"kind": "spin", "amount": 90}]}),
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]}, {"do": "update", "id": "rock", "material": {"color": "#667788"}}, BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]}]}),
             ("camera", {"fit": "scene", "azimuth": 40}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
+            ("light", {"id": "firefly", "parent": "top", "position": [1, 1, 1], "range": 3, "shadows": False}),
             ("environment", {"fog": [8, 40], "look": "filmic", "bloom": 2, "floor": {"roughness": 0.2},
-                             "bloom_threshold": 1.2, "contrast": 1.1, "warmth": -0.3, "saturation": 0.9, "probe": 1, "contact": 0.5}),
+                             "bloom_threshold": 1.2, "contrast": 1.1, "warmth": -0.3, "saturation": 0.9, "probe": 1, "contact": 0.5,
+                             "haze": 0.01, "haze_height": 2.6, "clouds": 0.4}),
             ("step", {"ticks": 45}), ("validate", {}), ("inspect", {}), ("remove", {"id": "ball"}),
             ("render", {"width": 200, "height": 120, "passes": 8}), ("turnaround", {"width": 80, "height": 60, "passes": 4}), ("add", {"id": "top"}),
         ]
@@ -541,8 +547,9 @@ class Doors(Program):
             if door == "mcp":
                 results = mcp(calls)
                 answers = [json.loads(r["content"][0]["text"]) for r in results]
-                self.assertEqual([c["type"] for c in results[11]["content"]], ["text", "image"])
-                self.assertTrue(results[13]["isError"])
+                render = next(r for (op, _), r in zip(steps, results) if op == "render")
+                self.assertEqual([c["type"] for c in render["content"]], ["text", "image"])
+                self.assertTrue(results[-1]["isError"])
             else:
                 answers = []
                 for name, args in calls:

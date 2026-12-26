@@ -201,7 +201,7 @@ test "the card forgets the textures of the scene before" {
 /// Enough numbers for `casts`, which only compares them.
 fn sides(s: Scene, posed: Posed, all: [math.Aabb], i: u32) -> Vec<u32> {
     let lit = [0u64 for _ in s.lamps]
-    casts(s, posed, all, i, Vec.filled(all.len() * PART_WORDS, 0.0f32), Vec.filled(all.len() * 9, 0u32), mut lit)
+    casts(s, posed, [k for k in 0..s.lamps.len() if s.lamps[k].shadows], all, i, Vec.filled(all.len() * PART_WORDS, 0.0f32), Vec.filled(all.len() * 9, 0u32), mut lit)
 }
 test "each side of a lamp's shadow cube draws only what it can see" {
     provide { std.sys.MemFs } {
@@ -218,14 +218,14 @@ test "each side of a lamp's shadow cube draws only what it can see" {
         let parts: Vec<f32> = Vec.filled(all.len() * PART_WORDS, 0.0f32)
         let draws: Vec<u32> = Vec.filled(all.len() * 9, 0u32)
         let lit = [0u64 for _ in s.lamps]
-        assert casts(s, posed, all, 0, parts, draws, mut lit).len() > 0 && casts(s, posed, all, 0, parts, draws, mut lit).len() == 0
+        assert casts(s, posed, [0,1], all, 0, parts, draws, mut lit).len() > 0 && casts(s, posed, [0,1], all, 0, parts, draws, mut lit).len() == 0
         parts[3] = 0.5
-        assert casts(s, posed, all, 0, parts, draws, mut lit)[0] == 0 && casts(s, posed, all, 0, parts, draws, mut lit).len() == 0
+        assert casts(s, posed, [0,1], all, 0, parts, draws, mut lit)[0] == 0 && casts(s, posed, [0,1], all, 0, parts, draws, mut lit).len() == 0
         // A lamp stays where its shadows were drawn from until its next turn, and never leaves its bulb.
         for i in 0u32..20 {
-            let at = bulb(s, posed, 1, i)
-            assert at.distance(math.Vec3.new(50.0, 0.0, 0.0)) <= 0.0501 && bulb(s, posed, 0, i) == math.Vec3.ZERO
-            if i % 2 == 1 { assert at == bulb(s, posed, 1, i + 1) && at != bulb(s, posed, 1, i + 2) }
+            let at = bulb(s, posed, [0,1], 1, i)
+            assert at.distance(math.Vec3.new(50.0, 0.0, 0.0)) <= 0.0501 && bulb(s, posed, [0,1], 0, i) == math.Vec3.ZERO
+            if i % 2 == 1 { assert at == bulb(s, posed, [0,1], 1, i + 1) && at != bulb(s, posed, [0,1], 1, i + 2) }
         }
     }
 }
@@ -289,9 +289,36 @@ test "live lighting skips dark lamps while native shadow indices remain stable" 
         let shot = Shot { w: 64, h: 64, camera: s.camera, passes: 1 }
         let p = pack_live(s, lib, posed, mut sent, shot)?
         assert p.lamps == 1 && p.globals[104] == 3.0
-        let native = globals(s, posed, boxes(posed, lib)[0], shot, 0, 1.0, true)
+        let native = globals(s, posed, boxes(posed, lib)[0], shot, 0, 1.0, [0,1])
         assert native[71] == 2.0 && native[104] == 0.0 && native[112] == 3.0
         s.lamps[0].intensity = 9.0
         assert pack_live(s, lib, posed, mut sent, shot)?.lamps == 2
+    }
+}
+
+test "unshadowed lamps use no cube and never shift the cubes of their neighbours" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r#"{"id":"rock","shape":{"kind":"box"},"position":[1,0,0]}"#)?
+        s.lamps = [Lamp { id: "spark", parent: "rock", shadows: false, size: 0.5 }, Lamp { id: "lamp", position: math.Vec3.new(3.0,1.0,2.0), size: 0.0 }]
+        let lib = Library.new()
+        let posed = pose(s, lib, lib.cast(s, ""))
+        let all = boxes(posed, lib)
+        let shot = Shot { w: 64, h: 64, camera: s.camera, passes: 1 }
+        let native = globals(s, posed, all[0], shot, 0, 1.0, [1])
+        assert native.len() == GRADE + 20 && native[71] == 2.0
+        assert native[104] == 3.0 && native[111] < 0.0 && native[112] == 1.0 && native[119] == 0.0625
+        let sent = Sent.new()
+        let live = pack_live(s, lib, posed, mut sent, shot)?
+        assert live.lamps == 2 && live.globals[104] == 1.0 && live.globals[112] == 3.0
+        assert sides(s, posed, all, 1)[0] == 0
+        s.lamps[1].shadows = false
+        assert sides(s, posed, all, 0).len() == 0
+        s.lamps = [Lamp { id: "lamp-$k", shadows: k < 8 } for k in 0..MAX_LIGHTS]
+        let back = read_scene(scene_json(s))?
+        assert back.lamps.len() == 24 && back.lamps[7].shadows && !back.lamps[8].shadows
+        s.lamps[16].shadows = true
+        assert refused(scene_json(s).encode()).contains("at most 8")
+        s.lamps.push(Lamp { id: "overflow", shadows: false })
+        assert refused(scene_json(s).encode()).contains("at most 24")
     }
 }

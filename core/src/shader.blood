@@ -18,7 +18,7 @@ struct Globals {
   fog: vec4f,        // start, end, number of passes, 1 for the filmic look
   ray_x: vec4f,      // w: in a pass with rays how many passes it stands for, in the others the same below zero
   ray_y: vec4f, ray_z: vec4f,
-  lamps: array<vec4f, 16>,  // position and range, colour
+  lamps: array<vec4f, 48>,  // position and range, colour and squared radius (-1 for a shadow cube)
   grade: vec4f,      // contrast, saturation, warmth, bloom threshold
   marks: array<vec4f, 4>,
 }
@@ -268,7 +268,10 @@ fn light(v: vec3f, at: vec3f, n: vec3f, flat: vec3f, albedo: vec3f, metal: f32, 
     let fade = pow(saturate(1. - pow(d2 / (lamp.w * lamp.w), 2.)), 2.);
     let front = max(dot(n, l), 0.);
     if (front * fade <= 0. || dot(flat, l) <= 0.) { continue; }
-    sum += lamp_at(i, lamp, at, flat) * g.lamps[i * 2u + 1u].rgb * fade / max(d2, .01) * (diffuse / 3.14159 * front + shine(n, v, l, rough, f0));
+    let bulb = g.lamps[i * 2u + 1u];
+    var visible = 1.;
+    if (bulb.w < 0.) { visible = lamp_at(i, lamp, at, flat); }
+    sum += visible * bulb.rgb * fade / max(d2, max(.01, bulb.w)) * (diffuse / 3.14159 * front + shine(n, v, l, rough, f0));
   }
   return sum;
 }

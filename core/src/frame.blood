@@ -337,7 +337,7 @@ pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Sho
     let (parts,joints,draws) = batches(s, lib, posed, sent, if s.air.reflections { .Plane } else { .Sky }, [], [])
     let whole = sent.seen.around(posed, lib)
     let live = Shot { passes: 1, quick: true, ..shot }
-    let frame = globals(s, posed, whole, live, 0, 1.0, false)
+    let frame = globals(s, posed, whole, live, 0, 1.0, [])
     Packed { w: live.w, h: live.h, lamps: frame[71].to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: frame }
 }
 
@@ -351,16 +351,17 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
     if smooth.len() > 0 { sent.weave(lib)?; if sent.roots.len() > 0 { tree = canopy(lib, posed, all, sent, mut roots) } }
     let (parts,joints,draws) = batches(s, lib, posed, sent, if tree.len() > 0 { .Rays } else { .Sky }, roots, smooth)
     let whole = around(s, posed, all, .None)
-    Gpu.begin(shot.w, shot.h, s.lamps.len().to_u32(), if tree.len() > 0 && s.floor.show && s.floor.roughness < SMOOTH { 1 } else { 0 }, parts, joints, draws, tree)?
+    let cubes = [k for k in 0..s.lamps.len() if s.lamps[k].shadows]
+    Gpu.begin(shot.w, shot.h, cubes.len().to_u32(), if tree.len() > 0 && s.floor.show && s.floor.roughness < SMOOTH { 1 } else { 0 }, parts, joints, draws, tree)?
     // After a failure nobody knows what the cubes hold, so they count as unknown until the picture is done.
     let lit = sent.lit.clone()
     sent.lit = []
-    if lit.len() < s.lamps.len() { lit = [0u64 for _ in s.lamps] }
+    if lit.len() != cubes.len() { lit = [0u64 for _ in cubes] }
     let step = ray_step(shot.passes)
     for i in 0..shot.passes {
         // The passes with rays stand in for the others too.
         let weight: f32 = if tree.len() == 0 { 1.0 } else { (if i % step == 0 { 1.0 } else { -1.0 }) * shot.passes.to_f32() / ((shot.passes + step - 1) / step).to_f32() }
-        Gpu.shade(if tree.len() > 0 && i % step == 0 { 1 } else { 0 }, globals(s, posed, whole, shot, i, weight, true), casts(s, posed, all, i, parts, draws, mut lit))?
+        Gpu.shade(if tree.len() > 0 && i % step == 0 { 1 } else { 0 }, globals(s, posed, whole, shot, i, weight, cubes), casts(s, posed, cubes, all, i, parts, draws, mut lit))?
     }
     sent.lit = lit
     Gpu.finish(if s.air.bloom > 0.0 { 1 } else { 0 }, mut pixels)?
@@ -370,10 +371,14 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
 /// The part of `offset + i * step` behind the point: an even spread at any count.
 priv fn spread(i: u32, step: f32) -> f32 { let x = 0.5 + i.to_f32() * step; x - x.floor() }
 
-/// Where lamp `k` shines from in pass `i`. The shadow cube of one lamp is drawn anew in each pass, from another point of its bulb.
-priv fn bulb(s: Scene, posed: Posed, k: u64, i: u32) -> math.Vec3 {
-    let (l, lamps) = (s.lamps[k].clone(), s.lamps.len().to_u32())
-    let at = if s.find(l.parent) is .Some(p) { posed.worlds[p].transform_point3(l.position) } else { l.position }
+priv fn centre(s: Scene, posed: Posed, l: Lamp) -> math.Vec3 {
+    if s.find(l.parent) is .Some(p) { posed.worlds[p].transform_point3(l.position) } else { l.position }
+}
+/// One shadow cube takes its turn each pass, from another point of its bulb.
+priv fn bulb(s: Scene, posed: Posed, cubes: [u64], k: u64, i: u32) -> math.Vec3 {
+    let l = s.lamps[cubes[k]]
+    let lamps = cubes.len().to_u32()
+    let at = centre(s, posed, l)
     let last = if i < k.to_u32() { 0 } else { i - (i - k.to_u32()) % lamps }
     let high = spread(last, 0.6457513) * 2.0 - 1.0
     let (a, b) = std.f32.sin_cos(spread(last, 0.3166248) * PI * 2.0)
@@ -381,16 +386,16 @@ priv fn bulb(s: Scene, posed: Posed, k: u64, i: u32) -> math.Vec3 {
     at.add(math.Vec3.new(a * flat, high, b * flat).scale(l.size * 0.5 * std.f32.pow(spread(last, 0.6055513), 0.3333333)))
 }
 /// The sides of the shadow cubes to draw in pass `i`, each with the parts in its view. A cube that would come out the same is left as it is.
-priv fn casts(s: Scene, posed: Posed, all: [math.Aabb], i: u32, parts: [f32], draws: [u32], mut lit: [u64]) -> Vec<u32> {
+priv fn casts(s: Scene, posed: Posed, cubes: [u64], all: [math.Aabb], i: u32, parts: [f32], draws: [u32], mut lit: [u64]) -> Vec<u32> {
     let out: Vec<u32> = []
-    for k in 0..s.lamps.len() {
-        if i > 0 && i.to_u64() % s.lamps.len() != k { continue }
-        let at = bulb(s, posed, k, i)
-        let near = [n for n in 0..all.len() if some(all[n]) && at.max(all[n].min).min(all[n].max).distance(at) < s.lamps[k].range]
+    for k in 0..cubes.len() {
+        if i > 0 && i.to_u64() % cubes.len() != k { continue }
+        let at = bulb(s, posed, cubes, k, i)
+        let near = [n for n in 0..all.len() if some(all[n]) && at.max(all[n].min).min(all[n].max).distance(at) < s.lamps[cubes[k]].range]
         let d = Digest {}
         d.vec(at)
         d.word(i.to_u64())
-        d.float(s.lamps[k].range)
+        d.float(s.lamps[cubes[k]].range)
         let bends = false
         for n in near {
             d.word(n)
@@ -420,8 +425,11 @@ priv fn casts(s: Scene, posed: Posed, all: [math.Aabb], i: u32, parts: [f32], dr
     out
 }
 
+/// The colour grade and ground marks follow MAX_LIGHTS pairs of vec4.
+pub const GRADE: u64 = 104 + 8 * MAX_LIGHTS
+
 /// Everything the shader reads for pass `i`, in the order of its `Globals`. `rays` is how many passes one with rays stands for, below zero in the others.
-priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, rays: f32, lamp_cubes: bool) -> Vec<f32> {
+priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, rays: f32, cubes: [u64]) -> Vec<f32> {
     let center = if some(whole) { whole.min.add(whole.max).scale(0.5) } else { math.Vec3.ZERO }
     let r = if some(whole) { (size(whole).length() * 0.51).max(0.01) } else { 1.0 }
     let many = shot.passes > 1
@@ -464,7 +472,7 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     let t = (high / 0.7).min(1.0)
     let fixed = s.sun.shadow_radius > 0.0
     let span = if fixed { s.sun.shadow_radius } else { r }
-    let out = Vec.with_capacity<f32>(188)
+    let out = Vec.with_capacity<f32>(GRADE + 20)
     put_mat(mut out, lens.mul(math.Mat4.look_to_rh(c.eye, ahead, up)))
     put_mat(mut out, light_view(sun, if fixed { s.sun.shadow_center } else { center }, span))
     put_mat(mut out, light_view(overhead, center, r))
@@ -482,16 +490,19 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     put3(mut out, right.scale(tall * wide), rays)
     put3(mut out, up.scale(tall), if c.ortho > 0.0 { -c.ortho } else { near })
     put3(mut out, ahead, far)
-    for k in 0..s.lamps.len() {
-        let l = s.lamps[k]
-        // A dark lamp still owns its native shadow cube. In a live frame
-        // no other buffer depends on its index, so skip the lighting work.
-        if !lamp_cubes && (l.intensity == 0.0 || l.color == 0) { continue }
-        put3(mut out, bulb(s, posed, k, i), l.range)
-        put3(mut out, linear(l.color).scale(l.intensity), 0.0)
+    // Cube indices must stay stable, even for lamps which are currently dark.
+    for k in 0..cubes.len() {
+        let l = s.lamps[cubes[k]]
+        put3(mut out, bulb(s, posed, cubes, k, i), l.range)
+        put3(mut out, linear(l.color).scale(l.intensity), -1.0)
+    }
+    for l in s.lamps {
+        if (cubes.len() > 0 && l.shadows) || l.intensity == 0.0 || l.color == 0 { continue }
+        put3(mut out, centre(s, posed, l), l.range)
+        put3(mut out, linear(l.color).scale(l.intensity), 0.25 * l.size * l.size)
     }
     out[71] = ((out.len() - 104) / 8).to_f32()
-    while out.len() < 168 { out.push(0.0) }
+    while out.len() < GRADE { out.push(0.0) }
     for x in [s.air.contrast, s.air.saturation, s.air.warmth, s.air.bloom_threshold] { out.push(x) }
     for mark in shot.marks {
         put3(mut out, mark.center, mark.radius)
