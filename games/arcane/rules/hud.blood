@@ -49,7 +49,14 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
             h.menu_style = "pause"
             h.menu_caption = "Arcane Courtyard"
             h.menu_title = "Paused"
-            h.menu_text = "Build on sun marks to stop the horde. Guard the crystal for ten waves.\n\nN   Call wave      Q   Aim meteor      F   Speed      C   Camera\n← →   Select site      1–4   Build      U   Upgrade      X   Sell\nRight-click or Esc to cancel a selection."
+            h.menu_text = "Guard the crystal for ten waves. Build on the sun marks."
+            h.guide = [
+                ("← →", "Select a site"), ("1–4", "Build a tower")
+                ("U", "Upgrade"), ("X", "Sell")
+                ("N", "Call a wave"), ("Q", "Aim a meteor")
+                ("F", "Game speed"), ("C", "Change view")
+                ("Esc", "Cancel or pause"), ("P", "Resume")
+            ]
             h.menu = [b3d.HudButton { key: 'p', label: "Resume" }, b3d.HudButton { key: 'r', label: "Restart" }]
         }
         .Boon => {
@@ -62,10 +69,18 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
             }
         }
         .Play => {
-            if g.aiming { h.banner = if h.meter == "" { "Aim at the road  ·  Q targets the leader" } else { "" } }
+            if g.aiming { h.banner = "Aim at the road  ·  Q targets the leader" }
             else if g.chosen is .Some(p) { g.pad_menu(mut h, p) }
-            else if g.wave == 0 && g.arrival < 0.22 {
+            else if g.wave == 0 && g.arrival < 0.22 && g.hover.is_none() {
                 h.banner = if (for w in g.towers { if w.kind > 0 { break false } } else { true }) { "Choose a sun mark to build" } else { "Call the first wave" }
+            }
+            if !g.aiming && g.chosen.is_none() && g.hover is .Some(p) {
+                let w = g.towers[p]
+                if w.kind > 0 {
+                    let cost = if w.level < 3 { g.power(w.kind, w.level+1).cost } else { 0 }
+                    let rank = if cost == 0 { "Max rank" } else if g.gold < cost { "Need ${cost-g.gold} gold" } else { "Upgrade for $cost gold" }
+                    h.hint = "${TOWERS[w.kind.to_u64()]}  ${w.level}   ·   $rank"
+                }
             }
             if !g.fighting {
                 let price = if g.wave > 0 && g.bonus() > 0 { "+${g.bonus()}" } else { "" }
