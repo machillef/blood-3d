@@ -353,8 +353,33 @@ pub const PART_WORDS: u64 = 52
 
 /// Packed live-frame draw data ready for any single-pass renderer (such as b3d_web WebGL2).
 pub struct Packed {
+    pub bounds: Vec<math.Aabb>
     pub w: u32, pub h: u32, pub lamps: u32, pub bloom: bool
     pub parts: Vec<f32>, pub joints: Vec<f32>, pub draws: Vec<u32>, pub globals: Vec<f32>
+}
+
+/// Draw indices inside or crossing the view, in scene order. Re-evaluate
+/// for each camera. A caster outside the picture can still shadow it.
+/// The packed matrix is column major with zero-to-one clip Z.
+pub fn visible(bounds: [math.Aabb], matrix: [f32]) -> Vec<u64> {
+    let rows = [math.Vec4.new(matrix[j], matrix[j+4], matrix[j+8], matrix[j+12]) for j in 0u64..4]
+    let w = rows[3]
+    let planes = [w.add(rows[0]),w.sub(rows[0]),w.add(rows[1]),w.sub(rows[1]),rows[2],w.sub(rows[2])]
+    let magnitude = rows[0].abs().max(rows[1].abs()).max(rows[2].abs()).max(w.abs())
+    let out = Vec.with_capacity<u64>(bounds.len())
+    for n in 0..bounds.len() {
+        let b = bounds[n]
+        // Allow for cancellation in the transform and at clipping planes.
+        let scale = b.min.abs().max(b.max.abs())
+        let slack = (scale.dot(magnitude.truncate()) + magnitude.w + 1.0) * 0.00002
+        let outside = for plane in planes {
+            let axis = plane.truncate()
+            let highest = b.min.mul(axis).max(b.max.mul(axis)).dot(math.Vec3.ONE)
+            if highest + plane.w < -slack { break true }
+        } else { false }
+        if !outside { out.push(n) }
+    }
+    out
 }
 
 @derive(Copy, Eq) enum Reflection { Sky, Plane, Rays }
@@ -430,10 +455,10 @@ pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Sho
     s.light_limits()?
     sent.upload(lib, posed, true)?
     let (parts,joints,draws) = batches(s, lib, posed, mut sent, if s.air.reflections { .Plane } else { .Sky }, [], [])
-    let whole = sent.seen.around(posed, lib)
+    let (whole,bounds) = sent.seen.measure(posed, lib)
     let live = Shot { passes: 1, quick: true, ..shot }
     let frame = globals(s, posed, whole, live, 0, 1.0, [])
-    Packed { w: live.w, h: live.h, lamps: frame[71].to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: frame }
+    Packed { bounds, w: live.w, h: live.h, lamps: frame[71].to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: frame }
 }
 
 /// A reflection set has static geometry. Relight it if the key light or

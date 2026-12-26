@@ -218,7 +218,11 @@ pub struct Seen {
     /// The box of each part of each mesh of each model, where the model stands.
     own: Vec<Vec<Vec<math.Aabb>>> = []
 }
-pub fn Seen.around(mut e: Seen, posed: Posed, lib: Library) -> math.Aabb {
+pub fn Seen.around(mut e: Seen, posed: Posed, lib: Library) -> math.Aabb { e.measure(posed,lib).0 }
+
+/// Keep each coarse bound for visibility, but only cache exact boxes
+/// between frames. An enclosing object could disappear on the next tick.
+fn Seen.measure(mut e: Seen, posed: Posed, lib: Library) -> (math.Aabb,Vec<math.Aabb>) {
     if e.loads != lib.loads || e.own.len() != lib.models.len() {
         e.loads = lib.loads
         e.draws = []
@@ -233,6 +237,7 @@ pub fn Seen.around(mut e: Seen, posed: Posed, lib: Library) -> math.Aabb {
         boxes.push(if same { e.boxes[n] } else { nothing() })
         if some(boxes[n]) { whole = join(whole, boxes[n]) } else { moved.push(n) }
     }
+    let bounds = boxes.clone()
     // Most things that move stay well inside the rest, and then a rough box is proof enough.
     for n in moved {
         let d = posed.draws[n]
@@ -246,13 +251,17 @@ pub fn Seen.around(mut e: Seen, posed: Posed, lib: Library) -> math.Aabb {
             for k in base..end { rough = join(rough, carried(own, posed.joints[k])) }
             rough = join(rough, carried(own, d.world))
         } else { rough = carried(own, d.world) }
-        if some(whole) && whole.min.min(rough.min) == whole.min && whole.max.max(rough.max) == whole.max { continue }
+        if some(whole) && whole.min.min(rough.min) == whole.min && whole.max.max(rough.max) == whole.max {
+            bounds[n] = rough
+            continue
+        }
         boxes[n] = box_of(d, posed, lib)
+        bounds[n] = boxes[n]
         if some(boxes[n]) { whole = join(whole, boxes[n]) }
     }
     e.draws = posed.draws.clone()
     e.boxes = boxes
-    whole
+    (whole,bounds)
 }
 priv fn own_box(p: Part) -> math.Aabb {
     let b = nothing()

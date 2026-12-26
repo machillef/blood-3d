@@ -363,7 +363,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto
         if Gl.allocated(LOCAL) && progs.local_key == key { v.room = .Some(b) }
     } else { Gl.release(LOCAL) }
     let g = p.globals
-    let draw_count = p.draws.len() / 9
+    let seen = b3d.visible(p.bounds,g[0..16])
 
     if p.joints.len() > 0 { Gl.upload_joints(p.joints) }
 
@@ -376,13 +376,13 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto
     Gl.disable(CULL_FACE)
     Gl.clear(DEPTH_BIT)
     Gl.bind_fbo_tex(6, 5)
-    shapes(progs, p, true)
+    shapes(progs, p, b3d.visible(p.bounds,g[16..32]), true)
     Gl.bind_fbo_tex(10, CLOUDS)
 
     // One plane can serve many surfaces. Further levels of water keep sky lighting.
     let plane: Option<f32> = .None
     if quality >= 2 && (view == 0 || view == 6 || view == 7) {
-        for n in 0..draw_count {
+        for n in seen {
             let y = p.parts[n*b3d.PART_WORDS+43]
             if p.draws[n*9+8] != 0 && y < g[49] { plane = .Some(y); break }
         }
@@ -402,7 +402,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto
 
     // Preserve early depth testing for solid models. The lit draws then only read depth.
     Gl.color_mask(false, false, false, false)
-    shapes(progs, p, false)
+    shapes(progs, p, seen, false)
     if g[83] >= 0.0 {
         Gl.disable(CULL_FACE)
         Gl.use_program(progs.floor_depth)
@@ -445,7 +445,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto
     // Compile opposite-hemisphere lighting on demand. A forest of
     // cutouts should pay only for the lighting of the selected tier.
     let sheet = progs.part
-    if fast && (for n in 0..draw_count { if p.parts[n*b3d.PART_WORDS+51] > 0.0 { break true } } else { false }) {
+    if fast && (for n in seen { if p.parts[n*b3d.PART_WORDS+51] > 0.0 { break true } } else { false }) {
         let i = quality.to_u64()
         if progs.sheet[i] == 0 {
             let source = lighting()
@@ -465,7 +465,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto
         finish = progs.polished
         materials(finish, g, v, tiles)
     }
-    if p.parts.len() > draw_count*b3d.PART_WORDS {
+    if p.parts.len() > p.bounds.len()*b3d.PART_WORDS {
         if progs.prism == 0 {
             let source = lighting()
             progs.prism = Gl.program("prism", PART_VS, PART_FS.replace("#include_light", "#define PRISM\n$source\n$PRISM_PATH"))
@@ -477,7 +477,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto
     let masked = false
     Gl.blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
     let trans: Vec<u64> = []
-    for n in 0..draw_count {
+    for n in seen {
         let po = n * b3d.PART_WORDS
         if p.parts[po + 23].abs() >= 2.5 { trans.push(n); continue }
         let water = p.draws[n*9+8] != 0 && plane == .Some(p.parts[po+43])
@@ -689,7 +689,7 @@ priv fn mirror(mut progs: Progs, p: b3d.Packed, v: View, height: f32) needs { Gl
     }
     Gl.uniform_mat4("u_view_proj", flip)
     Gl.uniform_vec4("u_eye", g[48].to_f64(), (2.0*height-g[49]).to_f64(), g[50].to_f64(), height.to_f64())
-    reflected_parts(p,true)
+    reflected_parts(p,flip,true)
 }
 
 /// Render a static set once to a strip of square views. Reuse the mirror
@@ -706,7 +706,7 @@ priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
     Gl.disable(CULL_FACE)
     Gl.clear(DEPTH_BIT)
     Gl.bind_fbo_tex(6,5)
-    shapes(progs,p,true)
+    shapes(progs, p, b3d.visible(p.bounds,p.globals[16..32]), true)
     target(FACES,96*6,96)
     Gl.clear_color(0.0,0.0,0.0,0.0)
     Gl.clear(COLOR_BIT | DEPTH_BIT)
@@ -723,7 +723,7 @@ priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
         for c in [m.x_axis,m.y_axis,m.z_axis,m.w_axis] { frame.push(c.x); frame.push(c.y); frame.push(c.z); frame.push(c.w) }
         Gl.viewport(i.to_i32()*96,0,96,96)
         Gl.uniform_mat4("u_view_proj",frame)
-        reflected_parts(p,false)
+        reflected_parts(p,frame,false)
     }
     target(LOCAL,96*6,96*2)
     Gl.disable(DEPTH_TEST)
@@ -755,8 +755,8 @@ priv fn reflected_view(mut progs: Progs, g: [f32]) needs { Gl } {
     Gl.uniform_int("u_joints", 6)
 }
 
-priv fn reflected_parts(p: b3d.Packed, flipped: bool) needs { Gl } {
-    for n in 0..p.draws.len()/9 {
+priv fn reflected_parts(p: b3d.Packed, matrix: [f32], flipped: bool) needs { Gl } {
+    for n in b3d.visible(p.bounds,matrix) {
         let po = n*b3d.PART_WORDS
         if p.draws[n*9+8] != 0 || p.parts[po+23].abs() >= 2.5 { continue }
         skip_backs(p,n,flipped)
@@ -770,7 +770,7 @@ priv fn reflected_parts(p: b3d.Packed, flipped: bool) needs { Gl } {
 
 /// The empty fragment stage needs no material uniforms or image lookups.
 /// Only the masked subset pays for the alpha test in either depth pass.
-priv fn shapes(progs: Progs, p: b3d.Packed, sun: bool) needs { Gl } {
+priv fn shapes(progs: Progs, p: b3d.Packed, seen: [u64], sun: bool) needs { Gl } {
     let has_mask = false
     for mask in [false, true] {
         if mask && !has_mask { break }
@@ -779,7 +779,7 @@ priv fn shapes(progs: Progs, p: b3d.Packed, sun: bool) needs { Gl } {
         Gl.uniform_mat4("u_sun_vp", p.globals[start..start + 16])
         Gl.uniform_int("u_joints", 6)
         if mask { Gl.uniform_int("u_albedo", 0) }
-        for n in 0..p.draws.len() / 9 {
+        for n in seen {
             let po = n * b3d.PART_WORDS
             if p.parts[po + 23].abs() >= 2.5 { continue }
             // Emission can also be a baked contribution on opaque masonry.

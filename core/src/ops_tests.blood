@@ -263,6 +263,30 @@ test "watch and view have help, and only the command line has them" {
     assert door("add")?.args.len() == tool("add")?.args.len() && (try tool("watch")).ok().is_none() && (try door("fly")).ok().is_none()
 }
 
+test "view bounds clip at zero to w and leave crossing parts in scene order" {
+    let eye = [
+        1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0,
+        0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0
+    ]
+    let boxes = [math.Aabb.new(p.sub(math.Vec3.splat(0.25)), p.add(math.Vec3.splat(0.25))) for p in [
+        math.Vec3.ZERO, math.Vec3.NEG_Z, math.Vec3.X.scale(1.25), math.Vec3.Y.scale(1.26),
+        math.Vec3.Z.scale(1.26), math.Vec3.NEG_X.scale(2.0), math.Vec3.Z
+    ]]
+    assert visible(boxes,eye) == [0u64,2,6]
+    // A different view sees a caster that was off screen. Do not clip
+    // the whole scene once and feed that same set into the shadow pass.
+    eye[12] = 2.0
+    assert visible(boxes,eye) == [5u64]
+    // A box just in front of the eye can straddle more than one
+    // clipping plane. The one entirely behind the eye cannot be seen.
+    eye[12] = 0.0
+    eye[10] = -1.0
+    eye[11] = -1.0
+    eye[14] = -0.1
+    eye[15] = 0.0
+    assert visible(boxes,eye) == [0u64,1]
+}
+
 test "the box around a scene in motion is the one that measuring everything finds" {
     provide { std.sys.MemFs } {
         let cube = "\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]}"
