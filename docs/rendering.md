@@ -291,6 +291,15 @@ towards angular distance from the mirror ray. Fresnel, masking and the
 diffuse cosine still use the centre direction. The approximation is least
 accurate when the light straddles the surface horizon.
 
+The footprint uses the solid angle of the source. On very rough metal,
+using that factor for brightness too would overstate the centre cosine.
+For a white metal facing the camera at roughness one, integrating a
+hemisphere gives a point-response ratio of
+`4 ∫₀¹ z/(1+z) dz = 4(1−ln 2)`. Interpolate the gain with GGX alpha
+squared so it reaches this value at the broadest limit and keeps the
+original mirror footprint. Both backends check the endpoint against a
+point light of the corresponding intensity.
+
 A useful counterexample for testing this approximation is a row of metal
 plates tilted by 60 degrees. Compare a point, a representative point on the
 source and the disc result with a reference that integrates the incident

@@ -283,6 +283,18 @@ def reflector():
                        sun=dict(intensity=0))
 
 
+def rough_reflector():
+    # At normal incidence, white metal of roughness one reflects a
+    # hemispherical source like a point of 4 * integral(z/(1+z), 0..1)
+    # times its intensity. Compare the two through the same tone curve.
+    plate, scene = reflector()
+    plate["material"]["roughness"] = 1
+    point, hemisphere = scene["lights"]
+    point.update(intensity=2 * 4 * (1 - math.log(2)), shadows=False)
+    hemisphere.update(intensity=2, size=2.6, shadows=False)
+    return plate, scene
+
+
 def rain_plate():
     # At tick zero the single drop has passed through the centre of the
     # scene 110 ms ago. Both halves are glossy, only the left has a coat.
@@ -411,6 +423,14 @@ class Pictures(Program):
         self.assertGreater(row[48], row[112] + 35)
         self.assertLess(row[40], 40)
         self.assertGreater(row[104], 90)
+
+    def test_a_large_source_on_rough_metal_matches_the_integral(self):
+        plate, scene = rough_reflector()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[plate], floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        row = pixels(self.draw(passes=1))[48]
+        self.assertGreater(row[48][0], 45)
+        self.assertAlmostEqual(row[48][0], row[112][0], delta=4)
 
     def test_what_is_drawn_is_what_the_scene_says(self):
         self.start(BALL, LOOK)

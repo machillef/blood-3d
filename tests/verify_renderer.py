@@ -16,7 +16,7 @@ from pathlib import Path
 from test_program import (ROOT, atlas_pair, behind_wall, board, channel, check_channel, check_rain,
                           check_glass, check_silhouette, inclined_glass,
                           lacquer, light_chart, pixels, rain_plate, reflected_chart, check_reflected_chart,
-                          reflector, check_spot, spotlight)
+                          reflector, rough_reflector, check_spot, spotlight)
 
 
 class Renderer(unittest.TestCase):
@@ -241,6 +241,13 @@ class Renderer(unittest.TestCase):
         self.assertGreater(row[240], row[560] + 35)
         self.assertLess(row[200], 40)
         self.assertGreater(row[520], 90)
+
+    def test_a_large_source_on_rough_metal_matches_the_integral(self):
+        plate, scene = rough_reflector()
+        self.nodes.append(plate)
+        row = self.picture("160x96", "0,48,160,1", **scene)[0]
+        self.assertGreater(row[48][0], 45)
+        self.assertAlmostEqual(row[48][0], row[112][0], delta=4)
 
     def test_a_prism_refracts_light_from_outside_its_tile(self):
         plate, scene = inclined_glass()
