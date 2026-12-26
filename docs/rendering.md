@@ -568,6 +568,12 @@ s.fx.torch(foot, 0xff650f, 1.0, seconds + 3.7)
 s.fx.heat(foot.add(math.Vec3.Y.scale(0.6)), 0.37, 0.78, 1.6)
 ```
 
+- `s.fx.jet(head, tail, 0xff6618, 0.35, seconds, 1.0/60.0)` draws a
+  directed plume between two world positions with a radius of 0.35 m.
+  For a projectile, sample the tail at an earlier point on its path.
+  The strip follows depth along the shot. On impact, give the final
+  plume a longer life such as 0.14 seconds to let it contract and
+  fade. Its clock drives the flow without consuming random numbers.
 - `torch` bends a bright core and cooler tongues using rising layers of
   noise. The height is in metres. It needs a single camera-facing quad.
   `flame` is a short burst with a fixed foot. `fire` scatters rising sparks

@@ -4,7 +4,7 @@ namespace b3d
 /// The most that can be there at once. What comes after that is left out.
 pub const MOTES: u64 = 1500
 
-@derive(Copy, Eq) enum Plume { Cloud, Spark, Flame, Torch, Ripple, Glint, Shell }
+@derive(Copy, Eq) enum Plume { Cloud, Spark, Flame, Torch, Ripple, Glint, Shell, Jet }
 
 /// A soft spot facing the camera, or a ring in the horizontal plane.
 @derive(Copy) struct Mote {
@@ -136,6 +136,17 @@ pub fn Fx.flame(mut f: Fx, foot: math.Vec3, color: u32, height: f32, life: f32) 
         from: c.scale(2.1), to: c.scale(0.9), cover: 0.48, seed: f.roll() })
 }
 
+/// A directed plume between two points, with a radius in metres.
+/// Start the flow at `seconds`. Emit for one tick on a moving source,
+/// or give the last plume a longer life to let the flame burn out.
+pub fn Fx.jet(mut f: Fx, start: math.Vec3, end: math.Vec3, color: u32, radius: f32, seconds: f32, life: f32) {
+    let axis = end.sub(start)
+    if radius <= 0.0 || life <= 0.0 || axis.dot(axis) <= 1.0e-8 { return }
+    f.add(Mote { at: start, speed: axis, size: radius, shape: .Jet, life,
+        from: linear(color).scale(2.3), to: math.Vec3.ZERO, cover: 0.75, seed: seconds.max(0.0) })
+}
+
+
 /// A steady burner, renewed every tick. Give each source its own offset
 /// in seconds. The flame follows the clock without consuming random rolls.
 pub fn Fx.torch(mut f: Fx, foot: math.Vec3, color: u32, height: f32, seconds: f32) {
@@ -223,6 +234,8 @@ pub fn Fx.step(mut f: Fx, floor: f32) {
     for i in 0..f.motes.len() {
         let m = f.motes[i]
         m.age += dt
+        // A jet uses the velocity slot for its length and direction.
+        if m.shape == .Jet { f.motes[i] = m; continue }
         m.speed.y -= m.fall * dt
         m.speed = m.speed.scale((1.0 - m.drag * dt).max(0.0))
         m.at = m.at.add(m.speed.scale(dt))
@@ -251,7 +264,7 @@ pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
         let m = f.motes[i]
         let u = m.age / m.life
         let fade = (u * 12.0).min(1.0) * (1.0 - u)
-        if m.shape == .Spark || m.shape == .Glint || m.shape == .Shell || m.shape == .Torch { fade = 1.0 - u * u }
+        if m.shape == .Spark || m.shape == .Glint || m.shape == .Shell || m.shape == .Torch || m.shape == .Jet { fade = 1.0 - u * u }
         let c = m.from.lerp(m.to, u)
         if m.lit { c = c.mul(light).scale(m.cover) }
         put3(mut out, m.at, m.size)
@@ -260,6 +273,7 @@ pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
             .Spark => put3(mut out, m.speed, -1.0 - m.seed)
             .Cloud => put3(mut out, m.speed, 1.0 + m.seed)
             .Flame => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 3.0 + m.seed)
+            .Jet => put3(mut out, m.speed.scale(1.0-u*u), 11.0 + m.seed + m.age)
             .Torch => put3(mut out, math.Vec3.new(m.seed, 0.0, 0.0), 4.5)
             .Ripple => put3(mut out, math.Vec3.new(u, front(u), 0.0), 5.0 + m.seed)
             .Glint => put3(mut out, math.Vec3.ZERO, 7.0)
