@@ -46,6 +46,13 @@ class Renderer(unittest.TestCase):
         self.nodes.extend(nodes)
         check_spot(self, self.picture("800x480", "0,240,800,2", **scene)[0])
 
+        # Match the footprint at the wall with a perspective camera.
+        # Even a fill without a shadow map must retain its cone.
+        scene["lights"][0]["shadows"] = False
+        camera = scene["camera"]
+        camera["fov"] = math.degrees(2 * math.atan(camera.pop("ortho") / 5))
+        check_spot(self, self.picture("800x480", "0,240,800,2", **scene)[0])
+
     def test_seven_spotlights_resolve_slender_shadows_in_separate_cells(self):
         # Include a dark bulb reserving the first row. Vary the wire
         # position so looking up a neighbouring lamp also fails the probe.

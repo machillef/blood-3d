@@ -42,7 +42,7 @@ priv const LATTICE: i32 = 29
 @derive(Copy)
 pub struct Progs {
     pub part: u32 = 0
-    pub tier: [u32; 4] = [0; 4]
+    tier: [u32; 8] = [0; 8]
     polished: u32 = 0
     prism: u32 = 0
     coated: [u32; 4] = [0; 4]
@@ -83,14 +83,7 @@ priv fn lighting() -> str {
 
 pub fn Progs.compile() -> Progs needs { Gl } {
     let light = lighting()
-    // Let the shader compiler drop unused lighting paths for live draws.
-    // Unusual combinations and diagnostics keep the general program.
-    let tier: [u32; 4] = [0; 4]
-    for i in 0..4 {
-        tier[i] = Gl.program("lit$i", PART_VS, PART_FS.replace("#include_light", "#define TIER $i\n$light"))
-    }
     Progs {
-        tier
         part: Gl.program("part", PART_VS, PART_FS.replace("#include_light", light))
         shadow: Gl.program("shadow", PART_VS, DEPTH_FS)
         cutout: Gl.program("cutout", PART_VS, SHADOW_FS)
@@ -491,7 +484,21 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     }
 
     let fast = view == 0 && (quality == 0 || (v.probe == 1.0 && (if quality == 3 { sun_size > 0.5 } else { sun_size > 0.0 })))
-    let solid = if fast { progs.tier[quality.to_u64()] } else { progs.part }
+    // On a perspective view with only bulbs the compiler can remove
+    // cone projection and the per-ray origin of parallel fog. Check
+    // the active list each frame, including unshadowed spotlights.
+    let solid = progs.part
+    if fast {
+        let spot = for i in 0..p.lamps.to_u64() { if g[b3d.CONES+4*i+3] <= 0.0 { break true } } else { false }
+        let bulbs = g[99] > 0.0 && !spot
+        let k = quality.to_u64() + if bulbs { 0 } else { 4 }
+        if progs.tier[k] == 0 {
+            let mode = if bulbs { "#define BULB_VIEW\n" } else { "" }
+            let source = lighting()
+            progs.tier[k] = Gl.program("lit$quality", PART_VS, PART_FS.replace("#include_light", "#define TIER $quality\n$mode$source"))
+        }
+        solid = progs.tier[k]
+    }
     if plane.is_some() {
         materials(progs.planar, g, v, tiles)
         shower(g,quality)
