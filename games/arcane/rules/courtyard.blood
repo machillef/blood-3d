@@ -38,6 +38,8 @@ fn Tower.surging(t: Tower) -> bool { t.surge > 0 && t.surge <= SURGE_TICKS }
     slow: f32 = 0.0
     chill: f32 = 0.0
     flash: f32 = 0.0
+    /// Travel out of the well. Hatchlings born on the road skip it.
+    emergence: f32 = 0.0
     age: f32 = 0.0
     /// Last quarter of health crossed by a boss.
     rage: u8 = 0
@@ -61,6 +63,8 @@ pub struct Courtyard {
     copies: Vec<Vec<u64>> = []
     used: Vec<u64> = []
     spell_light: u64 = 0
+    portal: u64 = 0
+    portal_light: u64 = 0
     sanctum_light: u64 = 0
     dawn: u64 = 0, rim: u64 = 0
     /// One light per site and six shared by the boss and shots, indexed by id on every new game.
@@ -130,6 +134,7 @@ pub impl b3d.Game for Courtyard {
     fn start(mut s: b3d.Stage) -> Courtyard fails { b3d.Fault } {
         let g = Courtyard {
             book: Journal.read(s.progress), spell_light: s.lamp("spell-light")?, sanctum_light: s.lamp("sanctum-light")?
+            portal: s.node("portal")?, portal_light: s.lamp("portal-light")?
             dawn: s.lamp("dawn")?, rim: s.lamp("rim")?
         }
         for k in 0..g.flares.len() {
@@ -224,8 +229,17 @@ fn Courtyard.along(g: Courtyard, gone: f32, lane: f32, branch: u64) -> (math.Vec
     (at.add(math.Vec3.new(-d.z*offset, 0.0, d.x*offset)), std.f32.atan2(d.x, d.z) * DEGREES)
 }
 
+/// A creature passes through the aperture and lands on the road. Flight
+/// paths and strikes follow the animated body, range always uses the road.
+fn Enemy.body(e: Enemy) -> (math.Vec3, f32) {
+    let u = e.emergence
+    let lift = e.lift + (1.31 - e.lift)*u*(1.76-0.76*u)
+    (e.at.add(up(lift)), 1.0 - 0.86*u*u)
+}
+
 fn Enemy.centre(e: Enemy) -> math.Vec3 {
-    e.at.add(up(e.lift + BREEDS[e.breed.to_u64()].tall * 0.52))
+    let (at, size) = e.body()
+    at.add(up(BREEDS[e.breed.to_u64()].tall * 0.52 * size))
 }
 
 /// The numbers of a tower with the boons counted in.

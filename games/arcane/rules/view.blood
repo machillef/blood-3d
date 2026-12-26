@@ -188,13 +188,16 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     if g.aiming { s.marks[0] = b3d.GroundRing { center: g.aim, radius: 2.7, color: 0xff7a2a } }
 
     let slot = g.sites.len()
+    let pulse: f32 = 0.0
     s.hud.bars.clear()
     for e in g.enemies {
         let b = BREEDS[e.breed.to_u64()]
-        let born = b3d.Ease.Out.sample((e.gone * 1.3 + 0.16).min(1.0)) * b.size
+        let (at, scale) = e.body()
+        let born = scale*b.size
+        pulse = pulse.max(e.emergence)
         let size = math.Vec3.new(1.0+e.flash*0.052, 1.0-e.flash*0.064, 1.0+e.flash*0.052).scale(born)
         let ease = e.flash * e.flash
-        let n = g.put(mut s, b.body, e.at.add(up(e.lift + 0.049)), math.Vec3.new(-ease*6.7, e.yaw, -ease*e.lane*11.0), size)
+        let n = g.put(mut s, b.body, at.add(up(0.049)), math.Vec3.new(-ease*6.7 + 21.0*e.emergence, e.yaw, -ease*e.lane*11.0), size)
         // The stride follows distance travelled. A chilled creature shortens its pace.
         s.scene.nodes[n].clip_time = .Some(if b.body == 0 { e.age * b.speed / (2.0 * b.size) } else { e.age })
         let hit = e.flash*e.flash*e.flash
@@ -202,6 +205,10 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         let look = b3d.Paint {
             rim: .Some(if e.breed == WING { 0xff9267 } else { 0xfad5b2 })
             rim_strength: if e.breed == WING || b.body == 0 { 0.28 } else { 0.16 }
+        }
+        if e.emergence > 0.0 {
+            look.rim = .Some(0xe580ff)
+            look.rim_strength += 2.8 * e.emergence
         }
         if e.breed == BROOD { look.tint = .Some(0xffbb88) }
         if cold > 0.0 { look.tint = .Some(if boss(e.breed) { 0xd3e7ff } else { 0x77d4ff }) }
@@ -224,7 +231,24 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             let _ = g.shine(mut s, HALO, e.at.add(up(0.45 + 0.36*std.f32.sin(t*3.0))), math.Vec3.ZERO, math.Vec3.splat(1.68), 0x42f9d4, 1.89)
         }
         s.scene.nodes[n].paint = look
-        if !boss(e.breed) && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: e.at.add(up(e.lift + b.tall + 0.15)), pct: e.hp / e.full, color: if e.chill > 0.0 { 0x5fd8ff } else { 0xcee978 } }) }
+        if !boss(e.breed) && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: at.add(up(b.tall*scale + 0.15)), pct: e.hp / e.full, color: if e.chill > 0.0 { 0x5fd8ff } else { 0xcee978 } }) }
+    }
+
+    // Draw breath before the next creature leaps out, then spill light
+    // across the road. The iris and flecks follow the tilt of the arch.
+    let windup = if g.fighting && g.left != "" && g.left.byte(0) != '.' { (1.0-g.gap*5.0).max(0.0) } else { 0.0 }
+    let power = windup.max(pulse)
+    s.scene.nodes[g.portal].paint.strength = 0.93 + 0.073*std.f32.sin(t*3.61) + power*power*0.81
+    s.scene.lamps[g.portal_light].intensity = 10.9 + power*power*16.0
+    if power > 0.0 {
+        let hole = s.scene.nodes[g.portal].position.add(up(1.55))
+        for k in 0..8 {
+            let theta = k.to_f32()*2.4 + t*4.33
+            let (x,y) = std.f32.sin_cos(theta)
+            let r = 0.79 - 0.61*power
+            let pos = math.Vec3.new(0.85*x-0.23*y,0.97*y,-0.53*x-0.39*y).scale(r)
+            s.fx.glint(hole.add(pos),0xf8bcff,0.118+0.069*x*x,power*3.17)
+        }
     }
 
     // One glint follows a combined bounty even when a blast hit a whole pack.
@@ -243,8 +267,9 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         let sink = b3d.Ease.In.sample(u)
         let side: f32 = if e.id % 2 == 0 { 1.0 } else { -1.0 }
         let tilt = math.Vec3.new(-56.0*u, e.yaw + side*17.0*u, side*44.0*u)
-        let at = e.at.add(up(0.052 + e.lift*(1.0-sink) + b.tall*(0.10*u-0.46*sink)))
-        let n = g.put(mut s, b.body, at, tilt, math.Vec3.splat((1.0 - 0.81*sink)*b.size))
+        let (body, scale) = e.body()
+        let at = body.lerp(e.at, sink).add(up(0.052 + b.tall*(0.10*u-0.46*sink)))
+        let n = g.put(mut s, b.body, at, tilt, math.Vec3.splat((1.0 - 0.81*sink)*b.size*scale))
         s.scene.nodes[n].clip_time = .Some(if b.body == 0 { e.age*b.speed/(2.0*b.size) } else { e.age })
         s.scene.nodes[n].paint = b3d.Paint { tint: .Some(0x967272), rim: .Some(0xff833a), rim_strength: 1.17 * (1.0-u), strength: 1.0-u }
     }

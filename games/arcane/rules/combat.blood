@@ -43,6 +43,7 @@ fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
             for k in 0..LETTERS.len() { if LETTERS.byte(k) == c {
                 let e = g.enemy(k.to_u8(), 0.0, g.next_road)
                 g.next_road = (g.next_road + 1) % g.fields[g.chapter].roads.len()
+                e.emergence = 1.0
                 g.enemies.push(e)
                 if boss(k.to_u8()) {
                     g.omen = 3.6
@@ -98,6 +99,7 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
         let pace = g.pace(e)
         e.gone += b.speed * pace * DT
         e.age += DT * pace
+        e.emergence = (e.emergence - DT * (if boss(e.breed) { 1.6 } else { 3.4 })).max(0.0)
         let (at, yaw) = g.along(e.gone,e.lane,e.road)
         e.at = at
         e.yaw = yaw
@@ -228,7 +230,8 @@ priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
             if t.kind == STORM { g.strike(mut s, p, from, e.id, w) } else {
                 // Measure travel from the weapon's mount. Barrel pose is cosmetic.
                 let mount = g.sites[p].add(up(1.75 + 0.15 * t.level.to_f32()))
-                let time = (to.sub(mount).length() / (if w.pierce { 21.0 } else { speed })).max(0.14).min(0.95)
+                let aim = e.at.add(up(e.lift + BREEDS[e.breed.to_u64()].tall*0.52))
+                let time = (aim.sub(mount).length() / (if w.pierce { 21.0 } else { speed })).max(0.14).min(0.95)
                 let (ahead, _) = g.along(e.gone + BREEDS[e.breed.to_u64()].speed * g.pace(e) * time, e.lane, e.road)
                 g.shots.push(Shot { kind: t.kind, pad: p, target: e.id, from, to: if t.kind == PYRO { ahead.add(up(0.3)) } else { to }, time, arc, at: from, p: w })
                 let tone = (s.scene.tick % 13).to_f32() * 0.009 - 0.054
@@ -390,7 +393,7 @@ priv fn Courtyard.wound(mut g: Courtyard, mut s: b3d.Stage, k: u64, damage: f32,
     g.score += b.gold * 10
     g.kills += 1
     if pad < g.towers.len() { g.towers[pad].kills += 1 }
-    let pay = e.at.add(up(e.lift + b.tall * 0.89))
+    let pay = e.centre().add(up(b.tall * 0.37))
     // Hits on one cluster still pay per enemy but make one readable amount.
     let together = for j in 0..g.pops.len() {
         let pop = g.pops[j]
