@@ -614,120 +614,6 @@ def build_enemy_golem(out_path, king=False):
     export_glb(out_path)
 
 
-def build_pad(out_path):
-    clear_scene()
-    sand = mat_sandstone("pad_stone", light="#e4cfa8", dark="#a68a62", seed=151, scale_cells=5)
-    gold = mat_gold("pad_gold", light="#f5ce69", dark="#d09a3c", seed=251)
-    rune = mat_crystal("pad_rune", "#1ab8f5", "#9ef5ff", strength=2.6, seed=481)
-
-    bm_stone = bmesh.new()
-    add_beveled_cylinder(bm_stone, 0.86, 0.82, 0.0, 0.10, segs=24, bevel=0.025)
-    for i in range(8):
-        a = TAU * i / 8.0
-        add_beveled_box(bm_stone, (0.28, 0.14, 0.08), center=(math.cos(a) * 0.76, math.sin(a) * 0.76, 0.045), rot_euler=(0, 0, a), bevel=0.02)
-    create_obj_from_bmesh("PadStone", bm_stone, sand, smooth=False, uv_scale=0.9)
-
-    bm_gold = bmesh.new()
-    add_torus(bm_gold, 0.73, 0.032, 32, 10, center=(0, 0, 0.10))
-    add_torus(bm_gold, 0.44, 0.022, 24, 10, center=(0, 0, 0.105))
-    create_obj_from_bmesh("PadGold", bm_gold, gold, smooth=True, uv_scale=1.2)
-
-    bm_rune = bmesh.new()
-    add_torus(bm_rune, 0.58, 0.026, 28, 10, center=(0, 0, 0.105))
-    add_beveled_cylinder(bm_rune, 0.26, 0.24, 0.08, 0.115, segs=16, bevel=0.01)
-    for i in range(4):
-        a = TAU * i / 4.0
-        add_crystal(bm_rune, 0.065, 0.14, sides=4, center=(math.cos(a) * 0.72, math.sin(a) * 0.72, 0.11), rot_euler=(math.pi / 2.0, 0, a))
-    create_obj_from_bmesh("PadRuneGlow", bm_rune, rune, smooth=True, uv_scale=1.0)
-
-    export_glb(out_path)
-
-
-def build_portal_gate(out_path):
-    clear_scene()
-    sand = mat_sandstone("portal_sand", light="#ebd6b0", dark="#a8885f", seed=161, scale_cells=6)
-    gold = mat_gold("portal_gold", light="#f5cd69", dark="#d09a3c", seed=261)
-    vortex = mat_crystal("portal_vortex", "#7b22e8", "#f08cff", strength=3.4, seed=491)
-
-    bm_stone = bmesh.new()
-    # Ground threshold platform
-    add_beveled_box(bm_stone, (1.45, 2.90, 0.18), center=(0.0, 0.0, 0.09), bevel=0.04)
-    # Left & right thick carved portal pillars (along Y in Blender -> Z in the game!)
-    for side in (-1.0, 1.0):
-        add_beveled_box(bm_stone, (0.76, 0.56, 1.95), center=(0.0, side * 1.12, 1.08), bevel=0.06)
-        add_beveled_box(bm_stone, (0.94, 0.72, 0.28), center=(0.0, side * 1.12, 0.26), bevel=0.04)
-        add_beveled_box(bm_stone, (0.90, 0.68, 0.22), center=(0.0, side * 1.12, 2.02), bevel=0.04)
-    # Semicircular carved voussoir arch blocks spanning the top
-    arch_segs = 11
-    for i in range(arch_segs):
-        a = math.pi * (i + 0.5) / arch_segs
-        y = math.cos(a) * 1.12
-        z = 2.02 + math.sin(a) * 1.12
-        add_beveled_box(bm_stone, (0.74, 0.42, 0.52), center=(0.0, y, z), rot_euler=(a - math.pi / 2.0, 0.0, 0.0), bevel=0.045)
-    # Prominent keystone
-    add_beveled_box(bm_stone, (0.88, 0.48, 0.66), center=(0.0, 0.0, 3.24), bevel=0.05)
-    create_obj_from_bmesh("PortalArch", bm_stone, sand, smooth=False, uv_scale=0.65)
-
-    # Gold inner arch trim & keystone crystal frame
-    bm_gold = bmesh.new()
-    add_torus(bm_gold, 0.94, 0.055, 36, 12, center=(0.0, 0.0, 1.72), rot_euler=(0.0, math.pi / 2.0, 0.0))
-    create_obj_from_bmesh("PortalGold", bm_gold, gold, smooth=True, uv_scale=1.0)
-
-    # Swirling violet-magenta magical portal vortex disc + keystone gem
-    bm_vortex = bmesh.new()
-    add_beveled_cylinder(bm_vortex, 0.92, 0.92, -0.06, 0.06, segs=28, bevel=0.02)
-    bmesh.ops.rotate(bm_vortex, cent=(0, 0, 0), matrix=Euler((0, math.pi / 2.0, 0), "XYZ").to_matrix(), verts=bm_vortex.verts)
-    bmesh.ops.translate(bm_vortex, vec=(0.0, 0.0, 1.72), verts=bm_vortex.verts)
-    swirl = create_obj_from_bmesh("PortalVortex", bm_vortex, vortex, smooth=True, uv_scale=0.7)
-    loop(pivot(swirl, (0, 0, 1.72)), 4, turn=(1, 0, 0))
-
-    export_glb(out_path)
-
-
-def build_crystal_sanctum(out_path):
-    clear_scene()
-    sand = mat_sandstone("sanctum_sand", light="#eddab6", dark="#b5956b", seed=171, scale_cells=6)
-    marble = mat_marble("sanctum_marble", light="#f4f8fc", dark="#c1d3e6", seed=321)
-    gold = mat_gold("sanctum_gold", light="#f8d676", dark="#d09a3c", seed=271)
-    crystal = mat_crystal("sanctum_crystal", "#1cb6f5", "#b5f8ff", strength=3.4, seed=495)
-
-    # Stepped sunlit dais + stairs facing -X (towards approaching enemies)
-    bm_dais = bmesh.new()
-    add_beveled_cylinder(bm_dais, 1.55, 1.48, 0.0, 0.22, segs=24, bevel=0.04)
-    add_beveled_cylinder(bm_dais, 1.22, 1.16, 0.20, 0.42, segs=24, bevel=0.035)
-    # Approach steps on -X side
-    add_beveled_box(bm_dais, (0.55, 1.15, 0.16), center=(-1.45, 0.0, 0.08), bevel=0.025)
-    add_beveled_box(bm_dais, (0.45, 1.02, 0.30), center=(-1.16, 0.0, 0.15), bevel=0.025)
-    create_obj_from_bmesh("SanctumDais", bm_dais, sand, smooth=False, uv_scale=0.7)
-
-    # Flanking ivory marble monolith pillars
-    bm_marble = bmesh.new()
-    for side in (-1.0, 1.0):
-        add_beveled_box(bm_marble, (0.42, 0.38, 1.55), center=(0.32, side * 1.18, 1.02), rot_euler=(side * -0.10, 0.0, 0.0), bevel=0.05)
-        add_crystal(bm_marble, 0.24, 0.60, sides=4, center=(0.32, side * 1.22, 1.92), rot_euler=(side * -0.10, 0.0, math.pi / 4.0))
-    create_obj_from_bmesh("SanctumPillars", bm_marble, marble, smooth=False, uv_scale=0.8)
-
-    # Brushed gold halo arch & diamond crest framing the sanctum crystal
-    bm_gold = bmesh.new()
-    add_torus(bm_gold, 1.16, 0.065, 36, 14, center=(0.0, 0.0, 0.44))
-    add_torus(bm_gold, 1.02, 0.065, 36, 14, center=(0.15, 0.0, 1.88), rot_euler=(0.0, math.pi / 2.0, 0.0))
-    # Crown golden chevron at top of halo
-    add_crystal(bm_gold, 0.24, 0.62, sides=4, center=(0.15, 0.0, 3.06), top_ratio=0.65)
-    create_obj_from_bmesh("SanctumGold", bm_gold, gold, smooth=True, uv_scale=1.0)
-
-    # Radiant Sanctum Crystal + glowing cyan rune pool + hovering shards
-    bm_crys = bmesh.new()
-    add_beveled_cylinder(bm_crys, 0.78, 0.75, 0.40, 0.48, segs=24, bevel=0.015)
-    add_crystal(bm_crys, 0.44, 1.56, sides=6, center=(0.0, 0.0, 1.85), top_ratio=0.58)
-    for i in range(4):
-        a = TAU * i / 4.0 + math.pi / 4.0
-        add_crystal(bm_crys, 0.11, 0.38, sides=5, center=(math.cos(a) * 0.72, math.sin(a) * 0.72, 1.65 + 0.18 * (i % 2)), rot_euler=(0.2, -0.2, a))
-    heart = create_obj_from_bmesh("SanctumCrystal", bm_crys, crystal, smooth=False, uv_scale=0.9)
-    loop(heart, 4, turn=(0, 0, 1), lift=0.05)
-
-    export_glb(out_path)
-
-
 def build_turret_storm(out_path):
     clear_scene()
     sand = mat_sandstone("storm_sandstone", light="#e6d6ba", dark="#a08461", seed=131, scale_cells=5)
@@ -813,6 +699,7 @@ def build_enemy_bat(out_path):
 
 def build(name):
     """Writes one model beside this file. The scene is emptied first, movement included."""
+    from relics import pad, portal, sanctum
     from courts import courtyard
     from grove import garden
     bpy.ops.wm.read_homefile(use_empty=True)
@@ -820,5 +707,5 @@ def build(name):
         "arcane": build_turret_arcane, "pyro": build_turret_pyro, "frost": build_turret_frost, "storm": build_turret_storm,
         "slime": build_enemy_slime, "goblin": build_enemy_goblin, "golem": build_enemy_golem, "bat": build_enemy_bat,
         "king": lambda path: build_enemy_golem(path, king=True),
-        "pad": build_pad, "portal": build_portal_gate, "sanctum": build_crystal_sanctum, "arena": courtyard, "decor": garden,
+        "pad": pad, "portal": portal, "sanctum": sanctum, "arena": courtyard, "decor": garden,
     }[name](os.path.join(HERE, name + ".glb"))

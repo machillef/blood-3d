@@ -105,6 +105,53 @@ class Batch:
         self.join(back, front)
         self.faces.extend((back[::-1], front))
 
+    def sweep(self, path, radii, colour, sides=6, closed=False):
+        """Tapered rods, claws and vines with a continuous cross section."""
+        p = [Vector(point) for point in path]
+        tangent = (p[1]-p[0]).normalized()
+        right = tangent.orthogonal().normalized()
+        rings = []
+        for k,point in enumerate(p):
+            low = p[k-1] if k or closed else point
+            high = p[(k+1)%len(p)] if closed or k+1<len(p) else point
+            tangent = (high-low).normalized()
+            right = (right-right.dot(tangent)*tangent).normalized()
+            up = tangent.cross(right)
+            r = radii[k] if isinstance(radii,(list,tuple)) else radii
+            ring = self.ring([tuple(point+r*(cos(a*tau/sides)*right+sin(a*tau/sides)*up))
+                              for a in range(sides)],colour)
+            if k:
+                self.join(rings[-1],ring)
+            rings.append(ring)
+        if closed:
+            self.join(rings[-1],rings[0])
+        else:
+            self.faces.extend([rings[0][::-1],rings[-1]])
+
+    def blade(self, base, left, tip, right, ridge, colour, depth):
+        """A ridged four-sided blade. The bright facet follows its long axis."""
+        mid = Vector(ridge)
+        back = tuple(mid+Vector(depth))
+        fan = self.ring([base,left,tip,right],colour)
+        front = self.vertex(ridge,tint(colour,1.28))
+        rear = self.vertex(back,tint(colour,.68))
+        normal = (Vector(left)-Vector(base)).cross(Vector(tip)-Vector(base))
+        if normal.dot(Vector(depth))>0:
+            fan.reverse()
+        for i in range(4):
+            self.faces.append((fan[i-1],fan[i],front))
+            self.faces.append((fan[i],fan[i-1],rear))
+
+    def inset(self, x, y, z, inner, outer, a, b, colour, steps=5):
+        """A narrow horizontal annulus or segment for flush inlays."""
+        for i in range(steps+1):
+            angle = a+(b-a)*i/steps
+            self.vertex(radial(x,y,inner,angle,z),colour)
+            self.vertex(radial(x,y,outer,angle,z),colour)
+            if i:
+                k = len(self.points)-4
+                self.faces.append((k,k+1,k+3,k+2))
+
     def object(self, *, atlas=None, uvs=None):
         if not self.points:
             return None
