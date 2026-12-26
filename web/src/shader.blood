@@ -307,7 +307,7 @@ void main() {
     }
     vec2 flat_at = along * c.x * stretch + vec2(-along.y, along.x) * c.y;
     v_age = a_flight.x;
-    v_width = max(0.004, a_spot.w * 0.63);
+    v_width = clamp(a_spot.w * 0.5, 0.004, 0.35);
     if (a_flight.w >= 5.0) {
         // One-sided strip of light travelling just above the ground.
         right = vec3(1.0, 0.0, 0.0);
@@ -315,6 +315,8 @@ void main() {
         float remain = 1.0 - min(v_age*1.37, 1.0);
         flat_at = c * (1.09 - remain*remain);
     } else if (a_flight.w >= 3.0) {
+        // Flame size is its full height. Fit the fade to the narrow base.
+        v_width = max(0.004, a_spot.w * 0.22);
         float grow = 0.73 + 0.27 * sin(v_age*4.7 + a_flight.w*7.0);
         flat_at = vec2(c.x * 0.39, (c.y+0.92) * 0.5 * grow);
     }
@@ -350,17 +352,19 @@ void main() {
     // Preserve hard occlusion for ground waves. Else fade both colour
     // and coverage together over part of the billboard's world radius.
     float wall = texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;
-    float gap = eye_depth(wall) - eye_depth(gl_FragCoord.z);
     if (v_seed >= 5.0) {
         float r = length(v_at);
         float pixel = max(fwidth(r), 0.003);
+        if (gl_FragCoord.z > wall) discard;
         float noise = dot_noise(v_at * 7.0 + v_seed*31.0);
         float d = 0.903 - r + (noise-0.5)*0.079;
         float crest = 1.0 - smoothstep(0.0, 0.026 + pixel, abs(d));
         float wake = smoothstep(-pixel, 0.075, d) * (1.0-smoothstep(0.07,0.32,d));
-        out_col = u_write * v_light * step(gl_FragCoord.z, wall) * (0.29+0.95*noise) * (crest + 0.33*wake);
+        out_col = u_write * v_light * (0.29+0.95*noise) * (crest + 0.33*wake);
         return;
     }
+    if (gl_FragCoord.z >= wall) discard;
+    float gap = eye_depth(wall) - eye_depth(gl_FragCoord.z);
     float fade = smoothstep(0.0, v_width, gap);
     if (v_seed >= 3.0) {
         float y = v_at.y*0.5 + 0.5;
