@@ -214,39 +214,151 @@ class Rig:
 
 
 def skitter(path):
-    """An oil-green scarab, hot eyes and a row of barbed dorsal plates."""
-    rig = Rig("#ff7532", 12, 0.028, 0.045)
-    body, plate, eye = rig.flesh, rig.armour, rig.fire
-    shell(body, (0, 0.034, 0.39), (0.359, 0.496, 0.296), DARK)
-    shell(body, (0, -0.347, 0.439), (0.279, 0.226, 0.215), "#324647")
-    for sign in (-1, 1):
+    """A temple scarab. Two jade wing cases open along a hot gold seam."""
+    rig = Rig("#ff9b39", 12, 0.027, 0.043, 3.3)
+    hide, plate, light = rig.flesh, rig.armour, rig.fire
+    jade, ink, malachite = "#159d88", "#132336", "#06564d"
+    shell(hide, (0, 0.091, 0.381), (0.365, 0.47, 0.254), ink, 10)
+    shell(hide, (0, -0.296, 0.431), (0.288, 0.249, 0.208), malachite)
+    shell(plate, (0, -0.186, 0.517), (0.391, 0.214, 0.226), "#2a8274", 10)
+    shell(hide, (0, -0.421, 0.434), (0.246, 0.201, 0.165), ink)
+    for s in (-1, 1):
         for k in range(3):
-            y = 0.269 - k * 0.198
-            edge = sign * (0.35 - 0.017 * k)
+            y = 0.211 - k * 0.149
             plate.blade(
-                (0, y - 0.147, 0.627),
-                (0, y + 0.265, 0.578),
-                (edge, y + 0.09, 0.457),
-                (edge, y - 0.17, 0.482),
-                (sign * 0.164, y, 0.729 - 0.024 * k),
-                ["#398479", "#4fa591", "#66bd9c"][k],
-                (0, 0, -0.294),
+                (s * 0.211, y - 0.088, 0.421),
+                (s * 0.347, y - 0.089, 0.376),
+                (s * 0.414, y + 0.219, 0.297),
+                (s * 0.279, y + 0.122, 0.331),
+                (s * 0.371, y + 0.046, 0.432),
+                malachite,
+                (-s * 0.086, 0, -0.089),
             )
-        body.sweep(
-            [(sign * 0.102, -0.428, 0.426), (sign * 0.232, -0.523, 0.31), (sign * 0.129, -0.687, 0.396)],
-            [0.105, 0.058, 0.007],
-            BONE,
-            5,
+        # A dark cut around the lens keeps the eye distinct from its brass mount.
+        shell(plate, (s * 0.193, -0.501, 0.495), (0.099, 0.098, 0.096), HONEY, 6)
+        shell(hide, (s * 0.192, -0.53, 0.503), (0.087, 0.096, 0.087), COAL, 6)
+        light.sweep(
+            [(s * 0.123, -0.598, 0.488), (s * 0.189, -0.608, 0.514), (s * 0.275, -0.558, 0.548)],
+            [0.013, 0.057, 0.014],
+            IVORY,
+            6,
         )
+        hide.beam((s * 0.141, -0.629, 0.559), (s * 0.267, -0.527, 0.6), 0.032, ink, 0.041, 5)
         plate.sweep(
-            [(sign * 0.185, -0.203, 0.531), (sign * 0.352, -0.127, 0.678), (sign * 0.374, 0.06, 0.924)],
-            [0.095, 0.071, 0.006],
-            GOLD,
-            5,
+            [
+                (s * 0.028, -0.545, 0.514),
+                (s * 0.186, -0.456, 0.607),
+                (s * 0.317, -0.331, 0.633),
+                (s * 0.382, -0.134, 0.607),
+            ],
+            [0.063, 0.073, 0.052, 0.015],
+            jade,
+            6,
         )
-        eye.beam((sign * 0.057, -0.572, 0.487), (sign * 0.218, -0.473, 0.546), 0.054, IVORY, 0.031, 5)
-    eye.beam((0, -0.245, 0.681), (0, 0.396, 0.628), 0.044, IVORY, 0.022, 4)
-    rig.bind("Carapace", (0, 0, 0.38), rig.body)
+        # Framing the head, a pair of recurved horns with bone tips.
+        horn = [
+            (s * 0.23, -0.321, 0.551),
+            (s * 0.335, -0.235, 0.629),
+            (s * 0.43, -0.114, 0.739),
+            (s * 0.374, 0.04, 0.849),
+            (s * 0.217, 0.08, 0.95),
+        ]
+        plate.curved(horn, [0.089, 0.087, 0.058, 0.037, 0.002], GOLD, 6, 2)
+        plate.beam(horn[2], horn[3], 0.061, "#aa5625", 0.045, 6)
+    plate.blade(
+        (0, -0.68, 0.362),
+        (-0.143, -0.464, 0.499),
+        (0, -0.125, 0.796),
+        (0.143, -0.464, 0.499),
+        (0, -0.491, 0.673),
+        HONEY,
+        (0, 0.097, -0.17),
+    )
+    shell(hide, (0, 0.216, 0.492), (0.272, 0.385, 0.226), ink, 9)
+    shell(light, (0, 0.202, 0.539), (0.151, 0.31, 0.203), IVORY, 8)
+    rig.bind("Carapace", (0, 0, 0.389), rig.body)
+    for s in (-1, 1):
+        # Jaws close around a target on alternate steps.
+        joint = (s * 0.136, -0.491, 0.389)
+        tip = (s * 0.219, -0.763, 0.413)
+        hide.curved(
+            [joint, (s * 0.266, -0.632, 0.304), tip, (s * 0.087, -0.82, 0.516)],
+            [0.071, 0.067, 0.052, 0.002],
+            BONE,
+            6,
+            2,
+        )
+        hide.beam((s * 0.254, -0.698, 0.335), (s * 0.089, -0.669, 0.378), 0.047, BONE, 0.003, 5)
+        plate.beam(joint, (s * 0.226, -0.597, 0.339), 0.104, GOLD, 0.082, 6)
+        rig.hinge(
+            f"Jaw {s}", "Carapace", joint, (0, 0, 1), lambda t, side=s: side * (0.036 + 0.242 * sin(t * tau))
+        )
+        # Arc across each cover, following its rolled outside edge to the belly.
+        prev = None
+        lips = []
+        band = []
+        for y, w, h in [
+            (-0.189, 0.203, 0.639),
+            (-0.092, 0.366, 0.723),
+            (0.062, 0.447, 0.764),
+            (0.216, 0.459, 0.738),
+            (0.387, 0.39, 0.657),
+            (0.54, 0.235, 0.526),
+            (0.614, 0.064, 0.423),
+        ]:
+            rim = []
+            for i, (u, v, c) in enumerate(
+                [
+                    (0.0, 0.986, malachite),
+                    (0.136, 1.0, jade),
+                    (0.427, 0.932, "#40c49b"),
+                    (0.694, 0.793, jade),
+                    (0.889, 0.575, "#12867e"),
+                    (1, 0.31, malachite),
+                    (0.976, 0.166, HONEY),
+                    (0.776, -0.011, ink),
+                    (0, 0.035, malachite),
+                ]
+            ):
+                p = (s * (0.024 + u * w), y, 0.353 + v * (h - 0.353))
+                if i == 2:
+                    lips.append(p)
+                if i == 4:
+                    band.append(p)
+                rim.append(plate.vertex(p, c))
+            if s < 0:
+                rim.reverse()
+            if prev:
+                plate.join(prev, rim)
+            else:
+                plate.faces.append(rim[::-1])
+            prev = rim
+        plate.faces.append(prev)
+        plate.sweep(lips, [0.012, 0.018, 0.021, 0.021, 0.018, 0.017, 0.003], GOLD, 5)
+        plate.sweep(band, [0.003, 0.01, 0.023, 0.018, 0.019, 0.008, 0.005], "#a3e0ae", 5)
+        for n in (2, 3, 4):
+            # Raised chevrons run across the convex back, between the two ridges.
+            a = Vector(lips[n])
+            b = Vector(band[n])
+            root = a.lerp(b, 0.22)
+            point = a.lerp(b, 0.73)
+            plate.sweep(
+                [
+                    root + Vector((0, -0.05, 0.019)),
+                    a.lerp(b, 0.45) + Vector((0, 0, 0.035)),
+                    point + Vector((0, 0.015, 0.024)),
+                ],
+                [0.007, 0.029, 0.004],
+                HONEY,
+                5,
+            )
+        rig.hinge(
+            f"Cover {s}",
+            "Carapace",
+            (s * 0.055, -0.175, 0.661),
+            (0, 0, 1),
+            lambda t, side=s: -side * (0.013 + 0.044 * (1 + sin(t * tau + 0.62))),
+        )
     for sign in (-1, 1):
         for k in range(3):
             y = (k - 1) * 0.24
@@ -259,9 +371,10 @@ def skitter(path):
                 0.4,
                 0.138,
                 0.087,
-                DARK,
-                "#449289",
+                ink,
+                "#327771",
             )
+    weather(hide, plate)
     rig.export(path)
 
 
