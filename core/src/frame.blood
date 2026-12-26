@@ -491,7 +491,7 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
 
 /// Uploads scene geometry/textures through `Gpu` and packs a single live frame without raytracing.
 pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
-    s.light_limits()?
+    s.light_limits(posed.shown)?
     sent.upload(lib, posed, .Web)?
     let (parts,joints,draws) = batches(s, lib, posed, mut sent, if s.air.reflections { .Plane } else { .Sky }, [], [])
     let (whole,bounds) = sent.seen.measure(posed, lib)
@@ -551,7 +551,7 @@ pub fn Stage.present(mut s: Stage, w: u32, h: u32) needs { Gpu } fails { Fault }
 
 /// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
 pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
-    s.light_limits()?
+    s.light_limits(posed.shown)?
     let card = Gpu.open(SHADER)?
     sent.upload(lib, posed, if shot.resident { .Game } else { .Visible })?
     let smooth: Vec<bool> = if shot.quick { [] } else { mirrors(s, lib, posed, sent) }
@@ -586,12 +586,12 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
 /// The part of `offset + i * step` behind the point: an even spread at any count.
 priv fn spread(i: u32, step: f32) -> f32 { let x = 0.5 + i.to_f32() * step; x - x.floor() }
 
-fn Lamp.shown(l: Lamp, s: Scene, posed: Posed) -> bool {
-    if l.parent != "" && s.find(l.parent) is .Some(i) { return posed.shown[i] }
+fn Lamp.shown(l: Lamp, s: Scene, shown: [bool]) -> bool {
+    if l.parent != "" && s.find(l.parent) is .Some(i) { return shown[i] }
     true
 }
 pub fn Lamp.active(l: Lamp, s: Scene, posed: Posed) -> bool {
-    l.intensity > 0.0 && l.color != 0 && l.shown(s,posed)
+    l.intensity > 0.0 && l.color != 0 && l.shown(s,posed.shown)
 }
 priv fn centre(s: Scene, posed: Posed, l: Lamp) -> math.Vec3 {
     if l.parent != "" && s.find(l.parent) is .Some(p) { posed.worlds[p].transform_point3(l.position) } else { l.position }

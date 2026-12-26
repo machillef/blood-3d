@@ -681,11 +681,13 @@ pub fn read_scene(v: std.json.Value) -> Scene fails { Fault } {
 }
 /// Games can add lights between draws. Verify the same packed limits for
 /// live frames as for scenes arriving from a file or a tool.
-fn Scene.light_limits(s: Scene) fails { Fault } {
-    if s.lamps.len() > MAX_LIGHTS { fail wrong("scene", "at most $MAX_LIGHTS point lights, not ${s.lamps.len()}") }
-    let shadows: u64 = 0
+fn Scene.light_limits(s: Scene, shown: [bool]) fails { Fault } {
+    let (slots, shadows) = (s.lamps.len(),0u64)
     for l in s.lamps {
+        // A shadow caster keeps its index on the native card, even
+        // while hidden. Only a hidden fill can lend its slot.
         if l.shadows { shadows += 1 }
+        else if slots > MAX_LIGHTS && !l.shown(s,shown) { slots -= 1 }
         if l.spot is .Some(b) {
             if !(b.direction.length() > 0.000001 && b.direction.length().is_finite()) { fail wrong("light ${l.id}","spot needs a nonzero direction") }
             if !(b.inner >= 0.0 && b.inner < b.outer && b.outer <= 90.0) {
@@ -693,6 +695,7 @@ fn Scene.light_limits(s: Scene) fails { Fault } {
             }
         }
     }
+    if slots > MAX_LIGHTS { fail wrong("scene", "at most $MAX_LIGHTS light slots, $slots required. Hide unused fills with their parent") }
     if shadows > 8 { fail wrong("scene", "at most 8 point lights with shadows, not $shadows. Set shadows to false on the others") }
 }
 
@@ -700,7 +703,6 @@ fn Scene.light_limits(s: Scene) fails { Fault } {
 pub fn sound(s: Scene) fails { Fault } {
     let seen: Set<str> = Set.new<str>()
     for n in s.nodes { if !seen.insert(n.id.clone()) { fail wrong("node ${n.id}", "this id is used twice") } }
-    s.light_limits()?
     for l in s.lamps {
         if !seen.insert(l.id.clone()) || l.id == "sun" { fail wrong("light ${l.id}", "this id is used twice") }
         if l.parent != "" && s.find(l.parent).is_none() { fail wrong("light ${l.id}", "there is no node \"${l.parent}\"") }
@@ -711,11 +713,19 @@ pub fn sound(s: Scene) fails { Fault } {
         let .Some(p) = s.find(n.parent) else { fail wrong("node ${n.id}", "there is no node \"${n.parent}\" to be its parent") }
         up.push(p)
     }
+    let shown: Vec<bool> = []
     for i in 0..up.len() {
-        let at = up[i]
-        for _ in 0..up.len() { if at < up.len() { at = up[at] } }
+        let at = i
+        let visible = true
+        for _ in 0..up.len() {
+            if at == up.len() { break }
+            if s.nodes[at].hidden { visible = false }
+            at = up[at]
+        }
         if at < up.len() { fail wrong("node ${s.nodes[i].id}", "its parents form a loop") }
+        shown.push(visible)
     }
+    s.light_limits(shown)?
 }
 pub fn scene_json(s: Scene) -> std.json.Value {
     let o = obj().put("blood3d", count(1)).put("name", text(s.name)).put("tick", count(s.tick))

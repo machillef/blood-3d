@@ -598,3 +598,31 @@ test "light tiles cover every ray crossing a bulb and keep all 24 bits" {
         }
     }
 }
+
+test "hidden rooms share fill slots and keep their shadow reservations" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r#"{"id":"stone","shape":{"kind":"box"}}"#)?
+        s.nodes.push(Node { id: "lamp", parent: "room" })
+        s.nodes.push(Node { id: "room", hidden: true })
+        s.lamps = [Lamp { id: "bulb-$k", shadows: false } for k in 0..MAX_LIGHTS-1]
+        s.lamps.push(Lamp { id: "cold", parent: "lamp" })
+        s.lamps.push(Lamp { id: "warm", parent: "lamp", shadows: false })
+        let file = read_scene(js(scene_json(s).encode()))?
+        assert file.lamps.len() == MAX_LIGHTS+1
+        let lib = Library.new()
+        let cast = lib.cast(s, "")
+        let shot = Shot { w: 64, h: 64, camera: s.camera, passes: 1 }
+        let sent = Sent.new()
+        let frame = pack_live(s,lib,pose(s,lib,cast),mut sent,shot)?
+        assert frame.lamps == 23 && frame.globals.len() == GLOBAL_WORDS
+        s.nodes[2].hidden = false
+        assert refused(scene_json(s).encode()).contains("at most 24")
+        assert (try pack_live(s,lib,pose(s,lib,cast),mut sent,shot)).is_err()
+        s.nodes[2].hidden = true
+        s.lamps.push(Lamp { id: "extra", shadows: false })
+        assert refused(scene_json(s).encode()).contains("at most 24")
+        assert (try pack_live(s,lib,pose(s,lib,cast),mut sent,shot)).is_err()
+        s.nodes[2].parent = "lamp"
+        assert refused(scene_json(s).encode()).contains("form a loop")
+    }
+}

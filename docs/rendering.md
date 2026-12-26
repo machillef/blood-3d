@@ -139,7 +139,12 @@ renderer needs to visit. The emitter size controls how a polished surface
 shows the light. The intensity describes the entire source, so growing the
 source spreads the reflection and lowers its peak.
 
-Use up to 24 lamps. The browser projects each bounding sphere into masks
+Each frame has 24 lamp slots. Fills under hidden parents can share
+slots across rooms. For example, switching between two harbours with
+16 lights each uses only 16 slots while one harbour stays hidden.
+Lights with shadows always reserve their slots to keep the native
+cube indices stable. A visible lamp with intensity zero also reserves
+a slot. The browser projects each bounding sphere into masks
 for 48 columns and 28 rows of the view. Each fragment intersects two masks
 and visits the set bits, checking the actual distance as well. Turn shadows
 off on fill lamps and frequent flashes with `shadows: false`. Both backends
