@@ -47,6 +47,29 @@ class Renderer(unittest.TestCase):
         self.assertLess(row[200], 40)
         self.assertGreater(row[520], 90)
 
+    def test_a_reflection_box_projects_the_set_without_game_actors(self):
+        self.nodes.append(dict(id="walls", reflection_box=dict(size=[8, 6, 4])))
+        for i, (x, color) in enumerate([(-1.35, "#ff1400"), (0.65, "#0fc700"), (2.65, "#001fff")]):
+            self.nodes.append(dict(id=f"window{i}", parent="walls", position=[x, -1.5, 2.025],
+                                   shape=dict(kind="box", size=[2, 3, 0.05]), material=dict(glow=color)))
+        # Behind the eye, a white wall would cover every window if included.
+        self.nodes.append(dict(id="actor", position=[0, -2, 1.68], shape=dict(kind="box", size=[8, 4, 0.02]),
+                               material=dict(glow="#ffffff", strength=5)))
+        for i, r in enumerate([0.04, 0.8]):
+            self.nodes.append(dict(id=f"mirror{i}", position=[0, 0.04 - i * 0.8, -0.1],
+                                   shape=dict(kind="box", size=[7, 0.76, 0.2]),
+                                   material=dict(color="#ffffff", metallic=1, roughness=r)))
+        rows = self.picture("800x480", "0,110,800,210", camera=dict(eye=[0, 0, 1.5], target=[0, 0, 0], fov=60),
+                            sun=dict(intensity=0))
+        # The virtual camera sees the two transitions 1.5 + 2 metres away.
+        sharp, rough = rows[40], rows[200]
+        for channel, x in enumerate([-0.35, 1.65]):
+            at = 400 + 240 * x / (3.5 * math.tan(math.pi / 6))
+            crossing = next(i for i, rgb in enumerate(sharp) if rgb[channel + 1] > max(rgb[channel], 80))
+            self.assertAlmostEqual(at, crossing, delta=9)
+        self.assertGreater(sharp[465][1] - rough[465][1], 45)
+        self.assertLess(max(sharp[465][0], sharp[465][2]), 55)
+
     def test_linear_sampler_does_not_filter_across_light_charts(self):
         self.nodes.extend(atlas_pair(self.dir))
         row = self.picture("800x480", "340,237,120,6", camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=7.5),

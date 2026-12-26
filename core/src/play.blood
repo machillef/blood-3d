@@ -153,6 +153,9 @@ pub struct Stage {
     pub scene: Scene
     pub set: Session
     pub cast: Cast
+    /// Authored transforms and paints for maps with baked reflection sets.
+    /// Runtime placement, including actors spawned later, cannot change them.
+    scenery_nodes: Vec<Node> = []
     pub walls: Vec<Solid> = []
     pub hud: Hud = Hud {}
     /// Current frame only. The game can mark a surface without adding geometry to the pose.
@@ -175,11 +178,16 @@ pub fn Stage.open(path: str) -> Stage needs { std.sys.Fs } fails { Fault } {
     let set = Session.new()
     let cast = set.lib.cast(scene, folder(path))
     for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: "node \"${t.node}\": ${t.fault.says}", hint: t.fault.hint.clone() } }
-    Stage { scene, set, cast }
+    let scenery_nodes: Vec<Node> = []
+    for n in scene.nodes {
+        if n.reflection_box.is_some() { scenery_nodes = scene.nodes.clone(); break }
+    }
+    Stage { scene, set, cast, scenery_nodes }
 }
 /// One more of a node, without what is below it. Its model is already in memory, so a game can do this at any tick.
 pub fn Stage.spawn(mut s: Stage, of: u64) -> u64 {
     let n = s.scene.nodes[of].clone()
+    n.reflection_box = .None
     n.id = "${n.id}+${s.scene.nodes.len()}"
     s.scene.nodes.push(n)
     s.cast.models.push(s.cast.models[of])

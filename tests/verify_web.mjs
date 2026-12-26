@@ -231,6 +231,9 @@ try {
     assert.deepEqual(config.targets.low[16], config.targets.high[16]);
     assert.ok(config.targets.low[2][0] < config.targets.high[2][0]);
     assert.deepEqual(config.targets.ultra[14], [96, 768]);
+    assert.deepEqual(config.targets.high[25], [576, 192]);
+    assert.ok(!config.targets.medium[25] && !config.targets.low[25]);
+    assert.ok(!config.targets.high[26], "discard temporary probe faces after filtering");
     assert.deepEqual(config.targets.ultra[2], [2560, 1440]);
     assert.deepEqual(config.targets.ultra[20], config.targets.ultra[2]);
     assert.ok(!config.targets.high[20] && !config.targets.ultra[13]);

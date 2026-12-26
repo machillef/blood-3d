@@ -172,7 +172,11 @@ function trackStorage() {
     const tex = bound[unit], old = level ? textures.get(tex) : 0;
     textures.set(tex, old + w * h * (format === proto.RGBA32F ? 16 : 4));
   });
-  hook("texStorage2D", (_,levels,format,w,h) => targets.set(bound[unit], w*h*(format === proto.R8 ? 1 : format === proto.RGBA16F ? 8 : 4)));
+  hook("texStorage2D", (_,levels,format,w,h) => {
+    let pixels = 0;
+    for (let i = 0; i < levels; i++) pixels += Math.max(1, w >> i) * Math.max(1, h >> i);
+    targets.set(bound[unit], pixels * (format === proto.R8 ? 1 : format === proto.RGBA16F ? 8 : 4));
+  });
   hook("deleteTexture", tex => { textures.delete(tex); targets.delete(tex); });
   hook("bindRenderbuffer", (_,rb) => { boundBuffer.rb = rb; });
   hook("renderbufferStorage", (_,format,w,h) => targets.set(boundBuffer.rb, w*h*4));

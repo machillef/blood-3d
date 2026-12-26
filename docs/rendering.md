@@ -1,0 +1,118 @@
+# Lighting a Blood scene
+
+Use the same scene JSON through the CLI and MCP. The browser compiles the
+materials, light lists and passes from Blood. Native stills have a separate
+WGSL pipeline with stochastic sampling and ray intersections. Compare game
+state and geometry across backends and use each backend's own images to
+judge its lighting.
+
+## Light sources
+
+`light --id sun --size 3` sets a three-degree angular **diameter**. For a
+local lamp, `size` is a diameter in metres. A point can still have a large
+`range`. The range controls the falloff window and the set of surfaces the
+renderer needs to visit. The emitter size controls how a polished surface
+shows the light. The intensity describes the entire source, so growing the
+source spreads the reflection and lowers its peak.
+
+Use up to 24 lamps. The browser projects each bounding sphere into masks
+for 48 columns and 28 rows of the view. Each fragment intersects two masks
+and visits the set bits, checking the actual distance as well. Turn shadows
+off on transient and fill lamps. A native scene can spend up to eight cubes
+on shadowed lamps. WebGL shadows come from the sun.
+
+### A finite source on a glossy surface
+
+High and Ultra approximate the average GGX lobe over the disc of the source.
+Native quick looks do the same. Multiple native passes already sample the
+solar disc and shadowed bulbs. Unshadowed bulbs still use the disc estimate.
+
+For the core of the lobe, model the light as a uniform disc of squared
+radius `b²` in the plane of half vectors. The average of the normalized
+radial peak `a² / (π (a² + x²)²)` over that disc at distance `x` is
+
+```text
+t = a² + x² - b²
+r = sqrt(t² + 4 a² b²)
+D = (1 - t/r) / (2 π b²)
+```
+
+Here `a` is roughness squared. For nonnegative `t`, use the algebraically
+equivalent `2 a² / (π r (r + t))` to keep the small-source limit stable.
+In the shaders, the angular radius sets the projected area. At grazing
+angles a circular footprint in half-vector space can give a stretched
+reflection. As the source grows relative to the lobe, the estimate moves
+towards angular distance from the mirror ray. Fresnel, masking and the
+diffuse cosine still use the centre direction. The approximation is least
+accurate when the light straddles the surface horizon.
+
+A useful counterexample for testing this approximation is a row of metal
+plates tilted by 60 degrees. Compare a point, a representative point on the
+source and the disc result with a reference that integrates the incident
+directions with equal solid angle. Check both brightness and the transition
+at the rim. Background on the representative point method is in
+[Real Shading in Unreal Engine 4](https://de45xmedrsdbp.cloudfront.net/Resources/files/2013SiggraphPresentationsNotes-26915738.pdf).
+
+## Environmental light
+
+Set `environment.probe` to 1 to use a procedurally lit sky on Medium and
+above. The default is 0 for existing scenes. Values between these blend
+with the analytical hemisphere model. The sky has six roughness slices,
+a cosine-weighted irradiance slice and a split-sum BRDF table. Precomputing
+weights for the zenith, horizon and ground lets the colours change without
+reintegrating the sky. The sun stays separate.
+
+### Local reflections
+
+For a fixed set, put a `reflection_box` on a stationary root. A group works
+as well as a model. Give the walls and terrain that root as their parent.
+Keep the actors and anything the player builds outside that subtree.
+
+```json
+{
+  "id": "hall",
+  "reflection_box": {
+    "center": [0, 2, 0],
+    "size": [16, 6, 12],
+    "strength": 0.9
+  }
+}
+```
+
+The dimensions are full widths along world X, Y, Z in metres. Place the
+centre in open space. Line up the boundaries with the surfaces a mirror
+would show. On High and Ultra the first visible box with positive strength
+provides a local environment when reflections and the sky probe are on.
+Switching the visibility of scenery roots can select a different map.
+
+High uses the box only on reflective materials. The renderer checks the
+smoothest and most metallic texels at upload time, accounting for the
+material factors. A roughness below 0.34 or metallic above 0.18 qualifies,
+except on thin sheets. Ultra also brings the local colour into matte
+surfaces. Medium and Low skip the capture. Native ray reflections keep
+using the actual scene.
+
+The reflected ray intersects the box in world space. Its hit point,
+viewed from the capture centre, supplies the direction to sample. This
+[box projection](https://developer.arm.com/community/arm-community-blogs/b/mobile-graphics-and-gaming-blog/posts/reflections-based-on-local-cubemaps-in-unity)
+works best near the centre and fades back to the sky at the edges. Local
+colour is premultiplied by coverage so a view of the sky through an opening
+lets the ordinary sky lighting through.
+
+The capture uses authored transforms, clips at the start of the scene,
+the key light, sky fill and emissive maps. Rigid cutouts cast shadows in
+the capture. Skinned and transparent parts are omitted. The set is static
+even after seeking a replay or restoring a lost WebGL context. Changing the
+sun or the sky palette requires a new capture. Keep these fixed on maps
+that use a box. Exposure and cloud motion do not require a recapture.
+
+A temporary strip of six 90-degree views supplies a small filtered atlas.
+Keep the sharp faces separate to preserve straight lines on smooth metal.
+Use octahedral coordinates for the broader lobes and irradiance. Filtered
+importance sampling selects a mip per direction using the solid angle of
+the sample and its location on the cube face. Limit the footprint to the
+current face at both trilinear levels. At 96 pixels per face the resident
+atlas is 576 × 192, using 864 KiB in RGBA16F or 432 KiB in sRGB8 with
+8-bit alpha on the fixed-point fallback. See
+[Filtered Importance Sampling](https://cgg.mff.cuni.cz/~jaroslav/papers/2008-egsr-fis/2008-egsr-fis-final-embedded.pdf)
+and the [Khronos IBL sampler](https://github.com/KhronosGroup/glTF-IBL-Sampler).

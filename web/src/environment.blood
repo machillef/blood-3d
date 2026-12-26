@@ -2,13 +2,39 @@
 /// rather than their colours so a change in the weather needs no new convolution.
 namespace b3d_web
 
+pub const FACE_UV: str = r#"
+// A strip of 90 degree views, +X -X +Y -Y +Z -Z. The two polar cameras
+// use -Z for up. Keep the bilinear footprints inside each face.
+vec2 face_uv(vec3 d, float pad) {
+    vec3 a = abs(d);
+    vec2 p;
+    float face;
+    if (a.x >= max(a.y,a.z)) {
+        p = vec2(sign(d.x)*d.z,d.y)/a.x;
+        face = d.x > 0.0 ? 0.0 : 1.0;
+    } else if (a.y >= a.z) {
+        p = vec2(-sign(d.y)*d.x,-d.z)/a.y;
+        face = d.y > 0.0 ? 2.0 : 3.0;
+    } else {
+        p = vec2(-sign(d.z)*d.x,d.y)/a.z;
+        face = d.z > 0.0 ? 4.0 : 5.0;
+    }
+    p = clamp(0.5*p+0.5,vec2(pad),vec2(1.0-pad));
+    return vec2((p.x+face)/6.0,p.y);
+}
+"#
+
 /// Eight square slices. 0..5 hold increasingly rough GGX reflections,
 /// 6 holds cosine-weighted irradiance / pi and 7 the split-sum BRDF.
 /// These bounded weights fit in RGB10_A2 at half scale on all WebGL2 devices.
 pub const PROBE_FS: str = r#"#version 300 es
 precision highp float;
+#include_room
 in vec2 v_uv;
 out vec4 out_col;
+#ifdef LOCAL
+uniform highp sampler2D u_faces;
+#endif
 
 vec3 direction(vec2 uv) {
     vec2 p = uv * 2.0 - 1.0;
@@ -18,9 +44,20 @@ vec3 direction(vec2 uv) {
     return normalize(v.xzy);
 }
 
+#ifdef LOCAL
+vec4 radiance(vec3 d, float footprint) {
+    // Match each filtered tap to its solid angle. Near cube corners
+    // texels subtend less sky. Inset both trilinear levels on the strip.
+    float major = max(abs(d.x),max(abs(d.y),abs(d.z)));
+    float size = float(textureSize(u_faces,0).y);
+    float lod = clamp(log2(size*footprint*inversesqrt(major*major*major)),0.0,4.0);
+    float pad = 0.5*exp2(ceil(lod))/size;
+    return textureLod(u_faces,face_uv(d,pad),lod);
+}
+#else
 // A serrated dark skyline, strips of bright cloud and an opening in the canopy.
 // The sun itself is a direct light and must not appear a second time here.
-vec3 radiance(vec3 d) {
+vec4 radiance(vec3 d) {
     float band = sin(13.0*d.x + 4.0*d.z) * sin(24.0*d.z - 9.0*d.x);
     float hills = 0.065 + 0.12*band + 0.038*sin(39.0*d.x + 61.0*d.z);
     float sky = smoothstep(hills, hills + 0.028, d.y);
@@ -28,21 +65,32 @@ vec3 radiance(vec3 d) {
     float cloud = smoothstep(0.43, 0.73, sin(27.0*d.y + 5.0*d.x + 2.2*band) * sin(6.0*d.z + 3.0*d.x));
     vec3 weights = vec3(blue, (1.0 - blue) * 0.74 + 0.8*cloud, 0.0);
     vec3 land = vec3(0.0, 0.0, (0.53 + 0.25*band) * (1.0 - 0.64*smoothstep(-0.4,0.0,d.y)));
-    return mix(land, weights, sky);
+    return vec4(0.5*mix(land, weights, sky),1.0);
 }
+#endif
 
 void main() {
-    int slice = int(v_uv.y * 8.0);
-    vec2 uv = vec2(v_uv.x, fract(v_uv.y * 8.0));
+#ifdef LOCAL
+    // Keep six undistorted sharp faces below the five rough lobes and
+    // irradiance. Coarse octahedral texels visibly stair-step straight edges.
+    if (v_uv.y < 0.5) { out_col = textureLod(u_faces,vec2(v_uv.x,v_uv.y*2.0),0.0); return; }
+    int slice = 1 + int(v_uv.x*6.0);
+    vec2 uv = vec2(fract(v_uv.x*6.0), v_uv.y*2.0-1.0);
+#else
+    int slice = int(v_uv.y*8.0);
+    vec2 uv = vec2(v_uv.x, fract(v_uv.y*8.0));
+#endif
     vec3 n = direction(uv);
-    if (slice == 0) { out_col = vec4(radiance(n)*0.5,1.0); return; }
+#ifndef LOCAL
+    if (slice == 0) { out_col = radiance(n); return; }
+#endif
     vec3 right = normalize(cross(abs(n.y) < 0.95 ? vec3(0,1,0) : vec3(1,0,0), n));
     mat3 basis = mat3(right,cross(n,right),n);
     float rough = slice == 7 ? uv.y : float(slice) * 0.2;
     float a = max(0.001, rough * rough);
     float nv = uv.x;
     vec3 v = vec3(sqrt(1.0 - nv*nv),0,nv);
-    vec3 sum = vec3(0.0);
+    vec4 sum = vec4(0.0);
     float weight = 0.0;
     vec2 dir = vec2(1.0,0.0);
     for (int i = 0; i < 64; ++i) {
@@ -56,16 +104,23 @@ void main() {
             float k = 0.5*a;
             float vis = nl*vh / max(1e-6, z * mix(nv,1.0,k) * mix(nl,1.0,k));
             float f = pow(1.0 - min(1.0,vh), 5.0);
-            sum.xy += vec2(1.0-f,f)*vis;
+            sum.xy += vec2(1.0-f,f)*(vis*0.5);
             weight += 1.0;
         } else {
             vec3 l = slice == 6 ? h : 2.0*z*h - vec3(0,0,1);
             float w = slice == 6 ? 1.0 : max(l.z, 0.0);
+#ifdef LOCAL
+            // sqrt(1/(4 * samples * PDF)), for cosine or reflected GGX.
+            // Narrow to 60% to allow for overlap between bilinear taps.
+            float width = slice == 6 ? 0.5*inversesqrt(z) : (1.0+(a*a-1.0)*z*z)/a;
+            sum += radiance(basis*l,0.6*width*sqrt(3.14159/64.0))*w;
+#else
             sum += radiance(basis*l)*w;
+#endif
             weight += w;
         }
     }
-    out_col = vec4(0.5*sum / max(weight,1e-5), 1.0);
+    out_col = sum / max(weight,1e-5);
 }
 "#
 

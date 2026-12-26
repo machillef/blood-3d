@@ -39,15 +39,15 @@ pub struct Sent {
     key: str, first: Vec<(u32, u32)>, starts: Vec<u64>, images: Vec<u64>
     /// Each material has five slots. A single atlas may need several alpha coverage rules.
     materials: Vec<u64>, slots: Vec<[u32; 5]>
-    /// The smallest roughness in each image that is used as a roughness map.
-    least: Vec<f32>
+    /// The smoothest and most metallic texels of a packed ORM map.
+    extrema: Vec<math.Vec2>
     /// For reflections: the key they were made for, the tree of each part and the swatch of each image.
     woven: str, roots: Vec<u32>, layers: Vec<u32>
     /// What the shadow cube of each lamp on the card was drawn from, 0 when that is not known.
     lit: Vec<u64>
     seen: Seen
 }
-pub fn Sent.new() -> Sent { Sent { key: "", first: [], materials: [], slots: [], starts: [], images: [], least: [], woven: "", roots: [], layers: [], lit: [], seen: Seen {} } }
+pub fn Sent.new() -> Sent { Sent { key: "", first: [], materials: [], slots: [], starts: [], images: [], extrema: [], woven: "", roots: [], layers: [], lit: [], seen: Seen {} } }
 
 /// Models exported separately often embed the same atlas. Sample a few
 /// bytes to find a candidate, then check every byte before sharing its slot.
@@ -85,14 +85,14 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
     u.woven = ""
     u.lit = [0u64 for _ in u.lit]
     Gpu.forget()?
-    u.least.clear(); u.first.clear(); u.slots.clear(); u.materials.clear(); u.starts.clear(); u.images.clear()
+    u.extrema.clear(); u.first.clear(); u.slots.clear(); u.materials.clear(); u.starts.clear(); u.images.clear()
     let verts: Vec<u32> = []
     let index: Vec<u32> = []
     let uploads = Uploads { shared: Map.new<str, (u64, u64, u32)>() }
     let table = srgb_table()
     for i in 0..used.len() {
         u.starts.push(u.first.len())
-        u.images.push(u.least.len())
+        u.images.push(u.extrema.len())
         u.materials.push(u.slots.len())
         if !used[i] { continue }
         for m in lib.models[i].meshes { for p in m.parts {
@@ -116,9 +116,14 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
         }
         for k in 0..lib.models[i].images.len() {
             let img = lib.models[i].images[k]
-            let least: u8 = 255
-            if (for m in lib.models[i].materials { if m.rough_map == .Some(k) { break true } } else { false }) { for x in 0..img.pixels.len() / 4 { least = std.num.min(least, img.pixels[x * 4 + 1]) } }
-            u.least.push(least.to_f32() / 255.0)
+            let (least,most) = (255u8,0u8)
+            if (for m in lib.models[i].materials { if m.rough_map == .Some(k) { break true } } else { false }) {
+                for x in 0..img.pixels.len()/4 {
+                    least = std.num.min(least,img.pixels[x*4+1])
+                    most = std.num.max(most,img.pixels[x*4+2])
+                }
+            }
+            u.extrema.push(math.Vec2.new(least.to_f32()/255.0, most.to_f32()/255.0))
         }
     }
     if index.len() > 0 { Gpu.geometry(verts, index)? }
@@ -369,7 +374,15 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, sent: Sent, reflection: Re
         let mirrored = d.world.matrix3().determinant() < 0.0
         for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }, if k.normal_map.is_some() { k.relief } else { 0.0 }, if k.shade_map.is_some() { k.shade } else { 0.0 }] { parts.push(x) }
         let first = sent.images[d.model]
-        for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) && rays { sent.layers[first + i].to_f32() } else { 0.0 }) }
+        if rays {
+            for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) { sent.layers[first + i].to_f32() } else { 0.0 }) }
+        } else {
+            // A factor of 1 can mean a matte stone atlas or polished
+            // bronze. Use the texture range to select the live shader.
+            let span = if k.rough_map is .Some(i) { sent.extrema[first+i] } else { math.Vec2.ONE }
+            parts.push(span.x*k.roughness)
+            parts.push(span.y*k.metallic)
+        }
         // A skinned part lies in its tree as it stands in the scene.
         put_rows(mut parts, if !rays || d.joints.is_some() { math.Transform.IDENTITY } else { d.world.try_inverse() ?? math.Transform.IDENTITY })
         // A live camera can reuse the native ray tree slots for a planar
@@ -406,6 +419,39 @@ pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Sho
     let live = Shot { passes: 1, quick: true, ..shot }
     let frame = globals(s, posed, whole, live, 0, 1.0, [])
     Packed { w: live.w, h: live.h, lamps: frame[71].to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: frame }
+}
+
+/// A reflection set has static geometry. Relight it if the key light or
+/// sky palette changes, but not for a different view, exposure or tick.
+pub fn Scene.reflection_set(s: Scene) -> Option<(u64, ReflectionBox, u64)> {
+    if !s.air.reflections || s.air.probe == 0.0 { return .None }
+    for i in 0..s.nodes.len() {
+        let .Some(box) = s.nodes[i].reflection_box else { continue }
+        if s.nodes[i].hidden || box.strength <= 0.0 { continue }
+        let key = Digest {}
+        key.word(i)
+        key.vec(box.center)
+        key.vec(s.sun.shadow_center)
+        for x in [s.sun.azimuth, s.sun.elevation, s.sun.intensity, s.sun.shadow_radius, s.air.ambient] { key.float(x) }
+        for c in [s.sun.color, s.air.zenith, s.air.horizon, s.air.ground] { key.word(c.to_u64()) }
+        return .Some((i,box,key.h))
+    }
+    .None
+}
+
+/// Reconstruct the set even when a replay seeks directly to combat. Only
+/// this subtree casts shadows here. A tower or actor never leaves a ghost.
+pub fn Stage.scenery(mut stage: Stage, root: u64) -> Packed needs { Gpu } fails { Fault } {
+    let nodes = if root < stage.scenery_nodes.len() { stage.scenery_nodes.clone() } else { stage.scene.nodes.clone() }
+    let s = Scene { name: "", sun: stage.scene.sun, nodes
+        air: Air { fog: math.Vec2.ZERO, reflections: false, ..stage.scene.air } }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].parent == "" { s.nodes[i].hidden = i != root }
+    }
+    let posed = pose(s,stage.set.lib,stage.cast)
+    posed.draws = [d for d in posed.draws if d.joints.is_none()]
+    posed.joints.clear()
+    pack_live(s,stage.set.lib,posed,mut stage.set.sent,Shot { w: 1, h: 1, passes: 1, camera: s.camera })?
 }
 
 /// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.

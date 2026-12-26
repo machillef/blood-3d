@@ -32,12 +32,15 @@ priv const FOCUS_BASE: i32 = 21
 priv const FOCUS: i32 = 22
 priv const OVERLAY: i32 = 23
 priv const CASTERS: i32 = 24
+priv const LOCAL: i32 = 25
+priv const FACES: i32 = 26
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
 pub struct Progs {
     pub part: u32 = 0
     pub tier: [u32; 4] = [0; 4]
+    polished: u32 = 0
     sheet: [u32; 4] = [0; 4]
     pub reflected: u32 = 0
     pub planar: u32 = 0
@@ -51,6 +54,8 @@ pub struct Progs {
     pub contact: u32 = 0
     pub bilateral: u32 = 0
     pub probe: u32 = 0
+    local: u32 = 0
+    local_key: u64 = 0
     pub sky: u32 = 0
     pub bloom: u32 = 0
     pub aa: u32 = 0
@@ -65,7 +70,7 @@ pub struct Progs {
 }
 
 priv fn lighting() -> str {
-    LIGHT.replace("#include_lens", LENS).replace("#include_probe", PROBE_SAMPLE).replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_transmission", TRANSMISSION)
+    LIGHT.replace("#include_lens", LENS).replace("#include_probe", "$FACE_UV\n$PROBE_SAMPLE").replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_transmission", TRANSMISSION)
 }
 
 pub fn Progs.compile() -> Progs needs { Gl } {
@@ -86,7 +91,7 @@ pub fn Progs.compile() -> Progs needs { Gl } {
         half_depth: Gl.program("half_depth", POST_VS, HALF_DEPTH_FS.replace("#include_lens", if Gl.float_bits() == 16 { "#define HALF_ONLY\n$LENS" } else { LENS }))
         contact: Gl.program("contact", POST_VS, CONTACT_FS.replace("#include_lens", LENS))
         bilateral: Gl.program("bilateral", POST_VS, BILATERAL_FS.replace("#include_lens", LENS))
-        probe: Gl.program("probe", POST_VS, PROBE_FS)
+        probe: Gl.program("probe", POST_VS, PROBE_FS.replace("#include_room",""))
         sky: Gl.program("sky", POST_VS, SKY_FS)
         bloom: Gl.program("bloom", POST_VS, BLOOM_FS)
         aa: Gl.program("aa", POST_VS, AA_FS)
@@ -122,6 +127,7 @@ priv fn u4(name: str, g: [f32], at: u64) needs { Gl } {
 @derive(Copy)
 priv struct View {
     w: i32, h: i32, out_w: i32, out_h: i32, footprint: i32
+    room: Option<b3d.ReflectionBox> = .None
     map: i32, quality: i32, debug: i32
     contact: f32, probe: f32, sun_size: f32, penumbra: f32, store: f64, clouds: f32, drift: f64, haze: f32, height: f32
 }
@@ -167,6 +173,11 @@ priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
         Gl.uniform_vec4("u_air", (v.haze*v.height).to_f64(), 1.0/v.height.to_f64(), origin.to_f64(), v.haze.to_f64())
     } else { Gl.uniform_vec4("u_air", 0.0,0.0,0.0,0.0) }
     Gl.uniform_int("u_probe", 8)
+    if v.room is .Some(b) {
+        Gl.uniform_int("u_local", 13)
+        Gl.uniform_vec4("u_box", b.center.x.to_f64(), b.center.y.to_f64(), b.center.z.to_f64(), b.strength.to_f64())
+        Gl.uniform_vec4("u_half", 0.5*b.size.x.to_f64(), 0.5*b.size.y.to_f64(), 0.5*b.size.z.to_f64(), 0.0)
+    } else { Gl.uniform_vec4("u_box", 0.0, 0.0, 0.0, 0.0) }
     output_gain(v)
     Gl.uniform_vec4("u_frame", 1.0 / v.w.to_f64(), 1.0 / v.h.to_f64(), v.map.to_f64(), v.sun_size.to_f64())
     Gl.uniform_vec4("u_surface", v.contact.to_f64(), v.probe.to_f64(), v.quality.to_f64(), v.debug.to_f64())
@@ -281,8 +292,8 @@ priv fn focus(mut progs: Progs, c: b3d.Camera, v: View, g: [f32]) -> [f32; 4] ne
 }
 
 /// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
-pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Scene, auto_level: i32) needs { Gl } {
-    let (air, sun_size, tick) = (scene.air,scene.sun.size,scene.tick)
+pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto_level: i32) needs { Gl } {
+    let (air, sun_size, tick) = (stage.scene.air,stage.scene.sun.size,stage.scene.tick)
     let requested = Gl.quality()
     let quality = if requested == 4 { auto_level } else { requested }
     let view = Gl.view()
@@ -340,6 +351,16 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Sce
         Gl.use_program(progs.clouds)
         Gl.draw_arrays(TRIANGLES, 0, 3)
     }
+    if quality >= 2 && limit >= 768 && stage.scene.reflection_set() is .Some((root,b,key)) {
+        if !Gl.allocated(LOCAL) || progs.local_key != key {
+            let model = provide { WebGlUpload } { try stage.scenery(root) }
+            if model is .Ok(set) {
+                capture(mut progs, set, b.center)
+                progs.local_key = key
+            }
+        }
+        if Gl.allocated(LOCAL) && progs.local_key == key { v.room = .Some(b) }
+    } else { Gl.release(LOCAL) }
     let g = p.globals
     let draw_count = p.draws.len() / 9
 
@@ -366,12 +387,11 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Sce
         }
     }
     if plane is .Some(y) {
-        if progs.reflected == 0 {
+        if progs.planar == 0 {
             let source = lighting()
-            progs.reflected = Gl.program("reflection", PART_VS, REFLECT_FS.replace("#include_filter", SKY_FILTER).replace("#include_transmission", TRANSMISSION))
             progs.planar = Gl.program("planar", PART_VS, PART_FS.replace("#include_light", "#define PLANAR\n$source"))
         }
-        mirror(progs.reflected, p, v, y)
+        mirror(mut progs, p, v, y)
     } else { Gl.release(MIRROR) }
 
     // 2. HDR Scene Pass
@@ -399,6 +419,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Sce
     Gl.bind_fbo_tex(6, 5)
     Gl.bind_fbo_tex(7, CONTACT)
     Gl.bind_fbo_tex(8, PROBE)
+    Gl.bind_fbo_tex(13, LOCAL)
     let tiles = p.light_tiles(48,28)
     if v.haze > 0.0 { scatter(mut progs, v, g, tiles) } else { Gl.release(HAZE) }
     Gl.bind_fbo_tex(11, HAZE)
@@ -408,6 +429,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Sce
         Gl.use_program(progs.floor)
         light(g, v, tiles)
         u4("u_floor", g, 80)
+        Gl.uniform_vec4("u_maps",0.0,0.0,0.0,if g[83] < 0.34 { 1.0 } else { 0.0 })
         u4("u_center", g, 84)
         Gl.draw_arrays(TRIANGLES, 0, 6)
     }
@@ -431,6 +453,17 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Sce
         sheet = progs.sheet[i]
         materials(sheet, g, v, tiles)
     }
+    // On High, keep the box projection out of the program that covers
+    // most of the ground. Ultra uses the local probe for all materials.
+    let finish = solid
+    if quality == 2 && fast && v.room.is_some() {
+        if progs.polished == 0 {
+            let source = lighting()
+            progs.polished = Gl.program("polished", PART_VS, PART_FS.replace("#include_light", "#define TIER 2\n#define POLISHED\n$source"))
+        }
+        finish = progs.polished
+        materials(finish, g, v, tiles)
+    }
     materials(solid, g, v, tiles)
     let active = solid
     let masked = false
@@ -448,7 +481,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Sce
             masked = holes
             if holes { Gl.enable(BLEND) } else { Gl.disable(BLEND) }
         }
-        let next = if water { progs.planar } else if p.parts[po+51] > 0.0 { sheet } else { solid }
+        let next = if water { progs.planar } else if p.parts[po+51] > 0.0 { sheet } else if finish != solid && polished(p,po) { finish } else { solid }
         if next != active { Gl.use_program(next); active = next }
         if !fast || next != solid { u4("u_thin", p.parts, po+48) }
         draw_part(p, n)
@@ -487,7 +520,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Sce
         active = progs.sky
         for n in trans {
             let po = n*b3d.PART_WORDS
-            let next = if p.parts[po+51] > 0.0 { sheet } else { solid }
+            let next = if p.parts[po+51] > 0.0 { sheet } else if finish != solid && polished(p,po) { finish } else { solid }
             if next != active { Gl.use_program(next); active = next }
             if !fast || next != solid { u4("u_thin", p.parts, po+48) }
             draw_part(p, n)
@@ -497,8 +530,8 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Sce
     Gl.disable(CULL_FACE)
 
     // 2e. Sparks, smoke and fire, already in order. Their light is multiplied by their cover beforehand.
-    if fx.count() > 0 && (view == 0 || view == 7) {
-        let motes = fx.rows(scene)
+    if stage.fx.count() > 0 && (view == 0 || view == 7) {
+        let motes = stage.fx.rows(stage.scene)
         target(OVERLAY, w, h)
         Gl.disable(DEPTH_TEST)
         Gl.use_program(progs.mote)
@@ -561,8 +594,8 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Sce
         progs.saturation = g[b3d.GRADE+1]
     }
 
-    let circle = if view == 0 && quality > 0 && scene.camera.ortho == 0.0 && scene.camera.aperture > 0.0 {
-        focus(mut progs, scene.camera, v, g)
+    let circle = if view == 0 && quality > 0 && stage.scene.camera.ortho == 0.0 && stage.scene.camera.aperture > 0.0 {
+        focus(mut progs, stage.scene.camera, v, g)
     } else {
         Gl.release(FOCUS_BASE)
         Gl.release(FOCUS)
@@ -591,7 +624,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, fx: b3d.Fx, scene: b3d.Sce
     Gl.uniform_vec4("u_params", g[79].to_f64() / v.store, bloom / (spread * bright_store), g[91].to_f64(), view.to_f64())
     Gl.draw_arrays(TRIANGLES, 0, 3)
     if aa && quality >= 2 {
-        let warps = fx.refraction(scene)
+        let warps = stage.fx.refraction(stage.scene)
         if warps.len() > 0 {
             Gl.uniform_int("u_warp", 1)
             Gl.uniform_mat4("u_view_proj", g[0..16])
@@ -632,13 +665,12 @@ priv fn skip_backs(p: b3d.Packed, n: u64, flipped: bool) needs { Gl } {
 /// Mirror the view across world y = height, including the winding. A single
 /// reduced target stores reflected radiance and coverage. A clear pixel lets the
 /// normal sky probe show through. Never sample the target while drawing into it.
-priv fn mirror(id: u32, p: b3d.Packed, v: View, height: f32) needs { Gl } {
+priv fn mirror(mut progs: Progs, p: b3d.Packed, v: View, height: f32) needs { Gl } {
     let div = if v.quality == 3 { 2i32 } else { 4i32 }
     target(MIRROR, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
     Gl.clear_color(0.0, 0.0, 0.0, 0.0)
     Gl.clear(COLOR_BIT | DEPTH_BIT)
-    Gl.bind_fbo_tex(5, SHADOW)
-    Gl.use_program(id)
+    reflected_view(mut progs,p.globals)
     weather(v)
     let g = p.globals
     let flip = g[0..16].to_vec()
@@ -647,6 +679,60 @@ priv fn mirror(id: u32, p: b3d.Packed, v: View, height: f32) needs { Gl } {
         flip[i+4] = -flip[i+4]
     }
     Gl.uniform_mat4("u_view_proj", flip)
+    Gl.uniform_vec4("u_eye", g[48].to_f64(), (2.0*height-g[49]).to_f64(), g[50].to_f64(), height.to_f64())
+    reflected_parts(p,true)
+}
+
+/// Render a static set once to a strip of square views. Reuse the mirror
+/// shader and release the source strip as soon as the atlas is ready.
+priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
+    if progs.local == 0 {
+        progs.local = Gl.program("local", POST_VS, PROBE_FS.replace("#include_room","#define LOCAL\n$FACE_UV"))
+    }
+    target(SHADOW, 768, 768)
+    Gl.enable(DEPTH_TEST)
+    Gl.depth_func(LEQUAL)
+    Gl.depth_mask(true)
+    Gl.disable(BLEND)
+    Gl.disable(CULL_FACE)
+    Gl.clear(DEPTH_BIT)
+    Gl.bind_fbo_tex(6,5)
+    shapes(progs,p,true)
+    target(FACES,96*6,96)
+    Gl.clear_color(0.0,0.0,0.0,0.0)
+    Gl.clear(COLOR_BIT | DEPTH_BIT)
+    reflected_view(mut progs,p.globals)
+    Gl.uniform_int("u_clouds",10)
+    Gl.uniform_vec4("u_weather",0.0,0.0,0.0,1.0)
+    Gl.uniform_vec4("u_eye",eye.x.to_f64(),eye.y.to_f64(),eye.z.to_f64(),-1.0e8)
+    let directions = [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_Z]
+    let lens = math.Mat4.perspective_rh_zo(1.5707963,1.0,0.01,1.0e4)
+    for i in 0..6u64 {
+        let up = if i == 2 || i == 3 { math.Vec3.NEG_Z } else { math.Vec3.Y }
+        let m = lens.mul(math.Mat4.look_to_rh(eye,directions[i],up))
+        let frame: Vec<f32> = []
+        for c in [m.x_axis,m.y_axis,m.z_axis,m.w_axis] { frame.push(c.x); frame.push(c.y); frame.push(c.z); frame.push(c.w) }
+        Gl.viewport(i.to_i32()*96,0,96,96)
+        Gl.uniform_mat4("u_view_proj",frame)
+        reflected_parts(p,false)
+    }
+    target(LOCAL,96*6,96*2)
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULL_FACE)
+    Gl.use_program(progs.local)
+    Gl.bind_fbo_tex(0,FACES)
+    Gl.mipmap()
+    Gl.uniform_int("u_faces",0)
+    Gl.draw_arrays(TRIANGLES,0,3)
+    Gl.release(FACES)
+}
+
+priv fn reflected_view(mut progs: Progs, g: [f32]) needs { Gl } {
+    if progs.reflected == 0 {
+        progs.reflected = Gl.program("reflection", PART_VS, REFLECT_FS.replace("#include_filter", SKY_FILTER).replace("#include_transmission", TRANSMISSION))
+    }
+    Gl.bind_fbo_tex(5, SHADOW)
+    Gl.use_program(progs.reflected)
     Gl.uniform_mat4("u_sun_vp", g[16..32])
     u4("u_sun_dir", g, 52)
     u4("u_sun_color", g, 56)
@@ -654,15 +740,17 @@ priv fn mirror(id: u32, p: b3d.Packed, v: View, height: f32) needs { Gl } {
     u4("u_horizon", g, 72)
     u4("u_ground", g, 76)
     u4("u_fog", g, 88)
-    Gl.uniform_vec4("u_eye", g[48].to_f64(), (2.0*height-g[49]).to_f64(), g[50].to_f64(), height.to_f64())
     Gl.uniform_int("u_albedo", 0)
     Gl.uniform_int("u_glow_map", 3)
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_int("u_joints", 6)
+}
+
+priv fn reflected_parts(p: b3d.Packed, flipped: bool) needs { Gl } {
     for n in 0..p.draws.len()/9 {
         let po = n*b3d.PART_WORDS
         if p.draws[n*9+8] != 0 || p.parts[po+23].abs() >= 2.5 { continue }
-        skip_backs(p,n,true)
+        skip_backs(p,n,flipped)
         surface(p,n)
         u4("u_glow", p.parts, po+16)
         u4("u_thin", p.parts, po+48)
@@ -715,6 +803,10 @@ priv fn surface(p: b3d.Packed, n: u64) needs { Gl } {
     Gl.bind_texture(0, p.draws[n * 9 + 3])
 }
 
+priv fn polished(p: b3d.Packed, i: u64) -> bool {
+    p.parts[i+27] > 0.18 || p.parts[i+26] < 0.34
+}
+
 priv fn draw_shape(p: b3d.Packed, n: u64) needs { Gl } {
     let po = n * b3d.PART_WORDS
     let doff = n * 9
@@ -735,7 +827,7 @@ priv fn draw_part(p: b3d.Packed, n: u64) needs { Gl } {
     // glTF often stores occlusion, roughness and metal in one RGB image.
     // Only share that lookup when both maps also use the same UV set.
     let packed = p.draws[doff + 5] == p.draws[doff + 7] && p.parts[po + 42].to_i32() % 2 == 0
-    Gl.uniform_vec4("u_maps", p.parts[po + 24].to_f64(), p.parts[po + 25].to_f64(), if packed { 1.0 } else { 0.0 }, 0.0)
+    Gl.uniform_vec4("u_maps", p.parts[po + 24].to_f64(), p.parts[po + 25].to_f64(), if packed { 1.0 } else { 0.0 }, if polished(p,po) { 1.0 } else { 0.0 })
     for k in 1u64..5 { Gl.bind_texture(k.to_i32(), p.draws[doff + 3 + k]) }
     draw_shape(p, n)
 }

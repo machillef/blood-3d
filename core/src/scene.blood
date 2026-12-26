@@ -41,6 +41,10 @@ pub struct Motion { pub kind: Move, pub axis: math.Vec3, pub amount: f32, pub pe
 /// A falling body. Its position and velocity change with every tick.
 @derive(Copy)
 pub struct Body { pub velocity: math.Vec3, pub gravity: f32, pub bounce: f32 }
+/// A room or outdoor enclosure in world metres. Its static scenery is
+/// authored as a root node with the rest of the set below it.
+@derive(Copy)
+pub struct ReflectionBox { pub center: math.Vec3, pub size: math.Vec3, pub strength: f32 = 1.0 }
 pub struct Node {
     pub id: str
     pub parent: str = ""
@@ -49,6 +53,7 @@ pub struct Node {
     pub scale: math.Vec3 = math.Vec3.ONE
     pub shape: Shape = Shape.Empty
     pub paint: Paint = Paint {}
+    pub reflection_box: Option<ReflectionBox> = .None
     /// An instance can hold or seek its model clips independently of the global clock.
     pub clip_time: Option<f32> = .None
     pub motion: Vec<Motion> = []
@@ -397,7 +402,7 @@ priv fn motion_json(m: Motion) -> std.json.Value {
     (move o).done()
 }
 
-pub const NODE_KEYS: str = "id parent position rotation scale shape material clip_time motion body fracture hidden allow"
+pub const NODE_KEYS: str = "id parent position rotation scale shape material reflection_box clip_time motion body fracture hidden allow"
 pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     let id = name_of(v, "node")?
     let where = "node $id"
@@ -418,6 +423,19 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     }
     let parent = text_of(v, "parent", where)?
     if body.is_some() && parent != "" { fail wrong(where, "a body moves freely, so it cannot have a parent") }
+    let reflection_box: Option<ReflectionBox> = .None
+    let box = at(v, "reflection_box")
+    if !box.is_null() {
+        let label = "$where reflection_box"
+        known(box, label, "center size strength")?
+        if parent != "" || body.is_some() { fail wrong(label, "put the box on a stationary root") }
+        let center = triple(box, "center", label, math.Vec3.ZERO)?
+        let size = triple(box, "size", label, math.Vec3.ZERO)?
+        if !center.is_finite() || !size.is_finite() || size.x.min(size.y).min(size.z) < 0.01 {
+            fail wrong(label, "use a finite center and three dimensions of at least 1 cm")
+        }
+        reflection_box = .Some(ReflectionBox { center, size, strength: unit(box, "strength", label)? ?? 1.0 })
+    }
     let allow: Vec<str> = []
     for a in list_of(v, "allow", where)? {
         let .Some(s) = a.as_str() else { fail wrong(where, "\"allow\" entries must be text, not ${a.encode()}") }
@@ -427,7 +445,7 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
         id, parent
         position: triple(v, "position", where, math.Vec3.ZERO)?, rotation: triple(v, "rotation", where, math.Vec3.ZERO)?, scale: triple(v, "scale", where, math.Vec3.ONE)?
         clip_time: if at(v, "clip_time").is_null() { .None } else { .Some(number(v, "clip_time", where, 0.0)?) }
-        shape, fracture, paint: read_paint(at(v, "material"), where)?
+        shape, fracture, reflection_box, paint: read_paint(at(v, "material"), where)?
         motion: [read_motion(m, where)? for m in list_of(v, "motion", where)?]
         body, hidden: bool_of(v, "hidden", where, false)?, allow
     }
@@ -442,6 +460,9 @@ pub fn node_json(n: Node) -> std.json.Value {
     if !shape.is_null() { o = (move o).put("shape", shape) }
     let paint = paint_json(n.paint)
     if paint.len() > 0 { o = (move o).put("material", paint) }
+    if n.reflection_box is .Some(b) {
+        o = (move o).put("reflection_box", obj().put("center", exact3(b.center)).put("size", exact3(b.size)).put("strength", exact(b.strength)).done())
+    }
     if n.clip_time is .Some(t) { o = (move o).put("clip_time", exact(t)) }
     if n.motion.len() > 0 { o = (move o).put("motion", list([motion_json(m) for m in n.motion])) }
     if n.body is .Some(b) { o = (move o).put("body", obj().put("velocity", exact3(b.velocity)).put("gravity", exact(b.gravity)).put("bounce", exact(b.bounce)).done()) }

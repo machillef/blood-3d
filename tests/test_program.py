@@ -675,7 +675,8 @@ class Doors(Program):
         shutil.copy(ART / "rock.glb", self.dir)
         steps = [
             ("open", {"new": True, "name": "two doors"}),
-            ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2}),
+            ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2,
+                     "reflection_box": {"center": [0, 1, 0], "size": [8, 3, 6]}}),
             ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "motion": [{"kind": "spin", "amount": 90}]}),
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]},
                                   {"do": "update", "id": "rock", "material": {"color": "#667788"}},

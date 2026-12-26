@@ -87,11 +87,11 @@ function releaseTarget(kind) {
   delete fbos[kind];
 }
 
-function attachment(point, format, filter, w, h) {
+function attachment(point, format, filter, w, h, levels = 1) {
   const t = gl.createTexture();
   gl.bindTexture(gl.TEXTURE_2D, t);
-  gl.texStorage2D(gl.TEXTURE_2D, 1, format, w, h);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, filter);
+  gl.texStorage2D(gl.TEXTURE_2D, levels, format, w, h);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, levels > 1 ? gl.LINEAR_MIPMAP_LINEAR : filter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, filter);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
   gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
@@ -119,17 +119,17 @@ function makeFbo(kind, w, h) {
     // is filterable and renderable in core WebGL2, including the LDR path.
     // Half-float alone guarantees RGBA16F. With neither extension the scene
     // keeps headroom by storing scaled light with hardware sRGB companding.
-    const format = kind === 21 || kind === 22 ? (hasFloatColor ? gl.RGBA16F : gl.SRGB8_ALPHA8) :
+    const format = kind === 21 || kind === 22 || kind === 25 || kind === 26 ? (hasFloatColor ? gl.RGBA16F : gl.SRGB8_ALPHA8) :
       kind === 20 ? gl.SRGB8_ALPHA8 : kind === 18 ? gl.R8 : kind === 19 ? gl.RGBA16F :
       kind === 17 || kind === 16 || kind === 14 ? gl.RGB10_A2 : kind === 13 ? gl.RGBA8 :
       !hasFloatColor ? gl.SRGB8_ALPHA8 : !fullFloat ? gl.RGBA16F :
       kind === 15 ? gl.R32F : kind === 7 || kind === 8 ? gl.RGBA16F : gl.R11F_G11F_B10F;
-    tex = attachment(gl.COLOR_ATTACHMENT0, format, kind === 15 ? gl.NEAREST : gl.LINEAR, w, h);
+    tex = attachment(gl.COLOR_ATTACHMENT0, format, kind === 15 ? gl.NEAREST : gl.LINEAR, w, h, kind === 26 ? 5 : 1);
     if (kind === 18) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
     }
-    if (kind === 2 || kind === 17) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);
+    if (kind === 2 || kind === 17 || kind === 26) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);
   }
   gl.bindTexture(gl.TEXTURE_2D, null);
   if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
@@ -401,6 +401,7 @@ const calls = {
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, makeFbo(kind, w, h).fb);
   },
+  gl_mipmap() { gl.generateMipmap(gl.TEXTURE_2D); },
   gl_bind_fbo_tex(unit, kind) {
     if (kind === 24) return bindTexture(unit, fbos[1].tex, casterDepth);
     if (kind === 6) return bindTexture(unit, fbos[2].depth);
