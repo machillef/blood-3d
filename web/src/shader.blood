@@ -160,6 +160,7 @@ uniform sampler2D u_normal;
 uniform sampler2D u_rough;
 uniform sampler2D u_glow_map;
 uniform sampler2D u_ao_map;
+uniform vec4 u_write;
 out vec4 out_col;
 
 #include_light
@@ -213,7 +214,7 @@ void main() {
     emissive += u_rim.rgb * u_rim.w * (0.026 + edge*edge*edge);
     float ao = 1.0 + u_maps.y * (crease - 1.0);
     vec3 lit = shade_pbr(v, v_world, n, flat_n, base.rgb, u_extra.x * grit.b, rough, ao, emissive, akind < 2.5);
-    out_col = vec4(clamp(lit, vec3(0.0), vec3(40.0)), base.a);
+    out_col = u_write * vec4(clamp(lit, vec3(0.0), vec3(40.0)), base.a);
 }
 "#
 
@@ -251,6 +252,7 @@ in vec3 v_world;
 
 uniform vec4 u_floor;
 uniform vec4 u_center;
+uniform vec4 u_write;
 out vec4 out_col;
 
 #include_light
@@ -259,7 +261,7 @@ void main() {
     vec3 v = normalize(u_eye.xyz - v_world);
     vec3 sum = shade_pbr(v, v_world, n, n, u_floor.rgb, 0.0, max(u_floor.w,0.04), 1.0, vec3(0.0), true);
     float dist_fade = u_surface.w > 0.0 ? 0.0 : smoothstep(1.6, 12.0, distance(v_world.xz, u_center.xz) / max(u_center.w, 1.0));
-    out_col = vec4(clamp(mix(sum, u_horizon.rgb, dist_fade), vec3(0.0), vec3(40.0)), 1.0);
+    out_col = u_write * vec4(clamp(mix(sum, u_horizon.rgb, dist_fade), vec3(0.0), vec3(40.0)), 1.0);
 }
 "#
 
@@ -320,6 +322,7 @@ in vec2 v_at;
 in vec4 v_light;
 flat in float v_seed;
 flat in float v_age;
+uniform vec4 u_write;
 out vec4 out_col;
 
 float dot_noise(vec2 p) {
@@ -337,7 +340,7 @@ void main() {
         float d = 0.903 - r + (noise-0.5)*0.079;
         float crest = 1.0 - smoothstep(0.0, 0.026 + pixel, abs(d));
         float wake = smoothstep(-pixel, 0.075, d) * (1.0-smoothstep(0.07,0.32,d));
-        out_col = v_light * (0.29+0.95*noise) * (crest + 0.33*wake);
+        out_col = u_write * v_light * (0.29+0.95*noise) * (crest + 0.33*wake);
         return;
     }
     if (v_seed >= 3.0) {
@@ -347,7 +350,7 @@ void main() {
         float r = x + 0.76*y*y + dot_noise(v_at*2.9-vec2(v_seed*23.0,v_age*5.4))*0.24;
         float shape = (1.0-smoothstep(0.47,0.86,r)) * smoothstep(0.0,0.17,y) * (1.0-smoothstep(0.64,0.98,y));
         float core = 1.0-smoothstep(0.05,0.61,r+y*0.31);
-        out_col = vec4(v_light.rgb + core*vec3(1.65,1.03,0.23)*v_light.a*3.0, v_light.a) * shape;
+        out_col = u_write * vec4(v_light.rgb + core*vec3(1.65,1.03,0.23)*v_light.a*3.0, v_light.a) * shape;
         return;
     }
     float r = length(v_at);
@@ -360,7 +363,7 @@ void main() {
         float lumps = dot_noise(p) * 0.65 + dot_noise(p * 2.3) * 0.35;
         thick = (1.0 - smoothstep(0.35, 1.0, r + (lumps - 0.5) * 0.9)) * (1.0 - smoothstep(0.8, 1.0, r));
     }
-    out_col = v_light * thick;
+    out_col = u_write * v_light * thick;
 }
 "#
 
@@ -387,6 +390,7 @@ uniform vec4 u_ray_x;
 uniform vec4 u_ray_y;
 uniform vec4 u_ray_z;
 uniform int u_view;
+uniform vec4 u_write;
 out vec4 out_col;
 void main() {
     if (u_view != 0 && u_view != 7) {
@@ -395,7 +399,7 @@ void main() {
     }
     vec3 dir = normalize(u_ray_x.xyz * v_ndc.x + u_ray_y.xyz * v_ndc.y + u_ray_z.xyz);
     vec3 c = mix(u_horizon.rgb, u_zenith.rgb, smoothstep(0.0, 0.7, dir.y));
-    out_col = vec4(c, 1.0);
+    out_col = u_write * vec4(c, 1.0);
 }
 "#
 

@@ -33,7 +33,7 @@ try {
 
   if (process.env.B3D_LDR) await page.addInitScript(() => {
     const proto = WebGL2RenderingContext.prototype, get = proto.getExtension;
-    proto.getExtension = function(name) { return name === "EXT_color_buffer_float" ? null : get.call(this, name); };
+    proto.getExtension = function(name) { return /^EXT_color_buffer_(half_)?float$/.test(name) ? null : get.call(this, name); };
   });
   await page.goto(pathToFileURL(htmlPath).href + "#manual");
   await page.waitForFunction(() => !!window.__B3D, null, { timeout: 20000 });
@@ -210,7 +210,7 @@ try {
         b.view(view);
         b.advance(0,true);
       }
-      return { targets, same: hash === b.tell().hash, error: gl.getError(), hdr: !!gl.getExtension("EXT_color_buffer_float") };
+      return { targets, same: hash === b.tell().hash, error: gl.getError(), hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")) };
     });
     assert.ok(config.same);
     assert.equal(config.error, 0);
@@ -221,7 +221,9 @@ try {
     assert.deepEqual(config.targets.high[16], [512, 512]);
     assert.deepEqual(config.targets.low[16], config.targets.high[16]);
     assert.ok(config.targets.low[2][0] < config.targets.high[2][0]);
-    if (process.env.B3D_LDR) assert.ok(!config.hdr && !config.targets.ultra[9]);
+    assert.deepEqual(config.targets.ultra[14], [96, 768]);
+    assert.ok(config.targets.ultra[9]);
+    if (process.env.B3D_LDR) assert.ok(!config.hdr && !config.targets.ultra[15]);
     // With a real mouse: the buttons of the page, and a circle in the world.
     const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);
     const press = async (key) => { await page.locator(`#hud button[data-key="${key.charCodeAt()}"]`).click(); return step(2); };

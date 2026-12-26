@@ -95,7 +95,7 @@ priv fn u4(name: str, g: [f32], at: u64) needs { Gl } {
 @derive(Copy)
 priv struct View {
     w: i32, h: i32, map: i32, quality: i32, debug: i32
-    contact: f32, probe: f32, sun_size: f32
+    contact: f32, probe: f32, sun_size: f32, store: f64
 }
 
 priv fn lens(g: [f32]) needs { Gl } {
@@ -103,6 +103,10 @@ priv fn lens(g: [f32]) needs { Gl } {
     let half_x = math.Vec3.new(g[92],g[93],g[94]).length()
     let scale = if g[99] < 0.0 { -g[99] / half_y } else { 1.0 }
     Gl.uniform_vec4("u_lens", (half_x * scale).to_f64(), (half_y * scale).to_f64(), g[99].to_f64(), g[103].to_f64())
+}
+
+priv fn output_gain(v: View) needs { Gl } {
+    Gl.uniform_vec4("u_write", v.store, v.store, v.store, 1.0)
 }
 
 priv fn light(g: [f32], v: View) needs { Gl } {
@@ -120,6 +124,7 @@ priv fn light(g: [f32], v: View) needs { Gl } {
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_int("u_contact", 7)
     Gl.uniform_int("u_probe", 8)
+    output_gain(v)
     Gl.uniform_vec4("u_frame", 1.0 / v.w.to_f64(), 1.0 / v.h.to_f64(), v.map.to_f64(), v.sun_size.to_f64())
     Gl.uniform_vec4("u_surface", v.contact.to_f64(), v.probe.to_f64(), v.quality.to_f64(), v.debug.to_f64())
     lens(g)
@@ -169,9 +174,13 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     let w = std.num.max((p.w.to_f32() * scale).round().to_i32(), 1)
     let h = std.num.max((p.h.to_f32() * scale).round().to_i32(), 1)
     Gl.canvas(w, h)
+    // Use the same linear range for opaque, transparent, sky and premultiplied
+    // particles. An sRGB attachment preserves shadow detail on fixed-point GPUs.
+    let hdr = Gl.hdr()
     let v = View { w, h, map: shadow_res, quality, debug: view, sun_size,
-        probe: if quality >= 1 && Gl.hdr() { air.probe } else { 0.0 }
-        contact: if quality >= 2 && Gl.hdr() { air.contact } else { 0.0 } }
+        store: if !hdr && (view == 0 || view == 6 || view == 7) { 0.25 } else { 1.0 }
+        probe: if quality >= 1 { air.probe } else { 0.0 }
+        contact: if quality >= 2 && hdr { air.contact } else { 0.0 } }
     if v.probe > 0.0 && !Gl.allocated(PROBE) {
         target(PROBE, 96, 96 * 8)
         Gl.disable(DEPTH_TEST)
@@ -250,6 +259,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     Gl.depth_func(LEQUAL)
     Gl.disable(CULL_FACE)
     Gl.use_program(progs.sky)
+    output_gain(v)
     Gl.uniform_int("u_view", view)
     u4("u_zenith", g, 68)
     u4("u_horizon", g, 72)
@@ -283,6 +293,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     // 2e. Sparks, smoke and fire, already in order. Their light is multiplied by their cover beforehand.
     if motes.len() > 0 && (view == 0 || view == 7) {
         Gl.use_program(progs.mote)
+        output_gain(v)
         Gl.uniform_mat4("u_view_proj", g[0..16])
         u4("u_ray_x", g, 92)
         u4("u_ray_y", g, 96)
@@ -296,7 +307,8 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
 
     Gl.disable(DEPTH_TEST)
     Gl.depth_mask(false)
-    let bloom = if Gl.hdr() && (view == 0 || view == 7) { g[67].to_f64() } else { 0.0 }
+    let bright_store = if hdr { 1.0f64 } else { 1.0f64 / 24.0 }
+    let bloom = if view == 0 || view == 7 { g[67].to_f64() } else { 0.0 }
     let levels: i32 = if bloom <= 0.0 { 0 } else if quality == 0 { 2 } else if quality == 1 { 3 } else { 4 }
     for i in levels..4 { Gl.release(BLOOM + i) }
     let spread = 1.0f64
@@ -307,7 +319,8 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
             let size = 2i32 << i
             target(BLOOM + i, std.num.max(w / size, 1), std.num.max(h / size, 1))
             Gl.bind_fbo_tex(0, if i == 0 { SCENE } else { BLOOM + i - 1 })
-            Gl.uniform_vec4("u_params", if i == 0 { g[79].to_f64() } else { 0.0 }, g[171].to_f64(), 1.0, 1.0)
+            Gl.uniform_vec4("u_params", if i == 0 { g[79].to_f64() / v.store } else { 0.0 }, g[171].to_f64(), 1.0,
+                if i == 0 { bright_store } else { 1.0 })
             Gl.draw_arrays(TRIANGLES, 0, 3)
         }
         // Read only the smaller neighbour. Blending keeps the fine detail in the destination.
@@ -347,7 +360,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     Gl.bind_fbo_tex(2, LOOK)
     Gl.uniform_int("u_look", 2)
     u4("u_grade", g, 168)
-    Gl.uniform_vec4("u_params", g[79].to_f64(), bloom / spread, g[91].to_f64(), view.to_f64())
+    Gl.uniform_vec4("u_params", g[79].to_f64() / v.store, bloom / (spread * bright_store), g[91].to_f64(), view.to_f64())
     Gl.draw_arrays(TRIANGLES, 0, 3)
     if aa {
         target(0, w, h)

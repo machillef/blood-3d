@@ -12,13 +12,14 @@ const { chromium } = createRequire(import.meta.url)("playwright");
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   keys: string, script: string, size: string, quality: string, views: string,
-  frames: string, step: string, profile: string, native: string, passes: { type: "boolean" }, ldr: { type: "boolean" },
+  frames: string, step: string, profile: string, native: string, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
 const [file, dir] = positionals;
 assert.ok(file && dir, "Use web-frame.mjs <game.html> <out-dir> [--keys '1 n, 60'] [--profile 90]");
 const [width, height] = (values.size ?? "1280x720").split("x").map(Number);
 const frames = Number(values.frames ?? 1), step = Number(values.step ?? 1), count = Number(values.profile ?? 0);
 assert.ok([width, height, frames, step, count + 1].every(n => Number.isSafeInteger(n) && n > 0));
+assert.ok(!values.half || !values.ldr, "Choose --ldr or --half");
 assert.ok(!values.script || !values.keys, "Use either --keys or --script");
 const keys = values.script ? readFileSync(values.script, "utf8").trim() : values.keys ?? "";
 const views = (values.views ?? "lit").split(",");
@@ -37,10 +38,13 @@ try {
   page.on("pageerror", e => errors.push(e.message));
   page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
   page.on("request", r => { if (/^https?:/.test(r.url())) errors.push(r.url()); });
-  if (values.ldr) await page.addInitScript(() => {
+  if (values.ldr || values.half) await page.addInitScript(ldr => {
     const proto = WebGL2RenderingContext.prototype, get = proto.getExtension;
-    proto.getExtension = function(name) { return name === "EXT_color_buffer_float" ? null : get.call(this, name); };
-  });
+    proto.getExtension = function(name) {
+      if (name === "EXT_color_buffer_float" || (ldr && name === "EXT_color_buffer_half_float")) return null;
+      return get.call(this, name);
+    };
+  }, !!values.ldr);
   if (count) await page.addInitScript(trackStorage);
   await page.goto(pathToFileURL(resolve(file)).href + "#manual");
   await page.waitForFunction(() => window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error"), null, { timeout: 45000 });
@@ -63,8 +67,10 @@ try {
     const debug = gl.getExtension("WEBGL_debug_renderer_info");
     return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER),
       viewport: [innerWidth,innerHeight], width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
-      hdr: !!gl.getExtension("EXT_color_buffer_float"), timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
+      hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")),
+      timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
   }, { keys, quality: values.quality });
+  if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
   const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, frames: [] };
   for (let i = 0; i < frames; ++i) {
     const state = await page.evaluate(n => { window.__B3D.advance(n, true); return window.__B3D.tell(); }, i ? step : 0);
@@ -94,7 +100,7 @@ try {
 }
 
 // Live allocations, not total uploads. The host uses RGBA8, RGB11/11/10, RG16F and D24
-// (estimate 4 B/pixel each), except for the RGBA32F joint palette.
+// (estimate 4 B/pixel each), except RGBA16F on half-only devices and the RGBA32F joint palette.
 function trackStorage() {
   const proto = WebGL2RenderingContext.prototype, restore = [];
   const textures = new Map(), buffers = new Map(), targets = new Map(), bound = [], boundBuffer = {};
@@ -110,7 +116,7 @@ function trackStorage() {
     const tex = bound[unit], old = level ? textures.get(tex) : 0;
     textures.set(tex, old + w * h * (format === proto.RGBA32F ? 16 : 4));
   });
-  hook("texStorage2D", (_,levels,format,w,h) => targets.set(bound[unit], w*h*4));
+  hook("texStorage2D", (_,levels,format,w,h) => targets.set(bound[unit], w*h*(format === proto.RGBA16F ? 8 : 4)));
   hook("deleteTexture", tex => { textures.delete(tex); targets.delete(tex); });
   hook("bindRenderbuffer", (_,rb) => { boundBuffer.rb = rb; });
   hook("renderbufferStorage", (_,format,w,h) => targets.set(boundBuffer.rb, w*h*4));
