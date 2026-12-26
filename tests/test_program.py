@@ -191,6 +191,23 @@ class Pictures(Program):
         self.assertGreater(a[48][100][0], a[48][60][0] + 80)
         self.assertGreater(b[48][60][0], b[48][100][0] + 80)
 
+    def test_emission_under_glass_shifts_toward_the_eye_on_both_axes(self):
+        dot = png(64, 64, lambda x, y: (255, 0, 0) if (x - 31.5)**2 + (y - 31.5)**2 < 25 else (0, 0, 0))
+        board(self.dir / "b.glb", [dot], emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0},
+              extras={"blood_glow_depth": 0.38})
+        self.start({"do": "add", "id": "gem", "shape": {"kind": "model", "file": "b.glb"}},
+                   {"do": "camera", "eye": [2, 3, 5], "target": [0, 1, 0], "fov": 26},
+                   {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}},
+                   {"do": "light", "id": "sun", "intensity": 0})
+        # From above and right, the ray to the recessed dot crosses the upper right of the glass.
+        for x, y, sign in [(2, 3, 1), (-2, -1, -1)]:
+            cli("camera", self.scene, "--eye", f"{x},{y},5")
+            pic = pixels(self.draw(passes=1))
+            red = [(i, j) for j, row in enumerate(pic) for i, c in enumerate(row) if c[0] > 110]
+            self.assertGreater(len(red), 40)
+            self.assertGreater(sum(sign * (i - 79.5) for i, _ in red), 4 * len(red))
+            self.assertGreater(sum(sign * (47.5 - j) for _, j in red), 4 * len(red))
+
     def test_each_texture_map_changes_what_it_should(self):
         """The left half of every map is neutral, so the left half of the board must look as if there was none."""
         half = lambda left, right: png(8, 8, lambda x, y: left if x < 4 else right)
