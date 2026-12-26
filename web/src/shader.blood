@@ -364,13 +364,13 @@ void main() {
     float stretch = 1.0;
     if (a_flight.w < 0.0) {
         if (fast > 0.01) along = way / fast;
-        stretch = 1.0 + min(fast * 0.35, 3.0);
+        stretch = 1.0 + min(fast * (a_flight.w <= -4.0 ? 0.76 : 0.35), 4.2);
     } else {
         float turn = a_flight.w * 40.0;
         along = vec2(cos(turn), sin(turn));
     }
     vec2 flat_at = along * c.x * stretch + vec2(-along.y, along.x) * c.y;
-    v_age = a_flight.x;
+    v_age = a_flight.w < 0.0 ? fast : a_flight.x;
     if (a_flight.w >= 11.0) {
         // Keep the axis in world space. A tipped plume can pass behind
         // a tower halfway along its length or almost face the eye.
@@ -556,6 +556,21 @@ void main() {
         out_col = u_write * v_light * (0.29+0.95*noise) * (crest + 0.33*wake);
         return;
     }
+    if (v_seed <= -4.0) {
+        // The tail tapers with speed. Conserve its brightness when
+        // widening a subpixel ember, including at the apex of a bounce.
+        float speed = smoothstep(0.0,1.7,v_age);
+        float t = v_at.x-0.36*speed;
+        float width = mix(0.26,0.13,speed)*(1.0+0.63*min(t,0.0)*speed);
+        float w = max(width, 0.53*fwidth(v_at.y));
+        if (gl_FragCoord.z >= wall) discard;
+        float fade = smoothstep(0.0,v_width,eye_depth(wall)-eye_depth(gl_FragCoord.z));
+        float core = t*mix(3.8, t < 0.0 ? 1.42 : 3.76, speed);
+        float hot = exp2(-core*core - (v_at.y*v_at.y)/(w*w))*(width/w);
+        float halo = exp2(-dot(v_at, v_at)*4.0);
+        out_col = u_write*v_light*((mix(2.45,3.8,speed)*hot+0.16*halo)*fade);
+        return;
+    }
     if (gl_FragCoord.z >= wall) discard;
     float gap = eye_depth(wall) - eye_depth(gl_FragCoord.z);
     float fade = smoothstep(0.0, v_width, gap);
@@ -597,6 +612,19 @@ void main() {
     }
     float r = length(v_at);
     if (r >= 1.0) discard;
+    if (v_seed >= 2.25) {
+        // Hot gas cools first at the edge. Advect the finer detail over
+        // the moving folds until the body breaks up into separate wisps.
+        vec2 p = v_at*(2.3-v_age*0.92)+v_seed*39.0;
+        float roll = dot_noise(p + vec2(0.0,-v_age*1.9));
+        float detail = dot_noise(2.7*p+vec2(roll*0.85,roll-v_age*2.4));
+        float heat = 1.15-0.83*r-1.07*v_age + (roll-0.5)*0.86 + (detail-0.5)*0.51;
+        float shell = smoothstep(0.18,0.47,heat)*(1.0-smoothstep(0.55,1.0,r));
+        float hot = smoothstep(0.37,0.95,heat);
+        vec3 light = v_light.rgb*(0.35+0.71*hot)+sqrt(v_light.rgb)*(1.94*hot*hot);
+        out_col = u_write * vec4(light,v_light.a)*(fade*shell);
+        return;
+    }
     float thick;
     if (v_seed < 0.0) {
         thick = (1.0 - r * r) * (1.0 - r * r);

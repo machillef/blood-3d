@@ -4,7 +4,7 @@ namespace b3d
 /// The most that can be there at once. What comes after that is left out.
 pub const MOTES: u64 = 1500
 
-@derive(Copy, Eq) enum Plume { Cloud, Spark, Flame, Torch, Ripple, Glint, Shell, Jet, Streak }
+@derive(Copy, Eq) enum Plume { Cloud, Spark, Glow, Flame, Torch, Ripple, Glint, Shell, Jet, Streak, Burst }
 
 /// A soft spot facing the camera, or a ring in the horizontal plane.
 @derive(Copy) struct Mote {
@@ -201,12 +201,12 @@ pub fn Fx.drift(mut f: Fx, at: math.Vec3, speed: math.Vec3, color: u32, size: f3
 /// A flash of light that is gone at once.
 pub fn Fx.flash(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
     let c = linear(color)
-    f.add(Mote { at, speed: math.Vec3.ZERO, life: 0.16, size, grow: size * 2.0, from: c.add(math.Vec3.splat(0.2)), to: c.scale(0.5), shape: .Spark, seed: 0.5 })
+    f.add(Mote { at, speed: math.Vec3.ZERO, life: 0.16, size, grow: size * 2.0, from: c.add(math.Vec3.splat(0.2)), to: c.scale(0.5), shape: .Glow, seed: 0.5 })
 }
 /// One soft ember that hangs in the air behind something that flies.
 pub fn Fx.trail(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
     let c = linear(color)
-    f.add(Mote { at: at.add(f.stray(size * 0.3)), speed: f.stray(0.5), life: 0.28 + f.roll() * 0.14, size, grow: -size, from: c.scale(0.9), to: c.scale(0.4), shape: .Spark, seed: f.roll() })
+    f.add(Mote { at: at.add(f.stray(size * 0.3)), speed: f.stray(0.5), life: 0.28 + f.roll() * 0.14, size, grow: -size, from: c.scale(0.9), to: c.scale(0.4), shape: .Glow, seed: f.roll() })
 }
 /// Join two positions with a single luminous line. Give consecutive
 /// segments a shared endpoint. Their soft caps add to one at the join.
@@ -222,7 +222,7 @@ pub fn Fx.blast(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
     for _ in 0u64..12 {
         let out = f.stray(1.0)
         let c = linear(color)
-        f.add(Mote { at: at.add(out.scale(size * 0.25)), speed: math.Vec3.new(out.x, out.y.abs() * 0.7 + 0.1, out.z).scale(size * 4.0), life: 0.3 + f.roll() * 0.3, size: size * (0.28 + f.roll() * 0.2), grow: size * 0.5, from: c.scale(1.3).add(math.Vec3.new(0.1, 0.5, 0.03)), to: c.scale(0.35), cover: 0.85, drag: 5.0, seed: f.roll() })
+        f.add(Mote { at: at.add(out.scale(size * 0.25)), speed: math.Vec3.new(out.x, out.y.abs() * 0.7 + 0.1, out.z).scale(size * 4.0), life: 0.3 + f.roll() * 0.3, size: size * (0.28 + f.roll() * 0.2), grow: size * 0.5, from: c.scale(3.3), to: c.scale(0.32), cover: 0.64, drag: 5.0, seed: f.roll(), shape: .Burst })
     }
     f.smoke(at, 0xb5a898, 7, size * 0.9)
     f.sparks(at, color, 14, 3.0 + size * 1.6)
@@ -266,15 +266,19 @@ pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
     for (_, i) in order {
         let m = f.motes[i]
         let u = m.age / m.life
-        let fade = (u * 12.0).min(1.0) * (1.0 - u)
-        if m.shape == .Spark || m.shape == .Glint || m.shape == .Shell || m.shape == .Torch || m.shape == .Jet || m.shape == .Streak { fade = 1.0 - u * u }
+        let fade = match m.shape {
+            .Cloud | .Flame | .Burst | .Ripple => (u * 12.0).min(1.0) * (1.0 - u)
+            _ => 1.0 - u * u
+        }
         let c = m.from.lerp(m.to, u)
         if m.lit { c = c.mul(light).scale(m.cover) }
         put3(mut out, m.at, m.size)
         put3(mut out, c.scale(fade), m.cover * fade)
         match m.shape {
-            .Spark => put3(mut out, m.speed, -1.0 - m.seed)
+            .Glow => put3(mut out, m.speed, -1.0 - m.seed)
+            .Spark => put3(mut out, m.speed, -4.0 - m.seed)
             .Cloud => put3(mut out, m.speed, 1.0 + m.seed)
+            .Burst => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 2.25 + 0.5*m.seed)
             .Flame => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 3.0 + m.seed)
             .Streak => put3(mut out, m.speed, -3.0)
             .Jet => put3(mut out, m.speed.scale(1.0-u*u), 11.0 + m.seed + m.age)
