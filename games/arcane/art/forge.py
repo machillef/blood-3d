@@ -9,7 +9,7 @@ from mathutils import Vector
 from craft import Batch, radial, tint, circle
 from courts import Site, grain
 from grove import boulder
-from lightmap import emission, masonry
+from lightmap import bake, emission
 from materials import (
     clear_scene,
     export_glb,
@@ -252,7 +252,7 @@ def bedrock(stone):
     altitude = v * 8.7 - 0.8 + 0.12 * (fault - 0.47) + 0.038 * (grains - 0.5)
     glow = (0.44 + 0.26 * strata + 0.39 * vein) * np.exp(-4.13 * np.maximum(0, altitude))
     emission(
-        stone.mat,
+        [stone.mat],
         mix(rgb("#190404"), rgb("#ff5a04"), glow) * smoothstep(1.97, 0.66, abs(altitude))[..., None],
         lossless=True,
     )
@@ -672,14 +672,13 @@ def forge(path):
     uvs = []
     for site in sites:
         causeway(site, stone, metal, heat, plates, uvs, rng)
-    plates.object(uvs=uvs)
     for x, y in sites[0].pads:
         support(stone, metal, heat, x, y, 1.064)
         lights.append(((x, y, -1.16), (7.2, 0.975, 0.107), 3.44))
     for x in (-10.1, 10.2):
         support(stone, metal, heat, x, 0, 1.65)
     foundry(stone, metal, heat, lights, rng)
-    masonry(stone, lights, sky="#7993c3", ground="#f76229", ambient=0.83)
+    bake({stone: None, plates: uvs}, lights, sky="#7993c3", ground="#f76229", ambient=0.83)
     metal.object()
     heat.object()
-    export_glb(path, charts=stone.mat)
+    export_glb(path, charts=(stone.mat, plates.mat))

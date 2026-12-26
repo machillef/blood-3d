@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from craft import Batch, radial, tint
-from lightmap import emission, irradiance, masonry, occlusion, radiance
+from lightmap import bake, emission, irradiance, occlusion, radiance
 from materials import (
     clear_scene,
     export_glb,
@@ -309,9 +309,10 @@ def flagstones(site, stone, inlay, rng):
                 ]
                 pave(poly, rng.uniform(0.054, 0.114), rng.choice(SLATE), side)
             d += length
-    stone.object(uvs=uv)
     for d in np.arange(0, site.length, 0.3):
         site.solid(*site.point(d, 0), 0.63, 1.75, 0.085)
+
+    return uv
 
 
 def terrain(site, casters=None):
@@ -347,17 +348,17 @@ def terrain(site, casters=None):
     colour = np.where(colour < 0.04045, colour / 12.92, ((colour + 0.055) / 1.055) ** 2.4)
     ground = grain("Lichen", 552, 512, True)
     shade = site.ambient()
-    occlusion(ground, shade)
-    # Use the underlying terrain tint and elevation at each lightmap texel.
+    occlusion([ground], shade)
+    # Trace to each lightmap texel and apply the pigment in the shader.
     n = len(shade)
     j, i = np.mgrid[:n, :n].astype(np.float32)
     cols, rows = np.rint(i * (nx - 1) / n).astype(int), np.rint(j * (ny - 1) / n).astype(int)
     points = np.stack([x0 + (i + 0.5) * w / n, y0 + (j + 0.5) * h / n, relief[rows, cols]], axis=2).astype(
         np.float32
     )
-    colour_map = colour[rows, cols] * 0.72
+    ground["blood_irradiance"] = True
     light = irradiance(points, np.array([0, 0, 1], np.float32), site.lights, casters)
-    emission(ground, radiance(light * colour_map))
+    emission([ground], radiance(light * 0.25), strength=4)
     lawn = Batch("Terrace", ground, 0.215, True)
     lawn.points = np.stack([x, y, relief], axis=-1).reshape(-1, 3).tolist()
     lawn.colours = colour.reshape(-1, 3).tolist()
@@ -570,7 +571,7 @@ def water():
     ) * smoothstep(0.3, 0.68, spume)
     froth += 0.56 * np.exp(-abs(bank - 1.07 + 0.17 * (spume - 0.5)) * 10) * spume
     wash = mix(rgb("#063234"), rgb("#2c8583"), 0.63 * surge + 0.37 * np.exp(-wave * 2))
-    emission(flood, wash * 0.67 + froth[..., None] * np.array([0.73, 0.86, 0.94]))
+    emission([flood], wash * 0.67 + froth[..., None] * np.array([0.73, 0.86, 0.94]))
     pool = Batch("Reflecting pool", flood, 0.39, True)
     nx, ny = 53, 35
     for j in range(ny):
@@ -652,14 +653,18 @@ def courtyard(path):
     stone = Batch("Old masonry", grain("Limestone", 43), 0.59)
     iron = Batch("Patinated brass", mat_bronze(), 1.25)
     light = Batch("Beacon fires", mat_simple_gloss("Lamp fire", "#ff6123", 0.77, 0, "#ff7c23", 2.45))
-    flagstones(site, road, iron, rng)
+    paving = flagstones(site, road, iron, rng)
     aqueduct(site, stone, iron, light, rng)
     water()
     site.lights.append(((0.5, 7.1, 0.51), (0.17, 1.72, 2.22), 3.5))
-    casters = masonry(
-        stone, site.lights, sky=site.air["zenith"], ground=site.air["ground"], ambient=site.air["ambient"]
+    casters = bake(
+        {stone: None, road: paving},
+        site.lights,
+        sky=site.air["zenith"],
+        ground=site.air["ground"],
+        ambient=site.air["ambient"],
     )
     terrain(site, casters)
     for batch in (iron, light):
         batch.object()
-    export_glb(path, charts=stone.mat)
+    export_glb(path, charts=(stone.mat, road.mat))

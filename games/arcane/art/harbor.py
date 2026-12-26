@@ -8,7 +8,7 @@ import numpy as np
 from courts import Site, grain
 from craft import Batch, radial, tint, weather
 from grove import boulder
-from lightmap import emission, masonry
+from lightmap import bake, emission
 from materials import (
     clear_scene,
     export_glb,
@@ -30,6 +30,14 @@ MIDNIGHT = "#16233b"
 COPPER = "#f3c895"
 VERDIGRIS = "#4e9b9a"
 WHITE = "#ffffff"
+
+
+QUAYS = (
+    (8.53, 6.17, -0.57),
+    (-11.12, 4.24, 1.12),
+    (11.23, -4.75, 0.15),
+    (-10.28, -5.04, -0.14),
+)
 
 
 def oak():
@@ -54,6 +62,46 @@ def oak():
     return m
 
 
+def shoals(site):
+    """Runnels around the old reef. A deep channel cuts between the two banks."""
+    n = 256
+    v, u = np.mgrid[:n, :n] / n
+    silt = fbm(61, 6, 17, 37, n=n)
+    drift = fbm(88, (4, 3), (11, 7), n=n)
+    grit = fbm(275, 54, 114, n=n)
+    waves = 0.5 + 0.5 * np.sin(tau * (u * 4 + v * 19 + drift))
+    sand = mix(rgb("#847758"), rgb("#e8d7ab"), np.clip(0.73 * silt + 0.58 * grit, 0, 1))
+    floor = mix(sand * (1.0 - 0.27 * waves[..., None] ** 2), rgb("#4a6254"), smoothstep(0.48, 0.71, drift))
+    m = pbr_surface("Ripples in the sand", floor, 0.009 * waves + 0.01 * grit, 0.84)
+    m.use_backface_culling = True
+    bed = Batch("Shell banks", m, 0.218, True)
+    nx, ny = 83, 59
+    y, x = np.mgrid[-12 : 14 : ny * 1j, -18 : 18 : nx * 1j]
+    d = np.full_like(x, 6)
+    for px, py, r, _, _ in site.obstacles:
+        d = np.minimum(d, np.hypot(x - px, y - py) - r)
+    for px, py, w, h in [
+        (-4.1, -6.8, 2.5, 0.83),
+        (4.5, -4.2, 2.75, 1.45),
+        (5.7, 0.89, 2.95, 1),
+        (-1.89, 2.19, 3.6, 1.05),
+        (-8.77, 1.77, 2.02, 1.19),
+    ]:
+        d = np.minimum(d, (np.hypot((x - px) / w, (y - py) / h) - 1.0) * 0.98 + 0.43)
+    drift = (
+        0.29 * np.sin(2.53 * x + 0.718 * y)
+        + 0.28 * np.cos(2.49 * y - 1.12 * x)
+        + 0.25 * np.sin(0.98 * x + 1.31 * y)
+    )
+    depth = 0.48 + 0.23 * drift + 3.9 * smoothstep(0.21, 3.1, d + 0.59 * drift)
+    shade = 0.36 + 0.27 * smoothstep(-0.16, 0.81, d) + 0.09 * drift
+    for j, i in np.ndindex(ny, nx):
+        k = bed.vertex((x[j, i], y[j, i], -0.67 - depth[j, i]), tint("#b6c8b5", shade[j, i]))
+        if i * j:
+            bed.faces.append((k - nx - 1, k - nx, k, k - 1))
+    bed.object()
+
+
 def tide(site, lamps, pilings):
     """Two scales of wavelets. Vertex paint maps the deep channel and shoals."""
     n = 512
@@ -74,6 +122,8 @@ def tide(site, lamps, pilings):
     )
     m["blood_scroll"] = [-0.017, 0.051]
     m["blood_mirror_y"] = -0.67
+    m["blood_water"] = {"filter": "#398eaf", "caustics": 0.83}
+    shoals(site)
     water = Batch("Estuary", m, 0.173, True)
     nx, ny = 129, 93
     y, x = np.mgrid[-13 : 19 : ny * 1j, -21 : 21 : nx * 1j]
@@ -121,7 +171,7 @@ def tide(site, lamps, pilings):
     scatter = white[..., None] * np.array([1.23, 2.18, 2.54])
     for px, py, _ in lamps:
         scatter += np.exp(-((u - px) ** 2 + (v - py) ** 2) * 1.97)[..., None] * np.array([0.55, 0.28, 0.104])
-    emission(m, scatter)
+    emission([m], scatter)
     loop(water.object(atlas=(-21, -13, 42, 32)), 4, lift=0.027)
 
 
@@ -181,7 +231,6 @@ def causeway(site, stone, oak_mat, timber, bronze, lanterns, pilings, rng):
             bronze.lathe(x, y, [(0.13, 0.059), (0.13, 0.139)], COPPER, 8)
             if i % 16 == 5 and (i // 16) % 2 == (side > 0):
                 lanterns.append((x, y, 0.22))
-    deck.object(uvs=uv)
 
     for x, y, r in [(x, y, 1.07) for x, y in site.pads] + [(-10.1, 0, 1.51), (10.2, 0, 1.51)]:
         stone.lathe(
@@ -214,6 +263,8 @@ def causeway(site, stone, oak_mat, timber, bronze, lanterns, pilings, rng):
             if (i + 3) % 4 == 0:
                 bronze.inset(x, y, r * 0.02, r * 0.84, r * 0.91, a, a + 0.42, COPPER, 3)
 
+    return deck, uv
+
 
 def beacon(site, bronze, lamp, x, y, z, scale=1):
     """Glazed lamp with a copper hood. The surrounding light is baked into UV1."""
@@ -234,7 +285,7 @@ def beacon(site, bronze, lamp, x, y, z, scale=1):
             COPPER,
             sides=4,
         )
-    site.lights.append(((x, y, z + 0.27 * s), (5.8 * s, 1.7 * s, 0.29 * s), 2.17 * s))
+    site.lights.append(((x, y, z + 0.27 * s), (3.78 * s, 2.06 * s, 0.59 * s), 2.56 * s))
 
 
 def cable(where, a, b, drop, size=0.019, colour=CABLE):
@@ -298,9 +349,97 @@ def beacon_tower(site, stone, bronze, lamp, x, y):
     site.lights.append(((x, y, 3.94), (14, 6.5, 1.8), 4.1))
 
 
+def slate():
+    """Veins of quartz under a broken crust of iron and salt."""
+    n = 512
+    y, x = np.mgrid[:n, :n] / n
+    bed = fbm(85, (5, 7), 12, 27, n=n)
+    fault = fbm(86, (5, 9), (12, 22), (27, 49), n=n)
+    veins = fbm(13, (9, 38), (17, 68), (61, 121), n=n)
+    grain = fbm(622, 54, 161, 293, n=n)
+    stone = mix(rgb("#576375"), rgb("#e5e2cf"), smoothstep(0.24, 0.82, bed + 0.31 * (grain - 0.5)))
+    seam = np.abs(fault + 0.14 * veins - 0.54)
+    calcite = (1.0 - smoothstep(0.008, 0.023, seam)) * smoothstep(0.41, 0.55, grain)
+    step = 0.4 * bed + 0.43 * veins + 0.17 * grain
+    ledge = np.cos(tau * (y * 19 + x * 2 + 1.71 * step))
+    split = (1.0 - smoothstep(0.0, 0.024, np.abs(bed - 0.51))) * smoothstep(0.45, 0.65, veins)
+    shelf = 0.44 * grain + 0.45 * veins + 0.16 * bed + 0.096 * ledge
+    ridge = 0.011 * shelf + 0.024 * fault - 0.018 * split + 0.031 * bed + 0.007 * calcite
+    albedo = mix(stone, rgb("#d2986b"), 0.56 * smoothstep(0.56, 0.70, fault) * smoothstep(0.43, 0.72, grain))
+    albedo = mix(albedo, rgb("#faf8d6"), calcite * 0.62)
+    albedo *= np.clip(0.62 + 0.71 * shelf - 0.46 * split, 0.24, 1.15)[..., None]
+    m = pbr_surface("Sea slate", albedo, ridge, 0.32 + 0.33 * grain + 0.15 * bed, depth=0.41)
+    m.use_backface_culling = True
+    return m
+
+
+def skerry(cliffs, grass, rng, x, y, r, h, shade):
+    """Wave-cut base with a wet ledge. The upper faces follow one tilted bedding plane."""
+    sides = rng.randint(6, 9)
+    phase = rng.uniform(-0.35, 0.35)
+    roll = rng.uniform(-0.18, 0.18)
+    outline = []
+    for i in range(sides):
+        a = phase + tau * (i + rng.uniform(-0.14, 0.14)) / sides
+        size = r * rng.uniform(0.81, 1.11)
+        dx, dy = size * cos(a), size * sin(a)
+        outline.append((dx + 0.18 * dy, 0.91 * dy, roll * dx + 0.16 * dy + rng.uniform(-0.13, 0.13) * h))
+    prev = None
+    cap = rng.uniform(0.58, 0.88)
+    rock = rng.choice(["#e4d3bd", "#a9a4a1", "#b3a497", "#c3b7b2", "#bbb8b2"])
+    for z, size, slope, bias, colour in (
+        (-1.34, 1.21, 0.0, 0.0, "#314446"),
+        (-0.60, 0.932, 0.03, 0.016, "#2a5056"),
+        (-0.48, 1.01, 0.09, 0.024, "#629078"),
+        (-0.44 + 0.51 * h, 1, 0.47, 0.1, shade),
+        (-0.33 + 0.93 * h, cap + 0.084, 0.92, 0.16, shade),
+        (-0.32 + h, cap, 1.0, 0.18, rock),
+    ):
+        row = []
+        for dx, dy, k in outline:
+            rad = size * rng.uniform(0.93, 1.055)
+            b = (x + dx * rad + r * bias, y + dy * rad, z + k * slope)
+            pigment = tint(colour, rng.uniform(0.72, 1.16))
+            if slope > 0.8 and rng.random() < 0.25:
+                pigment = tint("#b9af67", rng.uniform(0.73, 1.02))
+            row.append(cliffs.vertex(b, pigment))
+        if prev:
+            cliffs.join(prev, row)
+        prev = row
+    cliffs.faces.append(prev)
+    if r > 0.45 and rng.random() < 0.72:
+        # Plants take root in the upper fracture, above the spray line.
+        sx, sy, sz = cliffs.points[rng.choice(prev)]
+        tuft = rng.uniform(0.65, 1.65)
+        for i in range(13):
+            a = tau * i / 13 + rng.uniform(-0.14, 0.14)
+            reach = rng.uniform(0.062, 0.23) * tuft
+            root = radial(sx, sy, reach * 0.27, a, sz - 0.074)
+            t = rng.uniform(0.17, 0.37) * tuft
+            base = grass.vertex(root, "#404629")
+            for side in (-1, 1):
+                grass.vertex(
+                    radial(
+                        sx + reach * 0.52 * cos(a),
+                        sy + reach * 0.52 * sin(a),
+                        0.023 * tuft,
+                        a + side * pi / 2,
+                        sz + 0.49 * t,
+                    ),
+                    rng.choice(["#9ca342", "#90a959", "#b5b761"]),
+                )
+            grass.vertex(
+                radial(sx + 0.07, sy, reach * 1.3, a, sz + t - reach * 0.49),
+                rng.choice(["#c4bc5c", "#dcd992", "#edb876"]),
+            )
+            grass.faces.append((base, base + 1, base + 3, base + 2))
+
+
 def breakwater(site, stone, bronze, timber, lamp, rng):
     """A sea wall of dressed masonry over an older series of flooded arches."""
-    cliffs = Batch("Shale cliffs", grain("Shale", 159), 0.44)
+    cliffs = Batch("Shale cliffs", slate(), 0.34)
+    stone_rng = Random(597)
+    grass = Batch("Sea grass", mat_simple_gloss("Salt and heather", "#ffffff", 0.73))
     for i in range(44):
         x, y = rng.uniform(-19, 19), rng.uniform(11, 17)
         h = rng.uniform(1.9, 7.45)
@@ -324,9 +463,19 @@ def breakwater(site, stone, bronze, timber, lamp, rng):
             rock = r * rng.uniform(0.17, 0.51)
             if float(site.clear(px, py)) < rock + 0.25:
                 continue
-            boulder(cliffs, rng, px, py, -0.83, rock, 0.32 + height, rng.choice(ASHLAR))
+            shade = rng.choice(ASHLAR)
+            for qx, qy, angle in QUAYS:
+                a = abs((px - qx) * cos(angle) + (py - qy) * sin(angle)) - 2.36
+                b = abs((py - qy) * cos(angle) - (px - qx) * sin(angle)) - 1.46
+                rock = min(rock, 0.68 * np.hypot(max(a, 0), max(b, 0)))
+            if rock < 0.19:
+                continue
+            height = min(height, 2.16 * rock)
+            skerry(cliffs, grass, stone_rng, px, py, rock, 0.25 + height, shade)
             site.obstacles.append((px, py, rock * 0.86, rock * 0.86, 0.32 + height))
-    cliffs.object(polish=0.37)
+    weather(cliffs)
+    cliffs.object(polish=0.48)
+    grass.object()
     y = 9.46
     for i in range(-4, 5):
         x = 0.42 + i * 3.3
@@ -343,13 +492,41 @@ def breakwater(site, stone, bronze, timber, lamp, rng):
         if i % 2 == 0:
             stone.block(x - 1.65, y, 2.29, 0.72, 1.34, 0.54, ASHLAR[2])
             beacon(site, bronze, lamp, x - 1.65, y - 0.34, 2.83, 1.52)
+        if -2 <= i <= 2:
+            # Tie the rising grilles into the short piers on the front.
+            px = x - 1.65
+            stone.block(px, y - 0.72, -0.51, 0.71, 0.62, 1.32, ASHLAR[4], 0.037)
+            stone.block(px, y - 0.75, 0.77, 0.78, 0.74, 0.18, ASHLAR[1], 0.03)
+            bronze.block(px, y - 0.75, 0.8, 0.79, 0.75, 0.06, VERDIGRIS, 0.017)
+            if i % 2 == 0:
+                beacon(site, bronze, lamp, px, y - 0.87, 0.955, 1.22)
+            for j in range(7):
+                bottom = 0.39 if i == 0 else -0.83
+                u = (j - 3) * 0.318
+                h = (1.74**2 - u * u) ** 0.5
+                bronze.block(x + u, y - 0.41, bottom, 0.064, 0.075, h - bottom, MIDNIGHT, 0.0)
+                if i == 0:
+                    bronze.beam(
+                        (x + u, y - 0.41, bottom),
+                        (x + u, y - 0.41, bottom - 0.17),
+                        0.067,
+                        VERDIGRIS,
+                        0.008,
+                        sides=4,
+                    )
+            for h in (0.522, 0.94):
+                bronze.block(x, y - 0.43, h, 2.51, 0.12, 0.082, "#827056", 0.013)
+                for j in (-1, 0, 1):
+                    bronze.beam(
+                        (x + j * 0.954, y - 0.46, h + 0.04),
+                        (x + j * 0.954, y - 0.537, h + 0.04),
+                        0.052,
+                        COPPER,
+                    )
+            if i % 2:
+                cable(bronze, (x - 1.48, y - 0.84, 0.51), (x + 1.48, y - 0.84, 0.51), 0.56, 0.037, VERDIGRIS)
     beacon_tower(site, stone, bronze, lamp, -7.38, 5.66)
-    for x, y, angle in [
-        (8.53, 6.17, -0.57),
-        (-11.12, 4.24, 1.12),
-        (11.23, -4.75, 0.15),
-        (-10.28, -5.04, -0.14),
-    ]:
+    for x, y, angle in QUAYS:
         # Weathered wharves, with smaller lanterns on the end posts.
         def at(u, v, z):
             return (x + cos(angle) * u - sin(angle) * v, y + sin(angle) * u + cos(angle) * v, z)
@@ -379,6 +556,9 @@ def breakwater(site, stone, bronze, timber, lamp, rng):
             px, py, _ = at(u, v, 0.13)
             if any((px - a) ** 2 + (py - b) ** 2 < (r + 0.38) ** 2 for a, b, r, _, _ in site.obstacles):
                 continue
+            timber.lathe(px, py, [(0.218, 0.851), (0.224, 0.867)], "#ad7950", 10)
+            bronze.lathe(px, py, [(0.264, 0.806), (0.267, 0.887)], "#928880", 10, caps=False)
+            timber.lathe(px + 0.08, py - 0.05, [(0.042, 0.865), (0.037, 0.89)], OAK[3], 6)
             timber.lathe(px, py, [(0.246, 0.13), (0.29, 0.37), (0.297, 0.52), (0.253, 0.85)], "#985934", 10)
             for h in (0.26, 0.71):
                 bronze.lathe(px, py, [(0.29, h), (0.294, h + 0.067)], "#827f75", 10)
@@ -519,7 +699,8 @@ def harbor(path):
     site = Site("harbor-road0", "harbor-")
     rng = Random(713)
     oak_mat = oak()
-    timber = Batch("Pitch pine", oak_mat, 0.53)
+    timber = Batch("Pitch pine", oak_mat.copy(), 0.53)
+    timber.mat.name = "Quayside oak"
     stone = Batch("Breakwater", grain("Limestone", 43), 0.55)
     bronze = Batch("Cladding", mat_bronze(), 0.73)
     lamp = Batch("Harbor lights", mat_simple_gloss("Lamp glass", "#f9b76a", 0.24, 0.13, "#ff9444", 4.24))
@@ -531,12 +712,13 @@ def harbor(path):
     cutter(oak_mat, -6.02, 3.05, 1.23, 0.51, "#447595")
     cutter(oak_mat, 3.1, 7.02, -0.08, 0.65, "#4b7875")
     cutter(oak_mat, 8.87, 2.71, -1.28, 0.51, "#905b48")
-    causeway(site, stone, oak_mat, timber, bronze, lamps, pilings, rng)
+    deck, boards = causeway(site, stone, timber.mat, timber, bronze, lamps, pilings, rng)
     tide(site, lamps, pilings)
     for x, y, z in lamps:
         beacon(site, bronze, lamp, x, y, z)
-    masonry(stone, site.lights, sky="#6195d0", ground="#486277", ambient=0.74)
-    timber.object()
+    bake(
+        {stone: None, deck: boards, timber: None}, site.lights, sky="#6195d0", ground="#486277", ambient=0.74
+    )
     bronze.object()
     lamp.object()
-    export_glb(path, charts=stone.mat)
+    export_glb(path, charts=(stone.mat, timber.mat))

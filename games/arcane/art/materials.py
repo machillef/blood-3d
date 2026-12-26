@@ -181,7 +181,7 @@ def mat_simple_gloss(name, color_hex, rough=0.12, metal=0.0, glow_hex=None, glow
     return m
 
 
-def export_glb(path, skin=False, charts=None):
+def export_glb(path, skin=False, charts=()):
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     part = path[:-4] + ".part.glb"
     bpy.ops.export_scene.gltf(
@@ -203,18 +203,19 @@ def export_glb(path, skin=False, charts=None):
         export_cameras=False,
         export_lights=False,
     )
-    if charts is not None:
+    if charts:
         # Blender's linear filter exports as LINEAR_MIPMAP_LINEAR. These
         # independent per-face tiles require glTF LINEAR at every distance.
         data = Path(part).read_bytes()
         size = struct.unpack_from("<I", data, 12)[0]
         scene = json.loads(data[20 : 20 + size])
-        material = next(m for m in scene["materials"] if m["name"] == charts.name)
         filters = scene.setdefault("samplers", [])
         sampler = len(filters)
         filters.append({"minFilter": 9729, "magFilter": 9729})
-        for key in ("emissiveTexture", "occlusionTexture"):
-            scene["textures"][material[key]["index"]]["sampler"] = sampler
+        for mat in charts:
+            material = next(m for m in scene["materials"] if m["name"] == mat.name)
+            for key in ("emissiveTexture", "occlusionTexture"):
+                scene["textures"][material[key]["index"]]["sampler"] = sampler
         text = json.dumps(scene, separators=(",", ":"), ensure_ascii=False).encode()
         text += b" " * (-len(text) % 4)
         header = bytearray(data[:20])
