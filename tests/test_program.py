@@ -869,6 +869,7 @@ class Doors(Program):
         steps = [
             ("open", {"new": True, "name": "two doors"}),
             ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2,
+                     "bone_offsets": [{"bone": "rock", "rotation": [0, 19, 0]}],
                      "reflection_box": {"center": [0, 1, 0], "size": [8, 3, 6]}}),
             ("add", {"id": "spring", "shape": {"kind": "plane", "size": [2, 3]}, "position": [6, 0, 1],
                      "material": {"water": {"filter": "#4795ad", "caustics": 0.38}, "mirror_y": 0.0}}),

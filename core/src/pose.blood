@@ -56,16 +56,18 @@ pub fn Library.cast(mut lib: Library, s: Scene, dir: str) -> Cast needs { std.sy
 pub struct Draw { pub node: u64, pub model: u64, pub mesh: u64, pub part: u64, pub world: math.Transform, pub joints: Option<u64> }
 pub struct Posed { pub shown: Vec<bool>, pub worlds: Vec<math.Transform>, pub draws: Vec<Draw>, pub joints: Vec<math.Transform>, pub hash: str, pub shower: Option<u64> = .None }
 
-priv fn radians(d: math.Vec3) -> math.Vec3 { d.scale(PI / 180.0) }
+fn orientation(degrees: math.Vec3) -> math.Quat {
+    let e = degrees.scale(PI / 180.0)
+    math.Quat.from_euler(.Yxz, e.y, e.x, e.z)
+}
 /// A full turn is 360. Taken in double precision, so that it stays exact after hours of ticks.
 priv fn turned(per_second: f32, tick: u64, phase: f32) -> f32 {
     let d = (per_second.to_f64() * tick.to_f64() / TICKS + phase.to_f64()) % 360.0
     d.to_f32() * PI / 180.0
 }
 priv fn local(n: Node, tick: u64) -> math.Transform {
-    let e = radians(n.rotation)
     let at = n.position
-    let turn = math.Quat.from_euler(.Yxz, e.y, e.x, e.z)
+    let turn = orientation(n.rotation)
     for m in n.motion {
         let wave = std.f32.sin(turned(360.0 / m.period, tick, m.phase))
         match m.kind {
@@ -133,8 +135,8 @@ pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
                 blend = w
             }
         }
-        let bones = if clip_b.is_some() && blend > 0.0 { m.pose_blend(clip, time, clip_b, time_b, blend) } else { m.pose(clip, time) }
-        if clip.is_some() || (clip_b.is_some() && blend > 0.0) { for b in bones { d.place(b) } }
+        let bones = m.placed(clip, time, clip_b, time_b, blend, s.nodes[i].bone_offsets)
+        if clip.is_some() || (clip_b.is_some() && blend > 0.0) || s.nodes[i].bone_offsets.len() > 0 { for b in bones { d.place(b) } }
         if !out.shown[i] { continue }
         for b in 0..bones.len() {
             let .Some(mesh) = m.bones[b].mesh else { continue }

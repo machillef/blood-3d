@@ -57,6 +57,12 @@ pub struct Body { pub velocity: math.Vec3, pub gravity: f32, pub bounce: f32 }
 /// authored as a root node with the rest of the set below it.
 @derive(Copy)
 pub struct ReflectionBox { pub center: math.Vec3, pub size: math.Vec3, pub strength: f32 = 1.0 }
+/// A displacement in the local axes of one named glTF node, after clip blending.
+pub struct BoneOffset {
+    pub bone: str
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub rotation: math.Vec3 = math.Vec3.ZERO
+}
 pub struct Node {
     pub id: str
     pub parent: str = ""
@@ -68,6 +74,7 @@ pub struct Node {
     pub reflection_box: Option<ReflectionBox> = .None
     /// An instance can hold or seek its model clips independently of the global clock.
     pub clip_time: Option<f32> = .None
+    pub bone_offsets: Vec<BoneOffset> = []
     pub motion: Vec<Motion> = []
     pub body: Option<Body> = .None
     pub fracture: Option<Fracture> = .None
@@ -454,7 +461,7 @@ priv fn motion_json(m: Motion) -> std.json.Value {
     (move o).done()
 }
 
-pub const NODE_KEYS: str = "id parent position rotation scale shape material reflection_box clip_time motion body fracture hidden allow"
+pub const NODE_KEYS: str = "id parent position rotation scale shape material reflection_box clip_time bone_offsets motion body fracture hidden allow"
 pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     let id = name_of(v, "node")?
     let where = "node $id"
@@ -488,6 +495,19 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
         }
         reflection_box = .Some(ReflectionBox { center, size, strength: unit(box, "strength", label)? ?? 1.0 })
     }
+    let bone_offsets: Vec<BoneOffset> = []
+    for entry in list_of(v, "bone_offsets", where)? {
+        let label = "$where bone_offsets"
+        if !(shape is .Model { .. }) { fail wrong(label, "only a model has bones") }
+        known(entry, label, "bone position rotation")?
+        let bone = text_of(entry, "bone", label)?
+        if bone == "" { fail wrong(label, "give the bone name") }
+        for b in bone_offsets { if b.bone == bone { fail wrong(label, "repeated bone $bone") } }
+        let position = triple(entry, "position", label, math.Vec3.ZERO)?
+        let rotation = triple(entry, "rotation", label, math.Vec3.ZERO)?
+        if !position.is_finite() || !rotation.is_finite() { fail wrong(label, "use finite offsets") }
+        bone_offsets.push(BoneOffset { bone, position, rotation })
+    }
     let allow: Vec<str> = []
     for a in list_of(v, "allow", where)? {
         let .Some(s) = a.as_str() else { fail wrong(where, "\"allow\" entries must be text, not ${a.encode()}") }
@@ -497,7 +517,7 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
         id, parent
         position: triple(v, "position", where, math.Vec3.ZERO)?, rotation: triple(v, "rotation", where, math.Vec3.ZERO)?, scale: triple(v, "scale", where, math.Vec3.ONE)?
         clip_time: if at(v, "clip_time").is_null() { .None } else { .Some(number(v, "clip_time", where, 0.0)?) }
-        shape, fracture, reflection_box, paint: read_paint(at(v, "material"), where)?
+        shape, fracture, reflection_box, bone_offsets, paint: read_paint(at(v, "material"), where)?
         motion: [read_motion(m, where)? for m in list_of(v, "motion", where)?]
         body, hidden: bool_of(v, "hidden", where, false)?, allow
     }
@@ -516,6 +536,12 @@ pub fn node_json(n: Node) -> std.json.Value {
         o = (move o).put("reflection_box", obj().put("center", exact3(b.center)).put("size", exact3(b.size)).put("strength", exact(b.strength)).done())
     }
     if n.clip_time is .Some(t) { o = (move o).put("clip_time", exact(t)) }
+    if n.bone_offsets.len() > 0 {
+        o = (move o).put("bone_offsets", list([
+            obj().put("bone", text(b.bone)).put("position", exact3(b.position)).put("rotation", exact3(b.rotation)).done()
+            for b in n.bone_offsets
+        ]))
+    }
     if n.motion.len() > 0 { o = (move o).put("motion", list([motion_json(m) for m in n.motion])) }
     if n.body is .Some(b) { o = (move o).put("body", obj().put("velocity", exact3(b.velocity)).put("gravity", exact(b.gravity)).put("bounce", exact(b.bounce)).done()) }
     if n.fracture is .Some(f) { o = (move o).put("fracture", obj().put("tick", count(f.tick)).put("seed", count(f.seed)).put("speed", exact(f.speed)).done()) }

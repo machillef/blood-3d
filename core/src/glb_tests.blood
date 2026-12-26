@@ -288,6 +288,35 @@ test "instances seek a shared clip independently and can return to the scene clo
     assert a.hash != b.hash && b.joints[1].x_axis == b.joints[3].x_axis
 }
 
+test "a local bone offset follows its clip and carries children on its own instance" {
+    let lib = Library.new()
+    lib.models.push(read_glb(bending_strip())?)
+    let cast = Cast { models: [.Some(0), .Some(0)], troubles: [] }
+    let shape = Shape.Model { file: "strip.glb", clip: "Bend" }
+    let s = Scene { name: "offset", tick: 30, nodes: [
+        Node { id: "a", shape: shape.clone() }
+        Node { id: "b", shape, bone_offsets: [
+            BoneOffset { bone: "low", rotation: math.Vec3.new(0.0, 0.0, -90.0) }
+            BoneOffset { bone: "high", position: math.Vec3.X }
+        ] }
+    ] }
+    let back = read_scene(scene_json(s))?
+    let p = pose(back,lib,cast)
+    // The second parent's turn cancels the clip. The upper joint is now at
+    // (1,0,0), then the offset follows its rotated +X to (2,0,0).
+    assert p.joints[1].x_axis.distance(math.Vec3.Y) < 0.0001
+    assert p.joints[3].x_axis.distance(math.Vec3.X) < 0.0001
+    assert p.joints[3].transform_point3(math.Vec3.Y).distance(math.Vec3.new(2.0,0.0,0.0)) < 0.0001
+    back.nodes[1].bone_offsets.clear()
+    let plain = pose(back,lib,cast)
+    assert p.hash != plain.hash && plain.joints[3].x_axis == p.joints[1].x_axis
+    back.nodes[1].bone_offsets.push(BoneOffset { bone: "gone" })
+    let findings = check(back,lib,cast,1.0)
+    assert findings.len() > 0 && findings[0].code == "bad_bone"
+    back.nodes[1].bone_offsets.push(BoneOffset { bone: "gone" })
+    assert (try read_scene(scene_json(back))).is_err()
+}
+
 test "GPU residency shares exact pixels only when the mip rules match" {
     let lib = Library.new()
     let s = Scene { name: "copies" }
