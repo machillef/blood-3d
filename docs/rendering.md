@@ -567,9 +567,10 @@ startup for fixed scenery, including chapters that are currently hidden.
 
 By default the stage advances effects once before each game tick.
 A game with pauses or multiple steps per tick can set `s.auto_fx = false`
-at startup. Call `s.fx.step(s.scene.floor.height)` once per active step
-and skip both updates and emission while paused. A sustained effect
-needs one call each step at its current position. Give different fires different offsets in
+at startup. Call `s.step_fx()` once per active step to retire the previous
+ground rings and age particles together. Skip both updates and emission
+while paused. A sustained effect needs one call each step at its current
+position. Give different fires different offsets in
 seconds so their flames vary independently.
 
 ```blood

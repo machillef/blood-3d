@@ -598,3 +598,37 @@ test "scout reports match the gates and health of every spawn order" {
         } } }
     }
 }
+
+test "range, landing and aim marks follow the paused effects clock" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g, 'n')
+        assert g.build(mut s,0,ARCANE)
+        press(mut s, mut g, b3d.RIGHT)
+        let reach = s.marks[0].radius
+        assert reach > 0.0 && s.marks[1].radius > 0.0
+        let pauses: [u8; 2] = ['i', 'p']
+        for key in pauses {
+            press(mut s, mut g, key)
+            for _ in 0..30u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+            assert s.marks[0].radius == reach && s.marks[1].center == g.sites[0]
+            press(mut s, mut g, 27)
+            assert g.chosen == .Some(0) && s.marks[0].radius == reach
+        }
+        press(mut s, mut g, 'q')
+        press(mut s, mut g, 'i')
+        assert g.aiming && s.marks[0].radius == 2.7 && s.marks[0].center == g.aim
+        press(mut s, mut g, 27)
+        press(mut s, mut g, 27)
+        let at = math.Vec3.X
+        g.meteors.push(Star { at, t: 0.92 })
+        s.tick<Courtyard>(mut g, b3d.Input {})
+        press(mut s, mut g, 'p')
+        for _ in 0..30u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        assert s.marks[0].radius == 0.0 && s.marks[1].radius == 2.7 && s.marks[1].center == at
+        press(mut s, mut g, 'p')
+        for _ in 0..5u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        assert s.marks[1].radius == 0.0
+    }
+}

@@ -226,12 +226,12 @@ pub struct Stage {
     scenery_nodes: Vec<Node> = []
     pub walls: Vec<Solid> = []
     pub hud: Hud = Hud {}
-    /// Current frame only. The game can mark a surface without adding geometry to the pose.
+    /// Cleared on the next effect step. Ground marks add no geometry to the pose.
     pub marks: [GroundRing; 2] = [GroundRing {}; 2]
     /// Sparks, smoke, fire and blasts. Browser only for now.
     pub fx: Fx = Fx {}
     /// Opt out when pauses or fast-forward require a separate effect clock.
-    /// Call fx.step once per simulation step in that case.
+    /// Call step_fx once per simulation step in that case.
     pub auto_fx: bool = true
     pub cues: Vec<Cue> = []
     pub samples: Vec<Sample> = []
@@ -311,11 +311,17 @@ pub trait Game {
 pub fn Stage.tick<G: Game>(mut s: Stage, mut g: G, i: Input) {
     s.cues.clear()
     s.samples.clear()
-    s.marks = [GroundRing {}; 2]
     advance(mut s.scene, s.set.lib, s.cast, 1)
     s.clear_broken()
-    if s.auto_fx { s.fx.step(s.scene.floor.height) }
+    if s.auto_fx { s.step_fx() }
     g.tick(mut s, i)
+}
+
+/// Retire marks and age particles together. Between steps a game can
+/// redraw a paused frame without clearing or emitting anything.
+pub fn Stage.step_fx(mut s: Stage) {
+    s.marks = [GroundRing {}; 2]
+    s.fx.step(s.scene.floor.height)
 }
 
 /// Reads a script such as "60 wa, 1 e, 30": how many ticks, and the keys held down for them. < > ^ v are the arrows, _ is space.
