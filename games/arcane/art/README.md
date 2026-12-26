@@ -28,6 +28,12 @@ result = {"built": True}
   `blood_scroll` material property animates them in both renderers.
   `regalia` weaves the same sun crest into hanging banners and the stair
   runner. Each course of cloth folds over the lip of a step.
+- `harbor.py` keeps the centre of the causeway pale. Dark timbers carry
+  the outer legs of the larger enemies. The scene's road width includes
+  these shoulders. The three live lamps must line up with posts. The
+  generator checks this before baking. After changing the path or width,
+  test the five hulls and both sails against the static meshes over the
+  full 96-frame loop. Exclude the water from the intersection test.
 - The courtyard and forge place `Brazier` empties at the coals. The game
   reads these once with `Stage.sockets` when loading a field. Move the
   fire bowl, bake source and marker together in the builder. The live
@@ -79,8 +85,11 @@ result = {"built": True}
   a constant-speed gait set the stride to half the distance travelled in
   one clip, in model space. Check all phases after moving a knee. The
   exporter rejects an unreachable foot. The game samples movement time,
-  so slowing an enemy also slows the feet. The files retain
-  their original names to keep existing scenes working.
+  so slowing an enemy also slows the feet. `HULL` in the rules holds the
+  torso radii across and along the road, excluding the tail and wingtips.
+  Crowds step apart within a lane budget. Body positions feed projectile
+  endpoints and health bars. Travel, range and damage use the original
+  road coordinates so changing a gait cannot change the battle.
 - To regenerate all models, use `for name in (*models.STATIC, *models.TIERS,
   *models.CREATURES): models.build(name)` in the same scratch operation.
   Start the animations at zero on export. A frame of lead-in on a short

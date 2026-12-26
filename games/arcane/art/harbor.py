@@ -203,7 +203,9 @@ def causeway(site, stone, oak_mat, timber, bronze, lanterns, pilings, rng):
         timber.slab(
             [point(0, -1.03), point(1, -1.03), point(1, 1.03), point(0, 1.03)], -0.24, -0.055, "#68432a", 0
         )
-        a, b = rng.uniform(0.98, 1.03), rng.uniform(0.98, 1.03)
+        # Keep the centre planks pale and readable. Pitch-sealed
+        # longitudinal timbers carry the outer feet of a passing beast.
+        a, b = rng.uniform(0.712, 0.748), rng.uniform(0.712, 0.748)
         footprint = [point(0.022, -a), point(0.977, -a), point(0.977, b), point(0.022, b)]
         z = 0.056 + rng.uniform(-0.011, 0.011)
         first = len(deck.points)
@@ -219,8 +221,16 @@ def causeway(site, stone, oak_mat, timber, bronze, lanterns, pilings, rng):
                 bronze.slab(shape, z + 0.002, z + 0.009, "#c58146", 0)
         for side in (-1, 1):
             if i % 2 == 0:
-                x, y = point(0.5, 0.87 * side)
+                x, y = point(0.5, 0.64 * side)
                 bronze.lathe(x, y, [(0.034, z), (0.028, z + 0.01)], "#907976", 5)
+            around = [point(t, side * w) for t, w in ((0, 0.751), (1, 0.751), (1, 1.015), (0, 1.015))]
+            colour = ("#775143", "#6c4e3e", "#7b594a")[(i // 3 + side) % 3]
+            timber.slab(around, -0.068, 0.047, colour, 0.009)
+            if i % 3 == 0:
+                strap = [
+                    point(t, side * w) for t, w in ((0.0, 0.777), (0.15, 0.777), (0.15, 1.01), (0, 1.01))
+                ]
+                bronze.slab(strap, 0.041, 0.056, VERDIGRIS, 0.003)
             if i % 4 != 1:
                 continue
             x, y = point(0.5, side * 1.07)
@@ -241,7 +251,8 @@ def causeway(site, stone, oak_mat, timber, bronze, lanterns, pilings, rng):
             for along in (-0.86, 0.86):
                 timber.beam((x, y, -0.32), (*point(0.5 + along, 0.98 * side), -0.085), 0.084, OAK[2], sides=4)
             bronze.lathe(x, y, [(0.13, 0.059), (0.13, 0.139)], COPPER, 8)
-            if i % 16 == 5 and (i // 16) % 2 == (side > 0):
+            # Trade sides at the turns. Leave each tower staircase clear.
+            if (i, side) in ((5, -1), (17, 1), (37, -1), (49, 1), (73, -1), (85, 1), (101, -1)):
                 lanterns.append((x, y, 0.22))
 
     for x, y, r in [(x, y, 1.07) for x, y in site.pads] + [(-10.1, 0, 1.51), (10.2, 0, 1.51)]:
@@ -758,9 +769,9 @@ def harbor(path):
     canvas = sailcloth()
     cutter(oak_mat, -6.82, -7.88, -0.042, 1.16, "#97363c", canvas)
     cutter(oak_mat, 6.25, -7.32, 2.96, 1.1, "#247f84", canvas)
-    cutter(oak_mat, -6.02, 3.05, 1.23, 0.51, "#447595")
+    cutter(oak_mat, -6.65, 2.63, 1.23, 0.51, "#447595")
     cutter(oak_mat, 3.1, 7.02, -0.08, 0.65, "#4b7875")
-    cutter(oak_mat, 8.87, 2.71, -1.28, 0.51, "#905b48")
+    cutter(oak_mat, 9.08, 3.34, -1.28, 0.51, "#905b48")
     deck, boards = causeway(site, stone, timber.mat, timber, bronze, lamps, pilings, rng)
     tide(site, lamps, pilings)
     for x, y, z in lamps:

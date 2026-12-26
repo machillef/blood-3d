@@ -60,6 +60,7 @@ fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
     }
     g.walk(mut s)
     if g.phase != .Play { return }
+    g.make_room()
     for p in 0..g.sites.len() { g.tower(mut s, p) }
     g.fly(mut s)
     for e in g.births { g.enemies.push(e) }
@@ -148,6 +149,65 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
         g.chosen = .None
         g.aiming = false
         s.sound("lose", 1.0, 0.0)
+    }
+}
+
+/// Pairwise separation in road coordinates. Start from last tick's
+/// formation, let it settle back into lane and limit the change per
+/// step. A wing passing overhead and a different road take no space.
+fn Courtyard.make_room(mut g: Courtyard) {
+    if g.enemies.len() == 0 { return }
+    let shift = [e.sidestep.scale(0.88) for e in g.enemies]
+    for _ in 0..3 {
+        for i in 0..g.enemies.len() {
+            let a = g.enemies[i]
+            let (ax,ay) = HULL[a.breed.to_u64()]
+            for j in i+1..g.enemies.len() {
+                let b = g.enemies[j]
+                if a.road != b.road || a.airborne() != b.airborne() || (a.gone-b.gone).abs() > 3.6 { continue }
+                let (bx,by) = HULL[b.breed.to_u64()]
+                let dx = a.lane + shift[i].x - b.lane - shift[j].x
+                let dy = a.gone + shift[i].y - b.gone - shift[j].y
+                let x = dx/(ax+bx)
+                let y = dy/(ay+by)
+                if x*x + y*y >= 1.0 { continue }
+                // Give identical lanes a stable passing side.
+                if x.abs() < 0.14 { x = if x < 0.0 { -0.14 } else { 0.14 } }
+                if y.abs() < 0.09 { y = if y < 0.0 { -0.09 } else { 0.09 } }
+                if ax > 0.6 && bx > 0.6 {
+                    x *= 0.64
+                    y = if y < 0.0 { y.min(-0.28) } else { y.max(0.28) }
+                }
+                let share: f32 = if boss(a.breed) || boss(b.breed) { 1.0 } else { 0.5 }
+                let step = share*(1.0/(x*x+y*y).sqrt()-1.0).max(0.0)
+                let d = math.Vec2.new(x*(ax+bx),y*(ay+by)).scale(step)
+                if !boss(a.breed) { shift[i] = shift[i].add(d) }
+                if !boss(b.breed) { shift[j] = shift[j].sub(d) }
+            }
+        }
+    }
+    for i in 0..g.enemies.len() {
+        let e = g.enemies[i]
+        if boss(e.breed) { continue }
+        let d = shift[i]
+        let p = e.sidestep
+        // The long outer legs of a brood carrier have to land on the
+        // pier. Leave room for the toes, including on the outside turn.
+        let width: f32 = if e.breed == BROOD { 0.255 } else if e.breed == SIEGE { 0.37 }
+            else if e.airborne() { 0.73 } else { 0.53 }
+        let length = g.fields[g.chapter].roads[e.road].length
+        let limit = e.gone.min(length-e.gone).max(0.0).min(1.0)
+        let side = ((d.x+e.lane).max(-width).min(width) - e.lane).max(-0.55).min(0.55)
+        let ahead = d.y.max(-0.72).min(0.72)
+        let speed = BREEDS[e.breed.to_u64()].speed*g.pace(e)
+        p.x += ((side*limit-p.x)*0.38).max(-0.022).min(0.022)
+        p.y += ((ahead*limit-p.y)*0.38).max(-DT*speed*0.74).min(0.022)
+        if p.length() < 0.001 { p = math.Vec2.ZERO }
+        g.enemies[i].sidestep = p
+        if p == math.Vec2.ZERO { g.enemies[i].offset = math.Vec3.ZERO; continue }
+        let (foot,turn) = g.along(e.gone+p.y,e.lane+p.x,e.road)
+        g.enemies[i].offset = foot.sub(e.at)
+        g.enemies[i].yaw = turn
     }
 }
 
@@ -466,7 +526,7 @@ priv fn Courtyard.wound(mut g: Courtyard, mut s: b3d.Stage, k: u64, damage: f32,
         for j in 0..g.fixtures.cradles.len() {
             let kid = g.enemy(HATCHLING, (e.gone - 0.45*j.to_f32()).max(0.0), e.road)
             let a = g.fixtures.cradles[j]
-            kid.nest = .Some(e.at.add(math.Vec3.new(a.x*z+a.z*x,a.y,a.z*z-a.x*x).scale(b.size)))
+            kid.nest = .Some(e.foot().add(math.Vec3.new(a.x*z+a.z*x,a.y,a.z*z-a.x*x).scale(b.size)))
             kid.emergence = 1.0
             g.births.push(kid)
         }
