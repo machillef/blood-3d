@@ -38,6 +38,7 @@ priv const CASTERS: i32 = 24
 pub struct Progs {
     pub part: u32 = 0
     pub tier: [u32; 4] = [0; 4]
+    sheet: [u32; 4] = [0; 4]
     pub reflected: u32 = 0
     pub planar: u32 = 0
     pub clouds: u32 = 0
@@ -418,10 +419,18 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], scene: b3d.S
         Gl.uniform_int("u_mirror", 9)
         Gl.bind_fbo_tex(9, MIRROR)
     }
-    // Keep opposite-hemisphere lighting out of the specialised opaque
-    // shader. Only thin surfaces need the general program in a live draw.
-    let thin = for n in 0..draw_count { if p.parts[n*b3d.PART_WORDS+51] > 0.0 { break true } } else { false }
-    if fast && thin { materials(progs.part, g, v, tiles) }
+    // Compile opposite-hemisphere lighting on demand. A forest of
+    // cutouts should pay only for the lighting of the selected tier.
+    let sheet = progs.part
+    if fast && (for n in 0..draw_count { if p.parts[n*b3d.PART_WORDS+51] > 0.0 { break true } } else { false }) {
+        let i = quality.to_u64()
+        if progs.sheet[i] == 0 {
+            let source = lighting()
+            progs.sheet[i] = Gl.program("sheet$i", PART_VS, PART_FS.replace("#include_light", "#define TIER $i\n#define SHEET\n$source"))
+        }
+        sheet = progs.sheet[i]
+        materials(sheet, g, v, tiles)
+    }
     materials(solid, g, v, tiles)
     let active = solid
     let masked = false
@@ -439,7 +448,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], scene: b3d.S
             masked = holes
             if holes { Gl.enable(BLEND) } else { Gl.disable(BLEND) }
         }
-        let next = if water { progs.planar } else if p.parts[po+51] > 0.0 { progs.part } else { solid }
+        let next = if water { progs.planar } else if p.parts[po+51] > 0.0 { sheet } else { solid }
         if next != active { Gl.use_program(next); active = next }
         if !fast || next != solid { u4("u_thin", p.parts, po+48) }
         draw_part(p, n)
@@ -473,11 +482,14 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], scene: b3d.S
                 k -= 1
             }
         }
-        Gl.use_program(if thin { progs.part } else { solid })
         Gl.enable(BLEND)
         Gl.depth_mask(false)
+        active = 0
         for n in trans {
-            if thin || !fast { u4("u_thin", p.parts, n*b3d.PART_WORDS+48) }
+            let po = n*b3d.PART_WORDS
+            let next = if p.parts[po+51] > 0.0 { sheet } else { solid }
+            if next != active { Gl.use_program(next); active = next }
+            if !fast || next != solid { u4("u_thin", p.parts, po+48) }
             draw_part(p, n)
         }
         Gl.disable(BLEND)
