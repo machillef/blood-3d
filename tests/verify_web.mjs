@@ -455,13 +455,32 @@ try {
         return pixels;
       };
       try {
-        b.advance(85,true);
+        // At the peak, isolate light caught by smoke from the light
+        // on the ground, the sparks and the flash itself.
+        b.advance(56,true);
+        const lit = read();
+        gl.drawArraysInstanced = function(...args) {
+          const program = gl.getParameter(gl.CURRENT_PROGRAM);
+          if (program?.bloodName === "mote") {
+            gl.uniform4fv(gl.getUniformLocation(program,"u_lamps"), new Float32Array(48*4));
+          }
+          draw.apply(this,args);
+        };
+        b.advance(0,true);
+        const unlit = read();
+        let warmer = 0;
+        for (let i=0; i<lit.length; i+=4) {
+          if (lit[i] - unlit[i] > 4) warmer++;
+        }
+        gl.drawArraysInstanced = draw;
+        b.advance(29,true);
         const on = read();
         const fog = {environment:{fog:[0,1]}};
         b.relight(fog);
         const veiled = read();
+        const skip = new Set(["decal"]);
         gl.drawArraysInstanced = function(...args) {
-          if (gl.getParameter(gl.CURRENT_PROGRAM)?.bloodName !== "decal") draw.apply(this, args);
+          if (!skip.has(gl.getParameter(gl.CURRENT_PROGRAM)?.bloodName)) draw.apply(this, args);
         };
         b.advance(0,true);
         const off = read();
@@ -469,13 +488,13 @@ try {
         for (let i=0; i<on.length; i+=4) {
           if (Math.abs(on[i]-off[i])+Math.abs(on[i+1]-off[i+1])+Math.abs(on[i+2]-off[i+2]) > 18) changed++;
         }
-        // The same projector must disappear in opaque fog. Otherwise
-        // an unlit overlay can punch a dark hole through the atmosphere.
+        // The projector and ash must both disappear in opaque fog.
+        skip.add("mote");
         b.relight(fog);
         const blank = read();
         let leak = 0;
         for (let i=0; i<blank.length; i++) leak = Math.max(leak,Math.abs(blank[i]-veiled[i]));
-        return { changed, straight, leak, error: gl.getError() };
+        return { changed, warmer, straight, leak, error: gl.getError() };
       } finally {
         gl.drawArraysInstanced = draw;
         gl.drawElements = elements;
@@ -483,6 +502,7 @@ try {
     });
     assert.equal(impact.error, 0);
     assert.equal(impact.straight, true, JSON.stringify(impact));
+    assert.ok(impact.warmer > 100, JSON.stringify(impact));
     assert.ok(impact.leak <= 2, JSON.stringify(impact));
     assert.ok(impact.changed > 700 && impact.changed < 40000, JSON.stringify(impact));
     // A normal replay never writes to either player or test storage. The opt-in

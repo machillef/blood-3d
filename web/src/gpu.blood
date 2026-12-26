@@ -87,7 +87,7 @@ pub struct Progs {
 }
 
 priv fn lighting() -> str {
-    LIGHT.replace("#include_lens", LENS).replace("#include_atmosphere", ATMOSPHERE).replace("#include_probe", "$FACE_UV\n$PROBE_SAMPLE").replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_cubes", LAMP_FILTER).replace("#include_transmission", TRANSMISSION)
+    LIGHT.replace("#include_lens", LENS).replace("#include_atmosphere","$AIR_PATH\n$ATMOSPHERE").replace("#include_probe", "$FACE_UV\n$PROBE_SAMPLE").replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_cubes", LAMP_FILTER).replace("#include_transmission", TRANSMISSION)
 }
 
 pub fn Progs.compile() -> Progs needs { Gl } {
@@ -108,7 +108,7 @@ pub fn Progs.compile() -> Progs needs { Gl } {
         resolve: Gl.program("resolve", POST_VS, RESOLVE_FS.replace("#include_output", OUTPUT))
         comp: Gl.program("comp", COMP_VS, COMP_FS.replace("#include_circle", CIRCLE).replace("#include_grade", GRADE).replace("#include_output", OUTPUT))
         grade: Gl.program("grade", POST_VS, GRADE_FS.replace("#include_grade", GRADE).replace("#include_output", OUTPUT))
-        mote: Gl.program("mote", MOTE_VS, MOTE_FS.replace("#include_lens", LENS))
+        mote: Gl.program("mote", MOTE_VS.replace("#include_air",AIR_PATH).replace("#include_tiles",LIGHT_LIST).replace("#include_cubes","$FACE_UV\n$LAMP_FILTER"), MOTE_FS.replace("#include_lens",LENS))
         generation: Gl.generation()
     }
 }
@@ -197,6 +197,14 @@ priv fn atmosphere(g: [f32], v: View) needs { Gl } {
     Gl.uniform_vec4("u_frame", 1.0 / v.w.to_f64(), 1.0 / v.h.to_f64(), v.map.to_f64(), v.sun_size.to_f64())
 }
 
+priv fn lamps(g: [f32], v: View, tiles: [f32]) needs { Gl } {
+    Gl.uniform_vec4v("u_lamps", g[104..b3d.GRADE])
+    Gl.uniform_vec4v("u_cones",g[b3d.CONES..b3d.GLOBAL_WORDS])
+    Gl.uniform_vec4v("u_tiles", tiles)
+    Gl.uniform_int("u_cubes", 14)
+    Gl.uniform_vec4v("u_rows",v.rows)
+}
+
 priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
     weather(v)
     atmosphere(g,v)
@@ -204,11 +212,7 @@ priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
     Gl.uniform_mat4("u_sun_vp", g[16..32])
     u4("u_zenith", g, 68)
     u4("u_ground", g, 76)
-    Gl.uniform_vec4v("u_lamps", g[104..b3d.GRADE])
-    Gl.uniform_vec4v("u_cones",g[b3d.CONES..b3d.GLOBAL_WORDS])
-    Gl.uniform_vec4v("u_tiles", tiles)
-    Gl.uniform_int("u_cubes", 14)
-    Gl.uniform_vec4v("u_rows",v.rows)
+    lamps(g,v,tiles)
     Gl.uniform_vec4v("u_marks", g[b3d.GRADE+4..b3d.GRADE+20])
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_int("u_contact", 7)
@@ -282,15 +286,11 @@ priv fn scatter(mut progs: Progs, v: View, g: [f32], tiles: [f32]) needs { Gl } 
     }
     target(HAZE, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
     Gl.use_program(progs.haze)
-    Gl.uniform_int("u_cubes",14)
-    Gl.uniform_vec4v("u_rows",v.rows)
     Gl.bind_fbo_tex(0, DEPTH)
     Gl.uniform_int("u_depth", 0)
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_mat4("u_sun_vp", g[16..32])
-    Gl.uniform_vec4v("u_lamps", g[104..b3d.GRADE])
-    Gl.uniform_vec4v("u_cones",g[b3d.CONES..b3d.GLOBAL_WORDS])
-    Gl.uniform_vec4v("u_tiles", tiles)
+    lamps(g,v,tiles)
     Gl.uniform_vec4("u_volume", v.haze.to_f64(), v.height.to_f64(), steps, 0.0)
     weather(v)
     lens(g)
@@ -360,7 +360,7 @@ priv fn variant(mut programs: [u32], family: Surface, index: u64) -> u32 needs {
 /// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
 pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, posed: b3d.Posed, pace: b3d.FrameBudget) needs { Gl } {
     if stage.fx.projects && progs.decal == 0 {
-        progs.decal = Gl.program("decal",DECAL_VS,DECAL_FS.replace("#include_lens",LENS).replace("#include_atmosphere",ATMOSPHERE))
+        progs.decal = Gl.program("decal",DECAL_VS,DECAL_FS.replace("#include_lens",LENS).replace("#include_atmosphere","$AIR_PATH\n$ATMOSPHERE"))
     }
     let (air, sun_size, tick) = (stage.scene.air,stage.scene.sun.size,stage.scene.tick)
     let requested = Gl.quality()
@@ -755,6 +755,10 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         Gl.disable(DEPTH_TEST)
         Gl.use_program(progs.mote)
         lens(g)
+        atmosphere(g,v)
+        lamps(g,v,tiles)
+        u4("u_zenith",g,68)
+        u4("u_ray_z",g,100)
         Gl.bind_fbo_tex(6, DEPTH)
         Gl.uniform_int("u_depth", 6)
         output_gain(v)

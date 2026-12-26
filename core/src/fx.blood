@@ -258,8 +258,6 @@ priv fn front(age: f32) -> f32 {
 /// Twelve numbers for each, the farthest first: place and size, light and cover, flight and signed seed. Stationary effects use flight.x for age.
 pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
     let (_, _, ahead) = axes(s.camera)
-    let sun = linear(s.sun.color).scale(s.sun.intensity * 0.2)
-    let light = linear(s.air.horizon).lerp(linear(s.air.zenith), 0.4).scale(s.air.ambient).add(sun)
     let order: Vec<(f32, u64)> = [(-f.motes[i].at.dot(ahead), i) for i in 0..f.motes.len()]
     order.sort_by(|a, b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) })
     let out = Vec.with_capacity<f32>(order.len() * 12)
@@ -271,13 +269,14 @@ pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
             _ => 1.0 - u * u
         }
         let c = m.from.lerp(m.to, u)
-        if m.lit { c = c.mul(light).scale(m.cover) }
+        if m.lit { c = c.scale(m.cover) }
         put3(mut out, m.at, m.size)
         put3(mut out, c.scale(fade), m.cover * fade)
         match m.shape {
             .Glow => put3(mut out, m.speed, -1.0 - m.seed)
             .Spark => put3(mut out, m.speed, -4.0 - m.seed)
-            .Cloud => put3(mut out, m.speed, 1.0 + m.seed)
+            // Smoke carries its age. A negative age marks self-lit wisps.
+            .Cloud => put3(mut out, math.Vec3.new(if m.lit { u } else { -1.0 }, 0.0, 0.0), 1.0 + m.seed)
             .Burst => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 2.25 + 0.5*m.seed)
             .Flame => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 3.0 + m.seed)
             .Streak => put3(mut out, m.speed, -3.0)

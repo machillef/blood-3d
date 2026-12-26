@@ -612,6 +612,14 @@ s.fx.heat(foot.add(math.Vec3.Y.scale(0.6)), 0.37, 0.78, 1.6)
 WebGL sorts up to 1,500 motes by depth, then draws them in one instanced
 pass. They read the opaque depth texture, which softens intersections
 with the ground. A transparent surface cannot hide a mote behind it.
+Each puff picks up the sky, sun and nearby lamps, including the spot
+cones and lamp shadows available at that quality. Its radius softens
+a light inside the puff. As smoke rises it thins into separate wisps.
+Haze and fog use the air path to the centre of the particle. Long
+streaks and jets interpolate between their two ends. These are
+billboard approximations, so a large cloud can cross a sharp shadow
+all at once.
+
 The glow feeds bloom. To illuminate objects, use a lamp or bake the light
 from a fixed source. Neither the particles nor their distortion affect
 the simulation. The native renderer omits both.

@@ -305,6 +305,54 @@ flat out float v_age;
 flat out float v_width;
 flat out vec4 v_shell;
 uniform vec4 u_lens;
+uniform vec4 u_zenith,u_ray_z;
+#include_air
+out vec4 v_air;
+
+// Billboards share one sample through the air. Long strips use their
+// endpoints and interpolate, keeping the per-pixel cost to a multiply-add.
+vec4 mist(vec3 at) {
+    vec4 path = vec4(0,0,0,1);
+    if (aerial) {
+        vec4 p = u_view_proj * vec4(at,1.0);
+        float depth = parallel_view ? (2.0*p.z-1.0)*u_lens.w : p.w;
+        vec3 v = parallel_view ? -u_ray_z.xyz : normalize(u_eye.xyz-at);
+        path = air_path(at,depth,v,0.5*p.xy/max(p.w,0.001)+0.5);
+    }
+    if (u_fog.y > 0.0) {
+        float fog = smoothstep(u_fog.x,u_fog.y,distance(at,u_eye.xyz));
+        path = mix(path,vec4(u_horizon.rgb,0),fog);
+        if (fog >= 1.0) return vec4(0);
+    }
+    return path;
+}
+
+#include_tiles
+#include_cubes
+
+// Sample at the centre of a puff. Scatter isotropically, integrating
+// over a soft core so a light inside the cloud does not blow it out.
+vec3 smoke(vec4 clip) {
+    uint lamps = candidates(clip.xy*(0.5/max(clip.w,0.001))+0.5);
+    vec3 sum = vec3(0.0);
+    while (lamps != 0u) {
+        int i = next_lamp(lamps);
+        vec4 lp = u_lamps[i*2];
+        vec4 lc = u_lamps[i*2+1];
+        vec3 to = lp.xyz - a_spot.xyz;
+        float d2 = max(dot(to,to),1e-4);
+        if (d2 >= lp.w*lp.w) continue;
+        vec3 l = to * inversesqrt(d2);
+        float angle = clamp(dot(u_cones[i],vec4(-l,1.0)),0.0,1.0);
+        if (angle <= 0.0) continue;
+        float ratio = d2/(lp.w*lp.w);
+        float fade = angle*(1.0-ratio*ratio);
+        float area = max(abs(lc.w),a_spot.w*a_spot.w);
+        sum += lc.rgb*(fade*fade*from_lamp(i,to,l,l)/(d2+area+0.04));
+    }
+    vec3 ambient = mix(u_horizon.rgb,u_zenith.rgb,0.4) + 0.2*u_sun_color.rgb;
+    return ambient + sum*(1.0/(12.56637+0.12*max(max(sum.x,sum.y),sum.z)));
+}
 
 // Span the exact tangent rectangle, then intersect the ray with the
 // sphere in view space. A billboard's plane would cut the subject in two.
@@ -328,6 +376,10 @@ void shell(vec2 corner) {
 void main() {
     vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4 ? 1.0 : -1.0, gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5 ? 1.0 : -1.0);
     v_shell = vec4(0.0);
+    vec3 point = a_spot.xyz;
+    if (a_flight.w == -3.0) point += a_flight.xyz*(0.5*c.y);
+    if (a_flight.w >= 11.0) point += a_flight.xyz*(0.5*c.y+0.5);
+    v_air = mist(point);
     v_width = clamp(a_spot.w * 0.5, 0.004, 0.35);
     if (a_flight.w == -3.0) {
         // Project the line direction at its midpoint. Only the soft
@@ -410,6 +462,8 @@ void main() {
     v_at = c;
     v_light = a_light;
     v_seed = a_flight.w;
+    if (v_seed >= 1.0 && v_seed < 2.25 && v_age >= 0.0)
+        v_light.rgb *= smoke(u_view_proj*vec4(a_spot.xyz,1.0));
 }
 "#
 
@@ -425,6 +479,7 @@ uniform highp sampler2D u_depth;
 uniform vec4 u_write;
 out vec4 out_col;
 #include_lens
+in vec4 v_air;
 
 float dot_noise(vec2 p) {
     vec2 i = floor(p), f = fract(p);
@@ -486,10 +541,10 @@ vec4 shell_light(float depth) {
         float bevel = exp2(-abs(inset-0.027)*23.0);
         flare = (flare + 0.32*bevel*(0.15+0.79*(1.0-span))*(1.0-broken))*seam;
     }
-    return u_write*v_light*(flare*smoothstep(0.0,pixel,h));
+    return v_light*(flare*smoothstep(0.0,pixel,h));
 }
 
-void main() {
+vec4 particle() {
     // Preserve hard occlusion for ground waves. Else fade both colour
     // and coverage together over part of the billboard's world radius.
     float wall = texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;
@@ -501,8 +556,7 @@ void main() {
         float w = v_at.x*v_at.x;
         float core = exp2(-w/(px*px))*(0.2/px);
         vec3 line = 0.86*v_light.rgb*exp2(-w*5.0)+sqrt(v_light.rgb)*(1.56*core);
-        out_col = u_write*vec4(line*(visible*cap),0.0);
-        return;
+        return vec4(line*(visible*cap),0.0);
     }
     if (v_seed == 11.0) {
         if (gl_FragCoord.z >= wall) discard;
@@ -522,12 +576,10 @@ void main() {
         fade *= (1.0-smoothstep(0.79,1.0,abs(v_at.x)))*smoothstep(0.0,0.12,y)*(1.0-smoothstep(0.60,1.0,y));
         vec3 fire = v_light.rgb*(plume*(0.28+0.87*flame)+0.15*exp2(-r*r*2.5));
         vec3 core = min(vec3(3.1),4.1*sqrt(v_light.rgb));
-        out_col = u_write * vec4(fire+core*hot*hot*(0.5+shear),v_light.a*plume) * fade;
-        return;
+        return vec4(fire+core*hot*hot*(0.5+shear),v_light.a*plume) * fade;
     }
     if (v_seed >= 9.0) {
-        out_col = shell_light(eye_depth(wall));
-        return;
+        return shell_light(eye_depth(wall));
     }
     if (v_seed >= 7.0) {
         // Keep the thin arms stable below a pixel. As they widen in
@@ -542,8 +594,7 @@ void main() {
         float d = max(0.092, 0.97*px);
         float core = exp2(-r*r/(d*d)) * (0.092/d);
         float light = core + 0.28*exp2(-r*6.0) + dot(arm,vec2(0.37,0.62))*(0.019/width);
-        out_col = u_write * v_light * (visible * light * (1.0-smoothstep(0.59,1.0,r)));
-        return;
+        return v_light * (visible * light * (1.0-smoothstep(0.59,1.0,r)));
     }
     if (v_seed >= 5.0) {
         float r = length(v_at);
@@ -553,8 +604,7 @@ void main() {
         float d = 0.903 - r + (noise-0.5)*0.079;
         float crest = 1.0 - smoothstep(0.0, 0.026 + pixel, abs(d));
         float wake = smoothstep(-pixel, 0.075, d) * (1.0-smoothstep(0.07,0.32,d));
-        out_col = u_write * v_light * (0.29+0.95*noise) * (crest + 0.33*wake);
-        return;
+        return v_light * (0.29+0.95*noise) * (crest + 0.33*wake);
     }
     if (v_seed <= -4.0) {
         // The tail tapers with speed. Conserve its brightness when
@@ -568,8 +618,7 @@ void main() {
         float core = t*mix(3.8, t < 0.0 ? 1.42 : 3.76, speed);
         float hot = exp2(-core*core - (v_at.y*v_at.y)/(w*w))*(width/w);
         float halo = exp2(-dot(v_at, v_at)*4.0);
-        out_col = u_write*v_light*((mix(2.45,3.8,speed)*hot+0.16*halo)*fade);
-        return;
+        return v_light*((mix(2.45,3.8,speed)*hot+0.16*halo)*fade);
     }
     if (gl_FragCoord.z >= wall) discard;
     float gap = eye_depth(wall) - eye_depth(gl_FragCoord.z);
@@ -597,8 +646,7 @@ void main() {
         float cover = tip*shape*v_light.a;
         vec3 heart = min(vec3(1.32), 2.76*sqrt(v_light.rgb));
         vec3 fire = v_light.rgb*(0.86*shape+0.31*glow+0.89*hot) + heart*core;
-        out_col = u_write * vec4(fire*tip, cover) * fade;
-        return;
+        return vec4(fire*tip, cover) * fade;
     }
     if (v_seed >= 3.0) {
         float y = v_at.y*0.5 + 0.5;
@@ -607,8 +655,7 @@ void main() {
         float r = x + 0.76*y*y + dot_noise(v_at*2.9-vec2(v_seed*23.0,v_age*5.4))*0.24;
         float shape = (1.0-smoothstep(0.47,0.86,r)) * smoothstep(0.0,0.17,y) * (1.0-smoothstep(0.64,0.98,y));
         float core = 1.0-smoothstep(0.05,0.61,r+y*0.31);
-        out_col = u_write * vec4(v_light.rgb + core*vec3(1.65,1.03,0.23)*v_light.a*3.0, v_light.a) * (shape * fade);
-        return;
+        return vec4(v_light.rgb + core*vec3(1.65,1.03,0.23)*v_light.a*3.0, v_light.a) * (shape * fade);
     }
     float r = length(v_at);
     if (r >= 1.0) discard;
@@ -622,18 +669,34 @@ void main() {
         float shell = smoothstep(0.18,0.47,heat)*(1.0-smoothstep(0.55,1.0,r));
         float hot = smoothstep(0.37,0.95,heat);
         vec3 light = v_light.rgb*(0.35+0.71*hot)+sqrt(v_light.rgb)*(1.94*hot*hot);
-        out_col = u_write * vec4(light,v_light.a)*(fade*shell);
-        return;
+        return vec4(light,v_light.a)*(fade*shell);
     }
     float thick;
     if (v_seed < 0.0) {
         thick = (1.0 - r * r) * (1.0 - r * r);
+    } else if (v_age >= 0.0) {
+        // Turbulent pockets separate as smoke cools, leaving glimpses
+        // of the battlefield through the plume.
+        vec2 p = v_at*2.3 + v_seed*37.0;
+        float roll = dot_noise(p+vec2(0.0,1.54*v_age));
+        float detail = dot_noise(p*2.75+vec2(roll,roll-v_age)*1.63);
+        float body = 0.7*roll+0.3*detail;
+        float mass = 0.92-body-0.29*r-0.23*v_age;
+        thick = smoothstep(0.08,0.49,mass)*(1.0-smoothstep(0.47,1.0,r));
+        thick *= 1.23 + 0.63*v_age;
     } else {
         vec2 p = v_at * 1.6 + v_seed * 37.0;
         float lumps = dot_noise(p) * 0.65 + dot_noise(p * 2.3) * 0.35;
         thick = (1.0 - smoothstep(0.35, 1.0, r + (lumps - 0.5) * 0.9)) * (1.0 - smoothstep(0.8, 1.0, r));
     }
-    out_col = u_write * v_light * (thick * fade);
+    return v_light * (thick * fade);
+}
+
+void main() {
+    vec4 p = particle();
+    if (v_air.a <= 0.0 && all(equal(v_air.rgb,vec3(0)))) discard;
+    p.rgb = p.rgb*v_air.a + p.a*v_air.rgb;
+    out_col = u_write*p;
 }
 "#
 
