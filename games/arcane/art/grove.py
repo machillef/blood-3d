@@ -291,6 +291,42 @@ def garden(path):
                         tuft.vertex(radial(x, y, m * 0.65, b + 0.62, z + m * 0.41), color),
                     ]
                 )
+    # Water-polished cobbles, sedges and the odd stand of bronze reeds
+    # interrupt the shoreline where the bank slopes into the pool.
+    for i in range(64):
+        a = rng.uniform(-2.79, -0.34)
+        x, y = 0.5 + 3.75 * cos(a), 8.1 + 2.29 * sin(a)
+        r = rng.uniform(0.078, 0.29) * (1 + 0.57 * cos(5 * a))
+        z = ground(x, y)
+        boulder(
+            rocks,
+            rng,
+            x,
+            y,
+            max(-0.21, z - 0.12),
+            r,
+            0.84 * r,
+            rng.choice(["#737866", "#565c52", "#888771", "#969779"]),
+        )
+        if i % 4:
+            continue
+        for k in range(11):
+            b = 2.4 * k
+            h = rng.uniform(0.31, 0.67)
+            c = rng.choice(["#95a448", "#72a364", "#77a883"])
+            foot = radial(x, y, 0.099, b, -0.19)
+            tip = radial(x, y, 0.34 * h, b, h - 0.09)
+            mid = radial(x, y, 0.19 * h, b, 0.65 * h - 0.09)
+            tuft.faces.append(
+                [
+                    tuft.vertex(foot, "#26463a"),
+                    tuft.vertex(radial(*mid[:2], 0.047, b + 1.57, mid[2]), c),
+                    tuft.vertex(tip, tint(c, 1.6)),
+                    tuft.vertex(radial(*mid[:2], 0.049, b - 1.57, mid[2]), c),
+                ]
+            )
+            if k == 6:
+                tuft.beam(mid, tip, 0.026, "#be9244", 0.017, 5)
     for part in (wood, rocks, tuft):
         part.object()
     # A four-second breeze. Roots and the static lighting stay in place.

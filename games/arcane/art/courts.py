@@ -464,6 +464,9 @@ def aqueduct(site, stone, iron, light, rng):
     for i in range(3):
         stone.block(0.5, 8.97 - 0.48 * i, 0.51 - 0.23 * i, 3.12 + i * 0.23, 0.59, 0.29, rock())
     stone.block(0.5, 8.91, 0.73, 2.68, 0.5, 0.39, "#556565")
+    for x in (-0.82, -0.1, 1.06, 1.82):
+        stone.block(x, 8.82, 0.85, 0.22, 0.47, 0.42, "#5a675b", 0.04)
+        stone.block(x, 8.83, 1.18, 0.29, 0.53, 0.179, "#827f6e", 0.034)
     for x in (-1.0, 2.0):
         for k in range(3):
             stone.block(x, 8.41 - 0.54 * k, -0.13, 0.34, 0.53, 1.10 - 0.25 * k, rock())
@@ -539,71 +542,96 @@ def aqueduct(site, stone, iron, light, rng):
 
 def water():
     rng = random.Random(8430)
-    # The bed shoals around its banks. Interference between the lip and
-    # shore lays down ripples across the pool, brighter under the cataract.
+    # Keep the foam crest at the foot of the falls on UV1 while the surface
+    # moves towards the bank. The lights of the arcade catch on broken waves.
     surge = fbm(641, (7, 37), (19, 88), (32, 131), n=256)
-    foam = smoothstep(0.46, 0.94, surge)
+    foam = smoothstep(0.48, 0.85, surge)
     flood = pbr_surface(
         "Spring",
-        mix(rgb("#105052"), rgb("#61afaa"), foam),
-        surge * 0.021,
-        0.11 + 0.19 * foam,
-        0.34,
-        depth=1.33,
-        glow=mix(rgb("#0a2b2c"), rgb("#70d2cd"), foam),
-        glow_strength=0.28,
+        mix(rgb("#256c66"), rgb("#a3e2d7"), foam),
+        surge * 0.017,
+        0.11 + 0.22 * foam,
+        0.31,
+        depth=1.23,
     )
     flood["blood_scroll"] = [-0.022, -0.093]
+    width, length = 7.54, 4.81
+    v, u = np.mgrid[5.69 : 5.69 + length : 256j, -3.3 : -3.3 + width : 256j]
+    bank = ((u - 0.5) / 3.49) ** 2 + ((v - 8.1) / 2.05) ** 2
+    spume = fbm(1573, 26, 80, 198, n=256)
+    near = np.hypot(np.maximum(0, abs(u - 0.5) - 1.03), v - 7.26 + 0.235 * np.cos(3.4 * (u - 0.5)))
+    wave = near + 0.24 * (spume - 0.5)
+    froth = (1 - smoothstep(0, 0.49, wave)) * (0.41 + 0.96 * spume)
+    froth += (
+        0.54 * np.exp(-np.abs(wave - 0.45) * 16) + 0.32 * np.exp(-np.abs(wave - 0.73) * 25)
+    ) * smoothstep(0.3, 0.68, spume)
+    froth += 0.56 * np.exp(-abs(bank - 1.07 + 0.17 * (spume - 0.5)) * 10) * spume
+    wash = mix(rgb("#063234"), rgb("#2c8583"), 0.63 * surge + 0.37 * np.exp(-wave * 2))
+    emission(flood, wash * 0.67 + froth[..., None] * np.array([0.73, 0.86, 0.94]))
     pool = Batch("Reflecting pool", flood, 0.39, True)
     nx, ny = 53, 35
     for j in range(ny):
         for i in range(nx):
-            x, y = i / (nx - 1) * 7.54 - 3.3, j / (ny - 1) * 4.81 + 5.69
+            x, y = i / (nx - 1) * width - 3.3, j / (ny - 1) * length + 5.69
             edge = ((x - 0.5) / 3.49) ** 2 + ((y - 8.1) / 2.05) ** 2
             ripples = math.hypot(max(0, abs(x - 0.5) - 0.94), y - 7.25)
             spray = math.exp(-3 * ripples)
-            factor = 0.37 + 0.48 * edge**2 + 1.23 * spray
-            z = -0.12 + 0.014 * cos(ripples * 15) + 0.013 * sin(y * 7.5 + x * 2)
+            factor = 0.6 + 0.4 * edge**2 + 1.23 * spray
+            z = -0.12 + 0.024 * cos(ripples * 15) + 0.013 * sin(y * 7.5 + x * 2)
             pool.vertex((x, y, z), tint("#c6efff", factor))
             if i * j:
                 k = j * nx + i
                 pool.faces.append((k - nx - 1, k - nx, k, k - 1))
-    pool.object()
+    pool.object(atlas=(-3.3, 5.69, width, length))
 
-    # A broad sheet falls over the lip, with narrower, faster rivulets.
+    # Three weirs with broken lips. Each tongue narrows, then fans out
+    # under gravity. Stretch the scrolling streaks along the ballistic arc.
     t, s = np.mgrid[:256, :256] / 256
     chop = fbm(68, (21, 5), (36, 12), (94, 37), n=256)
     streams = fbm(928, (51, 3), (85, 19), (107, 41), n=256)
-    r = np.mod(s + 0.023 * np.sin(tau * t) + chop * 0.041, 1.0)
+    r = np.mod(s + 0.013 * np.sin(tau * t) + chop * 0.052, 1.0)
     strands = streams[np.arange(256)[:, None], (r * 256).astype(int)]
-    crest = smoothstep(0.16, 0.86, 0.54 * chop + 0.46 * strands)
-    dye = mix(rgb("#175e67"), rgb("#c7eff0"), crest)
+    crest = smoothstep(0.41, 0.82, 0.52 * chop + 0.48 * strands)
+    flash = smoothstep(0.42, 0.79, strands * 0.57 + chop * 0.43)
+    dye = mix(rgb("#0b696c"), rgb("#d3ffff"), crest)
     m = pbr_surface(
-        "Runnels", dye, crest * 0.011, 0.22 + 0.21 * strands, 0.14, depth=0.74, glow=dye, glow_strength=0.54
+        "Runnels",
+        dye,
+        crest * 0.019,
+        0.134 + 0.26 * strands,
+        0.12,
+        depth=0.87,
+        glow=mix(rgb("#1a5554"), rgb("#d7ffff"), flash),
+        glow_strength=0.49,
     )
-    m["blood_scroll"] = [0, -0.925]
+    m["blood_scroll"] = [0, -0.92]
     water = Batch("Spillway", m, smooth=True)
     uv = []
-    for k in range(29):
-        x = -0.735 + 0.087 * k
-        start = rng.uniform(0, 1)
-        offset = rng.uniform(-0.012, 0.015)
-        reach = 1.644 + 0.059 * sin(k * 0.55) + rng.uniform(-0.061, 0.076)
-        if k in (0, 4, 5, 12, 21, 26, 28):
-            reach += 0.163
-        w = rng.uniform(0.046, 0.073)
-        for i in range(17):
-            u = i / 16
-            y = 9.01 - reach * u
-            z = 1.175 + offset - 1.46 * u**2.97
-            v = 0.6 + 0.33 * abs(2 * u - 0.78) ** 2 + 0.27 * max(0, sin(k * 0.37))
-            for sign in (-1, 1):
-                px = x + w * sign * (1 + 0.27 * u) + 0.033 * sin(u * 3.1 + k * 0.67)
-                water.vertex((px, y, z), tint("#c9ffff", v))
-                uv.append((px * 0.38 + 0.021 * sin(3 * u), start - 0.817 * u))
-            if i:
-                a = len(uv) - 4
-                water.faces.append((a, a + 2, a + 3, a + 1))
+    for gate, strips, span, run in [(-0.43, 7, 0.54, 1.59), (0.48, 12, 0.91, 1.99), (1.41, 8, 0.58, 1.73)]:
+        # Weld adjacent strips. A few whiskers peel away from the sheet.
+        for k in range(4):
+            count, width = (strips, span) if k == 0 else (1, rng.uniform(0.023, 0.057))
+            start = rng.random()
+            offset = 0 if not k else rng.uniform(-0.47, 0.47)
+            reach = run if not k else run + rng.uniform(0.19, 0.39)
+            for i in range(17):
+                a = i / 16
+                z = 1.19 + 0.164 * a - 1.63 * a**2.56
+                for j in range(count + 1):
+                    across = j / count - 0.5
+                    curve = 0.05 * sin(j * 2.07 + gate + 0.6 * a) - across**2 * 0.35
+                    y = 9.01 - (reach + curve) * a
+                    v = 0.52 + 0.53 * abs(2 * a - 0.78) ** 2 + 0.53 * max(0, sin(j * 0.71))
+                    px = (
+                        gate
+                        + (across * width + offset * span) * (1 + 0.82 * a**3)
+                        + 0.041 * sin(a * 3.1 + gate)
+                    )
+                    water.vertex((px, y, z + 0.028 * curve), tint("#c9ffff", v))
+                    uv.append((px * 0.38 + 0.061 * sin(3 * a + gate), start - 0.645 * a))
+                    if i * j:
+                        b = len(uv) - 1
+                        water.faces.append((b - count - 2, b - 1, b, b - count - 1))
     water.object(uvs=uv)
 
 
