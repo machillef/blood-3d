@@ -47,6 +47,26 @@ pub struct Sent {
 }
 pub fn Sent.new() -> Sent { Sent { key: "", first: [], slots: [], starts: [], images: [], least: [], woven: "", roots: [], layers: [], lit: [], seen: Seen {} } }
 
+/// Models exported separately often embed the same atlas. Sample a few
+/// bytes to find a candidate, then check every byte before sharing its slot.
+/// Different encodings and alpha coverage rules require different mip chains.
+priv struct Uploads { next: u32 = 1, shared: Map<str, (u64, u64, u32)> }
+priv fn Uploads.texture(mut u: Uploads, lib: Library, model: u64, k: u64, kind: u32, cut: u32, table: Transfers) -> u32 needs { Gpu } fails { Fault } {
+    let img = lib.models[model].images[k]
+    let d = Digest {}
+    for i in 0..16u64 { d.word(img.pixels[(img.pixels.len() - 1) * i / 15].to_u64()) }
+    let key = "${img.w} ${img.h} $kind $cut ${d.h}"
+    if u.shared.lookup(key) is .Some(hit) {
+        if lib.models[hit.0].images[hit.1].pixels == img.pixels { return hit.2 }
+    }
+    let (levels, pixels) = shrunk(img, kind != 1, cut, table)
+    let slot = u.next
+    Gpu.texture(slot, kind, img.w, img.h, levels, pixels)?
+    u.shared.insert(key, (model, k, slot))
+    u.next += 1
+    slot
+}
+
 /// Sends the models the scene uses. `first` has one entry for each part of each used model.
 /// `every` sends the ones that are out of sight too, so that nothing stops when they come into play.
 priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs { Gpu } fails { Fault } {
@@ -62,7 +82,7 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
     u.least.clear(); u.first.clear(); u.slots.clear(); u.starts.clear(); u.images.clear()
     let verts: Vec<u32> = []
     let index: Vec<u32> = []
-    let slot: u32 = 1
+    let uploads = Uploads { shared: Map.new<str, (u64, u64, u32)>() }
     let table = srgb_table()
     for i in 0..used.len() {
         u.starts.push(u.first.len())
@@ -75,21 +95,18 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
         } }
         for k in 0..lib.models[i].images.len() {
             // An image can hold colours for one material and numbers for another. Each use gets its own slot.
-            let (colors, data, cut) = (0u32, 0u32, 0u32)
+            let (colors, data, cut) = (false, false, 0u32)
             for m in lib.models[i].materials {
                 if m.image == .Some(k) && m.cutoff > 0.0 && m.color.w > 0.0 {
                     cut = (255.0 * m.cutoff / m.color.w).ceil().min(255.0).to_u32()
                 }
-                if colors == 0 && (m.image == .Some(k) || m.glow_map == .Some(k)) { colors = slot; slot += 1 }
-                if data == 0 && (m.normal_map == .Some(k) || m.rough_map == .Some(k) || m.shade_map == .Some(k)) { data = slot; slot += 1 }
+                if m.image == .Some(k) || m.glow_map == .Some(k) { colors = true }
+                if m.normal_map == .Some(k) || m.rough_map == .Some(k) || m.shade_map == .Some(k) { data = true }
             }
             let img = lib.models[i].images[k]
-            for (s, kind) in [(colors, if cut > 0 { 2u32 } else { 0 }), (data, 1)] {
-                if s == 0 { continue }
-                let (levels, pixels) = shrunk(img, kind != 1, if kind == 2 { cut } else { 0 }, table)
-                Gpu.texture(s, kind, img.w, img.h, levels, pixels)?
-            }
-            u.slots.push((colors, data))
+            let col = if colors { uploads.texture(lib, i, k, if cut > 0 { 2 } else { 0 }, cut, table)? } else { 0 }
+            let values = if data { uploads.texture(lib, i, k, 1, 0, table)? } else { 0 }
+            u.slots.push((col, values))
             let least: u8 = 255
             if (for m in lib.models[i].materials { if m.rough_map == .Some(k) { break true } } else { false }) { for x in 0..img.pixels.len() / 4 { least = std.num.min(least, img.pixels[x * 4 + 1]) } }
             u.least.push(least.to_f32() / 255.0)

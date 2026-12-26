@@ -283,3 +283,31 @@ test "instances seek a shared clip independently and can return to the scene clo
     let b = pose(back,lib,cast)
     assert a.hash != b.hash && b.joints[1].x_axis == b.joints[3].x_axis
 }
+
+test "GPU residency shares exact pixels only when the mip rules match" {
+    let lib = Library.new()
+    let s = Scene { name: "copies" }
+    let cast = Cast { models: [], troubles: [] }
+    let bytes = square_glb(false, ",\"TANGENT\":3", BUMPY)
+    for n in 0..5u64 {
+        let m = read_glb(bytes)?
+        m.materials[0].image = .Some(0)
+        m.images[0] = image.Image { w: 4, h: 4, pixels: Vec.filled(64, 172u8) }
+        if n == 2 { m.materials[0].cutoff = 0.5 }
+        if n == 3 { m.materials[0].cutoff = 0.72 }
+        // A non-sampled byte differs. A fingerprint alone would alias these.
+        if n == 4 { m.images[0].pixels[1] = 171 }
+        lib.models.push(m)
+        s.nodes.push(Node { id: "m$n", shape: Shape.Model { file: "$n.glb", clip: "", speed: 1.0 } })
+        cast.models.push(.Some(n))
+    }
+    provide { NoGpu } {
+        let sent = Sent.new()
+        let p = pack_live(s, lib, pose(s,lib,cast), mut sent, Shot { w: 64, h: 64, camera: s.camera, passes: 1 })?
+        assert p.draws.len() == 45 && p.draws[3] != p.draws[4]
+        assert p.draws[3] == p.draws[12] && p.draws[4] == p.draws[13]
+        assert p.draws[3] != p.draws[21] && p.draws[21] != p.draws[30]
+        assert p.draws[4] == p.draws[31] && p.draws[4] != p.draws[40]
+        assert p.draws[3] != p.draws[39]
+    }
+}
