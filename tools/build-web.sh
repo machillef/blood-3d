@@ -21,16 +21,17 @@ if systemd-run --user --scope -q true 2>/dev/null; then
   cap=(systemd-run --user --scope -q -p "MemoryMax=${BLOOD_MEMORY:-6G}" -p MemorySwapMax=0 nice)
 fi
 
-mkdir -p build dist
+out=${B3D_DIST:-dist}
+mkdir -p build "$out"
 "${cap[@]}" blood build "$PKG" --target wasm32-unknown-unknown --emit cdylib -o "build/${NAME}.wasm"
 "${cap[@]}" blood build b3d_pack.main -o build/b3d-pack
 if [[ -n "$TITLE" ]]; then
-  build/b3d-pack "build/${NAME}.wasm" "$SCENE" "dist/${NAME}" "$TITLE"
+  build/b3d-pack "build/${NAME}.wasm" "$SCENE" "$out/${NAME}" "$TITLE"
 else
-  build/b3d-pack "build/${NAME}.wasm" "$SCENE" "dist/${NAME}"
+  build/b3d-pack "build/${NAME}.wasm" "$SCENE" "$out/${NAME}"
 fi
 if [[ ${B3D_DIR_ONLY:-} == 1 ]]; then
-  ls -lh "build/${NAME}.wasm" "dist/${NAME}/index.html"
+  ls -lh "build/${NAME}.wasm" "$out/${NAME}/index.html"
 else
-  ls -lh "build/${NAME}.wasm" "dist/${NAME}.html"
+  ls -lh "build/${NAME}.wasm" "$out/${NAME}.html"
 fi

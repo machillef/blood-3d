@@ -18,6 +18,13 @@ Build a clean, reusable, agent-native 3D scene runtime and renderer in Blood wit
 
 ## Arcane verification
 
+Use `tools/verify --fast` while iterating and `tools/verify --pre-pr` before
+opening a PR. Set `--base REF` for a different target. Check the plan with
+`tools/verify --audit`. Match each requested outcome to an assertion, even if
+the plan reports no gaps. For player-visible changes inspect the saved frames
+from `tools/verify --visual` or the equivalent pre-PR run. See
+[verification](docs/verification.md) for prerequisites and evidence.
+
 For changes to tower purchases, pricing, or the input path, follow
 [the Arcane checks](games/arcane/verification.md). Keep the purchase model and the
 real `Courtyard.build` replay in the existing workspace test run.

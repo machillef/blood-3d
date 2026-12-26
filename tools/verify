@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Select checks from the merge base and working tree. Run from any directory."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+GAMES = {"arcane": "Arcane Courtyard", "lamplighter": "The Lamplighter",
+         "sunstone": "Sunstone Citadel", "tempest": "Tempest Ridge"}
+
+
+def git(*args):
+    return subprocess.check_output(["git", *args]).decode(errors="surrogateescape")
+
+
+def changes(base):
+    # Keep both sides of renames, including a deletion from a different package.
+    files = set()
+    for args in (["diff", "--no-renames", "--name-only", base, "HEAD"],
+                 ["diff", "--no-renames", "--name-only", "--cached"],
+                 ["diff", "--no-renames", "--name-only"],
+                 ["ls-files", "--others", "--exclude-standard"]):
+        files.update(git(*args, "-z").split("\0")[:-1])
+    return sorted(files)
+
+
+def fingerprint():
+    digest = hashlib.sha256()
+    for name in sorted(set(git("ls-files", "--cached", "--others", "--exclude-standard", "-z").split("\0")[:-1])):
+        path = Path(name)
+        if path.is_file():
+            digest.update(os.fsencode(name) + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+            digest.update(bytes([os.access(path, os.X_OK)]))
+    return digest.hexdigest()
+
+
+def select(files):
+    games, gaps, expectations = set(), [], []
+    native = renderer = False
+    production, tests = set(), set()
+    for path in files:
+        if path.endswith(".md") or path in {"LICENSE", ".gitignore"}:
+            continue
+        parts = path.split("/")
+        test = path.endswith("_tests.blood") or path.startswith("tests/") or path.endswith("/verify.mjs")
+        if test or any(part in {"baselines", "snapshots", "golden"} for part in parts):
+            expectations.append(path)
+        if path.startswith("games/") and len(parts) >= 3:
+            game = parts[1]
+            if game in GAMES:
+                games.add(game)
+            else:
+                gaps.append(f"No browser scenario registered for {game}")
+                games.update(GAMES)
+                native = renderer = True
+            native |= len(parts) == 3 and path.endswith(".blood")
+            area = f"games/{game}"
+        elif path.startswith(("web/", "pack/")) or path in {"tests/verify_web.mjs", "tools/build-web.sh"}:
+            games.update(GAMES)
+            renderer |= path.startswith("web/")
+            area = "web"
+        elif path.startswith(("app/", "tests/test_program", "tools/cc", "tools/fetch-wgpu")):
+            native = True
+            area = "native"
+        elif path in {"tools/verify", "tests/test_verify.py", ".github/workflows/ci.yml"}:
+            games.add("arcane")
+            area = "verification"
+        elif path in {"tests/verify_renderer.py", "tools/web-frame.mjs", "tools/compare-frames.py"}:
+            renderer = True
+            games.add("arcane")
+            area = "renderer"
+        else:
+            native = renderer = True
+            games.update(GAMES)
+            area = "shared"
+            if not path.startswith("core/") and path not in {
+                    "tools/build.sh", "package.lock", "workspace.blood"}:
+                gaps.append(f"Unmapped path: {path}; review downstream checks")
+        (tests if test else production).add(area)
+        if test and not Path(path).exists():
+            gaps.append(f"Check removed: {path}")
+    for area in sorted(production - tests):
+        gaps.append(f"{area}: no matching test change; confirm existing assertions cover the change")
+    return {"games": sorted(games), "native": native, "renderer": renderer,
+            "review_expectations": expectations, "gaps": gaps}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    modes = parser.add_mutually_exclusive_group(required=True)
+    for mode, help_text in [("audit", "print the plan without running checks"),
+                            ("fast", "check and test affected Blood files"),
+                            ("visual", "build and play Arcane in Chromium"),
+                            ("pre-pr", "workspace checks plus affected integrations")]:
+        modes.add_argument("--" + mode, dest="mode", action="store_const", const=mode, help=help_text)
+    parser.add_argument("--base", default="origin/main", help="compare from the merge base with this ref")
+    args = parser.parse_args()
+    os.chdir(Path(__file__).resolve().parents[1])
+    head = git("rev-parse", "HEAD").strip()
+    base = git("merge-base", "--", args.base, head).strip()
+    files = changes(base)
+    plan = select(files)
+    if args.mode == "audit":
+        print(json.dumps({"base": base, "head": head, "changed": files, **plan}, indent=2))
+        return
+
+    Path("build/verify").mkdir(parents=True, exist_ok=True)
+    out = Path(tempfile.mkdtemp(dir="build/verify")).resolve().relative_to(Path.cwd())
+    report = {"mode": args.mode, "head": head, "base": base, "changed": files, "plan": plan,
+              "source": fingerprint(), "checks": [], "artifacts": {}, "status": "incomplete",
+              "reproduce": shlex.join(["tools/verify", "--" + args.mode, "--base", base])}
+    print("Evidence:", out, flush=True)
+
+    def run(*cmd, allow_empty=False, **env):
+        log = out / f"{len(report['checks']):02}.log"
+        print("+", shlex.join(cmd), flush=True)
+        row = {"command": list(cmd), "env": env, "log": log.name}
+        report["checks"].append(row)
+        start = time.monotonic()
+        with log.open("w") as stream:
+            result = subprocess.run(cmd, env={**os.environ, **env}, timeout=480,
+                                    stdout=stream, stderr=subprocess.STDOUT)
+        row.update(seconds=round(time.monotonic() - start, 2), exit=result.returncode)
+        output = log.read_text(errors="replace")
+        if allow_empty and result.returncode == 2:
+            if {"name": "", "why": "no matching tests"} in json.loads(output)["refusals"]:
+                return output
+        if result.returncode:
+            print(output[-2400:], file=sys.stderr)
+            result.check_returncode()
+        return output
+
+    try:
+        build = "tools/build.sh"
+        if args.mode != "fast":
+            report["toolchain"] = run(build, "--version").strip()
+        if args.mode != "visual":
+            run(build, "check")
+            focus = [p for p in files if p.endswith(".blood") and
+                     Path(p).name not in {"package.blood", "workspace.blood"} and Path(p).is_file()]
+            fast = args.mode == "fast"
+            if not fast:
+                # File reachability is a hint. It cannot cross JS, assets or FFI.
+                sources = [p for p in focus if not p.endswith("_tests.blood")]
+                report["reaching"] = {}
+                if len(sources) > 10:
+                    plan["gaps"].append("Large diff: review per-file coverage; running the workspace")
+                else:
+                    for path in sources:
+                        listing = json.loads(run(build, "test", "--json", "--list", "--all-reaching", path,
+                                                 allow_empty=True))
+                        report["reaching"][path] = [c["name"] for c in listing["choices"]]
+                        if not listing["choices"]:
+                            plan["gaps"].append(f"No Blood tests reach {path}; check integration coverage")
+            targets = ["--all-reaching", *focus] if fast and focus else []
+            if fast and not focus and plan["games"] == ["arcane"] and not plan["native"]:
+                targets = ["games/arcane/rules/"]
+            result = json.loads(run(build, "test", "--json", *targets, allow_empty=bool(targets),
+                                    **({} if fast else {"BLOOD_NO_VERDICT_CACHE": "1"})))
+            if targets and not result["picked"]:
+                plan["gaps"].append("No focused Blood tests; ran workspace, check the affected boundary")
+                result = json.loads(run(build, "test", "--json"))
+            report["blood"] = {k: result[k] for k in ("compiler_hash", "picked", "executed", "cached",
+                                                       "passed", "failed", "skipped", "refused", "omitted")}
+            print("Blood:", report["blood"], flush=True)
+            if (not result["ok"] or not result["picked"] or result["refused"] or result["skipped"]
+                    or result["omitted"] or result["executed"] + result["cached"] != result["picked"]):
+                raise ValueError("Incomplete Blood run; inspect the test log")
+            if not fast:
+                if result["executed"] != result["picked"]:
+                    raise ValueError("Expected fresh Blood verdicts")
+                if not any(c["name"].startswith("courtyard.tower purchases ") and c["observation"]
+                           for c in result["choices"]):
+                    raise ValueError("Missing Arcane purchase conformance check")
+                if plan["native"]:
+                    run(build, B3D_TARGET="", B3D_DEV="1")
+                pattern = "test*.py" if plan["native"] else "test_verify.py"
+                summary = run(sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v",
+                              "-p", pattern, B3D=str(Path("build/blood-3d").resolve()))
+                if "Ran 0 tests" in summary:
+                    raise ValueError("Empty Python test run")
+                report["skips"] = [line for line in summary.splitlines() if " ... skipped " in line]
+                for line in report["skips"]:
+                    print("SKIP:", line)
+        games = ["arcane"] if args.mode == "visual" else plan["games"] if args.mode == "pre-pr" else []
+        if "arcane" in games:
+            report["scenario"] = hashlib.sha256(Path("games/arcane/verify.mjs").read_bytes()).hexdigest()
+        with tempfile.TemporaryDirectory(dir=out) as temp:
+            for game in games:
+                run("tools/build-web.sh", game + "_web", f"games/{game}/scene.json", game, GAMES[game],
+                    B3D_DIST=temp, B3D_DIR_ONLY="0")
+                html = Path(temp) / (game + ".html")
+                report["artifacts"][game] = hashlib.sha256(html.read_bytes()).hexdigest()
+                scenario = "arcane-visual" if args.mode == "visual" else game
+                run("node", "tests/verify_web.mjs", str(html), str(out), scenario,
+                    B3D_VERIFY_NATIVE="1" if plan["native"] else "0")
+                if game == "arcane" and not json.loads((out / "arcane.json").read_text())["live"]:
+                    raise ValueError("Missing Arcane live browser result")
+        if args.mode == "pre-pr" and plan["renderer"]:
+            if Path("tests/verify_renderer.py").exists():
+                with tempfile.TemporaryDirectory(dir=out) as temp:
+                    run("tools/build-web.sh", "starter_web", "games/starter/scene.json", "starter",
+                        B3D_DIR_ONLY="1", B3D_DIST=temp)
+                run(sys.executable, "tests/verify_renderer.py", "-v", B3D_DIR_ONLY="0")
+            else:
+                plan["gaps"].append("No dedicated web renderer probes on this revision")
+        for gap in plan["gaps"]:
+            print("GAP:", gap)
+        if (fingerprint() != report["source"] or git("rev-parse", "HEAD").strip() != head
+                or changes(base) != files):
+            raise ValueError("STALE: inputs changed during verification")
+        report["status"] = "review" if plan["gaps"] or report.get("skips") else "passed"
+        print(f"{args.mode}: {report['status']} (see {out}/report.json)")
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        report["error"] = str(error)
+        raise SystemExit(str(error))
+    finally:
+        (out / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+
+
+if __name__ == "__main__":
+    main()
