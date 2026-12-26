@@ -83,9 +83,13 @@ trace at every change of scene size as well as shadow size.
 
 If the windows on both sides of a drop have steady intervals (standard
 deviation below 0.6 ms) and their means differ by less than 0.4 ms,
-restore the previous tier and hold while that cadence lasts. This handles
-a 30 or 50 Hz frame cap. A previous drop that actually saved time stays
-in effect. Intervals at the 45 ms ceiling cannot establish a cap.
+try the remaining cheaper settings before inferring a display cap. A
+matching window can end after 15 samples. Two tiers that both miss every
+other refresh on a 60 Hz screen can look like a steady 30 Hz display.
+Restore the highest tier matching the best steady interval. A stable
+cap below High still permits periodic promotion trials, for example
+after a heavy battle ends on a 50 Hz display. Intervals clipped at 45 ms
+cannot establish a cap.
 
 After eight over-budget samples, submit any missing surface programs
 for the next tier, at most one per frame. Linking can overlap the rest

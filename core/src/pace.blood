@@ -49,6 +49,7 @@ pub struct FrameBudget {
     peak: f64 = 0.0
     squares: f64 = 0.0
     prior: f64 = 0.0
+    ceiling: i32 = 2
     cadence: f64 = 0.0
     fast: u32 = 0
     wait: u32 = 12
@@ -73,29 +74,31 @@ pub fn FrameBudget.observe(mut p: FrameBudget, ms: f64) {
     // leave a single program link or buffer allocation out of the mean.
     let average = (p.total-p.peak) / std.num.max(p.samples-1,1).to_f64()
     let too_slow = average > if p.level == 0 { 17.9 } else { 18.5 }
-    if p.samples < 45 && p.total < 900.0 && !(p.trial > 30 && p.samples >= 12 && too_slow) { return }
-    // Two equally steady windows one tier apart can reveal a frame
-    // limiter, including a 30 Hz or 50 Hz display. Exclude the same
-    // hitch as above and never treat clipped samples as a stable rate.
+    if p.samples < 12 { return }
+    // If two tiers miss the same vsync (e.g. 33.3 ms on a 60 Hz
+    // display), a third may still make it. Shorten only the windows
+    // that match the preceding plateau. Never count clipped intervals.
     let variance = (p.squares-p.peak*p.peak)/(p.samples-1).to_f64() - average*average
     let steady = average < 44.5 && variance < 0.36
+    let same = steady && (p.prior-average).abs() < 0.4
+    if p.samples < 45 && p.total < 900.0 && !(same && p.samples >= 15) && !(p.trial > 30 && too_slow) { return }
     p.squares = 0.0
     p.samples = 0
     p.total = 0.0
     p.peak = 0.0
-    let before = p.prior
     p.prior = 0.0
-    if p.cadence > 0.0 && (p.cadence-average).abs() < 0.6 { return }
-    p.cadence = 0.0
-    if too_slow {
-        if steady && (before-average).abs() < 0.4 {
-            p.level += 1
-            p.cadence = average
-            return
-        }
+    let capped = steady && p.cadence > 0.0 && (p.cadence-average).abs() < 0.6
+    if !capped && p.cadence > 0.0 { p.cadence = 0.0; p.fast = 0 }
+    if too_slow && !capped {
         if p.level > -1 {
+            if !same { p.ceiling = p.level }
             if steady { p.prior = average }
             p.level -= 1
+        } else if steady {
+            // None of the cheaper settings bought a refresh. Keep the
+            // highest one at this speed and probe again after a lull.
+            if same { p.level = p.ceiling }
+            p.cadence = average
         }
         if p.trial > 0 { p.wait = std.num.min(96, p.wait*2) }
         p.fast = 0
@@ -108,7 +111,7 @@ pub fn FrameBudget.observe(mut p: FrameBudget, ms: f64) {
     }
     // A 60 Hz display can't expose intervals shorter than 16.7 ms.
     // Probe after nine seconds at that cadence, sooner on fast screens.
-    if p.level >= 2 || average > 17.35 { p.fast = 0; return }
+    if p.level >= 2 || (!capped && average > 17.35) { p.fast = 0; return }
     p.fast += if average < 12.5 { 2 } else { 1 }
     if p.fast >= p.wait {
         p.level += 1
@@ -213,4 +216,20 @@ test "auto restores detail when shedding pixels does not beat a fixed cadence" {
     for _ in 0..20 { busy.observe(80.0) }
     for _ in 0..20 { busy.observe(55.0) }
     assert busy.level == 0
+}
+
+test "auto distinguishes missed refreshes from a display ceiling" {
+    // High and Medium both miss every other refresh. Low keeps up.
+    for fastest in [-1i32,0] {
+        let p = FrameBudget {}
+        for _ in 0..1200 { p.observe(if p.level > fastest { 33.33 } else { 16.67 }) }
+        assert p.level == fastest
+    }
+    // At 50 Hz an expensive wave should not leave an idle menu stuck on Low.
+    let capped = FrameBudget {}
+    for _ in 0..500 { capped.observe(20.0) }
+    for i in 0..350 { capped.observe(if i%2 == 0 { 40.0 } else { 20.0 }) }
+    assert capped.level == -1
+    for _ in 0..2000 { capped.observe(20.0) }
+    assert capped.level == 2
 }
