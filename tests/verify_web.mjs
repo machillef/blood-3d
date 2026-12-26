@@ -1,5 +1,5 @@
 // Headless Chromium WebGL2 verification for pure-Blood b3d_web games.
-// Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone|arcane|tempest>
+// Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone|arcane|tempest|starter>
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -45,7 +45,30 @@ try {
   const initial = await page.evaluate(() => window.__B3D.tell());
   await page.screenshot({ path: resolve(outDir, `${mode}-start.png`) });
 
-  if (mode === "lamplighter") {
+  if (mode === "starter") {
+    // Starter uses the default environment without a probe. Medium
+    // and High share a shader but the first Low frame needs its own.
+    await page.setViewportSize({width: 480, height: 270});
+    const warm = await page.evaluate(() => {
+      const b = window.__B3D, gl = document.querySelector("#gl").getContext("webgl2");
+      let frame = 0, linked = -1, used = -1;
+      const link = gl.linkProgram.bind(gl), use = gl.useProgram.bind(gl);
+      gl.linkProgram = p => {
+        if (p.bloodName === "lit0") linked = frame;
+        link(p);
+      };
+      gl.useProgram = p => {
+        if (p?.bloodName === "lit0" && used < 0) used = frame;
+        use(p);
+      };
+      b.quality("auto");
+      for (; frame <= 45; frame++) b.frame(frame * 46);
+      return { linked, used, error: gl.getError() };
+    });
+    assert.ok(warm.linked >= 0 && warm.linked < warm.used, JSON.stringify(warm));
+    assert.equal(warm.error, 0);
+    assert.deepEqual(errors, []);
+  } else if (mode === "lamplighter") {
     // Walk to standing lantern, light it, walk to hanging, light it, walk to barrel lantern, light it -> dawn!
     const states = await page.evaluate(() => {
       const hold = (keys, ticks) => {

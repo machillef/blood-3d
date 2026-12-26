@@ -336,18 +336,10 @@ priv fn focus(mut progs: Progs, c: b3d.Camera, v: View, g: [f32]) -> [f32; 4] ne
 
 priv enum Surface { Solid, Sheet, Coat }
 
-/// Four tiers per material variant. While the current one is in use,
-/// one adjacent link can run per frame without a blocking status query.
-priv fn variant(mut programs: [u32], family: Surface, key: u64, mut warm: bool) -> u32 needs { Gl } {
-    let index = key
-    if programs[key] != 0 {
-        if !warm || key%4 == 0 || programs[key-1] != 0 { return programs[key] }
-        // The final coating slot is also used by diagnostics and coated
-        // sheets. Their next draw still requires the general program.
-        if family is .Coat && key == 3 { return programs[key] }
-        index -= 1
-        warm = false
-    }
+/// Four tiers per surface family. Linking and first use can be on
+/// separate frames. Only first use checks the link status.
+priv fn variant(mut programs: [u32], family: Surface, index: u64) -> u32 needs { Gl } {
+    if programs[index] != 0 { return programs[index] }
     let quality = index%4
     let (name, mode) = match family {
         .Solid => ("lit$quality", if index < 4 { "#define BULB_VIEW\n" } else { "" })
@@ -357,7 +349,7 @@ priv fn variant(mut programs: [u32], family: Surface, key: u64, mut warm: bool) 
     let tier = if family is .Coat && index == 3 { "" } else { "#define TIER $quality\n" }
     let source = lighting()
     programs[index] = Gl.program(name, PART_VS, PART_FS.replace("#include_light", "$tier$mode$source"))
-    programs[key]
+    programs[index]
 }
 
 /// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
@@ -545,15 +537,16 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     // On a perspective view with only bulbs the compiler can remove
     // cone projection and the per-ray origin of parallel fog. Check
     // the active list each frame, including unshadowed spotlights.
-    let warm = requested == 4 && pace.overrun()
+    // Medium can be using the general program (no environment probe
+    // or a pin-sharp sun). Low always has dedicated surface variants.
+    let warm = requested == 4 && view == 0 && (fast || quality == 1) && pace.overrun()
     let bulbs = false
-    let solid = progs.part
-    if fast {
+    if fast || warm {
         let spot = for i in 0..p.lamps.to_u64() { if g[b3d.CONES+4*i+3] <= 0.0 { break true } } else { false }
         bulbs = g[99] > 0.0 && !spot
-        let key = quality.to_u64() + if bulbs { 0 } else { 4 }
-        solid = variant(mut progs.tier,.Solid,key,mut warm)
     }
+    let solid_key = quality.to_u64() + if bulbs { 0 } else { 4 }
+    let solid = if fast { variant(mut progs.tier,.Solid,solid_key) } else { progs.part }
     if plane.is_some() {
         materials(planar, g, v, tiles)
         shower(g,quality)
@@ -565,7 +558,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     let sheet = progs.part
     let thin = false
     let plain = true
-    if fast {
+    if fast || warm {
         for n in seen {
             let po = n*b3d.PART_WORDS
             if p.parts[po+51] <= 0.0 || p.parts[po+56] > 0.0 { continue }
@@ -579,9 +572,9 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
             }
         }
     }
-    if thin {
-        let key = quality.to_u64() + if plain { 0 } else { 4 }
-        sheet = variant(mut progs.sheet,.Sheet,key,mut warm)
+    let sheet_key = quality.to_u64() + if plain { 0 } else { 4 }
+    if fast && thin {
+        sheet = variant(mut progs.sheet,.Sheet,sheet_key)
         materials(sheet, g, v, tiles)
     }
     // On High, keep the box projection out of the program that covers
@@ -608,7 +601,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     // For the other tiers a specialised draw drops unused probe, shadow
     // and transmission paths. A coated sheet still needs transmission.
     let coated: u32 = 0
-    let coat_level = if fast { quality.to_u64() } else { 3 }
+    let coat_level = quality.to_u64()
     let coating = false
     for n in seen {
         if p.parts[n*b3d.PART_WORDS+56] <= 0.0 { continue }
@@ -616,12 +609,23 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         if p.parts[n*b3d.PART_WORDS+51] > 0.0 { coat_level = 3; break }
     }
     if coating {
-        coated = variant(mut progs.coated,.Coat,coat_level,mut warm)
+        coated = variant(mut progs.coated,.Coat,if fast { coat_level } else { 3 })
         materials(coated,g,v,tiles)
         shower(g,quality)
         Gl.uniform_int("u_coat_map",9)
         Gl.uniform_int("u_coat_rough",12)
         Gl.uniform_int("u_coat_normal",15)
+    }
+    // Submit at most one missing link per frame. Coated sheets keep
+    // the general program (slot 3) even when the pixel budget drops.
+    if warm {
+        if progs.tier[solid_key-1] == 0 {
+            let _ = variant(mut progs.tier,.Solid,solid_key-1)
+        } else if thin && progs.sheet[sheet_key-1] == 0 {
+            let _ = variant(mut progs.sheet,.Sheet,sheet_key-1)
+        } else if coating && coat_level != 3 && progs.coated[coat_level-1] == 0 {
+            let _ = variant(mut progs.coated,.Coat,coat_level-1)
+        }
     }
     materials(solid, g, v, tiles)
     let active = solid
