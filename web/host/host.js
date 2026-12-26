@@ -234,7 +234,7 @@ function showError(err) {
 function checkLink(p) {
   if (p.linked) return;
   if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
-    const errors = gl.getAttachedShaders(p).map(s => gl.getShaderInfoLog(s));
+    const errors = (gl.getAttachedShaders(p) ?? []).map(s => gl.getShaderInfoLog(s));
     const fault = new Error(`${p.bloodName}: ${[gl.getProgramInfoLog(p), ...errors].filter(Boolean).join("\n")}`);
     showError(fault);
     throw fault;
@@ -569,7 +569,7 @@ async function loadWasm(bytes) {
 }
 
 async function loadBundle() {
-  const data = $("#b3d-bundle");
+  const data = document.getElementById("b3d-bundle");
   if (data) {
     const b = JSON.parse(data.textContent);
     data.remove();
@@ -638,7 +638,7 @@ async function boot() {
   const ok = wasm.b3d_web_start(handle, spPtr, sp.length);
   wasm.blood_free(spPtr, Math.max(1, sp.length));
   if (!ok) return;
-  for (const p of progs) checkLink(p);
+  if (manual) for (const p of progs) checkLink(p);
   $("#loading-fill").style.width = "100%";
 
   addEventListener("keydown", (e) => {
