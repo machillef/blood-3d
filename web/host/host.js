@@ -2,7 +2,7 @@
 // Zero Three.js, zero JS game logic, zero JS shaders, zero JS GLB parsing:
 // 100% of scene loading, GLB parsing, animation, collision, PBR shaders, shadows, bloom & game rules live in Blood Wasm.
 const canvas = document.getElementById("gl");
-const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, preserveDrawingBuffer: false });
+const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: false });
 if (!gl) {
   document.getElementById("loading-status").textContent = "This browser cannot draw the game: WebGL2 is off or missing. Turn on hardware acceleration, or try another browser.";
   throw new Error("WebGL2 is required");
@@ -33,6 +33,7 @@ const $ = (s) => qs.get(s) ?? qs.set(s, document.querySelector(s)).get(s);
 let lightingPatch, patchError;
 let wasm, handle = 0n, activeProg = 0;
 const progs = [], locs = [], fbos = {}, texs = new Map(), vaosByBase = new Map();
+let outputWidth, outputHeight, autoCanvas;
 let vbo, ibo, surfaceStart, emptyVao, motesVao, motesBuf, jointsTex, jointCapacity, casterDepth;
 let maxSide, fullFloat, hasFloatColor, anisoExt, maxAniso, generation = 0;
 const barEls = [], popEls = [];
@@ -139,7 +140,10 @@ function makeFbo(kind, w, h) {
     if (kind === 2 || kind === 17 || kind === 26 || kind === 28) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);
   }
   gl.bindTexture(gl.TEXTURE_2D, null);
-  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE && !gl.isContextLost()) {
+  // Identical formats on a smaller grid have already passed. A status
+  // query would implicitly wait for every frame still in the GPU queue.
+  const reduced = autoCanvas && prev && w <= prev.w && h <= prev.h;
+  if (!reduced && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE && !gl.isContextLost()) {
     throw new Error(`Incomplete WebGL target ${kind} (${w} × ${h})`);
   }
   return (fbos[kind] = { fb, tex, depth, w, h });
@@ -166,6 +170,7 @@ function createResources() {
   vaosByBase.clear();
   vbo = ibo = motesVao = motesBuf = null;
   maxSide = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
+  gl.getExtension("KHR_parallel_shader_compile");
   fullFloat = !!gl.getExtension("EXT_color_buffer_float");
   hasFloatColor = fullFloat || !!gl.getExtension("EXT_color_buffer_half_float");
   anisoExt = gl.getExtension("EXT_texture_filter_anisotropic");
@@ -415,9 +420,19 @@ const calls = {
     gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, 3, count, gl.RGBA, gl.FLOAT, f32v(jp, count * 12));
   },
   gl_max_side: () => maxSide,
-  gl_canvas(w, h) {
-    if (canvas.width !== w) canvas.width = w;
-    if (canvas.height !== h) canvas.height = h;
+  gl_canvas(w, h, automatic) {
+    if (w === outputWidth && h === outputHeight && autoCanvas === automatic) return;
+    // Resizing the drawing buffer can stall until several full-size
+    // frames complete. Auto can present the lower-left viewport at
+    // the same CSS size while the next smaller targets are in use.
+    if (!automatic || !autoCanvas || canvas.width < w || canvas.height < h) {
+      if (canvas.width !== w) canvas.width = w;
+      if (canvas.height !== h) canvas.height = h;
+    }
+    outputWidth = w;
+    outputHeight = h;
+    autoCanvas = automatic;
+    canvas.style.transform = canvas.width === w && canvas.height === h ? "" : `scale(${canvas.width/w},${canvas.height/h})`;
   },
   gl_quality: () => quality.selectedIndex,
   gl_view: () => view,
@@ -724,6 +739,7 @@ async function boot() {
   }
 
   const resize = () => {
+    autoCanvas = false;
     const dpr = Math.min(devicePixelRatio || 1, 1.5);
     wasm.b3d_web_resize(handle, Math.max(1, Math.floor(innerWidth * dpr)), Math.max(1, Math.floor(innerHeight * dpr)));
   };
@@ -752,12 +768,11 @@ async function boot() {
   addEventListener("keyup", (e) => { const k = keyToB3d(e.code); if (k) wasm.b3d_web_key_up(handle, k); });
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
-    const r = canvas.getBoundingClientRect();
-    wasm.b3d_web_pointer_down(handle, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, e.button);
+    // The game fills the viewport even when only part of the canvas is visible.
+    wasm.b3d_web_pointer_down(handle, e.clientX / innerWidth, e.clientY / innerHeight, e.button);
   });
   addEventListener("pointermove", (e) => {
-    const r = canvas.getBoundingClientRect();
-    wasm.b3d_web_pointer_move(handle, (e.clientX - r.left) / r.width, (e.clientY - r.top) / r.height, e.movementX || 0, e.movementY || 0);
+    wasm.b3d_web_pointer_move(handle, e.clientX / innerWidth, e.clientY / innerHeight, e.movementX || 0, e.movementY || 0);
   });
   addEventListener("pointerup", (e) => wasm.b3d_web_pointer_up(handle, e.button));
   // Taken when the button goes down, since the list may be built anew before it comes up again.

@@ -326,11 +326,37 @@ priv fn focus(mut progs: Progs, c: b3d.Camera, v: View, g: [f32]) -> [f32; 4] ne
     circle
 }
 
+priv enum Surface { Solid, Sheet, Coat }
+
+/// Four tiers per material variant. While the current one is in use,
+/// one adjacent link can run per frame without a blocking status query.
+priv fn variant(mut programs: [u32], family: Surface, key: u64, mut warm: bool) -> u32 needs { Gl } {
+    let index = key
+    if programs[key] != 0 {
+        if !warm || key%4 == 0 || programs[key-1] != 0 { return programs[key] }
+        // The final coating slot is also used by diagnostics and coated
+        // sheets. Their next draw still requires the general program.
+        if family is .Coat && key == 3 { return programs[key] }
+        index -= 1
+        warm = false
+    }
+    let quality = index%4
+    let (name, mode) = match family {
+        .Solid => ("lit$quality", if index < 4 { "#define BULB_VIEW\n" } else { "" })
+        .Sheet => ("sheet$quality", if index < 4 { "#define SHEET\n#define PLAIN_SHEET\n" } else { "#define SHEET\n" })
+        .Coat => ("coated", "#define COAT\n")
+    }
+    let tier = if family is .Coat && index == 3 { "" } else { "#define TIER $quality\n" }
+    let source = lighting()
+    programs[index] = Gl.program(name, PART_VS, PART_FS.replace("#include_light", "$tier$mode$source"))
+    programs[key]
+}
+
 /// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
-pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, posed: b3d.Posed, auto_level: i32) needs { Gl } {
+pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, posed: b3d.Posed, pace: b3d.FrameBudget) needs { Gl } {
     let (air, sun_size, tick) = (stage.scene.air,stage.scene.sun.size,stage.scene.tick)
     let requested = Gl.quality()
-    let level = if requested == 4 { auto_level } else { requested }
+    let level = if requested == 4 { pace.level } else { requested }
     let quality = std.num.max(level, 0)
     let view = Gl.view()
     let limit = Gl.max_side()
@@ -348,7 +374,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     // samples are for silhouette and material detail at the camera.
     let out_w = std.num.max((p.w.to_f32() * scale).round().to_i32(), 1)
     let out_h = std.num.max((p.h.to_f32() * scale).round().to_i32(), 1)
-    Gl.canvas(out_w, out_h)
+    Gl.canvas(out_w, out_h, requested == 4)
     // Supersample only while there is room for a meaningful step up.
     // Above this budget render natively with FXAA. Never scale the HUD.
     let zoom = if quality == 3 && view == 0 {
@@ -488,17 +514,12 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     // On a perspective view with only bulbs the compiler can remove
     // cone projection and the per-ray origin of parallel fog. Check
     // the active list each frame, including unshadowed spotlights.
+    let warm = requested == 4 && pace.overrun()
     let solid = progs.part
     if fast {
         let spot = for i in 0..p.lamps.to_u64() { if g[b3d.CONES+4*i+3] <= 0.0 { break true } } else { false }
-        let bulbs = g[99] > 0.0 && !spot
-        let k = quality.to_u64() + if bulbs { 0 } else { 4 }
-        if progs.tier[k] == 0 {
-            let mode = if bulbs { "#define BULB_VIEW\n" } else { "" }
-            let source = lighting()
-            progs.tier[k] = Gl.program("lit$quality", PART_VS, PART_FS.replace("#include_light", "#define TIER $quality\n$mode$source"))
-        }
-        solid = progs.tier[k]
+        let key = quality.to_u64() + if g[99] > 0.0 && !spot { 0 } else { 4 }
+        solid = variant(mut progs.tier,.Solid,key,mut warm)
     }
     if plane.is_some() {
         materials(progs.planar, g, v, tiles)
@@ -526,13 +547,8 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         }
     }
     if thin {
-        let k = quality.to_u64() + if plain { 0 } else { 4 }
-        if progs.sheet[k] == 0 {
-            let mode = if plain { "#define PLAIN_SHEET\n" } else { "" }
-            let source = lighting()
-            progs.sheet[k] = Gl.program("sheet$quality", PART_VS, PART_FS.replace("#include_light", "#define TIER $quality\n#define SHEET\n$mode$source"))
-        }
-        sheet = progs.sheet[k]
+        let key = quality.to_u64() + if plain { 0 } else { 4 }
+        sheet = variant(mut progs.sheet,.Sheet,key,mut warm)
         materials(sheet, g, v, tiles)
     }
     // On High, keep the box projection out of the program that covers
@@ -565,12 +581,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         if p.parts[n*b3d.PART_WORDS+51] > 0.0 { coat_level = 3; break }
     }
     if coating {
-        if progs.coated[coat_level] == 0 {
-            let source = lighting()
-            let mode = if coat_level == 3 { "" } else { "#define TIER $coat_level\n" }
-            progs.coated[coat_level] = Gl.program("coated", PART_VS, PART_FS.replace("#include_light", "#define COAT\n$mode$source"))
-        }
-        coated = progs.coated[coat_level]
+        coated = variant(mut progs.coated,.Coat,coat_level,mut warm)
         materials(coated,g,v,tiles)
         shower(g,quality)
         Gl.uniform_int("u_coat_map",9)

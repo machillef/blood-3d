@@ -85,7 +85,17 @@ If the windows on both sides of a drop have steady intervals (standard
 deviation below 0.6 ms) and their means differ by less than 0.4 ms,
 restore the previous tier and hold while that cadence lasts. This handles
 a 30 or 50 Hz frame cap. A previous drop that actually saved time stays
-in effect. Clipped intervals cannot establish a cap.
+in effect. Intervals at the 45 ms ceiling cannot establish a cap.
+
+After eight over-budget samples, submit any missing surface programs
+for the next tier, at most one per frame. Linking can overlap the rest
+of the window. The normal link check still runs on first use. See
+[WebGL shader compilation](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices#compile_shaders_and_link_programs_in_parallel).
+Auto reuses the canvas drawing buffer and presents only its lower-left
+viewport when dropping resolution. Its depth and colour targets still
+shrink. The default framebuffer needs no depth attachment. Use
+`__B3D.targets()[2]` for the actual scene size and viewport coordinates
+for picking. A window resize or fixed preset resets the backing size.
 
 A 60 Hz display cannot reveal headroom by presenting sooner. After
 twelve consecutive windows averaging at most 17.35 ms, try one step up.

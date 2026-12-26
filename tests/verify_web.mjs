@@ -402,7 +402,17 @@ try {
     };
     await page.goto(pathToFileURL(htmlPath).href + "#manual&save");
     await again();
-    await step(55);
+    // Force two over-budget windows on the live clock. A pointer at
+    // the same screen position must still reach the centre pad when
+    // Auto presents only part of the backing store.
+    const fit = await page.evaluate(() => {
+      const b = window.__B3D;
+      b.quality("auto");
+      for (let i = 0; i <= 40; ++i) b.frame(i*46);
+      const gl = document.querySelector("#gl").getContext("webgl2");
+      return [b.targets()[2], gl.drawingBufferWidth, gl.getError()];
+    });
+    assert.deepEqual(fit, [[1152,648],1280,0]);
     await page.mouse.click(574, 441);
     await step(2);
     await press("1");
