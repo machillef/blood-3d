@@ -210,8 +210,9 @@ def export_glb(path, skin=False, charts=None):
         size = struct.unpack_from("<I", data, 12)[0]
         scene = json.loads(data[20 : 20 + size])
         material = next(m for m in scene["materials"] if m["name"] == charts.name)
-        sampler = len(scene["samplers"])
-        scene["samplers"].append({"minFilter": 9729, "magFilter": 9729})
+        filters = scene.setdefault("samplers", [])
+        sampler = len(filters)
+        filters.append({"minFilter": 9729, "magFilter": 9729})
         for key in ("emissiveTexture", "occlusionTexture"):
             scene["textures"][material[key]["index"]]["sampler"] = sampler
         text = json.dumps(scene, separators=(",", ":"), ensure_ascii=False).encode()
