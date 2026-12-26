@@ -1,0 +1,124 @@
+/// Static scenery built once in the model library. Vertex colours survive GLB export.
+namespace b3d
+
+/// The renderer squares each byte to get linear colour.
+priv fn pigment(rgb: u32, light: f32) -> u32 {
+    let c = linear(rgb).scale(light)
+    let word: u32 = 0xff000000
+    for (v, shift) in [(c.x, 0u32), (c.y, 8), (c.z, 16)] {
+        word = word | ((v.min(1.0).sqrt() * 255.0).round().to_u32() << shift)
+    }
+    word
+}
+
+priv fn facet(mut p: Part, a: math.Vec3, b: math.Vec3, c: math.Vec3, color: u32) {
+    let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+    let i = p.count().to_u32()
+    p.vertex(a, n, 0.0, 0.0, color, 0, 0)
+    p.vertex(b, n, 1.0, 0.0, color, 0, 0)
+    p.vertex(c, n, 0.5, 1.0, color, 0, 0)
+    for v in [i, i + 1, i + 2] { p.index.push(v) }
+}
+
+/// A conifer with a leaning trunk, branch whorls and overlapping skirts.
+fn pine(mut p: Part, seed: u64, h: f32, leaves: u32, bark: u32) {
+    let lean = math.Vec3.new(sample01(seed, 0, 0) - 0.5, 0.0, sample01(seed, 0, 1) - 0.5).scale(h * 0.10)
+    let tip = math.Vec3.Y.scale(h).add(lean)
+    let wood = pigment(bark, 1.0)
+    stem(mut p, [math.Vec3.ZERO, math.Vec3.Y.scale(h * 0.21), tip.scale(0.9)], h * 0.044, h * 0.011, 7, wood)
+    for level in 0..5u64 {
+        let t = level.to_f32() * 0.25
+        let base = tip.scale(0.21 + 0.56 * t)
+        let crown = tip.scale(0.56 + 0.44 * t)
+        let span = h * (0.235 - 0.135 * t) * (0.86 + 0.23 * sample01(seed, 0, level + 2))
+        let rim: Vec<math.Vec3> = []
+        let turn = sample01(seed, 1, level) * PI
+        for j in 0..14u64 {
+            let (a, b) = std.f32.sin_cos(turn + PI * j.to_f32() / 7.0)
+            let r = span * (if j % 2 == 0 { 1.0 } else { 0.72 }) * (0.9 + sample01(seed, j + 2, level) * 0.2)
+            let end = base.add(math.Vec3.new(a * r, (span - r) * 0.5, b * r))
+            rim.push(end)
+            if level == 0 && j % 2 == 0 {
+                stem(mut p, [tip.scale(0.155), base.lerp(end, 0.83)], h * 0.014, h * 0.004, 4, wood)
+            }
+        }
+        for j in 0..rim.len() {
+            let (a, b) = (rim[j], rim[(j + 1) % rim.len()])
+            let light = 0.56 + t * 0.6 + sample01(seed, j + 20, level) * 0.22
+            facet(mut p, a, b, crown, pigment(leaves, light))
+            facet(mut p, b, a, base.add(math.Vec3.Y.scale(h * 0.03)), pigment(leaves, light * 0.48))
+        }
+    }
+}
+
+/// Each rock has one irregular footprint, a wide shoulder and a broken ridge.
+fn rock(mut p: Part, seed: u64, radius: f32, h: f32) {
+    let rim: Vec<math.Vec3> = []
+    let top = math.Vec3.new(radius * 0.18, h, -radius * 0.10)
+    for ring in 0..3u64 {
+        for k in 0..8u64 {
+            let angle = PI * 0.25 * (k.to_f32() + 0.25 * sample01(seed, k, 0) + ring.to_f32() * 0.13)
+            let (a, b) = std.f32.sin_cos(angle)
+            let span = radius * (0.76 + sample01(seed, k, 1) * 0.24)
+            let r = span * (if ring == 0 { 0.90 } else if ring == 1 { 1.0 } else { 0.36 + sample01(seed, k, 2) * 0.27 })
+            let y = if ring == 0 { 0.0 } else if ring == 1 { 0.27 + sample01(seed, k, 3) * 0.28 } else { 0.72 + sample01(seed, k, 4) * 0.23 }
+            rim.push(math.Vec3.new(a * r, y * h, b * r))
+        }
+    }
+    for i in 0..8u64 {
+        let j = (i + 1) % 8
+        facet(mut p, rim[j], rim[i], math.Vec3.ZERO, 0xffaaaaaa)
+        for (k, shade) in [(0u64, 0.59f32), (8, 0.80)] {
+            let tint = pigment(0xffffff, shade + sample01(seed, i, k + 5) * 0.13)
+            facet(mut p, rim[k + i], rim[k + j], rim[k + 8 + i], tint)
+            facet(mut p, rim[k + 8 + i], rim[k + j], rim[k + 8 + j], tint)
+        }
+        facet(mut p, rim[16 + i], rim[16 + j], top, WHITE)
+    }
+}
+
+fn road_mesh(mut p: Part, r: Route, width: f32) {
+    for i in 0..r.points.len() {
+        let a = r.points[if i > 0 { i - 1 } else { i }]
+        let b = r.points[std.num.min(i + 1, r.points.len() - 1)]
+        let tangent = b.sub(a)
+        let side = math.Vec3.Y.cross(tangent).try_normalize() ?? math.Vec3.X
+        let normal = tangent.cross(side).normalize_or_zero()
+        for u in [0.0f32, 1.0] {
+            p.vertex(r.points[i].add(side.scale(width * (u - 0.5))), normal, u, r.metres[i], WHITE, 0, 0)
+        }
+        if i == 0 { continue }
+        let k = ((i - 1) * 2).to_u32()
+        for v in [k, k + 2, k + 1, k + 1, k + 2, k + 3] { p.index.push(v) }
+    }
+}
+
+/// Y above the base. Islands have a level interior and an irregular shoreline.
+pub fn terrain_height(seed: u64, u: f32, v: f32, h: f32, island: bool) -> f32 {
+    let coarse = noise2(seed, u * 3.0, v * 3.0)
+    let fine = noise2(seed, u * 9.0, v * 9.0)
+    if island {
+        let r = math.Vec2.new(2.0 * u - 1.0, 2.0 * v - 1.0).length()
+        // Keep a known walkable plateau even when the shoreline seed changes.
+        let shore = 0.91 + coarse * 0.065 + fine * 0.025
+        return h * Ease.Smooth.sample((shore - r) / (shore - 0.67))
+    }
+    h * (0.5 + 0.36 * coarse + 0.14 * fine)
+}
+
+fn terrain(mut p: Part, seed: u64, size: math.Vec2, h: f32, steps: u64, island: bool) {
+    let stride = (steps + 1).to_u32()
+    let dt = 1.0 / steps.to_f32()
+    for j in 0..=steps { for i in 0..=steps {
+        let (u, v) = (i.to_f32() * dt, j.to_f32() * dt)
+        let y = terrain_height(seed, u, v, h, island)
+        let dx = terrain_height(seed, u + dt, v, h, island) - terrain_height(seed, u - dt, v, h, island)
+        let dz = terrain_height(seed, u, v + dt, h, island) - terrain_height(seed, u, v - dt, h, island)
+        let normal = math.Vec3.new(-dx / size.x, 2.0 * dt, -dz / size.y).normalize_or_zero()
+        let tone = 0.85 + noise2(seed, u * 13.0, v * 13.0) * 0.15
+        p.vertex(math.Vec3.new((u - 0.5) * size.x, y, (v - 0.5) * size.y), normal, u, v, pigment(0xffffff, tone), 0, 0)
+        if i == steps || j == steps { continue }
+        let k = j.to_u32() * stride + i.to_u32()
+        for n in [k, k + stride, k + 1, k + 1, k + stride, k + stride + 1] { p.index.push(n) }
+    } }
+}

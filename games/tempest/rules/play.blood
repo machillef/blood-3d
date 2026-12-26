@@ -1,0 +1,203 @@
+/// Salvage three storm cells with a tracked crane and bring them to the lighthouse.
+namespace tempest_rules
+
+const SPEED: f32 = 3.9 / 60.0
+const REACH: f32 = 1.43
+const STRIKE: u64 = 180
+const CYCLE: u64 = 198
+
+@derive(Copy, Eq) enum Phase { Intro, Ready, Play, Won, Lost }
+@derive(Copy) struct Cargo { box: u64, cell: u64, mark: u64, bands: u64, charge: u64, glint: u64 }
+
+pub struct Play {
+    first: b3d.Scene, view: b3d.Camera, walker: b3d.Walker, map: b3d.WalkMap
+    rover: u64, quay: u64, upper: u64, fore: u64, elbow: u64, grab: u64
+    bolt: u64, link: u64, target: u64, focus: u64, cursor: u64
+    lens: u64, beams: u64, rain: u64, lamp: u64, arc: u64, landing: u64
+    sea: u64, buoys: [u64; 2]
+    cargo: Vec<Cargo> = [], lights: Vec<u64> = []
+    phase: Phase = .Intro
+    clock: u64 = 0, end: u64 = 0, hull: u64 = 3, cells: u64 = 0
+    heading: f32 = 180.0
+    path: Vec<math.Vec3> = []
+    pickup: Option<u64> = .None
+    lifting: Option<u64> = .None
+    age: u64 = 0, hurt: u64 = 0
+    danger: math.Vec3 = math.Vec3.ZERO
+}
+
+priv fn up(y: f32) -> math.Vec3 { math.Vec3.Y.scale(y) }
+priv fn ground(p: math.Vec3) -> math.Vec3 { math.Vec3.new(p.x, 0.0, p.z) }
+
+pub impl b3d.Game for Play {
+    fn start(mut s: b3d.Stage) -> Play fails { b3d.Fault } {
+        let rover = s.node("rover")?
+        let walker = b3d.Walker { at: s.scene.nodes[rover].position, radius: 0.44, height: 0.81 }
+        // Only the quay, the cases and the basalt outcrops impede driving.
+        let set = s.node("set")?
+        s.scene.nodes[set].hidden = true
+        s.build_walls(set)
+        s.scene.nodes[set].hidden = false
+        let g = Play {
+            first: s.scene.clone(), view: if s.scene.intro is .Some(p) { p.to } else { s.scene.camera }
+            rover, walker, map: routes(s.walls, walker), quay: s.node("quay")?
+            upper: s.node("upper")?, fore: s.node("fore")?, elbow: s.node("elbow")?, grab: s.node("grab")?
+            bolt: s.node("bolt")?, link: s.node("link")?, target: s.node("target")?, focus: s.node("focus")?, cursor: s.node("cursor")?
+            lens: s.node("lens")?, beams: s.node("beams")?, rain: s.node("rain")?, lamp: s.lamp("lantern")?, arc: s.lamp("arc")?
+            landing: s.node("landing")?, sea: s.node("sea")?, buoys: [s.node("buoy-0")?, s.node("buoy-1")?]
+        }
+        for i in 0..3u64 {
+            g.cargo.push(Cargo { box: s.node("case-$i")?, cell: s.node("cell-$i")?, mark: s.node("mark-$i")?, bands: s.node("bands-$i")?, charge: s.node("charge-$i")?, glint: s.lamp("glint-$i")? })
+            g.lights.push(s.node("health-$i")?)
+        }
+        g.float_buoys(mut s)
+        g.crane(mut s)
+        g.hud(mut s)
+        g
+    }
+
+    fn tick(mut g: Play, mut s: b3d.Stage, i: b3d.Input) {
+        if i.hit('r') {
+            s.scene = g.first.clone()
+            s.scene.skip_intro()
+            s.fx = b3d.Fx {}
+            // The restored scene has exactly the same nodes and lights as at start.
+            let .Ok(fresh) = (try Play.start(mut s)) else { return }
+            g = fresh
+            g.phase = .Play
+            g.hud(mut s)
+            return
+        }
+        g.float_buoys(mut s)
+        let x: f32 = (if i.down('d') || i.down(b3d.RIGHT) { 1.0 } else { 0.0 }) - (if i.down('a') || i.down(b3d.LEFT) { 1.0 } else { 0.0 })
+        let z: f32 = (if i.down('s') || i.down(b3d.DOWN) { 1.0 } else { 0.0 }) - (if i.down('w') || i.down(b3d.UP) { 1.0 } else { 0.0 })
+        let drive = math.Vec3.new(x, 0.0, z).normalize_or_zero()
+        let input = drive != math.Vec3.ZERO || i.left_hit() || i.hit(' ')
+        if g.phase == .Intro {
+            let finished = if s.scene.intro is .Some(p) { s.scene.tick >= p.ticks } else { true }
+            if finished || input { s.scene.skip_intro(); g.phase = .Ready }
+        }
+        if g.phase == .Ready && input { g.phase = .Play }
+        // Keep the outer cases in view in narrower windows.
+        if g.phase == .Ready || g.phase == .Play {
+            let lens = if g.first.intro is .Some(p) { p.to.fov } else { g.first.camera.fov }
+            g.view.fov = if i.aspect < 1.44 { 114.59156 * std.f32.atan2(std.f32.tan(lens * 0.008726646) * 1.44, i.aspect.max(0.35)) } else { lens }
+            s.scene.camera = g.view
+        }
+        s.scene.nodes[g.bolt].hidden = true
+        s.scene.nodes[g.link].hidden = true
+        s.scene.lamps[g.arc].intensity = 0.0
+        s.scene.sun = g.first.sun
+        if g.phase == .Intro {
+            if s.scene.tick >= 64 && s.scene.tick < 78 { let at = s.scene.nodes[g.quay].position.add(up(4.9)); let age = s.scene.tick - 64; g.flash(mut s, at, age) }
+        } else if g.phase == .Play {
+            g.clock += 1
+            if g.hurt > 0 { g.hurt -= 1 }
+            if i.left_hit() && i.ground(g.view, 0.0) is .Some(p) { g.order(mut s, i, p) }
+            if g.lifting.is_none() { g.drive(mut s, i, drive) }
+            g.crane(mut s)
+            if g.cells == 3 && g.walker.at.distance(s.scene.nodes[g.quay].position) < 2.05 {
+                g.phase = .Won
+                s.scene.nodes[g.beams].hidden = false
+                s.scene.nodes[g.landing].hidden = true
+                s.tone(1, 390.0, 1040.0, 0.7, 0.27, 0.0)
+            } else { g.storm(mut s) }
+        }
+        if g.phase == .Won || g.phase == .Lost { g.finish(mut s) }
+        g.hud(mut s)
+    }
+
+    fn tell(g: Play) -> std.json.Value {
+        let name = match g.phase { .Intro => "intro", .Ready => "ready", .Play => "play", .Won => "won", .Lost => "lost" }
+        b3d.obj().put("phase", b3d.text(name)).put("at", b3d.about3(g.walker.at)).put("cells", b3d.count(g.cells)).put("hull", b3d.count(g.hull))
+            .put("clock", b3d.count(g.clock)).put("waypoints", b3d.count(g.path.len())).put("lifting", b3d.flag(g.lifting.is_some())).put("strike", b3d.about3(g.danger)).done()
+    }
+}
+
+/// The walkable ellipse lies inside the flat part of the island.
+priv fn shore(p: math.Vec3) -> math.Vec3 {
+    let r = math.Vec2.new(p.x / 7.35, p.z / 4.73).length()
+    ground(p).scale(1.0 / r.max(1.0))
+}
+
+fn routes(walls: [b3d.Solid], walker: b3d.Walker) -> b3d.WalkMap {
+    let map = b3d.WalkMap.new(walls, walker)
+    // Any segment joining two points inside this ellipse stays on land.
+    map.corners = [p for p in map.corners if shore(p).distance(p) < 0.001]
+    map
+}
+
+/// A click can queue the next trip while the arm is putting a crystal away.
+priv fn Play.order(mut g: Play, mut s: b3d.Stage, i: b3d.Input, p: math.Vec3) {
+    let start = g.walker.at
+    let dest = shore(p)
+    g.pickup = .None
+    // Click the hovering crystal or its ring to approach the case from the near side.
+    for k in 0..g.cargo.len() {
+        let c = g.cargo[k]
+        if s.scene.nodes[c.cell].hidden || g.lifting == .Some(k) { continue }
+        let at = s.scene.nodes[c.box].position
+        let upper = i.ground(g.view, 0.92) ?? p
+        if ground(p.sub(at)).length() < 0.9 || ground(upper.sub(at)).length() < 0.58 { g.pickup = .Some(k); dest = ground(at); break }
+    }
+    let quay = s.scene.nodes[g.quay].position
+    let (o, d) = i.ray(g.view)
+    let tower = math.Aabb.new(quay.sub(math.Vec3.new(0.95, 0.0, 0.95)), quay.add(math.Vec3.new(0.95, 4.95, 0.95)))
+    if g.pickup.is_some() || dest.distance(quay) < 1.55 || b3d.pick_aabb(o, d, tower).is_some() {
+        if g.pickup.is_none() { dest = quay }
+        let radius: f32 = if g.pickup.is_some() { 1.35 } else { 1.86 }
+        let closest = 1.0e20f32
+        let station = start
+        for j in 0..16u64 {
+            let (sn, cs) = std.f32.sin_cos(j.to_f32() * 0.39269908)
+            let stop = dest.add(math.Vec3.new(sn, 0.0, cs).scale(radius))
+            let cost = start.distance(stop)
+            if cost >= closest || shore(stop).distance(stop) > 0.001 || g.map.hit(stop, stop).is_some() { continue }
+            station = stop
+            closest = cost
+        }
+        dest = station
+    }
+    let clear = g.map.exit(start)
+    g.path = g.map.path(clear, dest)
+    if start != clear && g.path.len() > 0 { let _ = try g.path.insert(0, clear) }
+    s.scene.nodes[g.cursor].position = dest.add(up(0.064))
+    s.scene.nodes[g.cursor].hidden = g.path.len() == 0
+}
+
+priv fn Play.drive(mut g: Play, mut s: b3d.Stage, i: b3d.Input, manual: math.Vec3) {
+    let start = g.walker.at
+    if manual != math.Vec3.ZERO { g.path.clear(); g.pickup = .None }
+    let step = manual.scale(SPEED)
+    if g.path.len() > 0 {
+        let gap = g.path[0].sub(start)
+        step = gap.normalize_or_zero().scale(SPEED.min(gap.length()))
+    }
+    g.walker.walk(s.walls, b3d.Floor {}, shore(start.add(step)).sub(start))
+    g.walker.at = ground(g.walker.at)
+    if g.path.len() > 0 && g.walker.at.distance(g.path[0]) < 0.008 { let _ = try g.path.remove(0) }
+    if step != math.Vec3.ZERO {
+        let turn = (b3d.aim_z(step, 0.0).y - g.heading + 540.0) % 360.0 - 180.0
+        g.heading = (g.heading + turn * 0.27 + 360.0) % 360.0
+        if g.clock % 10 == 0 { s.fx.smoke(start, 0xb8a997, 1, 0.29) }
+    }
+    s.scene.nodes[g.rover].position = g.walker.at
+    s.scene.nodes[g.rover].rotation = up(g.heading)
+    s.scene.nodes[g.cursor].hidden = g.path.len() == 0
+    if i.down(' ') || i.hit(' ') || g.pickup.is_some() {
+        for k in 0..g.cargo.len() {
+            let c = g.cargo[k]
+            if s.scene.nodes[c.cell].hidden || g.pickup.is_some() && g.pickup != .Some(k) { continue }
+            let to = ground(s.scene.nodes[c.box].position)
+            if g.walker.at.distance(to) > REACH { continue }
+            if g.map.hit(g.walker.at, to) is .Some((first, _)) && first != c.box { continue }
+            g.lifting = .Some(k)
+            g.pickup = .None
+            g.path.clear()
+            s.scene.nodes[g.cursor].hidden = true
+            g.age = 0
+            s.tone(1, 155.0, 520.0, 0.2, 0.15, 0.0)
+            break
+        }
+    }
+}

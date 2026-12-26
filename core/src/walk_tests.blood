@@ -11,3 +11,39 @@ test "a walker with non-positive radius stays finite" {
     w.walk([], Floor {}, math.Vec3.new(0.1, 0.0, 0.0))
     assert w.at == math.Vec3.new(1.0, 2.0, 3.0) && w.at.is_finite()
 }
+
+test "a walk map sweeps thin walls and routes a capsule around visible corners" {
+    provide { std.sys.MemFs } {
+        let scene = scene_of(r#"{"id":"wall","position":[0,0,0],"shape":{"kind":"box","size":[0.02,1,2]}},{"id":"bridge","position":[1,2,0],"shape":{"kind":"box"}},{"id":"floor","position":[0,-1,0],"shape":{"kind":"box","size":[6,1,6]}}"#)?
+        let lib = Library.new()
+        let cast = lib.cast(scene, "")
+        let all = solids(pose(scene, lib, cast), lib)
+        let a = math.Vec3.new(-2.0, 0.0, 0.0)
+        let b = math.Vec3.new(2.0, 0.0, 0.0)
+        let walker = Walker { at: a, radius: 0.3, height: 1.0 }
+        let m = WalkMap.new(all, walker)
+        let .Some((node, d)) = m.hit(a, b) else { assert false; return }
+        assert node == 0 && (d - 1.69).abs() < 0.0001
+        assert m.path(a, math.Vec3.ZERO).len() == 0 && m.hit(a, a).is_none()
+        assert m.hit(a.add(math.Vec3.Z.scale(1.2)), b.add(math.Vec3.Z.scale(1.2))).is_some()
+        let path = m.path(a, b)
+        assert path.len() == 3 && path[2] == b && path == m.path(a, b)
+        for p in path {
+            assert m.hit(walker.at, p).is_none()
+            walker.walk(all, Floor {}, p.sub(walker.at))
+            assert walker.at.distance(p) < 0.001
+        }
+        walker.walk(all, Floor {}, a.sub(b))
+        assert walker.at.x > 0.30 && walker.stands
+    }
+}
+
+test "two rigid links reach, fold, and choose a stable side on the pole" {
+    let origin = math.Vec3.new(1.0, 2.0, 3.0)
+    for (delta, a, b, expected) in [(math.Vec3.X, 0.8f32, 0.6f32, 1.0f32), (math.Vec3.Y, 0.9, 0.5, 1.0), (math.Vec3.ZERO, 1.0, 1.0, 0.0), (math.Vec3.ZERO, 0.25, 1.0, 0.75), (math.Vec3.Z.scale(8.0), 1.0, 2.0, 3.0), (math.Vec3.X, 0.0, 0.5, 0.5)] {
+        let (joint, tip) = two_link(origin, origin.add(delta), math.Vec3.Y, a, b)
+        assert (joint.distance(origin) - a).abs() < 0.0001 && (joint.distance(tip) - b).abs() < 0.0001
+        assert (tip.distance(origin) - expected).abs() < 0.0001
+        if delta == math.Vec3.X && a > 0.0 { assert joint.y > origin.y && tip == origin.add(delta) }
+    }
+}

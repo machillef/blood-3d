@@ -7,6 +7,13 @@ pub fn build_shape(s: Shape) -> Option<Model> {
     let part = Part { verts: [], index: [], material: 0 }
     match s {
         .Empty | .Model { .. } => return .None
+        .Rain(r) => r.mesh(mut part)
+        .Water(w) => w.mesh(mut part)
+        .Tree { seed, height, leaves, bark } => pine(mut part, seed, height, leaves, bark)
+        .Rock { seed, radius, height } => rock(mut part, seed, radius, height)
+        .Road { points, width, steps } => road_mesh(mut part, Route.through(points, steps), width)
+        .Terrain { seed, size, height, steps, island } => terrain(mut part, seed, size, height, steps, island)
+        .Bolt { seed, forks } => bolt(mut part, seed, forks)
         .Box { size, bevel } => box_into(size, bevel, mut part)
         .Sphere { radius } => {
             let ring: Vec<[f32; 4]> = []
@@ -41,7 +48,7 @@ pub fn build_shape(s: Shape) -> Option<Model> {
             part.index = [0, 1, 2, 0, 2, 3]
         }
     }
-    let both = s is .Plane(_)
+    let both = s is .Plane(_) || s is .Water(_) || s is .Rain(_)
     .Some(Model { bones: [Bone { name: "shape", mesh: .Some(0) }], meshes: [Mesh { name: "shape", parts: [part] }], materials: [Material { name: "plain", double_sided: both }] })
 }
 
@@ -107,4 +114,54 @@ priv fn box_into(size: math.Vec3, bevel: f32, mut part: Part) {
 priv fn lean(i: u64, steps: u64) -> f32 {
     if steps == 0 { return 0.0 }
     if i <= steps { -std.f32.tan(PI / 4.0 * (1.0 - i.to_f32() / steps.to_f32())) } else { std.f32.tan(PI / 4.0 * (i - steps - 1).to_f32() / steps.to_f32()) }
+}
+
+/// A tapered tube. Carry the first ring's right vector along the path so even
+/// near-vertical branches have consistent winding. The two ends are open.
+fn stem(mut p: Part, path: [math.Vec3], start: f32, end: f32, sides: u64, color: u32) {
+    let base = p.count()
+    let right = math.Vec3.X
+    for i in 0..path.len() {
+        let prev = if i == 0 { path[0] } else { path[i - 1] }
+        let next = path[std.num.min(i + 1, path.len() - 1)]
+        let axis = next.sub(prev).normalize_or_zero()
+        let up = axis.cross(right).try_normalize() ?? axis.cross(math.Vec3.Y).normalize_or_zero()
+        right = up.cross(axis)
+        let t = i.to_f32() / (path.len() - 1).to_f32()
+        for k in 0..sides {
+            let u = k.to_f32() / sides.to_f32()
+            let (a, b) = std.f32.sin_cos(u * PI * 2.0)
+            let n = right.scale(b).add(up.scale(a))
+            p.vertex(path[i].add(n.scale(start + (end - start) * t)), n, u, t, color, 0, 0)
+            if i == 0 { continue }
+            let j = base + (i - 1) * sides
+            let (v, w) = (j + k, j + (k + 1) % sides)
+            for c in [v, w, v + sides, w, w + sides, v + sides] { p.index.push(c.to_u32()) }
+        }
+    }
+}
+
+/// A unit bolt along +Z. A single cached mesh holds the channel and all forks.
+/// Scale its length, aim it with aim_z(), then pulse the emission on a restrike.
+priv fn bolt(mut p: Part, seed: u64, forks: u64) {
+    let path: Vec<math.Vec3> = []
+    for i in 0..=16u64 {
+        let t = i.to_f32() / 16.0
+        let r = 4.0 * t * (1.0 - t)
+        let x = noise2(seed, t * 4.0, 0.0) * 0.105 + (sample01(seed, i, 2) - 0.5) * 0.115
+        let y = noise2(seed, t * 5.0, 1.0) * 0.075 + (sample01(seed, i, 3) - 0.5) * 0.085
+        path.push(math.Vec3.new(x * r, y * r, t))
+    }
+    stem(mut p, path, 0.016, 0.009, 5, WHITE)
+    for k in 0..forks {
+        let root = path[3 + (k * 7 + seed % 10) % 10]
+        let (a, b) = std.f32.sin_cos(sample01(seed, k, 4) * PI * 2.0)
+        let reach = math.Vec3.new(a * 0.17, b * 0.17, 0.12 + sample01(seed, k, 5) * 0.1)
+        let branch: Vec<math.Vec3> = [root]
+        for j in 1..=5u64 {
+            let sway = (sample01(seed, k, j + 6) - 0.5) * 0.08
+            branch.push(root.add(reach.scale(j.to_f32() / 5.0)).add(math.Vec3.new(-b * sway, a * sway, 0.0)))
+        }
+        stem(mut p, branch, 0.008, 0.001, 4, WHITE)
+    }
 }

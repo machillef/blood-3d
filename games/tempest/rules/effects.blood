@@ -1,0 +1,183 @@
+namespace tempest_rules
+
+/// Match the actual wave triangles at the centre and both edges of each float.
+fn Play.float_buoys(g: Play, mut s: b3d.Stage) {
+    let sea = s.scene.nodes[g.sea].position
+    let .Water(w) = s.scene.nodes[g.sea].shape else { return }
+    for id in g.buoys {
+        let p = s.scene.nodes[id].position.sub(sea)
+        let left = w.level(p.x - 0.32, p.z, s.scene.tick)
+        let right = w.level(p.x + 0.32, p.z, s.scene.tick)
+        s.scene.nodes[id].position.y = sea.y + w.level(p.x, p.z, s.scene.tick)
+        s.scene.nodes[id].rotation.z = std.f32.atan2(right - left, 0.64) * 57.29578
+    }
+}
+
+priv fn connect(mut n: b3d.Node, a: math.Vec3, b: math.Vec3, width: f32, roll: f32) {
+    let d = b.sub(a)
+    n.hidden = d.length() < 0.01
+    n.position = a
+    n.rotation = b3d.aim_z(d, roll)
+    n.scale = math.Vec3.new(width, width, d.length().max(0.01))
+}
+
+/// The magnet reaches the cell before the case breaks, then carries it back over the cab.
+fn Play.crane(mut g: Play, mut s: b3d.Stage) {
+    let (sn, cs) = std.f32.sin_cos(g.heading * 0.017453293)
+    let forward = math.Vec3.new(sn, 0.0, cs)
+    let pivot = g.walker.at.add(up(0.60)).add(forward.scale(0.16))
+    let home = pivot.add(forward.scale(0.62)).add(up(0.11))
+    let goal = home
+    if g.lifting is .Some(k) {
+        let c = g.cargo[k]
+        let at = g.first.nodes[c.cell].position
+        if g.age < 15 {
+            goal = home.lerp(at, b3d.Ease.Smooth.sample(g.age.to_f32() / 15.0))
+            connect(mut s.scene.nodes[g.link], goal, at, 0.68, 15.0)
+        } else {
+            if g.age == 15 {
+                let _ = s.shatter(c.box, 36 + k, 2.1)
+                g.map = routes(s.walls, g.walker)
+                s.scene.nodes[c.bands].hidden = true
+                s.scene.lamps[c.glint].intensity = 0.0
+                s.noise(620.0, 0.26, 0.31, at.x / 7.0)
+            }
+            let t = b3d.Ease.Smooth.sample((g.age - 15).to_f32() / 25.0)
+            s.scene.nodes[c.mark].scale = math.Vec3.splat((1.0 - t).max(0.01))
+            goal = at.lerp(g.walker.at.add(up(1.0)), t).add(up(1.85 * t * (1.0 - t)))
+            s.scene.nodes[c.cell].scale = math.Vec3.splat(1.0 - 0.8 * t)
+            if g.age == 40 {
+                s.scene.nodes[c.cell].hidden = true
+                s.scene.nodes[c.mark].hidden = true
+                s.fx.sparks(goal, 0xffc02a, 13, 3.1)
+                s.scene.nodes[c.charge].paint = b3d.Paint { glow: .Some(0xffac14), strength: 2.6 }
+                g.cells += 1
+                if g.cells == 3 { s.scene.nodes[g.landing].hidden = false }
+                s.tone(1, 525.0, 750.0, 0.24, 0.2, 0.0)
+            }
+            if g.age >= 40 {
+                goal = goal.lerp(home, b3d.Ease.Smooth.sample((g.age - 40).to_f32() / 12.0))
+                let lamp = s.scene.nodes[g.quay].position.add(up(3.36))
+                connect(mut s.scene.nodes[g.link], goal, lamp, 1.15, 40.0)
+                if g.age == 52 { g.lifting = .None }
+            }
+        }
+        g.age += 1
+    }
+    let (joint, tip) = b3d.two_link(pivot, goal, math.Vec3.Y, 0.86, 0.86)
+    if g.lifting is .Some(k) && g.age > 15 {
+        let id = g.cargo[k].cell
+        let before = s.scene.nodes[id].position
+        s.scene.nodes[id].position = tip
+        s.fx.streak(before, tip, 0xffce48, 0.18)
+    }
+    for (id, a, b) in [(g.upper, pivot, joint), (g.fore, joint, tip)] {
+        s.scene.nodes[id].position = a
+        s.scene.nodes[id].rotation = b3d.aim_z(b.sub(a), 0.0).add(math.Vec3.X.scale(90.0))
+    }
+    s.scene.nodes[g.elbow].position = joint.sub(up(0.107))
+    s.scene.nodes[g.grab].position = tip.sub(up(0.065))
+}
+
+fn Play.flash(g: Play, mut s: b3d.Stage, at: math.Vec3, age: u64) {
+    let high = at.add(math.Vec3.new(-1.9, 9.8, -2.8))
+    let flash: f32 = if age < 4 || age >= 7 && age < 10 { 1.0 } else { 0.32 }
+    connect(mut s.scene.nodes[g.bolt], high, at, 3.6 * flash, g.clock.to_f32() * 0.2)
+    s.scene.nodes[g.bolt].paint.strength = 5.2 * flash
+    s.scene.lamps[g.arc].position = at.add(up(0.93))
+    s.scene.lamps[g.arc].intensity = 14.0 * flash
+    s.scene.lamps[g.arc].color = if g.hurt > 0 { 0xff5242 } else { 0x87ceff }
+    s.scene.sun.intensity += flash * 2.0
+    s.scene.camera = s.scene.camera.shaken(41, age, 14, 0.15)
+    if age == 0 {
+        s.noise(330.0, 0.57, 0.39, at.x / 8.0)
+        s.fx.sparks(at, 0x92caff, 30, 5.0)
+    }
+}
+
+/// The warning stays where the rover was. A strike never follows it after the lock.
+fn Play.storm(mut g: Play, mut s: b3d.Stage) {
+    let beat = g.clock % CYCLE
+    if beat == STRIKE - 75 {
+        g.danger = g.walker.at
+        s.tone(0, 196.0, 460.0, 0.63, 0.1, g.danger.x / 8.0)
+    }
+    let warning = beat >= STRIKE - 75 && beat < STRIKE
+    for id in [g.target, g.focus] {
+        s.scene.nodes[id].hidden = !warning
+        s.scene.nodes[id].position = g.danger.add(up(0.088))
+    }
+    if warning {
+        let t = (STRIKE - beat).to_f32() / 75.0
+        s.scene.nodes[g.focus].scale = math.Vec3.splat(0.12 + t)
+        s.scene.nodes[g.target].paint.strength = 1.9 + std.f32.sin(beat.to_f32() * 0.27)
+    }
+    if beat >= STRIKE && beat < STRIKE + 14 {
+        if beat == STRIKE && g.danger.distance(g.walker.at) < 1.0 {
+            g.hull -= 1
+            g.hurt = 26
+            s.scene.nodes[g.lights[g.hull]].hidden = true
+            s.fx.blast(g.walker.at.add(up(0.38)), 0xff7623, 0.62)
+            if g.hull == 0 { g.phase = .Lost }
+        }
+        g.flash(mut s, g.danger, beat - STRIKE)
+    }
+    if g.hull == 1 && g.clock % 5 == 0 { s.fx.smoke(g.walker.at.add(up(0.85)), 0x363e4b, 1, 0.52) }
+}
+
+fn Play.finish(mut g: Play, mut s: b3d.Stage) {
+    g.end += 1
+    g.path.clear()
+    g.lifting = .None
+    for id in [g.target, g.focus, g.cursor] { s.scene.nodes[id].hidden = true }
+    if g.phase == .Lost {
+        if g.end > 1 {
+            s.scene.camera = g.view
+            if g.end <= 14 { g.flash(mut s, g.danger, g.end - 1) }
+        }
+        if g.end % 3 == 0 { s.fx.smoke(g.walker.at.add(up(0.6)), 0x333848, 2, 0.9) }
+        s.scene.nodes[g.rover].rotation.z = -15.0
+        return
+    }
+    let t = b3d.Ease.Smooth.sample(g.end.to_f32() / 162.0)
+    let gold = b3d.Air { zenith: 0x97c7fc, horizon: 0xffdbb0, ground: 0xb8b085, ambient: 1.07, fog: math.Vec2.new(13.0, 32.0), ..g.first.air }
+    s.scene.air = g.first.air.transition(gold, t, .Linear)
+    s.scene.nodes[g.rain].hidden = t > 0.48
+    s.scene.nodes[g.rain].paint.opacity = .Some(0.22 * (1.0 - 2.0 * t).max(0.0))
+    s.scene.nodes[g.lens].paint.strength = 2.5
+    s.scene.lamps[g.lamp].intensity = 16.0
+    s.scene.sun.azimuth += 92.0 * t
+    s.scene.sun.intensity += t * 1.45
+    let centre = s.scene.nodes[g.quay].position
+    let arrival = g.walker.at.sub(centre).normalize_or_zero()
+    let eye = centre.add(math.Vec3.new(1.5 - arrival.x * 3.8, 6.8, 10.6))
+    let target = centre.add(arrival.scale(0.55)).add(up(1.78))
+    s.scene.camera = g.view.transition(b3d.Camera { eye, target, fov: 38.0 }, t, .Linear)
+}
+
+fn Play.hud(g: Play, mut s: b3d.Stage) {
+    s.hud = b3d.Hud {}
+    if g.phase == .Intro {
+        s.hud.title = "Tempest Ridge"
+        s.hud.hint = "Space to skip"
+    } else if g.phase == .Ready {
+        s.hud.menu_title = "Tempest Ridge"
+        s.hud.menu_text = "Salvage three crystals and relight the beacon."
+        s.hud.menu = [b3d.HudButton { key: ' ', label: "Start" }]
+    } else if g.phase == .Play {
+        let hull = ["", "♥", "♥♥", "♥♥♥"]
+        s.hud.stats = [b3d.HudStat { text: "◆  ${g.cells}/3", color: 0xffdb73 }, b3d.HudStat { text: hull[g.hull].clone(), color: if g.hurt > 0 { 0xff6b55 } else { 0x80f6e2 } }]
+        if g.lifting.is_some() && g.age < 41 {
+            s.hud.bars.push(b3d.HudBar { world: g.walker.at.add(up(2.0)), pct: g.age.to_f32() / 40.0, color: 0xffcb46 })
+        }
+        s.hud.hint = if !s.scene.nodes[g.target].hidden && g.danger.distance(g.walker.at) < 1.0 { "Dodge the lightning! Leave the red circle" }
+            else if g.cells == 3 { "Return to the lighthouse" }
+            else { "Click a crystal or drive with WASD and hold Space to lift" }
+    } else if g.phase == .Won {
+        s.hud.title = "Beacon restored"
+        s.hud.buttons = [b3d.HudButton { key: 'r', label: "Play again" }]
+    } else {
+        s.hud.menu_title = "Lost in the storm"
+        s.hud.menu = [b3d.HudButton { key: 'r', label: "Play again" }]
+    }
+}

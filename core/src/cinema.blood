@@ -1,0 +1,78 @@
+/// A camera move is sampled at an absolute tick. Seeking or skipping never advances the game.
+namespace b3d
+
+/// Interpolate the framing. A change between lens types cuts at the end of the move.
+pub fn Camera.transition(a: Camera, b: Camera, progress: f32, ease: Ease) -> Camera {
+    let t = ease.sample(progress)
+    if t == 0.0 { return a }
+    if t == 1.0 { return b }
+    Camera {
+        eye: a.eye.lerp(b.eye, t), target: a.target.lerp(b.target, t), fov: a.fov + (b.fov - a.fov) * t
+        ortho: if a.ortho > 0.0 && b.ortho > 0.0 { a.ortho + (b.ortho - a.ortho) * t } else { a.ortho }
+    }
+}
+
+/// A decaying displacement in the image plane, in metres. Sample from the unshaken view.
+pub fn Camera.shaken(c: Camera, seed: u64, age: u64, ticks: u64, strength: f32) -> Camera {
+    if age >= ticks || strength <= 0.0 { return c }
+    let (right, up, _) = axes(c)
+    let u = age.to_f32() / 3.0
+    let fade = 1.0 - age.to_f32() / ticks.to_f32()
+    let by = right.scale(noise2(seed, u, 0.0)).add(up.scale(noise2(seed, u, 1.0))).scale(strength * fade * fade)
+    Camera { eye: c.eye.add(by), target: c.target.add(by), ..c }
+}
+
+pub struct CameraPath {
+    pub from: Camera, pub to: Camera, pub ticks: u64, pub ease: Ease
+    via: Vec<math.Vec3>, route: Route
+}
+
+pub fn CameraPath.new(from: Camera, via: [math.Vec3], to: Camera, ticks: u64, ease: Ease) -> CameraPath {
+    let points: Vec<math.Vec3> = [from.eye]
+    for p in via { points.push(p) }
+    points.push(to.eye)
+    CameraPath { from, to, ticks, ease, via: via.to_vec(), route: Route.through(points, 16) }
+}
+
+pub fn CameraPath.sample(p: CameraPath, tick: u64) -> Camera {
+    if tick >= p.ticks { return p.to }
+    let t = p.ease.sample(tick.to_f32() / p.ticks.to_f32())
+    let (eye, _) = p.route.sample(t * p.route.length)
+    Camera { eye, ..p.from.transition(p.to, t, .Linear) }
+}
+
+pub fn Scene.skip_intro(mut s: Scene) {
+    if s.intro is .Some(path) { s.camera = path.to; s.intro = .None }
+}
+
+const EASING: [(Ease, str); 5] = [(.Linear, "linear"), (.In, "in"), (.Out, "out"), (.Smooth, "smooth"), (.Hold, "hold")]
+
+/// The scene file stores the destination and optional move. Renderers always see the current view.
+fn Scene.set_camera(mut s: Scene, to: Camera, intro: std.json.Value) fails { Fault } {
+    s.camera = to
+    s.intro = .None
+    if intro.is_null() { return }
+    known(intro, "camera intro", "from via ticks ease")?
+    if intro.len() == 0 { return }
+    let ticks = whole_of(intro, "ticks", "camera intro", 0)?
+    if ticks == 0 || ticks > 100000 { fail wrong("camera intro", "ticks must be 1 to 100000") }
+    let name = text_of(intro, "ease", "camera intro")?
+    let ease = for (curve, key) in EASING { if key == name || name == "" && curve == .Smooth { break curve } } else { fail wrong("camera intro", "ease must be linear, in, out, smooth or hold") }
+    let first = at(intro, "from")
+    known(first, "camera intro from", "eye target fov ortho")?
+    let from = read_camera(merged(camera_json(to), first))?
+    let via = [vec3_of(v, "via", "camera intro")? for v in list_of(intro, "via", "camera intro")?]
+    if via.len() > 64 { fail wrong("camera intro", "at most 64 intermediate points") }
+    for p in [from.eye, from.target, to.eye, to.target] { if !p.is_finite() || p.length() > 1.0e6 { fail wrong("camera intro", "invalid eye or target") } }
+    for p in via { if !p.is_finite() || p.length() > 1.0e6 { fail wrong("camera intro", "invalid intermediate point") } }
+    let path = CameraPath.new(from, via, to, ticks, ease)
+    s.camera = path.sample(s.tick)
+    s.intro = .Some(path)
+}
+
+fn intro_json(p: CameraPath) -> std.json.Value {
+    let ease = for (curve, key) in EASING { if curve == p.ease { break key.clone() } } else { "smooth" }
+    // An omitted lens inherits the destination, so keep an explicit switch from perspective.
+    let from = if p.from.ortho == 0.0 && p.to.ortho > 0.0 { merged(camera_json(p.from), obj().put("ortho", count(0)).done()) } else { camera_json(p.from) }
+    obj().put("from", from).put("via", list([exact3(v) for v in p.via])).put("ticks", count(p.ticks)).put("ease", text(ease)).done()
+}

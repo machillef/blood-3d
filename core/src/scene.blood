@@ -12,6 +12,13 @@ pub enum Shape {
     Capsule { radius: f32, height: f32 }
     Torus { radius: f32, tube: f32 }
     Plane { size: math.Vec2 }
+    Water(Waves)
+    Rain(Rain)
+    Bolt { seed: u64, forks: u64 }
+    Tree { seed: u64, height: f32, leaves: u32, bark: u32 }
+    Rock { seed: u64, radius: f32, height: f32 }
+    Road { points: Vec<math.Vec3>, width: f32, steps: u64 }
+    Terrain { seed: u64, size: math.Vec2, height: f32, steps: u64, island: bool }
     Model { file: str, clip: str = "", speed: f32 = 1.0, blend_clip: str = "", blend: f32 = 0.0 }
 }
 /// What a node changes about the material its shape brings along.
@@ -35,6 +42,7 @@ pub struct Node {
     pub paint: Paint = Paint {}
     pub motion: Vec<Motion> = []
     pub body: Option<Body> = .None
+    pub fracture: Option<Fracture> = .None
     pub hidden: bool = false
     /// Findings the author accepts for this node.
     pub allow: Vec<str> = []
@@ -64,6 +72,7 @@ pub struct Scene {
     pub name: str
     pub tick: u64 = 0
     pub camera: Camera = Camera {}
+    pub intro: Option<CameraPath> = .None
     pub sun: Sun = Sun {}
     pub air: Air = Air {}
     pub floor: Floor = Floor {}
@@ -106,6 +115,9 @@ pub fn triple(v: std.json.Value, key: str, where: str, or: math.Vec3) -> math.Ve
     let x = at(v, key)
     if x.is_null() { return or }
     if x.as_f64() is .Some(n) && key == "scale" { return math.Vec3.splat(n.to_f32()) }
+    vec3_of(x, key, where)?
+}
+priv fn vec3_of(x: std.json.Value, key: str, where: str) -> math.Vec3 fails { Fault } {
     if x.is_array() && x.len() == 3 && (x.at(0) ?? .Null).as_f64() is .Some(a) && (x.at(1) ?? .Null).as_f64() is .Some(b) && (x.at(2) ?? .Null).as_f64() is .Some(c) {
         return math.Vec3.new(a.to_f32(), b.to_f32(), c.to_f32())
     }
@@ -163,25 +175,82 @@ priv fn name_of(v: std.json.Value, where: str) -> str fails { Fault } {
     id
 }
 
-const SHAPES: str = "box, sphere, cylinder, capsule, torus, plane, model"
+const SHAPES: str = "box, sphere, cylinder, capsule, torus, plane, bolt, tree, rock, road, terrain, water, rain, model"
 priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     if v.is_null() { return .Empty }
     let kind = word(v, "kind")
     let keys = match kind {
+        k if k == "rain" => "kind seed size speed drops"
+        k if k == "water" => "kind seed size height period steps"
+        k if k == "tree" => "kind seed height leaves bark"
+        k if k == "rock" => "kind seed height radius"
+        k if k == "road" => "kind points width steps"
+        k if k == "terrain" => "kind seed size height steps island"
+        k if k == "bolt" => "kind seed forks"
         k if k == "box" => "kind size bevel", k if k == "sphere" => "kind radius", k if k == "cylinder" => "kind radius top height bevel",
         k if k == "capsule" => "kind radius height", k if k == "torus" => "kind radius tube", k if k == "plane" => "kind size", k if k == "model" => "kind file clip speed blend_clip blend",
         _ => fail Fault { code: "bad_scene", says: "$where: unknown shape ${v.encode()}", hint: "Shapes: $SHAPES. Example: {\"kind\":\"box\",\"size\":[1,2,1]}" },
     }
     known(v, "$where shape", keys)?
+    let seed = whole_of(v, "seed", where, 0)?
+    if kind == "tree" {
+        return .Tree { seed, height: above(v, "height", where, 3.0)?, leaves: tint(v, "leaves", where)? ?? 0x337454, bark: tint(v, "bark", where)? ?? 0x7a4932 }
+    }
+    if kind == "rock" {
+        let radius = above(v, "radius", where, 0.5)?
+        return .Rock { seed, radius, height: above(v, "height", where, radius)? }
+    }
+    if kind == "road" {
+        let steps = whole_of(v, "steps", where, 8)?
+        if steps < 1 || steps > 32 { fail wrong(where, "road steps must be 1 to 32 per span") }
+        let pts = list_of(v, "points", where)?
+        if pts.len() < 2 || pts.len() > 256 { fail wrong(where, "a road needs 2 to 256 points") }
+        let points: Vec<math.Vec3> = []
+        for x in pts {
+            let p = vec3_of(x, "points", where)?
+            if !p.is_finite() || p.length() > 1.0e6 { fail wrong(where, "road points must be finite and within a million metres") }
+            if points.len() > 0 {
+                let d = p.sub(points[points.len() - 1])
+                if math.Vec2.new(d.x, d.z).length() <= 1.0e-6 { fail wrong(where, "adjacent road points need different ground positions") }
+            }
+            points.push(p)
+        }
+        return .Road { points, width: above(v, "width", where, 1.0)?, steps }
+    }
+    if kind == "rain" {
+        let size = triple(v, "size", where, math.Vec3.new(12.0, 6.0, 12.0))?
+        if !(size.is_finite() && size.x > 0.0 && size.y >= 0.001 && size.z > 0.0) { fail wrong(where, "rain needs a positive size and at least 1 mm of height") }
+        let r = Rain { size, seed }
+        let drops = whole_of(v, "drops", where, r.drops)?
+        if drops == 0 || drops > 2048 { fail wrong(where, "rain needs 1 to 2048 drops") }
+        return .Rain(Rain { speed: above(v, "speed", where, r.speed)?, drops, ..r })
+    }
+    if kind == "bolt" {
+        let forks = whole_of(v, "forks", where, 3)?
+        if forks > 8 { fail wrong(where, "a bolt can have at most 8 forks") }
+        return .Bolt { seed, forks }
+    }
     if kind == "box" {
         let size = triple(v, "size", where, math.Vec3.ONE)?
         if !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0 && size.is_finite()) { fail wrong(where, "a box needs a size above 0") }
         let least = size.x.min(size.y).min(size.z)
         return .Box { size, bevel: number(v, "bevel", where, 0.0)?.max(0.0).min(least * 0.5) }
     }
-    if kind == "plane" {
+    if kind == "plane" || kind == "terrain" || kind == "water" {
         let size = pair(v, "size", where, math.Vec2.ONE)?
-        if !(size.x > 0.0 && size.y > 0.0 && size.is_finite()) { fail wrong(where, "a plane needs a size above 0") }
+        if !(size.x > 0.0 && size.y > 0.0 && size.is_finite()) { fail wrong(where, "$kind needs a size above 0") }
+        if kind == "water" {
+            let w = Waves { size, seed }
+            let steps = whole_of(v, "steps", where, w.steps)?
+            if steps < 8 || steps > 63 { fail wrong(where, "water steps must be 8 to 63 per side") }
+            if size.x < 0.001 || size.y < 0.001 { fail wrong(where, "water needs at least 1 mm per side") }
+            return .Water(Waves { height: above(v, "height", where, w.height)?, period: above(v, "period", where, w.period)?, steps, ..w })
+        }
+        if kind == "terrain" {
+            let steps = whole_of(v, "steps", where, 32)?
+            if steps < 2 || steps > 128 { fail wrong(where, "terrain steps must be 2 to 128 per side") }
+            return .Terrain { seed, size, height: above(v, "height", where, 1.0)?, steps, island: bool_of(v, "island", where, false)? }
+        }
         return .Plane(size)
     }
     if kind == "model" {
@@ -209,6 +278,13 @@ pub fn hex(c: u32) -> std.json.Value {
 priv fn shape_json(s: Shape) -> std.json.Value {
     match s {
         .Empty => .Null
+        .Tree { seed, height, leaves, bark } => obj().put("kind", text("tree")).put("seed", count(seed)).put("height", exact(height)).put("leaves", hex(leaves)).put("bark", hex(bark)).done()
+        .Rock { seed, radius, height } => obj().put("kind", text("rock")).put("seed", count(seed)).put("radius", exact(radius)).put("height", exact(height)).done()
+        .Road { points, width, steps } => obj().put("kind", text("road")).put("points", list([exact3(p) for p in points])).put("width", exact(width)).put("steps", count(steps)).done()
+        .Terrain { seed, size, height, steps, island } => obj().put("kind", text("terrain")).put("seed", count(seed)).put("size", list([exact(size.x), exact(size.y)])).put("height", exact(height)).put("steps", count(steps)).put("island", flag(island)).done()
+        .Rain(r) => obj().put("kind", text("rain")).put("seed", count(r.seed)).put("size", exact3(r.size)).put("drops", count(r.drops)).put("speed", exact(r.speed)).done()
+        .Water(w) => obj().put("kind", text("water")).put("seed", count(w.seed)).put("size", list([exact(w.size.x), exact(w.size.y)])).put("height", exact(w.height)).put("period", exact(w.period)).put("steps", count(w.steps)).done()
+        .Bolt { seed, forks } => obj().put("kind", text("bolt")).put("seed", count(seed)).put("forks", count(forks)).done()
         .Box { size, bevel } => { let o = obj().put("kind", text("box")).put("size", exact3(size)); if bevel > 0.0 { o = (move o).put("bevel", exact(bevel)) }; (move o).done() }
         .Sphere { radius } => obj().put("kind", text("sphere")).put("radius", exact(radius)).done()
         .Cylinder { radius, top, height, bevel } => {
@@ -268,7 +344,7 @@ priv fn motion_json(m: Motion) -> std.json.Value {
     (move o).done()
 }
 
-pub const NODE_KEYS: str = "id parent position rotation scale shape material motion body hidden allow"
+pub const NODE_KEYS: str = "id parent position rotation scale shape material motion body fracture hidden allow"
 pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     let id = name_of(v, "node")?
     let where = "node $id"
@@ -278,6 +354,14 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     if !b.is_null() {
         known(b, "$where body", "velocity gravity bounce")?
         body = .Some(Body { velocity: triple(b, "velocity", where, math.Vec3.ZERO)?, gravity: number(b, "gravity", where, 9.81)?, bounce: unit(b, "bounce", where)? ?? 0.4 })
+    }
+    let shape = read_shape(at(v, "shape"), where)?
+    let fracture: Option<Fracture> = .None
+    let f = at(v, "fracture")
+    if !f.is_null() {
+        if !(shape is .Box { .. }) { fail wrong(where, "fracture needs a box") }
+        known(f, "$where fracture", "tick seed speed")?
+        fracture = .Some(Fracture { tick: whole_of(f, "tick", where, 0)?, seed: whole_of(f, "seed", where, 0)?, speed: above(f, "speed", where, 3.0)? })
     }
     let parent = text_of(v, "parent", where)?
     if body.is_some() && parent != "" { fail wrong(where, "a body moves freely, so it cannot have a parent") }
@@ -289,7 +373,7 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     Node {
         id, parent
         position: triple(v, "position", where, math.Vec3.ZERO)?, rotation: triple(v, "rotation", where, math.Vec3.ZERO)?, scale: triple(v, "scale", where, math.Vec3.ONE)?
-        shape: read_shape(at(v, "shape"), where)?, paint: read_paint(at(v, "material"), where)?
+        shape, fracture, paint: read_paint(at(v, "material"), where)?
         motion: [read_motion(m, where)? for m in list_of(v, "motion", where)?]
         body, hidden: bool_of(v, "hidden", where, false)?, allow
     }
@@ -306,6 +390,7 @@ pub fn node_json(n: Node) -> std.json.Value {
     if paint.len() > 0 { o = (move o).put("material", paint) }
     if n.motion.len() > 0 { o = (move o).put("motion", list([motion_json(m) for m in n.motion])) }
     if n.body is .Some(b) { o = (move o).put("body", obj().put("velocity", exact3(b.velocity)).put("gravity", exact(b.gravity)).put("bounce", exact(b.bounce)).done()) }
+    if n.fracture is .Some(f) { o = (move o).put("fracture", obj().put("tick", count(f.tick)).put("seed", count(f.seed)).put("speed", exact(f.speed)).done()) }
     if n.hidden { o = (move o).put("hidden", flag(true)) }
     if n.allow.len() > 0 { o = (move o).put("allow", list([text(a) for a in n.allow])) }
     (move o).done()
@@ -377,12 +462,13 @@ pub fn read_floor(v: std.json.Value) -> Floor fails { Fault } {
 pub fn floor_json(f: Floor) -> std.json.Value { obj().put("show", flag(f.show)).put("height", exact(f.height)).put("color", hex(f.color)).put("roughness", exact(f.roughness)).done() }
 
 pub fn read_scene(v: std.json.Value) -> Scene fails { Fault } {
-    known(v, "scene", "blood3d name tick camera sun environment floor lights nodes")?
+    known(v, "scene", "blood3d name tick camera intro sun environment floor lights nodes")?
     if at(v, "blood3d").as_u64() != .Some(1) { fail wrong("scene", "expected \"blood3d\": 1 at the top. This does not look like a scene file") }
     let s = Scene {
-        name: text_of(v, "name", "scene")?, tick: whole_of(v, "tick", "scene", 0)?, camera: read_camera(at(v, "camera"))?, sun: read_sun(at(v, "sun"))?, air: read_air(at(v, "environment"))?, floor: read_floor(at(v, "floor"))?
+        name: text_of(v, "name", "scene")?, tick: whole_of(v, "tick", "scene", 0)?, sun: read_sun(at(v, "sun"))?, air: read_air(at(v, "environment"))?, floor: read_floor(at(v, "floor"))?
         lamps: [read_lamp(x)? for x in list_of(v, "lights", "scene")?], nodes: [read_node(x)? for x in list_of(v, "nodes", "scene")?]
     }
+    s.set_camera(read_camera(at(v, "camera"))?, at(v, "intro"))?
     sound(s)?
     s
 }
@@ -408,6 +494,9 @@ pub fn sound(s: Scene) fails { Fault } {
     }
 }
 pub fn scene_json(s: Scene) -> std.json.Value {
-    obj().put("blood3d", count(1)).put("name", text(s.name)).put("tick", count(s.tick)).put("camera", camera_json(s.camera)).put("sun", sun_json(s.sun))
+    let o = obj().put("blood3d", count(1)).put("name", text(s.name)).put("tick", count(s.tick))
+    if s.intro is .Some(p) { o = (move o).put("camera", camera_json(p.to)).put("intro", intro_json(p)) }
+    else { o = (move o).put("camera", camera_json(s.camera)) }
+    (move o).put("sun", sun_json(s.sun))
         .put("environment", air_json(s.air)).put("floor", floor_json(s.floor)).put("lights", list([lamp_json(l) for l in s.lamps])).put("nodes", list([node_json(n) for n in s.nodes])).done()
 }

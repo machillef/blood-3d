@@ -1,0 +1,103 @@
+/// Curves and fields sampled by time or position, independent of frame order.
+namespace b3d
+
+@derive(Copy, Eq) pub enum Ease { Linear, In, Out, Smooth, Hold }
+pub fn Ease.sample(curve: Ease, progress: f32) -> f32 {
+    let t = progress.max(0.0).min(1.0)
+    match curve {
+        .Linear => t
+        .In => t * t
+        .Out => t * (2.0 - t)
+        .Smooth => t * t * (3.0 - 2.0 * t)
+        .Hold => if t == 1.0 { 1.0 } else { 0.0 }
+    }
+}
+
+/// Independent samples in [0,1). The low 16 bits of each coordinate tile the field.
+@overflow(wrap)
+fn sample01(seed: u64, x: u64, z: u64) -> f32 {
+    let n = seed + ((x & 65535) | ((z & 65535) << 16)) * 0x9e3779b97f4a7c15 + 0x9e3779b97f4a7c15
+    n = (n ^ (n >> 30)) * 0xbf58476d1ce4e5b9
+    n = (n ^ (n >> 27)) * 0x94d049bb133111eb
+    ((n ^ (n >> 31)) >> 40).to_f32() / 16777216.0
+}
+
+/// Smooth value noise from -1 to 1. One unit is one grid cell.
+pub fn noise2(seed: u64, x: f32, z: f32) -> f32 {
+    let (a, b) = (x.floor(), z.floor())
+    let (i, j) = ((a % 65536.0 + 65536.0).to_u64(), (b % 65536.0 + 65536.0).to_u64())
+    let (u, v) = (Ease.Smooth.sample(x - a), Ease.Smooth.sample(z - b))
+    let lo = sample01(seed, i, j) * (1.0 - u) + sample01(seed, i + 1, j) * u
+    let hi = sample01(seed, i, j + 1) * (1.0 - u) + sample01(seed, i + 1, j + 1) * u
+    (lo + (hi - lo) * v) * 2.0 - 1.0
+}
+
+/// Euler angles in degrees that aim a node's +Z axis, with optional roll around it.
+pub fn aim_z(d: math.Vec3, roll: f32) -> math.Vec3 {
+    math.Vec3.new(-std.f32.atan2(d.y, math.Vec2.new(d.x, d.z).length()) * 180.0 / PI, std.f32.atan2(d.x, d.z) * 180.0 / PI, roll)
+}
+
+/// A Catmull-Rom spline flattened once into short chords with cumulative distances.
+/// The same samples drive a road mesh, a camera or a character travelling in metres.
+pub struct Route {
+    points: Vec<math.Vec3> = []
+    metres: Vec<f32> = []
+    pub length: f32 = 0.0
+}
+
+fn Route.append(mut r: Route, point: math.Vec3) {
+    if r.points.len() > 0 {
+        let next = r.length + point.distance(r.points[r.points.len() - 1])
+        if next <= r.length { return }
+        r.length = next
+    }
+    r.points.push(point)
+    r.metres.push(r.length)
+}
+
+/// Steps per span, 1 for straight segments. Centripetal knots keep unevenly
+/// spaced controls from making loops within a span. Coincident controls merge.
+pub fn Route.through(points: [math.Vec3], steps: u64) -> Route {
+    let r = Route {}
+    let p: Vec<math.Vec3> = []
+    for a in points { if p.len() == 0 || a.distance(p[p.len() - 1]) > 1.0e-6 { p.push(a) } }
+    if p.len() == 0 { return r }
+    r.append(p[0])
+    for i in 1..p.len() {
+        let (b, c) = (p[i - 1], p[i])
+        let a = if i > 1 { p[i - 2] } else { b.add(b.sub(c)) }
+        let d = if i + 1 < p.len() { p[i + 1] } else { c.add(c.sub(b)) }
+        let (x, y, z) = (a.distance(b).sqrt(), b.distance(c).sqrt(), c.distance(d).sqrt())
+        let start = b.sub(a).scale(y / x).sub(c.sub(a).scale(y / (x + y))).add(c.sub(b))
+        let end = d.sub(c).scale(y / z).sub(d.sub(b).scale(y / (y + z))).add(c.sub(b))
+        for k in 1..steps {
+            let t = k.to_f32() / steps.to_f32()
+            let u = 1.0 - t
+            r.append(b.lerp(c, Ease.Smooth.sample(t)).add(start.scale(t * u * u)).sub(end.scale(t * t * u)))
+        }
+        r.append(c)
+    }
+    r
+}
+
+/// Position and forward unit vector, clamped to the ends. A point has no heading.
+pub fn Route.sample(r: Route, metres: f32) -> (math.Vec3, math.Vec3) {
+    if r.points.len() < 2 { return (if r.points.len() == 0 { math.Vec3.ZERO } else { r.points[0] }, math.Vec3.ZERO) }
+    let (lo, hi) = (0u64, r.points.len() - 1)
+    while hi > lo + 1 {
+        let mid = (lo + hi) / 2
+        if r.metres[mid] <= metres { lo = mid } else { hi = mid }
+    }
+    let t = ((metres - r.metres[lo]) / (r.metres[hi] - r.metres[lo])).max(0.0).min(1.0)
+    (r.points[lo].lerp(r.points[hi], t), r.points[hi].sub(r.points[lo]).normalize_or_zero())
+}
+
+/// A snapshot in world coordinates, also for a hidden guide beneath a detailed model.
+pub fn Stage.route(s: Stage, id: str) -> Route fails { Fault } {
+    let i = s.node(id)?
+    let .Road { points, steps, .. } = s.scene.nodes[i].shape else { fail bad("Node $id needs a road shape") }
+    let world = pose(s.scene, s.set.lib, s.cast).worlds[i]
+    let r = Route {}
+    for p in Route.through(points, steps).points { r.append(world.transform_point3(p)) }
+    r
+}

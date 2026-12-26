@@ -78,3 +78,18 @@ pub fn Walker.walk(mut w: Walker, walls: [Solid], floor: Floor, step: math.Vec3)
     }
     if w.stands { w.fall = 0.0 }
 }
+
+/// Two rigid links from a pivot towards a goal. The pole gives the preferred
+/// bend direction. Return the joint and the closest reachable tip, in world space.
+pub fn two_link(pivot: math.Vec3, goal: math.Vec3, pole: math.Vec3, upper: f32, lower: f32) -> (math.Vec3, math.Vec3) {
+    let (a, b) = (upper.max(0.0), lower.max(0.0))
+    let delta = goal.sub(pivot)
+    let dir = delta.try_normalize() ?? math.Vec3.Z
+    let reach = delta.length().max((a - b).abs()).min(a + b)
+    let fallback = if dir.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }
+    let side = dir.cross(pole).try_normalize() ?? dir.cross(fallback).normalize_or_zero()
+    let bend = side.cross(dir)
+    let along = if reach == 0.0 { 0.0 } else { ((a - b) * (a + b) / reach + reach) * 0.5 }
+    let height = (a * a - along * along).max(0.0).sqrt()
+    (pivot.add(dir.scale(along)).add(bend.scale(height)), pivot.add(dir.scale(reach)))
+}
