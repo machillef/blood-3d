@@ -564,8 +564,11 @@ single instance at the current tick with its clip blend, offsets and
 parents. Visibility does not affect the result. Cache the transforms at
 startup for fixed scenery, including chapters that are currently hidden.
 
-Emit from the game's fixed tick. A sustained effect needs one call each
-tick at its current position. Give different fires different offsets in
+By default the stage advances effects once before each game tick.
+A game with pauses or multiple steps per tick can set `s.auto_fx = false`
+at startup. Call `s.fx.step(s.scene.floor.height)` once per active step
+and skip both updates and emission while paused. A sustained effect
+needs one call each step at its current position. Give different fires different offsets in
 seconds so their flames vary independently.
 
 ```blood

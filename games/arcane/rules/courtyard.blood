@@ -162,6 +162,7 @@ pub impl b3d.Game for Courtyard {
             }
         }
         b3d.sound(s.scene)?
+        s.auto_fx = false
         let g = Courtyard { book: Journal.read(s.progress), fixtures }
         for name in LOOKS { g.copies.push([s.node(name)?]); g.used.push(0) }
         g.fields.push(Field.read(s, "arena", ["road"], "")?)
@@ -175,12 +176,27 @@ pub impl b3d.Game for Courtyard {
     }
 
     fn tick(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
-        g.clock += DT
-        g.arrival = (g.arrival - DT * 1.25).max(0.0)
-        if g.phase != .Pause { let _ = g.roll() }
+        if g.phase != .Pause {
+            g.clock += DT
+            g.arrival = (g.arrival - DT * 1.25).max(0.0)
+            let _ = g.roll()
+        }
         g.controls(mut s, i)
-        if g.phase == .Play { for _ in 0..(if g.fast { 2u64 } else { 1u64 }) { if g.phase == .Play { g.step(mut s) } } }
-        else if g.phase != .Pause { g.fade() }
+        if g.phase == .Pause {
+            // Resize and accept controls without ageing marks or emitting
+            // another copy of the torches, projectiles and shield.
+            g.look(mut s, i.aspect)
+            g.words(mut s)
+            return
+        }
+        s.fx.step(s.scene.floor.height)
+        if g.phase == .Play {
+            g.step(mut s)
+            if g.fast && g.phase == .Play {
+                s.fx.step(s.scene.floor.height)
+                g.step(mut s)
+            }
+        } else { g.fade() }
         if g.chapter == 0 { g.fields[g.chapter].embers(mut s) } else if g.chapter == 2 { g.fields[g.chapter].furnace(mut s) }
         g.look(mut s, i.aspect)
         g.show(mut s)

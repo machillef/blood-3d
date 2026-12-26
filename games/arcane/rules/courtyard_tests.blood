@@ -82,6 +82,39 @@ test "a range preview spends nothing and the pause screen cannot advance combat"
     }
 }
 
+test "a fast meteor draws one plume at its final position" {
+    provide { std.sys.SystemFs } {
+        for twice in [false,true] {
+            let s = b3d.Stage.open(SCENE)?
+            let g = Courtyard.start(mut s)?
+            press(mut s,mut g,'n')
+            g.fast = twice
+            g.meteors.push(Star { at: math.Vec3.ZERO, t: 0.68 })
+            s.tick<Courtyard>(mut g,b3d.Input {})
+            let rows = s.fx.rows(s.scene)
+            let jets = [k for k in 0..s.fx.count() if rows[k*12+11] >= 11.0]
+            assert jets.len() == 1
+            assert rows[jets[0]*12+1] == star_at(g.meteors[0]).y
+        }
+    }
+}
+
+test "a paused blast keeps its effects until combat resumes" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s,mut g,'n')
+        g.meteors.push(Star { at: math.Vec3.ZERO, t: 0.99 })
+        s.tick<Courtyard>(mut g,b3d.Input {})
+        press(mut s,mut g,'p')
+        let blast = s.fx.rows(s.scene)
+        for _ in 0..240u64 { s.tick<Courtyard>(mut g,b3d.Input {}) }
+        assert g.phase == .Pause && s.fx.rows(s.scene) == blast
+        press(mut s,mut g,'p')
+        assert g.phase == .Play && s.fx.rows(s.scene) != blast
+    }
+}
+
 test "repelling the last wave and killing the king are distinct outcomes" {
     provide { std.sys.SystemFs } {
         let s = b3d.Stage.open(SCENE)?
