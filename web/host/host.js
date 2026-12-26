@@ -7,6 +7,7 @@ if (!gl) {
   document.getElementById("loading-status").textContent = "This browser cannot draw the game: WebGL2 is off or missing. Turn on hardware acceleration, or try another browser.";
   throw new Error("WebGL2 is required");
 }
+const maxSide = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
 const hasFloatColor = !!gl.getExtension("EXT_color_buffer_float");
 const views = ["lit", "depth", "normal", "ao", "shadow", "roughness", "indirect", "bloom", "albedo"];
 let view = 0;
@@ -123,8 +124,8 @@ function makeFbo(kind, w, h) {
     gl.readBuffer(gl.NONE);
   } else {
     const format = !hasFloatColor || kind === 13 ? gl.RGBA8 :
-      kind === 7 || kind === 8 ? gl.RG16F : gl.R11F_G11F_B10F;
-    tex = attachment(gl.COLOR_ATTACHMENT0, format, gl.LINEAR, w, h);
+      kind === 15 ? gl.R32F : kind === 7 || kind === 8 ? gl.RG16F : gl.R11F_G11F_B10F;
+    tex = attachment(gl.COLOR_ATTACHMENT0, format, format === gl.R32F ? gl.NEAREST : gl.LINEAR, w, h);
     if (kind === 2) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);
   }
   gl.bindTexture(gl.TEXTURE_2D, null);
@@ -277,6 +278,11 @@ const calls = {
     const count = Math.max(1, (jn / 12) | 0);
     gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex());
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, count, 0, gl.RGBA, gl.FLOAT, f32v(jp, count * 12));
+  },
+  gl_max_side: () => maxSide,
+  gl_canvas(w, h) {
+    if (canvas.width !== w) canvas.width = w;
+    if (canvas.height !== h) canvas.height = h;
   },
   gl_quality: () => quality.selectedIndex,
   gl_view: () => view,
@@ -508,9 +514,7 @@ async function boot() {
 
   const resize = () => {
     const dpr = Math.min(devicePixelRatio || 1, 1.5);
-    canvas.width = Math.max(1, Math.floor(innerWidth * dpr));
-    canvas.height = Math.max(1, Math.floor(innerHeight * dpr));
-    wasm.b3d_web_resize(handle, canvas.width, canvas.height);
+    wasm.b3d_web_resize(handle, Math.max(1, Math.floor(innerWidth * dpr)), Math.max(1, Math.floor(innerHeight * dpr)));
   };
   resize();
   addEventListener("resize", resize);

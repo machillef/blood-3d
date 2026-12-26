@@ -62,7 +62,7 @@ try {
     b.advance(0, true);
     const debug = gl.getExtension("WEBGL_debug_renderer_info");
     return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER),
-      width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
+      viewport: [innerWidth,innerHeight], width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
       hdr: !!gl.getExtension("EXT_color_buffer_float"), timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
   }, { keys, quality: values.quality });
   const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, frames: [] };

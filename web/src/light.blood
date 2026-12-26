@@ -16,7 +16,7 @@ uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digi
 
 uniform sampler2D u_contact;
 uniform vec4 u_surface; // contact strength, probe mix, quality, diagnostic
-uniform vec4 u_frame;   // reciprocal dimensions, shadow resolution, sun size
+uniform vec4 u_frame;   // reserved xy, shadow resolution, sun size
 #include_lens
 #include_probe
 
@@ -32,7 +32,7 @@ float sun_vis(vec3 at, vec3 flat_n) {
     float slope = min(sine / side, 3.0);
     float size = u_frame.z;
     float step_m = u_sun_dir.w * (2048.0 / size);
-    bool wide = u_surface.z >= 2.0 && u_frame.w > 0.5;
+    bool wide = u_surface.z >= 3.0 && u_frame.w > 0.5;
     float bias = wide ? 1.35 : 1.0;
     vec3 lifted = at + flat_n * step_m * (0.32 + 1.18*sine) * bias;
     vec3 sc = (u_sun_vp * vec4(lifted,1.0)).xyz;
@@ -90,8 +90,11 @@ vec3 indirect(vec3 n, vec3 v, float rough, vec3 diffuse, vec3 f0, float ao) {
         float level = rough * 5.0;
         vec3 w = mix(layer(uv, floor(level)), layer(uv, min(floor(level)+1.0,5.0)), fract(level));
         vec2 brdf = layer(vec2(nv,rough), 7.0).rg;
+        vec3 gain = 1.0 + f0 * (1.0 / max(0.28,brdf.x+brdf.y) - 1.0);
         env = sky_light(layer(sky_uv(n),6.0)) * diffuse * ao;
-        env += sky_light(w) * (f0 * brdf.x + brdf.y) * spec_ao;
+        float sun = max(dot(r, u_sun_dir.xyz),0.0);
+        vec3 halo = 0.075 * u_sun_color.rgb * pow(sun, mix(18.0,3.0,rough));
+        env += (sky_light(w) + halo) * (f0 * brdf.x + brdf.y) * spec_ao * gain;
         if (u_surface.y == 1.0) return env;
     }
     vec3 top = mix(u_horizon.rgb, u_zenith.rgb, 0.4);
@@ -102,12 +105,29 @@ vec3 indirect(vec3 n, vec3 v, float rough, vec3 diffuse, vec3 f0, float ao) {
     return mix(fill, env, u_surface.y);
 }
 
+// Bilinear interpolation would blend foreground and background depth.
+// Test each of the four candidates against this fragment before weighting it.
+float contact_at(float z) {
+    vec2 p = gl_FragCoord.xy * 0.5 - 0.5;
+    ivec2 base = ivec2(floor(p)), edge = textureSize(u_contact,0) - 1;
+    vec2 f = fract(p);
+    vec2 sum = vec2(0.0);
+    float scale = 1.0 / max(1e-5, radius(z)*0.16);
+    for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) {
+        ivec2 cell = clamp(base+ivec2(x,y), ivec2(0), edge);
+        vec2 c = texelFetch(u_contact,cell,0).rg;
+        vec2 w = 1.0 - abs(f-vec2(x,y));
+        float diff = (c.y-z)*scale;
+        float weight = w.x*w.y / (1.0+diff*diff);
+        sum += vec2(1.0-c.x,1.0)*weight;
+    }
+    return sum.x / max(0.08,sum.y);
+}
+
 vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, float rough, float ao, vec3 emission, bool solid) {
     float depth = eye_depth(gl_FragCoord.z);
     if (solid && u_surface.x > 0.0) {
-        vec2 sample_ao = textureLod(u_contact, gl_FragCoord.xy * u_frame.xy, 0.0).rg;
-        float dz = abs(depth - sample_ao.y) / max(radius(depth), 1e-5);
-        float blocked = (1.0 - sample_ao.x) * (1.0 - smoothstep(0.09, 0.62, dz));
+        float blocked = contact_at(depth);
         // A baked crevice and a screen-space crevice may be the same occluder.
         ao = min(ao, max(0.08, 1.0 - blocked * u_surface.x));
     }

@@ -358,12 +358,21 @@ uniform sampler2D u_tex;
 uniform vec4 u_params; // exposure (0 after extraction), threshold, step in source pixels, weight
 out vec4 out_col;
 
+// Reduce the leverage of an isolated hot texel before the first reduction.
+vec4 weighted(vec3 c) {
+    float w = 1.0 / (1.0 + 0.22 * u_params.x * max(c.r,max(c.g,c.b)));
+    return vec4(c*w,w);
+}
 void main() {
     vec2 t = u_params.z / vec2(textureSize(u_tex, 0));
-    vec3 a = texture(u_tex, v_uv + t).rgb + texture(u_tex, v_uv - t).rgb;
-    vec3 b = texture(u_tex, v_uv + vec2(t.x,-t.y)).rgb + texture(u_tex, v_uv - vec2(t.x,-t.y)).rgb;
-    vec3 c = (a + b) * 0.25;
+    vec3 a = texture(u_tex, v_uv + t).rgb;
+    vec3 b = texture(u_tex, v_uv - t).rgb;
+    vec3 d = texture(u_tex, v_uv + vec2(t.x,-t.y)).rgb;
+    vec3 e = texture(u_tex, v_uv - vec2(t.x,-t.y)).rgb;
+    vec3 c = (a+b+d+e) * 0.25;
     if (u_params.x > 0.0) {
+        vec4 taps = weighted(a)+weighted(b)+weighted(d)+weighted(e)+4.0*weighted(texture(u_tex,v_uv).rgb);
+        c = taps.rgb / taps.a;
         c *= u_params.x;
         float peak = max(c.r, max(c.g, c.b));
         float over = max(peak - u_params.y, 0.0);
@@ -424,7 +433,7 @@ void main() {
         return;
     }
     if (u_params.w == 7.0) light = vec3(0.0);
-    if (u_params.y > 0.0) light += texture(u_bloom, v_uv).rgb * u_params.y * 0.16;
+    if (u_params.y > 0.0) light += texture(u_bloom, v_uv).rgb * u_params.y * 0.40;
     light *= 1.0 + vec3(0.22, 0.015, -0.26) * u_grade.z;
     vec3 c = clamp(u_params.z > 0.5 ? develop_agx(light) : develop_neutral(light), 0.0, 1.0);
     c += 3.0 * (u_grade.x - 1.0) * c * (1.0 - c) * (c - 0.25);

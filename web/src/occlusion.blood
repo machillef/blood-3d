@@ -19,6 +19,27 @@ float radius(float distance) {
 }
 "#
 
+/// Average the four positions on a continuous surface. At a depth split,
+/// select a real surface instead of inventing an occluder halfway between.
+pub const HALF_DEPTH_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_depth;
+out float distance_out;
+#include_lens
+
+void main() {
+    ivec2 size = textureSize(u_depth,0);
+    ivec2 p = 2 * ivec2(gl_FragCoord.xy);
+    float a = eye_depth(texelFetch(u_depth,p,0).r);
+    float b = eye_depth(texelFetch(u_depth,min(size-1,p+ivec2(1,0)),0).r);
+    float c = eye_depth(texelFetch(u_depth,min(size-1,p+ivec2(0,1)),0).r);
+    float d = eye_depth(texelFetch(u_depth,min(size-1,p+ivec2(1,1)),0).r);
+    float lo = min(min(a,b),min(c,d)), hi = max(max(a,b),max(c,d));
+    distance_out = hi - lo < radius(lo) * 0.28 ? (a + b + c + d) * 0.25 : lo;
+}
+"#
+
 pub const CONTACT_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
@@ -30,7 +51,7 @@ out vec2 shade;
 
 vec3 position_at(ivec2 at, ivec2 size) {
     at = clamp(at, ivec2(0), size - 1);
-    float distance = eye_depth(texelFetch(u_depth, at, 0).r);
+    float distance = texelFetch(u_depth, at, 0).r;
     vec2 uv = (vec2(at) + 0.5) / vec2(size);
     vec2 xy = (2.0 * uv - 1.0) * u_lens.xy;
     return vec3(xy * (u_lens.z < 0.0 ? 1.0 : distance), -distance);
@@ -55,14 +76,14 @@ void main() {
     n *= inversesqrt(max(dot(n,n), 1e-20));
 
     float rad = radius(-p.z);
-    float pixels = rad * float(size.y) / (2.0 * u_lens.y * (u_lens.z < 0.0 ? 1.0 : -p.z));
+    float pixels = min(32.0, rad * float(size.y) / (2.0 * u_lens.y * (u_lens.z < 0.0 ? 1.0 : -p.z)));
     float turn = 6.2831853 * fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056,0.00583715))));
     vec2 dir = vec2(cos(turn), sin(turn));
     float blocked = 0.0;
     for (int i = 0; i < 16; ++i) {
         if (i == u_samples) break;
         float t = (float(i) + 0.5) / float(u_samples);
-        ivec2 offset = ivec2(round(dir * (1.5 + pixels * t * t)));
+        ivec2 offset = ivec2(round(dir * (1.0 + pixels * t * t)));
         vec3 delta = position_at(at + offset, size) - p;
         float len2 = max(dot(delta,delta), 1e-10);
         float cosine = max(0.0, dot(n,delta) * inversesqrt(len2) - 0.075);
