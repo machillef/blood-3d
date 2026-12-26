@@ -74,12 +74,14 @@ def png(w, h, pixel):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, **material):
+def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, atlas=False, **material):
     """A GLB with one upright board of 2 x 2 metres that faces +z, with one picture over all of it.
 
     `more` adds that many times 96,000 triangles without any size."""
     corners = [(-1, 0), (1, 0), (1, 2), (-1, 2)]
     parts = [struct.pack("<12f", *[v for x, y in corners for v in (x, y, 0)]), struct.pack("<12f", *[*normal] * 4), struct.pack("<8f", 0, 1, 1, 1, 1, 0, 0, 0), struct.pack("<6I", 0, 1, 2, 0, 2, 3), *images, struct.pack("<16f", *(tangent or (1, 0, 0, 1)) * 4), bytes(16), struct.pack("<16f", *(1, 0, 0, 0) * 4), bytes(288000)]
+    if atlas:
+        parts.append(struct.pack("<8f", 1, 1, 0, 1, 0, 0, 1, 0))
     views, blob = [], b""
     for p in parts:
         views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(p)})
@@ -95,6 +97,9 @@ def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=Fa
         "meshes": [{"primitives": [{"material": 0, "indices": 3, "attributes": parts}, *[dots] * more]}],
         **({"skins": [{"joints": [1]}]} if skin else {}),
     }
+    if atlas:
+        parts["TEXCOORD_1"] = len(doc["accessors"])
+        doc["accessors"].append(form(len(views) - 1, "VEC2", 4))
     text = json.dumps(doc).encode()
     text += b" " * (-len(text) % 4)
     Path(path).write_bytes(struct.pack("<5I", 0x46546C67, 2, 28 + len(text) + len(blob), len(text), 0x4E4F534A) + text + struct.pack("<2I", len(blob), 0x004E4942) + blob)
@@ -157,6 +162,25 @@ class Pictures(Program):
         self.assertGreater(max(pixels(self.draw())[90][80]), 60)
         cli("update", self.scene, "--id", "ball", "--material", '{"opacity":0.3,"glow":null}')
         self.assertLess(pixels(self.draw())[48][80][1], 150)
+
+    def test_moving_albedo_with_static_baked_light(self):
+        dark = (0, 0, 0)
+        red = png(8, 8, lambda x, y: dark if x < 4 else (255, 0, 0))
+        blue = png(8, 8, lambda x, y: dark if x < 4 else (0, 0, 255))
+        board(self.dir / "b.glb", [red, blue], atlas=True,
+              pbrMetallicRoughness={"baseColorTexture": {"index": 0}, "metallicFactor": 0},
+              emissiveFactor=[1, 1, 1], emissiveTexture={"index": 1, "texCoord": 1})
+        self.start({"do": "add", "id": "board", "shape": {"kind": "model", "file": "b.glb"}, "material": {"scroll": [1, 0]}},
+                   {"do": "camera", "eye": [0, 1, 6], "target": [0, 1, 0], "fov": 20},
+                   {"do": "environment", "bloom": 0, "floor": {"show": False}})
+        a = pixels(self.draw())
+        cli("step", self.scene, "--ticks", 30)
+        b = pixels(self.draw())
+        # UV1 is reversed. Only red crosses the board at the half-second mark.
+        for pic in [a, b]:
+            self.assertGreater(pic[48][60][2], pic[48][100][2] + 80)
+        self.assertGreater(a[48][100][0], a[48][60][0] + 80)
+        self.assertGreater(b[48][60][0], b[48][100][0] + 80)
 
     def test_each_texture_map_changes_what_it_should(self):
         """The left half of every map is neutral, so the left half of the board must look as if there was none."""

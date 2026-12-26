@@ -225,13 +225,15 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
         out.relief = real(t, "scale", what, 1.0)?
     }
     if v.get("emissiveTexture") is .Some(t) {
-        out.glow_map = read_image(root, bin, t, "$what: its glow texture", false, mut m, mut places)?
+        out.glow_uv1 = natural(t, "texCoord", what, .Some(0))? == 1
+        out.glow_map = read_image(root, bin, t, "$what: its glow texture", out.glow_uv1, mut m, mut places)?
         // The factor alone would light up all of it.
-        if out.glow_map.is_none() { out.glow = math.Vec3.ZERO }
+        if out.glow_map.is_none() { out.glow = math.Vec3.ZERO; out.glow_uv1 = false }
     }
     if v.get("occlusionTexture") is .Some(t) {
         out.shade_uv1 = natural(t, "texCoord", what, .Some(0))? == 1
         out.shade_map = read_image(root, bin, t, "$what: its occlusion texture", out.shade_uv1, mut m, mut places)?
+        if out.shade_map.is_none() { out.shade_uv1 = false }
         out.shade = real(t, "strength", what, 1.0)?.max(0.0).min(1.0)
     }
     if v.get("extras") is .Some(extras) && extras.is_object() {
@@ -320,16 +322,24 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut looks: Vec<Mate
         if mode == 4 && raw.len() % 3 != 0 { fail broken("$what: ${raw.len()} indices do not make whole triangles") }
         let part = Part { verts: [], index: [], material: index_in(p, "material", what, size_of(root, "materials"))? ?? size_of(root, "materials"), skinned: joints.len() > 0 }
         let shade_uv: Vec<f32> = []
-        if looks[part.material].shade_uv1 && looks[part.material].shade_map.is_some() {
+        if looks[part.material].shade_uv1 || looks[part.material].glow_uv1 {
             if index_in(a, "TEXCOORD_1", what, many)? is .Some(id) {
                 if count_of(root, id)? != n { fail broken("$what: its attributes have different lengths") }
-                shade_uv = floats(root, bin, id, [2], "occlusion UVs")?
+                shade_uv = floats(root, bin, id, [2], "second UVs")?
             } else {
                 // A malformed primitive should not change another one sharing its material.
-                note(mut warnings, "$what: its occlusion texture uses a second UV map but TEXCOORD_1 is missing, so it is not drawn")
                 let fallback = looks[part.material].clone()
-                fallback.shade_map = .None
-                fallback.shade_uv1 = false
+                if fallback.shade_uv1 {
+                    note(mut warnings, "$what: its occlusion texture uses a second UV map but TEXCOORD_1 is missing, so it is not drawn")
+                    fallback.shade_map = .None
+                    fallback.shade_uv1 = false
+                }
+                if fallback.glow_uv1 {
+                    note(mut warnings, "$what: its glow texture uses a second UV map but TEXCOORD_1 is missing, so it is not drawn")
+                    fallback.glow_map = .None
+                    fallback.glow_uv1 = false
+                    fallback.glow = math.Vec3.ZERO
+                }
                 part.material = looks.len()
                 looks.push(fallback)
             }

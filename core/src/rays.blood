@@ -92,8 +92,9 @@ priv fn grown(all: [math.Aabb], most: u64) -> (Vec<u32>, Vec<u32>) {
 priv fn bin_of(p: math.Vec3, axis: u64, low: f32, long: f32) -> u64 { std.num.min(((along(p, axis) - low) / long * 12.0).max(0.0).to_u64(), 11) }
 
 /// The tree of one part, and behind it five rows for each triangle: three corners with a packed normal each, three uvs, a colour.
+/// Emission from a second UV set takes two extra rows, only on the parts that use it.
 /// A skinned part is written where its joints put it, with the triangles of a mirrored one turned round, since no matrix does that later.
-priv fn woven(mut out: Vec<u32>, p: Part, skin: Option<Draw>, joints: [math.Transform]) {
+priv fn woven(mut out: Vec<u32>, p: Part, atlas: bool, skin: Option<Draw>, joints: [math.Transform]) {
     let at = [if skin is .Some(d) { spot(d, p, joints, i) } else { p.point(i) } for i in 0..p.count()]
     let up = [pack_tangent(if skin is .Some(d) { facing(d, p, joints, i) } else { p.normal(i).normalize_or_zero() }, 0.0) for i in 0..p.count()]
     let turned = if skin is .Some(d) { d.world.matrix3().determinant() < 0.0 } else { false }
@@ -106,7 +107,8 @@ priv fn woven(mut out: Vec<u32>, p: Part, skin: Option<Draw>, joints: [math.Tran
     let (nodes, order) = grown(boxes, 4)
     // Leaves point at the rows of their triangles.
     let rows = (nodes.len() / 4).to_u32()
-    for n in 0..nodes.len() / 8 { if nodes[n * 8 + 7] > 0 { nodes[n * 8 + 3] = rows + nodes[n * 8 + 3] * 5 } }
+    let stride: u32 = if atlas { 7 } else { 5 }
+    for n in 0..nodes.len() / 8 { if nodes[n * 8 + 7] > 0 { nodes[n * 8 + 3] = rows + nodes[n * 8 + 3] * stride } }
     std.Vec.append_copy(mut out, nodes)
     for t in order {
         let sums: [u32; 4] = [0; 4]
@@ -115,9 +117,14 @@ priv fn woven(mut out: Vec<u32>, p: Part, skin: Option<Draw>, joints: [math.Tran
             row4(mut out, at[v], up[v])
             for h in 0u32..4 { sums[h.to_u64()] += (p.verts[v * STRIDE + 8] >> (h * 8)) & 255 }
         }
-        for c in corners { for h in 6u64..8 { let x = p.verts[p.index[t.to_u64() * 3 + c].to_u64() * STRIDE + h]; out.push(x) } }
-        out.push(sums[0] / 3 | ((sums[1] / 3) << 8) | ((sums[2] / 3) << 16) | ((sums[3] / 3) << 24))
-        out.push(0)
+        for uv in 0..(if atlas { 2u64 } else { 1u64 }) {
+            for c in corners {
+                let from = p.index[t.to_u64() * 3 + c].to_u64() * STRIDE + 6 + uv * 6
+                out.push(p.verts[from]); out.push(p.verts[from + 1])
+            }
+            out.push(sums[0] / 3 | ((sums[1] / 3) << 8) | ((sums[2] / 3) << 16) | ((sums[3] / 3) << 24))
+            out.push(0)
+        }
     }
 }
 
@@ -161,7 +168,7 @@ pub fn Sent.weave(mut u: Sent, lib: Library) needs { Gpu } fails { Fault } {
             let stands = for b in lib.models[i].bones { if b.mesh == .Some(k) && b.skin.is_none() { break true } } else { false }
             for p in lib.models[i].meshes[k].parts {
                 u.roots.push((words.len() / 4).to_u32())
-                if stands && words.len() <= ROOM { woven(mut words, p, .None, []) }
+                if stands && words.len() <= ROOM { woven(mut words, p, lib.models[i].materials[p.material].glow_uv1, .None, []) }
             }
         }
         for k in 0..lib.models[i].images.len() {
@@ -188,7 +195,7 @@ priv fn canopy(lib: Library, posed: Posed, all: [math.Aabb], u: Sent, mut roots:
     for n in 0..out.len() / 8 { if out[n * 8 + 7] > 0 { out[n * 8 + 3] = shown[order[out[n * 8 + 3].to_u64()].to_u64()].to_u32() } }
     for d in posed.draws {
         let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
-        if d.joints.is_some() { roots.push(-1.0 - (out.len() / 4).to_f32()); woven(mut out, p, .Some(d), posed.joints); if out.len() > ROOM { return [] }; continue }
+        if d.joints.is_some() { roots.push(-1.0 - (out.len() / 4).to_f32()); woven(mut out, p, lib.models[d.model].materials[p.material].glow_uv1, .Some(d), posed.joints); if out.len() > ROOM { return [] }; continue }
         roots.push(u.roots[place_of(lib, d, u)].to_f32())
     }
     out

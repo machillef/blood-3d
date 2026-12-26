@@ -38,7 +38,7 @@ struct Globals {
 @group(1) @binding(4) var glow_map: texture_2d<f32>;
 @group(1) @binding(5) var shade_map: texture_2d<f32>;
 // Of `parts` for each draw: its place, colour, glow and roughness, (metallic, cutoff, skin, kind),
-// (relief, occlusion, swatches of colour and glow), the way back into the part, then the UV shift, whether it applies to occlusion, and the tree.
+// (relief, occlusion, swatches of colour and glow), the way back into the part, then the UV shift, atlas flags and tree.
 const ROWS = 11u;
 
 struct Vertex {
@@ -78,7 +78,7 @@ fn place(v: Vertex, part: u32) -> Point {
   out.tangent = vec4f(dot(m.x.xyz, v.tangent.xyz), dot(m.y.xyz, v.tangent.xyz), dot(m.z.xyz, v.tangent.xyz), v.tangent.w * flip);
   let offset = parts[o + 10u];
   out.uv = v.uv + offset.xy;
-  out.shade_uv = v.shade_uv + offset.xy * offset.z;
+  out.shade_uv = v.shade_uv;
   out.color = vec4f(v.color.rgb * v.color.rgb, v.color.a * v.color.a);
   out.part = part;
   return out;
@@ -159,7 +159,11 @@ fn share(alpha: f32, part: u32, clip: vec4f) -> f32 {
 @fragment fn shadow_fs(p: Point) {
   if (dropped(base(p).a, p.part, p.clip, g.eye.w * .41421356)) { discard; }
 }
-fn glow_of(p: Point) -> vec3f { return parts[p.part * ROWS + 4u].rgb * textureSample(glow_map, smooth_repeat, p.uv).rgb; }
+fn glow_of(p: Point) -> vec3f {
+  let o = p.part * ROWS;
+  let uv = select(p.uv, p.shade_uv, parts[o + 10u].z >= 2.);
+  return parts[o + 4u].rgb * textureSample(glow_map, smooth_repeat, uv).rgb;
+}
 // What glows lets the light of lamps through, or a bulb would keep its own light inside.
 @fragment fn lamp_fs(p: Point) {
   let glow = glow_of(p);
@@ -290,11 +294,14 @@ fn enters(node: u32, o: vec3f, inv: vec3f, best: f32) -> f32 {
 struct Hit { far: f32, row: u32, part: u32, side: vec2f }
 // Colour and opacity of a hit, or its glow.
 fn hit_paint(h: Hit, glow: bool) -> vec4f {
-  let a = bitcast<vec4f>(fetch(h.row + 3u));
-  let b = fetch(h.row + 4u);
+  let offset = parts[h.part * ROWS + 10u];
+  let atlas = glow && offset.z >= 2.;
+  let row = h.row + select(3u, 5u, atlas);
+  let a = bitcast<vec4f>(fetch(row));
+  let b = fetch(row + 1u);
   let uv = a.xy * (1. - h.side.x - h.side.y) + a.zw * h.side.x + bitcast<vec2f>(b.xy) * h.side.y;
   let extra = parts[h.part * ROWS + 6u];
-  let pixel = textureSampleLevel(swatches, smooth_repeat, uv + parts[h.part * ROWS + 10u].xy, u32(select(extra.z, extra.w, glow)), 0.);
+  let pixel = textureSampleLevel(swatches, smooth_repeat, uv + select(offset.xy, vec2f(0), atlas), u32(select(extra.z, extra.w, glow)), 0.);
   if (glow) { return pixel * vec4f(parts[h.part * ROWS + 4u].rgb, 0.); }
   let own = unpack4x8unorm(b.z);
   return parts[h.part * ROWS + 3u] * own * own * pixel;
@@ -339,7 +346,7 @@ fn meet(start: vec3f, dir: vec3f, far: f32, clip: vec4f) -> Hit {
       let kind = abs(parts[part * ROWS + 5u].w);
       let holes = kind > 2.5 || parts[part * ROWS + 5u].y > 0.;
       for (var i = 0u; i < many; i++) {
-        let row = tree + first + i * 5u;
+        let row = tree + first + i * select(5u, 7u, parts[part * ROWS + 10u].z >= 2.);
         let a = bitcast<vec3f>(fetch(row).xyz);
         let e = bitcast<vec3f>(fetch(row + 1u).xyz) - a;
         let f = bitcast<vec3f>(fetch(row + 2u).xyz) - a;
@@ -419,7 +426,7 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   let c = base(p);
   let bump = textureSample(normal_map, smooth_repeat, p.uv).xyz * (255. / 127.) - 128. / 127.;
   let grit = textureSample(rough_map, smooth_repeat, p.uv);
-  let crease = textureSample(shade_map, smooth_repeat, p.shade_uv).r;
+  let crease = textureSample(shade_map, smooth_repeat, select(p.uv, p.shade_uv, parts[o + 10u].z % 2. > 0.)).r;
   let shining = glow_of(p);
   if (dropped(c.a, p.part, p.clip, g.eye.w * .14)) { discard; }
   // A negative kind marks a mirrored part, whose triangles run the other way round.

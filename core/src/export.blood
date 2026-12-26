@@ -70,7 +70,11 @@ priv fn add_material(mut w: Writer3, lib: Library, mut materials: Vec<std.json.V
         o = (move o).put("extras", obj().put("blood_scroll", list([exact(k.scroll.x), exact(k.scroll.y)])).done())
     }
     if k.normal_map is .Some(i) { o = (move o).put("normalTexture", w.texture(lib, model_idx, i)?.put("scale", exact(k.relief)).done()) }
-    if k.glow_map is .Some(i) { o = (move o).put("emissiveTexture", w.texture(lib, model_idx, i)?.done()) }
+    if k.glow_map is .Some(i) {
+        let t = w.texture(lib, model_idx, i)?
+        if k.glow_uv1 { t = (move t).put("texCoord", count(1)) }
+        o = (move o).put("emissiveTexture", (move t).done())
+    }
     if k.shade_map is .Some(i) {
         let t = w.texture(lib, model_idx, i)?.put("strength", exact(k.shade))
         if k.shade_uv1 { t = (move t).put("texCoord", count(1)) }
@@ -107,7 +111,7 @@ priv fn add_part_primitive(mut w: Writer3, p: Part, k: Material, mat_id: u64, ba
         let along = t.truncate().normalize_or_zero()
         for x in [along.x, along.y, along.z, t.w] { tangent.push_u32_le(x.to_bits()) }
         for h in 6u64..8 { uv.push_u32_le(p.verts[i * STRIDE + h]) }
-        if k.shade_uv1 { for h in 12u64..14 { shade_uv.push_u32_le(p.verts[i * STRIDE + h]) } }
+        if k.shade_uv1 || k.glow_uv1 { for h in 12u64..14 { shade_uv.push_u32_le(p.verts[i * STRIDE + h]) } }
         for h in 0u32..4 { let c = ((p.verts[i * STRIDE + 8] >> (h * 8)) & 255).to_f32() / 255.0; color.push_u32_le((c * c).to_bits()) }
         if keep_skin && p.skinned {
             let jw = p.verts[i * STRIDE + 9]
@@ -125,7 +129,7 @@ priv fn add_part_primitive(mut w: Writer3, p: Part, k: Material, mat_id: u64, ba
     for x in p.index { index.push_u32_le(x) }
     let a = obj().put("POSITION", count(w.numbers(at, p.count(), 5126, "VEC3", .Some(range)))).put("NORMAL", count(w.numbers(normal, p.count(), 5126, "VEC3", .None)))
         .put("TEXCOORD_0", count(w.numbers(uv, p.count(), 5126, "VEC2", .None)))
-    if k.shade_uv1 { a = (move a).put("TEXCOORD_1", count(w.numbers(shade_uv, p.count(), 5126, "VEC2", .None))) }
+    if k.shade_uv1 || k.glow_uv1 { a = (move a).put("TEXCOORD_1", count(w.numbers(shade_uv, p.count(), 5126, "VEC2", .None))) }
     if (for i in 0..p.count() { if p.verts[i * STRIDE + 8] != WHITE { break true } } else { false }) { a = (move a).put("COLOR_0", count(w.numbers(color, p.count(), 5126, "VEC4", .None))) }
     if k.normal_map.is_some() && (for i in 0..p.count() { if p.verts[i * STRIDE + 11] == 0 { break false } } else { true }) { a = (move a).put("TANGENT", count(w.numbers(tangent, p.count(), 5126, "VEC4", .None))) }
     if keep_skin && p.skinned {
