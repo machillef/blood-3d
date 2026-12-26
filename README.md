@@ -33,6 +33,7 @@ python3 tools/bench.py  # the measurements below
 - `BLOOD_ENV=file` names a shell file that puts Blood and its C compiler in the environment. `BLOOD_MEMORY` changes the 6 GB cap on the compiler.
 - `BLENDER=path` lets the tests find a Blender that is not on `PATH`. Tests that need Blender, Xvfb or a card say so when they skip.
 - `B3D_SOFTWARE=1` draws with the software Vulkan driver, if one is installed.
+- `tools/bench.py` reports the adapter after the first sample and stops on known software drivers. Use `--allow-software` to accept a CPU fallback, or `B3D_SOFTWARE=1` to request it explicitly.
 
 ## Use
 

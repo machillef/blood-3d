@@ -2,6 +2,7 @@
 
     python3 tools/bench.py          (after tools/build.sh, on an otherwise idle machine)
 """
+import argparse
 import json
 import os
 from pathlib import Path
@@ -29,12 +30,25 @@ def run(*args, **env):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--allow-software", action="store_true", help="continue on a software Vulkan adapter")
+    args = parser.parse_args()
     rows = [("Program", f"{PROGRAM.stat().st_size / 1e6:.1f} MB"), ("wgpu-native library", f"{(PROGRAM.parent / 'libwgpu_native.so').stat().st_size / 1e6:.1f} MB")]
     with tempfile.TemporaryDirectory() as tmp:
         out = os.path.join(tmp, "x.png")
         render = ("render", SCENE, "--out", out)
         # An empty shader cache is what the first run on a machine sees.
-        cold = [run(*render, "--passes", 1, MESA_SHADER_CACHE_DIR=tempfile.mkdtemp(dir=tmp))[0] for _ in range(3)]
+        cold = []
+        for _ in range(3):
+            elapsed, _, result = run(*render, "--passes", 1, MESA_SHADER_CACHE_DIR=tempfile.mkdtemp(dir=tmp))
+            card = result["stats"]["card"]
+            if not cold:
+                print(f"Card: {card}", flush=True)
+            if not args.allow_software and "B3D_SOFTWARE" not in os.environ and any(
+                name in card.lower() for name in ("llvmpipe", "lavapipe", "swiftshader")
+            ):
+                raise SystemExit("Software rendering detected. Check GPU access or pass --allow-software.")
+            cold.append(elapsed)
         rows.append(("First picture on a machine, 1 pass, whole process", f"{median(cold) * 1e3:.0f} ms"))
         for passes in (1, 128):
             took = [run(*render, "--passes", passes) for _ in range(3)]
@@ -62,8 +76,7 @@ def main():
                     took.append(time.perf_counter() - start)
                 rows.append((f"1280x720, {passes} pass{'es' * (passes > 1)}, in a running MCP session", f"{median(took[2:]) * 1e3:.0f} ms"))
             p.stdin.close()
-        card = run(*render, "--passes", 1)[2]["stats"]["card"]
-    print(f"Card: {card}\n\n| What | Median |\n|---|---|")
+    print("\n| What | Median |\n|---|---|")
     for row in rows:
         print("| {} | {} |".format(*row))
 

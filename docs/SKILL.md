@@ -17,7 +17,7 @@ Call `guide` once before your first scene. It has the units, the axes and an exa
 1. **Look first.** `inspect` a GLB before you place it: size, triangles, skins, pivot offset, clips and `not_drawn`. Run `audit` (`--preset general|unreal|web`) to catch rig, pivot, scale, texture or budget issues early. `inspect` an existing scene before you change it. For a new one, `open` with `new`.
 2. **Edit in one batch.** `edit` takes a list of changes that all land or all fail. Its answer names the findings that the changes caused and the ones they fixed.
 3. **Validate.** Fix every error. For each warning, move the object, or list the finding in the node's `allow` when the contact is intended.
-4. **Render to check.** `passes` 1 for a quick look, `turnaround` to see what one camera hides, and `filmstrip` to inspect animation clips or moving scenes across time (works on both scene JSON and standalone `.glb`). Open the picture. A scene without findings can still look wrong.
+4. **Render to check.** Start with `width` 640, `height` 360 and `passes` 1 for a 16:9 preview. Keep the intended aspect ratio for other scenes. Check `stats.card` before expensive runs: `llvmpipe`, `lavapipe` and `SwiftShader` draw on the CPU. Check GPU access if unexpected. Use `turnaround` to see what one camera hides, and `filmstrip` to inspect animation clips or moving scenes across time (works on both scene JSON and standalone `.glb`). Open the picture. A scene without findings can still look wrong.
 5. **Repeat from 2**, then `render` with `passes` 128 for the final picture, or `export` (`--rig`, `--preset unreal|three`) to hand off to Unreal Engine 5, Blender, or Three.js.
 
 ```bash
@@ -27,7 +27,7 @@ blood-3d filmstrip character.glb --clip Walk --out walk-strip.png
 blood-3d open room.json --new
 blood-3d edit room.json --changes @changes.json
 blood-3d validate room.json
-blood-3d render room.json --out look.png --passes 1
+blood-3d render room.json --out look.png --width 640 --height 360 --passes 1
 blood-3d turnaround room.json --out around.png
 blood-3d render room.json --out room.png --passes 128
 blood-3d export room.json --out room.glb --preset unreal
