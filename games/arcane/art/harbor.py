@@ -6,7 +6,7 @@ from random import Random
 import numpy as np
 
 from courts import Site, grain
-from craft import Batch, radial, tint
+from craft import Batch, radial, tint, weather
 from grove import boulder
 from lightmap import emission, masonry
 from materials import (
@@ -40,12 +40,14 @@ def oak():
     knots = np.sin(tau * (y * 23 + warp * 3 + 0.15 * np.sin(5 * tau * x)))
     pores = fbm(214, (6, 84), (21, 112), n=n)
     streak = fbm(63, (5, 20), (10, 39), (22, 61), n=n)
-    brown = np.clip(0.18 * knots + 0.76 * streak + 0.44 * pores, 0, 1)
+    worn = fbm(6, (3, 4), (9, 26), (13, 48), n=n)
+    split = smoothstep(0.44, 0.61, worn) * smoothstep(0.63, 0.78, streak)
+    brown = np.clip(0.17 * knots + 0.73 * streak + 0.48 * pores - 0.46 * split, 0, 1)
     m = pbr_surface(
         "Oiled oak",
-        mix(rgb("#988578"), rgb("#fff4da"), brown),
-        0.013 * pores + 0.0015 * knots + streak * 0.012,
-        0.41 + 0.25 * pores,
+        mix(rgb("#786353"), rgb("#fff6df"), brown),
+        0.009 * pores + 0.0012 * knots + streak * 0.012 - split * 0.01,
+        0.34 + 0.27 * pores + 0.18 * worn,
         depth=0.7,
     )
     m.use_backface_culling = True
@@ -78,7 +80,7 @@ def tide(site, lamps, pilings):
     near = site.clear(x, y)
     for px, py, r, _, _ in site.obstacles:
         near = np.minimum(near, np.hypot(x - px, y - py) - r)
-    depth = smoothstep(-0.28, 2.72, near)
+    depth = smoothstep(-0.28, 2.21, near)
     light = np.zeros_like(x)
     for px, py, _ in lamps:
         light += np.exp(-((x - px) ** 2 + (y - py) ** 2) * 1.02)
@@ -88,9 +90,9 @@ def tide(site, lamps, pilings):
 
     for j, i in np.ndindex(ny, nx):
         a, b = x[j, i], y[j, i]
-        hue = tint("#4cb2b4", 0.35 + 0.19 * sin(a * 0.57 + b * 0.78))
-        color = np.array(hue) * (1 - depth[j, i]) + np.array(tint("#1f4b63", 0.69)) * depth[j, i]
-        rim = 0.31 * exp(-abs(near[j, i] - 0.14) * 4.6)
+        hue = tint("#379e9d", 0.41 + 0.17 * sin(a * 0.57 + b * 0.78))
+        color = np.array(hue) * (1 - depth[j, i]) + np.array(tint("#104c66", 0.67)) * depth[j, i]
+        rim = 0.14 * exp(-abs(near[j, i] - 0.14) * 4.6)
         color += np.array(tint("#94f6f9", rim))
         color += np.array(tint("#ffd38b", light[j, i] * 0.34))
         z = -0.67 + 0.028 * cos(b * 4.2 + a * 0.45) + 0.013 * sin(a * 3.1 + b * 5.4)
@@ -99,20 +101,24 @@ def tide(site, lamps, pilings):
             water.faces.append((k - nx - 1, k - nx, k, k - 1))
     # Waterline traces stay at the pilings as the normal map moves. Do not
     # bake the passing skiffs, troops, towers or shadows into the shallows.
-    v, u = np.mgrid[-13:19:512j, -21:21:512j]
+    v, u = np.mgrid[-13:19:768j, -21:21:768j]
     bank = np.full_like(u, 5)
     for px, py, r in (
         pilings
-        + [(x, y, 0.942) for x, y in site.pads]
-        + [(-10.1, 0, 1.29), (10.2, 0, 1.29)]
+        + [(x, y, 1.018) for x, y in site.pads]
+        + [(-10.1, 0, 1.49), (10.2, 0, 1.49), (-7.38, 5.66, 1.51)]
         + [(x, y, r) for x, y, r, _, _ in site.obstacles]
     ):
         bank = np.minimum(bank, np.hypot(u - px, v - py) - r)
-    dust = fbm(77, 38, 169, 223, n=n)
-    crest = bank + 0.24 * (dust - 0.47)
-    lace = np.exp(-np.abs(crest) * 9) + 0.43 * np.exp(-np.abs(crest - 0.26) * 13)
-    white = lace * smoothstep(0.30, 0.67, dust)
-    scatter = white[..., None] * np.array([0.59, 0.8, 0.86])
+    dust = fbm(77, 137, 243, 468, n=768)
+    crest = bank + 0.16 * (dust - 0.47) + 0.042 * np.sin(17 * v + 3.0 * np.sin(7 * u))
+    lace = np.exp(-np.abs(crest - 0.021) * 21) + 0.31 * np.exp(-np.abs(crest - 0.19) * 31)
+    white = (
+        lace
+        * smoothstep(0.27, 0.67, dust)
+        * (0.43 + 0.57 * smoothstep(0.22, 0.73, fbm(13, (42, 34), 124, n=768)))
+    )
+    scatter = white[..., None] * np.array([1.23, 2.18, 2.54])
     for px, py, _ in lamps:
         scatter += np.exp(-((u - px) ** 2 + (v - py) ** 2) * 1.97)[..., None] * np.array([0.55, 0.28, 0.104])
     emission(m, scatter)
@@ -140,7 +146,7 @@ def causeway(site, stone, oak_mat, timber, bronze, lanterns, pilings, rng):
         z = 0.056 + rng.uniform(-0.011, 0.011)
         first = len(deck.points)
         deck.slab(
-            footprint, -0.059, z, rng.choice(("#e0b38d", "#efc394", "#c7946a", "#eecfaf", "#dead81")), 0.014
+            footprint, -0.059, z, rng.choice(("#d59d6f", "#efc394", "#bd8558", "#eecfaf", "#e2ad81")), 0.014
         )
         u0, v0 = rng.random(), rng.random()
         for j in range(len(deck.points) - first):
@@ -158,8 +164,20 @@ def causeway(site, stone, oak_mat, timber, bronze, lanterns, pilings, rng):
             x, y = point(0.5, side * 1.07)
             if any((x - px) ** 2 + (y - py) ** 2 < 1.03 for px, py in site.pads):
                 continue
-            pilings.append((x, y, 0.13))
-            timber.lathe(x, y, [(0.134, -1.2, 0.26), (0.119, 0.16), (0.09, 0.215)], rng.choice(OAK), 8)
+            pilings.append((x, y, 0.18))
+            timber.lathe(
+                x,
+                y,
+                [(0.17, -1.2, 0.26), (0.16, -0.45, 0.51), (0.119, 0.16), (0.09, 0.215)],
+                rng.choice(OAK),
+                8,
+            )
+            bronze.lathe(x, y, [(0.18, -0.72, 0.28), (0.182, -0.48), (0.163, -0.44)], VERDIGRIS, 8)
+            timber.lathe(
+                x, y, [(0.151, -0.43), (0.17, -0.405), (0.165, -0.29), (0.15, -0.26)], CABLE, 8, caps=False
+            )
+            for along in (-0.86, 0.86):
+                timber.beam((x, y, -0.32), (*point(0.5 + along, 0.98 * side), -0.085), 0.084, OAK[2], sides=4)
             bronze.lathe(x, y, [(0.13, 0.059), (0.13, 0.139)], COPPER, 8)
             if i % 16 == 5 and (i // 16) % 2 == (side > 0):
                 lanterns.append((x, y, 0.22))
@@ -169,13 +187,30 @@ def causeway(site, stone, oak_mat, timber, bronze, lanterns, pilings, rng):
         stone.lathe(
             x,
             y,
-            [(r * 0.84, -1.25, 0.32), (r * 0.9, -0.36), (r, -0.28), (r, -0.09), (r - 0.09, 0.007)],
+            [
+                (r * 1.01, -1.25, 0.28),
+                (r * 0.96, -0.49, 0.76),
+                (r * 0.89, -0.41, 0.5),
+                (r * 0.9, -0.36),
+                (r, -0.28),
+                (r, -0.09),
+                (r - 0.09, 0.007),
+            ],
             rng.choice(ASHLAR),
             12,
         )
-        bronze.lathe(x, y, [(r + 0.006, -0.23), (r + 0.006, -0.18)], VERDIGRIS, 12)
+        bronze.lathe(x, y, [(r + 0.006, -0.23), (r + 0.006, -0.18)], VERDIGRIS, 12, caps=False)
         for i in range(12):
             a = i * tau / 12
+            if i % 2 == 0:
+                bronze.beam(
+                    radial(x, y, 0.976 * r, a, -0.47),
+                    radial(x, y, r * 0.93, a, -0.028),
+                    0.097,
+                    COPPER,
+                    0.119,
+                    5,
+                )
             if (i + 3) % 4 == 0:
                 bronze.inset(x, y, r * 0.02, r * 0.84, r * 0.91, a, a + 0.42, COPPER, 3)
 
@@ -291,7 +326,7 @@ def breakwater(site, stone, bronze, timber, lamp, rng):
                 continue
             boulder(cliffs, rng, px, py, -0.83, rock, 0.32 + height, rng.choice(ASHLAR))
             site.obstacles.append((px, py, rock * 0.86, rock * 0.86, 0.32 + height))
-    cliffs.object()
+    cliffs.object(polish=0.37)
     y = 9.46
     for i in range(-4, 5):
         x = 0.42 + i * 3.3
@@ -342,6 +377,8 @@ def breakwater(site, stone, bronze, timber, lamp, rng):
                     beacon(site, bronze, lamp, p, q, 0.71, 1.2)
         for u, v in ((-0.93, 0.67), (-0.33, 0.41), (-1.38, -0.1)):
             px, py, _ = at(u, v, 0.13)
+            if any((px - a) ** 2 + (py - b) ** 2 < (r + 0.38) ** 2 for a, b, r, _, _ in site.obstacles):
+                continue
             timber.lathe(px, py, [(0.246, 0.13), (0.29, 0.37), (0.297, 0.52), (0.253, 0.85)], "#985934", 10)
             for h in (0.26, 0.71):
                 bronze.lathe(px, py, [(0.29, h), (0.294, h + 0.067)], "#827f75", 10)
@@ -453,6 +490,27 @@ def cutter(oak_mat, x, y, angle, scale, paint, canvas=None):
         loop(pivot(sail.object(uvs=uv), (x, y, -0.63)), 4, sway=(0.031, -0.026, 0.012), lift=0.082)
         hull.beam(p(-1.4, -0.05, 3.4), p(-0.31, -0.05, 3.83), 0.039 * scale, CABLE)
         hull.beam(p(-1.78, -0.06, 1.18), p(-0.28, -0.06, 1.18), 0.042 * scale, OAK[3])
+        # Tarred coil by the bowsprit and two lashed cargo chests.
+        hull.block(*p(1.46, -0.02, 0.48), 0.83 * scale, 0.87 * scale, 0.121 * scale, OAK[1], 0.028, angle)
+        for i in range(4):
+            line = [
+                p(1.46 + (0.082 + 0.059 * i) * cos(a), -0.044 + (0.082 + 0.059 * i) * sin(a), 0.63)
+                for a in (k * tau / 14 for k in range(14))
+            ]
+            hull.sweep(line, 0.031 * scale, CABLE, closed=True, sides=4)
+        for ux, uy, h in ((0.41, 0.277, 0.51), (0.44, -0.234, 0.39)):
+            hull.block(*p(ux, uy, 0.488), 0.71 * scale, 0.48 * scale, h * scale, "#bf7651", 0.043, angle)
+            for offset in (-0.216, 0.216):
+                hull.block(
+                    *p(ux + offset, uy, 0.475),
+                    0.075 * scale,
+                    0.499 * scale,
+                    (h + 0.025) * scale,
+                    "#583c2c",
+                    0.014,
+                    angle
+                )
+    weather(hull)
     loop(pivot(hull.object(), (x, y, -0.63)), 4, sway=(0.031, -0.026, 0.012), lift=0.082)
 
 
