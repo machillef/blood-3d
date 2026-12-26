@@ -144,7 +144,7 @@ function makeFbo(kind, w, h) {
       kind === 20 ? gl.SRGB8_ALPHA8 : kind === 18 ? gl.R8 : kind === 19 ? gl.RGBA16F :
       kind === 17 || kind === 16 || kind === 14 ? gl.RGB10_A2 : kind === 13 ? gl.RGBA8 :
       !hasFloatColor ? gl.SRGB8_ALPHA8 : !fullFloat ? gl.RGBA16F :
-      kind === 15 ? gl.R32F : kind === 7 || kind === 8 ? gl.RG16F : gl.R11F_G11F_B10F;
+      kind === 15 ? gl.R32F : kind === 7 || kind === 8 ? gl.RGBA16F : gl.R11F_G11F_B10F;
     tex = attachment(gl.COLOR_ATTACHMENT0, format, kind === 15 ? gl.NEAREST : gl.LINEAR, w, h);
     if (kind === 18) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
@@ -158,6 +158,11 @@ function makeFbo(kind, w, h) {
   }
   return (fbos[kind] = { fb, tex, depth, w, h });
 }
+
+// Two views of the sun map: hardware comparisons and the underlying caster depth.
+const casterDepth = gl.createSampler();
+for (const key of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.samplerParameteri(casterDepth, key, gl.NEAREST);
+for (const key of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.samplerParameteri(casterDepth, key, gl.CLAMP_TO_EDGE);
 
 let motesVao = null, motesBuf = null;
 
@@ -336,6 +341,11 @@ const calls = {
   },
   gl_bind_fbo_tex(unit, kind) {
     gl.activeTexture(gl.TEXTURE0 + unit);
+    if (kind === 24) {
+      gl.bindSampler(unit, casterDepth);
+      gl.bindTexture(gl.TEXTURE_2D, fbos[1].tex);
+      return;
+    }
     if (kind === 6) { gl.bindTexture(gl.TEXTURE_2D, fbos[2].depth); return; }
     if (kind === 5) { gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex()); return; }
     gl.bindTexture(gl.TEXTURE_2D, fbos[kind]?.tex ?? texs.get(0));

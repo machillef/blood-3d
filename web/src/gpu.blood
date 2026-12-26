@@ -31,6 +31,7 @@ priv const SUPERSAMPLED: i32 = 20
 priv const FOCUS_BASE: i32 = 21
 priv const FOCUS: i32 = 22
 priv const OVERLAY: i32 = 23
+priv const CASTERS: i32 = 24
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -121,7 +122,7 @@ priv fn u4(name: str, g: [f32], at: u64) needs { Gl } {
 priv struct View {
     w: i32, h: i32, out_w: i32, out_h: i32, footprint: i32
     map: i32, quality: i32, debug: i32
-    contact: f32, probe: f32, sun_size: f32, store: f64, clouds: f32, drift: f64, haze: f32, height: f32
+    contact: f32, probe: f32, sun_size: f32, penumbra: f32, store: f64, clouds: f32, drift: f64, haze: f32, height: f32
 }
 
 priv fn lens(g: [f32]) needs { Gl } {
@@ -156,7 +157,7 @@ priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
     Gl.uniform_vec4v("u_marks", g[b3d.GRADE+4..b3d.GRADE+20])
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_int("u_contact", 7)
-    Gl.uniform_int("u_footprint", v.footprint)
+    Gl.uniform_int("u_footprint", if v.contact > 0.0 || v.penumbra > 0.0 { v.footprint } else { 0 })
     Gl.uniform_int("u_haze", 11)
     u4("u_forward", g, 100)
     if v.haze > 0.0 {
@@ -187,9 +188,20 @@ priv fn contacts(progs: Progs, v: View, g: [f32]) needs { Gl } {
     Gl.draw_arrays(TRIANGLES, 0, 3)
     target(RAW_SHADE, w, h)
     Gl.use_program(progs.contact)
+    Gl.uniform_mat4("u_sun_vp", g[16..32])
+    u4("u_sun_dir", g, 52)
+    u4("u_eye", g, 48)
+    u4("u_ray_x", g, 92)
+    u4("u_ray_y", g, 96)
+    u4("u_ray_z", g, 100)
+    Gl.uniform_int("u_casters", 12)
+    Gl.uniform_int("u_sun_map", 5)
+    Gl.bind_fbo_tex(5, SHADOW)
+    Gl.bind_fbo_tex(12, CASTERS)
+    Gl.uniform_vec4("u_shadow", v.map.to_f64(), v.penumbra.to_f64(), 0.0, 0.0)
     lens(g)
     Gl.uniform_int("u_depth", 0)
-    Gl.uniform_int("u_samples", if v.quality >= 3 { 16 } else { 9 })
+    Gl.uniform_int("u_samples", if v.contact <= 0.0 { 0 } else if v.quality >= 3 { 16 } else { 9 })
     Gl.bind_fbo_tex(0, HALF_DEPTH)
     Gl.draw_arrays(TRIANGLES, 0, 3)
     target(CONTACT, w, h)
@@ -305,6 +317,9 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], scene: b3d.S
         probe: if quality >= 1 { air.probe } else { 0.0 }
         haze: if hdr && quality >= 2 && (view == 0 || view == 7 || view == 9) { air.haze } else { 0.0 }
         height: air.haze_height
+        penumbra: if quality >= 2 && hdr && sun_size > 0.5 && (view == 0 || view == 4 || view == 7) {
+            2.0 * std.f32.tan(sun_size * 0.0087266463)
+        } else { 0.0 }
         contact: if quality >= 2 && hdr { air.contact } else { 0.0 } }
     if v.probe > 0.0 && !Gl.allocated(PROBE) {
         target(PROBE, 96, 96 * 8)
@@ -376,7 +391,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], scene: b3d.S
     Gl.depth_mask(false)
     Gl.depth_func(EQUAL)
     Gl.color_mask(true, true, true, true)
-    if v.contact > 0.0 { contacts(progs, v, g) } else { Gl.release(HALF_DEPTH); Gl.release(RAW_SHADE); Gl.release(CONTACT) }
+    if v.contact > 0.0 || v.penumbra > 0.0 { contacts(progs, v, g) } else { Gl.release(HALF_DEPTH); Gl.release(RAW_SHADE); Gl.release(CONTACT) }
 
     Gl.bind_fbo_tex(5, SHADOW)
     Gl.bind_fbo_tex(6, 5)

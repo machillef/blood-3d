@@ -1,4 +1,4 @@
-/// Contact shade from the opaque depth prepass. No normals buffer or camera inverse.
+/// Ambient occlusion and soft directional shadows from the opaque depth prepass. No normals buffer or camera inverse.
 namespace b3d_web
 
 pub const DEPTH_FS: str = r#"#version 300 es
@@ -58,8 +58,58 @@ precision highp sampler2D;
 in vec2 v_uv;
 uniform sampler2D u_depth;
 uniform int u_samples;
-out vec2 shade;
+out vec4 shade;
 #include_lens
+
+uniform mat4 u_sun_vp;
+uniform vec4 u_ray_x, u_ray_y, u_ray_z, u_eye, u_sun_dir;
+uniform highp sampler2DShadow u_sun_map;
+uniform highp sampler2D u_casters;
+uniform vec4 u_shadow; // size in texels, twice the tangent of the angular radius
+
+// Return broad visibility times confidence, and the confidence itself.
+// The full-size tent still handles contact edges, grazing angles and gaps
+// in the depth reconstruction. Use a different disc orientation per pixel.
+vec2 wide_shadow(vec3 p, vec3 n, vec2 dir) {
+    vec3 right = normalize(u_ray_x.xyz), up = normalize(u_ray_y.xyz);
+    vec3 at = u_eye.xyz + right*p.x + up*p.y - p.z*u_ray_z.xyz;
+    vec3 face = right*n.x + up*n.y - n.z*u_ray_z.xyz;
+    float nl = dot(face,u_sun_dir.xyz);
+    if (nl < 0.14) return vec2(0.0);
+    float size = u_shadow.x;
+    float slope = min(3.0, sqrt(max(0.0,1.0-nl*nl))/nl);
+    float lift = (0.34 + 0.65*slope)*u_sun_dir.w*(2048.0/size);
+    vec3 sc = (u_sun_vp * vec4(at+face*lift,1.0)).xyz;
+    float z = sc.z - (0.15+0.36*slope)/size;
+    vec2 uv = sc.xy * 0.5 + 0.5;
+    if (any(lessThan(uv,vec2(0.0))) || any(greaterThan(uv,vec2(1.0))) || z <= 0.0 || z >= 1.0) return vec2(0.0);
+
+    // The light projection covers 2r on X/Y (NDC) and 4r on Z (0..1).
+    // Follow the receiver plane so sloped surfaces don't occlude themselves.
+    vec3 plane = (u_sun_vp * vec4(face,0.0)).xyz;
+    vec2 gradient = -0.125 * plane.xy/plane.z;
+    float search = clamp(u_shadow.y*size*0.08, 2.0, 9.0);
+    vec2 found = vec2(0.0);
+    mat2 turn = mat2(-0.737368,0.675490,-0.675490,-0.737368);
+    for (int i = 0; i < 4; ++i) {
+        vec2 offset = dir * (float(i)*search/(3.0*size));
+        float gap = z + dot(offset,gradient) - textureLod(u_casters,uv+offset,0.0).r;
+        found += vec2(gap,1.0) * smoothstep(1.5,4.5,gap*size);
+        dir = turn*dir;
+    }
+
+    // Budget part of the blur for the bilateral filter and upsample.
+    float reach = min(search, 0.84*u_shadow.y*size*found.x/max(1.0,found.y));
+    float weight = smoothstep(1.1,2.8,reach);
+    if (weight == 0.0) return vec2(0.0);
+    float sum = 0.0;
+    for (int i = 0; i < 8; ++i) {
+        vec2 offset = dir * (reach/size * sqrt((float(i)+0.5)/8.0));
+        sum += texture(u_sun_map,vec3(uv+offset,z+dot(offset,gradient)));
+        dir = turn*dir;
+    }
+    return vec2(sum/8.0, 1.0) * weight;
+}
 
 vec3 position_at(ivec2 at, ivec2 size) {
     at = clamp(at, ivec2(0), size - 1);
@@ -75,7 +125,7 @@ void main() {
     ivec2 at = ivec2(v_uv * vec2(size));
     vec3 p = position_at(at, size);
     if (-p.z >= 0.999 * u_lens.w) {
-        shade = vec2(1.0, min(u_lens.w, 65000.0));
+        shade = vec4(1.0, min(u_lens.w,65000.0),0.,0.);
         return;
     }
     // Use the neighbour on this side of the silhouette on each axis.
@@ -92,6 +142,7 @@ void main() {
     float pixels = min(32.0, rad * float(size.y) / (2.0 * u_lens.y * (u_lens.z < 0.0 ? 1.0 : -p.z)));
     float turn = 6.2831853 * fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056,0.00583715))));
     vec2 dir = vec2(cos(turn), sin(turn));
+    vec2 sun = u_shadow.y > 0.0 ? wide_shadow(p,n,dir) : vec2(0.0);
     float blocked = 0.0;
     for (int i = 0; i < 16; ++i) {
         if (i == u_samples) break;
@@ -103,7 +154,7 @@ void main() {
         blocked += cosine * max(0.0, 1.0 - len2 / (rad * rad));
         dir = mat2(-0.73737, 0.67549, -0.67549, -0.73737) * dir;
     }
-    shade = vec2(max(0.08, 1.0 - 2.8 * blocked / float(u_samples)), min(-p.z, 65000.0));
+    shade = vec4(max(0.08, 1.0 - 2.8 * blocked / float(max(u_samples,1))), min(-p.z,65000.0), sun);
 }
 "#
 
@@ -113,7 +164,7 @@ pub const BILATERAL_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
 uniform sampler2D u_tex;
-out vec2 shade;
+out vec4 shade;
 #include_lens
 
 void main() {
@@ -121,14 +172,14 @@ void main() {
     ivec2 at = ivec2(gl_FragCoord.xy);
     vec2 center = texelFetch(u_tex, at, 0).rg;
     float scale = 1.0 / max(radius(center.y) * 0.42, 1e-5);
-    vec2 sum = vec2(0.0);
+    vec4 sum = vec4(0.0);
     for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
         ivec2 cell = clamp(at + ivec2(x,y), ivec2(0), size - 1);
-        vec2 s = texelFetch(u_tex, cell, 0).rg;
+        vec4 s = texelFetch(u_tex, cell, 0);
         float dz = (s.y - center.y) * scale;
         float weight = float((2 - abs(x)) * (2 - abs(y))) / (1.0 + dz * dz);
-        sum += weight * vec2(s.x, 1.0);
+        sum += weight * vec4(s.x, 1.0, s.zw);
     }
-    shade = vec2(sum.x / sum.y, center.y);
+    shade = vec4(sum.x / sum.y, center.y, sum.zw / sum.y);
 }
 "#
