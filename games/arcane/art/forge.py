@@ -34,16 +34,17 @@ COAL = ("#575362", "#6c5c62", "#434052", "#4d434c", "#676373")
 PAVE = ("#cdab8b", "#d7b899", "#bda286", "#b99583", "#bf9a81")
 
 
-def crust(x, y, count, seed):
+def crust(x, y, count, seed, rows=None):
     """Distance to the nearest break between uneven sheets of cooled rock."""
-    points = np.random.default_rng(seed).uniform(0.04, 0.96, (count, count, 2))
-    u, v = x * count, y * count
+    rows = rows or count
+    points = np.random.default_rng(seed).uniform(0.04, 0.96, (rows, count, 2))
+    u, v = x * count, y * rows
     i, j = np.floor(u).astype(int), np.floor(v).astype(int)
     near, far = np.full_like(x, 10), np.full_like(x, 10)
     for row in [-1, 0, 1]:
         for col in [-1, 0, 1]:
             a, b = j + row, i + col
-            c = points[a % count, b % count]
+            c = points[a % rows, b % count]
             d = np.hypot(u - b - c[..., 0], v - a - c[..., 1])
             far = np.minimum(far, np.maximum(near, d))
             near = np.minimum(near, d)
@@ -59,9 +60,16 @@ def magma(pour=False):
     if pour:
         ripple = fbm(78, (27, 4), (62, 13), (154, 26), n=n)
         seams = fbm(91, (11, 2), (22, 8), (37, 12), n=n)
-        glass = smoothstep(0.58, 0.75, 0.41 * seams + 0.59 * ripple)
-        hot = (0.29 + 0.72 * seams + (ripple - 0.5) * 1.03) * (1 - 0.91 * glass)
-        height = ripple * 0.017 + 0.009 * glass + grit * 0.002
+        # Tear and shear the cooling skin into jagged vertical rivulets.
+        u = x + 0.18 * (seams - 0.5) + 0.053 * (burn - 0.5)
+        v = y + ripple * 0.062
+        skin = crust(u, v, 20, 718, 5)
+        flake = crust(u, v, 44, 575, 11)
+        glass = smoothstep(0.049, 0.46, skin + 0.27 * (grit - 0.5))
+        heat = 0.58 * ripple + 0.42 * seams
+        hot = 0.46 + 0.63 * heat + 0.54 * (burn - 0.5) + 0.66 * (ripple - 0.5)
+        hot = hot * (1.0 - glass * 0.68) + 0.14 * np.exp(-flake * 18.0)
+        height = ripple * 0.016 + 0.015 * glass + grit * 0.003
     else:
         # A slow current tears a jagged lip across the length of the channel.
         drift = fbm(117, (4, 3), (13, 9), (22, 15), n=n)
@@ -99,7 +107,7 @@ def magma(pour=False):
         0.16,
         0.91,
         glow=glow,
-        glow_strength=2.39 if pour else 1.72,
+        glow_strength=2.05 if pour else 1.72,
     )
     mat["blood_scroll"] = [0.0, -0.82] if pour else [-0.012, -0.014]
     return mat
@@ -386,8 +394,12 @@ def wheel(ore, iron, lamp, x, y, z, r):
 def ladle(stream, atlas, x, y, width, reach, phase, drift=0, spout=0.307, fall=1.77):
     """A narrowing sheet under gravity. Equal texture steps cover equal flight times."""
     last = []
-    for j in range(10):
-        t = j / 9
+    # The two feed pipes end in the crucible. Falls reaching the
+    # channel curl across the surface and sink into the cooling skin.
+    pool = -1.31
+    reaches_pool = spout - fall - 0.108 < pool
+    for j in range(13 if reaches_pool else 10):
+        t = min(j, 8 if reaches_pool else 9) / 9
         row = []
         for i in range(15):
             u = i / 14 - 0.5
@@ -396,8 +408,14 @@ def ladle(stream, atlas, x, y, width, reach, phase, drift=0, spout=0.307, fall=1
             px = x + width * u * (1 - 0.31 * t) + drift * t + 0.034 * sin(phase + 6 * t)
             py = y - speed * t - 0.04 * cos(phase + 13 * u + 4 * t)
             pz = lip - 0.108 * t - fall * t * t
+            if j > 8 and reaches_pool:
+                spray = sin(phase + 53 * u)
+                fan = (j - 8) / 4
+                px += width * u * fan * 0.42
+                py -= fan * (0.57 + 0.154 * spray)
+                pz = pool + (0.12 + 0.067 * spray) * sin(4.08 * fan)
             row.append(stream.vertex((px, py, pz), HOT))
-            atlas.append((phase + width * u * 0.39, phase - t * 0.51))
+            atlas.append((phase + width * u * 0.39, phase - j * 0.057))
             if i and j:
                 stream.faces.append((last[i - 1], row[i - 1], row[i], last[i]))
         last = row
