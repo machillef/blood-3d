@@ -77,13 +77,21 @@ priv fn Uploads.texture(mut u: Uploads, lib: Library, model: u64, k: u64, kind: 
     slot
 }
 
-/// Sends the models the scene uses. `first` has one entry for each part of each used model.
-/// `every` sends the ones that are out of sight too, so that nothing stops when they come into play.
-priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs { Gpu } fails { Fault } {
-    let used: Vec<bool> = [every for _ in lib.models]
-    for d in posed.draws { used[d.model] = true }
+/// A game keeps hidden models ready for their first spawn. WebGL also
+/// needs the extra index ranges for culling local shadow casters.
+@derive(Copy, Eq) priv enum Residency { Visible, Game, Web }
+
+priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, mode: Residency) needs { Gpu } fails { Fault } {
     let key = "${lib.loads}"
-    for i in 0..used.len() { if used[i] { key.push(" $i") } }
+    let used: Vec<bool> = []
+    if mode == .Visible {
+        used = [false for _ in lib.models]
+        for d in posed.draws { used[d.model] = true }
+        for i in 0..used.len() { if used[i] { key.push(" $i") } }
+    } else {
+        key.push(if mode == .Web { " web " } else { " game " })
+        key.push("${lib.models.len()}")
+    }
     if key == u.key { return }
     u.key = ""
     u.woven = ""
@@ -95,17 +103,17 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
     let index: Vec<u32> = []
     let uploads = Uploads { shared: Map.new<str, (u64, u64, u32)>() }
     let table = srgb_table()
-    for i in 0..used.len() {
+    for i in 0..lib.models.len() {
         u.starts.push(u.first.len())
         u.images.push(u.extrema.len())
         u.materials.push(u.slots.len())
-        if !used[i] { continue }
+        if mode == .Visible && !used[i] { continue }
         for m in lib.models[i].meshes { for p in m.parts {
             u.facets.push(.None)
             u.first.push((index.len().to_u32(), (verts.len() / STRIDE).to_u32()))
             std.Vec.append_copy(mut verts, p.verts)
             std.Vec.append_copy(mut index, p.index)
-            if every { u.clusters.push(groups(p,mut index)) }
+            if mode == .Web { u.clusters.push(groups(p,mut index)) }
         } }
         for m in lib.models[i].materials {
             let slots: [u32; 8] = [0; 8]
@@ -327,7 +335,7 @@ pub fn painted(m: Material, p: Paint) -> Material {
 }
 
 /// One view of the scene. A quick one leaves out the rays, so that smooth surfaces mirror only the sky, for a window in motion.
-@derive(Copy) pub struct Shot { pub w: u32, pub h: u32, pub passes: u32, pub camera: Camera, pub quick: bool = false, pub marks: [GroundRing; 2] = [GroundRing {}; 2] }
+@derive(Copy) pub struct Shot { pub w: u32, pub h: u32, pub passes: u32, pub camera: Camera, pub quick: bool = false, pub resident: bool = false, pub marks: [GroundRing; 2] = [GroundRing {}; 2] }
 
 /// The camera directions right, up and forward.
 pub fn axes(c: Camera) -> (math.Vec3, math.Vec3, math.Vec3) {
@@ -483,7 +491,7 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
 /// Uploads scene geometry/textures through `Gpu` and packs a single live frame without raytracing.
 pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
     s.light_limits()?
-    sent.upload(lib, posed, true)?
+    sent.upload(lib, posed, .Web)?
     let (parts,joints,draws) = batches(s, lib, posed, mut sent, if s.air.reflections { .Plane } else { .Sky }, [], [])
     let (whole,bounds) = sent.seen.measure(posed, lib)
     let live = Shot { passes: 1, quick: true, ..shot }
@@ -524,11 +532,21 @@ pub fn Stage.scenery(mut stage: Stage, root: u64) -> Packed needs { Gpu } fails 
     pack_live(s,stage.set.lib,posed,mut stage.set.sent,Shot { w: 1, h: 1, passes: 1, camera: s.camera })?
 }
 
+/// Present a game tick in a native window. The same conservative bounds
+/// as WebGL keep the camera and shadow range exact round the whole stage.
+pub fn Stage.present(mut s: Stage, w: u32, h: u32) needs { Gpu } fails { Fault } {
+    let posed = pose_frame(s.scene,s.set.lib,s.cast,false)
+    let (_,all) = s.set.sent.seen.measure(posed,s.set.lib)
+    let shot = Shot { w, h, passes: 1, camera: s.scene.camera, quick: true, resident: true, marks: s.marks }
+    let pixels: [u8; 0] = []
+    let _ = draw(s.scene,s.set.lib,posed,all,mut s.set.sent,shot,mut pixels)?
+}
+
 /// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
 pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
     s.light_limits()?
     let card = Gpu.open(SHADER)?
-    sent.upload(lib, posed, false)?
+    sent.upload(lib, posed, if shot.resident { .Game } else { .Visible })?
     let smooth: Vec<bool> = if shot.quick { [] } else { mirrors(s, lib, posed, sent) }
     let roots: Vec<f32> = []
     let tree: Vec<u32> = []
