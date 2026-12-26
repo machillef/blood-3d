@@ -86,6 +86,49 @@ pub fn Digest.float(mut d: Digest, x: f32) { d.word(if x == 0.0 { 0 } else { x.t
 pub fn Digest.vec(mut d: Digest, v: math.Vec3) { d.float(v.x); d.float(v.y); d.float(v.z) }
 pub fn Digest.place(mut d: Digest, t: math.Transform) { d.vec(t.x_axis); d.vec(t.y_axis); d.vec(t.z_axis); d.vec(t.translation) }
 
+priv fn Model.clip_at(m: Model, name: str, now: f64) -> (Option<u64>, f32) {
+    if name == "" { return (.None,0.0) }
+    for i in 0..m.clips.len() {
+        if m.clips[i].name != name { continue }
+        let length = m.clips[i].length.to_f64()
+        if length <= 0.0 { return (.Some(i),0.0) }
+        let t = now % length
+        return (.Some(i), (if t < 0.0 { t + length } else { t }).to_f32())
+    }
+    (.None,0.0)
+}
+
+/// Instance clip timing, blending and local offsets are shared by mesh
+/// placement and attachment points. The flag marks an animated pose.
+priv fn Model.sample_pose(m: Model, n: Node, tick: u64) -> (Vec<math.Transform>, bool) {
+    let offset = n.bone_offsets.len() > 0
+    if n.shape is .Model { clip, speed, blend_clip, blend, .. } {
+        let now = if n.clip_time is .Some(t) { t.to_f64() } else { tick.to_f64() / TICKS * speed.to_f64() }
+        let (a,t) = m.clip_at(clip,now)
+        let (b,u) = if blend > 0.0 { m.clip_at(blend_clip,now) } else { (Option<u64>.None,0.0f32) }
+        return (m.placed(a,t,b,u,blend,n.bone_offsets), a.is_some() || b.is_some() || offset)
+    }
+    (m.placed(.None,0.0,.None,0.0,0.0,n.bone_offsets), offset)
+}
+
+/// World transforms of glTF nodes whose names start with `prefix`, in
+/// model order. Includes empties and joints, even on a hidden instance.
+/// Read once for a fixed set, or resample a moving rig after changing it.
+pub fn Stage.sockets(s: Stage, node: u64, prefix: str) -> Vec<math.Transform> {
+    let .Some(k) = s.cast.models[node] else { return [] }
+    let at = node
+    let world = local(s.scene.nodes[at],s.scene.tick)
+    for _ in 0..s.scene.nodes.len() {
+        if s.scene.nodes[at].parent == "" { break }
+        let .Some(p) = s.scene.find(s.scene.nodes[at].parent) else { break }
+        world = local(s.scene.nodes[p],s.scene.tick).mul(world)
+        at = p
+    }
+    let m = s.set.lib.models[k]
+    let (bones, _) = m.sample_pose(s.scene.nodes[node],s.scene.tick)
+    [world.mul(bones[i]) for i in 0..bones.len() if m.bones[i].name.starts_with(prefix)]
+}
+
 /// Everything at the scene's tick. The hash covers the tick, every node and bone, and every body.
 pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
     let out = Posed { shown: [true for _ in s.nodes], worlds: [], draws: [], joints: [], hash: "" }
@@ -113,30 +156,8 @@ pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
         if s.nodes[i].body is .Some(b) { d.vec(b.velocity) }
         let .Some(k) = cast.models[i] else { continue }
         let m = lib.models[k]
-        let (clip, time): (Option<u64>, f32) = (.None, 0.0)
-        let (clip_b, time_b, blend): (Option<u64>, f32, f32) = (.None, 0.0, 0.0)
-        if s.nodes[i].shape is .Model { clip: name, speed, blend_clip, blend: w, .. } {
-            let now = if s.nodes[i].clip_time is .Some(t) { t.to_f64() } else { s.tick.to_f64() / TICKS * speed.to_f64() }
-            if name != "" {
-                clip = for c in 0..m.clips.len() { if m.clips[c].name == name { break .Some(c) } } else { .None }
-                if clip is .Some(c) && m.clips[c].length > 0.0 {
-                    let long = m.clips[c].length.to_f64()
-                    let t = now % long
-                    time = (if t < 0.0 { t + long } else { t }).to_f32()
-                }
-            }
-            if blend_clip != "" && w > 0.0 {
-                clip_b = for c in 0..m.clips.len() { if m.clips[c].name == blend_clip { break .Some(c) } } else { .None }
-                if clip_b is .Some(c) && m.clips[c].length > 0.0 {
-                    let long = m.clips[c].length.to_f64()
-                    let t = now % long
-                    time_b = (if t < 0.0 { t + long } else { t }).to_f32()
-                }
-                blend = w
-            }
-        }
-        let bones = m.placed(clip, time, clip_b, time_b, blend, s.nodes[i].bone_offsets)
-        if clip.is_some() || (clip_b.is_some() && blend > 0.0) || s.nodes[i].bone_offsets.len() > 0 { for b in bones { d.place(b) } }
+        let (bones, animated) = m.sample_pose(s.nodes[i],s.tick)
+        if animated { for b in bones { d.place(b) } }
         if !out.shown[i] { continue }
         for b in 0..bones.len() {
             let .Some(mesh) = m.bones[b].mesh else { continue }

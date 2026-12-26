@@ -464,6 +464,22 @@ shadows as a glowing lamp casing can.
 
 ## Effects in WebGL
 
+Place named empties in a glTF model to mark attachment points. For
+example, to put a spark on each marker called `Nozzle`, `Nozzle.001` and
+so on, use the node index returned by `s.node("engine")?`.
+
+```blood
+for nozzle in s.sockets(engine, "Nozzle") {
+    s.fx.sparks(nozzle.translation, 0xffbd76, 2, 1.8)
+}
+```
+
+`Stage.sockets` returns world transforms in model order, matching a
+case-sensitive prefix. Mesh nodes and joints work too. It samples a
+single instance at the current tick with its clip blend, offsets and
+parents. Visibility does not affect the result. Cache the transforms at
+startup for fixed scenery, including chapters that are currently hidden.
+
 Emit from the game's fixed tick. A sustained effect needs one call each
 tick at its current position. Give different fires different offsets in
 seconds so their flames vary independently.

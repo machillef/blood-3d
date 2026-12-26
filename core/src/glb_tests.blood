@@ -503,3 +503,21 @@ test "a prism packs a closed convex part and preserves world thickness" {
         assert (try scene_of(r#"{"id":"bad","material":{"prism":{"ior":0.2}}}"#)).is_err()
     }
 }
+
+test "world sockets follow the same clip and local offsets as a posed joint" {
+    let set = Session.new()
+    set.lib.models.push(read_glb(bending_strip())?)
+    let s = Stage { scene: Scene { name: "bracket", tick: 4, nodes: [
+        Node { id: "strip", parent: "mount", clip_time: .Some(0.5), shape: Shape.Model { file: "strip.glb", clip: "Bend" },
+            bone_offsets: [BoneOffset { bone: "high", position: math.Vec3.X }] }
+        Node { id: "mount", position: math.Vec3.new(1.0,0.0,-3.0), rotation: math.Vec3.new(0.0,64.0,0.0) }
+    ] }, cast: Cast { models: [.Some(0),.None], troubles: [] }, set: move set }
+    let rig = pose(s.scene,s.set.lib,s.cast)
+    // The joint palette includes the inverse bind. An attachment does not.
+    let hook = s.sockets(0,"hi")
+    assert hook.len() == 1 && hook[0].translation.distance(rig.joints[1].transform_point3(math.Vec3.Y)) < 0.0001
+    assert hook[0].x_axis.distance(math.Vec3.Y) < 0.0001
+    s.scene.nodes[1].hidden = true
+    assert s.sockets(0,"high")[0].translation == hook[0].translation
+    assert s.sockets(1,"").len() == 0 && s.sockets(0,"missing").len() == 0
+}
