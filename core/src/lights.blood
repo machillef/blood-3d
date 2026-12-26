@@ -62,15 +62,18 @@ pub fn Packed.light_tiles(p: Packed, cols: u64, rows: u64) -> Vec<f32> {
 @derive(Copy)
 pub struct Cluster { pub bounds: math.Aabb, pub first: u32, pub count: u32, pub part: u64 = 0 }
 
+// Large canopies often span several light volumes. Keep small actors
+// together, since intersecting a light rarely clips much of one.
+priv fn grouped(p: Part) -> bool {
+    p.index.len() >= 3 * (if p.skinned { 3072u64 } else { 2048u64 })
+}
+
 /// Bin triangle centres along the longest span. Use all three corners
 /// to bound a cell so even a triangle spanning several cells stays visible.
 /// This only changes the additional depth indices, never the main order.
 priv fn groups(p: Part, mut index: Vec<u32>) -> Vec<SkinRun> {
     let out: Vec<SkinRun> = []
-    // Large canopies often span several light volumes. Keep small actors
-    // together, since intersecting a light rarely clips much of one.
-    let minimum = if p.skinned { 3072 } else { 2048 }
-    if p.index.len() < 3*minimum { return out }
+    if !grouped(p) { return out }
     let whole = own_box(p)
     let side = size(whole)
     let bins = if p.skinned { 6u64 } else { 10u64 }

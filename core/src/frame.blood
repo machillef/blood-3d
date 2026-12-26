@@ -5,6 +5,8 @@ namespace b3d
 pub service Gpu {
     /// Starts the graphics card if needed, and returns its name.
     fn open(shader: str) -> str fails { Fault }
+    /// Native vertices are interleaved. Web vertices put the five depth
+    /// words of all vertices first, then the nine surface words of each.
     fn geometry(verts: [u32], index: [u32]) fails { Fault }
     /// Lets go of the geometry and of every texture but slot 0.
     fn forget() fails { Fault }
@@ -100,8 +102,20 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, mode: Residency) ne
     Gpu.forget()?
     u.clusters.clear()
     u.extrema.clear(); u.facets.clear(); u.first.clear(); u.slots.clear(); u.materials.clear(); u.starts.clear(); u.images.clear()
-    let verts: Vec<u32> = []
-    let index: Vec<u32> = []
+    // Size both buffers once. In a browser a temporary copy during
+    // reallocation raises the Wasm memory high-water mark permanently.
+    let (words, indices): (u64,u64) = (0,0)
+    for i in 0..lib.models.len() {
+        if mode == .Visible && !used[i] { continue }
+        for m in lib.models[i].meshes { for p in m.parts {
+            words += p.verts.len()
+            indices += p.index.len()
+            if mode == .Web && grouped(p) { indices += p.index.len() }
+        } }
+    }
+    let verts = Vec.with_capacity<u32>(words)
+    let index = Vec.with_capacity<u32>(indices)
+    let stride = if mode == .Web { 5u64 } else { STRIDE }
     let uploads = Uploads { shared: Map.new<str, (u64, u64, u32)>() }
     let table = srgb_table()
     for i in 0..lib.models.len() {
@@ -111,10 +125,14 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, mode: Residency) ne
         if mode == .Visible && !used[i] { continue }
         for m in lib.models[i].meshes { for p in m.parts {
             u.facets.push(.None)
-            u.first.push((index.len().to_u32(), (verts.len() / STRIDE).to_u32()))
-            std.Vec.append_copy(mut verts, p.verts)
+            u.first.push((index.len().to_u32(), (verts.len() / stride).to_u32()))
             std.Vec.append_copy(mut index, p.index)
-            if mode == .Web { u.clusters.push(groups(p,mut index)) }
+            if mode == .Web {
+                for v in 0..p.count() {
+                    for j in [0u64,1,2,9,10] { verts.push(p.verts[v*STRIDE+j]) }
+                }
+                u.clusters.push(groups(p,mut index))
+            } else { std.Vec.append_copy(mut verts, p.verts) }
         } }
         for m in lib.models[i].materials {
             let slots: [u32; 8] = [0; 8]
@@ -141,6 +159,15 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, mode: Residency) ne
             }
             u.extrema.push(math.Vec2.new(least.to_f32()/255.0, most.to_f32()/255.0))
         }
+    }
+    // Keep material attributes together after positions, joints and
+    // weights. Append directly from the original parts, in the same order.
+    if mode == .Web {
+        for model in lib.models { for m in model.meshes { for p in m.parts {
+            for v in 0..p.count() {
+                for j in [3u64,4,5,6,7,8,11,12,13] { verts.push(p.verts[v*STRIDE+j]) }
+            }
+        } } }
     }
     if index.len() > 0 { Gpu.geometry(verts, index)? }
     u.key = key

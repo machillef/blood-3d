@@ -73,8 +73,11 @@ pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl
             for f in a.files {
                 let dir = b3d.folder(f.path)
                 if dir != "" { std.sys.Fs.make_dir_all(dir)? }
-                std.sys.Fs.write_atomic(f.path, f.bytes)?
+                std.sys.Fs.write(f.path, f.bytes)?
             }
+            // The virtual filesystem now owns the input. Reuse the mount
+            // buffers for decoded models before growing the Wasm heap.
+            a.files.clear()
             let s = b3d.Stage.open(sp)?
             let bytes = Vec.filled(b3d.SAVE_BYTES, 0u8)
             let size = Page.load(s.scene.name, mut bytes)
@@ -96,7 +99,6 @@ pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl
         Page.text("#loading-status", "Error: ${a.error_msg}")
         return 0
     }
-    a.files.clear()
     a.pose_dirty = true
     Page.show("#loading", false)
     Page.show("#hud", true)
