@@ -65,9 +65,17 @@ def jewel(name, low, high, light, n=128):
         glow = mix(glow, rgb("#e6fffd"), threads * 0.8)
         color = mix(color, rgb("#c7e8ff"), smoothstep(0.808, 0.86, grain))
     mat = pbr_surface(
-        name, color, cloud * 0.004, 0.11 + 0.13 * cloud, 0.25, 0.67, glow=glow, glow_strength=light
+        name,
+        color * 0.64,
+        cloud * 0.004,
+        0.11 + 0.13 * cloud,
+        0.25,
+        0.67,
+        glow=glow * (0.73 + 0.52 * glow),
+        glow_strength=light,
     )
     mat["blood_scroll"] = [0.015, 0.051]
+    mat["blood_glow_depth"] = 0.37 if n >= 256 else 0.215
     return mat
 
 

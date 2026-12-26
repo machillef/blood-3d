@@ -160,14 +160,11 @@ fn share(alpha: f32, part: u32, clip: vec4f) -> f32 {
 @fragment fn shadow_fs(p: Point) {
   if (dropped(base(p).a, p.part, p.clip, g.eye.w * .41421356)) { discard; }
 }
-fn glow_of(p: Point) -> vec3f {
+// A glowing casing lets the light of a lamp inside it through.
+@fragment fn lamp_fs(p: Point) {
   let o = p.part * ROWS;
   let uv = select(p.uv, p.shade_uv, parts[o + 10u].z >= 2.);
-  return parts[o + 4u].rgb * textureSample(glow_map, smooth_repeat, uv).rgb;
-}
-// What glows lets the light of lamps through, or a bulb would keep its own light inside.
-@fragment fn lamp_fs(p: Point) {
-  let glow = glow_of(p);
+  let glow = parts[o + 4u].rgb * textureSample(glow_map, smooth_repeat, uv).rgb;
   if (dropped(base(p).a, p.part, p.clip, g.eye.w * .41421356) || max(glow.r, max(glow.g, glow.b)) > .05) { discard; }
 }
 
@@ -451,13 +448,23 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   let bump = textureSample(normal_map, smooth_repeat, p.uv).xyz * (255. / 127.) - 128. / 127.;
   let grit = textureSample(rough_map, smooth_repeat, p.uv);
   let crease = textureSample(shade_map, smooth_repeat, select(p.uv, p.shade_uv, parts[o + 10u].z % 2. > 0.)).r;
-  let shining = glow_of(p);
-  if (dropped(c.a, p.part, p.clip, g.eye.w * .14)) { discard; }
   // A negative kind marks a mirrored part, whose triangles run the other way round.
   let outside = front == (extra.w > 0.);
-  let v = normalize(g.eye.xyz - p.at);
+  let v = select(normalize(g.eye.xyz - p.at), -g.ray_z.xyz, g.ray_y.w < 0.);
   var flat = unit(p.normal, select(-v, v, outside));
   var n = flat;
+  let rim = parts[o + 11u];
+  var uv = select(p.uv, p.shade_uv, parts[o + 10u].z >= 2.);
+  var gain = 1.;
+  if (rim.w > 0.) {
+    let t = unit(p.tangent.xyz - flat * dot(flat, p.tangent.xyz), vec3f(0));
+    let b = cross(flat,t) * sign(p.tangent.w);
+    let nv = abs(dot(v,flat));
+    uv -= vec2f(dot(t,v),dot(b,v)) * (rim.w * inverseSqrt(1.25 + nv*nv));
+    gain = .14 + 1.26*nv*nv;
+  }
+  let shining = glow.rgb * gain * textureSample(glow_map, smooth_repeat, uv).rgb;
+  if (dropped(c.a, p.part, p.clip, g.eye.w * .14)) { discard; }
   let relief = parts[o + 6u].x;
   var rough = max(glow.w * grit.g, .04);
   if (relief != 0. && dot(p.tangent.xyz, p.tangent.xyz) > 0.) {
@@ -475,9 +482,8 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
     if (extra.y == 0. && abs(extra.w) > 2.5) { seen = share(c.a, p.part, p.clip); }
     mirror = mirrored(v, p.at, n, flat, rough, seen, p.clip);
   }
-  let rim = parts[o + 11u];
   let edge = 1. - clamp(dot(v, flat), 0., 1.);
-  let halo = rim.rgb * rim.w * (.026 + edge * edge * edge);
+  let halo = rim.rgb * (.026 + edge * edge * edge);
   return passed(misty(marked(light(v, p.at, n, flat, c.rgb, extra.x * grit.b, rough, 1. + parts[o + 6u].y * (crease - 1.), mirror) + shining + halo, p.at, flat.y), p.at));
 }
 // Two of each, so that surfaces which mirror nothing do not pay for the others.

@@ -108,7 +108,7 @@ test "tangents come from the file, or from how the picture lies" {
     let p = read_glb(square_glb(true, "", BUMPY))?.meshes[0].parts[0].clone()
     assert p.count() == 6 && p.index.len() == 6
     for i in 0u64..6 { let side: f32 = if i < 3 { -1.0 } else { 1.0 }; assert p.tangent(p.index[i].to_u64()) == math.Vec4.new(side, 0.0, 0.0, side) }
-    // Without a normal map there is nothing to work out.
+    // Without a normal map or UV0 emission there is nothing to work out.
     assert read_glb(square_glb(true, "", "\"doubleSided\":true"))?.meshes[0].parts[0].count() == 4
 }
 test "the report names what is not drawn and nothing else" {
@@ -311,4 +311,17 @@ test "GPU residency shares exact pixels only when the mip rules match" {
         assert p.draws[4] == p.draws[31] && p.draws[4] != p.draws[40]
         assert p.draws[3] != p.draws[39]
     }
+}
+
+test "emissive inlays keep their depth and tangent frame without a normal map" {
+    let inlay = r#""emissiveTexture":{"index":0},"emissiveFactor":[1,1,1],"extras":{"blood_glow_depth":0.25}"#
+    let lib = Library.new()
+    lib.models.push(read_glb(square_glb(true, "", inlay))?)
+    let s = scene_of(r#"{"id":"inlay","shape":{"kind":"model","file":"gem.glb"},"material":{"glow_depth":0.375}}"#)?
+    let original = lib.models[0]
+    assert original.meshes[0].parts[0].count() == 6 && original.materials[0].glow_depth == 0.25
+    let stage = pose(s, lib, Cast { models: [Option.Some(0u64)], troubles: [] })
+    let back = read_glb(write_glb(s, lib, stage)?)?
+    assert back.materials[0].glow_depth == 0.375 && back.meshes[0].parts[0].tangent(0).w.abs() == 1.0
+    assert read_scene(scene_json(s))?.nodes[0].paint.glow_depth == .Some(0.375)
 }

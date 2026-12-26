@@ -153,7 +153,7 @@ uniform vec4 u_glow;       // linear emissive rgb, roughness
 uniform vec4 u_extra;      // x=metallic, y=cutoff, z=skin, w=kind
 uniform vec4 u_maps;       // x=relief, y=shade, z=packed ORM
 uniform vec4 u_scroll;     // xy=flow, z=atlas flags, w=waterline or ray root
-uniform vec4 u_rim;
+uniform vec4 u_rim;        // linear rim light, UV0 depth of the emission
 
 uniform sampler2D u_albedo;
 uniform sampler2D u_normal;
@@ -181,11 +181,6 @@ void main() {
     if (u_maps.y != 0.0 && u_maps.z == 0.0) {
         crease = texture(u_ao_map, mod(u_scroll.z, 2.0) > 0.0 ? v_shade_uv : v_uv).r;
     }
-    vec3 emissive = u_glow.rgb;
-    if (any(notEqual(emissive, vec3(0.0)))) {
-        emissive *= texture(u_glow_map, u_scroll.z >= 2.0 ? v_shade_uv : v_uv).rgb;
-    }
-
     bool outside = gl_FrontFacing == (u_extra.w > 0.0);
     vec3 v = u_lens.z < 0.0 ? -u_forward.xyz : normalize(u_eye.xyz - v_world);
     vec3 flat_n = safe_unit(v_norm, outside ? v : -v);
@@ -208,7 +203,22 @@ void main() {
     }
 
     float edge = 1.0 - clamp(dot(v,flat_n),0.0,1.0);
-    emissive += u_rim.rgb * u_rim.w * (0.026 + edge*edge*edge);
+    vec3 emissive = u_glow.rgb;
+    if (any(notEqual(emissive, vec3(0.0)))) {
+        vec2 uv = u_scroll.z >= 2.0 ? v_shade_uv : v_uv;
+        if (u_rim.w > 0.0) {
+            // Trace through a plane of glass (IOR 1.5) to the layer below.
+            // Use the facet normal so small scratches don't distort the image.
+            vec3 axis = outside ? flat_n : -flat_n;
+            vec3 t = safe_unit(v_tangent.xyz - axis*dot(axis,v_tangent.xyz), vec3(0.0));
+            vec3 b = cross(axis,t) * sign(v_tangent.w);
+            float nv = abs(dot(v,axis));
+            uv -= vec2(dot(t,v),dot(b,v)) * (u_rim.w * inversesqrt(1.25 + nv*nv));
+            emissive *= 0.14 + 1.26*nv*nv;
+        }
+        emissive *= texture(u_glow_map, uv).rgb;
+    }
+    emissive += u_rim.rgb * (0.026 + edge*edge*edge);
     float ao = 1.0 + u_maps.y * (crease - 1.0);
     vec3 lit = shade_pbr(v, v_world, n, flat_n, base.rgb, u_extra.x * grit.b, rough, ao, emissive, akind < 2.5);
     float alpha = akind < 2.5 ? 1.0 : base.a;
