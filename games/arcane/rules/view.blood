@@ -100,7 +100,7 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     s.scene.lamps[g.spell_light].position = g.glare_at
     s.scene.lamps[g.spell_light].color = g.glare_color
     s.scene.lamps[g.spell_light].intensity = g.glare * 18.0
-    for i in g.flares..s.scene.lamps.len() { s.scene.lamps[i].intensity = 0.0 }
+    for i in g.flares { s.scene.lamps[i].intensity = 0.0 }
 
     for p in 0..g.sites.len() {
         let (w, at) = (g.towers[p], g.sites[p])
@@ -114,7 +114,7 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             let turn = if w.kind == PYRO { w.yaw } else { std.f32.sin(w.yaw/DEGREES)*24.0 }
             let n = g.put(mut s, model, at.add(up(0.099)), math.Vec3.new(0.0, turn, 0.0), math.Vec3.new(width, height, width))
             s.scene.nodes[n].paint = b3d.Paint { strength: 0.89 + w.charge * w.charge * 1.17 + kick*1.49 }
-            let k = g.flares + p
+            let k = g.flares[p]
             s.scene.lamps[k].position = at.add(w.tip().scale(height))
             s.scene.lamps[k].color = color
             s.scene.lamps[k].intensity = 1.9 + w.charge*w.charge*3.0 + 6.6*kick + w.pop*4.8
@@ -144,6 +144,7 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     }
     if g.aiming { s.marks[0] = b3d.GroundRing { center: g.aim, radius: 2.7, color: 0xff7a2a } }
 
+    let slot = g.sites.len()
     s.hud.bars.clear()
     for e in g.enemies {
         let b = BREEDS[e.breed.to_u64()]
@@ -160,13 +161,27 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             rim_strength: if e.breed == WING || b.body == 0 { 0.28 } else { 0.16 }
         }
         if e.breed == BROOD { look.tint = .Some(0xffbb88) }
-        if cold > 0.0 { look.tint = .Some(0x77d4ff) }
+        if cold > 0.0 { look.tint = .Some(if boss(e.breed) { 0xd3e7ff } else { 0x77d4ff }) }
         if hit > 0.12 || cold > 0.0 {
             look.rim = .Some(if hit > 0.12 { 0xffc477 } else { 0x48baff })
-            look.rim_strength = (if e.breed == KING { 0.49 } else { 1.0 }) * (0.79*cold + 1.21*hit)
+            look.rim_strength = (if boss(e.breed) { 0.49 } else { 1.0 }) * (0.79*cold + 1.21*hit)
+        }
+        if boss(e.breed) && slot < g.flares.len() {
+            // Let the lanterns and embers illuminate the face as it turns.
+            let (x,z) = std.f32.sin_cos(e.yaw / DEGREES)
+            let k = g.flares[slot]
+            slot += 1
+            s.scene.lamps[k].position = e.centre().add(math.Vec3.new(x*1.22,1.29,0.74+z*1.22))
+            s.scene.lamps[k].color = if e.ward > 0.0 { 0x39fcd8 } else if e.breed == WYRM { 0xff9848 } else { 0xffb879 }
+            s.scene.lamps[k].intensity = (7.8+1.2*std.f32.sin(t*4.2))*born
+        }
+        if e.ward > 0.0 {
+            look.rim = .Some(0x48ffd8)
+            look.rim_strength = 2.2 + std.f32.sin(t*7.0)*0.54
+            let _ = g.shine(mut s, HALO, e.at.add(up(0.45 + 0.36*std.f32.sin(t*3.0))), math.Vec3.ZERO, math.Vec3.splat(1.68), 0x42f9d4, 1.89)
         }
         s.scene.nodes[n].paint = look
-        if e.breed != KING && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: e.at.add(up(e.lift + b.tall + 0.15)), pct: e.hp / e.full, color: if e.chill > 0.0 { 0x5fd8ff } else { 0xcee978 } }) }
+        if !boss(e.breed) && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: e.at.add(up(e.lift + b.tall + 0.15)), pct: e.hp / e.full, color: if e.chill > 0.0 { 0x5fd8ff } else { 0xcee978 } }) }
     }
 
     for f in g.fallen {
@@ -182,19 +197,19 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         s.scene.nodes[n].paint = b3d.Paint { tint: .Some(0x967272), rim: .Some(0xff833a), rim_strength: 1.17 * (1.0-u), strength: 1.0-u }
     }
 
-    let k = g.flares + g.sites.len()
     for q in g.shots {
         let tangent = q.to.sub(q.from).add(up(q.arc*4.0*(1.0-2.0*q.t)))
         let turn = b3d.aim_z(tangent, q.t*344.0)
         let look = if q.kind == PYRO { CINDER } else if q.kind == FROST { ICICLE } else { NEEDLE }
         let size = if q.kind == PYRO { math.Vec3.splat(0.473) } else { math.Vec3.new(0.418,0.418,0.58) }
         let _ = g.put(mut s, look, q.at, turn, size)
-        if k < s.scene.lamps.len() {
+        if slot < g.flares.len() {
+            let k = g.flares[slot]
             s.scene.lamps[k].position = q.at
             s.scene.lamps[k].color = COLORS[q.kind.to_u64()]
             let power: f32 = if q.kind == PYRO { 7.3 } else { 2.3 }
             s.scene.lamps[k].intensity = power * (q.t*5.0).min(1.0)
-            k += 1
+            slot += 1
         }
     }
     for m in g.meteors {

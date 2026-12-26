@@ -87,7 +87,8 @@ test "repelling the last wave and killing the king are distinct outcomes" {
         let s = b3d.Stage.open(SCENE)?
         let g = Courtyard.start(mut s)?
         for slay in [false, true] {
-            press(mut s, mut g, 'n')
+            press(mut s, mut g, if slay { 'r' } else { 'n' })
+            assert g.chapter == 0
             g.wave = WAVES.len()
             g.fighting = true
             let gone = if slay { 1.0f32 } else { g.fields[g.chapter].roads[0].length - 0.001 }
@@ -221,7 +222,9 @@ test "a locked map can be scouted and a win opens its route on the next load" {
         press(mut s, mut g, 'h')
         press(mut s, mut g, 'n')
         assert g.phase == .Play && g.veteran && g.lives == 12 && g.record() == 3
+        let lamps = s.scene.lamps.len()
         let back = Courtyard.start(mut s)?
+        assert s.scene.lamps.len() == lamps && back.flares == g.flares
         assert back.chapter == 1 && back.veteran && back.book.results[0].stars == 2
     }
 }
@@ -252,5 +255,50 @@ test "Cinder Gate divides the wave but both roads lead to the same crystal" {
         assert g.enemies.len() == 1 && g.enemies[0].road == 1 && g.lives == 19
         for _ in 0..22u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
         assert g.lives == 18
+    }
+}
+
+test "Storm cracks the Admiral's shield before it absorbs the hit" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        g.chapter = 1
+        g.enter(mut s, .Play)
+        g.wave = WAVES.len()
+        g.fighting = true
+        let (at, yaw) = g.along(4.0, 0.0, 0)
+        g.enemies.push(Enemy { id: 1, breed: ADMIRAL, gone: 4.0, at, yaw, hp: 749.0, full: 1000.0 })
+        g.shots.push(Shot { kind: ARCANE, pad: 0, target: 1, from: at, to: at, at, time: DT, arc: 0.0, p: power(ARCANE, 3) })
+        s.tick<Courtyard>(mut g, b3d.Input {})
+        assert g.enemies[0].ward > 0.0 && g.enemies[0].hp == 749.0 - (64.0-13.0)*0.25
+        g.sites[0] = at
+        assert g.build(mut s, 0, STORM)
+        g.towers[0].wait = 0.0
+        s.tick<Courtyard>(mut g, b3d.Input {})
+        assert g.enemies[0].ward == 0.0 && g.enemies[0].hp == 736.25 - (27.0-13.0)
+    }
+}
+
+test "Frost brings the Wyrm into Pyro range while the brood flanks the other side" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        g.chapter = 2
+        g.enter(mut s, .Play)
+        g.wave = WAVES.len()
+        g.fighting = true
+        let (at, yaw) = g.along(5.0, 0.0, 1)
+        g.enemies.push(Enemy { id: 1, breed: WYRM, gone: 5.0, road: 1, at, yaw, hp: 749.0, full: 1000.0 })
+        g.sites[0] = at
+        assert g.build(mut s, 0, PYRO)
+        g.towers[0].wait = 0.0
+        s.tick<Courtyard>(mut g, b3d.Input {})
+        assert g.shots.len() == 0 && g.enemies[0].airborne() && g.enemies.len() == 3
+        assert g.enemies[1].road == 0 && g.enemies[2].breed == WING
+        g.shots.push(Shot { kind: FROST, pad: 1, target: 1, from: at, to: at, at, time: DT, arc: 0.0, p: power(FROST, 1) })
+        for _ in 0..2u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        assert !g.enemies[0].airborne() && g.shots.len() == 1 && g.shots[0].target == 1
+        for _ in 0..115u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        assert g.enemies[0].airborne() && g.enemies[0].hp < 739.0 && g.enemies.len() == 3
     }
 }

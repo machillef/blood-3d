@@ -13,7 +13,8 @@ priv fn Courtyard.makeup(g: Courtyard, wave: u64) -> str {
     for k in 0..LETTERS.len() {
         let n: u64 = 0
         for j in 0..who.len() { if who.byte(j) == LETTERS.byte(k) { n += 1 } }
-        if n > 0 { out = "$out${if out == "" { "" } else { ", " }}$n ${BREEDS[k].name}${if n > 1 { "s" } else { "" }}" }
+        if n > 0 && boss(k.to_u8()) { out = "${BREEDS[k].name}   ·   $out" }
+        else if n > 0 { out = "$out${if out == "" { "" } else { ", " }}$n ${BREEDS[k].name}${if n > 1 { "s" } else { "" }}" }
     }
     out
 }
@@ -28,7 +29,12 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
             b3d.HudStat { text: "${g.lives}", caption: "Crystal", icon: CRYSTAL, color: if g.hurt > 0.0 { 0xff8870 } else { 0xb3eff6 } }
             b3d.HudStat { text: "${g.wave}/${WAVES.len()}", caption: "Wave", icon: PORTAL, color: 0xf7e6c9 }
         ]
-        for e in g.enemies { if e.breed == KING { h.meter = BREEDS[KING.to_u64()].name.clone(); h.meter_pct = e.hp / e.full } }
+        for e in g.enemies { if boss(e.breed) {
+            h.meter = BREEDS[e.breed.to_u64()].name.clone()
+            if e.ward > 0.0 { h.meter = "Admiral   ·   Shielded" }
+            if e.breed == WYRM && !e.airborne() { h.meter = "Wyrm   ·   Grounded" }
+            h.meter_pct = e.hp / e.full
+        } }
     }
     match g.phase {
         .Title => {
@@ -59,7 +65,9 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
         .Won | .Lost => {
             let won = g.phase == .Won
             h.menu_style = if won { "won" } else { "lost" }
-            h.menu_caption = if !won { "The crystal shattered" } else if g.crown { "The king has fallen" } else { "The crystal held" }
+            h.menu_caption = if !won { "The crystal shattered" } else if g.crown {
+                match g.chapter { 1 => "The Admiral has sunk", 2 => "The Wyrm has fallen", _ => "The king has fallen" }
+            } else { "The crystal held" }
             h.menu_title = if won { "Victory" } else { "Defeat" }
             h.menu_text = "Wave ${g.wave}    ·    ${g.kills} slain    ·    ${g.score} points"
             if won {
@@ -100,7 +108,13 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
             else if g.wave == 0 && g.arrival < 0.22 && g.hover.is_none() {
                 h.banner = if (for w in g.towers { if w.kind > 0 { break false } } else { true }) { "Choose a sun mark to build" } else { "Call the first wave" }
             }
-            if g.omen > 0.0 && !g.aiming && g.chosen.is_none() { h.banner = "The King can deal 10 damage to the crystal" }
+            if !g.aiming && g.chosen.is_none() && (g.omen > 0.0 || g.wave == WAVES.len()-1 && !g.fighting) {
+                h.banner = match g.chapter {
+                    1 => "Storm or Meteor breaks the Admiral’s shield"
+                    2 => "Frost grounds the Wyrm for Pyro"
+                    _ => "The King calls hounds and deals 10 damage"
+                }
+            }
             else if !g.aiming && g.chosen.is_none() && g.hover is .Some(p) {
                 let w = g.towers[p]
                 if w.kind > 0 {

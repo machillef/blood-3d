@@ -33,8 +33,9 @@ const DEGREES: f32 = 57.29578
     chill: f32 = 0.0
     flash: f32 = 0.0
     age: f32 = 0.0
-    /// How many quarters of its life the king has lost.
+    /// Last quarter of health crossed by a boss.
     rage: u8 = 0
+    ward: f32 = 0.0
     lift: f32 = 0.0
     lane: f32 = 0.0
 }
@@ -55,7 +56,8 @@ pub struct Courtyard {
     used: Vec<u64> = []
     spell_light: u64 = 0
     sanctum_light: u64 = 0
-    flares: u64 = 0
+    /// One light per site and six shared by the boss and shots, indexed by id on every new game.
+    flares: [u64; 14] = [0; 14]
     fields: Vec<Field> = []
     /// The build positions of the active court.
     sites: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
@@ -120,9 +122,12 @@ pub struct Courtyard {
 pub impl b3d.Game for Courtyard {
     fn start(mut s: b3d.Stage) -> Courtyard fails { b3d.Fault } {
         let g = Courtyard { book: Journal.read(s.progress), spell_light: s.lamp("spell-light")?, sanctum_light: s.lamp("sanctum-light")? }
-        g.flares = s.scene.lamps.len()
-        for k in 0..g.sites.len()+6 {
-            s.scene.lamps.push(b3d.Lamp { id: "flare-$k", shadows: false, intensity: 0.0, range: 3.2, size: 1.34 })
+        for k in 0..g.flares.len() {
+            let id = "flare-$k"
+            g.flares[k] = s.scene.lamp(id) ?? s.scene.lamps.len()
+            if g.flares[k] == s.scene.lamps.len() {
+                s.scene.lamps.push(b3d.Lamp { id, shadows: false, intensity: 0.0, range: 3.2, size: 1.34 })
+            }
         }
         b3d.sound(s.scene)?
         for name in LOOKS { g.copies.push([s.node(name)?]); g.used.push(0) }
@@ -151,6 +156,12 @@ pub impl b3d.Game for Courtyard {
     fn tell(g: Courtyard) -> std.json.Value {
         let built: u64 = 0
         for t in g.towers { if t.kind > 0 { built += 1 } }
+        let (foe, health, stance) = for e in g.enemies {
+            if boss(e.breed) {
+                let state = if e.ward > 0.0 { "shielded" } else if e.airborne() { "flying" } else { "ground" }
+                break (BREEDS[e.breed.to_u64()].name.clone(), e.hp.ceil().to_u64(), state)
+            }
+        } else { ("", 0u64, "") }
         b3d.obj()
             .put("phase", b3d.text(match g.phase { .Title => "title", .Campaign => "campaign", .Play => "play", .Pause => "pause", .Boon => "boon", .Won => "won", .Lost => "lost" }))
             .put("gold", b3d.count(g.gold.to_u64()))
@@ -160,7 +171,11 @@ pub impl b3d.Game for Courtyard {
             .put("enemies", b3d.count(g.enemies.len()))
             .put("towers", b3d.count(built))
             .put("score", b3d.count(g.score.to_u64()))
-            .put("king_slain", b3d.flag(g.crown))
+            .put("king_slain", b3d.flag(g.chapter == 0 && g.crown))
+            .put("boss_slain", b3d.flag(g.crown))
+            .put("boss", b3d.text(foe))
+            .put("boss_hp", b3d.count(health))
+            .put("boss_state", b3d.text(stance))
             .put("chapter", b3d.count(g.chapter+1))
             .put("veteran", b3d.flag(g.veteran))
             .put("stars", b3d.count(g.stars.to_u64()))

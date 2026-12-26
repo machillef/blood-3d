@@ -10,6 +10,7 @@ from harbor import harbor
 from relics import pad, portal, sanctum
 from salvo import cinder, dart
 from towers import POWER, tower
+from wardens import admiral, wyrm
 
 # Keep the original filenames for scenes that already reference these assets.
 STATIC = {
@@ -25,6 +26,8 @@ STATIC = {
     "icicle": lambda path: dart(path, ice=True),
 }
 CREATURES = {
+    "admiral": admiral,
+    "wyrm": wyrm,
     "slime": skitter,
     "goblin": hound,
     "bat": wing,

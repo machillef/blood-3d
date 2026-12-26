@@ -59,6 +59,17 @@ class Rig:
                 ranges.append((name, start, len(mesh.points)))
         self.poses[name] = (Vector(joint), motion)
 
+    def hinge(self, name, parent, joint, axis, turn):
+        """Bake the parent rotation into a child pivot in armature space."""
+        point, pose = self.poses[parent]
+        arm = Vector(joint) - point
+
+        def bend(t):
+            offset, rotation = pose(t)
+            return offset + (rotation @ arm - arm), rotation @ Quaternion(axis, turn(t))
+
+        self.bind(name, joint, bend)
+
     def body(self, t):
         return Vector((self.roll * 0.53 * sin(t * tau), 0, self.bounce * (1 + cos(t * 2 * tau)))), Quaternion(
             (0, 1, 0), self.roll * sin(t * tau)
@@ -273,6 +284,7 @@ def wing(path):
     """Finger bones and webbing are one rigid fan on each side of a small torso."""
     rig = Rig("#ff625f", 17, 0.026, 0.043)
     hide, plate, ember = rig.flesh, rig.armour, rig.fire
+    hide.mat.use_backface_culling = False
     shell(hide, (0, 0.063, 0.33), (0.184, 0.461, 0.212), DARK)
     shell(plate, (0, -0.212, 0.388), (0.235, 0.27, 0.189), "#74466c")
     hide.sweep([(0, 0.239, 0.37), (0, 0.561, 0.319), (0, 0.877, 0.456)], [0.133, 0.079, 0.006], DARK, 5)

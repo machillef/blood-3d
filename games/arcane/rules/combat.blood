@@ -18,7 +18,7 @@ priv fn Courtyard.enemy(mut g: Courtyard, breed: u8, gone: f32, road: u64) -> En
     let late = g.wave.to_f32() - 1.0
     let hp = BREEDS[breed.to_u64()].hp * (if g.chapter == 1 { 1.24 } else { 1.0 }) * (if g.veteran { 1.18 } else { 1.0 }) * (1.3 + late * 0.60 + late * late * 0.08)
     let side: f32 = if g.next_id % 2 == 0 { -1.0 } else { 1.0 }
-    let lane: f32 = side * (if breed == KING || breed == SIEGE { 0.0 } else if breed == BROOD { 0.11 } else { 0.308 })
+    let lane: f32 = side * (if boss(breed) || breed == SIEGE { 0.0 } else if breed == BROOD { 0.11 } else { 0.308 })
     let (at, yaw) = g.along(gone,lane,road)
     g.next_id += 1
     Enemy { id: g.next_id, breed, hp, full: hp, gone, road, at, yaw, lane, age: g.roll() * 2.0 }
@@ -44,14 +44,15 @@ fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
                 let e = g.enemy(k.to_u8(), 0.0, g.next_road)
                 g.next_road = (g.next_road + 1) % g.fields[g.chapter].roads.len()
                 g.enemies.push(e)
-                if k.to_u8() == KING {
-                    g.omen = 2.75
+                if boss(k.to_u8()) {
+                    g.omen = 3.6
+                    let color: u32 = if e.breed == ADMIRAL { 0x32ffe2 } else if e.breed == WYRM { 0xff6709 } else { 0xf72c54 }
                     g.shake = 0.63
-                    g.flare(e.at.add(up(1.37)), 0xee3761, 2.1)
-                    s.fx.ripple(e.at.add(up(0.15)), 0xf72c54, 3.4, 1.2)
+                    g.flare(e.at.add(up(1.37)), color, 2.1)
+                    s.fx.ripple(e.at.add(up(0.15)), color, 3.4, 1.2)
                     s.fx.sparks(e.at.add(up(0.77)), 0xff5c2c, 25, 5.8)
                     s.tone(0, 118.0, 28.0, 0.82, 0.47, -0.4)
-                    s.sound("king", 1.0, -0.4)
+                    s.sample(b3d.Sample { id: "king", gain: 1.0, pan: -0.4, rate: if e.breed == ADMIRAL { 0.72 } else if e.breed == WYRM { 1.26 } else { 1.0 } })
                 }
             } }
         }
@@ -92,20 +93,37 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
         e.chill = (e.chill - DT).max(0.0)
         if e.chill == 0.0 { e.slow = 0.0 }
         e.flash = (e.flash - DT * 5.0).max(0.0)
-        // The king shrugs off most of the cold.
+        e.ward = (e.ward - DT).max(0.0)
         let pace = g.pace(e)
         e.gone += b.speed * pace * DT
         e.age += DT * pace
         let (at, yaw) = g.along(e.gone,e.lane,e.road)
         e.at = at
         e.yaw = yaw
-        e.lift = if e.breed == WING { 1.28 + std.f32.sin(e.age * 5.0)*0.15 } else { 0.0 }
-        if e.breed == KING && e.hp > 0.0 {
+        if e.breed == WING { e.lift = 1.28 + std.f32.sin(e.age * 5.0)*0.15 }
+        if e.breed == WYRM {
+            let goal = if e.airborne() { 1.42 + std.f32.sin(e.age * 5.236)*0.16 } else { 0.14 }
+            e.lift += (goal-e.lift).max(-0.1).min(0.054)
+        }
+        if boss(e.breed) && e.hp > 0.0 {
             let lost = ((1.0 - e.hp / e.full) * 4.0).to_u8()
             if lost > e.rage {
                 e.rage = lost
-                for k in 0..4u64 { let kid = g.enemy(HOUND, (e.gone - 0.5 * k.to_f32()).max(0.0),e.road); g.births.push(kid) }
-                s.fx.ripple(e.at.add(up(0.148)), 0xff4a7a, 4.0, 0.47)
+                if e.breed == ADMIRAL {
+                    e.ward = 5.0
+                    s.fx.ripple(e.at.add(up(0.14)), 0x29f7d3, 4.0, 0.7)
+                    g.say(e.at.add(up(2.8)), "Shield", 0x90ffda)
+                } else {
+                    // The Wyrm sends its brood down the other approach.
+                    let wings = e.breed == WYRM
+                    let road = if wings { 1-e.road } else { e.road }
+                    let from = if wings { g.fields[g.chapter].roads[road].length * e.gone / g.fields[g.chapter].roads[e.road].length - 2.0 } else { e.gone }
+                    for k in 0..(if wings { 2u64 } else { 4u64 }) {
+                        let kid = g.enemy(if wings { WING } else { HOUND }, (from-0.5*k.to_f32()).max(0.0), road)
+                        g.births.push(kid)
+                    }
+                    s.fx.ripple(e.at.add(up(0.148)), 0xff4a7a, 4.0, 0.47)
+                }
                 g.shake = 0.45
                 s.sound("king", 0.7, pan(e.at.x))
             }
@@ -122,6 +140,7 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
         g.enemies[i] = e
     }
     if g.lives == 0 {
+        g.enemies = [e for e in g.enemies if e.hp > 0.0]
         g.phase = .Lost
         g.chosen = .None
         g.aiming = false
@@ -146,7 +165,7 @@ fn Tower.tip(t: Tower) -> math.Vec3 {
 fn Tower.worth(t: Tower, e: Enemy, field: Field) -> f32 {
     let ahead = field.progress(e)
     if t.priority == 1 { return e.hp + ahead * 0.0001 }
-    if t.priority == 2 { return ahead + (if e.breed == WING { field.length } else { 0.0 }) }
+    if t.priority == 2 { return ahead + (if e.airborne() { field.length } else { 0.0 }) }
     ahead + (if t.kind == FROST && e.chill < 0.15 { 6.0 } else { 0.0 })
 }
 
@@ -162,7 +181,7 @@ priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
         let (best, most): (Option<Enemy>, f32) = (.None, -1.0)
         let incoming: Option<Enemy> = .None
         for e in g.enemies {
-            if e.hp <= 0.0 || t.kind == PYRO && e.breed == WING { continue }
+            if e.hp <= 0.0 || t.kind == PYRO && e.airborne() { continue }
             let gap = flat_gap(e.at, g.sites[p])
             if e.gone < 0.6 || gap > w.range {
                 if gap < w.range + 0.71 && incoming.is_none() { incoming = .Some(e) }
@@ -287,7 +306,7 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
             let e = g.enemies[k]
             let d = flat_gap(e.at, q.to)
             let main = e.id == q.target
-            if e.hp <= 0.0 || !main && (q.p.splash <= 0.0 || d > q.p.splash) || q.kind == PYRO && (d > q.p.splash || e.breed == WING) { continue }
+            if e.hp <= 0.0 || !main && (q.p.splash <= 0.0 || d > q.p.splash) || q.kind == PYRO && (d > q.p.splash || e.airborne()) { continue }
             let part: f32 = if q.kind == PYRO { 1.0 - 0.35 * d / q.p.splash } else if main { 1.0 } else { 0.55 }
             if q.p.slow > 0.0 {
                 g.enemies[k].slow = e.slow.max(q.p.slow)
@@ -344,6 +363,13 @@ priv fn Courtyard.wound(mut g: Courtyard, mut s: b3d.Stage, k: u64, damage: f32,
     if e.hp <= 0.0 { return }
     let b = BREEDS[e.breed.to_u64()]
     let real = (damage - (if by == METEOR { 0.0 } else { b.armor })).max(damage * 0.25) * (if g.boons[2] && e.chill > 0.0 { 1.25 } else { 1.0 })
+    if e.ward > 0.0 {
+        if by == STORM || by == METEOR {
+            g.enemies[k].ward = 0.0
+            s.fx.sparks(e.centre(), 0x64ffe4, 16, 5.6)
+            s.tone(1, 1140.0, 151.0, 0.23, 0.12, pan(e.at.x))
+        } else { real *= 0.25 }
+    }
     g.enemies[k].hp -= real
     g.enemies[k].flash = 1.0
     if g.enemies[k].hp > 0.0 { return }
@@ -366,22 +392,22 @@ priv fn Courtyard.wound(mut g: Courtyard, mut s: b3d.Stage, k: u64, damage: f32,
         g.say(pay, "+$gold", 0xffe07a)
         g.pops[g.pops.len()-1].gold = gold
     }
-    let duration: f32 = if e.breed == KING { 0.91 } else if e.breed == SIEGE { 0.51 } else { 0.31 }
+    let duration: f32 = if boss(e.breed) { 0.91 } else if e.breed == SIEGE { 0.51 } else { 0.31 }
     g.fallen.push(Fall { body: e, duration })
     let spark: u32 = if e.chill > 0.0 { 0x92dfff } else if e.breed == WING { 0xf06a58 } else { 0xffbf66 }
-    s.fx.sparks(e.centre(), spark, if e.breed == KING { 40 } else { 7 }, if e.breed == KING { 8.0 } else { 3.2 })
+    s.fx.sparks(e.centre(), spark, if boss(e.breed) { 40 } else { 7 }, if boss(e.breed) { 8.0 } else { 3.2 })
     s.fx.drift(e.centre(), up(1.86), 0xffdf68, 0.133, 0.54, 2.43)
     let pitch = (1.29 - b.size*0.28 + (e.id%7).to_f32()*0.027) * (if e.breed == SIEGE { 0.66 } else { 1.0 })
     s.sample(b3d.Sample { id: "pop", gain: if e.breed == HATCHLING { 0.52 } else { 0.86 }, rate: pitch, pan: pan(e.at.x) })
     if e.breed == BROOD { for j in 0..3u64 { let kid = g.enemy(HATCHLING, (e.gone - 0.45 * j.to_f32()).max(0.0),e.road); g.births.push(kid) } }
-    if e.breed == KING {
+    if boss(e.breed) {
         g.crown = true
         g.shake = 0.87
         s.fx.ripple(e.at.add(up(0.148)), 0xffd75e, 5.0, 0.47)
         g.flare(e.at.add(up(1.5)), 0xffd75e, 3.0)
         s.fx.blast(e.at.add(up(1.4)), 0xffa030, 2.6)
         s.sound("meteor", 0.8, pan(e.at.x))
-        for i in 0..g.enemies.len() { if g.enemies[i].breed != KING && g.enemies[i].hp > 0.0 { g.wound(mut s, i, 9999.0, 99, METEOR) } }
+        for i in 0..g.enemies.len() { if !boss(g.enemies[i].breed) && g.enemies[i].hp > 0.0 { g.wound(mut s, i, 9999.0, 99, METEOR) } }
     }
 }
 
