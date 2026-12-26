@@ -54,7 +54,7 @@ pub fn Library.cast(mut lib: Library, s: Scene, dir: str) -> Cast needs { std.sy
 /// One mesh part to draw. `joints` is where its skin starts in the list of joints.
 @derive(Copy)
 pub struct Draw { pub node: u64, pub model: u64, pub mesh: u64, pub part: u64, pub world: math.Transform, pub joints: Option<u64> }
-pub struct Posed { pub worlds: Vec<math.Transform>, pub draws: Vec<Draw>, pub joints: Vec<math.Transform>, pub hash: str }
+pub struct Posed { pub shown: Vec<bool>, pub worlds: Vec<math.Transform>, pub draws: Vec<Draw>, pub joints: Vec<math.Transform>, pub hash: str }
 
 priv fn radians(d: math.Vec3) -> math.Vec3 { d.scale(PI / 180.0) }
 /// A full turn is 360. Taken in double precision, so that it stays exact after hours of ticks.
@@ -86,11 +86,10 @@ pub fn Digest.place(mut d: Digest, t: math.Transform) { d.vec(t.x_axis); d.vec(t
 
 /// Everything at the scene's tick. The hash covers the tick, every node and bone, and every body.
 pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
-    let out = Posed { worlds: [], draws: [], joints: [], hash: "" }
+    let out = Posed { shown: [true for _ in s.nodes], worlds: [], draws: [], joints: [], hash: "" }
     let d = Digest {}
     d.word(s.tick)
     let ready: Vec<bool> = [false for _ in s.nodes]
-    let shown: Vec<bool> = [true for _ in s.nodes]
     out.worlds = [math.Transform.IDENTITY for _ in s.nodes]
     // Nodes may come in any order in the file, so walk up from each one to the first that is done.
     for i in 0..s.nodes.len() {
@@ -102,7 +101,7 @@ pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
             let own = local(s.nodes[k], s.tick)
             let up = if s.nodes[k].parent == "" { Option<u64>.None } else { s.find(s.nodes[k].parent) }
             out.worlds[k] = if up is .Some(p) { out.worlds[p].mul(own) } else { own }
-            shown[k] = !s.nodes[k].hidden && (if up is .Some(p) { shown[p] } else { true })
+            out.shown[k] = !s.nodes[k].hidden && (if up is .Some(p) { out.shown[p] } else { true })
             ready[k] = true
         }
     }
@@ -136,7 +135,7 @@ pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed {
         }
         let bones = if clip_b.is_some() && blend > 0.0 { m.pose_blend(clip, time, clip_b, time_b, blend) } else { m.pose(clip, time) }
         if clip.is_some() || (clip_b.is_some() && blend > 0.0) { for b in bones { d.place(b) } }
-        if !shown[i] { continue }
+        if !out.shown[i] { continue }
         for b in 0..bones.len() {
             let .Some(mesh) = m.bones[b].mesh else { continue }
             let joints: Option<u64> = .None

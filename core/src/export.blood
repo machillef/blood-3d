@@ -174,17 +174,6 @@ priv fn add_part_primitive(mut w: Writer3, p: Part, k: Material, mat_id: u64, ba
     obj().put("attributes", (move a).done()).put("indices", count(w.numbers(index, p.index.len(), 5125, "SCALAR", .None))).put("material", count(mat_id)).done()
 }
 
-/// Whether node `i` and all of its ancestors are visible (not hidden).
-priv fn node_visible(s: Scene, i: u64) -> bool {
-    let at = i
-    for _ in 0..=s.nodes.len() {
-        if s.nodes[at].hidden { return false }
-        let .Some(up) = s.find(s.nodes[at].parent) else { return true }
-        at = up
-    }
-    true
-}
-
 priv fn gcd_u64(a: u64, b: u64) -> u64 {
     let (x, y) = (a, b)
     while y > 0 { let t = x % y; x = y; y = t }
@@ -277,11 +266,10 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     for i in 0..s.nodes.len() { if s.find(s.nodes[i].parent) is .Some(p) { children[p].push(i) } else { roots.push(i) } }
 
     // Decide which scene nodes keep live rigs/clips (opt.rig && visible in parent chain && model has skins or clips).
-    let visible: Vec<bool> = [node_visible(s, i) for i in 0..s.nodes.len()]
     let live_rig: Vec<bool> = []
     let animated_models: u64 = 0
     for i in 0..s.nodes.len() {
-        let keep = opt.rig && visible[i] && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false })
+        let keep = opt.rig && posed.shown[i] && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false })
         live_rig.push(keep)
         if keep { animated_models += 1 }
     }
@@ -385,7 +373,7 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     }
 
     // 3. Export procedural node motions (Spin/Bob/Sway) as glTF keyframe animations when opt.rig is on.
-    let trs_node: Vec<bool> = [opt.rig && visible[i] && s.nodes[i].motion.len() > 0 for i in 0..s.nodes.len()]
+    let trs_node: Vec<bool> = [opt.rig && posed.shown[i] && s.nodes[i].motion.len() > 0 for i in 0..s.nodes.len()]
     for i in 0..s.nodes.len() {
         if !trs_node[i] { continue }
         let n = s.nodes[i]
@@ -484,6 +472,7 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
             extra_nodes.push(obj().put("name", text("sun")).put("matrix", matrix_json(sun_t)).put("extensions", obj().put("KHR_lights_punctual", obj().put("light", count(li)).done()).done()).done())
         }
         for l in s.lamps {
+            if !l.shown(s,posed) { continue }
             let lc = linear(l.color)
             let li = lights.len()
             lights.push(obj().put("name", text(l.id)).put("type", text("point")).put("color", exact3(lc)).put("intensity", exact(l.intensity)).put("range", exact(l.range)).done())
@@ -536,11 +525,10 @@ pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_pat
     let all = boxes(posed, lib)
     let triangles: u64 = 0
     for d in posed.draws { triangles += lib.models[d.model].meshes[d.mesh].parts[d.part].index.len() / 3 }
-    let visible: Vec<bool> = [node_visible(s, i) for i in 0..s.nodes.len()]
     let live_rig: Vec<bool> = []
     let animated_models: u64 = 0
     for i in 0..s.nodes.len() {
-        let keep = rig && visible[i] && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false })
+        let keep = rig && posed.shown[i] && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false })
         live_rig.push(keep)
         if keep { animated_models += 1 }
     }
@@ -564,7 +552,7 @@ pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_pat
             }
         }
         let motion_clips: Vec<std.json.Value> = []
-        if rig && visible[i] && n.motion.len() > 0 {
+        if rig && posed.shown[i] && n.motion.len() > 0 {
             let plans = plan_node_motions(n.id, n.motion)?
             for plan in plans {
                 motion_clips.push(text(plan.name))
@@ -576,7 +564,7 @@ pub fn export_manifest(s: Scene, lib: Library, cast: Cast, posed: Posed, glb_pat
             .put("id", text(n.id))
             .put("parent", text(n.parent))
             .put("kind", text(kind))
-            .put("hidden", flag(!visible[i]))
+            .put("hidden", flag(!posed.shown[i]))
             .put("world_position", about3(posed.worlds[i].translation))
             .put("rotation_deg", about3(n.rotation))
             .put("scale", about3(n.scale))

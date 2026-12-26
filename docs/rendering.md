@@ -22,6 +22,10 @@ off on fill lamps and frequent flashes with `shadows: false`. Both backends
 allow up to eight lamps with shadows. Low and Medium keep sunlight shadows
 and treat local sources as fills.
 
+A point light with a `parent` uses the same transform and visibility as
+that node. Hiding an ancestor turns the lamp off. Reopening a scene
+section restores the light with its original colour and intensity.
+
 ### Shadows from a local light
 
 High and Ultra render six views of the scene around each active shadowed

@@ -368,6 +368,29 @@ test "live lighting skips dark lamps while native shadow indices remain stable" 
     }
 }
 
+test "hiding scenery takes its lamps out of the live frame and preserves native shadow indices" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r#"{"id":"stone","shape":{"kind":"box"}}"#)?
+        s.nodes.push(Node { id: "wick", parent: "stand" })
+        s.nodes.push(Node { id: "stand", hidden: true })
+        s.lamps = [Lamp { id: "fill", parent: "wick", shadows: false }, Lamp { id: "key", parent: "wick" }, Lamp { id: "sunset", position: math.Vec3.new(0.0,1.0,3.0) }]
+        let lib = Library.new()
+        let cast = lib.cast(s, "")
+        let posed = pose(s,lib,cast)
+        let shot = Shot { w: 64, h: 64, camera: s.camera, passes: 1 }
+        let sent = Sent.new()
+        let live = pack_live(s, lib, posed, mut sent, shot)?
+        assert live.lamps == 1 && live.globals[106] == 3.0
+        let all = boxes(posed,lib)
+        let still = globals(s,posed,all[0],shot,0,1.0,[1,2])
+        assert still[71] == 2.0 && still[108] == 0.0 && still[116] > 0.0
+        assert sides(s, posed, all, 0)[0] >= 6
+        s.nodes[2].hidden = false
+        let again = pack_live(s,lib,pose(s,lib,cast),mut sent,shot)?
+        assert again.lamps == 3
+    }
+}
+
 test "unshadowed lamps use no cube and never shift the cubes of their neighbours" {
     provide { std.sys.MemFs, NoGpu } {
         let s = scene_of(r#"{"id":"rock","shape":{"kind":"box"},"position":[1,0,0]}"#)?

@@ -548,8 +548,15 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
 /// The part of `offset + i * step` behind the point: an even spread at any count.
 priv fn spread(i: u32, step: f32) -> f32 { let x = 0.5 + i.to_f32() * step; x - x.floor() }
 
+fn Lamp.shown(l: Lamp, s: Scene, posed: Posed) -> bool {
+    if l.parent != "" && s.find(l.parent) is .Some(i) { return posed.shown[i] }
+    true
+}
+pub fn Lamp.active(l: Lamp, s: Scene, posed: Posed) -> bool {
+    l.intensity > 0.0 && l.color != 0 && l.shown(s,posed)
+}
 priv fn centre(s: Scene, posed: Posed, l: Lamp) -> math.Vec3 {
-    if s.find(l.parent) is .Some(p) { posed.worlds[p].transform_point3(l.position) } else { l.position }
+    if l.parent != "" && s.find(l.parent) is .Some(p) { posed.worlds[p].transform_point3(l.position) } else { l.position }
 }
 /// One shadow cube takes its turn each pass, from another point of its bulb.
 priv fn bulb(s: Scene, posed: Posed, cubes: [u64], k: u64, i: u32) -> math.Vec3 {
@@ -569,7 +576,7 @@ priv fn casts(s: Scene, posed: Posed, cubes: [u64], all: [math.Aabb], i: u32, pa
     let out: Vec<u32> = []
     for k in 0..cubes.len() {
         if i > 0 && i.to_u64() % cubes.len() != k { continue }
-        if s.lamps[cubes[k]].intensity == 0.0 || s.lamps[cubes[k]].color == 0 { lit[k] = 0; continue }
+        if !s.lamps[cubes[k]].active(s,posed) { lit[k] = 0; continue }
         let at = bulb(s, posed, cubes, k, i)
         let masks = [if some(b) { cube_mask(b, at, s.lamps[cubes[k]].range, 1.0) } else { 0u32 } for b in all]
         let near = [n for n in 0..all.len() if masks[n] != 0]
@@ -693,10 +700,10 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
         put3(mut out, bulb(s, posed, cubes, k, i), l.range)
         // Preserve the sign for shadowed points too. The separate 10 cm
         // attenuation floor in the shader must not broaden the highlight.
-        put3(mut out, linear(l.color).scale(l.intensity), -(0.25 * l.size * l.size).max(1.0e-12))
+        put3(mut out, if l.active(s,posed) { linear(l.color).scale(l.intensity) } else { math.Vec3.ZERO }, -(0.25 * l.size * l.size).max(1.0e-12))
     }
     for l in s.lamps {
-        if (cubes.len() > 0 && l.shadows) || l.intensity == 0.0 || l.color == 0 { continue }
+        if (cubes.len() > 0 && l.shadows) || !l.active(s,posed) { continue }
         put3(mut out, centre(s, posed, l), l.range)
         put3(mut out, linear(l.color).scale(l.intensity), 0.25 * l.size * l.size)
     }
