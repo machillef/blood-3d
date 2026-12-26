@@ -425,7 +425,14 @@ try {
     await page.mouse.click(551, 327);
     const impact = await page.evaluate(() => {
       const b = window.__B3D, gl = document.querySelector("#gl").getContext("webgl2");
-      const draw = gl.drawArraysInstanced;
+      const draw = gl.drawArraysInstanced, elements = gl.drawElements;
+      let straight = null;
+      gl.drawElements = function(...args) {
+        if (straight == null && gl.isEnabled(gl.BLEND) && gl.isEnabled(gl.STENCIL_TEST)) {
+          straight = gl.getParameter(gl.BLEND_SRC_RGB) === gl.SRC_ALPHA;
+        }
+        elements.apply(this, args);
+      };
       const read = () => {
         const pixels = new Uint8Array(320*280*4);
         gl.readPixels(391,253,320,280,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
@@ -443,12 +450,14 @@ try {
         for (let i=0; i<on.length; i+=4) {
           if (Math.abs(on[i]-off[i])+Math.abs(on[i+1]-off[i+1])+Math.abs(on[i+2]-off[i+2]) > 18) changed++;
         }
-        return { changed, error: gl.getError() };
+        return { changed, straight, error: gl.getError() };
       } finally {
         gl.drawArraysInstanced = draw;
+        gl.drawElements = elements;
       }
     });
     assert.equal(impact.error, 0);
+    assert.equal(impact.straight, true, JSON.stringify(impact));
     assert.ok(impact.changed > 700 && impact.changed < 40000, JSON.stringify(impact));
     // A normal replay never writes to either player or test storage. The opt-in
     // slot exercises real browser reloads without touching a player's records.
