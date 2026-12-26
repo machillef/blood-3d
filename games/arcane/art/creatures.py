@@ -113,7 +113,7 @@ class Rig:
         scene.frame_end = self.period + 1
         parts = []
         for batch, groups in self.groups.items():
-            obj = batch.object()
+            obj = batch.object(polish=0.73 if batch is self.flesh else 0.64 if batch is self.armour else 0)
             if obj is None:
                 continue
             parts.append(obj)

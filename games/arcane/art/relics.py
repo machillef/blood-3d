@@ -5,7 +5,7 @@ from math import cos, sin, tau
 
 import numpy as np
 
-from craft import Batch, circle, radial, tint
+from craft import Batch, circle, radial, tint, weather
 from courts import grain
 from materials import (
     clear_scene,
@@ -246,8 +246,9 @@ def portal(path):
         "#ecacff",
         (0, 0.33, 0),
     )
-    for batch in (arch, trim):
-        batch.object()
+    weather(arch, trim)
+    arch.object(polish=0.36)
+    trim.object(polish=0.73)
     loop(pivot(rune.object(), (0, 0.22, 1.38)), 2, grow=0.012)
     export_glb(path)
 
@@ -407,7 +408,9 @@ def sanctum(path):
         heart.lathe(
             x, y, [(0.005, z - 0.29), (0.105, z + 0.012), (0.082, z + 0.077), (0.004, z + 0.29)], "#c7fff9", 5
         )
-    for batch in (altar, trim, light):
-        batch.object()
+    weather(altar, trim)
+    altar.object(polish=0.62)
+    trim.object(polish=0.84)
+    light.object()
     loop(pivot(heart.object(), (0, 0, 1.68)), 4, turn=(0, 0, 1), lift=0.119)
     export_glb(path)

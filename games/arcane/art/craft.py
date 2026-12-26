@@ -6,6 +6,8 @@ from math import cos, sin, tau
 import bpy
 import numpy as np
 from mathutils import Vector
+from mathutils.bvhtree import BVHTree
+from mathutils.geometry import normal
 
 from materials import hex_to_linear
 
@@ -27,6 +29,38 @@ def radial(x, y, r, a, z):
 
 def circle(x, y, z, r, sides, phase=0):
     return [radial(x, y, r, tau * i / sides + phase, z) for i in range(sides)]
+
+
+def weather(*parts):
+    """Bake grime where a brush can't reach. Only include pieces that move together."""
+    points, faces = [], []
+    for part in parts:
+        start = len(points)
+        faces.extend(tuple(v + start for v in f) for f in part.faces)
+        points.extend(part.points)
+    surface = BVHTree.FromPolygons(points, faces)
+    rays = []
+    for i in range(24):
+        a, u = i * 2.3999632, (i + 0.5) / 24
+        rays.append(Vector((cos(a) * u**0.5, sin(a) * u**0.5, (1 - u) ** 0.5)))
+    for part in parts:
+        normals = [Vector() for _ in part.points]
+        for face in part.faces:
+            n = normal([Vector(part.points[k]) for k in face])
+            for k in face:
+                normals[k] += n
+        for i, n in enumerate(normals):
+            if n.length < 0.0001:
+                continue
+            n.normalize()
+            origin = Vector(part.points[i]) + n * 0.008
+            frame = n.to_track_quat("Z", "X")
+            dirt = 0
+            for ray in rays:
+                d = surface.ray_cast(origin, frame @ ray, 0.29)[3]
+                if d is not None:
+                    dirt += 1 - d / 0.29
+            part.colours[i] = tint(part.colours[i], 1.09 - 0.82 * min(1, 1.7 * dirt / len(rays)))
 
 
 class Batch:
@@ -183,13 +217,24 @@ class Batch:
                 k = len(self.points) - 4
                 self.faces.append((k, k + 1, k + 3, k + 2))
 
-    def object(self, *, atlas=None, uvs=None):
+    def object(self, *, atlas=None, uvs=None, polish=0):
         if not self.points:
             return None
         mesh = bpy.data.meshes.new(self.name)
-        mesh.from_pydata(self.points, [], self.faces, shade_flat=not self.smooth)
+        mesh.from_pydata(self.points, [], self.faces, shade_flat=not (self.smooth or polish))
         mesh.materials.append(self.mat)
         mesh.update()
+        if polish:
+            # Bend the highlight across shallow facets but preserve the section
+            # at sharp corners. No extra triangles on slender metal filigree.
+            normals = []
+            for face in mesh.polygons:
+                n = face.normal
+                for i in face.vertices:
+                    v = mesh.vertices[i].normal
+                    w = max(0.15, min(1, (n.dot(v) - 0.22) / 0.69))
+                    normals.append(n.lerp(v, w * polish).normalized())
+            mesh.normals_split_custom_set(normals)
         col = mesh.color_attributes.new(name="Color", type="BYTE_COLOR", domain="POINT")
         mesh.color_attributes.active_color = col
         rgba = np.ones((len(self.points), 4), np.float32)

@@ -3,7 +3,7 @@
 from math import cos, sin, tau
 from random import Random
 
-from craft import Batch, radial, tint
+from craft import Batch, radial, tint, weather
 from courts import grain
 from materials import clear_scene, export_glb, loop, mat_simple_gloss, pivot
 from relics import GOLD, HONEY, IVORY, PATINA, SLATE, STEEL, alloy, jewel
@@ -18,29 +18,32 @@ POWER = {
 
 
 def pedestal(kind, level, stone, brass, seams):
+    """A lancet arcade, a brick furnace, ice in a silver cage or a coiled conductor."""
     h = {"arcane": 0.94, "pyro": 0.69, "frost": 0.67, "storm": 0.86}[kind] + (level - 1) * 0.096
-    sides = 8 if kind != "frost" else 6
+    sides = {"arcane": 8, "pyro": 10, "frost": 6, "storm": 12}[kind]
     trim = STEEL if kind == "frost" else GOLD
-    base = {"arcane": "#575070", "pyro": "#553b33", "frost": "#81aabe", "storm": "#435557"}[kind]
+    base = {"arcane": "#685982", "pyro": "#684238", "frost": "#778f9f", "storm": "#364053"}[kind]
     phase = tau / (2 * sides)
+    waist = {"arcane": 0.317, "pyro": 0.517, "frost": 0.374, "storm": 0.286}[kind]
     stone.lathe(
         0,
         0,
         [
-            (0.661, 0.053),
-            (0.671, 0.136),
-            (0.53, 0.214),
+            (0.666, 0.042, 0.45),
+            (0.692, 0.113, 0.82),
+            (0.634, 0.179, 1.45),
+            (0.53, 0.217),
             (0.53, 0.292),
-            (0.47, 0.348),
-            (0.365, h - 0.131),
-            (0.40, h - 0.064),
+            (waist + 0.05, 0.349),
+            (waist, h - 0.131),
+            (0.4, h - 0.064),
             (0.4, h),
         ],
         base,
         sides,
         phase,
     )
-    brass.lathe(0, 0, [(0.566, 0.224), (0.585, 0.268), (0.536, 0.306)], trim, sides, phase)
+    brass.lathe(0, 0, [(0.559, 0.202), (0.593, 0.238), (0.565, 0.291), (0.527, 0.307)], trim, sides, phase)
     brass.lathe(
         0,
         0,
@@ -49,31 +52,99 @@ def pedestal(kind, level, stone, brass, seams):
         sides,
         phase,
     )
-    seams.lathe(0, 0, [(0.405, h - 0.108), (0.417, h - 0.061)], IVORY, sides, phase)
+    if kind in ("arcane", "frost"):
+        seams.lathe(0, 0, [(0.411, h - 0.108), (0.422, h - 0.061)], IVORY, sides, phase, caps=False)
+    if kind == "storm":
+        for i in range(2 + level):
+            z = 0.332 + (h - 0.488) * i / (2 + level)
+            r = 0.429 - i * 0.013
+            brass.lathe(
+                0, 0, [(r * 0.78, z), (r, z + 0.017), (r, z + 0.056), (r * 0.78, z + 0.078)], "#c68452", 12
+            )
+            seams.lathe(0, 0, [(0.342, z + 0.069), (0.331, z + 0.131)], IVORY, 12, caps=False)
+        for k in range(4):
+            a = tau * k / 4
+            brass.sweep(
+                [
+                    radial(0, 0, r, a + da, z)
+                    for r, da, z in [
+                        (0.57, 0, 0.159),
+                        (0.53, 0, 0.369),
+                        (0.463, 0.57, h - 0.202),
+                        (0.437, 0.8, h + 0.016),
+                    ]
+                ],
+                [0.106, 0.088, 0.052, 0.093],
+                PATINA,
+                6,
+            )
+        return h
     for k in range(sides):
         a = tau * k / sides
-        column = [
-            radial(0, 0, 0.536, a, 0.176),
-            radial(0, 0, 0.482, a, 0.42),
-            radial(0, 0, 0.382, a, h - 0.082),
-        ]
-        stone.sweep(column, [0.122, 0.085, 0.043], tint(base, 1.48), 4)
-        if level >= 2:
+
+        def p(r, z, da=0):
+            return radial(0, 0, r, a + da, z)
+
+        if kind == "pyro":
+            x, y, _ = p(0.567, 0)
+            stone.block(x, y, 0.181, 0.208, 0.206, h - 0.223, tint(base, 0.8 + 0.2 * (k % 3)), 0.049, a)
+            brass.block(x, y, h - 0.158, 0.223, 0.235, 0.079, HONEY, 0.02, a)
+            brass.beam(p(0.647, h - 0.238), p(0.691, h - 0.238), 0.054, GOLD, 0.039, 6)
+            if level >= 2 or k % 2 == 0:
+                seams.beam(p(0.557, 0.312, phase), p(0.536, h - 0.171, phase), 0.043, IVORY, 0.026, 5)
+        elif kind == "frost":
+            stone.blade(
+                p(0.427, 0.158),
+                p(0.648, 0.265, -0.17),
+                p(0.493, h + 0.097),
+                p(0.648, 0.265, 0.17),
+                p(0.713, 0.403),
+                "#c2e2ec",
+                (-0.309 * cos(a), -0.309 * sin(a), 0.0),
+            )
             brass.sweep(
-                [radial(0, 0, r, a, z) for r, z in [(0.614, 0.229), (0.544, 0.458), (0.412, h - 0.093)]],
-                [0.056, 0.033, 0.013],
-                trim,
-                4,
+                [p(0.641, 0.227), p(0.725, 0.402), p(0.492, h + 0.101)], [0.055, 0.031, 0.007], STEEL, 5
             )
-        if level == 3 or k % 2 == 0:
-            seams.beam(
-                radial(0, 0, 0.485, a + phase, 0.354),
-                radial(0, 0, 0.37, a + phase, h - 0.167),
-                0.018,
-                IVORY,
-                0.03,
-                4,
+            if level >= 2 or k % 2 == 0:
+                seams.sweep(
+                    [p(0.445, 0.204, phase), p(0.571, 0.458, phase), p(0.543, h - 0.034, phase)],
+                    [0.041, 0.087, 0.006],
+                    IVORY,
+                    5,
+                )
+        else:
+            stone.sweep(
+                [p(0.536, 0.176), p(0.472, 0.429), p(0.358, h - 0.088)],
+                [0.128, 0.068, 0.057],
+                tint(base, 1.48),
+                6,
             )
+            if level >= 2:
+                brass.sweep(
+                    [p(0.586, 0.285), p(0.51, 0.532), p(0.39, h - 0.171), p(0.413, h - 0.016)],
+                    [0.047, 0.033, 0.026, 0.073],
+                    GOLD,
+                    5,
+                )
+            if level == 3 or k % 2 == 0:
+                seams.sweep(
+                    [p(0.389, 0.341, phase), p(0.373, h - 0.347, phase), p(0.354, h - 0.201, phase)],
+                    [0.023, 0.042, 0.003],
+                    IVORY,
+                    5,
+                )
+                brass.sweep(
+                    [
+                        p(0.466, h - 0.394),
+                        p(0.411, h - 0.243, phase * 0.31),
+                        p(0.387, h - 0.151, phase),
+                        p(0.411, h - 0.243, phase * 1.69),
+                        p(0.466, h - 0.394, phase * 2),
+                    ],
+                    0.023,
+                    HONEY,
+                    4,
+                )
     return h
 
 
@@ -267,7 +338,6 @@ def pyro(level, h, stone, brass, light, gem):
                 GOLD,
                 (0, 0.015, -0.016),
             )
-    if level == 3:
         for k in range(3):
             x = (k - 1) * 0.231
             brass.sweep(
@@ -369,11 +439,13 @@ def tower(path, kind, level):
     color, low, high = POWER[kind]
     stone = Batch("Fluted plinth", grain("Quarried stone", 324, 128), 1.43)
     brass = Batch("Armature", alloy(), 0.98)
-    light = Batch("Inscriptions", mat_simple_gloss("Chased metal", high, 0.31, 0.22, color, 2.71))
-    gem = Batch("Focus", jewel("Channel", low, high, 1.68 if kind == "pyro" else 2.37), 0.86)
+    light = Batch("Inscriptions", mat_simple_gloss("Chased metal", high, 0.31, 0.22, color, 1.88))
+    gem = Batch("Focus", jewel("Channel", low, high, 1.73 if kind == "pyro" else 1.62), 0.86)
     h = pedestal(kind, level, stone, brass, light)
     draw = {"arcane": arcane, "pyro": pyro, "frost": frost, "storm": storm}
     draw[kind](level, h, stone, brass, light, gem)
-    for batch in (stone, brass, light):
-        batch.object()
+    weather(stone, brass)
+    stone.object(polish=0.39)
+    brass.object(polish=0.88)
+    light.object()
     export_glb(path)
