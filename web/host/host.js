@@ -632,6 +632,8 @@ async function boot() {
       const n = wasm.b3d_web_tell(handle, tellBuf, 8192);
       return JSON.parse(str(tellBuf, n));
     },
+    // Let the manual profiler drive the same fixed-step accumulator as live play.
+    frame: manual ? now => wasm.b3d_web_frame(handle, now) : undefined,
     advance: (ticks, draw = true) => wasm.b3d_web_advance(handle, ticks, !!draw),
     key: (code, down) => {
       const k = typeof code === "number" ? code : keyToB3d(code);

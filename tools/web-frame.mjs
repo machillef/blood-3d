@@ -12,13 +12,14 @@ const { chromium } = createRequire(import.meta.url)("playwright");
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   keys: string, script: string, load: string, save: string, size: string, quality: string, views: string,
-  frames: string, step: string, profile: string, native: string, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
+  frames: string, step: string, profile: string, native: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
 const [file, dir] = positionals;
 assert.ok(file && dir, "Use web-frame.mjs <game.html> <out-dir> [--keys '1 n, 60'] [--profile 90]");
 const [width, height] = (values.size ?? "1280x720").split("x").map(Number);
 const frames = Number(values.frames ?? 1), step = Number(values.step ?? 1), count = Number(values.profile ?? 0);
 assert.ok([width, height, frames, step, count + 1].every(n => Number.isSafeInteger(n) && n > 0));
+assert.ok(!values.live || count > 0, "--live needs --profile <frames>");
 assert.ok(!values.half || !values.ldr, "Choose --ldr or --half");
 assert.ok(!values.script || !values.keys, "Use either --keys or --script");
 const keys = values.script ? readFileSync(values.script, "utf8").trim() : values.keys ?? "";
@@ -102,7 +103,7 @@ try {
     assert.ok(save, "This script has no checkpoint");
     writeFileSync(values.save, save);
   }
-  if (count) report.profile = await page.evaluate(profile, { count, passes: values.passes });
+  if (count) report.profile = await page.evaluate(profile, { count, passes: values.passes, live: values.live });
   assert.equal(await page.evaluate(() => document.querySelector("#gl").getContext("webgl2").getError()), 0);
   assert.deepEqual(errors, []);
   writeFileSync(resolve(dir,"report.json"), JSON.stringify(report, null, 2) + "\n");
@@ -152,11 +153,12 @@ function trackStorage() {
 
 // Separate static GPU queries from animation frame spacing. A readback bounds the
 // queue and gives us a wall-clock fallback when the timer extension is unavailable.
-async function profile({ count, passes }) {
+async function profile({ count, passes, live }) {
   const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
   const timer = gl.getExtension("EXT_disjoint_timer_query_webgl2"), pixel = new Uint8Array(4);
   const fence = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
-  const next = () => new Promise(r => requestAnimationFrame(() => r(performance.now())));
+  let stamp;
+  const next = () => new Promise(r => requestAnimationFrame(ts => { stamp = ts; r(performance.now()); }));
   const stats = samples => {
     if (!samples.length) return null;
     samples.sort((a,b) => a-b);
@@ -255,13 +257,27 @@ async function profile({ count, passes }) {
     if (valid && !queue.length) for (const [key, samplesMs] of Object.entries(samples)) passMs[key] = stats(samplesMs);
     for (const q of queue) gl.deleteQuery(q);
   }
+  // Time animation separately. The default advances one tick per draw, even
+  // on a slow renderer. --live exercises real pacing, including Auto changes.
+  const targets = b.targets?.(), segments = [];
   let prev = await next();
   for (let i = 0; i < count + 6; ++i) {
-    b.advance(1,true);
+    if (live) b.frame(stamp);
+    else b.advance(1,true);
     const now = await next();
-    if (i >= 6) raf.push(now - prev);
+    if (i >= 6) {
+      raf.push(now - prev);
+      if (live) {
+        const t = b.targets();
+        if (segments.at(-1)?.shadow !== t[1][0]) {
+          segments.push({ start: i - 6, scene: t[2], shadow: t[1][0], samples: [] });
+        }
+        segments.at(-1).samples.push(now - prev);
+      }
+    }
     prev = now;
   }
-  return { bytes, draws, triangles, targets: b.targets?.(), cpuMs: stats(cpu), readbackMs: stats(wall),
+  const pacing = live ? segments.map(({ samples, ...v }) => ({ ...v, animationMs: stats(samples) })) : undefined;
+  return { bytes, draws, triangles, targets, pacing, cpuMs: stats(cpu), readbackMs: stats(wall),
     gpuMs: stats(gpu), passMs, disjoint, missedQueries: queries.length, animationMs: stats(raf), endTick: b.tell().tick };
 }
