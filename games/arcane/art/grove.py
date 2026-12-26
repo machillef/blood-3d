@@ -68,6 +68,7 @@ def spray():
     image.pixels.foreach_set(rgba.ravel())
     image.pack()
     m = mat_simple_gloss("Ash leaves", "#ffffff", 0.82)
+    m["blood_translucency"] = 0.235
     tree = m.node_tree
     tex = tree.nodes.new("ShaderNodeTexImage")
     tex.image = image
