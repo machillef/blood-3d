@@ -32,8 +32,7 @@ priv const HAZE: i32 = 19
 @derive(Copy)
 pub struct Progs {
     pub part: u32 = 0
-    pub opaque: u32 = 0
-    pub main_probe: u32 = 0
+    pub tier: [u32; 4] = [0; 4]
     pub reflected: u32 = 0
     pub planar: u32 = 0
     pub clouds: u32 = 0
@@ -63,10 +62,15 @@ priv fn lighting() -> str {
 
 pub fn Progs.compile() -> Progs needs { Gl } {
     let light = lighting()
+    // Let the shader compiler drop unused lighting paths for live draws.
+    // Unusual combinations and diagnostics keep the general program.
+    let tier: [u32; 4] = [0; 4]
+    for i in 0..4 {
+        tier[i] = Gl.program("lit$i", PART_VS, PART_FS.replace("#include_light", "#define TIER $i\n$light"))
+    }
     Progs {
-        part: Gl.program("part", PART_VS, PART_FS.replace("#include_light", "#define ALPHA_TEST\n$light"))
-        opaque: Gl.program("opaque", PART_VS, PART_FS.replace("#include_light", light))
-        main_probe: Gl.program("main_probe", PART_VS, PART_FS.replace("#include_light", "#define OPAQUE_PROBE\n$light"))
+        tier
+        part: Gl.program("part", PART_VS, PART_FS.replace("#include_light", light))
         shadow: Gl.program("shadow", SHADOW_VS, DEPTH_FS)
         cutout: Gl.program("cutout", SHADOW_VS, SHADOW_FS)
         floor: Gl.program("floor", FLOOR_VS, FLOOR_FS.replace("#include_light", light))
@@ -345,27 +349,36 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
         Gl.draw_arrays(TRIANGLES, 0, 6)
     }
 
-    // Specialise the common lit path. Even a conditional discard can defeat
-    // early Z on integrated GPUs. Preserve the order of coplanar draws.
-    let fast = v.probe == 1.0 && v.debug == 0 && v.sun_size > 0.0 && (quality == 1 || quality == 2)
-    let solid = if fast { progs.main_probe } else { progs.opaque }
+    let fast = view == 0 && (quality == 0 || (v.probe == 1.0 && (if quality == 3 { sun_size > 0.5 } else { sun_size > 0.0 })))
+    let solid = if fast { progs.tier[quality.to_u64()] } else { progs.part }
     if plane.is_some() {
         materials(progs.planar, g, v)
         Gl.uniform_int("u_mirror", 9)
         Gl.bind_fbo_tex(9, MIRROR)
     }
     materials(solid, g, v)
-    materials(progs.part, g, v)
-    let active = progs.part
+    let active = solid
+    let masked = false
+    Gl.blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
     let trans: Vec<u64> = []
     for n in 0..draw_count {
         let po = n * b3d.PART_WORDS
         if p.parts[po + 23].abs() >= 2.5 { trans.push(n); continue }
         let water = p.draws[n*9+8] != 0 && plane == .Some(p.parts[po+43])
-        let next = if water { progs.planar } else if p.parts[po + 21] <= 0.0 { solid } else { progs.part }
+        // Depth is already final. At exact depth ties a hole in a mask
+        // must still reveal its coplanar neighbour. Use binary coverage
+        // instead of discard to preserve early depth rejection.
+        let holes = p.parts[po + 21] > 0.0
+        if masked != holes {
+            masked = holes
+            if holes { Gl.enable(BLEND) } else { Gl.disable(BLEND) }
+        }
+        let next = if water { progs.planar } else { solid }
         if next != active { Gl.use_program(next); active = next }
         draw_part(p, n)
     }
+
+    if masked { Gl.disable(BLEND) }
 
     // 2c. Sky Dome, only where nothing else is
     Gl.depth_func(LEQUAL)
@@ -393,9 +406,8 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
                 k -= 1
             }
         }
-        Gl.use_program(progs.part)
+        Gl.use_program(solid)
         Gl.enable(BLEND)
-        Gl.blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
         Gl.depth_mask(false)
         for n in trans { draw_part(p, n) }
         Gl.disable(BLEND)

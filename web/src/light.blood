@@ -21,12 +21,19 @@ uniform vec4 u_air; // vertical optical depth, inverse scale height, camera colu
 uniform vec4 u_forward;
 uniform vec4 u_surface; // contact strength, probe mix, quality, diagnostic
 uniform vec4 u_frame;   // reserved xy, shadow resolution, sun size
-#ifdef OPAQUE_PROBE
-#define settings vec4(u_surface.x, 1.0, 1.0, 0.0)
+#ifdef TIER
+#define settings vec4(u_surface.x, float(TIER > 0), float(TIER), 0.0)
 const float solar_size = 1.0;
 #else
 #define settings u_surface
 #define solar_size u_frame.w
+#endif
+#if defined(TIER) && TIER < 2
+const bool aerial = false;
+const bool contacts = false;
+#else
+#define aerial (u_air.x > 0.0)
+#define contacts (u_surface.x > 0.0)
 #endif
 #include_lens
 #include_probe
@@ -197,7 +204,7 @@ float extinction(vec3 at, float depth, float slope) {
 
 vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, float rough, float ao, vec3 emission, bool solid) {
     float depth = eye_depth(gl_FragCoord.z);
-    if (solid && u_surface.x > 0.0) {
+    if (solid && contacts) {
         float blocked = contact_at(depth);
         // A baked crevice and a screen-space crevice may be the same occluder.
         ao = min(ao, max(0.08, 1.0 - blocked * u_surface.x));
@@ -239,7 +246,7 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
     }
     sum = ground_mark(sum, at, flat_n.y, u_marks[0], u_marks[1]);
     sum = ground_mark(sum, at, flat_n.y, u_marks[2], u_marks[3]);
-    if (u_air.x > 0.0) {
+    if (aerial) {
         vec4 haze = textureLod(u_haze,gl_FragCoord.xy*u_frame.xy,0.0);
         float amount = extinction(at,depth,v.y);
         vec3 in_light = amount*(haze.a > 0.0001 ? haze.rgb/haze.a : 0.38*u_horizon.rgb);
