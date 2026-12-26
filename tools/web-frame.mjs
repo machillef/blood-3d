@@ -309,10 +309,24 @@ async function profile({ count, passes, live }) {
   // Time animation separately. The default advances one tick per draw, even
   // on a slow renderer. --live exercises real pacing, including Auto changes.
   const targets = b.targets?.(), segments = [];
+  // Read the next set of queries only after the animation. A fence
+  // between these frames would measure the stall as well as the game.
+  const motion = [], moving = [], submit = [];
+  if (timer) gl.getParameter(timer.GPU_DISJOINT_EXT);
   let prev = await next();
   for (let i = 0; i < count + 6; ++i) {
+    if (timer && i >= 6) {
+      const q = gl.createQuery();
+      motion.push(q);
+      gl.beginQuery(timer.TIME_ELAPSED_EXT,q);
+    }
+    const start = performance.now();
     if (live) b.frame(stamp);
     else b.advance(1,true);
+    if (i >= 6) {
+      submit.push(performance.now() - start);
+      if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
+    }
     const now = await next();
     if (i >= 6) {
       raf.push(now - prev);
@@ -326,7 +340,14 @@ async function profile({ count, passes, live }) {
     }
     prev = now;
   }
-  const pacing = live ? segments.map(({ samples, ...v }) => ({ ...v, animationMs: stats(samples) })) : undefined;
+  const motionDisjoint = !await collect(motion, (_,ms) => moving.push(ms));
+  if (motionDisjoint) moving.length = 0;
+  for (const q of motion) gl.deleteQuery(q);
+  const pacing = live ? segments.map(({ samples, ...v }) => ({ ...v, animationMs: stats(samples),
+    cpuMs: stats(submit.slice(v.start, v.start + samples.length)),
+    gpuMs: stats(moving.slice(v.start, v.start + samples.length)) })) : undefined;
   return { bytes, draws, triangles, targets, pacing, cpuMs: stats(cpu), readbackMs: stats(wall),
-    gpuMs: stats(gpu), passMs, disjoint, missedQueries: queries.length, animationMs: stats(raf), endTick: b.tell().tick };
+    gpuMs: stats(gpu), passMs, disjoint, missedQueries: queries.length,
+    motionGpuMs: stats(moving), motionCpuMs: stats(submit), motionDisjoint, missedMotionQueries: motion.length,
+    animationMs: stats(raf), endTick: b.tell().tick };
 }
