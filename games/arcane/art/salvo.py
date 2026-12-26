@@ -12,42 +12,48 @@ from materials import clear_scene, export_glb, fbm, mat_simple_gloss, mix, pbr_s
 def cinder(path):
     """Cool basalt rafts floating over a molten core. The crack field wraps the sphere."""
     clear_scene()
-    n = 128
+    n = 256
     y, x = np.mgrid[:n, :n] / n
     phi = (y - 0.5) * tau / 2
     ball = np.stack((np.cos(phi) * np.cos(x * tau), np.cos(phi) * np.sin(x * tau), np.sin(phi)), axis=2)
-    grit = fbm(47, 17, 33, 71, n=n)
-    warp = np.stack([fbm(k, 8, 19, 45, n=n) - 0.5 for k in (11, 17, 78)], axis=2)
-    sites = np.random.default_rng(382).normal(size=(35, 3))
+    grit = fbm(47, 22, 41, 79, 158, n=n)
+    plate = fbm(92, 8, 19, 27, n=n)
+    warp = np.stack([fbm(k, 9, 21, 46, 97, n=n) - 0.5 for k in (11, 17, 78)], axis=2)
+    sites = np.random.default_rng(382).normal(size=(68, 3))
     sites /= np.linalg.norm(sites, axis=1, keepdims=True)
-    dots = (ball + warp * 0.29) @ sites.T
+    dots = (ball + warp * (0.42 * np.cos(phi))[..., None]) @ sites.T
     first, second = np.partition(dots, -2, axis=2)[:, :, -2:].transpose(2, 0, 1)
     edge = second - first
-    hot = 1.0 - smoothstep(0.002, 0.024, edge)
-    fire = (1.0 - smoothstep(0.014, 0.103, edge)) * (0.47 + grit * 0.51)
-    cold = mix(rgb("#1b1417"), rgb("#665052"), grit)
-    glow = mix(rgb("#1a0602"), rgb("#fc3d07"), fire)
-    glow = mix(glow, rgb("#ffda5c"), hot)
-    height = 0.013 * smoothstep(0, 0.052, edge) + 0.009 * grit
+    seam = edge / (0.46 + 1.18 * grit)
+    hot = (1.0 - smoothstep(0.0, 0.008, seam)) * smoothstep(0.36, 0.65, plate + (grit - 0.5) * 0.56)
+    fire = (1.0 - smoothstep(0, 0.026, seam)) * smoothstep(0.20, 0.65, grit + 0.44 * plate - 0.18)
+    fire = np.clip(fire + smoothstep(0.65, 0.84, plate) * grit * 1.7, 0.0, 1.0)
+    cold = mix(rgb("#150f13"), rgb("#78544b"), 0.12 + 0.88 * grit)
+    glow = mix(rgb("#0d0305"), rgb("#ff3804"), fire)
+    glow = mix(glow, rgb("#ffe494"), hot)
+    height = 0.013 * smoothstep(0, 0.026, seam) + 0.012 * grit + 0.024 * plate
     shell = Batch(
         "Meteor",
-        pbr_surface("Lava", cold, height, 0.76 - fire * 0.54, 0.22, 0.68, glow=glow, glow_strength=4.7),
+        pbr_surface("Lava", cold, height, 0.76 - fire * 0.54, 0.22, 0.68, glow=glow, glow_strength=5.6),
     )
     # Keep the silhouette lopsided at the size of a mortar round.
     uvs = []
-    for j in range(13):
+    for j in range(17):
         ring = []
-        a = (j / 12 - 0.5) * tau / 2
-        for i in range(21):
-            b = i * tau / 20
+        a = (j / 16 - 0.5) * tau / 2
+        for i in range(25):
+            b = i * tau / 24
             xx, yy, zz = cos(b) * cos(a), sin(b) * cos(a), sin(a)
             r = 0.494 + 0.042 * sin(5 * xx + zz * 3) * cos(8 * yy) + 0.039 * sin(9 * zz - 5 * yy + 4 * xx)
-            ring.append(shell.vertex((r * xx, r * yy, r * zz * 1.16), "#ffffff"))
-            uvs.append((i / 20, j / 12))
+            # Sink the gaps, with the worn cap continuous at both poles.
+            u, v = i / 24, j / 16
+            r += (height[int(v * n) % n, int(u * n) % n] - 0.026) * 7.3 * cos(a)
+            ring.append(shell.vertex((r * xx, r * yy * 0.94, r * zz * 1.17), "#ffffff"))
+            uvs.append((u, v))
         if j:
-            for i in range(20):
+            for i in range(24):
                 f = (prev[i], prev[i + 1], ring[i + 1], ring[i])
-                shell.faces.append(f[1:] if j == 1 else f[:3] if j == 12 else f)
+                shell.faces.append(f[1:] if j == 1 else f[:3] if j == 16 else f)
         prev = ring
     shell.object(uvs=uvs)
     export_glb(path)

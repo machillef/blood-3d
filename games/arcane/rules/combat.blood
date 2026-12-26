@@ -373,6 +373,10 @@ priv fn Courtyard.strike(mut g: Courtyard, mut s: b3d.Stage, p: u64, from: math.
     s.sample(b3d.Sample { id: "storm", gain: 0.84, pan: pan(from.x), rate: 1.04 - hit.len().to_f32()*0.032 })
 }
 
+priv fn Shot.point(q: Shot, t: f32) -> math.Vec3 {
+    q.from.add(q.to.sub(q.from).scale(t)).add(up(q.arc*4.0*t*(1.0-t)))
+}
+
 priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
     for i in 0..g.shots.len() {
         let q = g.shots[i]
@@ -380,12 +384,13 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
         if q.kind != PYRO { for e in g.enemies { if e.id == q.target && e.hp > 0.0 { q.to = e.centre(); q.ground = e.at } } }
         q.t += DT / q.time
         let u = q.t.min(1.0)
-        q.at = q.from.add(q.to.sub(q.from).scale(u)).add(up(q.arc * 4.0 * u * (1.0 - u)))
+        q.at = q.point(u)
         g.shots[i] = q
         let color = COLORS[q.kind.to_u64()]
         if q.kind == PYRO {
-            s.fx.streak(previous, q.at, 0xff7322, 0.173)
-            s.fx.trail(previous, 0xff5713, 0.13)
+            let tail = q.point((u - (0.171/q.time).min(0.34)).max(0.0))
+            s.fx.jet(q.at, tail, 0xff7016, 0.378, q.t*q.time, if q.t < 1.0 { DT } else { 0.085 })
+            if s.scene.tick % 2 == 0 { s.fx.sparks(previous, 0xff7522, 1, 1.37) }
             if s.scene.tick % 3 == 0 { s.fx.smoke(previous, 0x766d6a, 1, 0.29) }
         } else {
             let twist = q.t * 16.0
@@ -445,12 +450,13 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
         g.meteors[i].t += DT / 0.75
         let at = g.meteors[i].at
         let head = star_at(g.meteors[i])
-        let trail = head.add(math.Vec3.new(-0.27, 0.75, -0.16))
-        s.fx.streak(trail, head, 0xff6819, 0.49)
-        s.fx.fire(trail, 0xff4c12, 1, 0.92)
-        if s.scene.tick % 3 == 0 {
-            s.fx.smoke(trail, 0x746364, 1, 0.85)
-            s.fx.sparks(trail, 0xffaf54, 2, 3.2)
+        let u = g.meteors[i].t
+        let tail = star_at(Star { at, t: u-0.35 })
+        s.fx.jet(head, tail, 0xff5d0f, 1.24, u*0.75, if u < 1.0 { DT } else { 0.147 })
+        s.fx.heat(head.add(up(1.47)),1.12,1.84,1.79)
+        if s.scene.tick % 2 == 0 {
+            s.fx.smoke(tail, 0x483338, 1, 0.75)
+            s.fx.sparks(head.add(up(0.36)), 0xffaf54, 3, 4.3)
         }
         if g.meteors[i].t < 1.0 { continue }
         for k in 0..g.enemies.len() {
