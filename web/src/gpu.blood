@@ -45,6 +45,7 @@ pub struct Progs {
     pub tier: [u32; 4] = [0; 4]
     polished: u32 = 0
     prism: u32 = 0
+    coated: u32 = 0
     sheet: [u32; 4] = [0; 4]
     pub reflected: u32 = 0
     bottom: u32 = 0
@@ -412,7 +413,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     if quality >= 2 && (view == 0 || view == 6 || view == 7) {
         for n in seen {
             let y = p.parts[n*b3d.PART_WORDS+43]
-            if p.draws[n*9+8] != 0 && y < g[49] { plane = .Some(y); break }
+            if p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 && y < g[49] { plane = .Some(y); break }
         }
     }
     let bottom = false
@@ -479,9 +480,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     if plane.is_some() {
         materials(progs.planar, g, v, tiles)
         Gl.uniform_int("u_mirror", 9)
-        Gl.bind_fbo_tex(9, MIRROR)
         Gl.uniform_int("u_bottom",12)
-        Gl.bind_fbo_tex(12,BOTTOM)
     }
     // Compile opposite-hemisphere lighting on demand. A forest of
     // cutouts should pay only for the lighting of the selected tier.
@@ -513,6 +512,16 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         }
         materials(progs.prism, g, v, tiles)
     }
+    if (for n in seen { if p.parts[n*b3d.PART_WORDS+56] > 0.0 { break true } } else { false }) {
+        if progs.coated == 0 {
+            let source = lighting()
+            progs.coated = Gl.program("coated", PART_VS, PART_FS.replace("#include_light", "#define COAT\n$source"))
+        }
+        materials(progs.coated,g,v,tiles)
+        Gl.uniform_int("u_coat_map",9)
+        Gl.uniform_int("u_coat_rough",12)
+        Gl.uniform_int("u_coat_normal",15)
+    }
     materials(solid, g, v, tiles)
     let active = solid
     let masked = false
@@ -523,7 +532,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         let n = seen[first]
         let po = n*b3d.PART_WORDS
         if p.parts[po+23].abs() >= 2.5 { trans.push(n); first += 1; continue }
-        let water = p.draws[n*9+8] != 0 && plane == .Some(p.parts[po+43])
+        let water = p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 && plane == .Some(p.parts[po+43])
         // Depth is already final. At exact depth ties a hole in a mask
         // must still reveal its coplanar neighbour. Use binary coverage
         // instead of discard to preserve early depth rejection.
@@ -533,9 +542,15 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
             if holes { Gl.enable(BLEND) } else { Gl.disable(BLEND) }
         }
         let next = if p.parts[po+22] < 0.0 { progs.prism } else if water { progs.planar }
-            else if p.parts[po+51] > 0.0 { sheet } else if finish != solid && polished(p,po) { finish } else { solid }
+            else { surface_program(p,po,solid,sheet,finish,progs.coated) }
         if next != active { Gl.use_program(next); active = next }
-        if water { u4("u_water",p.parts,po+52) }
+        if water {
+            // A coating and a water interface never share one surface.
+            // Reuse the same two units within WebGL2's minimum of 16.
+            Gl.bind_fbo_tex(9,MIRROR)
+            Gl.bind_fbo_tex(12,BOTTOM)
+            u4("u_water",p.parts,po+52)
+        }
         if !fast || next != solid { u4("u_thin", p.parts, po+48) }
         let end = first+1
         while end < seen.len() && end-first < INSTANCES && same_surface(p,n,seen[end]) { end += 1 }
@@ -576,7 +591,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         active = progs.sky
         for n in trans {
             let po = n*b3d.PART_WORDS
-            let next = if p.parts[po+51] > 0.0 { sheet } else if finish != solid && polished(p,po) { finish } else { solid }
+            let next = surface_program(p,po,solid,sheet,finish,progs.coated)
             if next != active { Gl.use_program(next); active = next }
             if !fast || next != solid { u4("u_thin", p.parts, po+48) }
             draw_part(p, [n])
@@ -862,12 +877,12 @@ priv fn reflected_parts(p: b3d.Packed, matrix: [f32], flipped: bool, below: Opti
     } else { b3d.visible(p.bounds,matrix) }
     for n in seen {
         let po = n*b3d.PART_WORDS
-        if p.draws[n*9+8] != 0 || p.parts[po+23].abs() >= 2.5 { continue }
+        if p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 || p.parts[po+23].abs() >= 2.5 { continue }
         skip_backs(p,n,flipped)
         surface(p,n)
         u4("u_glow", p.parts, po+16)
         u4("u_thin", p.parts, po+48)
-        Gl.bind_texture(3,p.draws[n*9+6])
+        Gl.bind_texture(3,p.draws[n*b3d.DRAW_WORDS+6])
         draw_shape(p,[n])
     }
 }
@@ -888,7 +903,7 @@ priv fn shapes(progs: Progs, p: b3d.Packed, seen: [u64], sun: bool) needs { Gl }
         // Equal depth can be written in any order. Batch by index range
         // and winding. Keep the scene's exact order for the colour pass.
         let side = if sun || kind.abs() < 1.5 { 0u64 } else if kind > 0.0 { 1u64 } else { 2u64 }
-        solid.push((p.draws[n*9].to_u64()*3+side,n))
+        solid.push((p.draws[n*b3d.DRAW_WORDS].to_u64()*3+side,n))
     }
     Gl.use_program(progs.shadow)
     Gl.uniform_mat4("u_view_proj", p.globals[start..start + 16])
@@ -929,11 +944,18 @@ priv fn materials(id: u32, g: [f32], v: View, tiles: [f32]) needs { Gl } {
 priv fn surface(p: b3d.Packed, n: u64) needs { Gl } {
     u4("u_extra", p.parts, n * b3d.PART_WORDS + 20)
     u4("u_scroll", p.parts, n * b3d.PART_WORDS + 40)
-    Gl.bind_texture(0, p.draws[n * 9 + 3])
+    Gl.bind_texture(0, p.draws[n * b3d.DRAW_WORDS + 3])
+}
+
+priv fn surface_program(p: b3d.Packed, i: u64, solid: u32, sheet: u32, finish: u32, coated: u32) -> u32 {
+    if p.parts[i+56] > 0.0 { return coated }
+    if p.parts[i+51] > 0.0 { return sheet }
+    if finish != solid && polished(p,i) { return finish }
+    solid
 }
 
 priv fn polished(p: b3d.Packed, i: u64) -> bool {
-    p.parts[i+27] > 0.18 || p.parts[i+26] < 0.34
+    p.parts[i+27] > 0.18 || p.parts[i+26] < 0.34 || p.parts[i+56] > 0.0
 }
 
 /// Repeated surfaces can use a single draw without reordering any faces.
@@ -941,7 +963,7 @@ priv fn polished(p: b3d.Packed, i: u64) -> bool {
 /// Paint colour and joint offset travel with each transform. A prism needs its own hull.
 priv fn same_surface(p: b3d.Packed, n: u64, other: u64) -> bool {
     let (a,b) = (n*b3d.PART_WORDS,other*b3d.PART_WORDS)
-    if p.draws[n*9] != p.draws[other*9] || p.draws[n*9+8] != p.draws[other*9+8] { return false }
+    if p.draws[n*b3d.DRAW_WORDS] != p.draws[other*b3d.DRAW_WORDS] || p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != p.draws[other*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] { return false }
     if p.parts[a+22] < 0.0 || p.parts[b+22] < 0.0 { return false }
     for k in 16..b3d.PART_WORDS { if k != 22 && p.parts[a+k] != p.parts[b+k] { return false } }
     true
@@ -949,7 +971,7 @@ priv fn same_surface(p: b3d.Packed, n: u64, other: u64) -> bool {
 
 priv const INSTANCES: u64 = 8
 priv fn draw_shape(p: b3d.Packed, group: [u64]) needs { Gl } {
-    let doff = group[0]*9
+    let doff = group[0]*b3d.DRAW_WORDS
     if group.len() == 1 {
         let po = group[0]*b3d.PART_WORDS
         Gl.uniform_vec4v("u_pose",p.parts[po..po+24])
@@ -967,13 +989,19 @@ priv fn draw_shape(p: b3d.Packed, group: [u64]) needs { Gl } {
 priv fn draw_part(p: b3d.Packed, group: [u64]) needs { Gl } {
     let n = group[0]
     let po = n * b3d.PART_WORDS
-    let doff = n * 9
+    let doff = n * b3d.DRAW_WORDS
     skip_backs(p, n, false)
     surface(p, n)
     if p.parts[po+22] < 0.0 {
         let start = (-p.parts[po+22]).to_u64()*4
         let end = start+12+4*p.parts[start+8].to_u64()
         Gl.uniform_vec4v("u_hull", p.parts[start..end])
+    }
+    if p.parts[po+56] > 0.0 {
+        u4("u_coat",p.parts,po+56)
+        Gl.bind_texture(9,p.draws[doff+8])
+        Gl.bind_texture(12,p.draws[doff+9])
+        Gl.bind_texture(15,p.draws[doff+10])
     }
     u4("u_rim", p.parts, po + 44)
     u4("u_glow", p.parts, po + 16)

@@ -148,7 +148,7 @@ pub fn read_glb(file: [u8]) -> Model fails { Fault } {
     gather(doc.root(), bin)?
 }
 
-const KNOWN: str = "KHR_materials_emissive_strength KHR_materials_diffuse_transmission KHR_mesh_quantization"
+const KNOWN: str = "KHR_materials_emissive_strength KHR_materials_clearcoat KHR_materials_diffuse_transmission KHR_mesh_quantization"
 priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
     if !root.is_object() { fail broken("its JSON is not an object") }
     let needs_transmission = false
@@ -223,6 +223,20 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, needs_transmiss
     let has_transmission = false
     if v.get("extensions") is .Some(all) {
         if all.get("KHR_materials_emissive_strength") is .Some(e) { strength = real(e, "emissiveStrength", what, 1.0)? }
+        if all.get("KHR_materials_clearcoat") is .Some(e) {
+            out.clearcoat = real(e, "clearcoatFactor", what, 0.0)?.max(0.0).min(1.0)
+            out.coat_roughness = real(e, "clearcoatRoughnessFactor", what, 0.0)?.max(0.0).min(1.0)
+            if e.get("clearcoatTexture") is .Some(t) {
+                out.coat_map = read_image(root, bin, t, "$what: its clearcoat texture", false, mut out.single_level[5], mut m, mut places)?
+            }
+            if e.get("clearcoatRoughnessTexture") is .Some(t) {
+                out.coat_rough_map = read_image(root, bin, t, "$what: its clearcoat roughness", false, mut out.single_level[6], mut m, mut places)?
+            }
+            if e.get("clearcoatNormalTexture") is .Some(t) {
+                out.coat_normal = read_image(root, bin, t, "$what: its clearcoat normal", false, mut out.single_level[7], mut m, mut places)?
+                out.coat_relief = real(t, "scale", what, 1.0)?
+            }
+        }
         if all.get("KHR_materials_diffuse_transmission") is .Some(e) {
             has_transmission = true
             if e.get("diffuseTransmissionTexture").is_some() || e.get("diffuseTransmissionColorTexture").is_some() {

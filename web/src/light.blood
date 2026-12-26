@@ -356,6 +356,13 @@ float extinction(vec3 at, float depth, float slope) {
     return 1.0-exp(-max(air,0.0));
 }
 
+#ifdef COAT
+uniform vec4 u_coat;
+uniform sampler2D u_coat_map;
+uniform sampler2D u_coat_rough;
+uniform sampler2D u_coat_normal;
+#endif
+
 vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, float rough, float ao, vec3 emission, bool solid) {
     float depth = eye_depth(gl_FragCoord.z);
     vec3 soft = vec3(0.0);
@@ -398,17 +405,45 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
         if (settings.y > 0.0) back = mix(back, sky_light(layer(sky_uv(-n),6.0)), settings.y);
         sum += through * ao * back;
     }
+#ifdef COAT
+    // The glTF layer sits above both the base BRDF and emission. Its
+    // Fresnel weight depends only on the eye and the coating normal.
+    float coverage = u_coat.x * texture(u_coat_map, v_uv).r;
+    float cr = max(0.04, u_coat.y * texture(u_coat_rough, v_uv).g);
+    vec3 cn = flat_n;
+    if (u_coat.z != 0.0) {
+        float side = gl_FrontFacing == (u_extra.w > 0.0) ? 1.0 : -1.0;
+        vec4 layer = mapped(flat_n * side,texture(u_coat_normal,v_uv).xyz,u_coat.z,cr);
+        cn = layer.xyz * side;
+        cr = layer.w;
+    }
+    float edge = 1.0 - min(abs(dot(cn,v)),1.0);
+    float weight = coverage * (0.04 + 0.96 * edge*edge*edge*edge*edge);
+    vec3 shell = indirect(at,cn,v,cr,vec3(0.0),vec3(1.0),ao);
+    if (view == 6) return mix(sum,shell,weight);
+    bool coat_sun = dot(cn,u_sun_dir.xyz) > 0.0;
+#else
     if (view == 6) return sum;
+    const bool coat_sun = false;
+#endif
     sum += emission;
     float nl = dot(n,u_sun_dir.xyz);
-    if (nl > 0.0 || u_thin.a > 0.0) {
+    if (nl > 0.0 || u_thin.a > 0.0 || coat_sun) {
         float vis = sunlight(at,face,penumbra);
         vec3 response = nl > 0.0 ? diffuse / 3.14159265 * nl + ggx_spec(n,v,u_sun_dir.xyz,rough,f0,u_sun_color.w)
             : through / 3.14159265 * -nl;
         sum += vis * u_sun_color.rgb * response;
+#ifdef COAT
+        if (coat_sun) shell += vis * u_sun_color.rgb * ggx_spec(cn,v,u_sun_dir.xyz,cr,vec3(1),u_sun_color.w);
+#endif
     }
 
-    if (view == 10) sum = vec3(0.0);
+    if (view == 10) {
+        sum = vec3(0.0);
+#ifdef COAT
+        shell = vec3(0.0);
+#endif
+    }
     uint lamps = candidates(gl_FragCoord.xy*u_frame.xy);
     while (lamps != 0u) {
         int i = next_lamp(lamps);
@@ -422,16 +457,26 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
         float fade = 1.0 - ratio * ratio;
         fade *= fade;
         float front = max(dot(n, l), 0.0);
-        if (u_thin.a == 0.0 && (front <= 0.0 || dot(flat_n,l) <= -0.05)) continue;
+#ifdef COAT
+        bool coat_lit = dot(cn,l) > 0.0;
+#else
+        const bool coat_lit = false;
+#endif
+        if (u_thin.a == 0.0 && ((!coat_lit && front <= 0.0) || dot(flat_n,l) <= -0.05)) continue;
 #if !defined(TIER) || TIER >= 2
         fade *= from_lamp(i,to,flat_n,l);
 #endif
-        if (u_thin.a > 0.0 && front <= 0.0) {
-            sum += lc.rgb * fade / max(d2,max(0.01,lc.w)) * (through / 3.14159265 * -dot(n,l));
-        }
+        vec3 flux = lc.rgb * fade / max(d2,max(0.01,lc.w));
+#ifdef COAT
+        if (coat_lit) shell += flux * ggx_spec(cn,v,l,cr,vec3(1),lc.w/d2);
+#endif
+        if (u_thin.a > 0.0 && front <= 0.0) sum += flux * (through / 3.14159265 * -dot(n,l));
         if (front <= 0.0) continue;
-        sum += lc.rgb * fade / max(d2, max(0.01,lc.w)) * (diffuse / 3.14159265 * front + ggx_spec(n,v,l,rough,f0,lc.w/d2));
+        sum += flux * (diffuse / 3.14159265 * front + ggx_spec(n,v,l,rough,f0,lc.w/d2));
     }
+#ifdef COAT
+    sum = mix(sum,shell,weight);
+#endif
     if (view == 10) return sqrt(max(sum,vec3(0.0)));
     sum = ground_mark(sum, at, flat_n.y, u_marks[0], u_marks[1]);
     sum = ground_mark(sum, at, flat_n.y, u_marks[2], u_marks[3]);

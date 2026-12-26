@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_program import ROOT, atlas_pair, board, channel, check_channel, inclined_glass, light_chart, pixels, reflector
+from test_program import ROOT, atlas_pair, board, channel, check_channel, inclined_glass, lacquer, light_chart, pixels, reflector
 
 
 class Renderer(unittest.TestCase):
@@ -194,6 +194,15 @@ class Renderer(unittest.TestCase):
         self.assertLess(widths[0], 7, widths)
         self.assertGreater(widths[3], widths[0] + 7, widths)
         self.assertGreater(widths[2], widths[1] + 2, widths)
+
+    def test_a_lamp_picks_out_the_polished_band_of_a_clearcoat(self):
+        plate, scene = lacquer(self.dir)
+        self.nodes.append(plate)
+        scene["sun"]["intensity"] = 0
+        lamp = dict(id="key", position=[-0.25, 1, 4], color="#ffffff", intensity=6, range=8, size=0.14)
+        row = self.picture("800x480", "0,238,800,4", lights=[lamp], **scene)[2]
+        self.assertGreater(row[350][0], 190)
+        self.assertLess(max(row[250] + row[450] + row[550]), 10)
 
     def test_only_thin_dielectrics_transmit_the_backlight(self):
         board(self.dir / "cloth.glb", doubleSided=True, pbrMetallicRoughness={"metallicFactor": 0},

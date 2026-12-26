@@ -12,7 +12,7 @@ pub service Gpu {
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault }
     /// The trees and triangles that rays meet, and square pictures of `size` pixels, one after the other. They stay until the next `forget`.
     fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault }
-    /// Starts a picture. A part is 56 numbers, a joint 12, and a draw is (first index, count, first vertex, the slots for colour, normals, roughness, glow and occlusion, and 1 if it mirrors the scene).
+    /// Starts a picture. A part is PART_WORDS numbers, a joint 12. Draws are described at DRAW_WORDS.
     /// `tree` holds what rays meet in this pose. It is empty when nothing mirrors. `floor` is 1 when the floor mirrors.
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault }
     /// Adds a pass. `rays` is 1 when smooth surfaces send out rays in it. `casts` lists the sides of the lamps' shadow cubes to draw again: (side, how many, the parts it sees).
@@ -37,8 +37,8 @@ pub const SHADOW_SIZE: f32 = 2048.0
 /// What was sent to the card last, so that an unchanged model is not sent again.
 pub struct Sent {
     key: str, first: Vec<(u32, u32)>, starts: Vec<u64>, images: Vec<u64>
-    /// Each material has five slots. A single atlas may need several alpha coverage rules.
-    materials: Vec<u64>, slots: Vec<[u32; 5]>
+    /// A single atlas may need several alpha coverage rules.
+    materials: Vec<u64>, slots: Vec<[u32; 8]>
     /// The smoothest and most metallic texels of a packed ORM map.
     extrema: Vec<math.Vec2>
     /// One entry per uploaded mesh part. Derive a solid only on first use.
@@ -108,9 +108,9 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
             if every { u.clusters.push(groups(p,mut index)) }
         } }
         for m in lib.models[i].materials {
-            let slots: [u32; 5] = [0; 5]
-            let maps = [m.image, m.normal_map, m.rough_map, m.glow_map, m.shade_map]
-            for role in 0..5 {
+            let slots: [u32; 8] = [0; 8]
+            let maps = [m.image, m.normal_map, m.rough_map, m.glow_map, m.shade_map, m.coat_map, m.coat_rough_map, m.coat_normal]
+            for role in 0..maps.len() {
                 if maps[role] is .Some(k) {
                     let cut = if role == 0 && m.cutoff > 0.0 && m.color.w > 0.0 {
                         (255.0 * m.cutoff / m.color.w).ceil().min(255.0).to_u32()
@@ -304,6 +304,8 @@ pub fn painted(m: Material, p: Paint) -> Material {
     if p.scroll is .Some(speed) { out.scroll = speed }
     if p.mirror_y.is_some() { out.mirror_y = p.mirror_y }
     if p.roughness is .Some(x) { out.roughness = x }
+    if p.clearcoat is .Some(x) { out.clearcoat = x }
+    if p.coat_roughness is .Some(x) { out.coat_roughness = x }
     if p.glow is .Some(c) { out.glow = linear(c) }
     if p.translucency is .Some(t) { out.translucency = t }
     if p.transmission_color is .Some(c) { out.transmission_color = .Some(linear(c)) }
@@ -355,8 +357,12 @@ priv fn offsets(material: Material, tick: u64) -> math.Vec3 {
     math.Vec3.new((material.scroll.x.to_f64() * t % 1.0).to_f32(), (material.scroll.y.to_f64() * t % 1.0).to_f32(), atlas)
 }
 
-/// Fourteen vec4s, shared with ROWS in shader.blood.
-pub const PART_WORDS: u64 = 56
+/// Fifteen vec4s, shared with ROWS in shader.blood.
+pub const PART_WORDS: u64 = 60
+/// First index, count, first vertex, 8 texture slots (see Material.single_level)
+/// and the flag for a reflecting surface. Matches DRAW in the native bridge.
+pub const DRAW_WORDS: u64 = 12
+pub const MIRROR_FLAG: u64 = DRAW_WORDS - 1
 
 /// Packed live-frame draw data ready for any single-pass renderer (such as b3d_web WebGL2).
 pub struct Packed {
@@ -398,7 +404,7 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
     let tail: Vec<f32> = []
     let words = posed.draws.len() * PART_WORDS
     let parts = Vec.with_capacity<f32>(words)
-    let draws = Vec.with_capacity<u32>(posed.draws.len() * 9)
+    let draws = Vec.with_capacity<u32>(posed.draws.len() * DRAW_WORDS)
     for n in 0..posed.draws.len() {
         let d = posed.draws[n]
         let m = lib.models[d.model]
@@ -443,6 +449,9 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
         if wet && reflection != .Sky && k.water is .Some(w) {
             put3(mut parts, linear(w.filter), 1.0+w.caustics)
         } else { put3(mut parts,math.Vec3.ZERO,0.0) }
+        // The liquid and solid dielectric models describe their own interface.
+        let coat = if k.prism.is_some() || k.water.is_some() || k.mirror_y.is_some() { 0.0 } else { k.clearcoat }
+        put3(mut parts, math.Vec3.new(coat, k.coat_roughness, if k.coat_normal.is_some() { k.coat_relief } else { 0.0 }), 0.0)
         let place = place_of(lib, d, sent)
         if k.prism is .Some(prism) && !plane && d.joints.is_none() && !k.blend && k.cutoff <= 0.0 && k.translucency == 0.0 {
             if sent.facets[place].is_none() { sent.facets[place] = .Some(p.facets() ?? Facets {}) }
@@ -574,7 +583,7 @@ priv fn casts(s: Scene, posed: Posed, cubes: [u64], all: [math.Aabb], i: u32, pa
             // The tree, rim light and mirror flag do not affect a shadow.
             for x in parts[n * PART_WORDS..n * PART_WORDS + 43] { d.float(x) }
             d.float(parts[n * PART_WORDS + 55])
-            for x in draws[n * 9..n * 9 + 8] { d.word(x.to_u64()) }
+            for x in draws[n * DRAW_WORDS..n * DRAW_WORDS + 8] { d.word(x.to_u64()) }
             bends = bends || posed.draws[n].joints.is_some()
         }
         // Bones are not in the digest, so a skinned part is always drawn again.

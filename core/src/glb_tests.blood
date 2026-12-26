@@ -308,11 +308,11 @@ test "GPU residency shares exact pixels only when the mip rules match" {
     provide { NoGpu } {
         let sent = Sent.new()
         let p = pack_live(s, lib, pose(s,lib,cast), mut sent, Shot { w: 64, h: 64, camera: s.camera, passes: 1 })?
-        assert p.draws.len() == 45 && p.draws[3] != p.draws[4]
-        assert p.draws[3] == p.draws[12] && p.draws[4] == p.draws[13]
-        assert p.draws[3] != p.draws[21] && p.draws[21] != p.draws[30]
-        assert p.draws[4] == p.draws[31] && p.draws[4] != p.draws[40]
-        assert p.draws[3] != p.draws[39]
+        assert p.draws.len() == 5*DRAW_WORDS && p.draws[3] != p.draws[4]
+        assert p.draws[3] == p.draws[DRAW_WORDS+3] && p.draws[4] == p.draws[DRAW_WORDS+4]
+        assert p.draws[3] != p.draws[2*DRAW_WORDS+3] && p.draws[2*DRAW_WORDS+3] != p.draws[3*DRAW_WORDS+3]
+        assert p.draws[4] == p.draws[3*DRAW_WORDS+4] && p.draws[4] != p.draws[4*DRAW_WORDS+4]
+        assert p.draws[3] != p.draws[4*DRAW_WORDS+3]
     }
 }
 
@@ -334,8 +334,9 @@ test "one atlas can serve two alpha tests, a blend and an emissive surface" {
         let sent = Sent.new()
         let p = pack_live(s, lib, stage, mut sent, Shot { w: 64, h: 64, camera: s.camera, passes: 1 })?
         let a = p.draws
-        assert a[3] != a[12] && a[3] != a[21] && a[12] != a[21]
-        assert a[3] == a[30] && a[6] == a[21] && a[15] == a[21]
+        let (other, plain) = (a[DRAW_WORDS+3], a[2*DRAW_WORDS+3])
+        assert a[3] != other && a[3] != plain && other != plain
+        assert a[3] == a[3*DRAW_WORDS+3] && a[6] == plain && a[DRAW_WORDS+6] == plain
     }
 }
 
@@ -350,6 +351,22 @@ test "emissive inlays keep their depth and tangent frame without a normal map" {
     let back = read_glb(write_glb(s, lib, stage)?)?
     assert back.materials[0].glow_depth == 0.375 && back.meshes[0].parts[0].tangent(0).w.abs() == 1.0
     assert read_scene(scene_json(s))?.nodes[0].paint.glow_depth == .Some(0.375)
+}
+
+test "a clearcoat has independent weight, roughness and normal textures" {
+    let s = scene_of(r#"{"id":"deck","shape":{"kind":"model","file":"planks.glb"},"material":{"clearcoat":0.875,"coat_roughness":0.25}}"#)?
+    let scene = read_scene(scene_json(s))?
+    assert (try scene_of(r#"{"id":"bad","material":{"clearcoat":1.01}}"#)).is_err()
+    let layer = r#""extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":0.5,"clearcoatTexture":{"index":0},"clearcoatRoughnessFactor":1,"clearcoatRoughnessTexture":{"index":0},"clearcoatNormalTexture":{"index":0,"scale":0.375}}}"#
+    let lib = Library.new()
+    lib.models.push(read_glb(square_glb(false, "", layer))?)
+    let k = lib.models[0].materials[0]
+    assert k.clearcoat == 0.5 && k.coat_roughness == 1.0 && k.needs_tangents()
+    let cast = Cast { models: [Option.Some(0u64)], troubles: [] }
+    let back = read_glb(write_glb(scene,lib,pose(scene,lib,cast))?)?
+    let m = back.materials[0]
+    assert back.images.len() == 1 && m.clearcoat == 0.875 && m.coat_roughness == 0.25
+    assert m.coat_relief == 0.375 && m.coat_map == .Some(0) && m.coat_normal == m.coat_map && m.coat_rough_map == m.coat_map
 }
 
 test "diffuse transmission factors survive the scene and both kinds of glTF light" {
@@ -386,11 +403,11 @@ test "water absorption survives scene and GLB round trips with the height in wor
         let sent = Sent.new()
         let shot = Shot { w: 64, h: 64, passes: 1, camera: s.camera }
         let p = pack_live(s,lib,posed,mut sent,shot)?
-        assert p.draws[8] == 1 && p.parts[43] == 2.5
+        assert p.draws[MIRROR_FLAG] == 1 && p.parts[43] == 2.5
         assert p.parts[52] == linear(0x58adfc).x && p.parts[55] == 1.0+0.48
         s.air.reflections = false
         let dry = pack_live(s,lib,posed,mut sent,shot)?
-        assert dry.draws[8] == 0 && dry.parts[55] == 0.0
+        assert dry.draws[MIRROR_FLAG] == 0 && dry.parts[55] == 0.0
         assert (try scene_of(r#"{"id":"bad","material":{"water":{"caustics":1.04}}}"#)).is_err()
     }
 }

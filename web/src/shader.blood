@@ -144,7 +144,6 @@ uniform sampler2D u_ao_map;
 uniform vec4 u_write;
 out vec4 out_col;
 
-#include_light
 vec3 safe_unit(vec3 v, vec3 fallback) {
     float d = dot(v,v);
     if (d > 1e-30 && d < 1e30) return v * inversesqrt(d);
@@ -154,6 +153,16 @@ vec3 safe_unit(vec3 v, vec3 fallback) {
     return normalize(v / m);
 }
 
+vec4 mapped(vec3 face, vec3 sample_n, float scale, float rough) {
+    vec3 bump = sample_n * (255.0 / 127.0) - (128.0 / 127.0);
+    vec3 t = safe_unit(v_tangent.xyz - face * dot(face, v_tangent.xyz), vec3(0.0));
+    if (dot(v_tangent.xyz,v_tangent.xyz) <= 1e-6 || dot(t,t) <= 0.5) return vec4(face,rough);
+    vec3 n = normalize(t * bump.x * scale + cross(face, t) * sign(v_tangent.w) * bump.y * scale + face * max(bump.z, 0.01));
+    float wild = max(0.98 - length(bump), 0.0) * scale * scale;
+    return vec4(n, min(sqrt(sqrt(rough*rough*rough*rough + min(wild, 0.3))), 1.0));
+}
+
+#include_light
 void main() {
     vec4 base = v_paint * v_color * texture(u_albedo, v_uv);
 
@@ -169,13 +178,9 @@ void main() {
     float rough = max(u_glow.w * grit.g, 0.04);
     float relief = u_maps.x;
     if (relief != 0.0) {
-        vec3 bump = texture(u_normal, v_uv).xyz * (255.0 / 127.0) - (128.0 / 127.0);
-        vec3 t = safe_unit(v_tangent.xyz - flat_n * dot(flat_n, v_tangent.xyz), vec3(0.0));
-        if (dot(v_tangent.xyz, v_tangent.xyz) > 1e-6 && dot(t, t) > 0.5) {
-            n = normalize(t * bump.x * relief + cross(flat_n, t) * sign(v_tangent.w) * bump.y * relief + flat_n * max(bump.z, 0.01));
-            float wild = max(0.98 - length(bump), 0.0) * relief * relief;
-            rough = min(sqrt(sqrt(rough*rough*rough*rough + min(wild, 0.3))), 1.0);
-        }
+        vec4 layer = mapped(flat_n,texture(u_normal,v_uv).xyz,relief,rough);
+        n = layer.xyz;
+        rough = layer.w;
     }
     float akind = abs(u_extra.w);
     if (!outside) {

@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 1264, SLOTS = 4096, DRAW = 9, MAPS = 5, HALVES = 7, SKY_SAMPLED = 63, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
+enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 1264, SLOTS = 4096, MAPS = 8, DRAW = MAPS + 4, HALVES = 7, SKY_SAMPLED = 63, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
 #define STR(s) (WGPUStringView){s, WGPU_STRLEN}
 #define HDR WGPUTextureFormat_RGBA16Float
 #define DEPTH WGPUTextureFormat_Depth32Float
@@ -25,7 +25,8 @@ static uint8_t lamp_empty[48];
 static WGPUSampler smooth, compare;
 static WGPUBindGroupLayout light_layout, scene_layout, paint_layout;
 static WGPUBindGroup light_group, scene_group, plain_group, hdr_group, sum_group, half_groups[HALVES], bloom_group;
-// The textures of one material: colour, normals, roughness, glow and occlusion.
+// The textures of one material: colour, normals, roughness, glow, occlusion,
+// clearcoat weight, clearcoat roughness and clearcoat normals.
 static struct { uint32_t slots[MAPS]; WGPUBindGroup group; } *looks;
 static uint32_t look_count;
 static WGPURenderPipeline shadow_pipes[2], lamp_pipe, part_pipe, floor_pipe, sky_pipe, add_pipe, finish_pipe, mirror_pipe, mirror_floor_pipe, bright_pipe, down_pipe, up_pipe;
@@ -64,10 +65,15 @@ static WGPUTextureView view_of(WGPUTexture t) {
   wgpuTextureRelease(t);
   return v;
 }
-static WGPUBindGroup paint_group(WGPUTextureView v, WGPUTextureView normals, WGPUTextureView rough, WGPUTextureView glow, WGPUTextureView shade) {
-  return wgpuDeviceCreateBindGroup(device, &(WGPUBindGroupDescriptor){.layout = paint_layout, .entryCount = 6, .entries = (WGPUBindGroupEntry[]){{.binding = 0, .textureView = v}, {.binding = 1, .sampler = smooth}, {.binding = 2, .textureView = normals}, {.binding = 3, .textureView = rough}, {.binding = 4, .textureView = glow}, {.binding = 5, .textureView = shade}}});
+static WGPUBindGroup paint_group(WGPUTextureView v, WGPUTextureView second, const uint32_t *slots) {
+  WGPUBindGroupEntry e[MAPS + 1] = {{.binding = 0, .textureView = v}, {.binding = 1, .sampler = smooth}, {.binding = 2, .textureView = second}};
+  for (uint32_t i = 2; i < MAPS; i++) {
+    e[i + 1].binding = i + 1;
+    e[i + 1].textureView = tiles[slots ? slots[i] : 0];
+  }
+  return wgpuDeviceCreateBindGroup(device, &(WGPUBindGroupDescriptor){.layout = paint_layout, .entryCount = MAPS + 1, .entries = e});
 }
-static WGPUBindGroup tile_group(WGPUTextureView v) { return paint_group(v, tiles[0], tiles[0], tiles[0], tiles[0]); }
+static WGPUBindGroup tile_group(WGPUTextureView v) { return paint_group(v, tiles[0], NULL); }
 static uint32_t look_of(const uint32_t *slots) {
   for (uint32_t i = 0; i < look_count; i++)
     if (!memcmp(looks[i].slots, slots, MAPS * 4)) return i;
@@ -75,7 +81,7 @@ static uint32_t look_of(const uint32_t *slots) {
   if (!next) return fail("out of memory");
   looks = next;
   memcpy(looks[look_count].slots, slots, MAPS * 4);
-  looks[look_count].group = paint_group(tiles[slots[0]], tiles[slots[1]], tiles[slots[2]], tiles[slots[3]], tiles[slots[4]]);
+  looks[look_count].group = paint_group(tiles[slots[0]], tiles[slots[1]], slots);
   return look_count++;
 }
 
@@ -145,9 +151,9 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
     WGPUBindGroupLayoutEntry e[10] = {{.binding = 0, .visibility = both, .buffer.type = WGPUBufferBindingType_Uniform}, {.binding = 1, .visibility = both, .buffer.type = WGPUBufferBindingType_ReadOnlyStorage}, {.binding = 2, .visibility = both, .buffer.type = WGPUBufferBindingType_ReadOnlyStorage}, {.binding = 3, .visibility = WGPUShaderStage_Fragment, .texture = {.sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D}}, {.binding = 4, .visibility = WGPUShaderStage_Fragment, .texture = {.sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_2D}}, {.binding = 5, .visibility = WGPUShaderStage_Fragment, .sampler.type = WGPUSamplerBindingType_Comparison}, {.binding = 6, .visibility = WGPUShaderStage_Fragment, .texture = {.sampleType = WGPUTextureSampleType_Depth, .viewDimension = WGPUTextureViewDimension_CubeArray}}, {.binding = 7, .visibility = WGPUShaderStage_Fragment, .buffer.type = WGPUBufferBindingType_ReadOnlyStorage}, {.binding = 8, .visibility = WGPUShaderStage_Fragment, .buffer.type = WGPUBufferBindingType_ReadOnlyStorage}, {.binding = 9, .visibility = WGPUShaderStage_Fragment, .texture = {.sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2DArray}}};
     light_layout = wgpuDeviceCreateBindGroupLayout(device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 3, .entries = e});
     scene_layout = wgpuDeviceCreateBindGroupLayout(device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 10, .entries = e});
-    WGPUBindGroupLayoutEntry t[6] = {{.binding = 0, .visibility = WGPUShaderStage_Fragment, .texture = {.sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D}}, {.binding = 1, .visibility = WGPUShaderStage_Fragment, .sampler.type = WGPUSamplerBindingType_Filtering}};
-    for (int i = 2; i < 6; i++) t[i] = t[0], t[i].binding = i;
-    paint_layout = wgpuDeviceCreateBindGroupLayout(device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 6, .entries = t});
+    WGPUBindGroupLayoutEntry t[MAPS + 1] = {{.binding = 0, .visibility = WGPUShaderStage_Fragment, .texture = {.sampleType = WGPUTextureSampleType_Float, .viewDimension = WGPUTextureViewDimension_2D}}, {.binding = 1, .visibility = WGPUShaderStage_Fragment, .sampler.type = WGPUSamplerBindingType_Filtering}};
+    for (int i = 2; i <= MAPS; i++) t[i] = t[0], t[i].binding = i;
+    paint_layout = wgpuDeviceCreateBindGroupLayout(device, &(WGPUBindGroupLayoutDescriptor){.entryCount = MAPS + 1, .entries = t});
     WGPUPipelineLayout lights = wgpuDeviceCreatePipelineLayout(device, &(WGPUPipelineLayoutDescriptor){.bindGroupLayoutCount = 2, .bindGroupLayouts = (WGPUBindGroupLayout[]){light_layout, paint_layout}});
     scene = wgpuDeviceCreatePipelineLayout(device, &(WGPUPipelineLayoutDescriptor){.bindGroupLayoutCount = 2, .bindGroupLayouts = (WGPUBindGroupLayout[]){scene_layout, paint_layout}});
 
@@ -397,7 +403,7 @@ static void bloom(WGPUCommandEncoder enc) {
       halves[i] = view_of(texture(w, h, HDR, 1, 1, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding));
       half_groups[i] = tile_group(halves[i]);
     }
-    bloom_group = paint_group(sum, halves[0], tiles[0], tiles[0], tiles[0]);
+    bloom_group = paint_group(sum, halves[0], NULL);
   }
   for (int i = 0; i < HALVES * 2 - 1; i++) {
     int up = i >= HALVES, to = up ? HALVES * 2 - 2 - i : i;

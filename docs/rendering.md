@@ -145,6 +145,32 @@ atlas is 576 × 192, using 864 KiB in RGBA16F or 432 KiB in sRGB8 with
 [Filtered Importance Sampling](https://cgg.mff.cuni.cz/~jaroslav/papers/2008-egsr-fis/2008-egsr-fis-final-embedded.pdf)
 and the [Khronos IBL sampler](https://github.com/KhronosGroup/glTF-IBL-Sampler).
 
+## Clearcoat
+
+A rough, pigmented surface can have a smooth skin. Paint the base with its
+own normal and roughness maps. Set `"clearcoat": 1` and
+`"coat_roughness": 0.23` on its material for a continuous varnish. Reduce
+the first value to thin it out. Both values are optional overrides in
+the scene. Absent factors in a GLB default to zero.
+
+Both renderers implement the
+[glTF clearcoat model](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_clearcoat/README.md).
+The outer dielectric has IOR 1.5 and uses the mesh normal unless the
+asset supplies a separate normal map. Red modulates coverage and green
+modulates roughness. These and the scaled tangent-space normal may
+come from three different linear textures, all on UV0. A coat over
+leather can stay glossy without inheriting the bumps of the grain.
+
+The angle between the viewer and the outer normal sets one Fresnel
+weight. It mixes the fully shaded base, including emission, with a
+second specular response to the sky, sun and lamps. The two layers
+share shadows. A second light bounce sees just the base. Water, prisms
+and the `mirror_y` plane model their own interface and ignore clearcoat.
+
+WebGL compiles the two-layer shader on first use. Planar reflections
+and clearcoat use different programs so their textures can share units.
+Uncoated draws keep their original programs and texture fetches.
+
 ## Solid crystals
 
 Use a prism for a cut gem, a small window with a visible thickness or a

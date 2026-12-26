@@ -14,7 +14,7 @@ pub struct ExportOptions {
     pub lights: bool = true
 }
 
-priv struct Writer3 { bin: std.bytes.Bytes, views: Vec<std.json.Value>, accessors: Vec<std.json.Value>, images: Vec<std.json.Value>, textures: Vec<std.json.Value>, linear: bool = false, places: Map<str, u64>, transmits: bool = false }
+priv struct Writer3 { bin: std.bytes.Bytes, views: Vec<std.json.Value>, accessors: Vec<std.json.Value>, images: Vec<std.json.Value>, textures: Vec<std.json.Value>, linear: bool = false, places: Map<str, u64>, transmits: bool = false, coats: bool = false }
 priv fn Writer3.view(mut w: Writer3, bytes: [u8]) -> u64 {
     while w.bin.len() % 4 != 0 { w.bin.push_byte(0) }
     w.views.push(obj().put("buffer", count(0)).put("byteOffset", count(w.bin.len())).put("byteLength", count(bytes.len())).done())
@@ -103,9 +103,18 @@ priv fn add_material(mut w: Writer3, lib: Library, mut materials: Vec<std.json.V
     if peak > 0.0 {
         o = (move o).put("emissiveFactor", exact3(k.glow.scale(1.0 / peak.max(1.0))))
     }
-    if peak > 1.0 || k.transmission_color.is_some() {
+    let coat = k.clearcoat > 0.0 || k.coat_roughness > 0.0 || k.coat_map.is_some() || k.coat_rough_map.is_some() || k.coat_normal.is_some()
+    if peak > 1.0 || k.transmission_color.is_some() || coat {
         let ext = obj()
         if peak > 1.0 { ext = (move ext).put("KHR_materials_emissive_strength", obj().put("emissiveStrength", exact(peak)).done()) }
+        if coat {
+            w.coats = true
+            let layer = obj().put("clearcoatFactor", exact(k.clearcoat)).put("clearcoatRoughnessFactor", exact(k.coat_roughness))
+            if k.coat_map is .Some(i) { layer = (move layer).put("clearcoatTexture", w.texture(lib, model_idx, i, k.single_level[5])?.done()) }
+            if k.coat_rough_map is .Some(i) { layer = (move layer).put("clearcoatRoughnessTexture", w.texture(lib, model_idx, i, k.single_level[6])?.done()) }
+            if k.coat_normal is .Some(i) { layer = (move layer).put("clearcoatNormalTexture", w.texture(lib, model_idx, i, k.single_level[7])?.put("scale", exact(k.coat_relief)).done()) }
+            ext = (move ext).put("KHR_materials_clearcoat", (move layer).done())
+        }
         if k.transmission_color is .Some(c) {
             w.transmits = true
             ext = (move ext).put("KHR_materials_diffuse_transmission", obj().put("diffuseTransmissionFactor", exact(k.translucency)).put("diffuseTransmissionColorFactor", exact3(c)).done())
@@ -506,6 +515,7 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     while w.bin.len() % 4 != 0 { w.bin.push_byte(0) }
 
     let exts_used: Vec<std.json.Value> = [text("KHR_materials_emissive_strength")]
+    if w.coats { exts_used.push(text("KHR_materials_clearcoat")) }
     if w.transmits { exts_used.push(text("KHR_materials_diffuse_transmission")) }
     if lights.len() > 0 { exts_used.push(text("KHR_lights_punctual")) }
     let o = obj().put("asset", obj().put("version", text("2.0")).put("generator", text("blood-3d")).done()).put("scene", count(0)).put("scenes", list([obj().put("nodes", list([count(r) for r in roots])).done()]))

@@ -198,6 +198,23 @@ def inclined_glass():
                        camera=dict(eye=[0, .75, 6], target=[0, .75, 0], ortho=.75), sun=dict(intensity=0))
 
 
+def lacquer(folder):
+    # A black metal catches a white highlight only in the second band.
+    # The others have no coverage, a rough finish or a tilted top layer.
+    images = [png(32, 4, f) for f in (
+        lambda x, y: (255 if x >= 8 else 0, 255, 0),
+        lambda x, y: (0, 255 if 16 <= x < 24 else 38, 0),
+        lambda x, y: (188, 128, 239) if x >= 24 else (128, 128, 255))]
+    board(folder / "coat.glb", images,
+          pbrMetallicRoughness=dict(baseColorFactor=[0, 0, 0, 1], metallicFactor=1, roughnessFactor=1),
+          extensions=dict(KHR_materials_clearcoat=dict(
+              clearcoatFactor=1, clearcoatRoughnessFactor=1, clearcoatTexture=dict(index=0),
+              clearcoatRoughnessTexture=dict(index=1), clearcoatNormalTexture=dict(index=2))))
+    return dict(id="plate", shape=dict(kind="model", file="coat.glb")), dict(
+        camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=1.2),
+        sun=dict(intensity=0.35, azimuth=0, elevation=1))
+
+
 def reflector():
     # Equal power at the same distance. Only the apparent emitter size changes.
     plate = dict(id="plate", shape=dict(kind="box", size=[7, 4, 0.08]), position=[0, -2, 0],
@@ -236,6 +253,14 @@ class Pictures(Program):
         for x, red in [(32, 129), (80, 80), (128, 14)]:
             self.assertAlmostEqual(row[x][0], red, delta=4)
             self.assertAlmostEqual(row[x][2], 191, delta=4)
+
+    def test_an_independent_clearcoat_normal_can_turn_away_the_highlight(self):
+        plate, scene = lacquer(self.dir)
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[plate], floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        row = pixels(self.draw(passes=1))[48]
+        self.assertGreater(row[70][0], 190)
+        self.assertLess(max(row[50] + row[90] + row[110]), 10)
 
     def test_single_pass_gloss_resolves_the_size_of_a_lamp(self):
         plate, scene = reflector()
@@ -766,7 +791,7 @@ class Doors(Program):
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]},
                                   {"do": "update", "id": "rock", "material": {"color": "#667788"}},
                                   BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]},
-                                  {"do": "update", "id": "ball", "material": {"translucency": 0.3, "transmission_color": "#d07744"}}]}),
+                                  {"do": "update", "id": "ball", "material": {"translucency": 0.3, "transmission_color": "#d07744", "clearcoat": 0.8, "coat_roughness": 0.2}}]}),
             ("camera", {"fit": "scene", "azimuth": 40, "aperture": 0.16, "focus": 6}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
             ("light", {"id": "firefly", "parent": "top", "position": [1, 1, 1], "range": 3, "shadows": False}),
             ("environment", {"fog": [8, 40], "look": "filmic", "bloom": 2, "floor": {"roughness": 0.2},
