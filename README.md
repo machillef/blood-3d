@@ -248,7 +248,7 @@ At 64 passes, reflections take 0.8 s of the observatory (30% on top) and 0.3 s o
 | `app/` | Package `b3d_app`: `main`, the window loops, and the C that talks to wgpu-native and X11. |
 | `web/` | Package `b3d_web`: pure-Blood WebGL2 PBR/shadow/bloom renderer & browser game runtime (`wasm32-unknown-unknown`), plus the thin `web/host/` bridge (zero Three.js). |
 | `pack/` | Package `b3d_pack`: pure-Blood web bundler outputting `dist/<name>/` and a single offline `dist/<name>.html`. |
-| `games/` | Games (`lamplighter`, `sunstone`, `arcane`, and `starter`, which new games are copied from). Rules stay C-free so native, headless tests, and browser Wasm share one Blood core. |
+| `games/` | Playable examples (`lamplighter`, `sunstone`, `arcane` and `tempest`) and the `starter` template. Rules stay C-free so native, headless tests and browser Wasm share one Blood core. |
 | `tests/`, `tools/`, `examples/` | Outside tests, build and measuring scripts, the showcase. `tools/cc` makes the program look for wgpu-native beside itself. |
 
 All models, textures and pictures here are original. MIT license.

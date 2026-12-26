@@ -59,11 +59,11 @@ Use `add` and `update` with a `shape` object. Keep the seed fixed when comparing
 ```json
 [
   {"do":"environment","floor":{"show":false},"fog":[14,28]},
-  {"do":"add","id":"sea","position":[0,-0.5,0],"shape":{"kind":"water","size":[24,20],"height":0.18,"period":5,"seed":31},"material":{"color":"#287da5","roughness":0.3}},
-  {"do":"add","id":"land","position":[0,-1,0],"shape":{"kind":"terrain","island":true,"size":[9,7],"height":1,"steps":48,"seed":12}},
-  {"do":"add","id":"trail","position":[0,0.02,0],"shape":{"kind":"road","points":[[-2,0,1],[0,0,0],[2,0,0.5]],"width":0.6}},
+  {"do":"add","id":"sea","position":[0,-0.5,0],"shape":{"kind":"water","size":[24,20],"height":0.18,"period":5,"seed":31},"material":{"color":"#287da5","roughness":0.3},"allow":["overlap"]},
+  {"do":"add","id":"land","position":[0,-1,0],"shape":{"kind":"terrain","island":true,"size":[9,7],"height":1,"steps":48,"seed":12},"material":{"color":"#699765"}},
+  {"do":"add","id":"trail","position":[0,0.02,0],"shape":{"kind":"road","points":[[-2,0,1],[0,0,0],[2,0,0.5]],"width":0.6},"material":{"color":"#e3be86"}},
   {"do":"add","id":"pine","position":[1,0,-1],"shape":{"kind":"tree","height":2,"seed":3}},
-  {"do":"add","id":"crate","position":[-1,0,-1],"shape":{"kind":"box"},"fracture":{"tick":72,"seed":5,"speed":2}},
+  {"do":"add","id":"crate","position":[-1,0,-1],"shape":{"kind":"box"},"material":{"color":"#c56736"},"fracture":{"tick":72,"seed":5,"speed":2}},
   {"do":"camera","eye":[0,6,10],"target":[0,0.5,0],"intro":{"from":{"eye":[-4,2,5]},"via":[[-2,4,7]],"ticks":180,"ease":"smooth"}}
 ]
 ```
