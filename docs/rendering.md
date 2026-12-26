@@ -75,8 +75,9 @@ A 60 Hz display cannot reveal headroom by presenting sooner. After
 twelve consecutive windows averaging at most 17.35 ms, try one step up.
 Windows below 12.5 ms count twice. During the first two windows on the
 new tier, roll back as soon as twelve samples establish an overrun.
-Double the required run of good windows on failure, up to 96. A
-successful trial restores the initial interval. Auto never selects Ultra.
+If the trial falls back before 32 good windows (about 24 seconds at 60 Hz),
+double the required run of good windows up to 96. A sustained recovery
+restores the initial interval. Auto never selects Ultra.
 
 ## Light sources
 

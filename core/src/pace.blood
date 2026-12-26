@@ -62,7 +62,7 @@ pub fn FrameBudget.observe(mut p: FrameBudget, ms: f64) {
     // leave a single program link or buffer allocation out of the mean.
     let average = (p.total-p.peak) / std.num.max(p.samples-1,1).to_f64()
     let too_slow = average > 18.5
-    if p.samples < 45 && p.total < 900.0 && !(p.trial > 0 && p.samples >= 12 && too_slow) { return }
+    if p.samples < 45 && p.total < 900.0 && !(p.trial > 30 && p.samples >= 12 && too_slow) { return }
     p.samples = 0
     p.total = 0.0
     p.peak = 0.0
@@ -83,7 +83,9 @@ pub fn FrameBudget.observe(mut p: FrameBudget, ms: f64) {
     p.fast += if average < 12.5 { 2 } else { 1 }
     if p.fast >= p.wait {
         p.level += 1
-        p.trial = 2
+        // A light opening can mask sustained load when enemies arrive.
+        // Only forget a failed probe after 32 good windows (~24s at 60 Hz).
+        p.trial = 32
         p.fast = 0
     }
 }
@@ -121,10 +123,25 @@ test "auto recovers on a 60 Hz clock and backs off after a failed promotion" {
     p.observe(16.67)
     assert p.level == 2
     // A single long frame can be the cost of a new shader or target.
+    // After sustained play, probing is safe again at the initial rate.
     p.observe(175.0)
-    for _ in 0..89 { p.observe(16.67) }
+    for _ in 0..1439 { p.observe(16.67) }
     assert p.level == 2
     for _ in 0..32 { p.observe(29.0) }
     for _ in 0..540 { p.observe(16.67) }
     assert p.level == 2
+}
+
+test "auto backs off when a wave overwhelms a tier after a quiet opening" {
+    let p = FrameBudget { level: 0 }
+    for wait in [540u64,1080,2160,4320,4320] {
+        for _ in 1..wait { p.observe(16.67) }
+        assert p.level == 0
+        p.observe(16.67)
+        assert p.level == 1
+        for _ in 0..180 { p.observe(16.67) }
+        assert p.level == 1
+        for _ in 0..28 { p.observe(33.33) }
+        assert p.level == 0
+    }
 }
