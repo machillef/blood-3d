@@ -1,0 +1,87 @@
+/// Omnidirectional shadow maps for local lights.
+namespace b3d_web
+
+/// Each active local light uses its packed position, including any
+/// parent transform. Slot zero means a fill that needs no shadow map.
+priv fn lamp_maps(mut progs: Progs, p: b3d.Packed, stage: b3d.Stage, posed: b3d.Posed, quality: i32, limit: i32) -> [f32; 24] needs { Gl } {
+    let rows = [0.0f32; 24]
+    let lights: Vec<u64> = []
+    // Reserve one row per shadow caster. A flash fading in and out
+    // must not resize the entire atlas in the middle of a fight.
+    let capacity = 0i32
+    let slot = 0u64
+    for lamp in stage.scene.lamps {
+        if lamp.shadows { capacity += 1 }
+        if lamp.color == 0 || lamp.intensity == 0.0 { continue }
+        if lamp.shadows {
+            lights.push(slot)
+            rows[slot] = lights.len().to_f32()
+        }
+        slot += 1
+    }
+    if capacity == 0 { Gl.release(CUBES) }
+    if lights.len() == 0 { return rows }
+    if progs.lamp == 0 {
+        progs.lamp = Gl.program("lamp_cutout",PART_VS,SHADOW_FS.replace("#version 300 es","#version 300 es\n#define LAMP"))
+    }
+    let side = std.num.min(limit / 8,if quality == 3 { 384i32 } else { 192i32 })
+    target(CUBES,6*side,capacity*side)
+    Gl.clear(DEPTH_BIT)
+    let scale = 1.0-4.0/side.to_f32()
+    let all = stage.set.sent.casters(stage.set.lib,posed,p)
+    for row in 0..lights.len() {
+        let j = 104 + 8*lights[row]
+        let eye = math.Vec3.new(p.globals[j],p.globals[j+1],p.globals[j+2])
+        let masks = [b3d.cube_mask(c.bounds,eye,p.globals[j+3],scale) for c in all]
+        for i in 0..6u64 {
+            let view = cube_camera(eye,i,0.004,scale)
+            Gl.viewport(i.to_i32()*side,row.to_i32()*side,side,side)
+            let solid: Vec<b3d.Cluster> = []
+            let cutout: Vec<b3d.Cluster> = []
+            let bit = 1u32 << i.to_u32()
+            let k = 0u64
+            while k < all.len() {
+                if masks[k] & bit == 0 { k += 1; continue }
+                let c = all[k]
+                k += 1
+                while k < all.len() && all[k].part == c.part && masks[k] & bit != 0 {
+                    c.count += all[k].count
+                    k += 1
+                }
+                let po = c.part * b3d.PART_WORDS
+                if p.parts[po+23].abs() >= 2.5 { continue }
+                // A lamp may be inside a glowing casing. As on Vulkan,
+                // never mistake a UV1 lightmap for an open casing.
+                if p.parts[po+42] < 2.0 && p.parts[po+16].max(p.parts[po+17]).max(p.parts[po+18]) > 0.05 {
+                    if p.draws[c.part*9+6] != 0 { cutout.push(c) }
+                } else if p.parts[po+21] > 0.0 { cutout.push(c) }
+                else { solid.push(c) }
+            }
+            for masked in [false,true] {
+                let list = if masked { cutout } else { solid }
+                if list.len() == 0 { continue }
+                Gl.use_program(if masked { progs.lamp } else { progs.shadow })
+                Gl.uniform_mat4("u_view_proj",view)
+                Gl.uniform_int("u_joints",6)
+                if masked { Gl.uniform_int("u_glow_map",3); Gl.uniform_int("u_albedo",0) }
+                let last = p.bounds.len()
+                for c in list {
+                    let n = c.part
+                    if last != n {
+                        let po = n*b3d.PART_WORDS
+                        if masked {
+                            surface(p,n)
+                            if p.parts[po+42] < 2.0 { u4("u_luminous",p.parts,po+16) }
+                            else { Gl.uniform_vec4("u_luminous",0.0,0.0,0.0,0.0) }
+                            Gl.bind_texture(3,p.draws[n*9+6])
+                        }
+                        Gl.uniform_vec4v("u_pose",p.parts[po..po+24])
+                        last = n
+                    }
+                    Gl.draw_elements(c.count.to_i32(),c.first.to_i32(),p.draws[n*9+2].to_i32(),1)
+                }
+            }
+        }
+    }
+    rows
+}

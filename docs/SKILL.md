@@ -89,8 +89,8 @@ blood-3d watch room.json --passes 16                             # draw again af
 ## Limits
 
 - Linux. Drawing needs a Vulkan driver. `B3D_SOFTWARE=1` uses the software one, if installed. `view` needs X11, everything else works without a display.
-- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness, occlusion and glow textures. Not drawn: second UV maps, shape keys and `KHR_texture_transform` (`inspect` lists them). Draco and meshopt compressed GLBs are refused as `bad_glb`.
-- At most 8 point lights. They cast shadows, and `size` softens those. A glowing surface lets their light through, any other shape around a light blocks it.
+- GLB only, with PNG or JPEG textures inside. Colour, normal and metallic-roughness use `TEXCOORD_0`. Occlusion and glow can each use `TEXCOORD_0` or `TEXCOORD_1`. Use the second set and a LINEAR minification filter for a baked lighting atlas. Shape keys and `KHR_texture_transform` remain unsupported. Draco and meshopt compressed GLBs are refused as `bad_glb`.
+- At most 24 point lights. Up to 8 cast shadows. Give the others `"shadows": false` or pass `light --id torch --shadows false`. Glowing casings let a light through. UV1 lighting atlases keep their shadows. See [Lighting a Blood scene](rendering.md) for local light size, browser quality levels and reflections.
 - Only surfaces with a roughness below 0.5 mirror other objects. A mirror inside a mirror shows the sky, and what is mirrored has coarser textures.
 - `validate` compares boxes and rays, not exact surfaces.
 - With falling bodies, `render` can show only the saved tick and later ones.

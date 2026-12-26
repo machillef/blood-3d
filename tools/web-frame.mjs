@@ -271,8 +271,8 @@ async function profile({ count, passes, live }) {
     const use = gl.useProgram.bind(gl), bind = gl.bindFramebuffer.bind(gl);
     let group, target, frame;
     gl.bindFramebuffer = (kind, fb) => {
-      // Close the sun query before switching to the camera target and clearing it.
-      if (group && target === 1 && fb?.bloodTarget !== 1) {
+      // Close shadow queries before clearing a different framebuffer.
+      if (group && (target === 1 || target === 27) && fb?.bloodTarget !== target) {
         gl.endQuery(timer.TIME_ELAPSED_EXT);
         group = null;
       }
@@ -283,7 +283,7 @@ async function profile({ count, passes, live }) {
       if (group) gl.endQuery(timer.TIME_ELAPSED_EXT);
       group = gl.createQuery();
       const name = program.bloodName ?? "unnamed";
-      group.stage = name === "cutout" ? (target === 1 ? "shadow_cutout" : "depth_cutout")
+      group.stage = target === 27 ? "lamp_shadow" : name === "cutout" ? (target === 1 ? "shadow_cutout" : "depth_cutout")
         : name === "shadow" && target === 2 ? "depth" : name;
       group.frame = frame;
       queue.push(group);

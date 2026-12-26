@@ -18,8 +18,36 @@ source spreads the reflection and lowers its peak.
 Use up to 24 lamps. The browser projects each bounding sphere into masks
 for 48 columns and 28 rows of the view. Each fragment intersects two masks
 and visits the set bits, checking the actual distance as well. Turn shadows
-off on transient and fill lamps. A native scene can spend up to eight cubes
-on shadowed lamps. WebGL shadows come from the sun.
+off on fill lamps and frequent flashes with `shadows: false`. Both backends
+allow up to eight lamps with shadows. Low and Medium keep sunlight shadows
+and treat local sources as fills.
+
+### Shadows from a local light
+
+High and Ultra render six views of the scene around each active shadowed
+light, including objects outside the main view. Each row of a depth atlas
+holds the six faces of one bulb. A pair of guard texels on each edge lets
+four hardware comparisons with bilinear filtering cross a face boundary.
+WebGL uses the centre of the light for visibility. Native multipass renders
+sample different points inside the bulb. Lamp shadows affect direct surface
+lighting. The cheaper fog integration and the contents of reflection sets
+do not evaluate them.
+
+| Tier | Requested face width | Depth storage per lamp slot |
+| --- | ---: | ---: |
+| High | 192 px | 864 KiB |
+| Ultra | 384 px | 3.375 MiB |
+
+A driver limit on texture dimensions can reduce the width. The atlas keeps
+space for declared lights when a bulb dims or a spell ends. Emissive casings
+allow a lamp to shine through. Put baked illumination on UV1 to keep the
+underlying wall opaque. Colour draws and skinned meshes retain the original
+index order. For a large rigid mesh, the browser uploads a second index
+order grouped by triangle location so each light only visits nearby pieces.
+This costs 12 extra bytes per triangle for meshes with at least 2,048
+triangles. Each group uses bounds over the complete triangles. See
+[GPU Gems on omnidirectional shadow mapping](https://developer.nvidia.com/gpugems/gpugems/part-ii-lighting-and-shadows/chapter-12-omnidirectional-shadow-mapping)
+for the six-view technique.
 
 ### A finite source on a glossy surface
 

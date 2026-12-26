@@ -34,6 +34,7 @@ priv const OVERLAY: i32 = 23
 priv const CASTERS: i32 = 24
 priv const LOCAL: i32 = 25
 priv const FACES: i32 = 26
+priv const CUBES: i32 = 27
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -49,6 +50,7 @@ pub struct Progs {
     pub haze: u32 = 0
     pub shadow: u32 = 0
     pub cutout: u32 = 0
+    lamp: u32 = 0
     pub floor: u32 = 0
     pub floor_depth: u32 = 0
     pub half_depth: u32 = 0
@@ -129,6 +131,7 @@ priv fn u4(name: str, g: [f32], at: u64) needs { Gl } {
 priv struct View {
     w: i32, h: i32, out_w: i32, out_h: i32, footprint: i32
     room: Option<b3d.ReflectionBox> = .None
+    rows: [f32; 24] = [0.0; 24]
     map: i32, quality: i32, debug: i32
     contact: f32, probe: f32, sun_size: f32, penumbra: f32, store: f64, clouds: f32, drift: f64, haze: f32, height: f32
 }
@@ -162,6 +165,8 @@ priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
     u4("u_fog", g, 88)
     Gl.uniform_vec4v("u_lamps", g[104..b3d.GRADE])
     Gl.uniform_vec4v("u_tiles", tiles)
+    Gl.uniform_int("u_cubes", 14)
+    Gl.uniform_vec4v("u_rows",v.rows)
     Gl.uniform_vec4v("u_marks", g[b3d.GRADE+4..b3d.GRADE+20])
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_int("u_contact", 7)
@@ -293,7 +298,7 @@ priv fn focus(mut progs: Progs, c: b3d.Camera, v: View, g: [f32]) -> [f32; 4] ne
 }
 
 /// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
-pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto_level: i32) needs { Gl } {
+pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, posed: b3d.Posed, auto_level: i32) needs { Gl } {
     let (air, sun_size, tick) = (stage.scene.air,stage.scene.sun.size,stage.scene.tick)
     let requested = Gl.quality()
     let quality = if requested == 4 { auto_level } else { requested }
@@ -377,6 +382,9 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto
     Gl.clear(DEPTH_BIT)
     Gl.bind_fbo_tex(6, 5)
     shapes(progs, p, b3d.visible(p.bounds,g[16..32]), true)
+    if quality >= 2 && (view == 0 || view == 7 || view == 10) {
+        v.rows = lamp_maps(mut progs,p,stage,posed,quality,limit)
+    } else { Gl.release(CUBES) }
     Gl.bind_fbo_tex(10, CLOUDS)
 
     // One plane can serve many surfaces. Further levels of water keep sky lighting.
@@ -421,6 +429,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, auto
     Gl.bind_fbo_tex(7, CONTACT)
     Gl.bind_fbo_tex(8, PROBE)
     Gl.bind_fbo_tex(13, LOCAL)
+    Gl.bind_fbo_tex(14,if Gl.allocated(CUBES) { CUBES } else { SHADOW })
     let tiles = p.light_tiles(48,28)
     if v.haze > 0.0 { scatter(mut progs, v, g, tiles) } else { Gl.release(HAZE) }
     Gl.bind_fbo_tex(11, HAZE)
@@ -697,6 +706,20 @@ priv fn mirror(mut progs: Progs, p: b3d.Packed, v: View, height: f32) needs { Gl
     reflected_parts(p,flip,true)
 }
 
+/// Camera basis matches cube_face in the shaders. Extend the field
+/// slightly for filtered shadows, keeping the centre of each face fixed.
+priv fn cube_camera(eye: math.Vec3, i: u64, near: f32, scale: f32) -> Vec<f32> {
+    let directions = [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_Z]
+    let up = if i == 2 || i == 3 { math.Vec3.NEG_Z } else { math.Vec3.Y }
+    let lens = math.Mat4.perspective_rh_zo(1.5707963,1.0,near,1.0e6)
+    lens.x_axis.x = scale
+    lens.y_axis.y = scale
+    let m = lens.mul(math.Mat4.look_to_rh(eye,directions[i],up))
+    let frame: Vec<f32> = []
+    for c in [m.x_axis,m.y_axis,m.z_axis,m.w_axis] { frame.push(c.x); frame.push(c.y); frame.push(c.z); frame.push(c.w) }
+    frame
+}
+
 /// Render a static set once to a strip of square views. Reuse the mirror
 /// shader and release the source strip as soon as the atlas is ready.
 priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
@@ -719,13 +742,8 @@ priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
     Gl.uniform_int("u_clouds",10)
     Gl.uniform_vec4("u_weather",0.0,0.0,0.0,1.0)
     Gl.uniform_vec4("u_eye",eye.x.to_f64(),eye.y.to_f64(),eye.z.to_f64(),-1.0e8)
-    let directions = [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_Z]
-    let lens = math.Mat4.perspective_rh_zo(1.5707963,1.0,0.01,1.0e4)
     for i in 0..6u64 {
-        let up = if i == 2 || i == 3 { math.Vec3.NEG_Z } else { math.Vec3.Y }
-        let m = lens.mul(math.Mat4.look_to_rh(eye,directions[i],up))
-        let frame: Vec<f32> = []
-        for c in [m.x_axis,m.y_axis,m.z_axis,m.w_axis] { frame.push(c.x); frame.push(c.y); frame.push(c.z); frame.push(c.w) }
+        let frame = cube_camera(eye,i,0.01,1.0)
         Gl.viewport(i.to_i32()*96,0,96,96)
         Gl.uniform_mat4("u_view_proj",frame)
         reflected_parts(p,frame,false)

@@ -43,6 +43,8 @@ pub struct Sent {
     extrema: Vec<math.Vec2>
     /// One entry per uploaded mesh part. Derive a solid only on first use.
     facets: Vec<Option<Facets>>
+    /// One spatial index order per large live mesh, for local shadows.
+    clusters: Vec<Vec<Cluster>> = []
     /// For reflections: the key they were made for, the tree of each part and the swatch of each image.
     woven: str, roots: Vec<u32>, layers: Vec<u32>
     /// What the shadow cube of each lamp on the card was drawn from, 0 when that is not known.
@@ -87,6 +89,7 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
     u.woven = ""
     u.lit = [0u64 for _ in u.lit]
     Gpu.forget()?
+    u.clusters.clear()
     u.extrema.clear(); u.facets.clear(); u.first.clear(); u.slots.clear(); u.materials.clear(); u.starts.clear(); u.images.clear()
     let verts: Vec<u32> = []
     let index: Vec<u32> = []
@@ -102,6 +105,7 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
             u.first.push((index.len().to_u32(), (verts.len() / STRIDE).to_u32()))
             std.Vec.append_copy(mut verts, p.verts)
             std.Vec.append_copy(mut index, p.index)
+            if every { u.clusters.push(groups(p,mut index)) }
         } }
         for m in lib.models[i].materials {
             let slots: [u32; 5] = [0; 5]
@@ -548,7 +552,8 @@ priv fn casts(s: Scene, posed: Posed, cubes: [u64], all: [math.Aabb], i: u32, pa
         if i > 0 && i.to_u64() % cubes.len() != k { continue }
         if s.lamps[cubes[k]].intensity == 0.0 || s.lamps[cubes[k]].color == 0 { lit[k] = 0; continue }
         let at = bulb(s, posed, cubes, k, i)
-        let near = [n for n in 0..all.len() if some(all[n]) && at.max(all[n].min).min(all[n].max).distance(at) < s.lamps[cubes[k]].range]
+        let masks = [if some(b) { cube_mask(b, at, s.lamps[cubes[k]].range, 1.0) } else { 0u32 } for b in all]
+        let near = [n for n in 0..all.len() if masks[n] != 0]
         let d = Digest {}
         d.vec(at)
         d.word(i.to_u64())
@@ -570,12 +575,8 @@ priv fn casts(s: Scene, posed: Posed, cubes: [u64], all: [math.Aabb], i: u32, pa
             out.push((k * 6 + side).to_u32())
             let count_at = out.len()
             out.push(0)
-            let ahead = math.Vec3.new(if side == 0 { 1.0 } else if side == 1 { -1.0 } else { 0.0 }, if side == 2 { 1.0 } else if side == 3 { -1.0 } else { 0.0 }, if side == 4 { 1.0 } else if side == 5 { -1.0 } else { 0.0 })
-            let (u, v) = (if side < 2 { math.Vec3.Y } else { math.Vec3.X }, if side < 4 { math.Vec3.Z } else { math.Vec3.Y })
             for n in near {
-                let (low, high) = (all[n].min.sub(at), all[n].max.sub(at))
-                let seen = for e in [ahead.add(u), ahead.sub(u), ahead.add(v), ahead.sub(v)] { if e.mul(low).max(e.mul(high)).dot(math.Vec3.ONE) < 0.0 { break false } } else { true }
-                if seen { out.push(n.to_u32()); out[count_at] += 1 }
+                if masks[n] & (1u32 << side.to_u32()) != 0 { out.push(n.to_u32()); out[count_at] += 1 }
             }
         }
     }

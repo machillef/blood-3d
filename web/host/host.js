@@ -108,7 +108,7 @@ function makeFbo(kind, w, h) {
   gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
   gl.activeTexture(gl.TEXTURE15);
   let tex, depth;
-  if (kind === 1) {
+  if (kind === 1 || kind === 27) {
     tex = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.LINEAR, w, h);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_MODE, gl.COMPARE_REF_TO_TEXTURE);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_COMPARE_FUNC, gl.LEQUAL);

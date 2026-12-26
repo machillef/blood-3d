@@ -44,3 +44,76 @@ pub fn Packed.light_tiles(p: Packed, cols: u64, rows: u64) -> Vec<f32> {
     }
     bits
 }
+
+/// A contiguous run of triangle indices and a bound in mesh space on
+/// upload, world space at draw time. Only large rigid meshes are split.
+@derive(Copy)
+pub struct Cluster { pub bounds: math.Aabb, pub first: u32, pub count: u32, pub part: u64 = 0 }
+
+/// Bin triangle centres along the longest span. Use all three corners
+/// to bound a cell so even a triangle spanning several cells stays visible.
+/// This only changes the additional depth indices, never the main order.
+priv fn groups(p: Part, mut index: Vec<u32>) -> Vec<Cluster> {
+    let out: Vec<Cluster> = []
+    if p.index.len() < 6144 || p.skinned { return out }
+    let whole = own_box(p)
+    let side = size(whole)
+    let bins = 10u64
+    let scale = bins.to_f32() / (3.0 * side.x.max(side.y).max(side.z).max(1.0e-6))
+    let cells: Vec<Vec<u32>> = [[] for _ in 0u64..bins*bins*bins]
+    for i in 0..p.index.len()/3 {
+        let tri = p.index[3*i..3*i+3]
+        let sum = p.point(tri[0].to_u64()).add(p.point(tri[1].to_u64())).add(p.point(tri[2].to_u64()))
+        let v = sum.sub(whole.min.scale(3.0)).scale(scale).max(math.Vec3.ZERO).min(math.Vec3.splat((bins-1).to_f32()))
+        let cell = (v.z.to_u64()*bins + v.y.to_u64())*bins + v.x.to_u64()
+        for v in tri { cells[cell].push(v) }
+    }
+    for cell in cells {
+        if cell.len() == 0 { continue }
+        let bounds = nothing()
+        for id in cell {
+            let pt = p.point(id.to_u64())
+            bounds = math.Aabb.new(bounds.min.min(pt),bounds.max.max(pt))
+        }
+        out.push(Cluster { first: index.len().to_u32(), count: cell.len().to_u32(), bounds })
+        std.Vec.append_copy(mut index,cell)
+    }
+    out
+}
+
+/// Rigid blocks follow their instances. A skin can deform outside those
+/// bounds, so use the whole conservative bound of the posed mesh.
+pub fn Sent.casters(s: Sent, lib: Library, pose: Posed, p: Packed) -> Vec<Cluster> {
+    let out: Vec<Cluster> = []
+    for n in 0..pose.draws.len() {
+        let d = pose.draws[n]
+        let index = place_of(lib,d,s)
+        if d.joints.is_none() && index < s.clusters.len() && s.clusters[index].len() > 0 {
+            for c in s.clusters[index] { out.push(Cluster { part: n, bounds: carried(c.bounds,d.world), ..c }) }
+        } else {
+            out.push(Cluster { part: n, bounds: p.bounds[n], first: p.draws[9*n], count: p.draws[9*n+1] })
+        }
+    }
+    out
+}
+
+/// The least distance of the box from each axis plane gives all six
+/// frustum tests at once. The guard band widens each face for filtering.
+pub fn cube_mask(b: math.Aabb, eye: math.Vec3, range: f32, scale: f32) -> u32 {
+    let lo = b.min.sub(eye)
+    let hi = b.max.sub(eye)
+    let m = lo.max(eye.sub(b.max)).max(math.Vec3.ZERO)
+    if m.dot(m) > range*range { return 0 }
+    let r = m.scale(scale)
+    let x = r.y.max(r.z)
+    let y = r.x.max(r.z)
+    let z = r.x.max(r.y)
+    let bits = 0u32
+    if hi.x >= x { bits |= 1 }
+    if -lo.x >= x { bits |= 2 }
+    if hi.y >= y { bits |= 4 }
+    if -lo.y >= y { bits |= 8 }
+    if hi.z >= z { bits |= 16 }
+    if -lo.z >= z { bits |= 32 }
+    bits
+}

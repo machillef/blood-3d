@@ -263,6 +263,46 @@ test "watch and view have help, and only the command line has them" {
     assert door("add")?.args.len() == tool("add")?.args.len() && (try tool("watch")).ok().is_none() && (try door("fly")).ok().is_none()
 }
 
+test "local shadow clusters cover every triangle once and preserve the colour indices" {
+    let p = Part { material: 0, verts: [], index: [] }
+    for i in 0u64..2048 {
+        let start = math.Vec3.new((i%16).to_f32(),-1.0,(i/16%16).to_f32())
+        facet(mut p,start,start.add(math.Vec3.X),start.add(math.Vec3.Z),WHITE)
+    }
+    let index = p.index.clone()
+    let blocks = groups(p,mut index)
+    assert blocks.len() > 1 && index.len() == 2*p.index.len()
+    let seen = Vec.filled(p.index.len()/3,false)
+    let next = p.index.len().to_u32()
+    for block in blocks {
+        assert block.first == next && block.count%3 == 0
+        for k in block.first..block.first+block.count {
+            let v = index[k.to_u64()].to_u64()
+            let at = p.point(v)
+            assert holds(block.bounds,math.Aabb.new(at,at))
+            if k%3 == 0 {
+                assert !seen[v/3] && index[k.to_u64()+1] == (v+1).to_u32() && index[k.to_u64()+2] == (v+2).to_u32()
+                seen[v/3] = true
+            }
+        }
+        next += block.count
+    }
+    assert next.to_u64() == index.len() && !seen.contains(false)
+    for i in 0..p.index.len() { assert index[i] == p.index[i] }
+    p.skinned = true
+    assert groups(p,mut index).len() == 0
+}
+
+test "local shadow culling keeps the guard texels of all adjoining faces" {
+    let eye = math.Vec3.new(2.0,3.0,4.0)
+    let a = eye.add(math.Vec3.new(-2.0,1.99,2.0))
+    let b = math.Aabb.new(a,a)
+    assert cube_mask(b,eye,4.0,1.0) == 18
+    assert cube_mask(b,eye,4.0,0.98) == 22
+    assert cube_mask(b,eye,1.0,0.98) == 0
+    assert cube_mask(math.Aabb.new(eye,a.max(eye)),eye,1.0,0.98) == 63
+}
+
 test "view bounds clip at zero to w and leave crossing parts in scene order" {
     let eye = [
         1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0,

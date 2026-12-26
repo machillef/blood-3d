@@ -51,6 +51,27 @@ class Renderer(unittest.TestCase):
             for channel, level in enumerate(row[k * 40 + 20][:3]):
                 self.assertLess(abs(level - (255 if channel == k % 3 else 0)), 3, (k, channel))
 
+    def test_local_shadows_cross_cube_edges_and_leave_fill_lights_alone(self):
+        # A vertical post between the lamp and the wall. View it from the
+        # other side, clear of its own shadow. The centre ray is on -X/-Z.
+        self.nodes.extend([
+            dict(id="wall", position=[0,0,-1], shape=dict(kind="box",size=[6,4,0.2]),
+                 material=dict(color="#c0c0c0", roughness=0.9)),
+            dict(id="post", position=[1.4,0,0.5], shape=dict(kind="box", size=[0.3,3,0.1])),
+        ])
+        light = dict(id="lamp", position=[2.4,1.5,1.5], intensity=30, range=9, size=0)
+        def sample():
+            row = self.picture("800x480", "380,238,38,4", sun=dict(intensity=0),
+                               camera=dict(eye=[5,1.5,6], target=[0,1.5,-0.9], fov=30),
+                               lights=[dict(id="off", intensity=0), light])[2]
+            return [px[0] for px in row]
+        self.assertLess(max(sample()), 5)
+        light["shadows"] = False
+        self.assertGreater(min(sample()), 95)
+        light["shadows"] = True
+        self.nodes[-1]["material"] = dict(glow="#ffffff")
+        self.assertGreater(min(sample()), 95)
+
     def test_gloss_resolves_the_size_of_a_lamp(self):
         plate, scene = reflector()
         self.nodes.append(plate)
