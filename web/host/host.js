@@ -223,6 +223,25 @@ function unlockAudio() {
 }
 
 const WAVES = ["sine", "triangle", "sawtooth", "square"];
+function showError(err) {
+  $("#loading").classList.remove("hidden");
+  $("#loading-status").textContent = `Error: ${err.message}`;
+}
+
+// Submit every link before querying status. The driver can compile the
+// initial batch while Blood decodes the models. Lazy programs go through
+// the same check on first use.
+function checkLink(p) {
+  if (p.linked) return;
+  if (!gl.getProgramParameter(p, gl.LINK_STATUS)) {
+    const errors = gl.getAttachedShaders(p).map(s => gl.getShaderInfoLog(s));
+    const fault = new Error(`${p.bloodName}: ${[gl.getProgramInfoLog(p), ...errors].filter(Boolean).join("\n")}`);
+    showError(fault);
+    throw fault;
+  }
+  p.linked = true;
+}
+
 const calls = {
   gl_program(np, nn, vp, vn, fp, fn) {
     const p = gl.createProgram();
@@ -231,15 +250,18 @@ const calls = {
       const sh = gl.createShader(kind);
       gl.shaderSource(sh, str(ptr, len));
       gl.compileShader(sh);
-      if (!gl.getShaderParameter(sh, gl.COMPILE_STATUS)) throw new Error(`${p.bloodName}: ${gl.getShaderInfoLog(sh)}`);
       gl.attachShader(p, sh);
+      gl.deleteShader(sh);
     }
     gl.linkProgram(p);
-    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(`${p.bloodName}: ${gl.getProgramInfoLog(p)}`);
     locs.push(new Map());
     return progs.push(p) - 1;
   },
-  gl_program_use(id) { gl.useProgram(progs[activeProg = id]); },
+  gl_program_use(id) {
+    const p = progs[activeProg = id];
+    checkLink(p);
+    gl.useProgram(p);
+  },
   gl_mat4(np, nn, mp, mn) { gl.uniformMatrix4fv(uloc(np, nn), false, f32v(mp, mn)); },
   gl_vec4(np, nn, x, y, z, w) { gl.uniform4f(uloc(np, nn), x, y, z, w); },
   gl_vec4v(np, nn, dp, dn) { gl.uniform4fv(uloc(np, nn), f32v(dp, dn)); },
@@ -534,11 +556,23 @@ function b64ToBytes(b64) {
   return out;
 }
 
+// Compile the renderer while the rest of the package is inflating.
+async function loadWasm(bytes) {
+  const mod = await WebAssembly.compile(bytes);
+  const inst = await WebAssembly.instantiate(mod, {
+    env: Object.fromEntries(WebAssembly.Module.imports(mod).map(({ name }) => [name, env[name]])),
+  });
+  wasm = inst.exports;
+  wasm.__wasm_call_ctors?.();
+  handle = wasm.b3d_web_create();
+  gl.flush();
+}
+
 async function loadBundle() {
-  if (window.__B3D_BUNDLE) {
-    const b = window.__B3D_BUNDLE;
-    delete window.__B3D_BUNDLE;
-    document.querySelector("#b3d-bundle")?.remove();
+  const data = $("#b3d-bundle");
+  if (data) {
+    const b = JSON.parse(data.textContent);
+    data.remove();
     if (b.deflate && !globalThis.DecompressionStream) {
       throw new Error("This game needs a browser with DecompressionStream support.");
     }
@@ -549,13 +583,15 @@ async function loadBundle() {
       return new Uint8Array(await new Response(stream).arrayBuffer());
     }
     const entries = files => Promise.all(Object.entries(files).map(async ([name, data]) => [name, await unpack(data)]));
-    const [wasmBytes, files, audio] = await Promise.all([unpack(b.wasm), entries(b.files), entries(b.sounds?.files ?? {})]);
+    const [, files, audio] = await Promise.all([
+      unpack(b.wasm).then(loadWasm), entries(b.files), entries(b.sounds?.files ?? {}),
+    ]);
     const sounds = b.sounds && { manifest: b.sounds.manifest, files: Object.fromEntries(audio) };
-    return { wasmBytes, scene: b.scene, files, sounds, icons: b.icons && `data:image/png;base64,${b.icons}` };
+    return { scene: b.scene, files, sounds, icons: b.icons && `data:image/png;base64,${b.icons}` };
   }
   const manifest = await (await fetch("./manifest.json")).json();
-  const [wasmBuf, ...assetBufs] = await Promise.all([
-    fetch(manifest.wasm).then((r) => r.arrayBuffer()),
+  const [, ...assetBufs] = await Promise.all([
+    fetch(manifest.wasm).then((r) => r.arrayBuffer()).then(loadWasm),
     ...manifest.files.map((f) => fetch(encodeURI(f.url).replace(/[?#]/g, encodeURIComponent)).then((r) => r.arrayBuffer())),
   ]);
   let sounds = null;
@@ -566,7 +602,6 @@ async function loadBundle() {
   }
   return {
     sounds,
-    wasmBytes: new Uint8Array(wasmBuf),
     scene: manifest.scene,
     icons: manifest.icons,
     files: manifest.files.map((f, i) => [f.mount, new Uint8Array(assetBufs[i])]),
@@ -576,17 +611,9 @@ async function loadBundle() {
 async function boot() {
   const bundle = await loadBundle();
   bank = bundle.sounds;
-  await decodeBank().catch((err) => console.error("sounds:", err));
+  const decoding = decodeBank().catch((err) => console.error("sounds:", err));
   if (bundle.icons) document.documentElement.style.setProperty("--icons", `url("${bundle.icons}")`);
   $("#loading-fill").style.width = "35%";
-  const mod = await WebAssembly.compile(bundle.wasmBytes);
-  const inst = await WebAssembly.instantiate(mod, {
-    env: Object.fromEntries(WebAssembly.Module.imports(mod).map(({ name }) => [name, env[name]])),
-  });
-  wasm = inst.exports;
-  wasm.__wasm_call_ctors?.();
-  handle = wasm.b3d_web_create();
-
   for (let i = 0; i < bundle.files.length; i++) {
     const [mountPath, bytes] = bundle.files[i];
     const pBytes = enc.encode(mountPath);
@@ -605,11 +632,13 @@ async function boot() {
   resize();
   addEventListener("resize", resize);
 
+  await decoding;
   const sp = enc.encode(bundle.scene);
   const spPtr = allocBytes(sp);
   const ok = wasm.b3d_web_start(handle, spPtr, sp.length);
   wasm.blood_free(spPtr, Math.max(1, sp.length));
   if (!ok) return;
+  for (const p of progs) checkLink(p);
   $("#loading-fill").style.width = "100%";
 
   addEventListener("keydown", (e) => {
@@ -698,6 +727,5 @@ async function boot() {
 
 boot().catch((err) => {
   console.error(err);
-  const el = $("#loading-status");
-  if (el) el.textContent = `Error: ${err.message}`;
+  showError(err);
 });
