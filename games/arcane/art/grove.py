@@ -120,18 +120,24 @@ def boulder(stone, rng, x, y, base, r, h, colour):
 
 
 def tree(wood, leaves, rng, x, y, z, s, kind):
-    bark = rng.choice(["#644232", "#593e35", "#604334"])
+    bark = rng.choice(["#795139", "#634b3c", "#71533f"])
     p = (x, y, z - 0.19)
     fork = (x + rng.uniform(-0.23, 0.25), y + 0.06, z + s * 1.33)
     wood.beam(p, fork, s * 0.31, bark, s * 0.18, 8)
     for i in range(5):
-        wood.beam(
-            (x, y, z + 0.73 * s),
-            radial(x, y, s * rng.uniform(0.45, 0.87), i * 1.25, z - 0.1),
-            s * 0.145,
-            bark,
-            s * 0.04,
-            5,
+        a = i * 1.25
+        width = s * rng.uniform(0.49, 0.96)
+        wood.curved(
+            [
+                (x, y, z + 0.77 * s),
+                radial(x, y, 0.217 * s, a + 0.31, z + 0.41 * s),
+                radial(x, y, 0.448 * s, a + 0.04, z + 0.159 * s),
+                radial(x, y, width, a - 0.23, z - 0.066),
+            ],
+            [s * 0.173, s * 0.135, s * 0.11, 0.018],
+            tint(bark, 1.13),
+            6,
+            2,
         )
     if kind == 2:
         wood.beam(fork, (x, y, z + 4.56 * s), s * 0.18, bark, 0.018, 7)

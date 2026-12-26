@@ -145,6 +145,20 @@ class Batch:
         else:
             self.faces.extend([rings[0][::-1], rings[-1]])
 
+    def curved(self, path, radii, colour, sides=8, steps=4):
+        """A Catmull-Rom centreline with a linearly tapering cross section."""
+        points = [Vector(p) for p in path]
+        line, sizes = [], []
+        for i in range(len(path) - 1):
+            a, b, c, d = points[max(i - 1, 0)], points[i], points[i + 1], points[min(len(points) - 1, i + 2)]
+            for k in range(steps):
+                t = k / steps
+                line.append(
+                    b + ((c - a) + ((2 * a - 5 * b + 4 * c - d) + (3 * (b - c) + d - a) * t) * t) * (t * 0.5)
+                )
+                sizes.append(radii[i] + (radii[i + 1] - radii[i]) * t)
+        self.sweep(line + [points[-1]], sizes + [radii[-1]], colour, sides)
+
     def blade(self, base, left, tip, right, ridge, colour, depth):
         """A ridged four-sided blade. The bright facet follows its long axis."""
         mid = Vector(ridge)

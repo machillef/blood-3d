@@ -447,12 +447,15 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
     }
 }
 
-/// The resting turret faces +Z in game space. The bombard fires from the lips of
-/// its barrels, the other three towers channel through their central stone.
+/// The resting turret faces +Z in game space. The bombard fires from its muzzle, the other three towers channel through their central stone.
 priv fn Tower.tip(t: Tower) -> math.Vec3 {
     let rise = 0.096 * (t.level.to_f32() - 1.0)
     let angle = t.yaw / DEGREES
-    if t.kind == PYRO { return math.Vec3.new(std.f32.sin(angle)*0.614, 1.81 + rise, std.f32.cos(angle)*0.614) }
+    if t.kind == PYRO {
+        let length = if t.level == 1 { 0.91f32 } else if t.level == 2 { 1.048 } else { 1.298 }
+        let reach = length * 0.64
+        return math.Vec3.new(std.f32.sin(angle)*reach, 1.078 + rise + 0.77*length, std.f32.cos(angle)*reach)
+    }
     up(rise + (if t.kind == FROST { 2.3 } else if t.kind == ARCANE { 1.84 } else { 2.08 }))
 }
 
@@ -749,7 +752,10 @@ priv fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         s.scene.nodes[n].clip_time = .Some(if b.body == 0 { e.age * b.speed / (2.0 * b.size) } else { e.age })
         let hit = e.flash*e.flash*e.flash
         let cold = if e.chill > 0.0 { e.chill.min(1.0) } else { 0.0 }
-        let look = b3d.Paint {}
+        let look = b3d.Paint {
+            rim: .Some(if e.breed == WING { 0xff9267 } else { 0xfad5b2 })
+            rim_strength: if e.breed == WING || b.body == 0 { 0.28 } else { 0.16 }
+        }
         if e.breed == BROOD { look.tint = .Some(0xffbb88) }
         if cold > 0.0 { look.tint = .Some(0x77d4ff) }
         if hit > 0.12 || cold > 0.0 {

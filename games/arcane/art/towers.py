@@ -194,22 +194,79 @@ def pyro(level, h, stone, brass, light, gem):
                 "#ffab49",
                 6,
             )
-    y, z = -0.64, 0.77
+    # A real recessed bore casts a shadow inside the mouth. Advance the tube
+    # along -Y and up so its lip coincides with the launch point in the game.
+    radius = (0.336, 0.383, 0.447)[level - 1]
+    length = (0.91, 1.048, 1.298)[level - 1]
+    sides = 16
 
-    def muzzle(d, x):
-        return (x, y * d, h + 0.289 + z * d)
+    def polar(d, r, a):
+        off = r * radius * sin(a)
+        return (r * radius * cos(a), -0.64 * d + 0.77 * off, h + 0.289 + 0.77 * d + 0.64 * off)
 
-    count = 2 if level == 3 else 1
-    r = 0.311 if count == 2 else 0.421
-    for k in range(count):
-        x = (k - 0.5) * 0.539 if count == 2 else 0
-        brass.beam(muzzle(-0.37, x), muzzle(0.83, x), r * 0.83, cast, r, 10)
-        for d in [0.086, 0.38, 0.756]:
-            brass.beam(muzzle(d, x), muzzle(d + 0.108, x), r * 1.09, GOLD, r * 1.13, 10)
-            light.beam(muzzle(d - 0.053, x), muzzle(d - 0.006, x), r * 1.008, IVORY, r * 1.009, 10)
-        brass.beam(muzzle(0.857, x), muzzle(0.9, x), r * 0.902, "#392925", r * 0.9, 10)
-        gem.beam(muzzle(0.897, x), muzzle(0.927, x), r * 0.726, IVORY, r * 0.744, 10)
-        light.beam(muzzle(0.926, x), muzzle(0.966, x), r * 0.393, IVORY, r * 0.226, 8)
+    def sleeve(batch, profile, colour):
+        previous = None
+        for d, rad in profile:
+            rim = batch.ring([polar(d, rad, i * tau / sides) for i in range(sides)], colour)
+            if previous is not None:
+                batch.join(previous, rim)
+            previous = rim
+
+    sleeve(
+        brass,
+        [
+            (-0.37, 0.01),
+            (-0.31, 0.65),
+            (-0.073, 1.13),
+            (0.36, 0.994),
+            (length - 0.211, 0.87),
+            (length - 0.038, 1.087),
+            (length, 1.025),
+            (length, 0.804),
+        ],
+        "#844733",
+    )
+    sleeve(stone, [(length, 0.804), (length - 0.062, 0.72), (length - 0.288, 0.693)], "#231e23")
+    sleeve(
+        brass,
+        [(length - 0.034, 1.088), (length + 0.012, 1.012), (length + 0.012, 0.82), (length - 0.022, 0.772)],
+        GOLD,
+    )
+    # Light from the coals comes through a slit, behind the heavy muzzle ring.
+    sleeve(light, [(length - 0.188, 0.661), (length - 0.217, 0.65)], IVORY)
+    gem.beam(polar(length - 0.315, 0, 0), polar(length - 0.286, 0, 0), radius * 0.734, "#ff8a33", sides=sides)
+    for d, r in ((-0.013, 1.119), (0.301, 1.044), (length - 0.294, 0.969)):
+        sleeve(brass, [(d - 0.052, r), (d - 0.031, r + 0.056), (d + 0.054, r + 0.081), (d + 0.092, r)], GOLD)
+    if level >= 2:
+        for i in range(8):
+            a = i * tau / 8
+            brass.sweep(
+                [polar(d, r, a) for d, r in [(0.091, 1.119), (0.438, 1.014), (length - 0.151, 0.96)]],
+                [0.036, 0.031, 0.017],
+                HONEY,
+                5,
+            )
+            light.beam(
+                polar(0.389, 0.986, a + 0.132),
+                polar(length - 0.313, 0.931, a + 0.132),
+                0.022,
+                IVORY,
+                0.012,
+                4,
+            )
+    if level == 3:
+        for i in range(6):
+            a = tau * i / 6
+            # Six heat-shields flare beyond the barrel like a dragon's jaws.
+            brass.blade(
+                polar(length - 0.4, 1.025, a),
+                polar(length - 0.105, 1.13, a + 0.263),
+                polar(length + 0.204, 1.134, a),
+                polar(length - 0.105, 1.13, a - 0.263),
+                polar(length - 0.08, 1.293, a),
+                GOLD,
+                (0, 0.015, -0.016),
+            )
     if level == 3:
         for k in range(3):
             x = (k - 1) * 0.231
@@ -223,7 +280,7 @@ def pyro(level, h, stone, brass, light, gem):
                 ember,
                 6,
             )
-    loop(pivot(gem.object(), (0, -0.515, h + 0.92)), 1, grow=0.049)
+    loop(pivot(gem.object(), polar(length - 0.286, 0, 0)), 1, grow=0.031)
 
 
 def frost(level, h, stone, brass, light, gem):
@@ -313,7 +370,7 @@ def tower(path, kind, level):
     stone = Batch("Fluted plinth", grain("Quarried stone", 324, 128), 1.43)
     brass = Batch("Armature", alloy(), 0.98)
     light = Batch("Inscriptions", mat_simple_gloss("Chased metal", high, 0.31, 0.22, color, 2.71))
-    gem = Batch("Focus", jewel("Channel", low, high, 3.62), 0.86)
+    gem = Batch("Focus", jewel("Channel", low, high, 1.68 if kind == "pyro" else 2.37), 0.86)
     h = pedestal(kind, level, stone, brass, light)
     draw = {"arcane": arcane, "pyro": pyro, "frost": frost, "storm": storm}
     draw[kind](level, h, stone, brass, light, gem)

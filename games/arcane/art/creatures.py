@@ -41,11 +41,11 @@ def shell(batch, center, radii, colour, sides=8):
 class Rig:
     """Each piece belongs to one rigid bone. Join pieces by material before export."""
 
-    def __init__(self, eye, period, bounce, roll):
+    def __init__(self, eye, period, bounce, roll, glow=4.9):
         clear_scene()
         self.flesh = Batch("Hide", grain("Hide", 13, 128), 1.39)
         self.armour = Batch("Scutes", alloy(), 1.12)
-        self.fire = Batch("Eyes", mat_simple_gloss("Soul", eye, 0.22, 0.18, eye, 4.9))
+        self.fire = Batch("Eyes", mat_simple_gloss("Soul", eye, 0.22, 0.18, eye, glow))
         self.period = period
         self.groups = {p: [] for p in [self.flesh, self.armour, self.fire]}
         self.poses = {}
@@ -323,10 +323,10 @@ def wing(path):
 
 def bastion(path, king=False):
     """A four-legged battering ram. The king carries the broken crown above it."""
-    rig = Rig("#ff357e" if king else "#ff950a", 36 if king else 26, 0.042, 0.057)
+    rig = Rig("#ff3d17" if king else "#ff950a", 36 if king else 26, 0.042, 0.057, 3.08 if king else 4.9)
     stone, plate, fire = rig.flesh, rig.armour, rig.fire
-    slate = "#544665" if king else "#737174"
-    trim = GOLD if king else "#b27648"
+    slate = "#30293c" if king else "#737174"
+    trim = "#db813c" if king else "#b27648"
     shell(stone, (0, 0.014, 0.823), (0.512, 0.662, 0.446), SLATE)
     shell(stone, (0, 0.153, 1.055), (0.55, 0.583, 0.599), slate)
     shell(plate, (0, -0.564, 0.927), (0.441, 0.337, 0.428), slate)
@@ -361,36 +361,65 @@ def bastion(path, king=False):
                 (s * 0.228, y - 0.011, z + 0.094), (s * 0.55, y + 0.131, z + 0.126), 0.041, IVORY, 0.027, 4
             )
         if king:
-            spike = [
+            # Swept-back obsidian horns frame a smaller fire in the crown.
+            horn = [
                 (s * 0.283, -0.587, 1.144),
-                (s * 0.652, -0.581, 1.525),
-                (s * 0.788, -0.304, 1.938),
-                (s * 0.66, 0.114, 2.299),
+                (s * 0.62, -0.62, 1.454),
+                (s * 0.769, -0.451, 1.718),
+                (s * 0.753, -0.227, 1.842),
+                (s * 0.692, 0.165, 1.901),
             ]
-            stone.sweep(spike, [0.24, 0.198, 0.117, 0.012], DARK, 7)
-            plate.sweep([(x, y - 0.119, z) for x, y, z in spike], [0.095, 0.114, 0.033, 0.008], trim, 5)
+            stone.sweep(horn, [0.242, 0.218, 0.134, 0.076, 0.01], "#2d202c", 9)
+            plate.sweep(
+                [(x, y - 0.059, z + 0.027) for x, y, z in horn], [0.184, 0.147, 0.079, 0.056, 0.007], trim, 7
+            )
             fire.sweep(
-                [(s * 0.295, -0.59, 1.361), (s * 0.491, -0.47, 1.731), (s * 0.326, -0.25, 2.126)],
-                [0.088, 0.097, 0.009],
+                [(s * 0.405, -0.795, 1.355), (s * 0.62, -0.779, 1.519), (s * 0.781, -0.538, 1.807)],
+                [0.028, 0.032, 0.004],
                 IVORY,
                 5,
             )
+            # A layered oxblood mantle hangs behind the shoulder plates.
+            for i in range(4):
+                y = 0.16 * i + 0.197
+                stone.blade(
+                    (s * 0.296, y, 1.338),
+                    (s * 0.563, y - 0.087, 1.183),
+                    (s * (0.655 - i * 0.072), y + 0.596, 0.396 + 0.077 * i),
+                    (s * 0.182, y + 0.484, 1.028),
+                    (s * 0.51, y + 0.295, 0.978),
+                    ("#7b2430", "#5c1a28")[i % 2],
+                    (0, 0, -0.12),
+                )
+                plate.beam(
+                    (s * 0.52, y - 0.017, 1.124),
+                    (s * (0.665 - i * 0.072), y + 0.602, 0.386 + 0.077 * i),
+                    0.025,
+                    trim,
+                    0.009,
+                    5,
+                )
         else:
             stone.beam((s * 0.224, -0.481, 1.183), (s * 0.487, -0.236, 1.665), 0.159, slate, 0.017, 5)
     plate.lathe(0, 0.121, [(0.412, 1.365), (0.414, 1.455), (0.32, 1.519)], trim, 8)
-    fire.lathe(0, 0.121, [(0.271, 1.521), (0.204, 1.7), (0.008, 1.827)], IVORY, 6)
+    if king:
+        stone.lathe(0, 0.12, [(0.491, 1.433), (0.549, 1.627), (0.448, 1.855), (0.332, 1.891)], "#322838", 12)
+        plate.lathe(0, 0.12, [(0.554, 1.63), (0.552, 1.684)], trim, 12)
+    fire.lathe(0, 0.121, [(0.271, 1.521), (0.204, 1.7), (0.008, 2.105 if king else 1.827)], IVORY, 6)
     rig.bind("Mantle", (0, 0, 0.794), rig.body)
     if king:
         # The floating diadem spins independently of the gait.
-        for k in range(9):
-            a = k * tau / 9
+        for k in range(8):
+            a = k * tau / 8
             pts = [
                 radial(0, 0.12, r, a, z)
-                for r, z in [(0.337, 1.55), (0.432, 1.812), (0.468, 2.072 + 0.294 * (k % 3 == 0))]
+                for r, z in [(0.448, 1.866), (0.482, 2.013), (0.537, 2.212 + 0.209 * (k % 2 == 0))]
             ]
-            plate.sweep(pts, [0.097, 0.075, 0.009], GOLD, 5)
-            fire.beam(pts[0], pts[1], 0.103, IVORY, 0.047, 5)
-        plate.sweep([radial(0, 0.12, 0.381, k * tau / 18, 1.662) for k in range(18)], 0.047, GOLD, 6, True)
+            plate.sweep(pts, [0.096, 0.104, 0.009], "#ffd186", 6)
+            fire.beam(
+                radial(0, 0.12, 0.516, a, 1.889), radial(0, 0.12, 0.591, a, 1.981), 0.041, IVORY, 0.024, 5
+            )
+        plate.sweep([radial(0, 0.12, 0.476, k * tau / 18, 1.919) for k in range(18)], 0.047, GOLD, 6, True)
         rig.bind(
             "Usurper",
             (0, 0.12, 1.784),

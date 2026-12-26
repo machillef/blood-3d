@@ -48,14 +48,26 @@ def jewel(name, low, high, light, n=128):
     """Stratified crystal with a luminous vein and darker edges."""
     y, x = np.mgrid[:n, :n] / n
     cloud = fbm(16, (7, 2), (25, 6), (65, 14), n=n)
-    vein = 0.5 + 0.5 * np.sin(tau * (2 * x + 0.3 * np.sin(y * tau) + 0.9 * cloud))
+    # Light crossing a band of inclusions. The dark side retains the
+    # colour of the mineral even as its surface turns away from the sun.
+    grain = fbm(34, (12, 15), (55, 43), (86, 109), n=n)
+    vein = 0.5 + 0.5 * np.sin(tau * (2 * x + 0.23 * np.sin(y * tau) + 0.6 * cloud + 0.12 * grain))
     t = np.clip(0.52 * cloud + 0.48 * vein, 0, 1)
     color = mix(rgb(low), rgb(high), smoothstep(0.24, 0.88, t))
-    glow = color * smoothstep(0.26, 0.79, t)[..., None]
+    lightness = 0.59 * smoothstep(0.33, 0.82, t) + 0.41 * grain
+    glow = mix(rgb(low) * 0.88, rgb(high), lightness)
+    fire = smoothstep(0.87, 0.985, vein) * smoothstep(0.24, 0.68, cloud)
+    glow = mix(glow, rgb("#f3ffef"), 0.39 * fire)
+    if n >= 256:
+        # Light trapped along internal fractures.
+        split = np.abs(np.sin(tau * (3 * y + 2 * x + 0.28 * cloud + 0.18 * grain)))
+        threads = (1 - smoothstep(0.016, 0.09, split)) * smoothstep(0.38, 0.79, grain)
+        glow = mix(glow, rgb("#e6fffd"), threads * 0.8)
+        color = mix(color, rgb("#c7e8ff"), smoothstep(0.808, 0.86, grain))
     mat = pbr_surface(
         name, color, cloud * 0.004, 0.11 + 0.13 * cloud, 0.25, 0.67, glow=glow, glow_strength=light
     )
-    mat["blood_scroll"] = [0.04, 0.12]
+    mat["blood_scroll"] = [0.015, 0.051]
     return mat
 
 
@@ -215,7 +227,7 @@ def sanctum(path):
     altar = Batch("Shrine", grain("First marble", 353, 128), 1.03)
     trim = Batch("Crown of the sun", alloy(), 0.85)
     light = Batch("Sigil", mat_simple_gloss("Aether", "#b1fff5", 0.26, 0.1, "#66ffed", 2.23))
-    heart = Batch("Heart of dawn", jewel("Celestite", "#085b82", "#8affff", 3.11), 0.83)
+    heart = Batch("Heart of dawn", jewel("Celestite", "#034f85", "#94fffa", 2.73, 256), 0.86)
     altar.lathe(
         0,
         0,
@@ -230,9 +242,11 @@ def sanctum(path):
             (0.92, 0.46),
         ],
         IVORY,
-        12,
+        24,
     )
-    trim.lathe(0, 0, [(1.082, 0.217), (1.107, 0.24), (1.07, 0.29)], GOLD, 12)
+    trim.lathe(0, 0, [(1.22, 0.116), (1.229, 0.14), (1.184, 0.16)], HONEY, 24)
+    trim.lathe(0, 0, [(0.972, 0.373), (0.982, 0.393), (0.969, 0.42)], GOLD, 24)
+    trim.lathe(0, 0, [(1.082, 0.217), (1.107, 0.24), (1.07, 0.29)], GOLD, 24)
     trim.inset(0, 0, 0.467, 0.84, 0.913, 0, tau, GOLD, 36)
     light.inset(0, 0, 0.467, 0.537, 0.587, 0, tau, IVORY, 36)
     altar.lathe(0, 0, [(0.47, 0.451), (0.415, 0.548), (0.286, 0.631), (0.369, 0.766)], SLATE, 10)
@@ -241,6 +255,43 @@ def sanctum(path):
         a = i * tau / 8
         trim.inset(0, 0, 0.466, 0.628, 0.79, a - 0.048, a + 0.048, HONEY, 2)
         light.inset(0, 0, 0.468, 0.73, 0.831, a + 0.326, a + 0.459, IVORY, 2)
+
+    # Engraved bronze inlay and a luminous band beneath the sunstone.
+    trim.inset(0, 0, 0.468, 0.53, 0.568, 0, tau, HONEY, 48)
+    for i in range(32):
+        a = i * tau / 32
+        trim.inset(0, 0, 0.469, 0.84, 0.89, a - 0.014, a + 0.014, HONEY, 2)
+        if i % 4 == 2:
+            light.slab(
+                [
+                    radial(0, 0, r, a + da, 0)[:2]
+                    for r, da in [(0.594, 0), (0.718, -0.073), (0.84, 0), (0.718, 0.073)]
+                ],
+                0.47,
+                0.484,
+                IVORY,
+                0.005,
+            )
+        if i % 2:
+            x, y = 0.339 * cos(a), 0.339 * sin(a)
+            trim.sweep(
+                [(x * 1.2, y * 1.2, 0.498), (x * 0.94, y * 0.94, 0.624), (x * 1.12, y * 1.12, 0.78)],
+                [0.039, 0.018, 0.043],
+                GOLD,
+                5,
+            )
+    light.lathe(0, 0, [(0.301, 0.834), (0.303, 0.853), (0.106, 0.874)], IVORY, 24)
+    for j in range(12):
+        a = tau * j / 12
+        trim.blade(
+            radial(0, 0, 0.34, a, 0.709),
+            radial(0, 0, 0.436, a - 0.101, 0.806),
+            radial(0, 0, 0.442, a, 0.94),
+            radial(0, 0, 0.436, a + 0.101, 0.806),
+            radial(0, 0, 0.477, a, 0.822),
+            GOLD,
+            (0, 0, -0.021),
+        )
 
     # Stone arches bend like the ribs of a reliquary. The front opens onto the road.
     for sign in (-1, 1):
@@ -251,17 +302,41 @@ def sanctum(path):
             (sign * 0.596, 0.493, 2.31),
             (sign * 0.092, 0.625, 2.847),
         ]
-        altar.sweep(path_out, [0.25, 0.226, 0.174, 0.118, 0.008], IVORY, 7)
-        trim.sweep(
+        r = [0.234, 0.198, 0.165, 0.108, 0.019]
+        altar.curved(path_out, r, "#b7c1be", 14, 6)
+        for bias in (-0.48, 0.48):
+            line = [(x + sign * bias * size, y - 0.875 * size, z) for (x, y, z), size in zip(path_out, r)]
+            trim.curved(line, [0.034, 0.031, 0.023, 0.014, 0.005], GOLD, 7, 5)
+        trim.curved(
+            [(x, y - size, z) for (x, y, z), size in zip(path_out, r)],
+            [0.049, 0.04, 0.025, 0.019, 0.007],
+            "#345066",
+            8,
+        )
+        light.curved(
+            [(x, y - size - 0.024, z) for (x, y, z), size in zip(path_out, r)],
+            [0.014, 0.017, 0.01, 0.009, 0.001],
+            IVORY,
+            5,
+        )
+        for x, y, z, rad in [(sign * 0.958, 0.311, 0.631, 0.247), (sign * 0.982, 0.341, 0.985, 0.211)]:
+            trim.lathe(
+                x,
+                y,
+                [(rad * 0.94, z - 0.072), (rad * 1.12, z - 0.05), (rad * 1.12, z + 0.009), (rad, z + 0.028)],
+                GOLD,
+                12,
+            )
+        trim.curved(
             [(x * 0.82, y - 0.14, z) for x, y, z in path_out], [0.079, 0.064, 0.05, 0.067, 0.009], GOLD, 5
         )
-        trim.sweep(
+        trim.curved(
             [(sign * 0.92, 0.28, 1.06), (sign * 1.19, 0.29, 1.49), (sign * 1.295, 0.42, 1.983)],
             [0.093, 0.11, 0.009],
             GOLD,
             5,
         )
-        altar.sweep(
+        altar.curved(
             [(sign * 0.65, -0.422, 0.375), (sign * 0.78, -0.56, 0.818), (sign * 0.7, -0.495, 1.206)],
             [0.157, 0.085, 0.003],
             IVORY,
@@ -288,7 +363,12 @@ def sanctum(path):
         (0, 0.33, 0),
     )
     heart.lathe(
-        0, 0, [(0.012, 0.871), (0.327, 1.48), (0.45, 1.95), (0.325, 2.07), (0.009, 2.574)], "#9ff6ff", 6, 0.17
+        0,
+        0,
+        [(0.009, 0.92), (0.27, 1.42), (0.459, 1.87), (0.431, 1.938), (0.298, 2.083), (0.007, 2.594)],
+        "#b7faff",
+        8,
+        0.17,
     )
     for k in range(3):
         a = k * tau / 3
