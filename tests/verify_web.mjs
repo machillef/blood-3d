@@ -1,11 +1,12 @@
 // Headless Chromium WebGL2 verification for pure-Blood b3d_web games.
-// Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone|arcane|tempest>
+// Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone|arcane|arcane-visual|tempest>
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { verifyArcane } from "../games/arcane/verify.mjs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
@@ -36,7 +37,9 @@ try {
   const initial = await page.evaluate(() => window.__B3D.tell());
   await page.screenshot({ path: resolve(outDir, `${mode}-start.png`) });
 
-  if (mode === "lamplighter") {
+  if (mode === "arcane-visual") {
+    await verifyArcane(page, pathToFileURL(htmlPath).href, outDir, errors);
+  } else if (mode === "lamplighter") {
     // Walk to standing lantern, light it, walk to hanging, light it, walk to barrel lantern, light it -> dawn!
     const states = await page.evaluate(() => {
       const hold = (keys, ticks) => {
@@ -183,7 +186,7 @@ try {
     assert.equal(hit.game.hull, 2);
     const lost = await step(413, "lost");
     assert.equal(lost.game.phase, "lost");
-    if (existsSync("build/tempest")) {
+    if (process.env.B3D_VERIFY_NATIVE !== "0" && existsSync("build/tempest")) {
       const native = JSON.parse(execFileSync("build/tempest", ["--keys", "1 _, 179"]));
       assert.deepEqual({ tick: hit.tick, hash: hit.hash, game: hit.game }, native);
     }
@@ -288,6 +291,10 @@ try {
     assert(Math.abs(mix.masterLevel - 0.5) < 0.001);
     assert(mix.muted === 0 && mix.audible > 0.001 && mix.sfx < 0.00001, JSON.stringify(mix));
     await audio.close();
+    await page.goto("about:blank");
+    await page.goto(pathToFileURL(htmlPath).href + "#manual");
+    await page.waitForFunction(() => window.__B3D);
+    await verifyArcane(page, pathToFileURL(htmlPath).href, outDir, errors);
   } else {
     console.log(JSON.stringify({ mode, initial, errors }, null, 2));
     if (errors.length > 0) process.exit(1);
