@@ -4,6 +4,7 @@ Build them through the Blender MCP server, in a background Blender (execute_blen
     import sys; sys.path.insert(0, ".../games/arcane/art"); import models; models.build("slime")
 Set the environment variable TEX to 512 before the import for "arena". The others use 256.
 """
+import json
 import math
 import os
 import random
@@ -43,25 +44,6 @@ from materials import (
     loop,
     pivot,
 )
-
-
-def path_point(t):
-    """Returns (x, z) in the game for t in [0, 1].
-    Note: Blender (x, y, z) -> glTF (x, z, -y), so Blender_y = -glTF_z!
-    """
-    x = -10.0 + 20.0 * t
-    z = -3.2 * math.sin(TAU * t) * math.sin(math.pi * t)
-    return x, z
-
-
-def path_tangent(t, eps=1e-4):
-    t0 = max(0.0, t - eps)
-    t1 = min(1.0, t + eps)
-    x0, z0 = path_point(t0)
-    x1, z1 = path_point(t1)
-    dx, dz = x1 - x0, z1 - z0
-    ln = math.hypot(dx, dz) or 1.0
-    return dx / ln, dz / ln
 
 
 def build_turret_arcane(out_path):
@@ -770,16 +752,23 @@ def build_arena_courtyard(out_path):
     # 2. Carved warm sandstone winding flagstone road along EXACT shared S-curve!
     # Blender Y = -glTF Z!
     bm_road = bmesh.new()
-    samples = 76
-    half_w = 0.96
+    with open(os.path.join(HERE, "..", "scene.json"), encoding="utf-8") as f:
+        road = next(n for n in json.load(f)["nodes"] if n["id"] == "road")["shape"]
+    if road["steps"] != 1:
+        raise ValueError("The baked flagstones need one road point per cross section")
+    points = road["points"]
+    samples = len(points) - 1
+    half_w = road["width"] / 2
     curb_w = 0.14
     road_rings = []
     curb_left_rings = []
     curb_right_rings = []
     for s in range(samples + 1):
-        t = s / samples
-        gx, gz = path_point(t)
-        tx, tz = path_tangent(t)
+        gx, _, gz = points[s]
+        ax, _, az = points[max(0, s - 1)]
+        bx, _, bz = points[min(samples, s + 1)]
+        length = math.hypot(bx - ax, bz - az)
+        tx, tz = (bx - ax) / length, (bz - az) / length
         # Normal perpendicular to tangent in XZ plane
         nx_p, nz_p = -tz, tx
         # Convert glTF (gx, gz) -> Blender (gx, -gz)

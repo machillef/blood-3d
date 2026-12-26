@@ -3,7 +3,6 @@
 namespace courtyard
 
 const DT: f32 = 1.0 / 60.0
-const STEPS: u64 = 96
 const DEGREES: f32 = 57.29578
 
 @derive(Copy, Eq) enum Phase { Title, Play, Boon, Won, Lost }
@@ -45,7 +44,7 @@ pub struct Courtyard {
     used: Vec<u64> = []
     spell_light: u64 = 0
     sanctum_light: u64 = 0
-    miles: Vec<f32> = []
+    road: b3d.Route
 
     phase: Phase = Phase.Title
     gold: i32 = 170
@@ -93,15 +92,8 @@ pub struct Courtyard {
 
 pub impl b3d.Game for Courtyard {
     fn start(mut s: b3d.Stage) -> Courtyard fails { b3d.Fault } {
-        let g = Courtyard { spell_light: s.lamp("spell-light")?, sanctum_light: s.lamp("sanctum-light")? }
+        let g = Courtyard { road: s.route("road")?, spell_light: s.lamp("spell-light")?, sanctum_light: s.lamp("sanctum-light")? }
         for name in LOOKS { g.copies.push([s.node(name)?]); g.used.push(0) }
-        let (sum, last): (f32, math.Vec3) = (0.0, road(0.0))
-        for i in 0..=STEPS {
-            let p = road(i.to_f32() / STEPS.to_f32())
-            sum += p.sub(last).length()
-            g.miles.push(sum)
-            last = p
-        }
         g.towers = Vec.filled(PADS.len(), Tower {})
         g.look(mut s, 1.7777778)
         g.show(mut s)
@@ -149,12 +141,8 @@ priv fn up(y: f32) -> math.Vec3 { math.Vec3.new(0.0, y, 0.0) }
 
 /// The point on the road after so many metres, and the way it heads.
 priv fn Courtyard.along(g: Courtyard, gone: f32) -> (math.Vec3, f32) {
-    let k: u64 = 0
-    while k + 2 < g.miles.len() && g.miles[k + 1] <= gone { k += 1 }
-    let part = ((gone - g.miles[k]) / (g.miles[k + 1] - g.miles[k])).max(0.0).min(1.0)
-    let (a, b) = (road(k.to_f32() / STEPS.to_f32()), road((k + 1).to_f32() / STEPS.to_f32()))
-    let d = b.sub(a)
-    (a.add(d.scale(part)), std.f32.atan2(d.x, d.z) * DEGREES)
+    let (at, d) = g.road.sample(gone)
+    (at, std.f32.atan2(d.x, d.z) * DEGREES)
 }
 
 /// The numbers of a tower with the boons counted in.
@@ -231,7 +219,7 @@ priv fn Courtyard.under(g: Courtyard, s: b3d.Stage, i: b3d.Input) -> Option<u64>
 priv fn Courtyard.begin(mut g: Courtyard, mut s: b3d.Stage) {
     s.fx.clear()
     g = Courtyard {
-        copies: g.copies.clone(), used: g.used.clone(), miles: g.miles.clone(), spell_light: g.spell_light, sanctum_light: g.sanctum_light
+        copies: g.copies.clone(), used: g.used.clone(), road: g.road.clone(), spell_light: g.spell_light, sanctum_light: g.sanctum_light
         dice: g.dice, clock: g.clock, flat: g.flat, zoom: g.zoom, sway: g.sway, fast: g.fast
         towers: Vec.filled(PADS.len(), Tower {}), phase: .Play
     }
@@ -384,7 +372,7 @@ priv fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
 }
 
 priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
-    let end = g.miles[g.miles.len() - 1]
+    let end = g.road.length
     for i in 0..g.enemies.len() {
         let e = g.enemies[i]
         let b = BREEDS[e.breed.to_u64()]

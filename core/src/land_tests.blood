@@ -1,0 +1,52 @@
+namespace b3d
+
+test "roads follow their controls in metres even after rotation and scale" {
+    let r = Route.through([math.Vec3.ZERO, math.Vec3.ZERO, math.Vec3.X, math.Vec3.new(1.0, 0.0, 2.0)], 1)
+    assert r.length == 3.0
+    let (at, dir) = r.sample(2.0)
+    assert at == math.Vec3.new(1.0, 0.0, 1.0) && dir == math.Vec3.Z
+    let (end, _) = r.sample(25.0)
+    assert end == math.Vec3.new(1.0, 0.0, 2.0)
+    let curved = Route.through([math.Vec3.ZERO, math.Vec3.X, end], 8)
+    assert curved.length > r.length && curved.points[8] == math.Vec3.X
+    provide { std.sys.MemFs } {
+        let scene = scene_of(r#"{"id":"parent","position":[1,0,1],"rotation":[0,90,0],"scale":[2,1,3]},{"id":"way","parent":"parent","shape":{"kind":"road","points":[[0,0,0],[0,0,2],[2,0,2]],"width":1}}"#)?
+        write_file("road.json", std.bytes.of_str(scene_json(scene).encode()))?
+        let s = Stage.open("road.json")?
+        let path = s.route("way")?
+        let posed = pose(s.scene, s.set.lib, s.cast)
+        let p = s.set.lib.models[0].meshes[0].parts[0]
+        for i in 0..path.points.len() {
+            let (center, _) = path.sample(path.metres[i])
+            let mid = p.point(i * 2).lerp(p.point(i * 2 + 1), 0.5)
+            assert center.distance(posed.worlds[1].transform_point3(mid)) < 0.0001
+        }
+    }
+}
+
+test "seeded landscape meshes round trip, share geometry and export" {
+    let scene = scene_of(r##"{"id":"fir","shape":{"kind":"tree","seed":3,"height":2,"leaves":"#22bb77"}},{"id":"fir2","position":[2,0,0],"shape":{"kind":"tree","seed":3,"height":2,"leaves":"#22bb77"}},{"id":"boulder","shape":{"kind":"rock","radius":1.2,"seed":8}},{"id":"coast","shape":{"kind":"terrain","size":[8,6],"height":1.5,"island":true,"steps":10}}"##)?
+    let saved = scene_json(scene)
+    assert scene_json(read_scene(saved)?).encode() == saved.encode()
+    provide { std.sys.MemFs } {
+        let lib = Library.new()
+        let cast = lib.cast(scene, "")
+        assert lib.models.len() == 3 && cast.models[0] == cast.models[1]
+        let ground = lib.models[2].meshes[0].parts[0]
+        assert ground.point(0).y == 0.0 && ground.point(60).y == 1.5 && ground.normal(60).y > 0.99
+        for m in lib.models {
+            let p = m.meshes[0].parts[0]
+            for v in 0..p.count() { assert p.point(v).is_finite() && (p.normal(v).length() - 1.0).abs() < 0.001 }
+            for i in p.index { assert i.to_u64() < p.count() }
+        }
+        let model = read_glb(write_glb_ex(scene, lib, cast, pose(scene, lib, cast), ExportOptions {})?)?
+        assert model.triangles() == lib.models[0].triangles() * 2 + lib.models[1].triangles() + 200
+        assert model.meshes[0].parts[0].verts[8] != WHITE
+    }
+}
+
+test "procedural shape limits are checked at the scene boundary" {
+    for a in [r#"{"kind":"road","points":[[0,0,0],[0,1,0]]}"#, r#"{"kind":"road","points":[[0,0,0],[1,0,0]],"steps":0}"#, r#"{"kind":"terrain","steps":129}"#, r#"{"kind":"tree","height":0}"#, r#"{"kind":"rock","seed":-2}"#] {
+        assert refused("{\"blood3d\":1,\"nodes\":[{\"id\":\"bad\",\"shape\":$a}]}").contains("bad")
+    }
+}
