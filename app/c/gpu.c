@@ -85,8 +85,8 @@ static WGPURenderPipeline pipeline(Pipe p) {
       {.format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0}, {.format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1},
       {.format = WGPUVertexFormat_Float32x2, .offset = 24, .shaderLocation = 2}, {.format = WGPUVertexFormat_Unorm8x4, .offset = 32, .shaderLocation = 3},
       {.format = WGPUVertexFormat_Uint8x4, .offset = 36, .shaderLocation = 4},   {.format = WGPUVertexFormat_Unorm8x4, .offset = 40, .shaderLocation = 5},
-      {.format = WGPUVertexFormat_Snorm8x4, .offset = 44, .shaderLocation = 6}};
-  WGPUVertexBufferLayout layout = {.arrayStride = 48, .stepMode = WGPUVertexStepMode_Vertex, .attributeCount = 7, .attributes = attrs};
+      {.format = WGPUVertexFormat_Snorm8x4, .offset = 44, .shaderLocation = 6},   {.format = WGPUVertexFormat_Float32x2, .offset = 48, .shaderLocation = 7}};
+  WGPUVertexBufferLayout layout = {.arrayStride = 56, .stepMode = WGPUVertexStepMode_Vertex, .attributeCount = 8, .attributes = attrs};
   WGPUBlendState blend = {.color = {WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One}, .alpha = {WGPUBlendOperation_Add, WGPUBlendFactor_One, WGPUBlendFactor_One}};
   WGPUColorTargetState ct = {.format = p.color, .writeMask = WGPUColorWriteMask_All, .blend = p.add ? &blend : NULL};
   WGPUFragmentState fs = {.module = module, .entryPoint = STR(p.fs), .targetCount = p.color ? 1 : 0, .targets = &ct};

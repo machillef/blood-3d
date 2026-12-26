@@ -90,6 +90,7 @@ fn square_and(mirror: bool, more: str, look: str, extra: u64) -> Vec<u8> {
     k.bytes([0, 1, 2, 0, 2, 3], "SCALAR", 1, "")
     k.bytes((try image.png_encode(image.Image { w: 1, h: 1, pixels: [128, 128, 255, 255] })).ok() ?? [], "SCALAR", 1, "")
     k.accessors.push("{\"componentType\":5126,\"count\":$extra,\"type\":\"VEC3\"}")
+    k.floats([0.1, 0.7, 0.65, 0.7, 0.65, 0.15, 0.1, 0.15], "VEC2", 2)
     let second = if extra > 0 { ",{\"indices\":4,\"attributes\":{\"POSITION\":6,\"NORMAL\":6}}" } else { "" }
     k.pack("\"nodes\":[{\"mesh\":0}],\"images\":[{\"bufferView\":5}],\"textures\":[{\"source\":0}],\"materials\":[{\"name\":\"look\",$look}],\"meshes\":[{\"primitives\":[{\"material\":0,\"indices\":4,\"attributes\":{\"POSITION\":0,\"NORMAL\":1,\"TEXCOORD_0\":2$more}}$second]}]")
 }
@@ -121,10 +122,25 @@ test "the report names what is not drawn and nothing else" {
     let says = std.text.join(odd.warnings, "|")
     for word in ["metallic-roughness texture uses a second UV map", "glow texture uses a second UV map", "normal texture is drawn without its KHR_texture_transform", "occlusion texture uses a second UV map"] { assert says.contains(word) }
     // A missing map must not turn everything into metal or light.
-    assert odd.warnings.len() == 4 && odd.materials[0].metallic == 0.0 && odd.materials[0].glow == math.Vec3.ZERO && odd.materials[0].shade_map.is_none()
+    assert odd.warnings.len() == 4 && odd.materials[0].metallic == 0.0 && odd.materials[0].glow == math.Vec3.ZERO && odd.materials[odd.meshes[0].parts[0].material].shade_map.is_none()
     let shaped = read_glb(triangle("{\"attributes\":{\"POSITION\":0},\"indices\":1,\"targets\":[{\"POSITION\":0}]}", "[{\"mesh\":0}]"))?
     assert shaped.warnings.len() == 1 && shaped.warnings[0].contains("shape keys are not drawn")
     assert complaint(triangle(PLAIN, "[{\"mesh\":0}],\"extensionsRequired\":[\"EXT_meshopt_compression\"]")).contains("EXT_meshopt_compression")
+}
+test "independent occlusion UVs survive mirrored seams and export" {
+    let look = "\"occlusionTexture\":{\"index\":0,\"texCoord\":1},$BUMPY"
+    let lib = Library.new()
+    lib.models.push(read_glb(square_glb(true, ",\"TEXCOORD_1\":7", look))?)
+    let s = Scene { name: "atlas", nodes: [Node { id: "square", shape: Shape.Model { file: "a.glb", clip: "", speed: 1.0 } }] }
+    let back = read_glb(write_glb(s, lib, pose(s, lib, Cast { models: [Option.Some(0u64)], troubles: [] }))?)?
+    let p = back.meshes[0].parts[0]
+    assert back.warnings.len() == 0 && back.materials[0].shade_uv1 && p.count() == 6
+    for c in [0u64, 3] {
+        let off = p.index[c].to_u64() * STRIDE
+        assert std.f32.from_bits(p.verts[off + 6]) == 0.0 && std.f32.from_bits(p.verts[off + 12]) == 0.1 && std.f32.from_bits(p.verts[off + 13]) == 0.7
+    }
+    assert complaint(square_glb(false, ",\"TEXCOORD_1\":4", look)).contains("different lengths")
+    assert complaint(square_glb(false, ",\"TEXCOORD_1\":0", look)).contains("occlusion UVs")
 }
 test "an exported scene keeps every texture and its tangents" {
     let lib = Library.new()
