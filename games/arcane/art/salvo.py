@@ -156,6 +156,49 @@ def scorch(path):
     print_card(path, "Starfall", colour, alpha)
 
 
+def rime(path):
+    """Frost ferns follow a handful of hexagonal growth axes across the stone."""
+    clear_scene()
+    n = 224
+    rng = np.random.default_rng(369)
+    y, x = (np.mgrid[:n, :n] + 0.5) / n * 2 - 1
+    grain = fbm(144, 26, 58, 124, n=n)
+    frost = fbm(358, 8, 18, 43, n=n)
+    r = np.hypot(x, y)
+    field = np.zeros_like(r)
+
+    def spine(a, heading, length, width, strength):
+        dx, dy = cos(heading), sin(heading)
+        u = ((x - a[0]) * dx + (y - a[1]) * dy) / length
+        v = (y - a[1]) * dx - (x - a[0]) * dy
+        thickness = width * np.minimum(1.0, (1.0 - u) * 2.9)
+        stroke = smoothstep(thickness + 0.007, thickness - 0.007, np.abs(v)) * smoothstep(-0.06, 0.08, u)
+        field[:] = np.maximum(field, stroke * strength)
+        return np.array([dx * length, dy * length])
+
+    # Leave gaps where a footprint, chip or mortar joint interrupts the growth.
+    for i in range(9):
+        heading = (i + rng.random() * 0.68) * tau / 9
+        a = rng.uniform(-0.18, 0.18, 2)
+        stem = spine(a, heading, rng.uniform(0.53, 0.94), 0.022, 1.0)
+        for u in np.linspace(0.18, 0.88, 8):
+            for side in [-1, 1]:
+                if rng.random() < 0.22:
+                    continue
+                branch = heading + side * rng.uniform(0.93, 1.12)
+                spine(
+                    a + stem * u, branch, rng.uniform(0.23, 0.47) * (1.0 - u), 0.013, rng.uniform(0.72, 0.99)
+                )
+
+    edge = smoothstep(0.98, 0.58, r)
+    crystal = field * (0.45 + 0.55 * grain)
+    veil = smoothstep(0.34, 0.67, frost + 0.42 * grain - r * 0.23)
+    alpha = edge * (crystal + 0.43 * veil + 0.29 * grain)
+    colour = mix(rgb("#135993"), rgb("#42b6e6"), veil * grain)
+    colour = mix(colour, rgb("#d9fcff"), np.clip(crystal * 1.37, 0.0, 1.0))
+    print_card(path, "Rime", colour, alpha)
+
+
 def print_card(path, name, colour, alpha):
     image = bpy.data.images.new(name, len(alpha), len(alpha), alpha=True)
     image.pixels.foreach_set(np.dstack([colour, np.clip(alpha, 0, 1)]).astype(np.float32).ravel())
