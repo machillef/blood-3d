@@ -164,10 +164,11 @@ def tide(site, lamps, pilings):
     # bake the passing skiffs, troops, towers or shadows into the shallows.
     v, u = np.mgrid[-13:19:768j, -21:21:768j]
     bank = np.full_like(u, 5)
+    wx, _, wz = site.nodes["watch"]["position"]
     for px, py, r in (
         pilings
         + [(x, y, 1.018) for x, y in site.pads]
-        + [(-10.1, 0, 1.49), (10.2, 0, 1.49), (-7.38, 5.66, 1.51)]
+        + [(-10.1, 0, 1.49), (10.2, 0, 1.49), (wx, -wz, 1.31)]
         + [(x, y, r) for x, y, r, _, _ in site.obstacles]
     ):
         bank = np.minimum(bank, np.hypot(u - px, v - py) - r)
@@ -308,56 +309,93 @@ def cable(where, a, b, drop, size=0.019, colour=CABLE):
     where.sweep(points, size, colour, sides=4)
 
 
-def beacon_tower(site, stone, bronze, lamp, x, y):
-    """A cut-stone tower with a rotating brass armillary enclosing the lens."""
+def beacon_tower(site, stone, bronze, lamp):
+    """Fresnel lantern. Build the lens around the very same axis as the live beam."""
+    marker = site.nodes["watch"]
+    sweep = marker["motion"][0]
+    x, h, z = marker["position"]
+    y = -z
     stone.lathe(
         x,
         y,
-        [(1.56, -1.3, 0.21), (1.48, -0.32), (1.31, -0.2), (1.23, 0.41, 0.74), (1.34, 0.52), (1.28, 0.78)],
+        [(1.41, -1.3, 0.21), (1.23, -0.14), (1.06, 0.02), (0.97, 0.35, 0.74), (1.09, 0.42), (1.04, 0.52)],
         "#657889",
         12,
     )
-    for j in range(4):
-        z = 0.78 + j * 0.52
-        r = 1.06 - 0.088 * j
+    for j in range(3):
+        base = 0.52 + j * 0.283
+        r = 0.89 - 0.066 * j
         stone.lathe(
             x,
             y,
-            [(r, z, 0.53), (r, z + 0.052), (r - 0.063, z + 0.485), (r - 0.084, z + 0.52)],
-            "#ddcca8" if j != 2 else "#977058",
+            [
+                (r - 0.025, base, 0.56),
+                (r, base + 0.031),
+                (r - 0.052, base + 0.266),
+                (r - 0.078, base + 0.283),
+            ],
+            "#ddcca8" if j != 1 else "#977058",
             12,
         )
-    bronze.lathe(x, y, [(0.85, 2.82), (0.9, 2.97), (1.14, 3.07), (1.17, 3.16), (1.06, 3.26)], VERDIGRIS, 16)
+    bronze.lathe(x, y, [(0.73, 1.33), (0.88, 1.43), (1.01, 1.51), (1, 1.56), (0.81, 1.64)], VERDIGRIS, 16)
     bronze.lathe(
         x,
         y,
-        [(0.86, 4.55), (1, 4.66), (0.98, 4.73), (0.58, 4.89), (0.21, 5.34), (0.055, 5.94)],
+        [
+            (0.72, h + 0.59),
+            (0.91, h + 0.67),
+            (0.88, h + 0.72),
+            (0.47, h + 0.91),
+            (0.16, h + 1.22),
+            (0.032, h + 1.72),
+        ],
         VERDIGRIS,
         16,
     )
-    bronze.lathe(x, y, [(1, 4.67), (1.018, 4.7), (0.986, 4.755)], COPPER, 16)
-    lamp.lathe(x, y, [(0.25, 3.27), (0.37, 3.86), (0.29, 4.45)], WHITE, 12)
+    bronze.lathe(x, y, [(0.9, h + 0.67), (0.934, h + 0.69), (0.92, h + 0.734)], COPPER, 16)
+    lamp.lathe(x, y, [(0.18, h - 0.56), (0.285, h), (0.17, h + 0.56)], WHITE, 12)
     for i in range(8):
-        a = (i + 0.5) * tau / 8
-        bronze.beam(radial(x, y, 0.79, a, 3.26), radial(x, y, 0.75, a, 4.65), 0.053, COPPER)
-        u, v, _ = radial(x, y, 0.945, a, 0)
-        bronze.lathe(u, v, [(0.083, 3.21), (0.048, 3.69)], VERDIGRIS, 6)
-        lamp.beam(radial(x, y, 0.94, a, 1.8), radial(x, y, 0.921, a, 2.24), 0.067, WHITE)
-        bronze.beam(radial(x, y, 0.995, a, 1.75), radial(x, y, 0.98, a, 1.83), 0.092, COPPER)
-    bronze.sweep([radial(x, y, 0.95, i * tau / 16, 3.67) for i in range(16)], 0.041, COPPER, closed=True)
-    cage = Batch("Navigator sphere", bronze.mat, 1)
+        a = i * tau / 8 + 0.43
+
+        def point(u, v):
+            return radial(x, y, u, a, h + v)
+
+        bronze.beam(point(0.79, -0.58), point(0.74, 0.63), 0.032, COPPER)
+        bronze.sweep([point(0.91, 0.7), point(0.48, 0.914), point(0.164, 1.22)], 0.021, COPPER, sides=4)
+        bronze.sweep([point(0.76, -1.06), point(0.986, -0.68), point(0.93, -0.24)], 0.03, VERDIGRIS, sides=4)
+        lamp.beam(point(0.862, -1.44), point(0.812, -1.045), 0.058, WHITE, sides=5)
+        bronze.beam(point(0.869, -1.49), point(0.858, -1.405), 0.089, COPPER)
+    bronze.sweep([radial(x, y, 0.94, i * tau / 16, h - 0.24) for i in range(16)], 0.026, COPPER, closed=True)
+
+    beam = next(light for light in site.sources if light.get("parent") == "watch")
+    dx, dz, dy = beam["position"]
+    # The bulb sits just outside the panes. Stop the glass short of the cage.
+    scale = 0.741 / np.linalg.norm([dx, dy, dz])
+
+    def along(t):
+        return x + dx * t * scale, y - dy * t * scale, h + dz * t * scale
+
+    cage = Batch("Brass objective", bronze.mat, 1)
+    lens = Batch("Stepped lens", lamp.mat)
     for slant in (-1, 1):
         cage.sweep(
             [
-                (x + 0.624 * cos(a), y + 0.47 * sin(a), 3.92 + slant * 0.455 * sin(a))
+                (x + 0.522 * cos(a), y + 0.522 * sin(a), h + slant * 0.414 * sin(a))
                 for a in (tau * i / 24 for i in range(24))
             ],
-            0.045,
+            0.039,
             COPPER,
             closed=True,
         )
-    loop(pivot(cage.object(), (x, y, 3.92)), 4, turn=(0, 0, 1))
-    site.lights.append(((x, y, 3.94), (14, 6.5, 1.8), 4.1))
+    cage.beam(along(0.04), along(0.7), 0.184, VERDIGRIS, 0.341, sides=16)
+    cage.beam(along(0.7), along(0.782), 0.356, COPPER, sides=16)
+    for j in range(4):
+        t = 0.78 + 0.035 * j
+        lens.beam(along(t), along(t + 0.034), 0.313 - j * 0.063, WHITE, 0.269 - j * 0.063, sides=16)
+    # Keep this piece of the GLB exactly in step with the lamp.
+    for batch in (cage, lens):
+        loop(pivot(batch.object(), (x, y, h)), sweep["period"], sway=(0, 0, sweep["amount"] * pi / 180))
+    site.lights.append(((x, y, h), (6.9, 3.46, 0.93), 3.1))
 
 
 def slate():
@@ -536,7 +574,7 @@ def breakwater(site, stone, bronze, timber, lamp, rng):
                     )
             if i % 2:
                 cable(bronze, (x - 1.48, y - 0.84, 0.51), (x + 1.48, y - 0.84, 0.51), 0.56, 0.037, VERDIGRIS)
-    beacon_tower(site, stone, bronze, lamp, -7.38, 5.66)
+    beacon_tower(site, stone, bronze, lamp)
     for x, y, angle in QUAYS:
         # Weathered wharves, with smaller lanterns on the end posts.
         def at(u, v, z):

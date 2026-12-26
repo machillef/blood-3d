@@ -105,7 +105,7 @@ class Site:
         scene = json.loads((HERE.parent / "scene.json").read_text())
         self.air = scene["environment"]
         self.sources = scene["lights"]
-        nodes = {n["id"]: n for n in scene["nodes"]}
+        self.nodes = nodes = {n["id"]: n for n in scene["nodes"]}
         data = nodes[road]["shape"]
         if data["steps"] != 1:
             raise ValueError("Bake the route samples before laying stones")
