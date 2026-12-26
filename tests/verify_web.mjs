@@ -218,6 +218,22 @@ try {
       }
       b.quality(initial);
       b.advance(0,true);
+      // A trial must use the scene readers, and leave no state behind
+      // even if the second half of a valid sun change is malformed.
+      const sample = () => {
+        const p = new Uint8Array(16*16*4);
+        gl.readPixels(gl.drawingBufferWidth/2|0, gl.drawingBufferHeight/2|0,
+                      16, 16, gl.RGBA, gl.UNSIGNED_BYTE, p);
+        return p.reduce((s,v) => s+v, 0);
+      };
+      const original = sample();
+      b.relight({sun:{intensity:0},environment:{exposure:0.02}});
+      if (sample() >= original) throw Error("Lighting trial did not darken the scene");
+      let rejected = false;
+      try { b.relight({sun:{intensity:0},environment:{contrast:9}}); }
+      catch (e) { rejected = e instanceof RangeError && e.message.includes("contrast"); }
+      b.advance(0,true);
+      if (!rejected || sample() !== original) throw Error("A trial leaked into the game");
       return { targets, scatter: haze[0]+haze[1]+haze[2], same: hash === b.tell().hash, error: gl.getError(), hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")) };
     });
     assert.ok(config.same);

@@ -11,7 +11,7 @@ import { parseArgs } from "node:util";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-  keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string,
+  keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
   states: { type: "boolean" },
   frames: string, step: string, profile: string, native: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
@@ -50,6 +50,9 @@ const tail = offsets.at(-1) - end;
 if (tail > 0) actions.push({ ticks: tail, held: [] });
 const views = values.states ? [] : (values.views ?? "lit").split(",");
 assert.ok(views.every(name => /^[a-z]+$/.test(name)), "Invalid view");
+const relight = values.relight === undefined ? undefined : JSON.parse(readFileSync(values.relight, "utf8"));
+if (relight !== undefined) assert.ok(!values.states && Array.isArray(relight) && relight.length,
+  "--relight takes a file with an array of lighting changes and requires screenshots");
 const software = !!process.env.B3D_SOFTWARE || !process.env.B3D_HEADED;
 const flags = software ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [];
 if (process.env.B3D_NO_VSYNC) flags.push("--disable-gpu-vsync");
@@ -95,7 +98,7 @@ try {
       timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
   }, values.quality);
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
-  const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, clip, frames: [] };
+  const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, clip, relight, frames: [] };
   let cursor = 0, elapsed = 0, held = [];
   for (const [i, stop] of offsets.entries()) {
     // Split holds at sample boundaries without turning them into repeated presses.
@@ -129,7 +132,12 @@ try {
         if (name !== "lit" || b.view) b.view(name);
         b.advance(0, true);
       }, view);
-      await page.screenshot({ clip, path: resolve(dir, view + "-" + String(i).padStart(4,"0") + ".png") });
+      const name = view + "-" + String(i).padStart(4, "0");
+      await page.screenshot({ clip, path: resolve(dir, name + ".png") });
+      for (const [k, changes] of (relight ?? []).entries()) {
+        await page.evaluate(patch => window.__B3D.relight(patch), changes);
+        await page.screenshot({ clip, path: resolve(dir, name + "-light-" + (k+1) + ".png") });
+      }
     }
   }
   if (values.native) {

@@ -30,6 +30,7 @@ const enc = new TextEncoder();
 const qs = new Map();
 const $ = (s) => qs.get(s) ?? qs.set(s, document.querySelector(s)).get(s);
 
+let lightingPatch, patchError;
 let wasm, handle = 0n, activeProg = 0;
 const progs = [], locs = [], fbos = {}, texs = new Map(), vaosByBase = new Map();
 let vbo, ibo, surfaceStart, emptyVao, motesVao, motesBuf, jointsTex, jointCapacity, casterDepth;
@@ -412,6 +413,11 @@ const calls = {
   },
   gl_quality: () => quality.selectedIndex,
   gl_view: () => view,
+  gl_lighting_patch(dest, n) {
+    if (n) u8v(dest, n).set(lightingPatch);
+    return lightingPatch?.length ?? 0;
+  },
+  gl_patch_error(p, n) { patchError = str(p, n); },
   gl_float_bits: () => fullFloat ? 32 : hasFloatColor ? 16 : 0,
   gl_allocated: kind => !!fbos[kind],
   gl_release: releaseTarget,
@@ -770,6 +776,14 @@ async function boot() {
     },
     // Let the manual profiler drive the same fixed-step accumulator as live play.
     frame: manual ? now => wasm.b3d_web_frame(handle, now) : undefined,
+    relight: manual ? patch => {
+      lightingPatch = enc.encode(JSON.stringify(patch) ?? "null");
+      patchError = "";
+      try {
+        wasm.b3d_web_advance(handle, 0, true);
+        if (patchError) throw new RangeError(patchError);
+      } finally { lightingPatch = null; }
+    } : undefined,
     advance: (ticks, draw = true) => wasm.b3d_web_advance(handle, ticks, !!draw),
     key: (code, down) => {
       const k = typeof code === "number" ? code : keyToB3d(code);

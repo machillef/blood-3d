@@ -356,7 +356,30 @@ pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { G
     if !a.ready_ok { return }
     for _ in 0..ticks { a.step_one() }
     if draw {
-        a.draw_now()
+        // Manual lighting trials last for exactly one draw. Restore both
+        // fields before a game, a save or another trial can observe them.
+        let bytes: Vec<u8> = []
+        let size = Gl.lighting_patch(mut bytes)
+        if size == 0 { a.draw_now() } else {
+            bytes = Vec.filled(size.to_u64(),0u8)
+            let _ = Gl.lighting_patch(mut bytes)
+            let patch = (try std.json.Value.parse(std.text.from_utf8_lossy(bytes))).ok() ?? .Null
+            let (sun,air) = (a.stages[0].scene.sun,a.stages[0].scene.air)
+            try {
+                b3d.known(patch, "lighting trial", "sun environment")?
+                if (try patch.get("sun")).ok() is .Some(p) {
+                    a.stages[0].scene.sun = b3d.read_sun(b3d.merged(b3d.sun_json(sun), p))?
+                }
+                if (try patch.get("environment")).ok() is .Some(p) {
+                    a.stages[0].scene.air = b3d.read_air(b3d.merged(b3d.air_json(air), p))?
+                }
+                a.draw_now()
+            } catch {
+                b3d.Fault { says, .. } => Gl.patch_error(says)
+            }
+            a.stages[0].scene.sun = sun
+            a.stages[0].scene.air = air
+        }
         a.sync_hud()
         a.show_stats()
     }

@@ -6,6 +6,34 @@ WGSL pipeline with stochastic sampling and ray intersections. Compare game
 state and geometry across backends and use each backend's own images to
 judge its lighting.
 
+## Compare lighting at a frozen tick
+
+In an offline build at `#manual`, run
+`__B3D.relight({sun:{elevation:29},environment:{exposure:1.1}})`.
+Blood merges the changes into the current lighting using the scene schema.
+The override lasts for one draw. `__B3D.advance(0, true)` restores the
+normal image. Neither call steps the simulation.
+
+For repeatable comparisons write a JSON array to `build/lights.json`.
+
+```json
+[
+  {"sun":{"elevation":25,"azimuth":160}},
+  {"environment":{"bloom":0,"contact":0}},
+  {"environment":{"haze":0.035,"warmth":-0.1}}
+]
+```
+
+```sh
+node tools/web-frame.mjs dist/arcane.html build/light-test --keys "1 n, 60" \
+  --quality high --views lit,indirect --relight build/lights.json
+```
+
+Each view produces the original, then one variant per entry, numbered
+from `-light-1`. The report includes the changes. The profiler always
+measures the game's lighting. A different sun direction rebuilds local
+reflections if the scene uses them. Baked illumination remains fixed.
+
 ## Light sources
 
 `light --id sun --size 3` sets a three-degree angular **diameter**. For a
