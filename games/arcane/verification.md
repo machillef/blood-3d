@@ -102,6 +102,8 @@ can reach the gold marker prefer that target. Each other tower keeps its
 usual priority. A second press of `Q` during aim picks the marked foe,
 or the leader without a mark. Click the same foe again to release. Right
 click and Escape close the current menu or aim first, then clear the mark.
+An empty-ground click also dismisses a tower panel first. With the panel
+closed and no spell aimed, clicking empty ground releases the target.
 
 The script below spends 60 gold on an Arcane tower. On ticks 390 and 396
 the second scarab should have the marker and show 86 HP. On tick 397
@@ -109,6 +111,6 @@ the right click clears the marker. At 16:9, check the native match too.
 
 ```sh
 node tools/web-frame.mjs dist/arcane.html build/mark --size 1280x720 --native build/arcane \
-  --keys '1 n, 60, 2 @0.448:0.613, 6 @0.448:0.613:left, 2 1, 1 n, 317 @0.5:0.5, 7 @0.387:0.358:left, 1 @0.387:0.358:right' \
-  --at 389,390,396,397
+  --keys '1 n, 60, 2 @0.448:0.613, 6 @0.448:0.613:left, 2 1, 1 n, 317 @0.5:0.5, 2 @0.387:0.358:left, 2 @0.448:0.613:left, 3 @0.5:0.824:left, 1 @0.387:0.358:right' \
+  --at 389,390,392,396,397
 ```

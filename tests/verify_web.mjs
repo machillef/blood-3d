@@ -420,10 +420,17 @@ try {
     assert.equal(focus.marked, 3);
     assert.equal(await page.locator(".wbar.marked:visible").count(), 1);
     assert.match(await page.locator("#hud-banner").innerText(), /Focus fire.*scarab/);
+    await page.mouse.click(574, 441);
+    assert.equal((await step(1)).marked, 3);
+    const sell = page.locator('#hud button[data-key="120"]');
+    assert.ok(await sell.isVisible());
+    await page.mouse.click(640, 593);
+    assert.equal((await step(1)).marked, 3);
+    assert.ok(!await sell.isVisible());
     await page.mouse.click(489, 255, { button: "right" });
     assert.equal((await step(1)).marked, 0);
     assert.equal(await page.locator(".wbar.marked:visible").count(), 0);
-    const fought = await step(720 - 117 - 9 - 2);
+    const fought = await step(720 - 117 - 9 - 4);
     await page.mouse.click(574, 441);
     await step(2);
     await page.screenshot({ path: resolve(outDir, `${mode}-tower.png`) });
