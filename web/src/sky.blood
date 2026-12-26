@@ -60,6 +60,8 @@ out vec4 out_col;
 #include_lens
 #include_filter
 
+// Forward scattering is strongest when a light points toward the eye.
+float phase(float alignment) { return 0.106 / (1.16 - 0.8*alignment); }
 float density(float height) {
     return u_volume.x * exp(-max(0.0,height - u_horizon.w)/u_volume.y);
 }
@@ -100,7 +102,7 @@ float beam(int i, vec3 ray, vec3 separation, float d2, float lo, float hi,
         gain *= 1.0 - ratio*ratio;
         float through = mix(1.0,transmission,(t-start)/span);
         float visibility = from_lamp(i,-p,vec3(0.0),vec3(0.0));
-        sum += visibility * through * density(at.y + p.y) * gain*gain;
+        sum += visibility * through * density(at.y + p.y) * gain*gain * phase(-t*inversesqrt(d_sq));
     }
     return sum*(b-a)/(r*float(taps));
 }
@@ -151,8 +153,7 @@ void main() {
         light.x += light.y*(1.0-transmission)*sun;
         light.y *= transmission;
     }
-    float phase = 0.106 / (1.16 - 0.8*dot(ray,u_sun_dir.xyz));
-    vec3 haze = u_horizon.rgb * (0.38*(1.0-light.y)) + u_sun_color.rgb * phase * light.x;
+    vec3 haze = u_horizon.rgb * (0.38*(1.0-light.y)) + u_sun_color.rgb * phase(dot(ray,u_sun_dir.xyz)) * light.x;
     // Integrate a softened inverse square over the part of the light
     // sphere inside this ray segment. Fade emitters behind an obstacle.
     uint lamps = candidates(v_uv);
@@ -171,7 +172,7 @@ void main() {
         if (hi <= lo) continue;
         if (spot) {
             float lit = beam(i,ray,separation,d2,lo,hi,first-center,last-first,light.y);
-            haze += u_lamps[2*i+1].rgb * (0.043*lit);
+            haze += u_lamps[2*i+1].rgb * lit;
             continue;
         }
         float inv = inversesqrt(0.21+d2);
