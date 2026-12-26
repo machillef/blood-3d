@@ -78,7 +78,7 @@ pub struct Progs {
 }
 
 priv fn lighting() -> str {
-    LIGHT.replace("#include_lens", LENS).replace("#include_probe", "$FACE_UV\n$PROBE_SAMPLE").replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_transmission", TRANSMISSION)
+    LIGHT.replace("#include_lens", LENS).replace("#include_probe", "$FACE_UV\n$PROBE_SAMPLE").replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_cubes", LAMP_FILTER).replace("#include_transmission", TRANSMISSION)
 }
 
 pub fn Progs.compile() -> Progs needs { Gl } {
@@ -269,11 +269,13 @@ priv fn scatter(mut progs: Progs, v: View, g: [f32], tiles: [f32]) needs { Gl } 
     Gl.disable(DEPTH_TEST)
     Gl.disable(CULL_FACE)
     if progs.haze == 0 {
-        progs.haze = Gl.program("haze", POST_VS, HAZE_FS.replace("#include_lens", LENS).replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST))
+        progs.haze = Gl.program("haze", POST_VS, HAZE_FS.replace("#include_lens", LENS).replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_cubes", "$FACE_UV\n$LAMP_FILTER"))
     }
     let div = if v.quality == 3 { 4i32 } else { 6i32 }
     target(HAZE, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
     Gl.use_program(progs.haze)
+    Gl.uniform_int("u_cubes",14)
+    Gl.uniform_vec4v("u_rows",v.rows)
     Gl.bind_fbo_tex(0, DEPTH)
     Gl.uniform_int("u_depth", 0)
     Gl.uniform_int("u_sun_map", 5)
@@ -414,7 +416,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     Gl.clear(DEPTH_BIT)
     Gl.bind_fbo_tex(6, 5)
     shapes(progs, p, b3d.visible(p.bounds,g[16..32]), true)
-    if quality >= 2 && (view == 0 || view == 7 || view == 10) {
+    if quality >= 2 && (view == 0 || view == 7 || view == 9 || view == 10) {
         v.rows = lamp_maps(mut progs,p,stage,posed,quality,limit)
     } else { Gl.release(CUBES) }
     Gl.bind_fbo_tex(10, CLOUDS)

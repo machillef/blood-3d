@@ -45,6 +45,21 @@ class Renderer(unittest.TestCase):
         self.nodes.extend(nodes)
         check_spot(self, self.picture("800x480", "0,240,800,2", **scene)[0])
 
+    def test_haze_clips_the_beam_against_a_shadow(self):
+        self.nodes.extend([
+            dict(id="wall", position=[0, -4, -1.15], shape=dict(kind="box", size=[10, 10, .3])),
+            dict(id="block", position=[-.9, .76, 1.1], shape=dict(kind="box", size=[.16, .48, 1.1])),
+        ])
+        lamp = dict(id="lamp", position=[-2.6, 1, 1.1], color="#fff2df", intensity=34, range=6, size=.5,
+                    spot=dict(direction=[1, 0, 0], inner=12, outer=18))
+        rows = self.picture("800x480", "0,120,640,140", view="haze", haze=.12, lights=[lamp],
+                            sun=dict(intensity=0), camera=dict(eye=[0, 1, 5], target=[0, 1, 0], ortho=2.4))
+        self.assertLess(rows[119][85][0], 2)       # behind the source
+        self.assertGreater(rows[119][212][0], 90)  # in the beam
+        self.assertLess(rows[119][462][0], 4)      # beyond the post
+        self.assertGreater(rows[57][462][0], 15)   # over the top
+        self.assertLess(rows[1][462][0], 3)        # outside the outer cone
+
     def test_procedural_floor_after_haze_without_local_reflections(self):
         # The haze pass leaves the camera depth texture on unit zero.
         # The floor has no albedo texture that would replace it.
