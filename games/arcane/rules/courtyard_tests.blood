@@ -57,3 +57,25 @@ test "a careful player wins and a careless one does not" {
         assert play_through(false)?.phase == .Lost
     }
 }
+
+test "a range preview spends nothing and the pause screen cannot advance combat" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g, 'n')
+        press(mut s, mut g, b3d.RIGHT)
+        s.tick<Courtyard>(mut g, b3d.Input { hover_key: '3' })
+        assert g.preview == FROST && g.towers[0].kind == 0 && g.gold == 170
+        press(mut s, mut g, '3')
+        press(mut s, mut g, 'n')
+        for _ in 0..120u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        press(mut s, mut g, 'p')
+        let last = g.enemies[0].gone
+        let then = g.time
+        let seed = g.dice
+        for _ in 0..120u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
+        assert g.phase == .Pause && g.enemies[0].gone == last && g.time == then && g.dice == seed
+        press(mut s, mut g, 27)
+        assert g.phase == .Play && g.enemies[0].gone > last
+    }
+}

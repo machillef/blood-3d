@@ -10,7 +10,11 @@ if (!gl) {
 const maxSide = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
 const hasFloatColor = !!gl.getExtension("EXT_color_buffer_float");
 const views = ["lit", "depth", "normal", "ao", "shadow", "roughness", "indirect", "bloom", "albedo"];
-let view = 0;
+let view = 0, hovered = null;
+const hud = document.getElementById("hud");
+hud.addEventListener("pointerover", e => { hovered = e.target.closest("button[data-key]"); });
+hud.addEventListener("pointerout", () => { hovered = null; });
+if (location.hash === "#manual") document.body.classList.add("manual");
 const quality = document.querySelector("#quality");
 try { const q = localStorage.getItem("blood-3d.quality"); if ([...quality.options].some(o => o.value === q)) quality.value = q; } catch {}
 quality.addEventListener("change", () => {
@@ -299,6 +303,7 @@ const calls = {
     if (kind === 5) { gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex()); return; }
     gl.bindTexture(gl.TEXTURE_2D, fbos[kind]?.tex ?? texs.get(0));
   },
+  page_hover_key: () => hovered?.isConnected ? +hovered.dataset.key : 0,
   page_text(sp, sn, tp, tn) { const el = $(str(sp, sn)); if (el) { const value = str(tp, tn); if (el.textContent !== value) el.textContent = value; } },
   page_show(sp, sn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle("hidden", !on); },
   page_flag(sp, sn, cp, cn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle(str(cp, cn), !!on); },

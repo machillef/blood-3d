@@ -226,12 +226,26 @@ try {
     await step(2);
     await page.locator("#menu-items button").focus();
     await page.keyboard.press("Enter");
-    const opened = await step(2);
+    const opened = await step(54);  // Follow the camera out to the board.
     const first = await page.evaluate(() => window.__B3D.sound().heard);
     await page.mouse.click(574, 441);
     await step(2);
+    const frost = page.locator('#menu-items button[data-key="51"]');
+    await frost.hover();
+    const preview = await step(4);
+    assert.equal(preview.towers, 0);
+    assert.equal(preview.gold, opened.gold);
+    assert.equal(await frost.getAttribute("aria-keyshortcuts"), "3");
+    assert.ok(await frost.locator("small").isVisible());
+    await page.screenshot({ path: resolve(outDir, `${mode}-preview.png`) });
     const built = await press("1");
-    const fought = (await press("n"), await step(900));
+    await press("n");
+    await step(180);
+    const paused = await press("p");
+    assert.equal(paused.phase, "pause");
+    assert.deepEqual(await step(120), paused);
+    await press("p");
+    const fought = await step(720);
     await page.mouse.click(574, 441);
     await step(2);
     await page.screenshot({ path: resolve(outDir, `${mode}-tower.png`) });

@@ -53,3 +53,11 @@ result = {"built": True}
   Start the animations at zero on export. A frame of lead-in on a short
   loop is visible as a hitch. After a rebuild, validate the scene and
   inspect a moving sequence in the browser at game scale.
+
+## Rebuild the HUD
+
+The original vector illustrations in `icons.svg` form a strip of 128 px
+squares. Keep the first nine in the order defined in the game tables.
+The last is the compass rose on the title screen. With librsvg installed,
+run `rsvg-convert games/arcane/art/icons.svg -o games/arcane/icons.png`
+from the repository root. No network or font downloads are needed.

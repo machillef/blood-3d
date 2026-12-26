@@ -5,7 +5,7 @@ namespace courtyard
 const DT: f32 = 1.0 / 60.0
 const DEGREES: f32 = 57.29578
 
-@derive(Copy, Eq) enum Phase { Title, Play, Boon, Won, Lost }
+@derive(Copy, Eq) enum Phase { Title, Play, Pause, Boon, Won, Lost }
 
 @derive(Copy) struct Tower {
     kind: u8 = 0
@@ -78,6 +78,7 @@ pub struct Courtyard {
     aiming: bool = false
     chosen: Option<u64> = .None
     hover: Option<u64> = .None
+    preview: u8 = 0
     aim: math.Vec3 = math.Vec3.ZERO
 
     fast: bool = false
@@ -90,6 +91,7 @@ pub struct Courtyard {
     glare_color: u32 = 0xffffff
     hurt: f32 = 0.0
     clock: f32 = 0.0
+    arrival: f32 = 0.0
     dice: u64 = 0x9e3779b97f4a7c15
 }
 
@@ -105,10 +107,11 @@ pub impl b3d.Game for Courtyard {
 
     fn tick(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
         g.clock += DT
-        let _ = g.roll()
+        g.arrival = (g.arrival - DT * 1.25).max(0.0)
+        if g.phase != .Pause { let _ = g.roll() }
         g.controls(mut s, i)
         if g.phase == .Play { for _ in 0..(if g.fast { 2u64 } else { 1u64 }) { if g.phase == .Play { g.step(mut s) } } }
-        else { g.fade() }
+        else if g.phase != .Pause { g.fade() }
         embers(mut s)
         g.look(mut s, i.aspect)
         g.show(mut s)
@@ -118,7 +121,7 @@ pub impl b3d.Game for Courtyard {
         let built: u64 = 0
         for t in g.towers { if t.kind > 0 { built += 1 } }
         b3d.obj()
-            .put("phase", b3d.text(match g.phase { .Title => "title", .Play => "play", .Boon => "boon", .Won => "won", .Lost => "lost" }))
+            .put("phase", b3d.text(match g.phase { .Title => "title", .Play => "play", .Pause => "pause", .Boon => "boon", .Won => "won", .Lost => "lost" }))
             .put("gold", b3d.count(g.gold.to_u64()))
             .put("lives", b3d.count(g.lives.to_u64()))
             .put("wave", b3d.count(g.wave))
@@ -158,7 +161,7 @@ priv fn Enemy.centre(e: Enemy) -> math.Vec3 {
 }
 
 /// The numbers of a tower with the boons counted in.
-priv fn Courtyard.power(g: Courtyard, kind: u8, level: u8) -> Power {
+fn Courtyard.power(g: Courtyard, kind: u8, level: u8) -> Power {
     let p = power(kind, level)
     if g.boons[0] && kind == ARCANE { p.damage = p.damage * 1.3 }
     if g.boons[1] && kind == PYRO { p.damage = p.damage * 1.15; p.splash = p.splash * 1.25 }
@@ -169,11 +172,23 @@ priv fn Courtyard.power(g: Courtyard, kind: u8, level: u8) -> Power {
 }
 priv fn Courtyard.meteor_time(g: Courtyard) -> f32 { if g.boons[7] { 19.5 } else { 30.0 } }
 /// Gold for calling the next wave now. More the earlier.
-priv fn Courtyard.bonus(g: Courtyard) -> i32 { if g.wave == 0 { 0 } else { 4 + (g.rest * 1.6).to_i32() } }
+fn Courtyard.bonus(g: Courtyard) -> i32 { if g.wave == 0 { 0 } else { 4 + (g.rest * 1.6).to_i32() } }
 
 // ---- What the player does ----
 
 priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
+    if g.phase == .Pause {
+        if i.hit('p') || i.hit(27) { g.phase = .Play }
+        if i.hit('r') { g.begin(mut s) }
+        return
+    }
+    if g.phase == .Play && (i.hit('p') || i.hit(27) && !g.aiming && g.chosen.is_none()) {
+        g.phase = .Pause
+        g.aiming = false
+        g.chosen = .None
+        s.sound("click", 1.0, 0.0)
+        return
+    }
     if i.hit('c') { g.flat = !g.flat; s.sound("click", 1.0, 0.0) }
     if i.wheel != 0.0 { g.zoom = (g.zoom * (if i.wheel > 0.0 { 1.05 } else { 0.95 })).max(0.72).min(1.0) }
     g.sway += ((i.mouse.x - 0.5) * 0.7 - g.sway) * 0.05
@@ -181,7 +196,7 @@ priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
     g.hover = g.under(s, i)
 
     if g.phase == .Title || g.phase == .Won || g.phase == .Lost {
-        if i.hit('n') { g.begin(mut s) }
+        if i.hit('n') || i.hit(13) { g.begin(mut s) }
         return
     }
     if g.phase == .Boon {
@@ -206,6 +221,7 @@ priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
     if i.hit(27) || i.hit(b3d.DOWN) || i.right_hit() { g.chosen = .None; g.aiming = false }
     let turn: u64 = if i.hit(b3d.RIGHT) { 1 } else if i.hit(b3d.LEFT) { PADS.len() - 1 } else { 0 }
     if turn > 0 { g.chosen = .Some(if g.chosen is .Some(p) { (p + turn) % PADS.len() } else { 0 }) }
+    g.preview = if i.hover_key >= '1' && i.hover_key <= '4' { i.hover_key - '0' } else { 0 }
     if g.chosen is .Some(p) {
         for k in 1u8..5u8 { if i.hit('0' + k) { let _ = g.build(mut s, p, k) } }
         if i.hit('u') { let _ = g.upgrade(mut s, p) }
@@ -232,6 +248,7 @@ priv fn Courtyard.begin(mut g: Courtyard, mut s: b3d.Stage) {
     s.fx.clear()
     g = Courtyard {
         copies: g.copies.clone(), used: g.used.clone(), road: g.road.clone(), spell_light: g.spell_light, sanctum_light: g.sanctum_light
+        arrival: if g.phase == .Title { 1.0 } else { 0.0 }
         dice: g.dice, clock: g.clock, flat: g.flat, zoom: g.zoom, sway: g.sway, fast: g.fast
         towers: Vec.filled(PADS.len(), Tower {}), phase: .Play
     }
@@ -662,7 +679,14 @@ priv fn Courtyard.look(g: Courtyard, mut s: b3d.Stage, aspect: f32) {
     let shake = g.shake * g.shake * 0.5
     let to = math.Vec3.new(g.aim.x * part * 0.35 + std.f32.sin(g.clock * 71.0) * shake, 0.2, 0.2 + g.aim.z * part * 0.35 + std.f32.sin(g.clock * 53.0) * shake)
     let back = if g.flat { math.Vec3.new(0.0, 21.0, 22.0) } else { math.Vec3.new(g.sway, 20.5, 22.5) }
-    s.scene.camera = b3d.Camera { eye: to.add(back.scale(far)), target: to, fov: 26.0, ortho: if g.flat { 7.1 * far } else { 0.0 } }
+    let table = b3d.Camera { eye: to.add(back.scale(far)), target: to, fov: 26.0, ortho: if g.flat { 7.1 * far } else { 0.0 } }
+    if g.phase == .Title || g.arrival > 0.0 {
+        let focus = math.Vec3.new(8.24, 1.49, -0.41)
+        let side = -2.7 + std.f32.sin(g.clock * 0.24) * 0.65 + g.sway
+        let offset = math.Vec3.new(side, 5.54, 7.51).scale((1.6/aspect.max(0.6)).max(1.0))
+        let first = b3d.Camera { eye: focus.add(offset), target: focus, fov: 26.0 }
+        s.scene.camera = if g.phase == .Title { first } else { first.transition(table, 1.0-g.arrival, .Smooth) }
+    } else { s.scene.camera = table }
 }
 
 /// Shows one more of a look this tick.
@@ -710,6 +734,7 @@ priv fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         let chosen = g.chosen == .Some(p)
         if chosen || g.hover == .Some(p) && g.phase == .Play && !g.aiming { let _ = g.shine(mut s, HALO, at.add(up(0.17)), math.Vec3.ZERO, math.Vec3.splat(0.91 + std.f32.sin(t * 3.0) * 0.015), if chosen { 0xffdf9a } else { 0xbbf9e9 }, 2.2) }
         if chosen && w.kind > 0 { g.reach(mut s, at, g.power(w.kind, w.level).range, color) }
+        else if chosen && g.preview > 0 { g.reach(mut s, at, g.power(g.preview, 1).range, COLORS[g.preview.to_u64()]) }
     }
     if g.aiming { g.reach(mut s, g.aim, 2.7, 0xff7a2a) }
 
@@ -731,7 +756,7 @@ priv fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             look.rim_strength = (if e.breed == KING { 0.49 } else { 1.0 }) * (0.79*cold + 1.21*hit)
         }
         s.scene.nodes[n].paint = look
-        if e.breed != KING && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: e.at.add(up(e.lift + b.tall + 0.15)), pct: e.hp / e.full, color: if e.chill > 0.0 { 0x5fd8ff } else { 0x6be36b } }) }
+        if e.breed != KING && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: e.at.add(up(e.lift + b.tall + 0.15)), pct: e.hp / e.full, color: if e.chill > 0.0 { 0x5fd8ff } else { 0xcee978 } }) }
     }
 
     for q in g.shots {
@@ -765,80 +790,4 @@ priv fn Courtyard.reach(mut g: Courtyard, mut s: b3d.Stage, at: math.Vec3, size:
     let _ = g.shine(mut s, RING, at.add(up(0.12)), math.Vec3.ZERO, math.Vec3.new(size, 1.0, size), color, 2.0)
     let n = g.shine(mut s, DISC, at.add(up(0.09)), math.Vec3.ZERO, math.Vec3.new(size, 1.0, size), color, 0.3)
     s.scene.nodes[n].paint.opacity = .Some(0.16)
-}
-
-/// Whole numbers without a tail, others with one digit.
-fn short(x: f32) -> str {
-    let n = (x * 10.0).round().to_i32()
-    if n % 10 == 0 { "${n / 10}" } else { "${n / 10}.${n % 10}" }
-}
-/// What a wave is made of, such as "4 scarabs, 2 bloodwings".
-priv fn makeup(wave: u64) -> str {
-    let (who, _) = WAVES[wave]
-    let out = ""
-    for k in 0..LETTERS.len() {
-        let n: u64 = 0
-        for j in 0..who.len() { if who.byte(j) == LETTERS.byte(k) { n += 1 } }
-        if n > 0 { out = "$out${if out == "" { "" } else { ", " }}$n ${BREEDS[k].name}${if n > 1 { "s" } else { "" }}" }
-    }
-    out
-}
-
-priv fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
-    let h = b3d.Hud { title: "Arcane Courtyard" }
-    for b in s.hud.bars { h.bars.push(b) }
-    for p in g.pops { h.pops.push(b3d.HudPop { world: p.at, text: p.text.clone(), color: p.color, alpha: (p.life * 2.0).min(1.0) }) }
-    if g.phase == .Play || g.phase == .Boon {
-        h.stats = [b3d.HudStat { text: "${g.gold}", icon: COIN }, b3d.HudStat { text: "${g.lives}", icon: CRYSTAL, color: if g.hurt > 0.0 { 0xff6a70 } else { 0xf3f6ff } }
-            b3d.HudStat { text: "${g.wave}/${WAVES.len()}", icon: PORTAL }]
-        for e in g.enemies { if e.breed == KING { h.meter = BREEDS[KING.to_u64()].name.clone(); h.meter_pct = e.hp / e.full } }
-    }
-    match g.phase {
-        .Title => {
-            h.menu_title = "Arcane Courtyard"
-            h.menu = [b3d.HudButton { key: 'n', label: "Play" }]
-        }
-        .Won => {
-            h.menu_title = "Victory"
-            h.menu_text = "${g.score} points"
-            h.menu = [b3d.HudButton { key: 'n', label: "Play again" }]
-        }
-        .Lost => {
-            h.menu_title = "Defeat"
-            h.menu_text = "Wave ${g.wave}, ${g.score} points"
-            h.menu = [b3d.HudButton { key: 'n', label: "Try again" }]
-        }
-        .Boon => { for k in 0..g.offer.len() { let (icon, label) = BOONS[g.offer[k]]; h.menu.push(b3d.HudButton { key: '1' + k.to_u8(), icon, label: label.clone() }) } }
-        .Play => {
-            if g.wave == 0 && (for w in g.towers { if w.kind > 0 { break false } } else { true }) { h.banner = "Pick a circle for your first tower" }
-            if !g.fighting {
-                let price = if g.wave > 0 && g.bonus() > 0 { "+${g.bonus()}" } else { "" }
-                h.buttons.push(b3d.HudButton { key: 'n', icon: PORTAL, label: if g.wave == 0 { "Start" } else { "${g.rest.ceil().to_i32()}" }, price, note: makeup(g.wave) })
-            }
-            h.buttons.push(b3d.HudButton { key: 'q', icon: FALL, label: if g.meteor_wait > 0.0 { "${g.meteor_wait.ceil().to_i32()}" } else { "" }, note: "Meteor", ready: g.meteor_wait <= 0.0 })
-            h.buttons.push(b3d.HudButton { key: 'f', label: if g.fast { "2×" } else { "1×" }, note: "Speed" })
-            if g.chosen is .Some(p) { g.pad_menu(mut h, p) }
-        }
-    }
-    s.hud = h
-    let music = match g.phase { .Won | .Lost => "", .Title => "theme", _ => if g.wave == WAVES.len() { "battle" } else { "theme" } }
-    if s.music != music { s.music = music }
-}
-
-priv fn Courtyard.pad_menu(g: Courtyard, mut h: b3d.Hud, p: u64) {
-    let w = g.towers[p]
-    h.menu_low = true
-    if w.kind == 0 {
-        for k in 1u8..5u8 {
-            let cost = power(k, 1).cost
-            h.menu.push(b3d.HudButton { key: '0' + k, icon: k, price: "$cost", note: ROLES[k.to_u64()], ready: g.gold >= cost })
-        }
-        return
-    }
-    h.menu_title = "${TOWERS[w.kind.to_u64()]} ${w.level}"
-    if w.level < 3 {
-        let next = g.power(w.kind, w.level + 1)
-        h.menu.push(b3d.HudButton { key: 'u', label: "Upgrade", price: "${next.cost}", ready: g.gold >= next.cost })
-    }
-    h.menu.push(b3d.HudButton { key: 'x', label: "Sell", price: "+${w.spent * 7 / 10}" })
 }
