@@ -81,6 +81,12 @@ map and trims the canvas budget from 1152 × 648 to 1024 × 576. Neither
 the HUD nor the fixed Low preset changes. The live profiler splits the
 trace at every change of scene size as well as shadow size.
 
+If the windows on both sides of a drop have steady intervals (standard
+deviation below 0.6 ms) and their means differ by less than 0.4 ms,
+restore the previous tier and hold while that cadence lasts. This handles
+a 30 or 50 Hz frame cap. A previous drop that actually saved time stays
+in effect. Clipped intervals cannot establish a cap.
+
 A 60 Hz display cannot reveal headroom by presenting sooner. After
 twelve consecutive windows averaging at most 17.35 ms, try one step up.
 Windows below 12.5 ms count twice. During the first two windows on the

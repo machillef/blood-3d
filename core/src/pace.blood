@@ -47,6 +47,9 @@ pub struct FrameBudget {
     samples: u32 = 0
     total: f64 = 0.0
     peak: f64 = 0.0
+    squares: f64 = 0.0
+    prior: f64 = 0.0
+    cadence: f64 = 0.0
     fast: u32 = 0
     wait: u32 = 12
     trial: u32 = 0
@@ -57,6 +60,7 @@ pub fn FrameBudget.observe(mut p: FrameBudget, ms: f64) {
     if ms <= 0.0 || ms > 1000.0 { return }
     let frame = ms.min(45.0)
     p.total += frame
+    p.squares += frame*frame
     p.peak = p.peak.max(frame)
     p.samples += 1
     // Test a higher tier briefly. Offload a slow one promptly, but
@@ -64,11 +68,29 @@ pub fn FrameBudget.observe(mut p: FrameBudget, ms: f64) {
     let average = (p.total-p.peak) / std.num.max(p.samples-1,1).to_f64()
     let too_slow = average > if p.level == 0 { 17.9 } else { 18.5 }
     if p.samples < 45 && p.total < 900.0 && !(p.trial > 30 && p.samples >= 12 && too_slow) { return }
+    // Two equally steady windows one tier apart can reveal a frame
+    // limiter, including a 30 Hz or 50 Hz display. Exclude the same
+    // hitch as above and never treat clipped samples as a stable rate.
+    let variance = (p.squares-p.peak*p.peak)/(p.samples-1).to_f64() - average*average
+    let steady = average < 44.5 && variance < 0.36
+    p.squares = 0.0
     p.samples = 0
     p.total = 0.0
     p.peak = 0.0
+    let before = p.prior
+    p.prior = 0.0
+    if p.cadence > 0.0 && (p.cadence-average).abs() < 0.6 { return }
+    p.cadence = 0.0
     if too_slow {
-        if p.level > -1 { p.level -= 1 }
+        if steady && (before-average).abs() < 0.4 {
+            p.level += 1
+            p.cadence = average
+            return
+        }
+        if p.level > -1 {
+            if steady { p.prior = average }
+            p.level -= 1
+        }
         if p.trial > 0 { p.wait = std.num.min(96, p.wait*2) }
         p.fast = 0
         p.trial = 0
@@ -97,7 +119,8 @@ test "automatic quality tolerates a hitch and needs sustained headroom to rise" 
     p.observe(5000.0)
     p.observe(79.0)
     assert p.level == 2
-    for _ in 0..64 { p.observe(29.0) }
+    for _ in 0..32 { p.observe(29.0) }
+    for _ in 0..32 { p.observe(28.25) }
     assert p.level == 0
     for _ in 0..269 { p.observe(11.0) }
     assert p.level == 0
@@ -159,4 +182,29 @@ test "auto sheds pixels under sustained load on Low and recovers without skippin
     assert p.level == 0
     for _ in 0..12 { p.observe(19.0) }
     assert p.level == -1
+}
+
+test "auto restores detail when shedding pixels does not beat a fixed cadence" {
+    for hz in [50.0f64,48.0,30.0] {
+        let p = FrameBudget {}
+        for i in 0..480 {
+            p.observe(1000.0/hz + if i%2 == 0 { 0.1 } else { -0.1 })
+            if i >= 90 { assert p.level == 2 }
+        }
+        // A real workload change must still demote the renderer.
+        for _ in 0..44 { p.observe(39.0) }
+        assert p.level < 2
+    }
+    // Keep the step that helped. Only undo the trial that made no difference.
+    let p = FrameBudget {}
+    for _ in 0..32 { p.observe(29.0) }
+    for i in 0..320 {
+        p.observe(20.0)
+        if i >= 90 { assert p.level == 1 }
+    }
+    // Slow frames can both exceed the outlier cap. These aren't 45 ms displays.
+    let busy = FrameBudget {}
+    for _ in 0..20 { busy.observe(80.0) }
+    for _ in 0..20 { busy.observe(55.0) }
+    assert busy.level == 0
 }
