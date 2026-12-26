@@ -15,7 +15,11 @@ tools/fetch-wgpu.sh
 blood pkg fetch >/dev/null
 if (( $# )); then exec "${cap[@]}" blood "$@"; fi
 mkdir -p build
+built=false
 for one in b3d_app:blood-3d lamplighter:lamplighter sunstone:sunstone arcane:arcane tempest:tempest starter:starter; do
+  [[ -z ${B3D_TARGET:-} || $B3D_TARGET == "${one#*:}" ]] || continue
   B3D_CC="${BLOOD_CC:-clang}" BLOOD_CC="$PWD/tools/cc" "${cap[@]}" blood build "${one%:*}.main" ${B3D_DEV:+--dev} -o "build/${one#*:}"
+  built=true
 done
+$built || { echo "Unknown native target: $B3D_TARGET" >&2; exit 1; }
 cp -u app/wgpu/libwgpu_native.so build/

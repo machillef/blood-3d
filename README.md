@@ -21,6 +21,8 @@ Linux with a Vulkan driver, Blood 0.0.23, clang, the X11 development files, `cur
 
 ```bash
 tools/build.sh          # build/blood-3d and build/lamplighter and the other games, with libwgpu_native.so beside them
+B3D_TARGET=blood-3d B3D_DEV=1 tools/build.sh  # fast CLI/MCP iteration; omit B3D_DEV for benchmarks
+B3D_TARGET=tempest tools/build.sh            # build just one game by executable name
 tools/build.sh test     # unit tests, no graphics card needed
 python3 -m unittest discover -s tests     # the built program from outside
 python3 tools/bench.py  # the measurements below
