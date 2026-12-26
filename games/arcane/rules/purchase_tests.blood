@@ -1,0 +1,73 @@
+/// Buy a basic Arcane tower on either of two pads. Even a rejected attempt is a step.
+namespace courtyard
+
+priv const PRICE: i32 = 60
+@derive(Copy, Eq, Hash)
+priv struct Ledger { gold: i32, left: i32 = 0, right: i32 = 0, bought: bool = false }
+priv struct Shop { budget: i32 }
+
+impl verify.Named<u64> for Shop {
+    fn action_name(m: Self, pad: u64) -> str { "budget ${m.budget}, build on pad $pad" }
+}
+
+impl verify.Model<Ledger, u64> for Shop {
+    fn init(m: Self, mut out: Vec<Ledger>) { out.push(Ledger { gold: m.budget }) }
+    fn actions(_m: Self, _s: Ledger, mut out: Vec<u64>) { out.push(0); out.push(1) }
+    fn step(_m: Self, s: Ledger, pad: u64) -> Option<Ledger> {
+        let next = s
+        next.bought = s.gold >= PRICE && (if pad == 0 { s.left } else { s.right }) == 0
+        if next.bought {
+            next.gold -= PRICE
+            if pad == 0 { next.left = PRICE } else { next.right = PRICE }
+        }
+        .Some(next)
+    }
+    fn check(m: Self, s: Ledger, mut broken: Vec<verify.FailureId>) {
+        if s.gold < 0 || s.gold + s.left + s.right != m.budget {
+            broken.push(verify.FailureId.invariant("gold", verify.FailureKind.Custom("unfunded tower or lost gold")))
+        }
+    }
+}
+
+priv struct Storefront { game: Courtyard, stage: b3d.Stage, budget: i32, bought: bool = false }
+
+priv fn paid(t: Tower) -> i32 {
+    if t.kind == 0 && t.level == 0 && t.spent == 0 { return 0 }
+    if t.kind == ARCANE && t.level == 1 && t.spent == PRICE { return PRICE }
+    -1
+}
+
+impl verify.Sut<Ledger, u64> for Storefront {
+    fn reset(mut shop: Self) {
+        shop.game.gold = shop.budget
+        shop.game.towers = Vec.filled(shop.game.towers.len(), Tower {})
+        shop.bought = false
+    }
+    fn apply(mut shop: Self, pad: u64) fails { verify.Refused } {
+        shop.stage.samples.clear()
+        shop.bought = shop.game.build(mut shop.stage, pad, ARCANE)
+        let builds: u64 = 0
+        for sound in shop.stage.samples { if sound.id == "build" { builds += 1 } }
+        if builds != (if shop.bought { 1 } else { 0 }) { fail verify.Refused {} }
+    }
+    fn observe(shop: Self) -> Ledger {
+        let g = shop.game
+        Ledger { gold: g.gold, left: paid(g.towers[0]), right: paid(g.towers[1]), bought: shop.bought }
+    }
+}
+
+test "tower purchases conserve gold on every reachable edge" {
+    provide { std.sys.SystemFs } {
+        for budget in [59i32, 60, 61, 119, 120] {
+            let stage = b3d.Stage.open(SCENE)?
+            let game = Courtyard.start(mut stage)?
+            press(mut stage, mut game, 'n')
+            let shop = Storefront { game: move game, stage: move stage, budget }
+            let spec = verify.spec<Shop, Ledger, u64>(Shop { budget })
+            let graph = spec.explore(.{ name: "purchases" })
+            let count: u64 = if budget < PRICE { 1 } else if budget < 2 * PRICE { 5 } else { 7 }
+            assert graph.states_len() == count && graph.generated_edges() == 2 * count
+            spec.conform(graph, mut shop, .{ name: "Courtyard.build" })
+        }
+    }
+}
