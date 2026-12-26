@@ -105,8 +105,12 @@ For a range R and outer half-angle θ up to 45 degrees, use a sphere
 centred R/(2 cos θ) along the beam, with the same radius. Above that
 angle the sphere around the far rim already encloses the tip.
 
-With HDR and `environment.haze`, the browser also lights the air. At
-each haze sample, intersect the camera ray with the range sphere and
+With HDR and `environment.haze`, the browser also lights the air. Low
+through Ultra trace 4, 5, 8 or 16 sun samples per ray, respectively, at
+1/7, 1/6, 1/6 or 1/4 of the output dimensions. The local lights still
+contribute on Low and Medium, which skip local shadow maps.
+
+At each haze sample, intersect the camera ray with the range sphere and
 [clip to the cone](https://www.geometrictools.com/Documentation/IntersectionLineCone.pdf).
 Measure signed distance t along the ray from its closest point to the lamp.
 For softened perpendicular distance r, the change of variable to

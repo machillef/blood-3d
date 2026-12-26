@@ -267,8 +267,13 @@ try {
     assert.deepEqual(config.targets.high[18], [256, 256]);
     assert.equal(!!config.targets.high[19], config.hdr);
     assert.equal(config.scatter > 0, config.hdr);
-    if (config.hdr) assert.deepEqual(config.targets.high[19], [214, 120]);
-    assert.ok(!config.targets.medium[19]);
+    if (config.hdr) {
+      assert.deepEqual(config.targets.high[19], [214, 120]);
+      assert.deepEqual(config.targets.medium[19], [214, 120]);
+      assert.deepEqual(config.targets.low[19], [165, 93]);
+    } else {
+      assert.ok(!config.targets.medium[19] && !config.targets.low[19]);
+    }
     if (process.env.B3D_LDR) assert.ok(!config.hdr && !config.targets.ultra[15]);
     // With a real mouse: the buttons of the page, and a circle in the world.
     const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);
