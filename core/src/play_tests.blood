@@ -97,9 +97,25 @@ test "a checkpoint stays with its stage and rejects oversized records" {
         while long.len() <= SAVE_BYTES { long = "$long$long" }
         s.checkpoint(long)
         assert !s.save_pending && s.save_failed && s.progress == "one"
-        let _ = s.replay<Counter>("2 e", "")?
+        let _ = s.replay<Counter>("2 e", "", [])?
         assert s.progress == "one"
         let fresh = Stage.open("/hall.json")?
         assert !fresh.save_pending && !fresh.save_failed && fresh.progress == ""
+    }
+}
+
+test "replay samples held keys once, including the initial and partial final pose" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = hall()?
+        let script = "5 e, 5 e, 2, 9 _"
+        for invalid in [[8u64, 7u64], [2u64, 2u64], [1u64, 22u64]] {
+            assert (try s.replay<Counter>(script, "", invalid)).is_err()
+        }
+        let frames = items(s.replay<Counter>(script, "", [0, 5, 9, 14])?)
+        assert frames.len() == 4 && s.scene.tick == 14
+        assert at(frames[0], "game").encode() == "[0,0,0]"
+        assert at(frames[1], "game").encode() == "[5,5,1]"
+        assert at(frames[2], "game").encode() == "[9,9,1]"
+        assert frames[3].encode() == rehearse<Counter>("/hall.json", "10 e, 2, 2 _", "")?.encode()
     }
 }

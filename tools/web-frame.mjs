@@ -11,7 +11,7 @@ import { parseArgs } from "node:util";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-  keys: string, script: string, load: string, save: string, size: string, quality: string, views: string,
+  keys: string, script: string, at: string, load: string, save: string, size: string, quality: string, views: string,
   frames: string, step: string, profile: string, native: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
 const [file, dir] = positionals;
@@ -23,6 +23,20 @@ assert.ok(!values.live || count > 0, "--live needs --profile <frames>");
 assert.ok(!values.half || !values.ldr, "Choose --ldr or --half");
 assert.ok(!values.script || !values.keys, "Use either --keys or --script");
 const keys = values.script ? readFileSync(values.script, "utf8").trim() : values.keys ?? "";
+assert.ok(!values.at || (!values.frames && !values.step), "--at replaces --frames and --step");
+const actions = keys ? keys.split(",").map(item => {
+  const match = /^(\d+)(?: ([^ A-Z]+))?$/.exec(item.trim());
+  if (!match || +match[1] < 1 || +match[1] > 100000) throw new Error("Invalid --keys segment " + item);
+  const held = [...(match[2] ?? "")].map(c => ({ "<":1, ">":2, "^":3, v:4, _:32 })[c] ?? c.charCodeAt(0));
+  return { ticks: +match[1], held };
+}) : [];
+const end = actions.reduce((t, a) => t + a.ticks, 0);
+const offsets = values.at === undefined ? Array.from({ length: frames }, (_, i) => end + i * step)
+  : values.at.split(",").map(n => /^\d+$/.test(n.trim()) ? Number(n) : NaN);
+assert.ok(offsets.every((n,i) => Number.isSafeInteger(n) && (!values.at || n <= end) && (!i || n > offsets[i-1])),
+  "--at must list increasing offsets within the script");
+const tail = offsets.at(-1) - end;
+if (tail > 0) actions.push({ ticks: tail, held: [] });
 const views = (values.views ?? "lit").split(",");
 const software = !!process.env.B3D_SOFTWARE || !process.env.B3D_HEADED;
 const flags = software ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [];
@@ -55,39 +69,41 @@ try {
   await page.goto(pathToFileURL(resolve(file)).href + (values.load || values.save ? "#manual&save" : "#manual"));
   await page.waitForFunction(() => window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error"), null, { timeout: 45000 });
   assert.deepEqual(errors, []);
-  const info = await page.evaluate(({ keys, quality }) => {
+  const info = await page.evaluate(quality => {
     const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
     if (quality) b.quality(quality);
-    let held = [];
-    if (keys) for (const item of keys.split(",")) {
-      const match = /^(\d+)(?: ([^ A-Z]+))?$/.exec(item.trim());
-      if (!match || +match[1] < 1 || +match[1] > 100000) throw new Error("Invalid --keys segment " + item);
-      const now = [...(match[2] ?? "")].map(c => ({ "<":1, ">":2, "^":3, v:4, _:32 })[c] ?? c.charCodeAt(0));
-      for (const k of held) if (!now.includes(k)) b.key(k, false);
-      for (const k of now) if (!held.includes(k)) b.key(k, true);
-      b.advance(+match[1], false);
-      held = now;
-    }
-    for (const k of held) b.key(k, false);
-    b.advance(0, true);
     const debug = gl.getExtension("WEBGL_debug_renderer_info");
     return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER),
       viewport: [innerWidth,innerHeight], width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
       hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")),
       timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
-  }, { keys, quality: values.quality });
+  }, values.quality);
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
   const report = { browser: browser.version(), flags, bytes: statSync(file).size, ...info, frames: [] };
-  for (let i = 0; i < frames; ++i) {
-    const state = await page.evaluate(n => { window.__B3D.advance(n, true); return window.__B3D.tell(); }, i ? step : 0);
-    report.frames.push(state);
-    if (!i && values.native) {
-      const args = ["--keys", keys];
-      if (values.load) args.push("--load", values.load);
-      const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8" }));
-      assert.deepEqual({ tick: state.tick, hash: state.hash, game: state.game }, native);
-      report.nativeMatch = true;
+  let cursor = 0, elapsed = 0, held = [];
+  for (const [i, stop] of offsets.entries()) {
+    // Split holds at sample boundaries without turning them into repeated presses.
+    const steps = [];
+    while (elapsed < stop) {
+      const a = actions[cursor], ticks = Math.min(stop - elapsed, a.ticks);
+      steps.push({ ticks, down: a.held.filter(k => !held.includes(k)), up: held.filter(k => !a.held.includes(k)) });
+      held = a.held;
+      elapsed += ticks;
+      a.ticks -= ticks;
+      if (!a.ticks) ++cursor;
     }
+    const state = await page.evaluate(({ steps, release }) => {
+      const b = window.__B3D;
+      for (const { ticks, down, up } of steps) {
+        for (const k of up) b.key(k, false);
+        for (const k of down) b.key(k, true);
+        b.advance(ticks, false);
+      }
+      for (const k of release) b.key(k, false);
+      b.advance(0, true);
+      return b.tell();
+    }, { steps, release: i === offsets.length - 1 ? held : [] });
+    report.frames.push(state);
     for (const view of views) {
       if (!/^[a-z]+$/.test(view)) throw new Error("Invalid view");
       await page.evaluate(name => {
@@ -98,6 +114,15 @@ try {
       await page.screenshot({ path: resolve(dir, view + "-" + String(i).padStart(4,"0") + ".png") });
     }
   }
+  if (values.native) {
+    const script = keys ? [keys] : [];
+    for (let n = tail; n > 0; n -= 100000) script.push(Math.min(n, 100000));
+    const args = ["--keys", script.join(", ") || "1", "--at", offsets.join(",")];
+    if (values.load) args.push("--load", values.load);
+    const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8", maxBuffer: 16 << 20 }));
+    assert.deepEqual(report.frames.map(({ tick, hash, game }) => ({ tick, hash, game })), native);
+    report.nativeMatch = true;
+  }
   if (values.save) {
     const save = await page.evaluate(key => localStorage.getItem(key), slot);
     assert.ok(save, "This script has no checkpoint");
@@ -107,7 +132,7 @@ try {
   assert.equal(await page.evaluate(() => document.querySelector("#gl").getContext("webgl2").getError()), 0);
   assert.deepEqual(errors, []);
   writeFileSync(resolve(dir,"report.json"), JSON.stringify(report, null, 2) + "\n");
-  console.log(JSON.stringify({ ...report, frames: frames > 1 ? [report.frames[0], report.frames.at(-1)] : report.frames }));
+  console.log(JSON.stringify({ ...report, frames: offsets.length > 1 ? [report.frames[0], report.frames.at(-1)] : report.frames }));
 } finally {
   await browser.close();
 }

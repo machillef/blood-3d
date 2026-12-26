@@ -2,12 +2,13 @@
 namespace b3d_app
 
 /// A checkpoint is opt-in, so the same script always starts fresh unless given --load.
-const OPTIONS: str = "Arguments: --scene FILE, --keys SCRIPT, --out PICTURE, --frames NUMBER, --load FILE, --save FILE"
+const OPTIONS: str = "Arguments: --scene FILE, --keys SCRIPT, --at TICK,TICK,..., --out PICTURE, --frames NUMBER, --load FILE, --save FILE"
 pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window } {
     let args = std.os.args()
     if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
         return b3d.say("$title\n\n$OPTIONS\n", 0)
     }
+    let offsets: Vec<u64> = []
     let (load, save) = ("", "")
     let (path, script, out, frames) = (scene.clone(), "", "", 0u64)
     let (has_scene, has_keys, has_out, has_frames) = (false, false, false, false)
@@ -22,6 +23,14 @@ pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.
             a if a == "--save" => {
                 if save != "" || value == "" { return b3d.sorry("bad_argument", "--save needs a single file", "") }
                 save = value
+            }
+            a if a == "--at" => {
+                if offsets.len() > 0 { return b3d.sorry("bad_argument", "--at was given twice", "") }
+                for raw in value.split(",") {
+                    let parsed: Option<u64> = try std.num.parse_u64(raw.trim())
+                    let .Some(n) = parsed else { return b3d.sorry("bad_argument", "--at needs comma-separated tick offsets", "") }
+                    offsets.push(n)
+                }
             }
             a if a == "--keys" => {
                 if has_keys { return b3d.sorry("bad_argument", "--keys was given twice", "") }
@@ -40,6 +49,7 @@ pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.
         }
     }
     if args.len() % 2 == 1 { return b3d.sorry("bad_argument", "${args[args.len() - 1]} needs a value", "") }
+    if offsets.len() > 0 && !has_keys { return b3d.sorry("bad_argument", "--at needs a script of --keys", "") }
     if save != "" && (save == path || save == out) { return b3d.sorry("bad_argument", "--save must be separate from the scene and picture", "") }
     let code = try {
         let s = b3d.Stage.open(path)?
@@ -48,7 +58,7 @@ pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.
             if s.progress.len() > b3d.SAVE_BYTES { fail b3d.Fault { code: "bad_save", says: "checkpoint exceeds ${b3d.SAVE_BYTES} bytes" } }
         }
         if has_keys { provide { Wgpu(0) } {
-            let state = s.replay<G>(script, out)?
+            let state = s.replay<G>(script, out, offsets)?
             if save != "" && s.progress != "" { b3d.write_file(save, s.progress)? }
             b3d.say(b3d.pretty(state), 0)
         } }

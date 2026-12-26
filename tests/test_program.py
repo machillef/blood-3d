@@ -787,7 +787,9 @@ class Live(Program):
         first = run("1 n, 50", "--load", save)
         self.assertEqual((first["game"]["towers"], first["game"]["gold"]), (1, 55))
         self.assertFalse(first["game"]["fighting"])
-        self.assertEqual(first, run("1 n, 50", "--load", save))
+        samples = run("1 n, 200", "--load", save, "--at", "0,1,51")
+        self.assertEqual([s["tick"] for s in samples], [0, 1, 51])
+        self.assertEqual(first, samples[-1])
         self.assertEqual(run("1 n, 50")["game"]["gold"], 170)
 
     def test_a_game_plays_the_same_from_a_script_every_time(self):
