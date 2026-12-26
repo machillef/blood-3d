@@ -14,7 +14,8 @@ import unittest
 from pathlib import Path
 
 from test_program import (ROOT, atlas_pair, board, channel, check_channel, check_rain, inclined_glass,
-                          lacquer, light_chart, pixels, rain_plate, reflector, check_spot, spotlight)
+                          lacquer, light_chart, pixels, rain_plate, reflected_chart, check_reflected_chart,
+                          reflector, check_spot, spotlight)
 
 
 class Renderer(unittest.TestCase):
@@ -194,6 +195,12 @@ class Renderer(unittest.TestCase):
         self.assertAlmostEqual(row[44][0], 198, delta=4)
         self.assertAlmostEqual(row[76][1], 106, delta=4)
         self.assertLess(max(row[44][1], row[76][0]), 5)
+
+    def test_reflected_irradiance_reads_the_metal_texture(self):
+        nodes, camera = reflected_chart(self.dir)
+        self.nodes.extend(nodes)
+        row = self.picture("800x480", "270,342,260,6", camera=camera, sun=dict(intensity=0))[3]
+        check_reflected_chart(self, row, 85)
 
     def test_linear_sampler_does_not_filter_across_light_charts(self):
         self.nodes.extend(atlas_pair(self.dir))

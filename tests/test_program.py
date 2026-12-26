@@ -123,6 +123,28 @@ def light_chart(folder):
     return dict(id="wall", shape=dict(kind="model", file="wall.glb"))
 
 
+def reflected_chart(folder):
+    # The factor defaults to one. The map makes the left third stone,
+    # the middle half metallic, and the right third fully metallic.
+    orm = png(24, 8, lambda x, y: (255, 211, (0, 128, 255)[x // 8]))
+    light = png(8, 8, lambda x, y: (255, 255, 255))
+    board(folder / "wall.glb", [orm, light], atlas=True,
+          pbrMetallicRoughness=dict(metallicRoughnessTexture=dict(index=0)),
+          emissiveFactor=[.55, .55, .55], emissiveTexture=dict(index=1, texCoord=1),
+          extras=dict(blood_irradiance=True))
+    nodes = [dict(id="chart", shape=dict(kind="model", file="wall.glb")),
+             dict(id="mirror", position=[0, -.1, 1.8], shape=dict(kind="box", size=[6, .1, 3.5]),
+                  material=dict(color="#ffffff", roughness=.04, metallic=1, mirror_y=.1))]
+    return nodes, dict(eye=[0, 4, 6], target=[0, 0, 0], ortho=1.92)
+
+
+def check_reflected_chart(case, row, stride):
+    stone, alloy, metal = (row[len(row)//2 + x][0] for x in (-stride, 0, stride))
+    case.assertGreater(stone, 165, (stone, alloy, metal))
+    case.assertTrue(120 < alloy < 152, (stone, alloy, metal))
+    case.assertLess(metal, 9)
+
+
 def atlas_pair(folder):
     """At 32 px/m each horizontal pixel spans eight texels. Only the centre four belong to the red patch."""
     stripes = png(512, 64, lambda x, y: (255, 0, 0) if 2 <= x % 8 < 6 else (0, 255, 0))
@@ -506,6 +528,13 @@ class Pictures(Program):
         self.assertAlmostEqual(row[64][0], 198, delta=4)
         self.assertAlmostEqual(row[96][1], 106, delta=4)
         self.assertLess(max(row[64][1], row[96][0]), 5)
+
+    def test_reflected_irradiance_reads_the_metal_texture(self):
+        nodes, camera = reflected_chart(self.dir)
+        self.start(*(dict(do="add", **n) for n in nodes), dict(do="camera", **camera),
+                   dict(do="light", id="sun", intensity=0),
+                   dict(do="environment", ambient=0, bloom=0, floor=dict(show=False)))
+        check_reflected_chart(self, pixels(self.draw(passes=1))[69], 17)
 
     def test_linear_sampler_does_not_filter_across_light_charts(self):
         self.start(*(dict(do="add", **n) for n in atlas_pair(self.dir)),

@@ -357,8 +357,9 @@ fn enters(node: u32, o: vec3f, inv: vec3f, best: f32) -> f32 {
   return select(1e30, near, near <= far * 1.000001);
 }
 struct Hit { far: f32, row: u32, part: u32, side: vec2f }
-// Colour and opacity of a hit, or its glow.
-fn hit_paint(h: Hit, glow: bool) -> vec4f {
+// 0 selects pigment and opacity, 1 emission, 2 roughness and metal.
+fn hit_paint(h: Hit, channel: u32) -> vec4f {
+  let glow = channel == 1u;
   let offset = parts[h.part * ROWS + 10u];
   let atlas = glow && offset.z >= 2.;
   let row = h.row + select(3u, 5u, atlas);
@@ -366,7 +367,9 @@ fn hit_paint(h: Hit, glow: bool) -> vec4f {
   let b = fetch(row + 1u);
   let uv = a.xy * (1. - h.side.x - h.side.y) + a.zw * h.side.x + bitcast<vec2f>(b.xy) * h.side.y;
   let extra = parts[h.part * ROWS + 6u];
-  let pixel = textureSampleLevel(swatches, smooth_repeat, uv + select(offset.xy, vec2f(0), atlas), u32(select(extra.z, extra.w, glow)), 0.);
+  let layer = select(select(extra.z,extra.w,glow),parts[h.part*ROWS+14u].w,channel == 2u);
+  let pixel = textureSampleLevel(swatches, smooth_repeat, uv + select(offset.xy, vec2f(0), atlas), u32(layer), 0.);
+  if (channel == 2u) { return pixel; }
   if (glow) { return pixel * vec4f(parts[h.part * ROWS + 4u].rgb, 0.); }
   let own = unpack4x8unorm(b.z);
   return parts[h.part * ROWS + 3u] * own * own * pixel;
@@ -427,7 +430,7 @@ fn meet(start: vec3f, dir: vec3f, far: f32, clip: vec4f) -> Hit {
         // A smooth surface of flat triangles must not meet its own back at the edge.
         if (u < 0. || v < 0. || u + v > 1. || t <= 0. || t >= hit.far || (det < 0. && t < g.center.w * .01)) { continue; }
         let next = Hit(t, row, part, vec2f(u, v));
-        if (holes && dropped(hit_paint(next, false).a, part, clip, g.eye.w * .41421356)) { continue; }
+        if (holes && dropped(hit_paint(next, 0u).a, part, clip, g.eye.w * .41421356)) { continue; }
         hit = next;
       }
     }
@@ -470,11 +473,12 @@ fn hit_light(hit: Hit, place: vec3f, r: vec3f) -> vec3f {
   let k = unpack4x8snorm(fetch(hit.row).w).xyz * side.x + unpack4x8snorm(fetch(hit.row + 1u).w).xyz * side.y + unpack4x8snorm(fetch(hit.row + 2u).w).xyz * side.z;
   var face = unit(parts[o + 7u].xyz * k.x + parts[o + 8u].xyz * k.y + parts[o + 9u].xyz * k.z, -r);
   if (dot(face, r) > 0.) { face = -face; }
-  let albedo = hit_paint(hit,false).rgb;
-  let metal = parts[o+5u].x;
-  var glow = hit_paint(hit,true).rgb;
+  let albedo = hit_paint(hit,0u).rgb;
+  let orm = hit_paint(hit,2u);
+  let metal = parts[o+5u].x * orm.b;
+  var glow = hit_paint(hit,1u).rgb;
   if (parts[o+10u].z >= 4.) { glow *= albedo * (1.-metal); }
-  return light(-r,place,face,face,albedo,metal,max(parts[o+4u].w,.3),1.,vec4f(0),parts[o+12u],Coat()) + glow;
+  return light(-r,place,face,face,albedo,metal,max(parts[o+4u].w*orm.g,.3),1.,vec4f(0),parts[o+12u],Coat()) + glow;
 }
 
 // A horizontal boundary has one entry into the medium. A miss

@@ -349,6 +349,9 @@ animated water primitive has a known horizontal rest plane.
 High and Ultra use one surface height per view, the first visible mirror
 below the camera. A second camera reflected across this plane reverses
 winding, discards submerged fragments and supplies the specular image.
+The radiance target is RGBA16F with HDR and sRGB8 with alpha otherwise.
+The latter keeps finer steps near black than a linear 10-bit image at
+the same size. Both carry coverage so the sky can fill missing pixels.
 Parts below the surface are also drawn from the original side at their
 apparent depth. This gives the camera a view *under* the boardwalk even
 where the main colour buffer only shows a plank. For a ray at angle θ from
@@ -415,9 +418,12 @@ divided by π**, set the material extra `"blood_irradiance": true` and use
 the second UV set on the emissive texture. In linear space the renderer
 multiplies that signal by the textured base colour, vertex paint and
 nonmetallic fraction. This keeps the full resolution of the grain and
-changes the reflected colour when a node receives a tint. Ray hits and
-secondary views use the material's scalar metallic factor. Other glTF
-viewers will interpret the image as ordinary emission.
+changes the reflected colour when a node receives a tint. Planar, submerged
+and local captures also read metallic from the blue channel on UV0.
+Native ray hits sample metal and roughness from the same 256² swatch
+array as colour. Colour and emissive maps have priority if the array
+fills up. Unallocated maps sample white, leaving the scalar factors.
+Other glTF viewers will interpret the image as ordinary emission.
 
 Use a `LINEAR` minification filter (9729) for a compact atlas with no
 padding. Map each chart from the centre of the first texel through the

@@ -121,9 +121,9 @@ function makeFbo(kind, w, h) {
     // Half-float alone guarantees RGBA16F. With neither extension the scene
     // keeps headroom by storing scaled light with hardware sRGB companding.
     const rgba = hasFloatColor ? gl.RGBA16F : gl.SRGB8_ALPHA8;
-    const format = kind === 21 || kind === 22 || kind === 25 || kind === 26 || kind === 28 ? rgba :
+    const format = kind === 17 || kind === 21 || kind === 22 || kind === 25 || kind === 26 || kind === 28 ? rgba :
       kind === 20 ? gl.SRGB8_ALPHA8 : kind === 18 || kind === 29 ? gl.R8 : kind === 19 ? gl.RGBA16F :
-      kind === 17 || kind === 16 || kind === 14 ? gl.RGB10_A2 : kind === 13 ? gl.RGBA8 :
+      kind === 16 || kind === 14 ? gl.RGB10_A2 : kind === 13 ? gl.RGBA8 :
       !hasFloatColor ? gl.SRGB8_ALPHA8 : !fullFloat ? gl.RGBA16F :
       kind === 15 ? gl.R32F : kind === 7 || kind === 8 ? gl.RGBA16F : gl.R11F_G11F_B10F;
     tex = attachment(gl.COLOR_ATTACHMENT0, format, kind === 15 ? gl.NEAREST : gl.LINEAR, w, h, kind === 26 ? 5 : 1);

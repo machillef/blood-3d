@@ -46,7 +46,7 @@ pub struct Sent {
     /// One spatial index order per large live mesh, for local shadows.
     clusters: Vec<Vec<Cluster>> = []
     /// For reflections: the key they were made for, the tree of each part and the swatch of each image.
-    woven: str, roots: Vec<u32>, layers: Vec<u32>
+    woven: str, roots: Vec<u32>, layers: Vec<(u32,u32)>
     /// What the shadow cube of each lamp on the card was drawn from, 0 when that is not known.
     lit: Vec<u64>
     seen: Seen
@@ -419,7 +419,7 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
         for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }, if k.normal_map.is_some() { k.relief } else { 0.0 }, if k.shade_map.is_some() { k.shade } else { 0.0 }] { parts.push(x) }
         let first = sent.images[d.model]
         if rays {
-            for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) { sent.layers[first + i].to_f32() } else { 0.0 }) }
+            for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) { sent.layers[first + i].0.to_f32() } else { 0.0 }) }
         } else {
             // A factor of 1 can mean a matte stone atlas or polished
             // bronze. Use the texture range to select the live shader.
@@ -451,7 +451,8 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
         } else { put3(mut parts,math.Vec3.ZERO,0.0) }
         // The liquid and solid dielectric models describe their own interface.
         let coat = if k.prism.is_some() || k.water.is_some() || k.mirror_y.is_some() { 0.0 } else { k.clearcoat }
-        put3(mut parts, math.Vec3.new(coat, k.coat_roughness, if k.coat_normal.is_some() { k.coat_relief } else { 0.0 }), 0.0)
+        let orm = if k.rough_map is .Some(i) && rays { sent.layers[first+i].1.to_f32() } else { 0.0 }
+        put3(mut parts, math.Vec3.new(coat, k.coat_roughness, if k.coat_normal.is_some() { k.coat_relief } else { 0.0 }), orm)
         let place = place_of(lib, d, sent)
         if k.prism is .Some(prism) && !plane && d.joints.is_none() && !k.blend && k.cutoff <= 0.0 && k.translucency == 0.0 {
             if sent.facets[place].is_none() { sent.facets[place] = .Some(p.facets() ?? Facets {}) }
