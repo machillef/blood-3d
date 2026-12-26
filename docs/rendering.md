@@ -248,3 +248,25 @@ floor, without the animated caustics. Quick native renders keep the
 surface material. For background on the optics see [GPU Gems on underwater
 caustics](https://developer.nvidia.com/gpugems/gpugems/part-i-natural-effects/chapter-2-rendering-water-caustics)
 and [WebGL Water](https://madebyevan.com/webgl-water/).
+
+## Lighting atlases
+
+Use `TEXCOORD_1` to unwrap surfaces which share a repeating albedo texture
+on `TEXCOORD_0`. In a glTF material the occlusion and emissive textures can
+each specify `"texCoord": 1`. The red occlusion channel is linear. Emissive
+images use sRGB and store radiance by default. To store **diffuse irradiance
+divided by π**, set the material extra `"blood_irradiance": true` and use
+the second UV set on the emissive texture. In linear space the renderer
+multiplies that signal by the textured base colour, vertex paint and
+nonmetallic fraction. This keeps the full resolution of the grain and
+changes the reflected colour when a node receives a tint. Ray hits and
+secondary views use the material's scalar metallic factor. Other glTF
+viewers will interpret the image as ordinary emission.
+
+Use a `LINEAR` minification filter (9729) for a compact atlas with no
+padding. Map each chart from the centre of the first texel through the
+centre of the last. Avoid sliding its coordinates when animating a
+different texture. A chart may hold a static lamp's energy and the light
+reflected from permanent walls. Keep direct sunlight, actors and movable
+equipment out of the bake. A UV1 chart will not punch holes in the
+shadows as a glowing lamp casing can.

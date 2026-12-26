@@ -13,7 +13,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_program import ROOT, atlas_pair, board, channel, check_channel, inclined_glass, pixels, reflector
+from test_program import ROOT, atlas_pair, board, channel, check_channel, inclined_glass, light_chart, pixels, reflector
 
 
 class Renderer(unittest.TestCase):
@@ -131,6 +131,14 @@ class Renderer(unittest.TestCase):
             self.assertAlmostEqual(at, crossing, delta=9)
         self.assertGreater(sharp[465][1] - rough[465][1], 45)
         self.assertLess(max(sharp[465][0], sharp[465][2]), 55)
+
+    def test_irradiance_lights_the_pigment_on_a_separate_uv(self):
+        self.nodes.append(light_chart(self.dir))
+        row = self.picture("800x480", "340,237,120,6", camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=7.5),
+                           sun=dict(intensity=0))[3]
+        self.assertAlmostEqual(row[44][0], 198, delta=4)
+        self.assertAlmostEqual(row[76][1], 106, delta=4)
+        self.assertLess(max(row[44][1], row[76][0]), 5)
 
     def test_linear_sampler_does_not_filter_across_light_charts(self):
         self.nodes.extend(atlas_pair(self.dir))

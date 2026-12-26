@@ -449,7 +449,11 @@ fn hit_light(hit: Hit, place: vec3f, r: vec3f) -> vec3f {
   let k = unpack4x8snorm(fetch(hit.row).w).xyz * side.x + unpack4x8snorm(fetch(hit.row + 1u).w).xyz * side.y + unpack4x8snorm(fetch(hit.row + 2u).w).xyz * side.z;
   var face = unit(parts[o + 7u].xyz * k.x + parts[o + 8u].xyz * k.y + parts[o + 9u].xyz * k.z, -r);
   if (dot(face, r) > 0.) { face = -face; }
-  return light(-r, place, face, face, hit_paint(hit, false).rgb, parts[o + 5u].x, max(parts[o + 4u].w, .3), 1., vec4f(0), parts[o + 12u]) + hit_paint(hit, true).rgb;
+  let albedo = hit_paint(hit,false).rgb;
+  let metal = parts[o+5u].x;
+  var glow = hit_paint(hit,true).rgb;
+  if (parts[o+10u].z >= 4.) { glow *= albedo * (1.-metal); }
+  return light(-r,place,face,face,albedo,metal,max(parts[o+4u].w,.3),1.,vec4f(0),parts[o+12u]) + glow;
 }
 
 // A horizontal boundary has one entry into the medium. A miss
@@ -611,6 +615,7 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   let edge = 1. - clamp(dot(v, flat), 0., 1.);
   var color = c.rgb;
   var metal = extra.x * grit.b;
+  if (parts[o+10u].z >= 4.) { shining *= color * (1.-metal); }
   let water = parts[o+13u];
   if (water.a > 0. && flat.y > 0.) {
     metal = 0.;

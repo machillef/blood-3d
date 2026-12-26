@@ -111,6 +111,18 @@ def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=Fa
     Path(path).write_bytes(struct.pack("<5I", 0x46546C67, 2, 28 + len(text) + len(blob), len(text), 0x4E4F534A) + text + struct.pack("<2I", len(blob), 0x004E4942) + blob)
 
 
+def light_chart(folder):
+    # UV1 runs in the opposite direction to UV0. The red paint receives
+    # 0.6 linear light and green gets about a quarter of that. Keep both
+    # samples below the Neutral highlight roll-off to test purity.
+    paint = png(16, 16, lambda x, y: (250, 1, 1) if x < 8 else (1, 250, 1))
+    light = png(16, 16, lambda x, y: (255, 255, 255) if x >= 8 else (137, 137, 137))
+    board(folder / "wall.glb", [paint, light], atlas=True, min_filter=9729,
+          pbrMetallicRoughness=dict(baseColorTexture=dict(index=0), metallicFactor=0),
+          emissiveFactor=[.6, .6, .6], emissiveTexture=dict(index=1, texCoord=1), extras=dict(blood_irradiance=True))
+    return dict(id="wall", shape=dict(kind="model", file="wall.glb"))
+
+
 def atlas_pair(folder):
     """At 32 px/m each horizontal pixel spans eight texels. Only the centre four belong to the red patch."""
     stripes = png(512, 64, lambda x, y: (255, 0, 0) if 2 <= x % 8 < 6 else (0, 255, 0))
@@ -403,6 +415,16 @@ class Pictures(Program):
             self.assertEqual(self.draw("given.png").read_bytes(), (self.dir / f"{name}.png").read_bytes(), name)
         self.assertGreater(max(abs(a - b) for a, b in zip(got["metal"][1], plain)), 20, got)
         self.assertTrue(got["glow"][1][1] > plain[1] + 60 and got["glow"][1][0] <= plain[0] + 40, got)
+
+    def test_irradiance_lights_the_pigment_on_a_separate_uv(self):
+        self.start(dict(do="add", **light_chart(self.dir)),
+                   dict(do="camera", eye=[0, 1, 7], target=[0, 1, 0], ortho=1.5),
+                   dict(do="light", id="sun", intensity=0),
+                   dict(do="environment", ambient=0, bloom=0, floor=dict(show=False)))
+        row = pixels(self.draw(passes=1))[48]
+        self.assertAlmostEqual(row[64][0], 198, delta=4)
+        self.assertAlmostEqual(row[96][1], 106, delta=4)
+        self.assertLess(max(row[64][1], row[96][0]), 5)
 
     def test_linear_sampler_does_not_filter_across_light_charts(self):
         self.start(*(dict(do="add", **n) for n in atlas_pair(self.dir)),
