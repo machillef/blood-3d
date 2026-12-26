@@ -209,6 +209,16 @@ class Pictures(Program):
             self.assertIn(width(sharp), range(4, 7))
             self.assertGreater(width(soft), width(sharp) + 6)
 
+    def test_sky_rays_share_the_lens_sample(self):
+        self.start({"do": "camera", "eye": [0, 1, 0], "target": [0, 1, -1], "fov": 51},
+                   {"do": "environment", "zenith": "#ffffff", "horizon": "#000000",
+                    "ground": "#000000", "floor": {"show": False}, "bloom": 0},
+                   {"do": "light", "id": "sun", "intensity": 0})
+        # A wide aperture focused at one metre spreads the sky below the horizon.
+        self.assertLess(max(pixels(self.draw(passes=24))[52][80]), 4)
+        cli("camera", self.scene, "--aperture", "0.96")
+        self.assertGreater(min(pixels(self.draw(passes=24))[52][80]), 30)
+
     def test_emission_under_glass_shifts_toward_the_eye_on_both_axes(self):
         dot = png(64, 64, lambda x, y: (255, 0, 0) if (x - 31.5)**2 + (y - 31.5)**2 < 25 else (0, 0, 0))
         board(self.dir / "b.glb", [dot], emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0},

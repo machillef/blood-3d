@@ -19,20 +19,26 @@ precision highp float;
 precision highp sampler2D;
 #include_circle
 uniform sampler2D u_scene;
-in vec2 v_uv;
+uniform int u_footprint;
 out vec4 out_col;
 
 void main() {
-    vec2 pixel = 1.0/vec2(textureSize(u_scene,0));
+    ivec2 source = textureSize(u_scene,0);
+    float front = 0.0, back = 0.0;
     vec4 sum = vec4(0.0);
-    float reach = 0.0;
     for (int i = 0; i < 4; ++i) {
-        vec2 p = v_uv + (vec2(i&1,i>>1) - 0.5)*pixel;
-        float r = disc(p);
-        if (abs(r) > abs(reach)) reach = r;
-        float w = 1.0/(1.0+abs(r));
-        sum += vec4(textureLod(u_scene,p,0.0).rgb,1.0)*w;
+        // Cover the full 2, 3 or 4 texel footprint, including supersampling.
+        ivec2 delta = ivec2(i&1,i>>1) * (u_footprint-1);
+        ivec2 p = min(ivec2(gl_FragCoord.xy)*u_footprint + delta, source-1);
+        float r = disc((vec2(p)+0.5)/vec2(source));
+        front = min(front,r);
+        back = max(back,r);
+        // The composite has the original sharp colour. Exclude it here so
+        // bright in-focus edges cannot spread into the blurred background.
+        float w = 0.001 + smoothstep(0.25,1.1,abs(r));
+        sum += vec4(texelFetch(u_scene,p,0).rgb,1.0)*w;
     }
+    float reach = front < -0.5 ? front : back;
     out_col = vec4(sum.rgb/sum.a,0.5 + 0.5*reach/u_circle.z);
 }
 "#
@@ -42,28 +48,34 @@ precision highp float;
 precision highp sampler2D;
 uniform sampler2D u_base;
 uniform vec4 u_circle;
-in vec2 v_uv;
 out vec4 out_col;
 
 void main() {
     float radius = u_circle.z;
-    vec2 pixel = 1.0 / vec2(textureSize(u_base,0));
-    vec4 centre = textureLod(u_base,v_uv,0.0);
+    ivec2 size = textureSize(u_base,0);
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    vec4 centre = texelFetch(u_base,p,0);
     float reach = (centre.a*2.0-1.0)*radius;
     vec4 far_light = vec4(centre.rgb,1.0);
-    vec4 near_light = vec4(0.0);
+    vec4 near_light = reach < 0.0 ? far_light/max(1.0,reach*reach) : vec4(0.0);
+    // Pairs around the centre keep even the smallest discs centred. Never
+    // interpolate a negative and positive radius into a spurious sharp tap.
     vec2 dir = vec2(1.0,0.0);
-    for (int i = 0; i < int(u_circle.w); ++i) {
-        float d = radius * sqrt((float(i)+0.55) / u_circle.w);
-        vec4 s = textureLod(u_base,v_uv + dir*d*pixel,0.0);
-        dir = mat2(-0.737369,0.675490,-0.675490,-0.737369) * dir;
-        float r = (s.a*2.0-1.0)*radius;
-        // A foreground disc can spread over a sharp edge. A background
-        // disc can contribute only where both circles reach each other.
-        float a = clamp(min(reach,r)-d+0.75,0.0,1.0);
-        float b = clamp(-r-d+0.75,0.0,1.0);
-        far_light += vec4(s.rgb,1.0)*a;
-        near_light += vec4(s.rgb,1.0)*(b/max(1.0,r*r));
+    int pairs = int(u_circle.w)/2;
+    for (int i = 1; i <= pairs; ++i) {
+        float d = radius * sqrt(float(i)/float(pairs));
+        ivec2 delta = ivec2(round(dir*d));
+        dir = mat2(0.362375,0.932032,-0.932032,0.362375) * dir;
+        for (int side = -1; side <= 1; side += 2) {
+            vec4 s = texelFetch(u_base,clamp(p+side*delta,ivec2(0),size-1),0);
+            float r = (s.a*2.0-1.0)*radius;
+            // A foreground disc may cover a sharp edge. Background discs
+            // contribute only where they reach each other.
+            float a = clamp(min(reach,r)-d+0.75,0.0,1.0);
+            float b = clamp(-r-d+0.75,0.0,1.0);
+            far_light += vec4(s.rgb,1.0)*a;
+            near_light += vec4(s.rgb,1.0)*(b/max(1.0,r*r));
+        }
     }
     float coverage = min(1.0,near_light.a * radius * radius / u_circle.w);
     vec3 front = near_light.rgb / max(near_light.a,0.0001);
