@@ -485,12 +485,15 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     }
     let parent = text_of(v, "parent", where)?
     if body.is_some() && parent != "" { fail wrong(where, "a body moves freely, so it cannot have a parent") }
+    let motion = [read_motion(m, where)? for m in list_of(v, "motion", where)?]
     let reflection_box: Option<ReflectionBox> = .None
     let box = at(v, "reflection_box")
     if !box.is_null() {
         let label = "$where reflection_box"
         known(box, label, "center size strength")?
-        if parent != "" || body.is_some() { fail wrong(label, "put the box on a stationary root") }
+        if parent != "" || body.is_some() || motion.len() != 0 || fracture.is_some() {
+            fail wrong(label, "put the box on a stationary root without motion, a body or fracture")
+        }
         let center = triple(box, "center", label, math.Vec3.ZERO)?
         let size = triple(box, "size", label, math.Vec3.ZERO)?
         if !center.is_finite() || !size.is_finite() || size.x.min(size.y).min(size.z) < 0.01 {
@@ -521,7 +524,7 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
         position: triple(v, "position", where, math.Vec3.ZERO)?, rotation: triple(v, "rotation", where, math.Vec3.ZERO)?, scale: triple(v, "scale", where, math.Vec3.ONE)?
         clip_time: if at(v, "clip_time").is_null() { .None } else { .Some(number(v, "clip_time", where, 0.0)?) }
         shape, fracture, reflection_box, bone_offsets, paint: read_paint(at(v, "material"), where)?
-        motion: [read_motion(m, where)? for m in list_of(v, "motion", where)?]
+        motion
         body, hidden: bool_of(v, "hidden", where, false)?, allow
     }
 }
