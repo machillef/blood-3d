@@ -209,11 +209,15 @@ and the cheaper point source fog approximation omit them.
 A driver limit on texture dimensions can reduce the width. The atlas keeps
 space for declared lights when a bulb dims or a spell ends. Emissive casings
 allow a lamp to shine through. Put baked illumination on UV1 to keep the
-underlying wall opaque. Colour draws and skinned meshes retain the original
-index order. For a large rigid mesh, the browser uploads a second index
-order grouped by triangle location so each light only visits nearby pieces.
-This costs 12 extra bytes per triangle for meshes with at least 2,048
-triangles. Each group uses bounds over the complete triangles. See
+underlying wall opaque. Colour draws keep the original index order. For local
+shadows the browser groups triangles by location and uploads that
+second index order at 12 extra bytes per triangle. This starts at
+2,048 triangles for rigid parts and 3,072 for skins. It keeps a small
+character together but lets each light visit only the nearby branches of
+a large forest. Each group bounds the complete triangles. A skinned
+group records just the joints that move those vertices. Each frame the
+union of those transformed boxes encloses the weighted blend, including
+any unweighted anchors that follow the mesh itself. See
 [GPU Gems on omnidirectional shadow mapping](https://developer.nvidia.com/gpugems/gpugems/part-ii-lighting-and-shadows/chapter-12-omnidirectional-shadow-mapping)
 for the six-view technique.
 

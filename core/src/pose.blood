@@ -246,31 +246,50 @@ priv fn vertex_box(d: Draw, p: Part, joints: [math.Transform], first: u64, end: 
     b
 }
 
-/// Adjacent vertices often belong to the same limb or branch. Record
-/// which joint transforms can affect each run of up to 256 vertices.
-priv struct SkinRun { box: math.Aabb, end: u64, joints: Vec<u64> = [], rigid: bool = false }
+/// A run of adjacent vertices or depth indices, the bounds at rest and
+/// just the joints which can move them. Some meshes mix weighted vertices
+/// with anchors that follow the local transform.
+priv struct SkinRun {
+    first: u32, count: u32, bounds: math.Aabb, joints: Vec<u64> = [], rigid: bool = false
+}
 priv struct PartBounds { box: math.Aabb, runs: Vec<SkinRun> = [] }
+
+priv fn span(p: Part, first: u32, count: u32, indices: [u32]) -> SkinRun {
+    let run = SkinRun { first, count, bounds: nothing() }
+    let used = [false; 256]
+    for k in 0..count.to_u64() {
+        let i = if indices.len() > 0 { indices[k].to_u64() } else { first.to_u64()+k }
+        let v = p.point(i)
+        run.bounds = join(run.bounds,math.Aabb.new(v,v))
+        if !p.skinned { continue }
+        let (j,w) = (p.verts[i*STRIDE+9],p.verts[i*STRIDE+10])
+        if w == 0 { run.rigid = true; continue }
+        for h in 0u32..4 {
+            if (w >> (h*8)) & 255 == 0 { continue }
+            let joint = ((j >> (h*8)) & 255).to_u64()
+            if !used[joint] { run.joints.push(joint); used[joint] = true }
+        }
+    }
+    run
+}
+
+priv fn moving_bounds(run: SkinRun, d: Draw, joints: [math.Transform]) -> math.Aabb {
+    let .Some(base) = d.joints else { return carried(run.bounds,d.world,false) }
+    // A skinned point is a convex combination of its positions under
+    // the influencing joints, including any blended translations.
+    let rough = if run.rigid { carried(run.bounds,d.world,false) } else { nothing() }
+    for k in run.joints { rough = join(rough,carried(run.bounds,joints[base+k],true)) }
+    rough
+}
 
 priv fn part_bounds(p: Part) -> PartBounds {
     if !p.skinned { return PartBounds { box: own_box(p) } }
     let out = PartBounds { box: nothing() }
     let first: u64 = 0
     while first < p.count() {
-        let run = SkinRun { box: nothing(), end: std.num.min(first+256,p.count()) }
-        let used: [bool; 256] = [false; 256]
-        for i in first..run.end {
-            let v = p.point(i)
-            run.box = join(run.box,math.Aabb.new(v,v))
-            let (j,w) = (p.verts[i*STRIDE+9],p.verts[i*STRIDE+10])
-            if w == 0 { run.rigid = true; continue }
-            for h in 0u32..4 {
-                if (w >> (h*8)) & 255 == 0 { continue }
-                let k = ((j >> (h*8)) & 255).to_u64()
-                if !used[k] { run.joints.push(k); used[k] = true }
-            }
-        }
-        out.box = join(out.box,run.box)
-        first = run.end
+        let run = span(p,first.to_u32(),std.num.min(p.count()-first,256).to_u32(),[])
+        out.box = join(out.box,run.bounds)
+        first += run.count.to_u64()
         out.runs.push(run)
     }
     out
@@ -307,20 +326,15 @@ fn Seen.measure(mut e: Seen, posed: Posed, lib: Library) -> (math.Aabb,Vec<math.
         let d = posed.draws[n]
         let own = e.own[d.model][d.mesh][d.part]
         if !some(own.box) { continue }
-        if d.joints is .Some(base) {
+        if d.joints.is_some() {
             let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
-            let first: u64 = 0
             for run in own.runs {
-                // A skinned point is a convex combination of its positions
-                // under the influencing joints. Zero weights follow the mesh.
-                let rough = if run.rigid { carried(run.box,d.world,false) } else { nothing() }
-                for k in run.joints { rough = join(rough,carried(run.box,posed.joints[base+k],true)) }
+                let rough = moving_bounds(run,d,posed.joints)
                 if join(whole,rough) != whole {
-                    rough = vertex_box(d,p,posed.joints,first,run.end)
+                    rough = vertex_box(d,p,posed.joints,run.first.to_u64(),(run.first+run.count).to_u64())
                     whole = join(whole,rough)
                 }
                 bounds[n] = join(bounds[n],rough)
-                first = run.end
             }
             continue
         }

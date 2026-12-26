@@ -58,20 +58,22 @@ pub fn Packed.light_tiles(p: Packed, cols: u64, rows: u64) -> Vec<f32> {
     bits
 }
 
-/// A contiguous run of triangle indices and a bound in mesh space on
-/// upload, world space at draw time. Only large rigid meshes are split.
+/// A contiguous run of depth indices with its world-space bound.
 @derive(Copy)
 pub struct Cluster { pub bounds: math.Aabb, pub first: u32, pub count: u32, pub part: u64 = 0 }
 
 /// Bin triangle centres along the longest span. Use all three corners
 /// to bound a cell so even a triangle spanning several cells stays visible.
 /// This only changes the additional depth indices, never the main order.
-priv fn groups(p: Part, mut index: Vec<u32>) -> Vec<Cluster> {
-    let out: Vec<Cluster> = []
-    if p.index.len() < 6144 || p.skinned { return out }
+priv fn groups(p: Part, mut index: Vec<u32>) -> Vec<SkinRun> {
+    let out: Vec<SkinRun> = []
+    // Large canopies often span several light volumes. Keep small actors
+    // together, since intersecting a light rarely clips much of one.
+    let minimum = if p.skinned { 3072 } else { 2048 }
+    if p.index.len() < 3*minimum { return out }
     let whole = own_box(p)
     let side = size(whole)
-    let bins = 10u64
+    let bins = if p.skinned { 6u64 } else { 10u64 }
     let scale = bins.to_f32() / (3.0 * side.x.max(side.y).max(side.z).max(1.0e-6))
     let cells: Vec<Vec<u32>> = [[] for _ in 0u64..bins*bins*bins]
     for i in 0..p.index.len()/3 {
@@ -83,26 +85,22 @@ priv fn groups(p: Part, mut index: Vec<u32>) -> Vec<Cluster> {
     }
     for cell in cells {
         if cell.len() == 0 { continue }
-        let bounds = nothing()
-        for id in cell {
-            let pt = p.point(id.to_u64())
-            bounds = math.Aabb.new(bounds.min.min(pt),bounds.max.max(pt))
-        }
-        out.push(Cluster { first: index.len().to_u32(), count: cell.len().to_u32(), bounds })
+        out.push(span(p,index.len().to_u32(),cell.len().to_u32(),cell))
         std.Vec.append_copy(mut index,cell)
     }
     out
 }
 
-/// Rigid blocks follow their instances. A skin can deform outside those
-/// bounds, so use the whole conservative bound of the posed mesh.
+/// Reuse the same joint bounds as the camera, for each spatial cell.
 pub fn Sent.casters(s: Sent, lib: Library, pose: Posed, p: Packed) -> Vec<Cluster> {
     let out: Vec<Cluster> = []
     for n in 0..pose.draws.len() {
         let d = pose.draws[n]
         let index = place_of(lib,d,s)
-        if d.joints.is_none() && index < s.clusters.len() && s.clusters[index].len() > 0 {
-            for c in s.clusters[index] { out.push(Cluster { part: n, bounds: carried(c.bounds,d.world,false), ..c }) }
+        if index < s.clusters.len() && s.clusters[index].len() > 0 {
+            for c in s.clusters[index] {
+                out.push(Cluster { part: n, first: c.first, count: c.count, bounds: moving_bounds(c,d,pose.joints) })
+            }
         } else {
             out.push(Cluster { part: n, bounds: p.bounds[n], first: p.draws[DRAW_WORDS*n], count: p.draws[DRAW_WORDS*n+1] })
         }

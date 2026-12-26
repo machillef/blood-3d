@@ -323,6 +323,40 @@ test "local shadow clusters cover every triangle once and preserve the colour in
     assert groups(p,mut index).len() == 0
 }
 
+test "moving shadow blocks include blended vertices and unweighted anchors" {
+    let p = Part { material: 0, verts: [], index: [], skinned: true }
+    for k in 0u64..3072 {
+        let a = math.Vec3.new((k%12).to_f32(),0.0,(k/12%18).to_f32())
+        facet(mut p,a,a.add(math.Vec3.X),a.add(math.Vec3.Z),WHITE)
+        let i = 3*k
+        p.verts[i*STRIDE+10] = 0
+        p.verts[(i+1)*STRIDE+9] = 0x0100
+        p.verts[(i+1)*STRIDE+10] = 0x8007
+        p.verts[(i+2)*STRIDE+9] = 1
+        p.verts[(i+2)*STRIDE+10] = 255
+    }
+    let lib = Library.new()
+    lib.models.push(Model { meshes: [Mesh { name: "banner", parts: [p.clone()] }] })
+    let d = Draw { node: 0, model: 0, mesh: 0, part: 0, joints: .Some(1), world: math.Transform.IDENTITY }
+    let pose = Posed { draws: [d], joints: [d.world,math.Transform.from_translation(math.Vec3.Z),math.Transform.from_translation(math.Vec3.Y)], shown: [], worlds: [], hash: "" }
+    let sent = Sent.new()
+    sent.starts = [0]
+    let index = p.index.clone()
+    sent.clusters = [groups(p,mut index)]
+    let frame = Packed { bounds: boxes(pose,lib), w: 1, h: 1, lamps: 1, bloom: false, parts: [], joints: [], draws: [0,p.index.len().to_u32()], globals: [] }
+    for offset in [-4.0f32,7.0f32] {
+        pose.joints[2] = math.Transform.from_translation(math.Vec3.Y.scale(offset))
+        let blocks = sent.casters(lib,pose,frame)
+        assert blocks.len() > 1
+        for c in blocks {
+            for j in c.first..c.first+c.count {
+                let at = spot(d,p,pose.joints,index[j.to_u64()].to_u64())
+                assert holds(c.bounds,math.Aabb.new(at,at))
+            }
+        }
+    }
+}
+
 test "local shadow culling keeps the guard texels of all adjoining faces" {
     let eye = math.Vec3.new(2.0,3.0,4.0)
     let a = eye.add(math.Vec3.new(-2.0,1.99,2.0))
