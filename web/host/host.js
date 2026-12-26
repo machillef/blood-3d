@@ -398,11 +398,11 @@ const calls = {
     if (wanted && !bank?.manifest.music?.[wanted]) console.error(`there is no music "${wanted}"`);
     startMusic();
   },
-  audio_play(ip, in_, gain, pan) {
+  audio_play(ip, in_, gain, pan, rate) {
     const id = str(ip, in_);
     if (!bank?.manifest.sounds?.[id]) { console.error(`there is no sound "${id}"`); return; }
     const sound = takes.get(id);
-    // Many at the same moment are one louder sound, not a crowd.
+    // Cap rapid repeats when several ticks are submitted in one frame.
     // Right after the first press the context still wakes up, and plays what it was given then.
     if (audioMuted || !sound || !actx || actx.currentTime - sound.at < 0.04) return;
     sound.at = actx.currentTime;
@@ -410,7 +410,7 @@ const calls = {
     if (take === sound.last) take = (take + 1) % sound.buffers.length;
     sound.last = take;
     heard[id] = (heard[id] ?? 0) + 1;
-    const source = new AudioBufferSourceNode(actx, { buffer: sound.buffers[take] });
+    const source = new AudioBufferSourceNode(actx, { buffer: sound.buffers[take], playbackRate: rate });
     source.connect(new GainNode(actx, { gain })).connect(new StereoPannerNode(actx, { pan: Math.max(-1, Math.min(1, pan)) })).connect(master);
     source.start();
   },

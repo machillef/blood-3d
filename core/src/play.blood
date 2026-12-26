@@ -52,7 +52,11 @@ pub fn Input.ground(i: Input, cam: Camera, y: f32) -> Option<math.Vec3> {
 }
 
 /// A recorded sound of the game, by its name in `sounds/manifest.json` beside the scene.
-pub struct Sample { pub id: str, pub gain: f32 = 1.0, pub pan: f32 = 0.0 }
+pub struct Sample {
+    pub id: str, pub gain: f32 = 1.0, pub pan: f32 = 0.0
+    /// Playback speed, including pitch. One is the recorded sound.
+    pub rate: f32 = 1.0
+}
 
 /// World-space projected bar (e.g. HP or progress meter).
 @derive(Copy) pub struct HudBar { pub world: math.Vec3, pub pct: f32, pub color: u32 = 0x58e28c }
@@ -130,7 +134,19 @@ pub fn Stage.noise(mut s: Stage, cutoff: f32, dur: f32, gain: f32, pan: f32) {
 }
 /// Plays a sound that `blood-audio export` put in the folder `sounds` beside the scene.
 pub fn Stage.sound(mut s: Stage, id: str, gain: f32, pan: f32) {
-    if s.samples.len() < 16 { s.samples.push(Sample { id: id.clone(), gain, pan }) }
+    s.sample(Sample { id: id.clone(), gain, pan })
+}
+/// Keep the strongest of simultaneous instances of one sound. A single hit
+/// on a group should leave room for other sounds in the same tick.
+pub fn Stage.sample(mut s: Stage, p: Sample) {
+    if !(p.rate > 0.0 && p.gain > 0.0) { return }
+    for j in 0..s.samples.len() {
+        if s.samples[j].id == p.id {
+            if s.samples[j].gain < p.gain { s.samples[j] = p.clone() }
+            return
+        }
+    }
+    if s.samples.len() < 16 { s.samples.push(p.clone()) }
 }
 /// The place of a node in the scene, for a game that needs it to be there.
 pub fn Stage.node(s: Stage, id: str) -> u64 fails { Fault } { node_at(s.scene, id)? }
