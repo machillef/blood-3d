@@ -159,7 +159,10 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     s.scene.lamps[rig.spell_light].position = g.glare_at
     s.scene.lamps[rig.spell_light].color = g.glare_color
     s.scene.lamps[rig.spell_light].intensity = g.glare * 18.0
-    for i in rig.flares { s.scene.lamps[i].intensity = 0.0 }
+    for i in rig.flares {
+        s.scene.lamps[i].intensity = 0.0
+        s.scene.lamps[i].range = 3.2
+    }
 
     for p in 0..g.sites.len() {
         let (w, at) = (g.towers[p], g.sites[p])
@@ -222,6 +225,23 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     if g.aiming { s.marks[0] = b3d.GroundRing { center: g.aim, radius: 2.7, color: 0xff7a2a } }
 
     let slot = g.sites.len()
+    for m in g.meteors {
+        let turn = math.Vec3.new(m.t*219.0, m.t*314.0, 0.0)
+        let head = star_at(m)
+        let _ = g.put(mut s,CINDER,head,turn,math.Vec3.splat(1.49))
+        // The molten shell emits from all sides. Reserve a broad fill
+        // until impact so the spinning crust cannot eclipse its own light
+        // or displace a simultaneous flash from another attack.
+        if head.y < 7.0 && slot < rig.flares.len() {
+            let k = rig.flares[slot]
+            s.scene.lamps[k].position = head.add(up(0.37))
+            s.scene.lamps[k].color = 0xff751e
+            s.scene.lamps[k].range = 7.0
+            s.scene.lamps[k].intensity = 27.0 * (7.0-head.y).min(1.0)
+            slot += 1
+        }
+        s.marks[1] = b3d.GroundRing { center: m.at, radius: 2.7, color: 0xff5a20 }
+    }
     let pulse: f32 = 0.0
     s.hud.bars.clear()
     for e in g.enemies {
@@ -331,17 +351,6 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             s.scene.lamps[k].intensity = power * (q.t*5.0).min(1.0)
             slot += 1
         }
-    }
-    for m in g.meteors {
-        let turn = math.Vec3.new(m.t*219.0, m.t*314.0, 0.0)
-        let head = star_at(m)
-        let _ = g.put(mut s,CINDER,head,turn,math.Vec3.splat(1.49))
-        if head.y < 6.4 {
-            s.scene.lamps[rig.spell_light].position = head.add(up(0.52))
-            s.scene.lamps[rig.spell_light].color = 0xff751e
-            s.scene.lamps[rig.spell_light].intensity = 34.0
-        }
-        s.marks[1] = b3d.GroundRing { center: m.at, radius: 2.7, color: 0xff5a20 }
     }
     for b in g.beams {
         let d = b.to.sub(b.from)
