@@ -58,17 +58,20 @@ struct Pop { at: math.Vec3, text: str, color: u32, life: f32, gold: i32 = 0 }
 /// A last pose that no longer participates in targeting, movement or rewards.
 @derive(Copy) struct Fall { body: Enemy, age: f32 = 0.0, duration: f32 }
 
+/// Stage indices survive a new game and changes of court. Keep them
+/// together so a reset cannot quietly retarget a light or effect to index 0.
+@derive(Copy) struct Fixtures {
+    portal: u64, portal_light: u64, spell_light: u64, sanctum_light: u64
+    dawn: u64, rim: u64
+    /// One light per site and six shared by the boss and shots.
+    flares: [u64; 14] = [0; 14]
+}
+
 pub struct Courtyard {
     /// The copies made of each look, and how many of them this tick has used.
     copies: Vec<Vec<u64>> = []
     used: Vec<u64> = []
-    spell_light: u64 = 0
-    portal: u64 = 0
-    portal_light: u64 = 0
-    sanctum_light: u64 = 0
-    dawn: u64 = 0, rim: u64 = 0
-    /// One light per site and six shared by the boss and shots, indexed by id on every new game.
-    flares: [u64; 14] = [0; 14]
+    fixtures: Fixtures
     fields: Vec<Field> = []
     /// The build positions of the active court.
     sites: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
@@ -132,19 +135,20 @@ pub struct Courtyard {
 
 pub impl b3d.Game for Courtyard {
     fn start(mut s: b3d.Stage) -> Courtyard fails { b3d.Fault } {
-        let g = Courtyard {
-            book: Journal.read(s.progress), spell_light: s.lamp("spell-light")?, sanctum_light: s.lamp("sanctum-light")?
+        let fixtures = Fixtures {
+            spell_light: s.lamp("spell-light")?, sanctum_light: s.lamp("sanctum-light")?
             portal: s.node("portal")?, portal_light: s.lamp("portal-light")?
             dawn: s.lamp("dawn")?, rim: s.lamp("rim")?
         }
-        for k in 0..g.flares.len() {
+        for k in 0..fixtures.flares.len() {
             let id = "flare-$k"
-            g.flares[k] = s.scene.lamp(id) ?? s.scene.lamps.len()
-            if g.flares[k] == s.scene.lamps.len() {
+            fixtures.flares[k] = s.scene.lamp(id) ?? s.scene.lamps.len()
+            if fixtures.flares[k] == s.scene.lamps.len() {
                 s.scene.lamps.push(b3d.Lamp { id, shadows: false, intensity: 0.0, range: 3.2, size: 1.34 })
             }
         }
         b3d.sound(s.scene)?
+        let g = Courtyard { book: Journal.read(s.progress), fixtures }
         for name in LOOKS { g.copies.push([s.node(name)?]); g.used.push(0) }
         g.fields.push(Field.read(s, "arena", ["road"], "")?)
         g.fields.push(Field.read(s, "harbor", ["harbor-road0"], "harbor-")?)

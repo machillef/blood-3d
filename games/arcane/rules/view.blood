@@ -106,12 +106,13 @@ priv fn Courtyard.shine(mut g: Courtyard, mut s: b3d.Stage, look: u64, at: math.
 fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     for k in 0..g.used.len() { g.used[k] = 0 }
     let t = g.clock
-    s.scene.lamps[g.sanctum_light].color = if g.hurt > 0.0 { 0xff4a5a } else { 0x549aff }
-    s.scene.lamps[g.sanctum_light].intensity = 12.5 + std.f32.sin(t * 2.4) * 1.85 + g.hurt * 22.0
+    let rig = g.fixtures
+    s.scene.lamps[rig.sanctum_light].color = if g.hurt > 0.0 { 0xff4a5a } else { 0x549aff }
+    s.scene.lamps[rig.sanctum_light].intensity = 12.5 + std.f32.sin(t * 2.4) * 1.85 + g.hurt * 22.0
     // Rake the engraved dial at sunrise, fading into the time of day of the chosen court.
     let title = if g.phase == .Title { 1.0 } else { g.arrival*g.arrival*(3.0-2.0*g.arrival) }
-    s.scene.lamps[g.dawn].intensity = 10.8 * title
-    s.scene.lamps[g.rim].intensity = 25.36 * title
+    s.scene.lamps[rig.dawn].intensity = 10.8 * title
+    s.scene.lamps[rig.rim].intensity = 25.36 * title
     if title > 0.0 {
         // Follow every other corner of the upper girdle through the dawn
         // light. The glass and its satellites turn and bob once in 4 s.
@@ -134,10 +135,10 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             s.fx.glint(at, 0xffd881, 0.059 + 0.032*z, title*power*power*4.6)
         }
     }
-    s.scene.lamps[g.spell_light].position = g.glare_at
-    s.scene.lamps[g.spell_light].color = g.glare_color
-    s.scene.lamps[g.spell_light].intensity = g.glare * 18.0
-    for i in g.flares { s.scene.lamps[i].intensity = 0.0 }
+    s.scene.lamps[rig.spell_light].position = g.glare_at
+    s.scene.lamps[rig.spell_light].color = g.glare_color
+    s.scene.lamps[rig.spell_light].intensity = g.glare * 18.0
+    for i in rig.flares { s.scene.lamps[i].intensity = 0.0 }
 
     for p in 0..g.sites.len() {
         let (w, at) = (g.towers[p], g.sites[p])
@@ -151,7 +152,7 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             let turn = if w.kind == PYRO { w.yaw } else { std.f32.sin(w.yaw/DEGREES)*24.0 }
             let n = g.put(mut s, model, at.add(up(0.099)), math.Vec3.new(0.0, turn, 0.0), math.Vec3.new(width, height, width))
             s.scene.nodes[n].paint = b3d.Paint { strength: 0.89 + w.charge * w.charge * 1.17 + kick*1.49 }
-            let k = g.flares[p]
+            let k = rig.flares[p]
             s.scene.lamps[k].position = at.add(w.tip().scale(height))
             s.scene.lamps[k].color = color
             s.scene.lamps[k].intensity = 1.9 + w.charge*w.charge*3.0 + 6.6*kick + w.pop*4.8
@@ -216,10 +217,10 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             look.rim = .Some(if hit > 0.12 { 0xffc477 } else { 0x48baff })
             look.rim_strength = (if boss(e.breed) { 0.49 } else { 1.0 }) * (0.79*cold + 1.21*hit)
         }
-        if boss(e.breed) && slot < g.flares.len() {
+        if boss(e.breed) && slot < rig.flares.len() {
             // Let the lanterns and embers illuminate the face as it turns.
             let (x,z) = std.f32.sin_cos(e.yaw / DEGREES)
-            let k = g.flares[slot]
+            let k = rig.flares[slot]
             slot += 1
             s.scene.lamps[k].position = e.centre().add(math.Vec3.new(x*1.22,1.29,0.74+z*1.22))
             s.scene.lamps[k].color = if e.ward > 0.0 { 0x39fcd8 } else if e.breed == WYRM { 0xff9848 } else { 0xffb879 }
@@ -238,10 +239,10 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
     // across the road. The iris and flecks follow the tilt of the arch.
     let windup = if g.fighting && g.left != "" && g.left.byte(0) != '.' { (1.0-g.gap*5.0).max(0.0) } else { 0.0 }
     let power = windup.max(pulse)
-    s.scene.nodes[g.portal].paint.strength = 0.93 + 0.073*std.f32.sin(t*3.61) + power*power*0.81
-    s.scene.lamps[g.portal_light].intensity = 10.9 + power*power*16.0
+    s.scene.nodes[rig.portal].paint.strength = 0.93 + 0.073*std.f32.sin(t*3.61) + power*power*0.81
+    s.scene.lamps[rig.portal_light].intensity = 10.9 + power*power*16.0
     if power > 0.0 {
-        let hole = s.scene.nodes[g.portal].position.add(up(1.55))
+        let hole = s.scene.nodes[rig.portal].position.add(up(1.55))
         for k in 0..8 {
             let theta = k.to_f32()*2.4 + t*4.33
             let (x,y) = std.f32.sin_cos(theta)
@@ -280,8 +281,8 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         let look = if q.kind == PYRO { CINDER } else if q.kind == FROST { ICICLE } else { NEEDLE }
         let size = if q.kind == PYRO { math.Vec3.splat(0.473) } else { math.Vec3.new(0.418,0.418,0.58) }
         let _ = g.put(mut s, look, q.at, turn, size)
-        if slot < g.flares.len() {
-            let k = g.flares[slot]
+        if slot < rig.flares.len() {
+            let k = rig.flares[slot]
             s.scene.lamps[k].position = q.at
             s.scene.lamps[k].color = COLORS[q.kind.to_u64()]
             let power: f32 = if q.kind == PYRO { 7.3 } else { 2.3 }
