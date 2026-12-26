@@ -231,15 +231,49 @@ pub fn heading(d: Draw, p: Part, joints: [math.Transform], i: u64) -> math.Vec4 
 pub fn boxes(posed: Posed, lib: Library) -> Vec<math.Aabb> { [box_of(d, posed, lib) for d in posed.draws] }
 priv fn box_of(d: Draw, posed: Posed, lib: Library) -> math.Aabb {
     let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
+    vertex_box(d,p,posed.joints,0,p.count())
+}
+priv fn vertex_box(d: Draw, p: Part, joints: [math.Transform], first: u64, end: u64) -> math.Aabb {
     let b = nothing()
-    for i in 0..p.count() { let at = spot(d, p, posed.joints, i); b = math.Aabb.new(b.min.min(at), b.max.max(at)) }
+    for i in first..end { let at = spot(d,p,joints,i); b = math.Aabb.new(b.min.min(at),b.max.max(at)) }
     b
 }
+
+/// Adjacent vertices often belong to the same limb or branch. Record
+/// which joint transforms can affect each run of up to 256 vertices.
+priv struct SkinRun { box: math.Aabb, end: u64, joints: Vec<u64> = [], rigid: bool = false }
+priv struct PartBounds { box: math.Aabb, runs: Vec<SkinRun> = [] }
+
+priv fn part_bounds(p: Part) -> PartBounds {
+    if !p.skinned { return PartBounds { box: own_box(p) } }
+    let out = PartBounds { box: nothing() }
+    let first: u64 = 0
+    while first < p.count() {
+        let run = SkinRun { box: nothing(), end: std.num.min(first+256,p.count()) }
+        let used: [bool; 256] = [false; 256]
+        for i in first..run.end {
+            let v = p.point(i)
+            run.box = join(run.box,math.Aabb.new(v,v))
+            let (j,w) = (p.verts[i*STRIDE+9],p.verts[i*STRIDE+10])
+            if w == 0 { run.rigid = true; continue }
+            for h in 0u32..4 {
+                if (w >> (h*8)) & 255 == 0 { continue }
+                let k = ((j >> (h*8)) & 255).to_u64()
+                if !used[k] { run.joints.push(k); used[k] = true }
+            }
+        }
+        out.box = join(out.box,run.box)
+        first = run.end
+        out.runs.push(run)
+    }
+    out
+}
+
 /// The box around a whole scene in motion, the same as `around` finds, without going through every vertex in every frame.
 pub struct Seen {
     loads: u64 = 0, draws: Vec<Draw> = [], boxes: Vec<math.Aabb> = []
     /// The box of each part of each mesh of each model, where the model stands.
-    own: Vec<Vec<Vec<math.Aabb>>> = []
+    own: Vec<Vec<Vec<PartBounds>>> = []
 }
 pub fn Seen.around(mut e: Seen, posed: Posed, lib: Library) -> math.Aabb { e.measure(posed,lib).0 }
 
@@ -249,7 +283,7 @@ fn Seen.measure(mut e: Seen, posed: Posed, lib: Library) -> (math.Aabb,Vec<math.
     if e.loads != lib.loads || e.own.len() != lib.models.len() {
         e.loads = lib.loads
         e.draws = []
-        e.own = [[[own_box(p) for p in mesh.parts] for mesh in m.meshes] for m in lib.models]
+        e.own = [[[part_bounds(p) for p in mesh.parts] for mesh in m.meshes] for m in lib.models]
     }
     let whole = nothing()
     let moved: Vec<u64> = []
@@ -265,16 +299,26 @@ fn Seen.measure(mut e: Seen, posed: Posed, lib: Library) -> (math.Aabb,Vec<math.
     for n in moved {
         let d = posed.draws[n]
         let own = e.own[d.model][d.mesh][d.part]
-        if !some(own) { continue }
-        let rough = nothing()
+        if !some(own.box) { continue }
         if d.joints is .Some(base) {
-            // The skin of this draw lies between its start and the start of the next one.
-            let end = posed.joints.len()
-            for o in posed.draws { if o.joints is .Some(b) && b > base { end = std.num.min(end, b) } }
-            for k in base..end { rough = join(rough, carried(own, posed.joints[k])) }
-            rough = join(rough, carried(own, d.world))
-        } else { rough = carried(own, d.world) }
-        if some(whole) && whole.min.min(rough.min) == whole.min && whole.max.max(rough.max) == whole.max {
+            let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
+            let first: u64 = 0
+            for run in own.runs {
+                // A skinned point is a convex combination of its positions
+                // under the influencing joints. Zero weights follow the mesh.
+                let rough = if run.rigid { carried(run.box,d.world,false) } else { nothing() }
+                for k in run.joints { rough = join(rough,carried(run.box,posed.joints[base+k],true)) }
+                if join(whole,rough) != whole {
+                    rough = vertex_box(d,p,posed.joints,first,run.end)
+                    whole = join(whole,rough)
+                }
+                bounds[n] = join(bounds[n],rough)
+                first = run.end
+            }
+            continue
+        }
+        let rough = carried(own.box,d.world,false)
+        if join(whole,rough) == whole {
             bounds[n] = rough
             continue
         }
@@ -291,14 +335,19 @@ priv fn own_box(p: Part) -> math.Aabb {
     for i in 0..p.count() { let at = p.point(i); b = math.Aabb.new(b.min.min(at), b.max.max(at)) }
     b
 }
-/// The box around a box that was moved.
-priv fn carried(b: math.Aabb, t: math.Transform) -> math.Aabb {
-    let out = nothing()
-    for k in 0u32..8 {
-        let at = t.transform_point3(math.Vec3.new(if k & 1 == 0 { b.min.x } else { b.max.x }, if k & 2 == 0 { b.min.y } else { b.max.y }, if k & 4 == 0 { b.min.z } else { b.max.z }))
-        out = math.Aabb.new(out.min.min(at), out.max.max(at))
-    }
-    out
+/// Bound the transformed coordinates one axis at a time, keeping
+/// transform_point3's order of operations even for mirrored parts.
+priv fn carried(b: math.Aabb, t: math.Transform, blended: bool) -> math.Aabb {
+    let (x,u) = (t.x_axis.scale(b.min.x), t.x_axis.scale(b.max.x))
+    let (y,v) = (t.y_axis.scale(b.min.y), t.y_axis.scale(b.max.y))
+    let (z,w) = (t.z_axis.scale(b.min.z), t.z_axis.scale(b.max.z))
+    let lo = x.min(u).add(y.min(v)).add(z.min(w)).add(t.translation)
+    let hi = x.max(u).add(y.max(v)).add(z.max(w)).add(t.translation)
+    if !blended { return math.Aabb.new(lo,hi) }
+    // Byte weights are normalised after summing up to four matrices.
+    // Allow for roundoff on the absolute terms, even under cancellation.
+    let error = x.abs().max(u.abs()).add(y.abs().max(v.abs())).add(z.abs().max(w.abs())).add(t.translation.abs()).scale(2.0e-6)
+    math.Aabb.new(lo.sub(error),hi.add(error))
 }
 /// Whether node `i` is `top` or sits somewhere below it.
 pub fn Scene.under(s: Scene, i: u64, top: u64) -> bool {
