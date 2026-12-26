@@ -32,10 +32,12 @@ void main() {
 pub const SKY_FILTER: str = r#"
 uniform highp sampler2D u_clouds;
 uniform vec4 u_weather; // amount, U shift, V shift, metres per tile
+vec2 cloud_projection(vec3 point) {
+    return (point.xz - point.y*u_sun_dir.xz/max(0.09,u_sun_dir.y))/u_weather.w;
+}
 float clear_sun(vec3 at) {
     if (u_weather.x <= 0.0) return 1.0;
-    vec2 ground = at.xz - at.y*u_sun_dir.xz/max(0.09,u_sun_dir.y);
-    return 1.0-u_weather.x*textureLod(u_clouds,ground/u_weather.w + u_weather.yz,0.0).r;
+    return 1.0-u_weather.x*textureLod(u_clouds,cloud_projection(at) + u_weather.yz,0.0).r;
 }
 "#
 
@@ -75,29 +77,33 @@ void main() {
     vec3 span = u_ray_x.xyz * v_ndc.x + u_ray_y.xyz * v_ndc.y;
     vec3 origin = ortho ? u_eye.xyz + span * (-u_lens.z/length(u_ray_y.xyz)) : u_eye.xyz;
     vec3 sight = ortho ? u_ray_z.xyz : u_ray_z.xyz + span;
-    float distance_to_scene = max(0.0,eye_depth(texture(u_depth,v_uv).r) * length(sight));
+    float depth = texture(u_depth,v_uv).r;
+    if (depth == 1.0) { out_col = vec4(0.0); return; }
+    float distance_to_scene = max(0.0,eye_depth(depth) * length(sight));
     vec3 ray = normalize(sight);
     float top = u_horizon.w + 4.0*u_volume.y;
     float first = 0.0, last = distance_to_scene;
     if (ray.y < -0.0001) first = max(0.0,(top-origin.y)/ray.y);
     else if (ray.y > 0.0001) last = min(last,(top-origin.y)/ray.y);
     last = min(last,first + 18.0*u_volume.y);
-    if (last <= first || (abs(ray.y) <= 0.0001 && origin.y > top)) { out_col = vec4(0.0,0.0,0.0,1.0); return; }
+    if (last <= first || (abs(ray.y) <= 0.0001 && origin.y > top)) { out_col = vec4(0.0); return; }
     float start = column(origin.y+first*ray.y), end = column(origin.y+last*ray.y);
     bool flat_path = abs(ray.y)*(last-first) < 0.001*u_volume.y;
     float air = flat_path ? density(origin.y+first*ray.y)*(last-first)
         : u_volume.x*u_volume.y*(end-start)/ray.y;
     float transmission = exp(-air/u_volume.z);
-    float offset = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy),vec2(0.06711056,0.00583715))));
+    float offset = 0.18 + 0.64*fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy),vec2(0.06711056,0.00583715))));
     vec3 a = (u_sun_vp*vec4(origin,1.0)).xyz;
     vec3 b = (u_sun_vp*vec4(ray,0.0)).xyz;
+    vec2 clouds = cloud_projection(origin)+u_weather.yz, drift = cloud_projection(ray);
     vec2 light = vec2(0.0,1.0);
     for (int i=0; i<16; i++) {
         if (float(i) >= u_volume.z) break;
         float f = (float(i)+offset)/u_volume.z;
         float t = flat_path ? mix(first,last,f) : (altitude(mix(start,end,f))-origin.y)/ray.y;
         vec3 texel = a+t*b;
-        float sun = clear_sun(origin+t*ray);
+        float sun = 1.0;
+        if (u_weather.x > 0.0) sun -= u_weather.x*textureLod(u_clouds,clouds+t*drift,0.0).r;
         if (max(abs(texel.x),abs(texel.y)) < 1.0 && texel.z > 0.0 && texel.z < 1.0)
             sun *= texture(u_sun_map,vec3(texel.xy*0.5+0.5,texel.z-0.00025));
         light.x += light.y*(1.0-transmission)*sun;
@@ -105,19 +111,29 @@ void main() {
     }
     float phase = 0.106 / (1.16 - 0.8*dot(ray,u_sun_dir.xyz));
     vec3 haze = u_horizon.rgb * (0.38*(1.0-light.y)) + u_sun_color.rgb * phase * light.x;
-    // The closest point on the visible segment limits each local halo.
+    // Integrate a softened inverse square over the part of the light
+    // sphere inside this ray segment. Fade emitters behind an obstacle.
     for (int i=0; i<8; i++) {
         if (float(i) >= u_zenith.w) break;
         vec4 at = u_lamps[2*i];
         vec3 delta = at.xyz-origin;
-        float t = clamp(dot(delta,ray),first,last);
-        vec3 separation = delta - ray*t;
+        float center = dot(delta,ray);
+        if (center > last+0.23 || center+at.w < first) continue;
+        vec3 separation = delta - ray*center;
         float d2 = dot(separation,separation);
         if (d2 >= at.w*at.w) continue;
+        float span = sqrt(at.w*at.w - d2);
+        float lo = max(first-center,-span), hi = min(last-center,span);
+        if (hi <= lo) continue;
+        float inv = inversesqrt(0.21+d2);
+        float integral = inv*(atan(hi*inv)-atan(lo*inv));
         float fade = 1.0-d2/(at.w*at.w);
-        float integral = inversesqrt(0.21+d2)*fade*fade;
-        haze += u_lamps[2*i+1].rgb * (density(at.y)*0.10*integral);
+        float through = mix(1.0,light.y,clamp((center-first)/(last-first),0.0,1.0));
+        float hit = through*smoothstep(-0.23,0.12,last-center);
+        haze += u_lamps[2*i+1].rgb * (0.043*density(at.y)*integral*fade*fade*hit);
     }
-    out_col = vec4(haze,light.y);
+    // Store premultiplied radiance. The surface computes exact extinction
+    // at its own depth and uses alpha to normalize the filtered light.
+    out_col = vec4(haze,1.0-light.y);
 }
 "#

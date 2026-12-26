@@ -209,12 +209,16 @@ try {
         b.advance(0, true);
         targets[level] = b.targets();
       }
-      b.quality(initial);
+      const haze = new Uint8Array(4);
+      b.quality("high");
       for (const view of ["normal","depth","ao","shadow","roughness","indirect","albedo","bloom","haze","lit"]) {
         b.view(view);
         b.advance(0,true);
+        if (view === "haze") gl.readPixels(gl.drawingBufferWidth >> 1, gl.drawingBufferHeight >> 1, 1,1,gl.RGBA,gl.UNSIGNED_BYTE,haze);
       }
-      return { targets, same: hash === b.tell().hash, error: gl.getError(), hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")) };
+      b.quality(initial);
+      b.advance(0,true);
+      return { targets, scatter: haze[0]+haze[1]+haze[2], same: hash === b.tell().hash, error: gl.getError(), hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")) };
     });
     assert.ok(config.same);
     assert.equal(config.error, 0);
@@ -229,6 +233,7 @@ try {
     assert.ok(config.targets.ultra[9]);
     assert.deepEqual(config.targets.high[18], [256, 256]);
     assert.equal(!!config.targets.high[19], config.hdr);
+    assert.equal(config.scatter > 0, config.hdr);
     if (config.hdr) assert.deepEqual(config.targets.high[19], [214, 120]);
     assert.ok(!config.targets.medium[19]);
     if (process.env.B3D_LDR) assert.ok(!config.hdr && !config.targets.ultra[15]);
