@@ -277,7 +277,7 @@ def breakwater(site, stone, bronze, timber, lamp, rng):
         (8.42, 8, 2.05),
         (12.46, 6, 3.55),
         (13, -1.2, 1.82),
-        (-11, -6.26, 2.32),
+        (-12.55, -6.26, 2.04),
         (11, -5.7, 3.03),
         (-0.4, -9.6, 2.72),
     ]:
@@ -313,7 +313,7 @@ def breakwater(site, stone, bronze, timber, lamp, rng):
         (8.53, 6.17, -0.57),
         (-11.12, 4.24, 1.12),
         (11.23, -4.75, 0.15),
-        (-9.56, -5.58, -0.49),
+        (-10.28, -5.04, -0.14),
     ]:
         # Weathered wharves, with smaller lanterns on the end posts.
         def at(u, v, z):
@@ -347,9 +347,31 @@ def breakwater(site, stone, bronze, timber, lamp, rng):
                 bronze.lathe(px, py, [(0.29, h), (0.294, h + 0.067)], "#827f75", 10)
 
 
-def cutter(oak_mat, x, y, angle, scale, paint, rigged):
+def sailcloth():
+    """Striped linen. A gilt border and a compass rose mark the harbour fleet."""
+    n = 256
+    v, u = (np.mgrid[:n, :n] + 0.5) / n
+    weave = fbm(74, (73, 13), (96, 83), (145, 152), n=n)
+    stain = fbm(116, (5, 3), 8, 24, n=n)
+    seam = np.minimum((u * 5) % 1, (-u * 5) % 1)
+    edge = np.minimum(np.minimum(u, 1 - u), np.minimum(v, 1 - v) * 2)
+    canvas = mix(rgb("#c59462"), rgb("#ffedca"), np.clip(stain + 0.33 * weave, 0, 1))
+    x, y = u - 0.5, 2.12 * (v - 0.54)
+    radius = np.hypot(x, y)
+    star = np.maximum(abs(x), 0.78 * abs(y)) + 3 * np.minimum(abs(x), 0.78 * abs(y))
+    compass = (star < 0.36) | (np.abs(radius - 0.238) < 0.018)
+    trim = (edge < 0.082) | (np.abs(edge - 0.131) < 0.013) | compass
+    canvas[trim] = rgb("#762332")
+    canvas[(radius < 0.066) | (abs(edge - 0.058) < 0.009)] = rgb("#f6bd53")
+    canvas *= (0.67 + 0.36 * weave + 0.14 * stain - 0.16 * (seam < 0.025))[..., None]
+    m = pbr_surface("Linen", canvas, 0.002 * weave + (seam < 0.045) * 0.002, 0.8)
+    m["blood_translucency"] = 0.34
+    return m
+
+
+def cutter(oak_mat, x, y, angle, scale, paint, canvas=None):
     """Fair a hull through stations along its keel. One pivot carries the rig and the cargo."""
-    hull = Batch("Cutter" if rigged else "Tender", oak_mat, 0.46)
+    hull = Batch("Cutter" if canvas else "Tender", oak_mat, 0.46)
 
     def p(u, v, z):
         return (
@@ -405,7 +427,7 @@ def cutter(oak_mat, x, y, angle, scale, paint, rigged):
             COPPER,
             sides=5,
         )
-    if rigged:
+    if canvas:
         top = p(-0.51, 0, 4.24)
         hull.beam(p(-0.51, 0, 0.17), top, 0.097 * scale, OAK[2], 0.052 * scale)
         hull.beam(p(2.11, 0, 0.56), p(3.25, 0, 1.36), 0.063 * scale, OAK[0], 0.027 * scale)
@@ -414,18 +436,21 @@ def cutter(oak_mat, x, y, angle, scale, paint, rigged):
         for d in (-1, 1):
             for u in (-0.91, -0.24):
                 cable(hull, p(-0.51, 0, 3.72), p(u, d * 0.81, 0.59), 0.024 * scale, 0.012 * scale, CABLE)
-        # The tacks billow out to leeward. Worn gold seams run down the sail.
+        sail = Batch("Sail", canvas, smooth=True)
+        uv = []
         for j in range(9):
             t = j / 8
             for k in range(13):
                 u = k / 12
                 px = -1.72 + 1.33 * u + t * (0.43 - 0.42 * u)
-                py = -0.052 - 0.58 * sin(u * pi) * sin(t * pi)
+                belly = sin(u * pi) * sin(t * pi)
+                py = -0.052 - belly * (0.43 + 0.06 * cos(u * tau * 4 + t))
                 pz = 1.08 + 2.71 * t + 0.093 * cos(u * pi * 2) - 0.41 * (1 - u) * t
-                col = "#c88f54" if k in (0, 1, 11, 12) or j in (0, 8) else "#a03d3e" if j == 4 else "#ffedc2"
-                q = hull.vertex(p(px, py, pz), tint(col, 0.69 + 0.32 * u))
+                q = sail.vertex(p(px, py, pz), tint(WHITE, 0.79 + 0.21 * u))
+                uv.append((u, t))
                 if j * k:
-                    hull.faces.extend([(q - 14, q - 13, q, q - 1), (q - 1, q, q - 13, q - 14)])
+                    sail.faces.append((q - 14, q - 13, q, q - 1))
+        loop(pivot(sail.object(uvs=uv), (x, y, -0.63)), 4, sway=(0.031, -0.026, 0.012), lift=0.082)
         hull.beam(p(-1.4, -0.05, 3.4), p(-0.31, -0.05, 3.83), 0.039 * scale, CABLE)
         hull.beam(p(-1.78, -0.06, 1.18), p(-0.28, -0.06, 1.18), 0.042 * scale, OAK[3])
     loop(pivot(hull.object(), (x, y, -0.63)), 4, sway=(0.031, -0.026, 0.012), lift=0.082)
@@ -442,11 +467,12 @@ def harbor(path):
     lamp = Batch("Harbor lights", mat_simple_gloss("Lamp glass", "#f9b76a", 0.24, 0.13, "#ff9444", 4.24))
     lamps, pilings = [], []
     breakwater(site, stone, bronze, timber, lamp, rng)
-    cutter(oak_mat, -6.82, -7.57, -0.042, 1.23, "#97363c", True)
-    cutter(oak_mat, 6.98, -6.96, 2.53, 1.07, "#247f84", True)
-    cutter(oak_mat, -5.62, 2.85, 1.23, 0.51, "#447595", False)
-    cutter(oak_mat, 3.1, 7.02, -0.08, 0.65, "#4b7875", False)
-    cutter(oak_mat, 8.27, 1.91, -1.28, 0.51, "#905b48", False)
+    canvas = sailcloth()
+    cutter(oak_mat, -6.82, -7.88, -0.042, 1.16, "#97363c", canvas)
+    cutter(oak_mat, 6.25, -7.32, 2.96, 1.1, "#247f84", canvas)
+    cutter(oak_mat, -6.02, 3.05, 1.23, 0.51, "#447595")
+    cutter(oak_mat, 3.1, 7.02, -0.08, 0.65, "#4b7875")
+    cutter(oak_mat, 8.87, 2.71, -1.28, 0.51, "#905b48")
     causeway(site, stone, oak_mat, timber, bronze, lamps, pilings, rng)
     tide(site, lamps, pilings)
     for x, y, z in lamps:
