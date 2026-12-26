@@ -228,7 +228,7 @@ uint32_t b3d_texture(uint32_t slot, uint32_t data, uint32_t w, uint32_t h, uint3
     need += size;
     lw = lw > 1 ? lw / 2 : 1, lh = lh > 1 ? lh / 2 : 1;
   }
-  WGPUTexture t = texture(w, h, data ? WGPUTextureFormat_RGBA8Unorm : WGPUTextureFormat_RGBA8UnormSrgb, 1, levels, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+  WGPUTexture t = texture(w, h, data == 1 ? WGPUTextureFormat_RGBA8Unorm : WGPUTextureFormat_RGBA8UnormSrgb, 1, levels, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
   for (uint32_t l = 0; l < levels; l++) {
     size_t size = (size_t)w * h * 4;
     wgpuQueueWriteTexture(queue, &(WGPUTexelCopyTextureInfo){.texture = t, .mipLevel = l}, px, size, &(WGPUTexelCopyBufferLayout){.bytesPerRow = w * 4, .rowsPerImage = h}, &(WGPUExtent3D){w, h, 1});

@@ -248,7 +248,7 @@ const calls = {
     gl.bindTexture(gl.TEXTURE_2D, t);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
     const bytes = u8v(pp, pn);
-    const ifmt = data ? gl.RGBA8 : gl.SRGB8_ALPHA8;
+    const ifmt = data === 1 ? gl.RGBA8 : gl.SRGB8_ALPHA8;
     let off = 0, lw = w, lh = h;
     for (let lv = 0; lv < levels; lv++) {
       const sz = lw * lh * 4;
@@ -261,7 +261,7 @@ const calls = {
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
-    if (anisoExt && levels > 1) gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
+    if (anisoExt && levels > 1 && data !== 2) gl.texParameterf(gl.TEXTURE_2D, anisoExt.TEXTURE_MAX_ANISOTROPY_EXT, maxAniso);
     texs.set(slot, t);
   },
   gl_bind_texture(unit, slot) {
