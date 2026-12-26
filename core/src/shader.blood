@@ -21,6 +21,8 @@ struct Globals {
   lamps: array<vec4f, 48>,  // position and range, colour and squared radius (-1 for a shadow cube)
   grade: vec4f,      // contrast, saturation, warmth, bloom threshold
   marks: array<vec4f, 4>,
+  shower: vec4f, grid: vec4f,
+  volume: array<vec4f, 3>, drops: array<vec4f, 64>,
 }
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<storage, read> parts: array<vec4f>;
@@ -595,6 +597,32 @@ fn mapped(flat: vec3f, tangent: vec4f, bump: vec3f, relief: f32, rough: f32) -> 
   return vec4f(n,min(pow(pow(rough, 4.) + min(wild, .3), .25), 1.));
 }
 
+// The inverse wind shear puts a surface point in its original streak
+// cell. Drop phase plus the height fraction gives time since impact.
+fn rainfall(at: vec3f, n: vec3f) -> vec3f {
+  if (g.shower.w <= 0.) { return n; }
+  let q = vec4f(at,1.);
+  var p = vec3f(dot(q,g.volume[0]),dot(q,g.volume[1]),dot(q,g.volume[2]));
+  p.x -= .25*(.5*g.shower.y-p.y);
+  let grid = (p.xz/g.shower.xz+.5)*g.grid.xy;
+  if (any(grid < vec2f(0.)) || any(grid >= g.grid.xy) || p.y < 0. || p.y > g.shower.y) { return n; }
+  let i = u32(grid.y)*u32(g.grid.x)+u32(grid.x);
+  if (f32(i) >= g.grid.z) { return n; }
+  let drop = g.drops[(i+19u*(i>>6u))&63u];
+  let off = (fract(grid)-drop.xy)*(g.shower.xz/g.grid.xy);
+  let age = fract(drop.z+p.y/g.shower.y)*drop.w/(.19+g.shower.w*.82);
+  let d = length(off)/g.shower.w;
+  if (age >= 1. || d >= 1.) { return n; }
+  let front = age*(1.32-.32*age);
+  let delta = d-front;
+  let damp = smoothstep(0.,.19,age)*(1.-age);
+  let slope = .225*damp*exp2(-23.*delta*delta)*sin(17.*delta);
+  let up = normalize(g.volume[1].xyz);
+  let tilt = normalize(g.volume[0].xyz)*off.x + normalize(g.volume[2].xyz)*off.y;
+  let gain = g.grid.w*smoothstep(.45,.94,dot(up,n))*(1.-smoothstep(.81,1.,d));
+  return normalize(n+gain*slope*tilt/max(.09*g.shower.w,length(off)));
+}
+
 fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   let o = p.part * ROWS;
   let glow = parts[o + 4u];
@@ -627,7 +655,7 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
     let grit2 = max(.04, f.y * surface_texel(coat_rough_map,p.uv).g);
     let skin = surface_texel(coat_normal,p.uv).xyz * (255./127.) - 128./127.;
     let layer = mapped(flat,p.tangent,skin,f.z,grit2);
-    coat.n = select(-layer.xyz,layer.xyz,outside);
+    coat.n = rainfall(p.at,select(-layer.xyz,layer.xyz,outside));
     coat.rough = layer.w;
     coat.weight = cover * (.04 + .96 * pow(1. - saturate(abs(dot(v,coat.n))),5.));
   }
@@ -638,6 +666,7 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   let rough = base_layer.w;
   let both = abs(extra.w) % 2. == 1.;
   if (!outside) { if (!both) { discard; } n = -n; flat = -flat; }
+  if (parts[o+13u].a > 0.) { n = rainfall(p.at,n); }
   var mirror = vec4f(0, 0, 0, select(0., mirroring(rough), g.ray_x.w < 0.));
   if (smooth_one) {
     var seen = 1.;

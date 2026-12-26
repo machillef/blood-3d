@@ -311,6 +311,34 @@ surface material. For background on the optics see [GPU Gems on underwater
 caustics](https://developer.nvidia.com/gpugems/gpugems/part-i-natural-effects/chapter-2-rendering-water-caustics)
 and [WebGL Water](https://madebyevan.com/webgl-water/).
 
+## Rain on water and clearcoat
+
+```json
+{
+  "id": "shower",
+  "position": [-1,-0.8,0],
+  "shape": {"kind":"rain","size":[28,8,22],"drops":550,"seed":83,"speed":11,"splash":0.21},
+  "material": {"opacity":0.16,"color":"#adc2d6","glow":"#a6bfe8","strength":0.43}
+}
+```
+
+`splash` is the maximum radius of the travelling wave in local metres.
+Zero, the default, preserves the original rain mesh. With a radius set,
+the box contains one tapered streak per jittered cell. The first visible
+shower with impacts drives the normals of upward-facing water and
+clearcoat. In WebGL this requires High or Ultra. Other settings keep
+the falling rain. Put the bottom of the volume below every receiver.
+
+At a surface point, undo the rain's wind drift and look up the cell.
+Adding fractional height to the drop phase gives the time since that
+streak crossed the surface, even on the first frame after a seek. The
+ring slows down, fades and stays inside the cell. Use opacity to fade
+the shower in and out. Overhangs do not shelter lower surfaces. The
+effect has no simulation history and uses no render target.
+
+See [Sébastien Lagarde's dynamic rain study](https://seblagarde.wordpress.com/2013/01/03/water-drop-2b-dynamic-rain-and-its-effects/)
+for the appearance of drops on different surfaces.
+
 ## Lighting atlases
 
 Use `TEXCOORD_1` to unwrap surfaces which share a repeating albedo texture

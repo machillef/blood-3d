@@ -146,3 +146,31 @@ test "rain wraps in one draw and seeking repeats every streak" {
     }
     assert refused(r#"{"blood3d":1,"nodes":[{"id":"sky","shape":{"kind":"rain","drops":2049}}]}"#).contains("drops")
 }
+
+test "rain impact centres and times follow the actual streaks across cells and seeks" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r#"{"id":"storm","shape":{"kind":"rain","size":[8,6,9],"speed":11,"seed":21,"drops":403,"splash":0.4},"position":[3,-1,-5],"rotation":[0,37,0]}"#)?
+        let lib = Library.new()
+        let cast = lib.cast(s,"")
+        let mesh = lib.models[0].meshes[0].parts[0]
+        let sent = Sent.new()
+        let shot = Shot { w: 320, h: 180, camera: s.camera, passes: 1 }
+        for tick in [0u64,739,103007] {
+            s.tick = tick
+            let now = pose(read_scene(scene_json(s))?,lib,cast)
+            let g = pack_live(s,lib,now,mut sent,shot)?.globals
+            assert g[SHOWER+3] > 0.0 && g[SHOWER+3] < 0.4
+            let inv = now.worlds[0].try_inverse() ?? math.Transform.IDENTITY
+            for i in [0u64,13,63,64,318,402] {
+                let p = inv.transform_point3(spot(now.draws[0],mesh,now.joints,i*5+1))
+                let x = ((p.x - 0.25*(3.0-p.y))/8.0+0.5)*g[SHOWER+4]
+                let z = (p.z/9.0+0.5)*g[SHOWER+5]
+                assert z.floor().to_u64()*g[SHOWER+4].to_u64()+x.floor().to_u64() == i
+                let k = SHOWER+20+4*((i+19*(i/64))%64)
+                assert (g[k]-(x-x.floor())).abs() < 0.0001 && (g[k+1]-(z-z.floor())).abs() < 0.0001
+                assert (p.y/6.0+g[k+2]-1.0).abs() < 0.00001
+            }
+        }
+    }
+    assert refused(r#"{"blood3d":1,"nodes":[{"id":"rain","shape":{"kind":"rain","splash":-0.1}}]}"#).contains("splash")
+}

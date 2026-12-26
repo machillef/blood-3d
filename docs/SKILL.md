@@ -69,6 +69,7 @@ Use `add` and `update` with a `shape` object. Keep the seed fixed when comparing
 ```
 
 - `tree`, `rock`, `terrain`, `water`, `rain` and `bolt` accept a seed. A bolt points along +Z and spans one metre before scaling. Rain falls through a volume whose base is at its node.
+- Rain accepts `splash` (0–2 metres). A positive radius makes drops disturb water and clearcoat on High, Ultra and in native pictures. Put the base of the rain volume below the lowest receiving surface.
 - Use `material.mirror_y` for a flat reflecting plane. Add `"water":{"filter":"#398eaf","caustics":0.8}` on horizontal water to see submerged meshes through the surface. The filter is the colour of white light after one metre. See [Water](rendering.md#water) for quality settings and GLB extras.
 - Road points are local XYZ positions. Use 1 step per span for a polyline or 2–32 for a smooth curve. An island has a level centre at its full height. The terrain and water overlap at the shoreline by design.
 - `render` with `tick` seeks without changing the file. `step` saves the new tick. A box splits into eight pieces at its fracture tick. The pieces disappear 90 ticks later.

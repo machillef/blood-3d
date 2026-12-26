@@ -225,7 +225,35 @@ def reflector():
                        sun=dict(intensity=0))
 
 
+def rain_plate():
+    # At tick zero the single drop has passed through the centre of the
+    # scene 110 ms ago. Both halves are glossy, only the left has a coat.
+    nodes = [
+        dict(id="storm", position=[-0.3778, -1, -0.5224], material=dict(opacity=.21),
+             shape=dict(kind="rain", size=[4, 4, 4], speed=4, drops=1, seed=1, splash=.63)),
+        dict(id="coated", position=[-1, 0, 0], shape=dict(kind="plane", size=[2, 4]),
+             material=dict(color="#070607", roughness=1, clearcoat=1, coat_roughness=.167)),
+        dict(id="dry", position=[1, 0, 0], shape=dict(kind="plane", size=[2, 4]),
+             material=dict(color="#070607", roughness=.167)),
+    ]
+    return nodes, dict(sun=dict(intensity=.44, azimuth=180, elevation=45, size=1.35),
+                       camera=dict(eye=[0, 5, 5], target=[0, 0, 0], ortho=1.2))
+
+
+def check_rain(test, row):
+    # At 200 pixels per metre, only the coated half shows the wavefront.
+    values = [pixel[0] for pixel in row]
+    test.assertGreater(min(values[:17] + values[94:]), 190)
+    test.assertGreater(sum(x < 85 for x in values[40:87]), 12)
+
+
 class Pictures(Program):
+    def test_rain_lands_on_the_coat(self):
+        nodes, scene = rain_plate()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=nodes, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        check_rain(self, pixels(self.draw(width=800, height=480, passes=1))[240][310:490])
+
     def test_water_bends_rays_and_filters_by_travel_distance(self):
         strips, scene = channel()
         self.scene.write_text(json.dumps(dict(blood3d=1, nodes=strips, floor=dict(show=False),
@@ -754,7 +782,7 @@ class Doors(Program):
     def test_seeking_a_storm_matches_stepping_it_through_mcp(self):
         changes = [
             {"do": "add", "id": "sea", "shape": {"kind": "water", "size": [6, 5], "seed": 27}},
-            {"do": "add", "id": "rain", "shape": {"kind": "rain", "drops": 80}, "material": {"opacity": 0.4}},
+            {"do": "add", "id": "rain", "shape": {"kind": "rain", "drops": 80, "splash": 0.17}, "material": {"opacity": 0.4}},
             {"do": "add", "id": "tree", "shape": {"kind": "tree", "height": 2}, "position": [-1, 0, -1]},
             {"do": "add", "id": "case", "shape": {"kind": "box"}, "fracture": {"tick": 12, "seed": 8}},
             {"do": "add", "id": "arc", "shape": {"kind": "bolt", "forks": 4}, "rotation": [-90, 0, 0]},

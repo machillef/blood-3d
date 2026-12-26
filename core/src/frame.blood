@@ -612,6 +612,8 @@ priv fn casts(s: Scene, posed: Posed, cubes: [u64], all: [math.Aabb], i: u32, pa
 
 /// The colour grade and ground marks follow MAX_LIGHTS pairs of vec4.
 pub const GRADE: u64 = 104 + 8 * MAX_LIGHTS
+pub const SHOWER: u64 = GRADE + 20
+pub const GLOBAL_WORDS: u64 = SHOWER + (2 + 3 + 64)*4
 
 /// Everything the shader reads for pass `i`, in the order of its `Globals`. `rays` is how many passes one with rays stands for, below zero in the others.
 priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, rays: f32, cubes: [u64]) -> Vec<f32> {
@@ -669,7 +671,7 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     let t = (high / 0.7).min(1.0)
     let fixed = s.sun.shadow_radius > 0.0
     let span = if fixed { s.sun.shadow_radius } else { r }
-    let out = Vec.with_capacity<f32>(GRADE + 20)
+    let out = Vec.with_capacity<f32>(GLOBAL_WORDS)
     put_mat(mut out, lens.mul(math.Mat4.look_to_rh(eye, ahead, up)))
     put_mat(mut out, light_view(sun, if fixed { s.sun.shadow_center } else { center }, span))
     put_mat(mut out, light_view(overhead, center, r))
@@ -714,6 +716,24 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
         put3(mut out, mark.center, mark.radius)
         put3(mut out, linear(mark.color), mark.height.max(0.001))
     }
+    // One inverse transform and one record per streak group. Each
+    // surface recovers its own impact time from the height of a fragment.
+    if posed.shower is .Some(n) {
+        let node = s.nodes[n]
+        if node.shape is .Rain(r) && posed.worlds[n].try_inverse() is .Some(inv) {
+            let (nx,nz) = r.grid()
+            let cell = (r.size.x/nx.to_f32()).min(r.size.z/nz.to_f32())
+            put3(mut out, r.size, r.splash.min(cell*0.255))
+            for x in [nx.to_f32(),nz.to_f32(),r.drops.to_f32(),((node.paint.opacity ?? 1.0)*6.0).min(1.0)] { out.push(x) }
+            put_rows(mut out, inv)
+            for k in 0u64..64 {
+                let p = r.offset(k)
+                let (phase, period) = r.phase(k,s.tick)
+                for x in [p.x,p.y,phase,period] { out.push(x) }
+            }
+        }
+    }
+    while out.len() < GLOBAL_WORDS { out.push(0.0) }
     out
 }
 

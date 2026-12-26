@@ -13,7 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from test_program import ROOT, atlas_pair, board, channel, check_channel, inclined_glass, lacquer, light_chart, pixels, reflector
+from test_program import (ROOT, atlas_pair, board, channel, check_channel, check_rain, inclined_glass,
+                          lacquer, light_chart, pixels, rain_plate, reflector)
 
 
 class Renderer(unittest.TestCase):
@@ -194,6 +195,11 @@ class Renderer(unittest.TestCase):
         self.assertLess(widths[0], 7, widths)
         self.assertGreater(widths[3], widths[0] + 7, widths)
         self.assertGreater(widths[2], widths[1] + 2, widths)
+
+    def test_rain_lands_on_the_coat(self):
+        nodes, scene = rain_plate()
+        self.nodes.extend(nodes)
+        check_rain(self, self.picture("800x480", "310,238,180,4", **scene)[2])
 
     def test_a_lamp_picks_out_the_polished_band_of_a_clearcoat(self):
         plate, scene = lacquer(self.dir)

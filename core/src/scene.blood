@@ -232,7 +232,7 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     if v.is_null() { return .Empty }
     let kind = word(v, "kind")
     let keys = match kind {
-        k if k == "rain" => "kind seed size speed drops"
+        k if k == "rain" => "kind seed size speed drops splash"
         k if k == "water" => "kind seed size height period steps"
         k if k == "tree" => "kind seed height leaves bark"
         k if k == "rock" => "kind seed height radius"
@@ -275,7 +275,8 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         let r = Rain { size, seed }
         let drops = whole_of(v, "drops", where, r.drops)?
         if drops == 0 || drops > 2048 { fail wrong(where, "rain needs 1 to 2048 drops") }
-        return .Rain(Rain { speed: above(v, "speed", where, r.speed)?, drops, ..r })
+        let splash = bounded(v,"splash",where,0.0,0.0,2.0)?
+        return .Rain(Rain { speed: above(v, "speed", where, r.speed)?, drops, splash, ..r })
     }
     if kind == "bolt" {
         let forks = whole_of(v, "forks", where, 3)?
@@ -336,7 +337,11 @@ priv fn shape_json(s: Shape) -> std.json.Value {
         .Rock { seed, radius, height } => obj().put("kind", text("rock")).put("seed", count(seed)).put("radius", exact(radius)).put("height", exact(height)).done()
         .Road { points, width, steps } => obj().put("kind", text("road")).put("points", list([exact3(p) for p in points])).put("width", exact(width)).put("steps", count(steps)).done()
         .Terrain { seed, size, height, steps, island } => obj().put("kind", text("terrain")).put("seed", count(seed)).put("size", list([exact(size.x), exact(size.y)])).put("height", exact(height)).put("steps", count(steps)).put("island", flag(island)).done()
-        .Rain(r) => obj().put("kind", text("rain")).put("seed", count(r.seed)).put("size", exact3(r.size)).put("drops", count(r.drops)).put("speed", exact(r.speed)).done()
+        .Rain(r) => {
+            let o = obj().put("kind", text("rain")).put("seed", count(r.seed)).put("size", exact3(r.size)).put("drops", count(r.drops)).put("speed", exact(r.speed))
+            if r.splash > 0.0 { o = (move o).put("splash",exact(r.splash)) }
+            (move o).done()
+        }
         .Water(w) => obj().put("kind", text("water")).put("seed", count(w.seed)).put("size", list([exact(w.size.x), exact(w.size.y)])).put("height", exact(w.height)).put("period", exact(w.period)).put("steps", count(w.steps)).done()
         .Bolt { seed, forks, width } => {
             let o = obj().put("kind", text("bolt")).put("seed", count(seed)).put("forks", count(forks))
