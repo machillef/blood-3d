@@ -26,20 +26,21 @@ void main() {
     ivec2 source = textureSize(u_scene,0);
     float front = 0.0, back = 0.0;
     vec4 sum = vec4(0.0);
-    for (int i = 0; i < 4; ++i) {
-        // Cover the full 2, 3 or 4 texel footprint, including supersampling.
-        ivec2 delta = ivec2(i&1,i>>1) * (u_footprint-1);
-        ivec2 p = min(ivec2(gl_FragCoord.xy)*u_footprint + delta, source-1);
-        float r = disc((vec2(p)+0.5)/vec2(source));
-        front = min(front,r);
-        back = max(back,r);
-        // The composite has the original sharp colour. Exclude it here so
-        // bright in-focus edges cannot spread into the blurred background.
-        float w = 0.001 + smoothstep(0.25,1.1,abs(r));
-        sum += vec4(texelFetch(u_scene,p,0).rgb,1.0)*w;
+    // Even a subpixel highlight inside a 3x3 or 4x4 supersampled
+    // footprint contributes. Downweight sharp taps, whose full-resolution
+    // colour is already present at composite, to keep the focal plane clean.
+    for (int y = 0; y < u_footprint; ++y) {
+        for (int x = 0; x < u_footprint; ++x) {
+            ivec2 p = min(ivec2(gl_FragCoord.xy)*u_footprint + ivec2(x,y),source-1);
+            float r = disc((vec2(p)+0.5)/vec2(source));
+            front = min(front,r);
+            back = max(back,r);
+            vec4 s = vec4(texelFetch(u_scene,p,0).rgb,1.0);
+            sum += s * (0.001 + smoothstep(0.25,1.1,abs(r)));
+        }
     }
-    float reach = front < -0.5 ? front : back;
-    out_col = vec4(sum.rgb/sum.a,0.5 + 0.5*reach/u_circle.z);
+    float reach = front < -0.36 ? front : back;
+    out_col = vec4(sum.rgb / sum.a,0.5 + 0.5*reach/u_circle.z);
 }
 "#
 
@@ -56,29 +57,41 @@ void main() {
     ivec2 p = ivec2(gl_FragCoord.xy);
     vec4 centre = texelFetch(u_base,p,0);
     float reach = (centre.a*2.0-1.0)*radius;
-    vec4 far_light = vec4(centre.rgb,1.0);
-    vec4 near_light = reach < 0.0 ? far_light/max(1.0,reach*reach) : vec4(0.0);
+    float blur = smoothstep(0.36,1.6,-reach);
+    vec4 near_light = vec4(centre.rgb,1.0) * (blur/max(1.0,reach*reach));
+    vec4 far_light = reach < 0.0 ? vec4(0.0) : vec4(centre.rgb,1.0);
+    float area = 1.0;
     // Pairs around the centre keep even the smallest discs centred. Never
     // interpolate a negative and positive radius into a spurious sharp tap.
     vec2 dir = vec2(1.0,0.0);
     int pairs = int(u_circle.w)/2;
     for (int i = 1; i <= pairs; ++i) {
-        float d = radius * sqrt(float(i)/float(pairs));
+        float d = radius * sqrt((float(i)-0.5)/float(pairs));
         ivec2 delta = ivec2(round(dir*d));
         dir = mat2(0.362375,0.932032,-0.932032,0.362375) * dir;
+        d = length(vec2(delta));
+        if (d == 0.0) continue;
+        float disk = clamp(abs(reach)-d+0.5,0.0,1.0);
+        area += 2.0*disk;
         for (int side = -1; side <= 1; side += 2) {
             vec4 s = texelFetch(u_base,clamp(p+side*delta,ivec2(0),size-1),0);
             float r = (s.a*2.0-1.0)*radius;
             // A foreground disc may cover a sharp edge. Background discs
             // contribute only where they reach each other.
-            float a = clamp(min(reach,r)-d+0.75,0.0,1.0);
-            float b = clamp(-r-d+0.75,0.0,1.0);
+            float a = reach < 0.0 ? disk * step(0.0,r) : clamp(min(reach,r)-d+0.75,0.0,1.0);
+            float b = clamp(-r-d+0.75,0.0,1.0)*smoothstep(0.36,1.6,-r);
             far_light += vec4(s.rgb,1.0)*a;
             near_light += vec4(s.rgb,1.0)*(b/max(1.0,r*r));
         }
     }
     float coverage = min(1.0,near_light.a * radius * radius / u_circle.w);
     vec3 front = near_light.rgb / max(near_light.a,0.0001);
-    out_col = vec4(mix(far_light.rgb/far_light.a,front,coverage),coverage);
+    if (reach < 0.0) {
+        // The lens can see behind a blurred silhouette. Estimate how much
+        // of this disc misses the foreground, filling it from that side.
+        coverage = (1.0-far_light.a/area)*blur;
+        far_light += vec4(centre.rgb,1.0)*(1.0-blur);
+    }
+    out_col = vec4(mix(far_light.rgb/max(far_light.a,0.00001),front,coverage),coverage);
 }
 "#
