@@ -127,7 +127,9 @@ function makeFbo(kind, w, h) {
     gl.drawBuffers([gl.NONE]);
     gl.readBuffer(gl.NONE);
   } else {
-    const format = !hasFloatColor || kind === 13 ? gl.RGBA8 :
+    // The display cube needs more than 8 bits before interpolation. RGB10_A2
+    // is filterable and renderable in core WebGL2, including the LDR path.
+    const format = kind === 16 ? gl.RGB10_A2 : !hasFloatColor || kind === 13 ? gl.RGBA8 :
       kind === 15 ? gl.R32F : kind === 7 || kind === 8 ? gl.RG16F : gl.R11F_G11F_B10F;
     tex = attachment(gl.COLOR_ATTACHMENT0, format, format === gl.R32F ? gl.NEAREST : gl.LINEAR, w, h);
     if (kind === 2) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);

@@ -23,6 +23,7 @@ priv const BLOOM: i32 = 9
 priv const DISPLAY: i32 = 13
 priv const PROBE: i32 = 14
 priv const HALF_DEPTH: i32 = 15
+priv const LOOK: i32 = 16
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -41,6 +42,8 @@ pub struct Progs {
     pub bloom: u32 = 0
     pub aa: u32 = 0
     pub comp: u32 = 0
+    pub grade: u32 = 0
+    contrast: f32 = 0.0, saturation: f32 = 0.0
     pub mote: u32 = 0
     pub ready: bool = false
 }
@@ -61,7 +64,8 @@ pub fn Progs.compile() -> Progs needs { Gl } {
         sky: Gl.program("sky", POST_VS, SKY_FS)
         bloom: Gl.program("bloom", POST_VS, BLOOM_FS)
         aa: Gl.program("aa", POST_VS, AA_FS)
-        comp: Gl.program("comp", POST_VS, COMP_FS)
+        comp: Gl.program("comp", POST_VS, COMP_FS.replace("#include_grade", GRADE))
+        grade: Gl.program("grade", POST_VS, GRADE_FS.replace("#include_grade", GRADE))
         mote: Gl.program("mote", MOTE_VS, MOTE_FS)
         ready: true
     }
@@ -152,7 +156,7 @@ priv fn contacts(progs: Progs, v: View, g: [f32]) needs { Gl } {
 }
 
 /// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
-pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air, sun_size: f32) needs { Gl } {
+pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air, sun_size: f32) needs { Gl } {
     let quality = Gl.quality()
     let view = Gl.view()
     let limit = Gl.max_side()
@@ -321,6 +325,17 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air, su
         Gl.disable(BLEND)
     }
 
+    // Bake on first use or a grade change. Exposure and white balance
+    // act on linear light before the cube so weather can animate both.
+    if g[91] > 0.5 && (!Gl.allocated(LOOK) || progs.contrast != g[168] || progs.saturation != g[169]) {
+        Gl.use_program(progs.grade)
+        target(LOOK, 512, 512)
+        u4("u_grade", g, 168)
+        Gl.draw_arrays(TRIANGLES, 0, 3)
+        progs.contrast = g[168]
+        progs.saturation = g[169]
+    }
+
     // Only the edge filter needs a display-space intermediate. Diagnostics show raw values.
     let aa = quality >= 1 && view == 0
     if aa { target(DISPLAY, w, h) } else { Gl.release(DISPLAY); target(0, w, h) }
@@ -329,6 +344,8 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air, su
     Gl.bind_fbo_tex(1, BLOOM)
     Gl.uniform_int("u_scene", 0)
     Gl.uniform_int("u_bloom", 1)
+    Gl.bind_fbo_tex(2, LOOK)
+    Gl.uniform_int("u_look", 2)
     u4("u_grade", g, 168)
     Gl.uniform_vec4("u_params", g[79].to_f64(), bloom / spread, g[91].to_f64(), view.to_f64())
     Gl.draw_arrays(TRIANGLES, 0, 3)

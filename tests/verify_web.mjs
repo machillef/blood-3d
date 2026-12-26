@@ -218,6 +218,8 @@ try {
     assert.equal(!!config.targets.low[8], false);
     assert.equal(!!config.targets.low[13], false);
     assert.equal(!!config.targets.medium[13], true);
+    assert.deepEqual(config.targets.high[16], [512, 512]);
+    assert.deepEqual(config.targets.low[16], config.targets.high[16]);
     assert.ok(config.targets.low[2][0] < config.targets.high[2][0]);
     if (process.env.B3D_LDR) assert.ok(!config.hdr && !config.targets.ultra[9]);
     // With a real mouse: the buttons of the page, and a circle in the world.

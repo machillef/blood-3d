@@ -424,27 +424,24 @@ void main() {
 }
 "#
 
-pub const COMP_FS: str = r#"#version 300 es
-precision highp float;
-precision highp sampler2D;
-in vec2 v_uv;
-uniform sampler2D u_scene;
-uniform sampler2D u_bloom;
-uniform vec4 u_params; // exposure, bloom strength, cinematic look, debug view
+/// The neutral curve has a sharp corner where two channels meet. Evaluate
+/// it directly to preserve very dark greys. Both looks share display grading.
+pub const GRADE: str = r#"
 uniform vec4 u_grade; // contrast, saturation, warmth, threshold
-out vec4 out_col;
-
-vec3 develop_neutral(vec3 light) {
-    float low = min(light.r, min(light.g, light.b));
-    float offset = (low < 0.08) ? (low - 6.25 * low * low) : 0.04;
-    vec3 c = light - offset;
-    float peak = max(c.r, max(c.g, c.b));
-    if (peak < 0.76) return c;
-    float d = 0.24;
-    float top = 1.0 - d * d / (peak + d - 0.76);
-    c *= top / peak;
-    return mix(c, vec3(top), 1.0 - 1.0 / (0.15 * (peak - top) + 1.0));
+vec3 display(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    c += 3.0 * (u_grade.x - 1.0) * c * (1.0 - c) * (c - 0.25);
+    c = clamp(mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, u_grade.y), 0.0, 1.0);
+    return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));
 }
+"#
+
+/// A square-root shaped RGB cube for the photographic transform. Red and green
+/// interpolate inside a slice. Adjacent slices interpolate along blue.
+pub const GRADE_FS: str = r#"#version 300 es
+precision highp float;
+out vec4 out_col;
+#include_grade
 
 vec3 develop_agx(vec3 light) {
     mat3 into = mat3(
@@ -467,6 +464,49 @@ vec3 develop_agx(vec3 light) {
 }
 
 void main() {
+    vec2 p = floor(gl_FragCoord.xy);
+    vec2 tile = floor(p/64.0);
+    vec3 cell = vec3(p - 64.0*tile, tile.x + 8.0*tile.y);
+    vec3 t = cell * cell / (63.0 * 63.0);
+    vec3 light = 1.9*t/max(1.0-t, vec3(0.008));
+    out_col = vec4(display(develop_agx(light)), 1.0);
+}
+"#
+
+pub const COMP_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 v_uv;
+uniform sampler2D u_scene;
+uniform sampler2D u_bloom;
+uniform vec4 u_params; // exposure, bloom strength, cinematic look, debug view
+uniform sampler2D u_look;
+out vec4 out_col;
+
+#include_grade
+vec3 develop_neutral(vec3 light) {
+    float low = min(light.r, min(light.g, light.b));
+    float offset = (low < 0.08) ? (low - 6.25 * low * low) : 0.04;
+    vec3 c = light - offset;
+    float peak = max(c.r, max(c.g, c.b));
+    if (peak < 0.76) return c;
+    float d = 0.24;
+    float top = 1.0 - d * d / (peak + d - 0.76);
+    c *= top / peak;
+    return mix(c, vec3(top), 1.0 - 1.0 / (0.15 * (peak - top) + 1.0));
+}
+
+vec3 slice(vec2 p, float blue) {
+    vec2 tile = vec2(mod(blue,8.0), floor(blue/8.0));
+    return texture(u_look, (tile*64.0 + p + 0.5)/512.0).rgb;
+}
+vec3 filmic(vec3 light) {
+    vec3 p = sqrt(light/(1.9+light)) * 63.0;
+    float i = min(62.0, floor(p.b));
+    return mix(slice(p.rg, i), slice(p.rg, i+1.0), p.b-i);
+}
+
+void main() {
     vec3 source = texture(u_scene, v_uv).rgb;
     vec3 light = source * u_params.x;
     if (u_params.w > 0.0 && u_params.w != 6.0 && u_params.w != 7.0) {
@@ -476,10 +516,7 @@ void main() {
     if (u_params.w == 7.0) light = vec3(0.0);
     if (u_params.y > 0.0) light += texture(u_bloom, v_uv).rgb * u_params.y * 0.40;
     light *= 1.0 + vec3(0.22, 0.015, -0.26) * u_grade.z;
-    vec3 c = clamp(u_params.z > 0.5 ? develop_agx(light) : develop_neutral(light), 0.0, 1.0);
-    c += 3.0 * (u_grade.x - 1.0) * c * (1.0 - c) * (c - 0.25);
-    c = clamp(mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, u_grade.y), 0.0, 1.0);
-    vec3 s = mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));
+    vec3 s = u_params.z > 0.5 ? filmic(light) : display(develop_neutral(light));
     float grain = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
     out_col = vec4(s + grain / 255.0, dot(s, vec3(0.299,0.587,0.114)));
 }
