@@ -123,6 +123,26 @@ let motesVao = null, motesBuf = null;
 let actx = null, noiseBuf = null, audioMuted = false, master = null;
 let bank = null, wanted = "", tune = null;
 const takes = new Map(), heard = {};
+const voices = new Set(), buses = new Map();
+let ducking, muteGain;
+function bus(id) {
+  if (id === "master") return master;
+  if (!buses.has(id)) {
+    const gain = new GainNode(actx);
+    gain.connect(id === "music" || id === "sfx" ? master : bus("sfx"));
+    buses.set(id, gain);
+  }
+  return buses.get(id);
+}
+function volume(id, value) {
+  if (!actx || !Number.isFinite(value)) return false;
+  bus(id).gain.setTargetAtTime(Math.max(0, Math.min(1, value)), actx.currentTime, 0.01);
+  return true;
+}
+function duckMusic() {
+  const amount = Math.max(0, ...Array.from(voices, v => v.duck));
+  ducking.gain.setTargetAtTime(10 ** (-amount / 20), actx.currentTime, amount ? 0.004 : 0.05);
+}
 function startMusic() {
   if (!actx || (tune?.id ?? "") === wanted) return;
   const now = actx.currentTime;
@@ -138,7 +158,7 @@ function startMusic() {
   const source = new AudioBufferSourceNode(actx, { buffer: piece.buffers[0], loop: piece.loop !== false });
   const gain = new GainNode(actx, { gain: 0 });
   gain.gain.setValueAtTime(0, now).linearRampToValueAtTime(1, now + 0.8);
-  source.connect(gain).connect(master);
+  source.connect(gain).connect(ducking);
   source.start();
   tune = { id: wanted, source, gain };
 }
@@ -148,7 +168,8 @@ async function decodeBank() {
   const reader = new OfflineAudioContext(1, 1, 48000);
   await Promise.all(Object.entries({ ...bank.manifest.sounds, ...bank.manifest.music }).map(async ([id, entry]) => {
     const buffers = await Promise.all(entry.files.map((f) => reader.decodeAudioData(bank.files[f.file].buffer)));
-    takes.set(id, { buffers, loop: entry.loop, last: -1, at: -1 });
+    const polyphony = Number.isInteger(entry.polyphony) && entry.polyphony > 0 ? entry.polyphony : 16;
+    takes.set(id, { ...entry, polyphony, buffers, last: -1, at: -Infinity });
   }));
   bank.files = null;
 }
@@ -157,9 +178,14 @@ function unlockAudio() {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return;
     actx = new Ctx();
-    master = new GainNode(actx, { gain: audioMuted ? 0 : 1 });
+    master = new GainNode(actx);
+    muteGain = new GainNode(actx, { gain: audioMuted ? 0 : 1 });
     // Holds back the peaks when a lot happens at once.
-    master.connect(new DynamicsCompressorNode(actx, { threshold: -6, knee: 4, ratio: 12, attack: 0.002, release: 0.15 })).connect(actx.destination);
+    const peak = 10 ** (-1.5/20);
+    master.connect(muteGain).connect(new DynamicsCompressorNode(actx, { threshold: -6, knee: 4, ratio: 12, attack: 0.002, release: 0.15 }))
+      .connect(new WaveShaperNode(actx, { curve: new Float32Array([-peak, -0.5, 0, 0.5, peak]) })).connect(actx.destination);
+    ducking = new GainNode(actx);
+    ducking.connect(bus("music"));
     startMusic();
     noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);
     const ch = noiseBuf.getChannelData(0);
@@ -348,7 +374,7 @@ const calls = {
   audio_unlock: unlockAudio,
   audio_muted(m) {
     audioMuted = !!m;
-    if (master) master.gain.value = m ? 0 : 1;
+    if (muteGain) muteGain.gain.value = m ? 0 : 1;
   },
   audio_music(ip, in_) {
     wanted = str(ip, in_);
@@ -361,14 +387,30 @@ const calls = {
     const sound = takes.get(id);
     // Many at the same moment are one louder sound, not a crowd.
     // Right after the first press the context still wakes up, and plays what it was given then.
-    if (audioMuted || !sound || !actx || actx.currentTime - sound.at < 0.04) return;
+    if (audioMuted || !sound || !actx || actx.currentTime - sound.at < (sound.cooldown ?? 40) / 1000) return;
+    const same = [...voices].filter(v => v.id === id);
+    const full = same.length >= sound.polyphony;
+    const priority = sound.priority ?? 50;
+    if (full || voices.size >= 32) {
+      const pool = full ? same : [...voices];
+      const victim = pool.reduce((a,b) => a.priority <= b.priority ? a : b);
+      if (victim.priority > priority) return;
+      victim.gain.gain.setTargetAtTime(0, actx.currentTime, 0.001);
+      victim.source.stop(actx.currentTime + 0.005);
+      voices.delete(victim);
+      if (victim.duck) duckMusic();
+    }
     sound.at = actx.currentTime;
     let take = Math.floor(Math.random() * sound.buffers.length);
     if (take === sound.last) take = (take + 1) % sound.buffers.length;
     sound.last = take;
     heard[id] = (heard[id] ?? 0) + 1;
     const source = new AudioBufferSourceNode(actx, { buffer: sound.buffers[take] });
-    source.connect(new GainNode(actx, { gain })).connect(new StereoPannerNode(actx, { pan: Math.max(-1, Math.min(1, pan)) })).connect(master);
+    const voice = { id, source, priority, gain: new GainNode(actx, { gain }), duck: sound.duck ?? 0 };
+    voices.add(voice);
+    if (voice.duck) duckMusic();
+    source.onended = () => { if (voices.delete(voice) && voice.duck) duckMusic(); };
+    source.connect(voice.gain).connect(new StereoPannerNode(actx, { pan: Math.max(-1, Math.min(1, pan)) })).connect(bus(sound.bus || "sfx"));
     source.start();
   },
   audio_tone(wave, f0, f1, dur, gain, pan) {
@@ -381,7 +423,7 @@ const calls = {
     g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
     p.pan.value = Math.max(-1, Math.min(1, pan));
-    osc.connect(g).connect(p).connect(master);
+    osc.connect(g).connect(p).connect(bus("sfx"));
     osc.start(t); osc.stop(t + dur + 0.02);
   },
   audio_noise(cutoff, dur, gain, pan) {
@@ -393,7 +435,7 @@ const calls = {
     g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
     g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
     p.pan.value = Math.max(-1, Math.min(1, pan));
-    src.connect(flt).connect(g).connect(p).connect(master);
+    src.connect(flt).connect(g).connect(p).connect(bus("sfx"));
     src.start(t); src.stop(t + dur + 0.02);
   },
 };
@@ -553,6 +595,7 @@ async function boot() {
     move: (u, v, dx = 0, dy = 0) => wasm.b3d_web_pointer_move(handle, u, v, dx, dy),
     wheel: (dy) => wasm.b3d_web_wheel(handle, dy),
     sound: () => ({ loaded: takes.size, music: tune?.id ?? "", heard }),
+    volume,
   };
 
   if (location.hash !== "#manual") {

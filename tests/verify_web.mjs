@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
@@ -224,6 +224,70 @@ try {
       console.error("Expected a tower built, enemies beaten and the tower sold, all with the mouse");
       process.exit(1);
     }
+    // Exercise the host imports with a synthetic bank on a separate audio clock.
+    const audio = await browser.newPage();
+    await audio.setContent('<canvas id="gl"></canvas>');
+    const host = readFileSync(new URL("../web/host/host.js", import.meta.url), "utf8");
+    await audio.addScriptTag({ content: host.split("boot().catch")[0] });
+    const mix = await audio.evaluate(async () => {
+      // 100 ms of mono PCM with distinct files so decodeAudioData can detach each input.
+      const wav = new Uint8Array(44 + 9600);
+      const view = new DataView(wav.buffer);
+      wav.set(enc.encode("RIFF....WAVEfmt ....................data"));
+      for (const [i,n] of [[4,9636],[16,16],[24,48000],[28,96000],[40,9600]]) view.setUint32(i,n,true);
+      for (const [i,n] of [[20,1],[22,1],[32,2],[34,16]]) view.setUint16(i,n,true);
+      for (let i=0; i<4800; i++) view.setInt16(44+2*i,1000*Math.sin(i/10),true);
+      const sounds = { low:{priority:1}, legacy:{polyphony:0}, loud:{cooldown:0,priority:90,polyphony:32},
+        cue:{cooldown:0,priority:100,polyphony:1,duck:12,bus:"ui"} };
+      bank = { manifest:{sounds, music:{loop:{}}}, files:{} };
+      for (const [file, entry] of Object.entries({...sounds,...bank.manifest.music})) {
+        entry.files = [{file}];
+        bank.files[file] = wav.slice();
+      }
+      await decodeBank();
+      window.AudioContext = class extends OfflineAudioContext {
+        constructor() { super(2,48000,48000); }
+        // Let the host schedule procedural effects before offline rendering begins.
+        get state() { return "running"; }
+      };
+      wasm = {memory:{buffer:new ArrayBuffer(16)}};
+      const play = id => {
+        new Uint8Array(wasm.memory.buffer).set(enc.encode(id));
+        calls.audio_play(0,id.length,1,0);
+      };
+      wanted = "loop";
+      unlockAudio();
+      play("legacy"); play("legacy");
+      for (let i=0; i<31; i++) play("loud");
+      play("low"); play("cue"); play("cue");
+      const ids = [...voices].map(v => v.id);
+      calls.audio_muted(true);
+      volume("master",0.5);
+      const muted = actx.suspend(0.05), recovered = actx.suspend(0.5);
+      const done = actx.startRendering();
+      await muted;
+      const duck = ducking.gain.value;
+      calls.audio_muted(false);
+      volume("sfx",0);
+      volume("music",0);
+      await actx.resume();
+      await recovered;
+      const masterLevel = master.gain.value, recovery = ducking.gain.value;
+      calls.audio_tone(0,440,440,0.1,1,0);
+      calls.audio_noise(1000,0.1,1,0);
+      await actx.resume();
+      const pcm = (await done).getChannelData(0);
+      const peak = (start,end) => Math.max(...pcm.slice(start,end).map(Math.abs));
+      return {heard,ids,duck,recovery,masterLevel,muted:peak(0,2200),audible:peak(3000,4800),sfx:peak(24000,32000)};
+    });
+    assert.deepEqual(mix.heard,{legacy:1,loud:31,cue:2});
+    assert.equal(mix.ids.length,32);
+    assert.equal(mix.ids.filter(id => id === "cue").length,1);
+    assert(!mix.ids.includes("legacy"));
+    assert(mix.duck < 0.26 && mix.recovery > 0.99);
+    assert(Math.abs(mix.masterLevel - 0.5) < 0.001);
+    assert(mix.muted === 0 && mix.audible > 0.001 && mix.sfx < 0.00001, JSON.stringify(mix));
+    await audio.close();
   } else {
     console.log(JSON.stringify({ mode, initial, errors }, null, 2));
     if (errors.length > 0) process.exit(1);
