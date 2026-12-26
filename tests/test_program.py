@@ -1146,6 +1146,15 @@ class Live(Program):
     def game(self, *args):
         return [str(Path(PROGRAM).with_name("lamplighter")), "--scene", str(ROOT / "games" / "lamplighter" / "scene.json"), *map(str, args)]
 
+    def test_arcane_campaign_survives_the_three_bosses(self):
+        game = ROOT / "games/arcane"
+        run = subprocess.run([Path(PROGRAM).with_name("arcane"), "--scene", game / "scene.json",
+                              "--keys", (game / "campaign.keys").read_text(), "--at", "23792,48148,72504"],
+                             capture_output=True, text=True, timeout=60, check=True)
+        wins = [s["game"] for s in json.loads(run.stdout)]
+        self.assertEqual([(g["chapter"], g["phase"], g["lives"], g["kills"]) for g in wins],
+                         [(1, "won", 20, 198), (2, "won", 20, 200), (3, "won", 17, 240)])
+
     def test_arcane_can_rehearse_from_a_saved_wave(self):
         save = self.dir / "save.json"
 

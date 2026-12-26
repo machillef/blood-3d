@@ -38,3 +38,23 @@ node tests/verify_web.mjs dist/arcane.html build/web-verify arcane
 Use a fresh offline build (`B3D_DIR_ONLY` unset). Inspect the reported game
 state and screenshots in `build/web-verify/`. This exercises the WebAssembly
 game through the HUD and mouse, separately from the headless purchase check.
+
+## Replaying the campaign
+
+[The keyboard run](campaign.keys) plays all three courts on Normal, in order,
+starting with an empty journal. It builds and upgrades towers using the normal
+inputs and calls down spells. The external test checks lives and kills at each
+victory. After building the native game and offline HTML, compare both builds
+at the brood release, crowds, bosses and wins in a single pass.
+
+```sh
+python3 -m unittest discover -s tests -p test_program.py -k arcane_campaign
+node tools/web-frame.mjs dist/arcane.html build/campaign --native build/arcane \
+  --script games/arcane/campaign.keys --quality high \
+  --at 390,6223,16174,21698,23792,24178,43658,46728,48148,48538,68212,70380,72504
+```
+
+Add `--states` to skip screenshots. A match checks the game state, pose and
+16:9 camera. Inspect the images separately. An animation can change the pose
+without changing who gets hit. Keep splash centres and chain distances on
+the road even when a target leaps.
