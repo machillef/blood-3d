@@ -88,10 +88,13 @@ class Sprigs(Batch):
 
     def fan(self, origin, tip, width, angle, col):
         lo, hi = Vector(origin), Vector(tip)
-        right = Vector((cos(angle), sin(angle), 0)) * 0.5 * width
-        points = [lo - right, lo + right, hi + right, hi - right]
-        self.faces.append(self.ring([tuple(p) for p in points], col))
-        self.uv.extend([(0, 0), (1, 0), (1, 1), (0, 1)])
+        # Taper to the outline of spray(), leaving a margin for its mips.
+        # The same four vertices cover 23% less area in each pass.
+        right = Vector((cos(angle), sin(angle), 0)) * width
+        corners = [(0.015, 0), (1, 0), (0.79, 1), (0.23, 1)]
+        points = [tuple(lo.lerp(hi, v) + right * (u - 0.5)) for u, v in corners]
+        self.faces.append(self.ring(points, col))
+        self.uv.extend(corners)
 
     def object(self):
         return super().object(uvs=self.uv)
