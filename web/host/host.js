@@ -273,6 +273,7 @@ const calls = {
     texs.set(0, makeWhiteTex());
   },
   gl_upload_joints(jp, jn) {
+    gl.activeTexture(gl.TEXTURE15);
     const count = Math.max(1, (jn / 12) | 0);
     gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex());
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, count, 0, gl.RGBA, gl.FLOAT, f32v(jp, count * 12));
