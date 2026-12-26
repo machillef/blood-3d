@@ -27,6 +27,7 @@ priv const LOOK: i32 = 16
 priv const MIRROR: i32 = 17
 priv const CLOUDS: i32 = 18
 priv const HAZE: i32 = 19
+priv const SUPERSAMPLED: i32 = 20
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -82,9 +83,9 @@ pub fn Progs.compile() -> Progs needs { Gl } {
         sky: Gl.program("sky", POST_VS, SKY_FS)
         bloom: Gl.program("bloom", POST_VS, BLOOM_FS)
         aa: Gl.program("aa", POST_VS, AA_FS)
-        resolve: Gl.program("resolve", POST_VS, RESOLVE_FS)
-        comp: Gl.program("comp", POST_VS, COMP_FS.replace("#include_grade", GRADE))
-        grade: Gl.program("grade", POST_VS, GRADE_FS.replace("#include_grade", GRADE))
+        resolve: Gl.program("resolve", POST_VS, RESOLVE_FS.replace("#include_output", OUTPUT))
+        comp: Gl.program("comp", POST_VS, COMP_FS.replace("#include_grade", GRADE).replace("#include_output", OUTPUT))
+        grade: Gl.program("grade", POST_VS, GRADE_FS.replace("#include_grade", GRADE).replace("#include_output", OUTPUT))
         mote: Gl.program("mote", MOTE_VS, MOTE_FS)
         ready: true
     }
@@ -480,8 +481,11 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
 
     // Only the edge filter needs a display-space intermediate. Diagnostics show raw values.
     let aa = quality >= 1 && view == 0
-    if aa { target(DISPLAY, w, h) } else { Gl.release(DISPLAY); target(0, w, h) }
+    let display = if zoom > 1.0 { SUPERSAMPLED } else { DISPLAY }
+    Gl.release(if zoom > 1.0 { DISPLAY } else { SUPERSAMPLED })
+    if aa { target(display, w, h) } else { Gl.release(DISPLAY); target(0, w, h) }
     Gl.use_program(progs.comp)
+    Gl.uniform_int("u_linear", if zoom > 1.0 { 1 } else { 0 })
     Gl.bind_fbo_tex(0, SCENE)
     Gl.bind_fbo_tex(1, BLOOM)
     Gl.uniform_int("u_scene", 0)
@@ -497,7 +501,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
             Gl.use_program(progs.resolve)
             Gl.uniform_int("u_box", if zoom == 2.0 { 1 } else { 0 })
         } else { Gl.use_program(progs.aa) }
-        Gl.bind_fbo_tex(0, DISPLAY)
+        Gl.bind_fbo_tex(0, display)
         Gl.uniform_int("u_tex", 0)
         Gl.draw_arrays(TRIANGLES, 0, 3)
     }

@@ -139,7 +139,7 @@ function makeFbo(kind, w, h) {
     // is filterable and renderable in core WebGL2, including the LDR path.
     // Half-float alone guarantees RGBA16F. With neither extension the scene
     // keeps headroom by storing scaled light with hardware sRGB companding.
-    const format = kind === 18 ? gl.R8 : kind === 19 ? gl.RGBA16F :
+    const format = kind === 20 ? gl.SRGB8_ALPHA8 : kind === 18 ? gl.R8 : kind === 19 ? gl.RGBA16F :
       kind === 17 || kind === 16 || kind === 14 ? gl.RGB10_A2 : kind === 13 ? gl.RGBA8 :
       !hasFloatColor ? gl.SRGB8_ALPHA8 : !fullFloat ? gl.RGBA16F :
       kind === 15 ? gl.R32F : kind === 7 || kind === 8 ? gl.RG16F : gl.R11F_G11F_B10F;
