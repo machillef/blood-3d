@@ -271,7 +271,13 @@ vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, f
     if (aerial) {
         vec4 haze = textureLod(u_haze,gl_FragCoord.xy*u_frame.xy,0.0);
         float amount = extinction(at,depth,v.y);
-        vec3 in_light = amount*(haze.a > 0.0001 ? haze.rgb/haze.a : 0.38*u_horizon.rgb);
+        // A nearby silhouette can contribute almost no optical depth
+        // but still catch an entire point light. Do not stretch that
+        // light along a much longer ray. Fill the gap with sky and sun.
+        float scale = min(1.5, amount / max(0.0001, haze.a));
+        float phase = 0.106 / (1.16 + 0.8*dot(v,u_sun_dir.xyz));
+        vec3 sky = 0.38*u_horizon.rgb + 0.5*phase*u_sun_color.rgb;
+        vec3 in_light = haze.rgb*scale + sky*max(0.0, amount-haze.a*scale);
         if (view == 9) return 6.0*in_light;
         sum = sum*(1.0-amount) + in_light;
     } else if (view == 9) return vec3(0.0);
