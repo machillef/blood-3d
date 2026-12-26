@@ -150,7 +150,7 @@ Run the default build again before sharing or verifying the offline file.
 
 ![A meteor strikes in Arcane Courtyard](docs/renders/web-effects.png)
 
-- **`Stage.sound`** plays a recorded sound by name, and `Stage.music` names the piece that loops now. They come from the folder `sounds` beside the scene, which [blood-audio](https://github.com/machillef/blood-audio) writes with `export`. Arcane Courtyard keeps its recipe in [`audio.json`](games/arcane/sounds/audio.json). The files are `.wav`, so they add to the size of the page. Browser only for now. `Stage.tone` and `Stage.noise` need no files.
+- **`Stage.sound`** plays a sound by name, and `Stage.music` selects a piece. Use [blood-audio](https://github.com/machillef/blood-audio) `export` to write `sounds` beside the scene. WAV is the default; `--codec opus` reduces download size for browsers with Ogg Opus decoding. Both pack modes use the manifest. The browser respects `bus`, `cooldown` (ms, 40 if absent), `polyphony`, `priority` and `duck` (music attenuation in dB). Up to 32 effects play concurrently. After unlocking audio, `__B3D.volume("music", 0.5)` adjusts a bus from 0 to 1; custom effect buses feed `sfx`. `Stage.tone` and `Stage.noise` need no files.
 - **`Stage.spawn`** puts one more of a node in the scene while the game runs.
 - Not there yet: moving obstacles and ray-traced reflections in the WebGL2 backend.
 - `blood-3d pace SCENE` measures how fast a scene plays. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
