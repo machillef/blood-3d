@@ -1,0 +1,151 @@
+/// One lighting model for meshes and the procedural plane.
+namespace b3d_web
+
+pub const LIGHT: str = r#"
+uniform mat4 u_sun_vp;
+uniform vec4 u_eye;
+uniform vec4 u_sun_dir;    // xyz=dir, w=texel_world
+uniform vec4 u_sun_color;
+uniform vec4 u_zenith;     // xyz=zenith, w=lamp_count
+uniform vec4 u_horizon;    // xyz=horizon, w=floor_y
+uniform vec4 u_ground;     // xyz=ground, w=exposure
+uniform vec4 u_fog;        // x=start, y=end, z=passes, w=look
+uniform vec4 u_lamps[16];  // pairs: (pos.xyz, range), (color.rgb, 0)
+
+uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digits it has.
+
+uniform sampler2D u_contact;
+uniform vec4 u_surface; // contact strength, probe mix, quality, diagnostic
+uniform vec4 u_frame;   // reciprocal dimensions, shadow resolution, sun size
+#include_lens
+#include_probe
+
+vec3 sky_col(vec3 dir) {
+    return mix(u_horizon.rgb, u_zenith.rgb, smoothstep(0.0, 0.7, dir.y));
+}
+
+// Tent PCF with pairs of adjacent weights folded into each bilinear comparison.
+// Work in texels, keeping the kernel centred as the receiver crosses a texel.
+float sun_vis(vec3 at, vec3 flat_n) {
+    float side = clamp(dot(flat_n, u_sun_dir.xyz), 0.02, 1.0);
+    float sine = sqrt(max(0.0, 1.0 - side * side));
+    float slope = min(sine / side, 3.0);
+    float size = u_frame.z;
+    float step_m = u_sun_dir.w * (2048.0 / size);
+    bool wide = u_surface.z >= 2.0 && u_frame.w > 0.5;
+    float bias = wide ? 1.35 : 1.0;
+    vec3 lifted = at + flat_n * step_m * (0.32 + 1.18*sine) * bias;
+    vec3 sc = (u_sun_vp * vec4(lifted,1.0)).xyz;
+    float z = sc.z - (0.22 + 0.53*slope) * bias * 0.5 / size;
+    vec2 uv = sc.xy * 0.5 + 0.5;
+    if (any(lessThan(uv,vec2(0.0))) || any(greaterThan(uv,vec2(1.0))) || z <= 0.0 || z >= 1.0) return 1.0;
+    if (u_surface.z < 0.5 || u_frame.w == 0.0) return texture(u_sun_map,vec3(uv,z));
+    vec2 pos = uv * size - 0.5;
+    vec2 base = floor(pos) + 0.5;
+    vec2 f = fract(pos);
+    if (!wide) {
+        vec2 a = 3.0 - 2.0*f, b = 1.0 + 2.0*f;
+        vec2 p = (base - 1.0 + (2.0-f)/a) / size;
+        vec2 q = (base + 1.0 + f/b) / size;
+        return (a.x*a.y*texture(u_sun_map,vec3(p,z)) +
+                b.x*a.y*texture(u_sun_map,vec3(q.x,p.y,z)) +
+                a.x*b.y*texture(u_sun_map,vec3(p.x,q.y,z)) +
+                b.x*b.y*texture(u_sun_map,vec3(q,z))) / 16.0;
+    }
+    vec2 a = 3.0 - 2.0*f, b = 1.0 + 2.0*f;
+    vec2 p = (base - 2.0 + (2.0-f)/a) / size;
+    vec2 q = (base + (2.0+f)*0.2) / size;
+    vec2 r = (base + 2.0 + f/b) / size;
+    return (a.x*a.y*texture(u_sun_map,vec3(p,z)) + 5.0*a.y*texture(u_sun_map,vec3(q.x,p.y,z)) + b.x*a.y*texture(u_sun_map,vec3(r.x,p.y,z))
+          + a.x*5.0*texture(u_sun_map,vec3(p.x,q.y,z)) + 25.0*texture(u_sun_map,vec3(q,z)) + b.x*5.0*texture(u_sun_map,vec3(r.x,q.y,z))
+          + a.x*b.y*texture(u_sun_map,vec3(p.x,r.y,z)) + 5.0*b.y*texture(u_sun_map,vec3(q.x,r.y,z)) + b.x*b.y*texture(u_sun_map,vec3(r,z))) / 81.0;
+}
+
+vec3 ggx_spec(vec3 n, vec3 v, vec3 l, float rough, vec3 f0) {
+    vec3 h = normalize(v + l);
+    float nl = max(dot(n, l), 0.0);
+    float nv = max(dot(n, v), 1e-3);
+    float nh = max(dot(n, h), 0.0);
+    float a = max(rough * rough, 0.003);
+    float d = nh * nh * (a * a - 1.0) + 1.0;
+    float k = a * 0.5;
+    float vis = 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
+    vec3 f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+    return f * min(a * a / (3.14159265 * d * d) * vis * nl, 60.0);
+}
+
+vec3 env_around(vec3 r, float rough) {
+    float blur = 0.04 + rough * 0.9;
+    vec3 far_c = mix(u_ground.rgb, sky_col(normalize(vec3(r.x, max(r.y, 0.0) + rough * 0.3, r.z))), smoothstep(-blur, blur, r.y));
+    return far_c + u_sun_color.rgb * 0.22 * pow(max(dot(r, u_sun_dir.xyz), 0.0), mix(20.0, 3.0, rough));
+}
+
+vec3 indirect(vec3 n, vec3 v, float rough, vec3 diffuse, vec3 f0, float ao) {
+    float nv = clamp(dot(n,v), 0.0, 1.0);
+    vec3 r = reflect(-v,n);
+    float spec_ao = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    vec3 env = vec3(0.0);
+    if (u_surface.y > 0.0) {
+        vec2 uv = sky_uv(r);
+        float level = rough * 5.0;
+        vec3 w = mix(layer(uv, floor(level)), layer(uv, min(floor(level)+1.0,5.0)), fract(level));
+        vec2 brdf = layer(vec2(nv,rough), 7.0).rg;
+        env = sky_light(layer(sky_uv(n),6.0)) * diffuse * ao;
+        env += sky_light(w) * (f0 * brdf.x + brdf.y) * spec_ao;
+        if (u_surface.y == 1.0) return env;
+    }
+    vec3 top = mix(u_horizon.rgb, u_zenith.rgb, 0.4);
+    vec3 fill = diffuse * mix(u_ground.rgb, top, 0.5 + 0.5*n.y) * ao;
+    vec4 q = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float e = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
+    fill += env_around(r, rough) * spec_ao * (f0 * (-1.04 * e + q.z) + (1.04 * e + q.w));
+    return mix(fill, env, u_surface.y);
+}
+
+vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, float rough, float ao, vec3 emission, bool solid) {
+    float depth = eye_depth(gl_FragCoord.z);
+    if (solid && u_surface.x > 0.0) {
+        vec2 sample_ao = textureLod(u_contact, gl_FragCoord.xy * u_frame.xy, 0.0).rg;
+        float dz = abs(depth - sample_ao.y) / max(radius(depth), 1e-5);
+        float blocked = (1.0 - sample_ao.x) * (1.0 - smoothstep(0.09, 0.62, dz));
+        // A baked crevice and a screen-space crevice may be the same occluder.
+        ao = min(ao, max(0.08, 1.0 - blocked * u_surface.x));
+    }
+    int view = int(u_surface.w);
+    if (view == 1) return vec3(u_lens.z > 0.0 ? depth / (u_lens.z * 100.0) : 0.5 + depth / (2.0*u_lens.w));
+    if (view == 2) return n * 0.5 + 0.5;
+    if (view == 3) return vec3(ao);
+    if (view == 4) return vec3(sun_vis(at, flat_n));
+    if (view == 5) return vec3(rough);
+    if (view == 8) return pow(max(albedo,vec3(0.0)),vec3(1.0/2.2));
+
+    vec3 diffuse = albedo * (1.0 - metal);
+    vec3 f0 = mix(vec3(0.04), albedo, metal);
+    vec3 sum = indirect(n,v,rough,diffuse,f0,ao);
+    if (view == 6) return sum;
+    sum += emission;
+    float nl = max(dot(n,u_sun_dir.xyz),0.0);
+    if (nl > 0.0) {
+        float vis = sun_vis(at, flat_n);
+        sum += vis * u_sun_color.rgb * (diffuse / 3.14159265 * nl + ggx_spec(n,v,u_sun_dir.xyz,rough,f0));
+    }
+
+    int lamp_count = int(u_zenith.w + 0.5);
+    for (int i = 0; i < 8; i++) {
+        if (i >= lamp_count) break;
+        vec4 lp = u_lamps[i * 2];
+        vec3 lc = u_lamps[i * 2 + 1].rgb;
+        vec3 to = lp.xyz - at;
+        float d2 = max(dot(to, to), 1e-4);
+        vec3 l = to / sqrt(d2);
+        float ratio = d2 / (lp.w * lp.w);
+        float fade = clamp(1.0 - ratio * ratio, 0.0, 1.0);
+        fade *= fade;
+        float front = max(dot(n, l), 0.0);
+        if (front * fade <= 0.0 || dot(flat_n, l) <= -0.05) continue;
+        sum += lc * fade / max(d2, 0.01) * (diffuse / 3.14159265 * front + ggx_spec(n, v, l, rough, f0));
+    }
+    if (u_fog.y > 0.0) sum = mix(sum, u_horizon.rgb, smoothstep(u_fog.x,u_fog.y,distance(at,u_eye.xyz)));
+    return sum;
+}
+"#

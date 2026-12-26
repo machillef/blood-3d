@@ -6,7 +6,6 @@ priv const CULL_FACE: u32 = 0x0b44
 priv const BLEND: u32 = 0x0be2
 priv const FRONT: u32 = 0x0404
 priv const BACK: u32 = 0x0405
-priv const LESS: u32 = 0x0201
 priv const LEQUAL: u32 = 0x0203
 priv const ONE: u32 = 1
 priv const SRC_ALPHA: u32 = 0x0302
@@ -16,8 +15,12 @@ priv const DEPTH_BIT: u32 = 0x0100
 priv const TRIANGLES: u32 = 4
 priv const SHADOW: i32 = 1
 priv const SCENE: i32 = 2
+priv const DEPTH: i32 = 6
+priv const RAW_SHADE: i32 = 7
+priv const CONTACT: i32 = 8
 priv const BLOOM: i32 = 9
 priv const DISPLAY: i32 = 13
+priv const PROBE: i32 = 14
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -25,6 +28,10 @@ pub struct Progs {
     pub part: u32 = 0
     pub shadow: u32 = 0
     pub floor: u32 = 0
+    pub floor_depth: u32 = 0
+    pub contact: u32 = 0
+    pub bilateral: u32 = 0
+    pub probe: u32 = 0
     pub sky: u32 = 0
     pub bloom: u32 = 0
     pub aa: u32 = 0
@@ -34,10 +41,15 @@ pub struct Progs {
 }
 
 pub fn Progs.compile() -> Progs needs { Gl } {
+    let light = LIGHT.replace("#include_lens", LENS).replace("#include_probe", PROBE_SAMPLE)
     Progs {
-        part: Gl.program(PART_VS, PART_FS)
+        part: Gl.program(PART_VS, PART_FS.replace("#include_light", light))
         shadow: Gl.program(SHADOW_VS, SHADOW_FS)
-        floor: Gl.program(FLOOR_VS, FLOOR_FS)
+        floor: Gl.program(FLOOR_VS, FLOOR_FS.replace("#include_light", light))
+        floor_depth: Gl.program(FLOOR_VS, FLOOR_DEPTH_FS)
+        contact: Gl.program(POST_VS, CONTACT_FS.replace("#include_lens", LENS))
+        bilateral: Gl.program(POST_VS, BILATERAL_FS.replace("#include_lens", LENS))
+        probe: Gl.program(POST_VS, PROBE_FS)
         sky: Gl.program(POST_VS, SKY_FS)
         bloom: Gl.program(POST_VS, BLOOM_FS)
         aa: Gl.program(POST_VS, AA_FS)
@@ -67,15 +79,82 @@ priv fn u4(name: str, g: [f32], at: u64) needs { Gl } {
     Gl.uniform_vec4(name, g[at].to_f64(), g[at + 1].to_f64(), g[at + 2].to_f64(), g[at + 3].to_f64())
 }
 
-/// Renders one `b3d.Packed` frame through WebGL2: sun shadow map -> HDR PBR scene -> bloom -> Neutral/AgX tone mapping.
-/// `motes` are the rows of `b3d.Fx`.
-pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
+/// Dimensions and effects in use for this frame. Input and the HUD always use the full canvas.
+@derive(Copy)
+priv struct View {
+    w: i32, h: i32, map: i32, quality: i32, debug: i32
+    contact: f32, probe: f32, sun_size: f32
+}
+
+priv fn lens(g: [f32]) needs { Gl } {
+    let half_y = math.Vec3.new(g[96],g[97],g[98]).length()
+    let half_x = math.Vec3.new(g[92],g[93],g[94]).length()
+    let scale = if g[99] < 0.0 { -g[99] / half_y } else { 1.0 }
+    Gl.uniform_vec4("u_lens", (half_x * scale).to_f64(), (half_y * scale).to_f64(), g[99].to_f64(), g[103].to_f64())
+}
+
+priv fn light(g: [f32], v: View) needs { Gl } {
+    Gl.uniform_mat4("u_view_proj", g[0..16])
+    Gl.uniform_mat4("u_sun_vp", g[16..32])
+    u4("u_eye", g, 48)
+    u4("u_sun_dir", g, 52)
+    u4("u_sun_color", g, 56)
+    u4("u_zenith", g, 68)
+    u4("u_horizon", g, 72)
+    u4("u_ground", g, 76)
+    u4("u_fog", g, 88)
+    Gl.uniform_vec4v("u_lamps", g[104..168])
+    Gl.uniform_int("u_sun_map", 5)
+    Gl.uniform_int("u_contact", 7)
+    Gl.uniform_int("u_probe", 8)
+    Gl.uniform_vec4("u_frame", 1.0 / v.w.to_f64(), 1.0 / v.h.to_f64(), v.map.to_f64(), v.sun_size.to_f64())
+    Gl.uniform_vec4("u_surface", v.contact.to_f64(), v.probe.to_f64(), v.quality.to_f64(), v.debug.to_f64())
+    lens(g)
+}
+
+/// The two half-resolution passes read from different targets. Unbind the
+/// scene framebuffer before sampling its depth, even with depth writes off.
+priv fn contacts(progs: Progs, v: View, g: [f32]) needs { Gl } {
+    let w = (v.w + 1) / 2
+    let h = (v.h + 1) / 2
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULL_FACE)
+    target(RAW_SHADE, w, h)
+    Gl.use_program(progs.contact)
+    lens(g)
+    Gl.uniform_int("u_depth", 0)
+    Gl.uniform_int("u_samples", if v.quality >= 3 { 16 } else { 9 })
+    Gl.bind_fbo_tex(0, DEPTH)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+    target(CONTACT, w, h)
+    Gl.use_program(progs.bilateral)
+    lens(g)
+    Gl.uniform_int("u_tex", 0)
+    Gl.bind_fbo_tex(0, RAW_SHADE)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+    target(SCENE, v.w, v.h)
+    Gl.enable(DEPTH_TEST)
+}
+
+/// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
+pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air, sun_size: f32) needs { Gl } {
     let quality = Gl.quality()
     let view = Gl.view()
     let shadow_res = if quality == 0 { 1024i32 } else if quality == 3 { 4096 } else { 2048 }
     let scale: i32 = if quality == 0 { 68 } else if quality == 1 { 85 } else { 100 }
     let w = std.num.max(p.w.to_i32() * scale / 100, 1)
     let h = std.num.max(p.h.to_i32() * scale / 100, 1)
+    let v = View { w, h, map: shadow_res, quality, debug: view, sun_size,
+        probe: if quality >= 1 && Gl.hdr() { air.probe } else { 0.0 }
+        contact: if quality >= 2 && Gl.hdr() { air.contact } else { 0.0 } }
+    if v.probe > 0.0 && !Gl.allocated(PROBE) {
+        target(PROBE, 96, 96 * 8)
+        Gl.disable(DEPTH_TEST)
+        Gl.disable(BLEND)
+        Gl.disable(CULL_FACE)
+        Gl.use_program(progs.probe)
+        Gl.draw_arrays(TRIANGLES, 0, 3)
+    }
     let g = p.globals
     let draw_count = p.draws.len() / 9
 
@@ -117,31 +196,38 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
     Gl.use_program(progs.shadow)
     Gl.uniform_mat4("u_sun_vp", g[0..16])
     for n in 0..draw_count { if p.parts[n * 44 + 23].abs() < 2.5 { skip_backs(p, n); draw_shape(p, n) } }
+    if g[83] >= 0.0 && v.contact > 0.0 {
+        Gl.disable(CULL_FACE)
+        Gl.use_program(progs.floor_depth)
+        Gl.uniform_mat4("u_view_proj", g[0..16])
+        u4("u_center", g, 84)
+        u4("u_horizon", g, 72)
+        Gl.draw_arrays(TRIANGLES, 0, 6)
+    }
     Gl.color_mask(true, true, true, true)
+    if v.contact > 0.0 { contacts(progs, v, g) } else { Gl.release(RAW_SHADE); Gl.release(CONTACT) }
 
-    // 2b. Opaque & Cutout PBR Parts
-    Gl.enable(DEPTH_TEST)
-    Gl.depth_mask(true)
-    Gl.disable(BLEND)
-    Gl.bind_fbo_tex(5, 1)
+    Gl.bind_fbo_tex(5, SHADOW)
     Gl.bind_fbo_tex(6, 5)
+    Gl.bind_fbo_tex(7, CONTACT)
+    Gl.bind_fbo_tex(8, PROBE)
+    // The plane is coplanar with some games' own ground. Draw it first at equal depth.
+    if g[83] >= 0.0 {
+        Gl.disable(CULL_FACE)
+        Gl.use_program(progs.floor)
+        light(g, v)
+        u4("u_floor", g, 80)
+        u4("u_center", g, 84)
+        Gl.draw_arrays(TRIANGLES, 0, 6)
+    }
+
     Gl.use_program(progs.part)
-    Gl.uniform_mat4("u_view_proj", g[0..16])
-    Gl.uniform_mat4("u_sun_vp", g[16..32])
-    u4("u_eye", g, 48)
-    u4("u_sun_dir", g, 52)
-    u4("u_sun_color", g, 56)
-    u4("u_zenith", g, 68)
-    u4("u_horizon", g, 72)
-    u4("u_ground", g, 76)
-    u4("u_fog", g, 88)
-    Gl.uniform_vec4v("u_lamps", g[104..168])
+    light(g, v)
     Gl.uniform_int("u_albedo", 0)
     Gl.uniform_int("u_normal", 1)
     Gl.uniform_int("u_rough", 2)
     Gl.uniform_int("u_glow_map", 3)
     Gl.uniform_int("u_ao_map", 4)
-    Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_int("u_joints", 6)
 
     let trans: Vec<u64> = []
@@ -151,33 +237,11 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
         draw_part(p, n)
     }
 
-    // 2b. Procedural Ground Floor, after the parts that hide most of it
-    Gl.disable(CULL_FACE)
-    if g[83] >= 0.0 {
-        Gl.use_program(progs.floor)
-        Gl.uniform_mat4("u_view_proj", g[0..16])
-        Gl.uniform_mat4("u_sun_vp", g[16..32])
-        u4("u_eye", g, 48)
-        u4("u_sun_dir", g, 52)
-        u4("u_sun_color", g, 56)
-        u4("u_zenith", g, 68)
-        u4("u_horizon", g, 72)
-        u4("u_ground", g, 76)
-        u4("u_floor", g, 80)
-        u4("u_center", g, 84)
-        u4("u_fog", g, 88)
-        Gl.uniform_vec4v("u_lamps", g[104..168])
-        Gl.uniform_int("u_sun_map", 5)
-        // Ground of the game's own at the same height stays in front.
-        Gl.depth_func(LESS)
-        Gl.draw_arrays(TRIANGLES, 0, 6)
-        Gl.depth_func(LEQUAL)
-    }
-
     // 2c. Sky Dome, only where nothing else is
     Gl.depth_mask(false)
     Gl.disable(CULL_FACE)
     Gl.use_program(progs.sky)
+    Gl.uniform_int("u_view", view)
     u4("u_zenith", g, 68)
     u4("u_horizon", g, 72)
     u4("u_ray_x", g, 92)
@@ -186,7 +250,7 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
     Gl.draw_arrays(TRIANGLES, 0, 3)
 
     // 2d. Alpha-Blended Parts (back-to-front by distance from eye)
-    if trans.len() > 0 {
+    if trans.len() > 0 && (view == 0 || view == 7) {
         let eye = math.Vec3.new(g[48], g[49], g[50])
         for i in 1..trans.len() {
             let k = i
@@ -208,7 +272,7 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
     Gl.disable(CULL_FACE)
 
     // 2e. Sparks, smoke and fire, already in order. Their light is multiplied by their cover beforehand.
-    if motes.len() > 0 {
+    if motes.len() > 0 && (view == 0 || view == 7) {
         Gl.use_program(progs.mote)
         Gl.uniform_mat4("u_view_proj", g[0..16])
         u4("u_ray_x", g, 92)

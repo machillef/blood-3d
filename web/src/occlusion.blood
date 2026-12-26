@@ -1,0 +1,100 @@
+/// Contact shade from the opaque depth prepass. No normals buffer or camera inverse.
+namespace b3d_web
+
+pub const FLOOR_DEPTH_FS: str = r#"#version 300 es
+precision highp float;
+void main() {}
+"#
+
+/// The camera looks down -Z. A negative near distance marks an orthographic lens.
+/// Sampling and shading use the same projection and zero-to-one window depth.
+pub const LENS: str = r#"
+uniform vec4 u_lens; // half width and height at unit depth, near, far
+float eye_depth(float z) {
+    if (u_lens.z < 0.0) return (2.0 * z - 1.0) * u_lens.w;
+    return u_lens.z / (1.0 - z * (1.0 - u_lens.z / u_lens.w));
+}
+float radius(float distance) {
+    return u_lens.z < 0.0 ? 0.085 * u_lens.y : 0.026 * distance;
+}
+"#
+
+pub const CONTACT_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 v_uv;
+uniform sampler2D u_depth;
+uniform int u_samples;
+out vec2 shade;
+#include_lens
+
+vec3 position_at(ivec2 at, ivec2 size) {
+    at = clamp(at, ivec2(0), size - 1);
+    float distance = eye_depth(texelFetch(u_depth, at, 0).r);
+    vec2 uv = (vec2(at) + 0.5) / vec2(size);
+    vec2 xy = (2.0 * uv - 1.0) * u_lens.xy;
+    return vec3(xy * (u_lens.z < 0.0 ? 1.0 : distance), -distance);
+}
+
+void main() {
+    ivec2 size = textureSize(u_depth, 0);
+    ivec2 at = ivec2(v_uv * vec2(size));
+    vec3 p = position_at(at, size);
+    if (-p.z >= 0.999 * u_lens.w) {
+        shade = vec2(1.0, min(u_lens.w, 65000.0));
+        return;
+    }
+    // Use the neighbour on this side of the silhouette on each axis.
+    vec3 r = position_at(at + ivec2(1,0), size) - p;
+    vec3 l = p - position_at(at - ivec2(1,0), size);
+    vec3 u = position_at(at + ivec2(0,1), size) - p;
+    vec3 d = p - position_at(at - ivec2(0,1), size);
+    vec3 dx = at.x == 0 || (at.x < size.x - 1 && abs(r.z) < abs(l.z)) ? r : l;
+    vec3 dy = at.y == 0 || (at.y < size.y - 1 && abs(u.z) < abs(d.z)) ? u : d;
+    vec3 n = cross(dx,dy);
+    n *= inversesqrt(max(dot(n,n), 1e-20));
+
+    float rad = radius(-p.z);
+    float pixels = rad * float(size.y) / (2.0 * u_lens.y * (u_lens.z < 0.0 ? 1.0 : -p.z));
+    float turn = 6.2831853 * fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056,0.00583715))));
+    vec2 dir = vec2(cos(turn), sin(turn));
+    float blocked = 0.0;
+    for (int i = 0; i < 16; ++i) {
+        if (i == u_samples) break;
+        float t = (float(i) + 0.5) / float(u_samples);
+        ivec2 offset = ivec2(round(dir * (1.5 + pixels * t * t)));
+        vec3 delta = position_at(at + offset, size) - p;
+        float len2 = max(dot(delta,delta), 1e-10);
+        float cosine = max(0.0, dot(n,delta) * inversesqrt(len2) - 0.075);
+        blocked += cosine * max(0.0, 1.0 - len2 / (rad * rad));
+        dir = mat2(-0.73737, 0.67549, -0.67549, -0.73737) * dir;
+    }
+    shade = vec2(max(0.08, 1.0 - 2.8 * blocked / float(u_samples)), min(-p.z, 65000.0));
+}
+"#
+
+/// Pair visibility with linear depth, so neither the blur nor the final upsample
+/// darkens distant surfaces just outside a silhouette.
+pub const BILATERAL_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_tex;
+out vec2 shade;
+#include_lens
+
+void main() {
+    ivec2 size = textureSize(u_tex, 0);
+    ivec2 at = ivec2(gl_FragCoord.xy);
+    vec2 center = texelFetch(u_tex, at, 0).rg;
+    float scale = 1.0 / max(radius(center.y) * 0.42, 1e-5);
+    vec2 sum = vec2(0.0);
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+        ivec2 cell = clamp(at + ivec2(x,y), ivec2(0), size - 1);
+        vec2 s = texelFetch(u_tex, cell, 0).rg;
+        float dz = (s.y - center.y) * scale;
+        float weight = float((2 - abs(x)) * (2 - abs(y))) / (1.0 + dz * dz);
+        sum += weight * vec2(s.x, 1.0);
+    }
+    shade = vec2(sum.x / sum.y, center.y);
+}
+"#

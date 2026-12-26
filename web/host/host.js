@@ -277,6 +277,7 @@ const calls = {
   gl_quality: () => quality.selectedIndex,
   gl_view: () => view,
   gl_hdr: () => hasFloatColor,
+  gl_allocated: kind => !!fbos[kind],
   gl_release: releaseTarget,
   gl_target(kind, w, h) {
     if (kind === 0) { gl.bindFramebuffer(gl.FRAMEBUFFER, null); return; }

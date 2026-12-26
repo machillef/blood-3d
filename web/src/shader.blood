@@ -142,16 +142,6 @@ in vec2 v_uv;
 in vec4 v_color;
 in vec4 v_tangent;
 
-uniform mat4 u_sun_vp;
-uniform vec4 u_eye;
-uniform vec4 u_sun_dir;    // xyz=dir, w=texel_world
-uniform vec4 u_sun_color;
-uniform vec4 u_zenith;     // xyz=zenith, w=lamp_count
-uniform vec4 u_horizon;    // xyz=horizon, w=floor_y
-uniform vec4 u_ground;     // xyz=ground, w=exposure
-uniform vec4 u_fog;        // x=start, y=end, z=passes, w=look
-uniform vec4 u_lamps[16];  // pairs: (pos.xyz, range), (color.rgb, 0)
-
 uniform vec4 u_color;      // linear rgb, alpha
 uniform vec4 u_glow;       // linear emissive rgb, roughness
 uniform vec4 u_extra;      // x=metallic, y=cutoff, z=skin, w=kind
@@ -162,93 +152,13 @@ uniform sampler2D u_normal;
 uniform sampler2D u_rough;
 uniform sampler2D u_glow_map;
 uniform sampler2D u_ao_map;
-uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digits it has.
-
 out vec4 out_col;
 
+#include_light
 vec3 safe_unit(vec3 v, vec3 fallback) {
     float m = max(abs(v.x), max(abs(v.y), abs(v.z)));
     if (!(m > 0.0)) return fallback;
     return normalize(v / m);
-}
-
-vec3 sky_col(vec3 dir) {
-    return mix(u_horizon.rgb, u_zenith.rgb, smoothstep(0.0, 0.7, dir.y));
-}
-
-float sun_vis(vec3 at, vec3 flat_n) {
-    float side = clamp(dot(flat_n, u_sun_dir.xyz), 0.02, 1.0);
-    float slope = min(sqrt(1.0 - side * side) / side, 3.0);
-    vec3 lifted = at + flat_n * u_sun_dir.w * (1.6 + 1.4 * slope);
-    vec4 sc = u_sun_vp * vec4(lifted, 1.0);
-    vec2 uv = sc.xy * 0.5 + 0.5;
-    float d = sc.z;
-    if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999 || d >= 1.0 || d <= 0.0) return 1.0;
-    float texel = 1.6 / 2048.0;
-    float sum = 0.0;
-    sum += texture(u_sun_map, vec3(uv + vec2(-texel, -texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2( texel, -texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2(-texel,  texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2( texel,  texel), d));
-    return sum * 0.25;
-}
-
-vec3 ggx_spec(vec3 n, vec3 v, vec3 l, float rough, vec3 f0) {
-    vec3 h = normalize(v + l);
-    float nl = max(dot(n, l), 0.0);
-    float nv = max(dot(n, v), 1e-3);
-    float nh = max(dot(n, h), 0.0);
-    float a = max(rough * rough, 0.003);
-    float d = nh * nh * (a * a - 1.0) + 1.0;
-    float k = a * 0.5;
-    float vis = 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
-    vec3 f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
-    return f * min(a * a / (3.14159265 * d * d) * vis * nl, 60.0);
-}
-
-vec3 env_around(vec3 r, float rough) {
-    float blur = 0.04 + rough * 0.9;
-    vec3 far_c = mix(u_ground.rgb, sky_col(normalize(vec3(r.x, max(r.y, 0.0) + rough * 0.3, r.z))), smoothstep(-blur, blur, r.y));
-    return far_c + u_sun_color.rgb * 0.22 * pow(max(dot(r, u_sun_dir.xyz), 0.0), mix(20.0, 3.0, rough));
-}
-
-vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, float rough, float ao) {
-    vec3 diffuse = albedo * (1.0 - metal);
-    vec3 f0 = mix(vec3(0.04), albedo, metal);
-    vec3 sum = vec3(0.0);
-
-    float nl = max(dot(n, u_sun_dir.xyz), 0.0);
-    if (nl > 0.0) {
-        float vis = sun_vis(at, flat_n);
-        sum += vis * u_sun_color.rgb * (diffuse / 3.14159265 * nl + ggx_spec(n, v, u_sun_dir.xyz, rough, f0));
-    }
-
-    sum += diffuse * mix(u_horizon.rgb, u_zenith.rgb, 0.4) * (0.5 + 0.5 * n.y) * ao;
-    sum += diffuse * u_ground.rgb * (0.5 - 0.5 * n.y) * ao;
-
-    float nv = max(dot(n, v), 0.0);
-    float spec_ao = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    vec4 q = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
-    float e = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
-    vec3 refl = env_around(reflect(-v, n), rough);
-    sum += refl * spec_ao * (f0 * (-1.04 * e + q.z) + (1.04 * e + q.w));
-
-    int lamp_count = int(u_zenith.w + 0.5);
-    for (int i = 0; i < 8; i++) {
-        if (i >= lamp_count) break;
-        vec4 lp = u_lamps[i * 2];
-        vec3 lc = u_lamps[i * 2 + 1].rgb;
-        vec3 to = lp.xyz - at;
-        float d2 = max(dot(to, to), 1e-4);
-        vec3 l = to / sqrt(d2);
-        float ratio = d2 / (lp.w * lp.w);
-        float fade = clamp(1.0 - ratio * ratio, 0.0, 1.0);
-        fade *= fade;
-        float front = max(dot(n, l), 0.0);
-        if (front * fade <= 0.0 || dot(flat_n, l) <= -0.05) continue;
-        sum += lc * fade / max(d2, 0.01) * (diffuse / 3.14159265 * front + ggx_spec(n, v, l, rough, f0));
-    }
-    return sum;
 }
 
 void main() {
@@ -283,10 +193,7 @@ void main() {
     }
 
     float ao = 1.0 + u_maps.y * (crease - 1.0);
-    vec3 lit = shade_pbr(v, v_world, n, flat_n, base.rgb, u_extra.x * grit.b, rough, ao) + emissive;
-    if (u_fog.y > 0.0) {
-        lit = mix(lit, u_horizon.rgb, smoothstep(u_fog.x, u_fog.y, distance(v_world, u_eye.xyz)));
-    }
+    vec3 lit = shade_pbr(v, v_world, n, flat_n, base.rgb, u_extra.x * grit.b, rough, ao, emissive, akind < 2.5);
     out_col = vec4(clamp(lit, vec3(0.0), vec3(40.0)), base.a);
 }
 "#
@@ -322,94 +229,16 @@ precision highp sampler2D;
 
 in vec3 v_world;
 
-uniform mat4 u_sun_vp;
-uniform vec4 u_eye;
-uniform vec4 u_sun_dir;
-uniform vec4 u_sun_color;
-uniform vec4 u_zenith;
-uniform vec4 u_horizon;
-uniform vec4 u_ground;
-uniform vec4 u_floor;   // rgb=color, w=roughness
-uniform vec4 u_center;  // xyz=center, w=radius
-uniform vec4 u_fog;
-uniform vec4 u_lamps[16];
-uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digits it has.
-
+uniform vec4 u_floor;
+uniform vec4 u_center;
 out vec4 out_col;
 
-vec3 sky_col(vec3 dir) {
-    return mix(u_horizon.rgb, u_zenith.rgb, smoothstep(0.0, 0.7, dir.y));
-}
-
-float sun_vis(vec3 at) {
-    float side = clamp(u_sun_dir.y, 0.02, 1.0);
-    float slope = min(sqrt(1.0 - side * side) / side, 3.0);
-    vec3 lifted = at + vec3(0.0, 1.0, 0.0) * u_sun_dir.w * (1.6 + 1.4 * slope);
-    vec4 sc = u_sun_vp * vec4(lifted, 1.0);
-    vec2 uv = sc.xy * 0.5 + 0.5;
-    float d = sc.z;
-    if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999 || d >= 1.0 || d <= 0.0) return 1.0;
-    float texel = 1.6 / 2048.0;
-    float sum = 0.0;
-    sum += texture(u_sun_map, vec3(uv + vec2(-texel, -texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2( texel, -texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2(-texel,  texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2( texel,  texel), d));
-    return sum * 0.25;
-}
-
-vec3 ggx_spec(vec3 n, vec3 v, vec3 l, float rough, vec3 f0) {
-    vec3 h = normalize(v + l);
-    float nl = max(dot(n, l), 0.0);
-    float nv = max(dot(n, v), 1e-3);
-    float nh = max(dot(n, h), 0.0);
-    float a = max(rough * rough, 0.003);
-    float d = nh * nh * (a * a - 1.0) + 1.0;
-    float k = a * 0.5;
-    float vis = 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
-    vec3 f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
-    return f * min(a * a / (3.14159265 * d * d) * vis * nl, 60.0);
-}
-
+#include_light
 void main() {
-    vec3 n = vec3(0.0, 1.0, 0.0);
+    vec3 n = vec3(0.0,1.0,0.0);
     vec3 v = normalize(u_eye.xyz - v_world);
-    float rough = max(u_floor.w, 0.04);
-    vec3 albedo = u_floor.rgb;
-    vec3 f0 = vec3(0.04);
-    vec3 sum = vec3(0.0);
-
-    float nl = max(u_sun_dir.y, 0.0);
-    if (nl > 0.0) {
-        sum += sun_vis(v_world) * u_sun_color.rgb * (albedo / 3.14159265 * nl + ggx_spec(n, v, u_sun_dir.xyz, rough, f0));
-    }
-    sum += albedo * mix(u_horizon.rgb, u_zenith.rgb, 0.4);
-    float nv = max(v.y, 0.0);
-    vec4 q = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
-    float e = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
-    vec3 r = reflect(-v, n);
-    vec3 refl = sky_col(normalize(vec3(r.x, max(r.y, 0.0) + rough * 0.3, r.z))) + u_sun_color.rgb * 0.22 * pow(max(dot(r, u_sun_dir.xyz), 0.0), mix(20.0, 3.0, rough));
-    sum += refl * (f0 * (-1.04 * e + q.z) + (1.04 * e + q.w));
-
-    int lamp_count = int(u_zenith.w + 0.5);
-    for (int i = 0; i < 8; i++) {
-        if (i >= lamp_count) break;
-        vec4 lp = u_lamps[i * 2];
-        vec3 lc = u_lamps[i * 2 + 1].rgb;
-        vec3 to = lp.xyz - v_world;
-        float d2 = max(dot(to, to), 1e-4);
-        vec3 l = to / sqrt(d2);
-        float ratio = d2 / (lp.w * lp.w);
-        float fade = clamp(1.0 - ratio * ratio, 0.0, 1.0);
-        fade *= fade;
-        float front = max(l.y, 0.0);
-        if (front * fade <= 0.0) continue;
-        sum += lc * fade / max(d2, 0.01) * (albedo / 3.14159265 * front + ggx_spec(n, v, l, rough, f0));
-    }
-    if (u_fog.y > 0.0) {
-        sum = mix(sum, u_horizon.rgb, smoothstep(u_fog.x, u_fog.y, distance(v_world, u_eye.xyz)));
-    }
-    float dist_fade = smoothstep(1.6, 12.0, distance(v_world.xz, u_center.xz) / max(u_center.w, 1.0));
+    vec3 sum = shade_pbr(v, v_world, n, n, u_floor.rgb, 0.0, max(u_floor.w,0.04), 1.0, vec3(0.0), true);
+    float dist_fade = u_surface.w > 0.0 ? 0.0 : smoothstep(1.6, 12.0, distance(v_world.xz, u_center.xz) / max(u_center.w, 1.0));
     out_col = vec4(clamp(mix(sum, u_horizon.rgb, dist_fade), vec3(0.0), vec3(40.0)), 1.0);
 }
 "#
@@ -504,8 +333,13 @@ uniform vec4 u_horizon;
 uniform vec4 u_ray_x;
 uniform vec4 u_ray_y;
 uniform vec4 u_ray_z;
+uniform int u_view;
 out vec4 out_col;
 void main() {
+    if (u_view != 0 && u_view != 7) {
+        out_col = vec4(vec3(u_view == 1 || u_view == 3 || u_view == 4 ? 1.0 : 0.0),1.0);
+        return;
+    }
     vec3 dir = normalize(u_ray_x.xyz * v_ndc.x + u_ray_y.xyz * v_ndc.y + u_ray_z.xyz);
     vec3 c = mix(u_horizon.rgb, u_zenith.rgb, smoothstep(0.0, 0.7, dir.y));
     out_col = vec4(c, 1.0);

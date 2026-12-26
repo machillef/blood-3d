@@ -1,0 +1,90 @@
+/// A small octahedral sky probe. Bake the *weights* of the sky, rim and ground
+/// rather than their colours so a change in the weather needs no new convolution.
+namespace b3d_web
+
+/// Eight square slices. 0..5 hold increasingly rough GGX reflections,
+/// 6 holds cosine-weighted irradiance / pi and 7 the split-sum BRDF.
+pub const PROBE_FS: str = r#"#version 300 es
+precision highp float;
+in vec2 v_uv;
+out vec4 out_col;
+
+vec3 direction(vec2 uv) {
+    vec2 p = uv * 2.0 - 1.0;
+    vec3 v = vec3(p, 1.0 - abs(p.x) - abs(p.y));
+    float t = max(-v.z, 0.0);
+    v.xy -= mix(vec2(-t), vec2(t), greaterThanEqual(v.xy,vec2(0.0)));
+    return normalize(v.xzy);
+}
+
+// A serrated dark skyline, strips of bright cloud and an opening in the canopy.
+// The sun itself is a direct light and must not appear a second time here.
+vec3 radiance(vec3 d) {
+    float band = sin(13.0*d.x + 4.0*d.z) * sin(24.0*d.z - 9.0*d.x);
+    float hills = 0.065 + 0.12*band + 0.038*sin(39.0*d.x + 61.0*d.z);
+    float sky = smoothstep(hills, hills + 0.028, d.y);
+    float blue = smoothstep(0.05, 0.91, d.y);
+    float cloud = smoothstep(0.43, 0.73, sin(27.0*d.y + 5.0*d.x + 2.2*band) * sin(6.0*d.z + 3.0*d.x));
+    float glow = pow(max(0.0, dot(d, vec3(0.0, 0.6, 0.8))), 9.0);
+    vec3 weights = vec3(blue, (1.0 - blue) * 0.74 + 0.55*cloud + 2.9*glow, 0.0);
+    vec3 land = vec3(0.0, 0.0, (0.53 + 0.25*band) * (1.0 - 0.64*smoothstep(-0.4,0.0,d.y)));
+    return mix(land, weights, sky);
+}
+
+void main() {
+    int slice = int(v_uv.y * 8.0);
+    vec2 uv = vec2(v_uv.x, fract(v_uv.y * 8.0));
+    vec3 n = direction(uv);
+    if (slice == 0) { out_col = vec4(radiance(n),1.0); return; }
+    vec3 right = normalize(cross(abs(n.y) < 0.95 ? vec3(0,1,0) : vec3(1,0,0), n));
+    mat3 basis = mat3(right,cross(n,right),n);
+    float rough = slice == 7 ? uv.y : float(slice) * 0.2;
+    float a = max(0.001, rough * rough);
+    float nv = uv.x;
+    vec3 v = vec3(sqrt(1.0 - nv*nv),0,nv);
+    vec3 sum = vec3(0.0);
+    float weight = 0.0;
+    vec2 dir = vec2(1.0,0.0);
+    for (int i = 0; i < 64; ++i) {
+        float t = (float(i) + 0.5) / 64.0;
+        float z = slice == 6 ? sqrt(1.0-t) : sqrt((1.0-t) / (1.0 + (a*a-1.0)*t));
+        vec3 h = vec3(dir * sqrt(max(0.0,1.0-z*z)),z);
+        dir = mat2(-0.737369,0.675490,-0.675490,-0.737369) * dir;
+        if (slice == 7) {
+            float vh = max(0.0, dot(v,h));
+            float nl = max(0.0, 2.0*vh*z - nv);
+            float k = 0.5*a;
+            float vis = nl*vh / max(1e-6, z * mix(nv,1.0,k) * mix(nl,1.0,k));
+            float f = pow(1.0 - min(1.0,vh), 5.0);
+            sum.xy += vec2(1.0-f,f)*vis;
+            weight += 1.0;
+        } else {
+            vec3 l = slice == 6 ? h : 2.0*z*h - vec3(0,0,1);
+            float w = slice == 6 ? 1.0 : max(l.z, 0.0);
+            sum += radiance(basis*l)*w;
+            weight += w;
+        }
+    }
+    out_col = vec4(sum / max(weight,1e-5), 1.0);
+}
+"#
+
+pub const PROBE_SAMPLE: str = r#"
+uniform sampler2D u_probe;
+vec2 sky_uv(vec3 dir) {
+    vec2 key = u_sun_dir.xz;
+    vec2 axis = dot(key,key) < 1e-7 ? vec2(0,1) : normalize(key);
+    vec2 p = vec2(dot(dir.xz, vec2(axis.y,-axis.x)), dot(dir.xz,axis));
+    p /= abs(p.x) + abs(p.y) + abs(dir.y);
+    if (dir.y < 0.0) p = (1.0 - abs(p.yx)) * mix(vec2(-1.0),vec2(1.0),greaterThanEqual(p,vec2(0.0)));
+    return p * 0.5 + 0.5;
+}
+vec3 layer(vec2 uv, float index) {
+    float border = 0.5 / float(textureSize(u_probe,0).x);
+    vec2 at = clamp(uv, vec2(border), vec2(1.0 - border));
+    return textureLod(u_probe, vec2(at.x,(at.y + index)*0.125), 0.0).rgb;
+}
+vec3 sky_light(vec3 w) {
+    return w.r*u_zenith.rgb + w.g*u_horizon.rgb + w.b*u_ground.rgb;
+}
+"#
