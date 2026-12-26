@@ -546,18 +546,25 @@ pub fn read_scene(v: std.json.Value) -> Scene fails { Fault } {
     sound(s)?
     s
 }
+/// Games can add lights between draws. Verify the same packed limits for
+/// live frames as for scenes arriving from a file or a tool.
+fn Scene.light_limits(s: Scene) fails { Fault } {
+    if s.lamps.len() <= 8 { return }
+    if s.lamps.len() > MAX_LIGHTS { fail wrong("scene", "at most $MAX_LIGHTS point lights, not ${s.lamps.len()}") }
+    let shadows: u64 = 0
+    for l in s.lamps { if l.shadows { shadows += 1 } }
+    if shadows > 8 { fail wrong("scene", "at most 8 point lights with shadows, not $shadows. Set shadows to false on the others") }
+}
+
 /// The rules between nodes: every id once, every parent there, and no loops.
 pub fn sound(s: Scene) fails { Fault } {
     let seen: Set<str> = Set.new<str>()
     for n in s.nodes { if !seen.insert(n.id.clone()) { fail wrong("node ${n.id}", "this id is used twice") } }
-    let shadows: u64 = 0
+    s.light_limits()?
     for l in s.lamps {
-        if l.shadows { shadows += 1 }
         if !seen.insert(l.id.clone()) || l.id == "sun" { fail wrong("light ${l.id}", "this id is used twice") }
         if l.parent != "" && s.find(l.parent).is_none() { fail wrong("light ${l.id}", "there is no node \"${l.parent}\"") }
     }
-    if s.lamps.len() > MAX_LIGHTS { fail wrong("scene", "at most $MAX_LIGHTS point lights, not ${s.lamps.len()}") }
-    if shadows > 8 { fail wrong("scene", "at most 8 point lights with shadows, not $shadows. Set shadows to false on the others") }
     let up: Vec<u64> = []
     for n in s.nodes {
         if n.parent == "" { up.push(s.nodes.len()); continue }

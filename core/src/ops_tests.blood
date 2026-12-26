@@ -291,8 +291,15 @@ test "live lighting skips dark lamps while native shadow indices remain stable" 
         assert p.lamps == 1 && p.globals[104] == 3.0
         let native = globals(s, posed, boxes(posed, lib)[0], shot, 0, 1.0, [0,1])
         assert native[71] == 2.0 && native[104] == 0.0 && native[112] == 3.0
+        let all = boxes(posed, lib)
+        assert sides(s, posed, all, 0)[0] == 6
         s.lamps[0].intensity = 9.0
-        assert pack_live(s, lib, posed, mut sent, shot)?.lamps == 2
+        s.lamps[0].size = 1.5
+        assert sides(s, posed, all, 0)[0] == 0
+        let both = pack_live(s, lib, posed, mut sent, shot)?
+        assert both.lamps == 2 && both.globals[111] == 0.5625
+        let shadowed = globals(s, posed, all[0], shot, 0, 1.0, [0,1])
+        assert shadowed[111] == -0.5625 && shadowed[104] == both.globals[104]
     }
 }
 
@@ -318,9 +325,17 @@ test "unshadowed lamps use no cube and never shift the cubes of their neighbours
         assert back.lamps.len() == 24 && back.lamps[7].shadows && !back.lamps[8].shadows
         s.lamps[16].shadows = true
         assert refused(scene_json(s).encode()).contains("at most 8")
+        assert (try pack_live(s, lib, posed, mut sent, shot)).is_err()
         s.lamps.push(Lamp { id: "overflow", shadows: false })
         assert refused(scene_json(s).encode()).contains("at most 24")
+        assert (try pack_live(s, lib, posed, mut sent, shot)).is_err()
     }
+}
+
+test "light tiles keep the nearer tangent when a lamp almost cuts the eye plane" {
+    let (left, right) = lamp_span(1.5, 1.0000001, 1.0, 1.0, false)
+    assert (left - 1.25/3.0).abs() < 0.00001 && right > 100000.0
+    assert lamp_span(-1.5, 1.0000001, 1.0, 1.0, false) == (-right, -left)
 }
 
 test "light tiles cover every ray crossing a bulb and keep all 24 bits" {

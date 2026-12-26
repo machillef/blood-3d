@@ -335,6 +335,7 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, sent: Sent, reflection: Re
 
 /// Uploads scene geometry/textures through `Gpu` and packs a single live frame without raytracing.
 pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
+    s.light_limits()?
     sent.upload(lib, posed, true)?
     let (parts,joints,draws) = batches(s, lib, posed, sent, if s.air.reflections { .Plane } else { .Sky }, [], [])
     let whole = sent.seen.around(posed, lib)
@@ -345,6 +346,7 @@ pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Sho
 
 /// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
 pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
+    s.light_limits()?
     let card = Gpu.open(SHADER)?
     sent.upload(lib, posed, false)?
     let smooth: Vec<bool> = if shot.quick { [] } else { mirrors(s, lib, posed, sent) }
@@ -382,6 +384,8 @@ priv fn bulb(s: Scene, posed: Posed, cubes: [u64], k: u64, i: u32) -> math.Vec3 
     let lamps = cubes.len().to_u32()
     let at = centre(s, posed, l)
     let last = if i < k.to_u32() { 0 } else { i - (i - k.to_u32()) % lamps }
+    // A single pass uses the light centre, as on the web.
+    if last == 0 { return at }
     let high = spread(last, 0.6457513) * 2.0 - 1.0
     let (a, b) = std.f32.sin_cos(spread(last, 0.3166248) * PI * 2.0)
     let flat = (1.0 - high * high).max(0.0).sqrt()
@@ -392,6 +396,7 @@ priv fn casts(s: Scene, posed: Posed, cubes: [u64], all: [math.Aabb], i: u32, pa
     let out: Vec<u32> = []
     for k in 0..cubes.len() {
         if i > 0 && i.to_u64() % cubes.len() != k { continue }
+        if s.lamps[cubes[k]].intensity == 0.0 || s.lamps[cubes[k]].color == 0 { lit[k] = 0; continue }
         let at = bulb(s, posed, cubes, k, i)
         let near = [n for n in 0..all.len() if some(all[n]) && at.max(all[n].min).min(all[n].max).distance(at) < s.lamps[cubes[k]].range]
         let d = Digest {}
@@ -496,7 +501,8 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     for k in 0..cubes.len() {
         let l = s.lamps[cubes[k]]
         put3(mut out, bulb(s, posed, cubes, k, i), l.range)
-        put3(mut out, linear(l.color).scale(l.intensity), -1.0)
+        // The sign selects cube visibility. Keep the same finite emitter radius.
+        put3(mut out, linear(l.color).scale(l.intensity), -(0.25 * l.size * l.size).max(0.01))
     }
     for l in s.lamps {
         if (cubes.len() > 0 && l.shadows) || l.intensity == 0.0 || l.color == 0 { continue }
