@@ -30,3 +30,46 @@ test "a crowd of motes stops at the most there can be" {
     f.clear()
     assert f.count() == 0
 }
+
+test "a streak fills a fast step but bounds a teleport and expires" {
+    let f = Fx {}
+    f.streak(math.Vec3.ZERO, math.Vec3.X, 0xffffff, 0.25)
+    assert f.count() == 5 && f.motes[4].at == math.Vec3.X
+    f.streak(math.Vec3.X, math.Vec3.Y.scale(500.0), 0xffffff, 0.15)
+    assert f.count() == 17
+    for _ in 0..12u64 { f.step(0.0) }
+    assert f.count() == 0
+}
+
+test "seeded bolt keeps both contacts and forks share one draw" {
+    let s = scene_of(r#"{"id":"arc","shape":{"kind":"bolt","seed":42,"forks":3}}"#)?
+    let d = math.Vec3.new(-1.0, 4.0, -2.0)
+    s.nodes[0].rotation = aim_z(d, 27.0)
+    s.nodes[0].scale = math.Vec3.new(1.5, 1.5, d.length())
+    provide { std.sys.MemFs } {
+        let lib = Library.new()
+        let cast = lib.cast(s, "")
+        let posed = pose(s, lib, cast)
+        assert posed.draws.len() == 1
+        let p = lib.models[0].meshes[0].parts[0]
+        for (ring, at) in [(0u64, math.Vec3.ZERO), (16, d)] {
+            let center = math.Vec3.ZERO
+            for j in 0..5u64 { center = center.add(spot(posed.draws[0], p, [], ring * 5 + j)) }
+            assert center.scale(0.2).distance(at) < 0.0001
+        }
+        let .Some(no_forks) = build_shape(.Bolt { seed: 42, forks: 0 }) else { assert false; return }
+        assert no_forks.triangles() < lib.models[0].triangles()
+        let .Some(same) = build_shape(read_scene(scene_json(s))?.nodes[0].shape) else { assert false; return }
+        assert same.meshes[0].parts[0].verts == p.verts
+    }
+    assert refused(r#"{"blood3d":1,"nodes":[{"id":"arc","shape":{"kind":"bolt","forks":9}}]}"#).contains("forks")
+}
+
+test "noise is continuous at negative cell edges and easing clamps" {
+    assert (noise2(7, -1.0001, 0.3) - noise2(7, -0.9999, 0.3)).abs() < 0.001
+    assert noise2(0, 1.0, -0.5) != noise2(1, 1.0, -0.5)
+    for e in [Ease.Linear, Ease.In, Ease.Out, Ease.Smooth, Ease.Hold] {
+        assert e.sample(-0.2) == 0.0 && e.sample(1.2) == 1.0
+    }
+    assert Ease.In.sample(0.5) < Ease.Smooth.sample(0.5) && Ease.Out.sample(0.5) > 0.5
+}

@@ -12,6 +12,7 @@ pub enum Shape {
     Capsule { radius: f32, height: f32 }
     Torus { radius: f32, tube: f32 }
     Plane { size: math.Vec2 }
+    Bolt { seed: u64, forks: u64 }
     Model { file: str, clip: str = "", speed: f32 = 1.0, blend_clip: str = "", blend: f32 = 0.0 }
 }
 /// What a node changes about the material its shape brings along.
@@ -163,16 +164,22 @@ priv fn name_of(v: std.json.Value, where: str) -> str fails { Fault } {
     id
 }
 
-const SHAPES: str = "box, sphere, cylinder, capsule, torus, plane, model"
+const SHAPES: str = "box, sphere, cylinder, capsule, torus, plane, bolt, model"
 priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     if v.is_null() { return .Empty }
     let kind = word(v, "kind")
     let keys = match kind {
+        k if k == "bolt" => "kind seed forks"
         k if k == "box" => "kind size bevel", k if k == "sphere" => "kind radius", k if k == "cylinder" => "kind radius top height bevel",
         k if k == "capsule" => "kind radius height", k if k == "torus" => "kind radius tube", k if k == "plane" => "kind size", k if k == "model" => "kind file clip speed blend_clip blend",
         _ => fail Fault { code: "bad_scene", says: "$where: unknown shape ${v.encode()}", hint: "Shapes: $SHAPES. Example: {\"kind\":\"box\",\"size\":[1,2,1]}" },
     }
     known(v, "$where shape", keys)?
+    if kind == "bolt" {
+        let forks = whole_of(v, "forks", where, 3)?
+        if forks > 8 { fail wrong(where, "a bolt can have at most 8 forks") }
+        return .Bolt { seed: whole_of(v, "seed", where, 0)?, forks }
+    }
     if kind == "box" {
         let size = triple(v, "size", where, math.Vec3.ONE)?
         if !(size.x > 0.0 && size.y > 0.0 && size.z > 0.0 && size.is_finite()) { fail wrong(where, "a box needs a size above 0") }
@@ -209,6 +216,7 @@ pub fn hex(c: u32) -> std.json.Value {
 priv fn shape_json(s: Shape) -> std.json.Value {
     match s {
         .Empty => .Null
+        .Bolt { seed, forks } => obj().put("kind", text("bolt")).put("seed", count(seed)).put("forks", count(forks)).done()
         .Box { size, bevel } => { let o = obj().put("kind", text("box")).put("size", exact3(size)); if bevel > 0.0 { o = (move o).put("bevel", exact(bevel)) }; (move o).done() }
         .Sphere { radius } => obj().put("kind", text("sphere")).put("radius", exact(radius)).done()
         .Cylinder { radius, top, height, bevel } => {

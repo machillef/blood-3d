@@ -497,13 +497,14 @@ priv fn Courtyard.strike(mut g: Courtyard, mut s: b3d.Stage, p: u64, from: math.
 priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
     for i in 0..g.shots.len() {
         let q = g.shots[i]
+        let previous = q.at
         if q.kind != PYRO { for e in g.enemies { if e.id == q.target && e.hp > 0.0 { q.to = e.at.add(up(e.lift + 0.5)) } } }
         q.t += DT / q.time
         let u = q.t.min(1.0)
         q.at = q.from.add(q.to.sub(q.from).scale(u)).add(up(q.arc * 4.0 * u * (1.0 - u)))
         g.shots[i] = q
         let color = COLORS[q.kind.to_u64()]
-        s.fx.trail(q.at, color, if q.kind == PYRO { 0.34 } else { 0.2 })
+        s.fx.streak(previous, q.at, color, if q.kind == PYRO { 0.28 } else { 0.15 })
         if q.t < 1.0 { continue }
         if q.kind == PYRO { s.fx.blast(q.at, color, q.p.splash * 0.45) } else { s.fx.flash(q.at, color, 0.35); s.fx.sparks(q.at, color, 6, 2.6) }
         if q.p.splash > 0.0 { g.ring(math.Vec3.new(q.at.x, 0.0, q.at.z), q.p.splash, color) }
@@ -677,7 +678,7 @@ priv fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
 
     for q in g.shots {
         let d = q.to.sub(q.from)
-        let turn = math.Vec3.new(-std.f32.atan2(d.y, math.Vec2.new(d.x, d.z).length()) * DEGREES, std.f32.atan2(d.x, d.z) * DEGREES, t * 700.0)
+        let turn = b3d.aim_z(d, t * 700.0)
         let color = COLORS[q.kind.to_u64()]
         let _ = if q.kind == FROST { g.shine(mut s, SHARD, q.at, turn, math.Vec3.new(0.15, 0.15, 0.55), color, 1.4) }
             else { g.shine(mut s, ORB, q.at, turn, math.Vec3.splat(if q.kind == PYRO { 0.5 } else { 0.32 }), color, 1.1) }
@@ -687,20 +688,16 @@ priv fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         g.reach(mut s, m.at, 2.7, 0xff5a20)
     }
     for b in g.beams {
-        let (last, d) = (b.from, b.to.sub(b.from))
-        for k in 1..6u64 {
-            let u = k.to_f32() / 5.0
-            let wild: f32 = if k == 5 { 0.0 } else { 0.26 }
-            let next = b.from.add(d.scale(u)).add(math.Vec3.new(std.f32.sin(b.seed + t * 60.0 + u * 40.0) * wild, std.f32.sin(b.seed * 3.0 + t * 47.0 + u * 31.0) * wild, std.f32.sin(b.seed * 5.0 + t * 53.0 + u * 23.0) * wild))
-            let h = next.sub(last)
-            let turn = math.Vec3.new(-std.f32.atan2(h.y, math.Vec2.new(h.x, h.z).length()) * DEGREES, std.f32.atan2(h.x, h.z) * DEGREES, 0.0)
-            let _ = g.shine(mut s, SHARD, last.add(next).scale(0.5), turn, math.Vec3.new(0.07, 0.07, h.length() + 0.04), 0xfff2a0, 1.0 + b.life * 22.0)
-            last = next
-        }
+        let d = b.to.sub(b.from)
+        let distance = d.length()
+        if distance < 0.01 { continue }
+        let width = distance.min(2.4) * (0.45 + b.life * 3.0)
+        let flash: f32 = if b.life > 0.16 || b.life < 0.11 && b.life > 0.065 { 5.0 } else { 1.4 }
+        let _ = g.shine(mut s, BOLT, b.from, b3d.aim_z(d, b.seed * 40.0), math.Vec3.new(width, width, distance), 0xffed85, flash * (b.life * 16.0).min(1.0))
     }
     for b in g.bursts {
         let gone = 1.0 - b.life / b.full
-        let size = b.size * (1.0 - (1.0 - gone) * (1.0 - gone))
+        let size = b.size * b3d.Ease.Out.sample(gone)
         let _ = g.shine(mut s, HALO, b.at, math.Vec3.ZERO, math.Vec3.new(size.max(0.05), 1.0, size.max(0.05)), b.color, 1.5 * (1.0 - gone))
     }
     // Dust that drifts in the light.
