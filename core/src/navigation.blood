@@ -1,0 +1,85 @@
+/// Routes on one walkable level. Keep the meshes for contact, with their bounds
+/// expanded by the walker's radius for conservative sweeps and corner clearance.
+namespace b3d
+
+pub struct WalkMap {
+    blocks: Vec<(u64, math.Aabb)> = []
+    corners: Vec<math.Vec3> = []
+    y: f32
+}
+
+/// Take a snapshot of the obstacles. Omit the ground and rebuild when a wall breaks.
+pub fn WalkMap.new(walls: [Solid], agent: Walker) -> WalkMap {
+    let m = WalkMap { y: agent.at.y }
+    let r = agent.radius.max(0.0)
+    for wall in walls {
+        let b = wall.bound
+        if b.max.y <= m.y || b.min.y >= m.y + agent.height || !some(b) { continue }
+        let lo = math.Vec3.new(b.min.x - r, m.y, b.min.z - r)
+        let hi = math.Vec3.new(b.max.x + r, m.y, b.max.z + r)
+        m.blocks.push((wall.node, math.Aabb.new(lo, hi)))
+    }
+    for (_, b) in m.blocks {
+        for x in [b.min.x - 0.01, b.max.x + 0.01] { for z in [b.min.z - 0.01, b.max.z + 0.01] {
+            let p = math.Vec3.new(x, m.y, z)
+            if m.hit(p, p).is_none() { m.corners.push(p) }
+        } }
+    }
+    m
+}
+
+/// First obstacle and metres to contact along a ground segment. A point checks occupancy.
+pub fn WalkMap.hit(m: WalkMap, from: math.Vec3, to: math.Vec3) -> Option<(u64, f32)> {
+    let start = math.Vec3.new(from.x, m.y, from.z)
+    let d = math.Vec3.new(to.x - from.x, 0.0, to.z - from.z)
+    let dir = d.normalize_or_zero()
+    let best: Option<(u64, f32)> = .None
+    let limit = d.length()
+    for (node, b) in m.blocks {
+        if pick_aabb(start, dir, b) is .Some(t) && t <= limit {
+            if best.is_some() && t == limit { continue }
+            best = .Some((node, t))
+            limit = t
+        }
+    }
+    best
+}
+
+/// A* over visible corners for small maps. Return waypoints after the start,
+/// including the destination, or no points if either end is blocked or isolated.
+pub fn WalkMap.path(m: WalkMap, from: math.Vec3, to: math.Vec3) -> Vec<math.Vec3> {
+    let (a, b) = (math.Vec3.new(from.x, m.y, from.z), math.Vec3.new(to.x, m.y, to.z))
+    if m.hit(a, b).is_none() { return [b] }
+    if m.hit(a, a).is_some() || m.hit(b, b).is_some() { return [] }
+    let points: Vec<math.Vec3> = [a, b]
+    for p in m.corners { points.push(p) }
+    let n = points.len()
+    let cost = Vec.filled(n, 1.0e30f32)
+    let prev = Vec.filled(n, 0u64)
+    let closed = Vec.filled(n, false)
+    cost[0] = 0.0
+    for _ in 0..n {
+        let (next, best) = (n, 1.0e30f32)
+        for i in 0..n {
+            if closed[i] { continue }
+            let estimate = cost[i] + points[i].distance(b)
+            if estimate < best { next = i; best = estimate }
+        }
+        if next == n { break }
+        if next == 1 {
+            let route: Vec<math.Vec3> = []
+            while next != 0 { route.push(points[next]); next = prev[next] }
+            route.reverse()
+            return route
+        }
+        closed[next] = true
+        for i in 0..n {
+            if closed[i] { continue }
+            let via = cost[next] + points[next].distance(points[i])
+            if via >= cost[i] || m.hit(points[next], points[i]).is_some() { continue }
+            cost[i] = via
+            prev[i] = next
+        }
+    }
+    []
+}
