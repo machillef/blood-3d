@@ -4,7 +4,7 @@ namespace b3d
 /// The most that can be there at once. What comes after that is left out.
 pub const MOTES: u64 = 1500
 
-@derive(Copy, Eq) enum Plume { Cloud, Spark, Flame, Ripple, Glint }
+@derive(Copy, Eq) enum Plume { Cloud, Spark, Flame, Ripple, Glint, Shell }
 
 /// A soft spot facing the camera, or a ring in the horizontal plane.
 @derive(Copy) struct Mote {
@@ -88,6 +88,16 @@ pub fn Fx.glint(mut f: Fx, at: math.Vec3, color: u32, radius: f32, power: f32) {
         from: c, to: c, seed: 0.0 })
 }
 
+/// Renew the shell at its centre each tick. On impact, send one last
+/// instance with shatter set. It expands and dissolves in place.
+pub fn Fx.shell(mut f: Fx, at: math.Vec3, color: u32, radius: f32, power: f32, seconds: f32, shatter: bool) {
+    if !(radius > 0.0 && power > 0.0) { return }
+    let c = linear(color).scale(power)
+    f.add(Mote { at, speed: math.Vec3.ZERO, life: if shatter { 0.38 } else { 1.0/60.0 }
+        size: radius, grow: if shatter { radius * 0.56 } else { 0.0 }
+        shape: .Shell, from: c, to: c, seed: seconds })
+}
+
 /// A single soft, additive mote with a chosen velocity. It fades at both ends
 /// of its life, so a steady emitter never changes brightness all at once.
 pub fn Fx.drift(mut f: Fx, at: math.Vec3, speed: math.Vec3, color: u32, size: f32, life: f32, power: f32) {
@@ -164,7 +174,7 @@ pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
         let m = f.motes[i]
         let u = m.age / m.life
         let fade = (u * 12.0).min(1.0) * (1.0 - u)
-        if m.shape == .Spark || m.shape == .Glint { fade = 1.0 - u * u }
+        if m.shape == .Spark || m.shape == .Glint || m.shape == .Shell { fade = 1.0 - u * u }
         let c = m.from.lerp(m.to, u)
         if m.lit { c = c.mul(light).scale(m.cover) }
         put3(mut out, m.at, m.size)
@@ -175,6 +185,7 @@ pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
             .Flame => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 3.0 + m.seed)
             .Ripple => put3(mut out, math.Vec3.new(u, front(u), 0.0), 5.0 + m.seed)
             .Glint => put3(mut out, math.Vec3.ZERO, 7.0)
+            .Shell => put3(mut out, math.Vec3.new(m.seed+m.age,0.0,0.0), 9.0+u)
         }
     }
     out

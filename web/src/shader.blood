@@ -281,9 +281,39 @@ out vec4 v_light;
 flat out float v_seed;
 flat out float v_age;
 flat out float v_width;
+flat out vec4 v_shell;
+uniform vec4 u_lens;
+
+// Span the exact tangent rectangle, then intersect the ray with the
+// sphere in view space. A billboard's plane would cut the subject in two.
+void shell(vec2 corner) {
+    vec4 p = u_view_proj * vec4(a_spot.xyz,1.0);
+    float r = a_spot.w;
+    bool ortho = u_lens.z < 0.0;
+    float z = ortho ? (2.0*p.z-1.0)*u_lens.w : p.w;
+    vec2 xy = p.xy*u_lens.xy;
+    vec2 uv = corner;
+    if (ortho) uv = (xy + corner*r) / u_lens.xy;
+    else if (z > r*1.001) {
+        float d = (z-r)*(z+r);
+        uv = (xy*z + corner*r*sqrt(xy*xy+d)) / (d*u_lens.xy);
+    }
+    gl_Position = vec4(uv,0.0,1.0);
+    v_at = uv * u_lens.xy;
+    v_shell = vec4(xy,z,r);
+}
 
 void main() {
     vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4 ? 1.0 : -1.0, gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5 ? 1.0 : -1.0);
+    v_shell = vec4(0.0);
+    if (a_flight.w >= 9.0) {
+        v_light = a_light;
+        v_age = a_flight.x;
+        v_width = 0.0;
+        v_seed = a_flight.w;
+        shell(c);
+        return;
+    }
     vec3 right = normalize(u_ray_x.xyz);
     vec3 up = normalize(u_ray_y.xyz);
     vec2 way = vec2(dot(a_flight.xyz, right), dot(a_flight.xyz, up));
@@ -330,6 +360,7 @@ in vec4 v_light;
 flat in float v_seed;
 flat in float v_age;
 flat in float v_width;
+flat in vec4 v_shell;
 uniform highp sampler2D u_depth;
 uniform vec4 u_write;
 out vec4 out_col;
@@ -342,10 +373,70 @@ float dot_noise(vec2 p) {
     return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y);
 }
 
+// The difference between the two nearest squared distances is zero at
+// a fracture. Curl the pattern around the rim by stereographic projection.
+float crack(vec2 p) {
+    vec2 cell = floor(p);
+    vec2 local = p-cell;
+    vec2 best = vec2(4.0);
+    for(int i=0; i<9; ++i) {
+        vec2 grid = vec2(i%3,i/3)-1.0;
+        vec2 id = grid + cell;
+        vec2 angle = vec2(dot(id,vec2(43.2,31.3)),dot(id,vec2(75.3,16.7)));
+        vec2 d = grid + 0.08 + 0.84*fract(sin(angle)*334.49) - local;
+        float dist = dot(d,d);
+        best = vec2(min(best.x,dist),min(best.y,max(best.x,dist)));
+    }
+    return best.y-best.x;
+}
+vec4 shell_light(float depth) {
+    bool ortho = u_lens.z < 0.0;
+    vec3 dir = ortho ? vec3(0,0,1) : normalize(vec3(v_at,1.0));
+    vec3 q = v_shell.xyz - (ortho ? vec3(v_at,0.0) : vec3(0.0));
+    float r = v_shell.w;
+    float centre = dot(q,dir);
+    vec3 side = (dir*centre - q)/r;
+    float h = 1.0 - dot(side,side);
+    float pixel = max(0.0001,fwidth(h));
+    float span = sqrt(max(h,0.0));
+    float front = (centre - r*span)*dir.z;
+    float gap = (depth - front)/r;
+    if (h < 0.0 || gap < 0.0 || (!ortho && front < u_lens.z)) discard;
+
+    // Ripples of light along the rim. At contact the opaque depth
+    // traces either side of the sphere against the ground.
+    vec3 n = side - dir*span;
+    float phase = v_age*3.2;
+    float tide = sin(6.0*n.x + phase + sin(9.0*n.z - phase));
+    float wave = sin(n.y*11.0 + tide*1.3 - phase*1.5);
+    float edge = 0.96*exp2(-span*12.0);
+    float line = abs(h - 0.047 - 0.029*tide);
+    float crest = .53 * (1.0 - smoothstep(0.0,max(0.021,pixel),line));
+    float wall = min(gap,abs(gap - 2.0*span*dir.z));
+    float base = exp2(-wall*28.0);
+    float flare = (edge + crest + base*0.093) * (1.0 + wave*0.28 + tide*0.28);
+    flare += 0.059*exp2(-h*1.9)*smoothstep(0.92,1.0,wave);
+    float broken = v_seed-9.0;
+    if (broken > 0.0) {
+        float d = crack(n.xy*(6.1/(1.0+span)));
+        float fade = broken*(1.0-0.46*n.x-0.25*n.y+0.3*tide);
+        float width = fade*0.94;
+        float inset = d-width;
+        float seam = smoothstep(-0.062,0.034,inset);
+        float bevel = exp2(-abs(inset-0.027)*23.0);
+        flare = (flare + 0.32*bevel*(0.15+0.79*(1.0-span))*(1.0-broken))*seam;
+    }
+    return u_write*v_light*(flare*smoothstep(0.0,pixel,h));
+}
+
 void main() {
     // Preserve hard occlusion for ground waves. Else fade both colour
     // and coverage together over part of the billboard's world radius.
     float wall = texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;
+    if (v_seed >= 9.0) {
+        out_col = shell_light(eye_depth(wall));
+        return;
+    }
     if (v_seed >= 7.0) {
         // Keep the thin arms stable below a pixel. As they widen in
         // screen space reduce their peak by the same ratio.
