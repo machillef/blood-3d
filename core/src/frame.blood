@@ -147,6 +147,7 @@ priv fn shrunk(img: image.Image, colour: bool, cut: u32, table: Transfers) -> (u
                 // spans at most three source texels per axis. Keep the common
                 // power-of-two case below free of extra work.
                 let sum: [u64; 4] = [0; 4]
+                let padding: [u64; 3] = [0; 3]
                 let weight = 0u64
                 for j in y*2..std.num.min(h,y*2+3) {
                     let dy = std.num.min((j+1)*nh,(y+1)*h) - std.num.max(j*nh,y*h)
@@ -160,12 +161,16 @@ priv fn shrunk(img: image.Image, colour: bool, cut: u32, table: Transfers) -> (u
                         weight += blend
                         for c in 0u64..3 {
                             let code = out[at+c].to_u64()
-                            sum[c] += blend * (if colour { table.light[code].to_u64() } else { code })
+                            let sample = if colour { table.light[code].to_u64() } else { code }
+                            sum[c] += blend * sample
+                            if cut > 0 { padding[c] += area * sample }
                         }
                     }
                 }
                 for c in 0u64..3 {
-                    let v = (sum[c] + weight/2) / std.num.max(1,weight)
+                    // Keep the artist's RGB padding for bilinear footprints
+                    // straddling a completely transparent mip texel.
+                    let v = if weight == 0 { (padding[c] + w*h/2) / (w*h) } else { (sum[c] + weight/2) / weight }
                     out.push(if colour { table.code[v] } else { v.to_u8() })
                 }
                 out.push(((sum[3] + w*h/2) / (w*h)).to_u8())
@@ -246,6 +251,9 @@ test "odd mips include both borders and split the centre texel by area" {
     let (_, glass) = shrunk(leaf, true, 0, table)
     let (_, masked) = shrunk(leaf, true, 128, table)
     assert glass[12] == 156 && glass[15] == 85 && masked[12] == 255
+    let pad = image.Image { w: 5, h: 1, pixels: [255,0,0,0, 255,0,0,0, 255,0,0,0, 255,0,0,255, 255,0,0,255] }
+    let (_, padded) = shrunk(pad, true, 128, table)
+    assert padded[20] == 255 && padded[23] == 0
 }
 
 test "a cutout keeps its tint and coverage as it recedes" {
