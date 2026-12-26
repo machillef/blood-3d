@@ -221,7 +221,7 @@ try {
     assert.equal(lost.game.phase, "lost");
     if (existsSync("build/tempest")) {
       const native = JSON.parse(execFileSync("build/tempest", ["--keys", "1 _, 179"]));
-      assert.deepEqual({ tick: hit.tick, hash: hit.hash, game: hit.game }, native);
+      assert.deepEqual({ tick: hit.tick, hash: hit.hash, camera: hit.camera, game: hit.game }, native);
     }
     assert.equal(await page.evaluate(() => document.querySelector("#gl").getContext("webgl2").getError()), 0);
     assert.deepEqual(errors, []);
