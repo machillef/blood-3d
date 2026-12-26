@@ -6,10 +6,10 @@ from math import cos, sin, tau
 import bpy
 from mathutils import Quaternion, Vector
 
-from craft import Batch, radial, tint
+from craft import Batch, radial, tint, weather
 from courts import grain
 from materials import clear_scene, export_glb, mat_simple_gloss
-from relics import GOLD, HONEY, IVORY, SLATE, STEEL, alloy
+from relics import GOLD, HONEY, IVORY, SLATE, STEEL, alloy, jewel
 
 O = Vector((0, 0, 0))
 DARK = "#302636"
@@ -41,11 +41,14 @@ def shell(batch, center, radii, colour, sides=8):
 class Rig:
     """Each piece belongs to one rigid bone. Join pieces by material before export."""
 
-    def __init__(self, eye, period, bounce, roll, glow=4.9):
+    def __init__(self, eye, period, bounce, roll, glow=4.9, *, core=None):
         clear_scene()
         self.flesh = Batch("Hide", grain("Hide", 13, 128), 1.39)
         self.armour = Batch("Scutes", alloy(), 1.12)
-        self.fire = Batch("Eyes", mat_simple_gloss("Soul", eye, 0.22, 0.18, eye, glow))
+        if core:
+            self.fire = Batch("Eyes", jewel("Soul", core, eye, glow), 1.31)
+        else:
+            self.fire = Batch("Eyes", mat_simple_gloss("Soul", eye, 0.22, 0.18, eye, glow))
         self.period = period
         self.groups = {p: [] for p in [self.flesh, self.armour, self.fire]}
         self.poses = {}
@@ -75,19 +78,32 @@ class Rig:
             (0, 1, 0), self.roll * sin(t * tau)
         )
 
-    def leg(self, tag, hip, knee, foot, phase, stride, lift, width, colour, plate):
+    def leg(self, tag, hip, knee, foot, phase, stride, lift, width, colour, plate, *, greaves=False):
         hip, knee, foot = Vector(hip), Vector(knee), Vector(foot)
         upper, lower = knee - hip, foot - knee
 
-        def bend(t):
-            offset, _ = self.body(t)
+        # Walking rigs bind the torso first. The hip follows its roll.
+        pivot, motion = next(iter(self.poses.values()))
+
+        def plant(t):
+            # Match road speed while planted. The swing starts and ends
+            # with the same velocity, so the toes roll without a kick.
             u = (t + phase) % 1
-            # Plant the foot for half a cycle then bring it back up and forward.
-            slide = min(u, 1 - u) * 2 - 0.5
-            shoe = foot + Vector((0, stride * slide, lift * max(0, -sin(tau * u))))
-            joint = hip + offset
+            swing = max(0, u * 2 - 1)
+            slide = 2 * u - 0.5 - 2 * swing * swing * (3 - 2 * swing)
+            rise = sin(math.pi * swing)
+            return Vector((0, stride * slide, lift * rise * rise)), Quaternion(
+                (1, 0, 0), 0.35 * rise * cos(math.pi * swing)
+            )
+
+        def bend(t):
+            offset, rotation = motion(t)
+            shoe = foot + plant(t)[0]
+            joint = pivot + offset + (rotation @ (hip - pivot))
             target = shoe - joint
-            d = max(0.001, min(target.length, upper.length + lower.length - 0.001))
+            d = target.length
+            if not abs(upper.length - lower.length) < d < upper.length + lower.length:
+                raise ValueError(f"{tag} cannot plant its foot at phase {t:.3f}")
             along = target.normalized()
             pole = (upper - along * upper.dot(along)).normalized()
             k = (upper.length_squared - lower.length_squared + d * d) / (2 * d)
@@ -107,15 +123,37 @@ class Rig:
         self.bind(tag + " upper", hip, thigh)
         self.flesh.beam(knee, foot, width * 0.91, colour, width * 0.387, 5)
         self.armour.beam(knee + lower * 0.06, knee + lower * 0.54, width * 1.08, plate, width * 0.64, 5)
-        self.armour.beam(
-            foot + Vector((0, 0, width * 0.42)),
-            foot + Vector((0, -width * 1.49, -0.017)),
-            width * 0.61,
-            BONE,
-            0.003,
-            5,
-        )
+        if greaves:
+            # Riveted poleyn, flared cuff and two weight-bearing talons.
+            sign = 1 if knee.x > 0 else -1
+            pin = Vector((sign * width, 0, 0))
+            self.armour.beam(knee, knee + pin * 0.94, width * 0.98, SLATE, width * 0.84, 8)
+            self.armour.beam(knee + pin * 0.87, knee + pin, width * 0.79, GOLD, width * 0.59, 8)
+            self.armour.beam(knee + pin, knee + pin * 1.11, width * 0.44, COAL, width * 0.32)
+            self.armour.beam(knee + lower * 0.61, knee + lower * 0.82, width * 0.72, plate, width * 0.82, 8)
         self.bind(tag + " lower", knee, shank)
+        if greaves:
+            self.armour.beam(
+                foot + Vector((0, 0, 0.005)), foot + Vector((0, 0, 0.096)), 0.157, SLATE, 0.124, 7
+            )
+            for side in (-1, 1):
+                toe = foot + Vector((side * 0.068, -0.042, -0.009))
+                self.flesh.sweep(
+                    [toe, toe + Vector((0, -0.106, 0.01)), toe + Vector((side * 0.026, -0.24, -0.093))],
+                    [0.103, 0.099, 0.013],
+                    BONE,
+                    5,
+                )
+        else:
+            self.armour.beam(
+                foot + Vector((0, 0, width * 0.42)),
+                foot + Vector((0, -width * 1.49, -foot.z + 0.012)),
+                width * 0.61,
+                BONE,
+                0.003,
+                5,
+            )
+        self.bind(tag + " toes", foot, plant)
 
     def export(self, path):
         scene = bpy.context.scene
@@ -200,7 +238,7 @@ def skitter(path):
                 (sign * 0.499, y * 1.33, 0.436),
                 (sign * 0.521, y * 1.5, 0.043),
                 0.5 * (k + (sign == 1)),
-                0.367,
+                0.4,
                 0.138,
                 0.087,
                 DARK,
@@ -211,7 +249,7 @@ def skitter(path):
 
 def hound(path):
     """A low silhouette, a red hackle and a whip tail distinguish the runners."""
-    rig = Rig("#ff6021", 15, 0.057, 0.075)
+    rig = Rig("#ff6021", 12, 0.057, 0.075)
     hide, plate, fire = rig.flesh, rig.armour, rig.fire
     shell(hide, (0, 0.19, 0.532), (0.24, 0.475, 0.231), "#593138")
     shell(hide, (0, -0.168, 0.621), (0.324, 0.414, 0.371), "#803636")
@@ -268,10 +306,10 @@ def hound(path):
             rig.leg(
                 str((side, pair)),
                 (side * 0.186, y, 0.539),
-                (side * 0.337, y - 0.17, 0.318),
+                (side * 0.364, y - 0.232, 0.318),
                 (side * 0.265, y + 0.053, 0.051),
                 0.5 * (side == pair),
-                0.662,
+                0.682,
                 0.204,
                 0.136 if pair < 0 else 0.106,
                 DARK,
@@ -334,122 +372,230 @@ def wing(path):
 
 
 def bastion(path, king=False):
-    """A four-legged battering ram. The king carries the broken crown above it."""
-    rig = Rig("#ff3d17" if king else "#ff950a", 36 if king else 26, 0.042, 0.057, 3.08 if king else 4.9)
+    """A walking furnace and its crowned, horned master. Both lead with the tusks."""
+    rig = Rig(
+        "#ff4821" if king else "#ffb12c",
+        36 if king else 26,
+        0.054,
+        0.075,
+        4.35,
+        core="#ca0c07" if king else "#bb3102",
+    )
     stone, plate, fire = rig.flesh, rig.armour, rig.fire
-    slate = "#30293c" if king else "#737174"
-    trim = "#db813c" if king else "#b27648"
+    slate = "#322c42" if king else "#546170"
+    trim = "#d88f40" if king else "#be7940"
     shell(stone, (0, 0.014, 0.823), (0.512, 0.662, 0.446), SLATE)
-    shell(stone, (0, 0.153, 1.055), (0.55, 0.583, 0.599), slate)
-    shell(plate, (0, -0.564, 0.927), (0.441, 0.337, 0.428), slate)
-    shell(stone, (0, -0.751, 0.747), (0.346, 0.23, 0.226), "#544850", 6)
-    for side in (-1, 1):
-        s = side
-        # Narrow visor, upturned ivory tusks and a ridge of faulted armour.
-        fire.beam((s * 0.027, -0.899, 0.981), (s * 0.353, -0.758, 1.113), 0.041, IVORY, 0.067, 5)
-        stone.beam((s * 0.004, -0.869, 1.138), (s * 0.396, -0.696, 1.256), 0.124, slate, 0.135, 5)
-        plate.sweep(
-            [(s * 0.268, -0.766, 0.653), (s * 0.417, -0.91, 0.738), (s * 0.46, -0.966, 1.013)],
-            [0.115, 0.083, 0.01],
-            BONE,
-            6,
-        )
+    shell(stone, (0, 0.125, 1.035), (0.55, 0.659, 0.519), COAL, 10)
+    for s in (-1, 1):
+        # Backswept pauldrons, with a worn gold hem and a strip of heat between them.
         for i in range(3):
-            y = -0.431 + i * 0.394
-            z = 1.396 - i * 0.078
+            y = -0.394 + i * 0.363
+            z = 1.356 - i * 0.061
             stone.blade(
-                (s * 0.265, y, z - 0.411),
-                (s * 0.644, y - 0.159, z - 0.295),
-                (s * 0.694, y + 0.169, z + 0.169),
-                (s * 0.205, y + 0.302, z + 0.08),
-                (s * 0.437, y, z + 0.14),
-                slate,
-                (0, 0, -0.527),
+                (s * 0.242, y - 0.054, z - 0.315),
+                (s * 0.648, y - 0.174, z - 0.274),
+                (s * (0.807 - 0.082 * i), y + 0.19, z + 0.163),
+                (s * 0.219, y + 0.352, z + 0.054),
+                (s * 0.493, y, z + 0.136),
+                tint(slate, 1.15 - i * 0.15),
+                (0, 0, -0.495),
+            )
+            edge = [
+                (s * 0.65, y - 0.163, z - 0.268),
+                (s * 0.574, y - 0.054, z + 0.027),
+                (s * 0.491, y, z + 0.151),
+                (s * 0.272, y + 0.175, z + 0.076),
+            ]
+            plate.sweep(edge, [0.039, 0.061, 0.045, 0.015], trim, 5)
+            fire.beam(
+                (s * 0.383, y - 0.016, z + 0.045), (s * 0.618, y + 0.065, z + 0.111), 0.061, IVORY, 0.037, 5
             )
             plate.beam(
-                (s * 0.533, y - 0.176, z - 0.314), (s * 0.741, y + 0.162, z + 0.201), 0.081, trim, 0.009, 5
+                (s * 0.607, y + 0.071, z - 0.125),
+                (s * (0.81 - 0.082 * i), y + 0.197, z + 0.195),
+                0.121,
+                SLATE,
+                0.006,
+                6,
             )
-            fire.beam(
-                (s * 0.228, y - 0.011, z + 0.094), (s * 0.55, y + 0.131, z + 0.126), 0.041, IVORY, 0.027, 4
-            )
-        if king:
-            # Swept-back obsidian horns frame a smaller fire in the crown.
-            horn = [
-                (s * 0.283, -0.587, 1.144),
-                (s * 0.62, -0.62, 1.454),
-                (s * 0.769, -0.451, 1.718),
-                (s * 0.753, -0.227, 1.842),
-                (s * 0.692, 0.165, 1.901),
+    if king:
+        # A hollow iron throne, cracked into a ring of upturned fangs.
+        stone.lathe(0, 0.12, [(0.494, 1.285), (0.553, 1.502), (0.448, 1.755), (0.339, 1.784)], "#372734", 12)
+        plate.lathe(0, 0.12, [(0.558, 1.494), (0.553, 1.556), (0.441, 1.593)], trim, 12)
+        fire.lathe(0, 0.12, [(0.499, 1.511), (0.521, 1.623), (0.302, 1.669)], IVORY, 12)
+        plate.lathe(
+            0, 0.12, [(0.452, 1.731), (0.447, 1.792), (0.323, 1.817), (0.254, 1.762)], GOLD, 12, caps=False
+        )
+    else:
+        # A cast iron spine holds four ribs across a glowing firebox.
+        shell(fire, (0, 0.135, 1.474), (0.37, 0.546, 0.284), IVORY, 12)
+        for i in range(4):
+            y = 0.135 + (i - 1.5) * 0.223
+            h = 1.776 - (0.127 if i in (0, 3) else 0.006)
+            rim = [
+                (-0.432, y + 0.074, 1.274),
+                (-0.358, y, 1.486),
+                (-0.226, y - 0.031, h - 0.035),
+                (0, y - 0.038, h),
+                (0.226, y - 0.031, h - 0.035),
+                (0.358, y, 1.486),
+                (0.432, y + 0.074, 1.274),
             ]
-            stone.sweep(horn, [0.242, 0.218, 0.134, 0.076, 0.01], "#2d202c", 9)
+            plate.sweep(rim, [0.091, 0.099, 0.075, 0.082, 0.075, 0.099, 0.091], SLATE, 7)
+            plate.sweep([(x, v - 0.054, z + 0.039) for x, v, z in rim[1:-1]], 0.024, trim, 5)
+        plate.sweep(
+            [
+                (0, -0.44, 1.302),
+                (0, -0.24, 1.674),
+                (0, -0.006, 1.832),
+                (0, 0.29, 1.83),
+                (0, 0.54, 1.664),
+                (0, 0.77, 1.147),
+            ],
+            [0.104, 0.117, 0.077, 0.094, 0.118, 0.119],
+            trim,
+            7,
+        )
+    weather(stone, plate)
+    rig.bind("Mantle", (0, 0, 0.794), rig.body)
+
+    # The snout nods independently. The split visor sits deep in the skull.
+    shell(plate, (0, -0.552, 0.989), (0.443, 0.385, 0.366), slate, 10)
+    shell(stone, (0, -0.78, 0.793), (0.329, 0.299, 0.273), COAL, 10)
+    plate.blade(
+        (0, -0.437, 1.366),
+        (-0.246, -0.703, 1.264),
+        (0, -1.035, 0.802),
+        (0.246, -0.703, 1.264),
+        (0, -0.853, 1.306),
+        trim,
+        (0, 0.116, -0.338),
+    )
+    for s in (-1, 1):
+        fire.sweep(
+            [(s * 0.098, -0.991, 0.982), (s * 0.265, -0.921, 1.037), (s * 0.394, -0.767, 1.17)],
+            [0.019, 0.071, 0.006],
+            IVORY,
+            6,
+        )
+        plate.sweep(
+            [(s * 0.043, -0.925, 1.057), (s * 0.275, -0.862, 1.159), (s * 0.435, -0.681, 1.287)],
+            [0.06, 0.13, 0.028],
+            slate,
+            7,
+        )
+        for i in range(3):
+            x = s * (0.061 + 0.086 * i)
+            y = -1.079 + 0.032 * i * i
+            plate.beam((x, y, 0.726), (x, y + 0.042, 0.922 + 0.021 * i), 0.043, trim, 0.029, 5)
+        tusk = [
+            (s * 0.251, -0.765, 0.642),
+            (s * 0.439, -0.952, 0.677),
+            (s * 0.51, -1.058, 0.806),
+            (s * 0.473, -1.145, 1.029),
+            (s * 0.379, -1.173, 1.154),
+        ]
+        stone.curved(tusk, [0.139, 0.112, 0.083, 0.042, 0.005], BONE, 7, 2)
+        plate.beam(tusk[0], tusk[1], 0.16, trim, 0.14, 8)
+        if king:
+            horn = [
+                (s * 0.281, -0.531, 1.136),
+                (s * 0.618, -0.614, 1.416),
+                (s * 0.827, -0.437, 1.674),
+                (s * 0.869, -0.098, 1.863),
+                (s * 0.726, 0.281, 2.017),
+            ]
+            stone.curved(horn, [0.259, 0.211, 0.143, 0.075, 0.008], "#322135", 9, 3)
             plate.sweep(
-                [(x, y - 0.059, z + 0.027) for x, y, z in horn], [0.184, 0.147, 0.079, 0.056, 0.007], trim, 7
+                [(x, y - 0.081, z + 0.063) for x, y, z in horn], [0.178, 0.136, 0.059, 0.037, 0.004], trim, 6
             )
             fire.sweep(
-                [(s * 0.405, -0.795, 1.355), (s * 0.62, -0.779, 1.519), (s * 0.781, -0.538, 1.807)],
-                [0.028, 0.032, 0.004],
+                [(s * 0.419, -0.788, 1.374), (s * 0.65, -0.778, 1.502), (s * 0.828, -0.532, 1.753)],
+                [0.032, 0.033, 0.003],
                 IVORY,
                 5,
             )
+        else:
+            stone.sweep(
+                [(s * 0.219, -0.55, 1.183), (s * 0.395, -0.42, 1.41), (s * 0.527, -0.172, 1.635)],
+                [0.172, 0.109, 0.008],
+                slate,
+            )
+    rig.hinge(
+        "Ram", "Mantle", (0, -0.24, 1.011), (1, 0, 0), lambda t: -0.046 + 0.093 * sin(2 * t * tau + 0.72)
+    )
+    if king:
+        for s in (-1, 1):
             # A layered oxblood mantle hangs behind the shoulder plates.
             for i in range(4):
-                y = 0.16 * i + 0.197
+                y = 0.159 * i + 0.215
                 stone.blade(
-                    (s * 0.296, y, 1.338),
-                    (s * 0.563, y - 0.087, 1.183),
-                    (s * (0.655 - i * 0.072), y + 0.596, 0.396 + 0.077 * i),
-                    (s * 0.182, y + 0.484, 1.028),
-                    (s * 0.51, y + 0.295, 0.978),
-                    ("#7b2430", "#5c1a28")[i % 2],
-                    (0, 0, -0.12),
+                    (s * 0.252, y, 1.338),
+                    (s * 0.579, y - 0.087, 1.123),
+                    (s * (0.695 - i * 0.082), y + 0.61, 0.336 + 0.079 * i),
+                    (s * 0.149, y + 0.472, 1.028),
+                    (s * 0.53, y + 0.285, 0.972),
+                    ("#9d273c", "#6d1829")[i % 2],
+                    (0, 0, -0.105),
                 )
                 plate.beam(
-                    (s * 0.52, y - 0.017, 1.124),
-                    (s * (0.665 - i * 0.072), y + 0.602, 0.386 + 0.077 * i),
+                    (s * 0.556, y - 0.017, 1.139),
+                    (s * (0.695 - i * 0.082), y + 0.61, 0.328 + 0.079 * i),
                     0.025,
                     trim,
                     0.009,
                     5,
                 )
-        else:
-            stone.beam((s * 0.224, -0.481, 1.183), (s * 0.487, -0.236, 1.665), 0.159, slate, 0.017, 5)
-    plate.lathe(0, 0.121, [(0.412, 1.365), (0.414, 1.455), (0.32, 1.519)], trim, 8)
-    if king:
-        stone.lathe(0, 0.12, [(0.491, 1.433), (0.549, 1.627), (0.448, 1.855), (0.332, 1.891)], "#322838", 12)
-        plate.lathe(0, 0.12, [(0.554, 1.63), (0.552, 1.684)], trim, 12)
-    fire.lathe(0, 0.121, [(0.271, 1.521), (0.204, 1.7), (0.008, 2.105 if king else 1.827)], IVORY, 6)
-    rig.bind("Mantle", (0, 0, 0.794), rig.body)
-    if king:
-        # The floating diadem spins independently of the gait.
+            rig.hinge(
+                f"Mantle {s}",
+                "Mantle",
+                (s * 0.42, 0.19, 1.351),
+                (1, 0, 0),
+                lambda t, side=s: 0.049 + 0.117 * sin(2 * t * tau + 0.63 * side),
+            )
+        # The broken crown floats off the pedestal. Look through to its caged soul.
+        fire.lathe(0, 0.12, [(0.022, 1.796), (0.17, 2.015), (0.118, 2.164), (0.01, 2.35)], IVORY, 7)
         for k in range(8):
             a = k * tau / 8
-            pts = [
-                radial(0, 0.12, r, a, z)
-                for r, z in [(0.448, 1.866), (0.482, 2.013), (0.537, 2.212 + 0.209 * (k % 2 == 0))]
-            ]
-            plate.sweep(pts, [0.096, 0.104, 0.009], "#ffd186", 6)
-            fire.beam(
-                radial(0, 0.12, 0.516, a, 1.889), radial(0, 0.12, 0.591, a, 1.981), 0.041, IVORY, 0.024, 5
+            tip = 2.476 if k % 2 == 0 else 2.257
+            points = [radial(0, 0.12, r, a, z) for r, z in [(0.379, 1.839), (0.472, 2.038), (0.56, tip)]]
+            plate.sweep(points, [0.078, 0.112, 0.009], GOLD, 7)
+            plate.blade(
+                points[0],
+                radial(0, 0.12, 0.436, a - 0.36, 2.013),
+                points[2],
+                radial(0, 0.12, 0.436, a + 0.36, 2.013),
+                radial(0, 0.12, 0.577, a, 2.051),
+                trim,
+                (-0.228 * cos(a), -0.228 * sin(a), 0),
             )
-        plate.sweep([radial(0, 0.12, 0.476, k * tau / 18, 1.919) for k in range(18)], 0.047, GOLD, 6, True)
+            fire.beam(
+                radial(0, 0.12, 0.524, a, 1.961), radial(0, 0.12, 0.605, a, 2.131), 0.028, IVORY, 0.009, 5
+            )
+        plate.sweep([radial(0, 0.12, 0.443, k * tau / 20, 1.914) for k in range(20)], 0.045, GOLD, 6, True)
         rig.bind(
             "Usurper",
             (0, 0.12, 1.784),
-            lambda t: (Vector((0, 0, 0.053 * sin(t * tau))), Quaternion((0, 0, 1), t * tau)),
+            lambda t: (
+                Vector((0, 0, 0.099 + 0.045 * sin(t * tau))),
+                Quaternion((0, 0, 1), 0.29 * sin(t * tau)),
+            ),
         )
+
     for side in (-1, 1):
         for pair in (-1, 1):
-            y = 0.465 * pair
+            y = 0.453 * pair
             rig.leg(
                 str((side, pair)),
-                (side * 0.309, y, 0.856),
-                (side * 0.725, y * 1.182, 0.546),
-                (side * 0.644, y, 0.122),
+                (side * 0.346, y, 0.861),
+                (side * 0.735, y * 1.26, 0.544),
+                (side * 0.625, y, 0.125),
                 0.5 * (pair == side),
-                0.536,
-                0.191,
-                0.216,
+                0.333 if king else 0.582,
+                0.218,
+                0.197,
                 slate,
                 trim,
+                greaves=True,
             )
     rig.export(path)

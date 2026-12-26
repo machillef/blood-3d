@@ -71,9 +71,12 @@ result = {"built": True}
   spherical Voronoi field lets the magma show through the coals without a
   seam at the back. Both the meteors and the bombards use this shell.
 - `creatures.py` skins the scarab, hound, siege beast, bloodwing and Hollow
-  King. The rest pose faces Blender -Y. Two-bone chains solve a planted
-  stance and a lifted recovery. The game samples each clip at its creature's
-  movement time, so slowing an enemy also slows the feet. The files retain
+  King. The rest pose faces Blender -Y. Bind the torso first. The two-bone
+  solver follows the rolling hip and a third joint plants the toes. For
+  a constant-speed gait set the stride to half the distance travelled in
+  one clip, in model space. Check all phases after moving a knee. The
+  exporter rejects an unreachable foot. The game samples movement time,
+  so slowing an enemy also slows the feet. The files retain
   their original names to keep existing scenes working.
 - To regenerate all models, use `for name in (*models.STATIC, *models.TIERS,
   *models.CREATURES): models.build(name)` in the same scratch operation.
