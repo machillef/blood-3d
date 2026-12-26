@@ -72,6 +72,30 @@ class Renderer(unittest.TestCase):
             self.assertAlmostEqual(coverage / len(rows), 2*half, delta=.16)
             self.assertLess(math.sqrt(error / len(rows)), .27 if i == 0 else .19)
 
+    def test_shallow_steps_have_consistent_coverage_across_brightness(self):
+        # The right edge crosses an integer column every four rows. On
+        # rows 0 and 3 the closest turn lies 1.5 px away and the other is
+        # at 2.5 px, exactly halfway through the bilinear search footprint.
+        angle = math.atan(.25)
+        levels = [.23, .45, .82, 1.4, 2.4]
+        for i, level in enumerate(levels):
+            self.nodes.append(dict(id=f"back{i}", position=[i - 2, -1.5, -.2],
+                                   shape=dict(kind="box", size=[1, 3, .05], bevel=0),
+                                   material=dict(glow="#ffffff", strength=.009 * (i+1))))
+            self.nodes.append(dict(id=f"step{i}", position=[i - 2 + .35, -1.4, 0],
+                                   rotation=[0, 0, math.degrees(angle)],
+                                   shape=dict(kind="box", size=[.24*math.cos(angle), 3.4, .05], bevel=0),
+                                   material=dict(glow="#ffffff", strength=level)))
+        rows = self.picture("500x240", "0,40,500,160", camera=dict(eye=[0, 0, 5], target=[0, 0, 0], ortho=1.2),
+                            sun=dict(intensity=0))
+        for i in range(len(levels)):
+            for y, row in enumerate(rows):
+                if y % 4 in (0, 3):
+                    x = 62 + i*100 + (y - 80)//4
+                    dark, bright = row[x+10][0], row[x-10][0]
+                    fraction = (row[x][0] - dark) / (bright - dark)
+                    self.assertAlmostEqual(fraction, .125 if y % 4 == 0 else .875, delta=.03)
+
     def test_silhouettes_do_not_accumulate_or_cover_visible_actors(self):
         actors, scene = behind_wall()
         self.nodes.extend(actors)
