@@ -328,6 +328,18 @@ def check_spot(test, row):
 
 
 class Pictures(Program):
+    def test_an_offscreen_wall_casts_into_an_empty_view(self):
+        # At this angle a 3 m wall beyond the right edge shades the
+        # centre of the floor. Its part must remain in the sun view.
+        wall = dict(id="wall", position=[4, 1.5, 0], shape=dict(kind="box", size=[.5, 3, 1], bevel=0))
+        scene = dict(blood3d=1, nodes=[wall], camera=dict(eye=[0, 7, 1], target=[0, 0, 0], ortho=1.6),
+                     sun=dict(azimuth=90, elevation=25, shadow_radius=7),
+                     environment=dict(ambient=.1, bloom=0), floor=dict(show=True, height=0))
+        self.scene.write_text(json.dumps(scene))
+        for passes in (1, 4):
+            image = pixels(self.draw(width=160, height=120, passes=passes))
+            self.assertLess(sum(image[60][80]), sum(image[16][80]) - 120)
+
     def test_silhouettes_do_not_accumulate_or_cover_visible_actors(self):
         actors, scene = behind_wall()
         self.scene.write_text(json.dumps(dict(blood3d=1, nodes=actors, floor=dict(show=False),

@@ -15,8 +15,9 @@ pub service Gpu {
     /// Starts a picture. A part is PART_WORDS numbers, a joint 12. Draws are described at DRAW_WORDS.
     /// `tree` holds what rays meet in this pose. It is empty when nothing mirrors. `floor` is 1 when the floor mirrors.
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault }
-    /// Adds a pass. `rays` is 1 when smooth surfaces send out rays in it. `casts` lists the sides of the lamps' shadow cubes to draw again: (side, how many, the parts it sees).
-    fn shade(rays: u32, globals: [f32], casts: [u32]) fails { Fault }
+    /// Add a pass with independent camera and directional shadow draw lists.
+    /// `rays` enables mirror rays. `casts` lists each changed lamp face, count and part indices.
+    fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { Fault }
     /// Copies the finished picture into `pixels`, four bytes each. An empty `pixels` shows it in the window. `bloom` is 1 when bright spots glow into their surroundings.
     fn finish(bloom: u32, mut pixels: [u8]) fails { Fault }
 }
@@ -28,7 +29,7 @@ pub layer NoGpu: Gpu {
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault } { let _ = (slot, data, w, h, levels, pixels.len()) }
     fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault } { let _ = (words.len(), size, pixels.len()) }
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault } { let _ = (w, h, lamps, floor, parts.len(), joints.len(), draws.len(), tree.len()) }
-    fn shade(rays: u32, globals: [f32], casts: [u32]) fails { Fault } { let _ = (rays, globals.len(), casts.len()) }
+    fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { Fault } { let _ = (rays, globals.len(), camera.len(), sun.len(), casts.len()) }
     fn finish(bloom: u32, mut pixels: [u8]) fails { Fault } { let _ = (bloom, pixels.len()) }
 }
 
@@ -569,7 +570,13 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
     for i in 0..shot.passes {
         // The passes with rays stand in for the others too.
         let weight: f32 = if tree.len() == 0 { 1.0 } else { (if i % step == 0 { 1.0 } else { -1.0 }) * shot.passes.to_f32() / ((shot.passes + step - 1) / step).to_f32() }
-        Gpu.shade(if tree.len() > 0 && i % step == 0 { 1 } else { 0 }, globals(s, posed, whole, shot, i, weight, cubes), casts(s, posed, cubes, all, i, parts, draws, mut lit))?
+        // The lens and sun can both move between samples. Keep every
+        // caster in the lamp lists and the ray tree even outside the lens.
+        let g = globals(s, posed, whole, shot, i, weight, cubes)
+        let camera = [n.to_u32() for n in visible(all,g[0..16])]
+        let sun = [n.to_u32() for n in visible(all,g[16..32])]
+        let sides = casts(s, posed, cubes, all, i, parts, draws, mut lit)
+        Gpu.shade(if tree.len() > 0 && i % step == 0 { 1 } else { 0 }, g, camera, sun, sides)?
     }
     sent.lit = lit
     Gpu.finish(if s.air.bloom > 0.0 { 1 } else { 0 }, mut pixels)?

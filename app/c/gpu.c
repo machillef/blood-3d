@@ -388,14 +388,16 @@ static void draw_screen(WGPURenderPassEncoder p, WGPURenderPipeline pipe, WGPUBi
   wgpuRenderPassEncoderDraw(p, corners, 1, 0, 0);
 }
 
-uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *casts, size_t nc) {
+uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *camera, size_t seen,
+                   const uint32_t *sun, size_t lit, const uint32_t *casts, size_t nc) {
   if (n * 4 != GLOBALS) return fail("the shader expects other globals");
   wgpuQueueWriteBuffer(queue, globals, 0, g, GLOBALS);
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, NULL);
   // A picture of one pass takes the average light of the sky and reads no shadows from it.
   for (int i = 0; i < (g[SKY_SAMPLED] > 0 ? 2 : 1); i++) {
     WGPURenderPassEncoder p = pass(enc, NULL, NULL, maps[i], 1, 0);
-    draw_parts(p, shadow_pipes[i], light_group, NULL, draw_count, 0, ALL);
+    // The sky projection encloses the entire scene.
+    draw_parts(p, shadow_pipes[i], light_group, i ? NULL : sun, i ? draw_count : lit, 0, ALL);
     end(p);
   }
   for (size_t i = 0; i < nc; i += 2 + casts[i + 1]) {
@@ -408,18 +410,18 @@ uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *cast
   }
   WGPURenderPassEncoder p = pass(enc, color, hdr, depth, 1, 0);
   draw_screen(p, sky_pipe, plain_group, 3);
-  draw_parts(p, part_pipe, scene_group, NULL, draw_count, 0, rays ? DULL : ALL);
+  draw_parts(p, part_pipe, scene_group, camera, seen, 0, rays ? DULL : ALL);
   // Draw reflective parts after their dull occluders to save rays.
-  if (rays) draw_parts(p, mirror_pipe, scene_group, NULL, draw_count, 0, MIRROR);
+  if (rays) draw_parts(p, mirror_pipe, scene_group, camera, seen, 0, MIRROR);
   if (silhouettes) wgpuRenderPassEncoderSetStencilReference(p, 0);
   draw_screen(p, rays && smooth_floor ? mirror_floor_pipe : floor_pipe, plain_group, 6);
   if (silhouettes) {
-    draw_parts(p, silhouette_pipe, scene_group, NULL, draw_count, 0, SILHOUETTE);
+    draw_parts(p, silhouette_pipe, scene_group, camera, seen, 0, SILHOUETTE);
     // Stochastic glass writes depth for each surviving sample. Let it
     // cover the completed tint without turning the pane into a wall.
     if (blended) {
-      draw_parts(p, part_pipe, scene_group, NULL, draw_count, 0, AFTER | (rays ? DULL : ALL));
-      if (rays) draw_parts(p, mirror_pipe, scene_group, NULL, draw_count, 0, AFTER | MIRROR);
+      draw_parts(p, part_pipe, scene_group, camera, seen, 0, AFTER | (rays ? DULL : ALL));
+      if (rays) draw_parts(p, mirror_pipe, scene_group, camera, seen, 0, AFTER | MIRROR);
     }
   }
   end(p);
