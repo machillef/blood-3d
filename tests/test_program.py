@@ -450,6 +450,34 @@ class Pictures(Program):
 
 
 class Doors(Program):
+    def test_seeking_a_storm_matches_stepping_it_through_mcp(self):
+        changes = [
+            {"do": "add", "id": "sea", "shape": {"kind": "water", "size": [6, 5], "seed": 27}},
+            {"do": "add", "id": "rain", "shape": {"kind": "rain", "drops": 80}, "material": {"opacity": 0.4}},
+            {"do": "add", "id": "tree", "shape": {"kind": "tree", "height": 2}, "position": [-1, 0, -1]},
+            {"do": "add", "id": "case", "shape": {"kind": "box"}, "fracture": {"tick": 12, "seed": 8}},
+            {"do": "add", "id": "arc", "shape": {"kind": "bolt", "forks": 4}, "rotation": [-90, 0, 0]},
+            {**LOOK, "intro": {"from": {"eye": [3, 2, 5]}, "via": [[1, 2, 4]], "ticks": 70}},
+            {"do": "environment", "floor": {"show": False}},
+        ]
+        self.start(*changes)
+        other = str(self.dir / "other.json")
+        shot = self.draw("seek.png", tick=31, passes=2)
+        still = self.draw("start.png", passes=2)
+        self.assertNotEqual(shot.read_bytes(), still.read_bytes())
+        out = self.dir / "step.png"
+        answers = mcp([
+            ("open", {"scene": other, "new": True}),
+            ("edit", {"scene": other, "changes": changes}),
+            ("step", {"scene": other, "ticks": 31}),
+            ("render", {"scene": other, "width": 160, "height": 96, "passes": 2, "out": str(out)}),
+        ])
+        for answer in answers:
+            self.assertFalse(answer.get("isError"), answer["content"][0]["text"])
+        self.assertEqual(out.read_bytes(), shot.read_bytes())
+        cli("step", self.scene, "--ticks", 31)
+        self.assertEqual(Path(other).read_bytes(), self.scene.read_bytes())
+
     def test_mcp_and_command_line_do_the_same(self):
         shutil.copy(ART / "rock.glb", self.dir)
         steps = [
@@ -771,6 +799,21 @@ class Live(Program):
         left = [rows[y][x] for y in range(10, 50) for x in range(10, 70)]
         right = [rows[y][x + 82] for y in range(10, 50) for x in range(10, 70)]
         self.assertNotEqual(left, right)
+
+    def test_filmstrip_follows_the_whole_intro_even_after_a_box_breaks(self):
+        self.start(
+            {"do": "add", "id": "crate", "shape": {"kind": "box"}, "fracture": {"tick": 40}},
+            {**LOOK, "intro": {"from": {"eye": [-3, 1, 4]}, "via": [[0, 3, 4]], "ticks": 180}},
+        )
+        out = self.dir / "strip.png"
+        args = ["--out", out, "--frames", 3, "--columns", 3, "--width", 80, "--height", 60, "--passes", 2]
+        sheet = cli("filmstrip", self.scene, *args)
+        self.assertEqual(sheet["times"], [0, 1.5, 3])
+        rows = pixels(out)
+        for i, tick in enumerate((0, 90, 180)):
+            frame = pixels(self.draw(width=80, height=60, passes=2, tick=tick))
+            self.assertEqual([row[82 * i:82 * i + 80] for row in rows], frame)
+        cli("filmstrip", self.scene, *args, "--node", "crate", "--to", 3)
 
     @unittest.skipUnless(BLENDER, "needs Blender (set BLENDER)")
     def test_blender_round_trip(self):

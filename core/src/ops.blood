@@ -458,7 +458,9 @@ priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std
     let falls = for n in scene.nodes { if n.body.is_some() { break true } } else { false }
     let from_f64 = if !at(args, "from").is_null() { at(args, "from").as_f64() ?? 0.0 } else if falls { scene.tick.to_f64() / TICKS } else { 0.0 }
     if !from_f64.is_finite() || from_f64 < 0.0 { fail bad("filmstrip: \"from\" must be a non-negative finite number") }
-    let default_to: f64 = if clip_len > 0.0 { clip_len.to_f64() } else { 2.0 }
+    let follow = scene.intro.is_some() && node == "" && at(args, "azimuth").is_null() && at(args, "elevation").is_null()
+    let default_to: f64 = if follow && clip_override == "" && scene.intro is .Some(p) { p.ticks.to_f64() / TICKS }
+        else if clip_len > 0.0 { clip_len.to_f64() } else { 2.0 }
     let to_f64 = if !at(args, "to").is_null() { at(args, "to").as_f64() ?? 0.0 } else { from_f64 + default_to }
     if !to_f64.is_finite() || !(to_f64 > from_f64) { fail bad("filmstrip: \"to\" must be a finite number greater than \"from\"") }
     if to_f64 * TICKS > 100000000.0 { fail bad("filmstrip: \"to\" exceeds the maximum tick range (100000000)") }
@@ -475,7 +477,7 @@ priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std
     }
 
     // Sample all frame poses first so we can fit one consistent camera across the entire motion envelope.
-    let looping = !falls && clip_len > 0.0 && from_s == 0.0 && (to_s - clip_len).abs() < 0.001
+    let looping = !follow && !falls && clip_len > 0.0 && from_s == 0.0 && (to_s - clip_len).abs() < 0.001
     let times: Vec<f32> = []
     let posed_frames: Vec<Posed> = []
     let all_boxes: Vec<Vec<math.Aabb>> = []
@@ -494,8 +496,8 @@ priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std
         }
         let posed = pose(sim_scene, s.lib, cast)
         let bx = boxes(posed, s.lib)
-        let pts = view_of(sim_scene, posed, s.lib, node)?
-        for p in pts { envelope.push(p) }
+        // A fractured object can disappear before the last frame.
+        if !follow { for p in corners(sim_scene, posed, s.lib, target_node) { envelope.push(p) } }
         posed_frames.push(posed)
         all_boxes.push(bx)
     }
@@ -503,7 +505,8 @@ priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std
     let from_vec = scene.camera.eye.sub(scene.camera.target)
     let default_az = if !from_glb && from_vec.length() > 1.0e-5 { std.f32.atan2(from_vec.x, from_vec.z) * 180.0 / PI } else { 30.0 }
     let default_el = if !from_glb && from_vec.length() > 1.0e-5 { (std.f32.atan2(from_vec.y, (from_vec.x * from_vec.x + from_vec.z * from_vec.z).sqrt()) * 180.0 / PI).max(-89.0).min(89.0) } else { 20.0 }
-    let cam = fitted(envelope, given(args, "azimuth", default_az), given(args, "elevation", default_el), scene.camera, w.to_f32() / h.to_f32())
+    if !follow && envelope.len() == 0 { fail Fault { code: "empty", says: "there is nothing to look at" } }
+    let cam = if follow { scene.camera } else { fitted(envelope, given(args, "azimuth", default_az), given(args, "elevation", default_el), scene.camera, w.to_f32() / h.to_f32()) }
 
     let gap: u32 = 2
     let full = image.Image { w: w * columns + gap * (columns - 1), h: h * rows + gap * (rows - 1), pixels: Vec.filled((w * columns + gap * (columns - 1)).to_u64() * (h * rows + gap * (rows - 1)).to_u64() * 4, 255u8) }
@@ -514,7 +517,7 @@ priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std
     for f in 0..frames.to_u64() {
         let snap = base_scene.clone()
         snap.tick = (times[f].to_f64() * TICKS).round().to_u64()
-        let camera = if scene.intro is .Some(p) && node == "" && at(args, "azimuth").is_null() && at(args, "elevation").is_null() { p.sample(snap.tick) } else { cam }
+        let camera = if follow && snap.intro is .Some(p) { p.sample(snap.tick) } else { cam }
         card = draw(snap, s.lib, posed_frames[f], all_boxes[f], mut s.sent, Shot { w, h, passes, camera }, mut one)?
         hashes.push(text(posed_frames[f].hash))
         let (left, top) = ((f.to_u32() % columns * (w + gap)).to_u64(), (f.to_u32() / columns * (h + gap)).to_u64())
