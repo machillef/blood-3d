@@ -3,6 +3,9 @@ namespace courtyard
 
 fn Courtyard.call_wave(mut g: Courtyard, mut s: b3d.Stage) {
     let (who, _) = WAVES[g.wave]
+    // The call bonus, if any, is already in the purse.
+    g.remember(mut s, 0)
+    g.prepared = .None
     g.wave += 1
     g.left = who.clone()
     g.gap = 0.4
@@ -12,7 +15,7 @@ fn Courtyard.call_wave(mut g: Courtyard, mut s: b3d.Stage) {
 
 priv fn Courtyard.enemy(mut g: Courtyard, breed: u8, gone: f32) -> Enemy {
     let late = g.wave.to_f32() - 1.0
-    let hp = BREEDS[breed.to_u64()].hp * (1.3 + late * 0.60 + late * late * 0.08)
+    let hp = BREEDS[breed.to_u64()].hp * (if g.veteran { 1.18 } else { 1.0 }) * (1.3 + late * 0.60 + late * late * 0.08)
     let side: f32 = if g.next_id % 2 == 0 { -1.0 } else { 1.0 }
     let lane: f32 = side * (if breed == KING || breed == SIEGE { 0.0 } else if breed == BROOD { 0.11 } else { 0.308 })
     let (at, yaw) = g.along(gone,lane)
@@ -21,11 +24,13 @@ priv fn Courtyard.enemy(mut g: Courtyard, breed: u8, gone: f32) -> Enemy {
 }
 
 fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
-    g.time += DT
-    g.meteor_wait = (g.meteor_wait - DT).max(0.0)
+    if g.prepared.is_none() {
+        g.time += DT
+        g.meteor_wait = (g.meteor_wait - DT).max(0.0)
+    }
     // Out of the portal.
     if !g.fighting {
-        if g.wave > 0 { g.rest -= DT; if g.rest <= 0.0 { g.call_wave(mut s) } }
+        if g.wave > 0 && g.prepared.is_none() { g.rest -= DT; if g.rest <= 0.0 { g.call_wave(mut s) } }
     } else if g.left != "" {
         g.gap -= DT
         if g.gap <= 0.0 {
@@ -65,6 +70,7 @@ fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
             g.phase = .Won
             g.chosen = .None
             g.score += g.lives * 100 + g.gold * 2
+            g.victory(mut s)
             for p in 0..g.sites.len() { s.fx.sparks(g.sites[p].add(up(1.5)), COLORS[1 + p % 4], 12, 5.0) }
             s.sound("win", 1.0, 0.0)
             return
@@ -73,7 +79,7 @@ fn Courtyard.step(mut g: Courtyard, mut s: b3d.Stage) {
         g.gold += gift
         g.say(math.Vec3.new(0.0, 2.0, 0.0), "+$gift", 0xffe07a)
         s.sound("clear", 1.0, 0.0)
-        if g.wave % 2 == 0 { g.offer_boons() }
+        if g.wave % 2 == 0 { g.offer_boons() } else { g.remember(mut s, g.bonus()) }
     }
 }
 
@@ -295,10 +301,10 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
         }
     }
     g.shots = [q for q in g.shots if q.t < 1.0]
-    for i in 0..g.stars.len() {
-        g.stars[i].t += DT / 0.75
-        let at = g.stars[i].at
-        let head = star_at(g.stars[i])
+    for i in 0..g.meteors.len() {
+        g.meteors[i].t += DT / 0.75
+        let at = g.meteors[i].at
+        let head = star_at(g.meteors[i])
         let trail = head.add(math.Vec3.new(-0.27, 0.75, -0.16))
         s.fx.streak(trail, head, 0xff6819, 0.49)
         s.fx.fire(trail, 0xff4c12, 1, 0.92)
@@ -306,7 +312,7 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
             s.fx.smoke(trail, 0x746364, 1, 0.85)
             s.fx.sparks(trail, 0xffaf54, 2, 3.2)
         }
-        if g.stars[i].t < 1.0 { continue }
+        if g.meteors[i].t < 1.0 { continue }
         for k in 0..g.enemies.len() {
             let d = flat_gap(g.enemies[k].at, at)
             if d < 2.7 && g.enemies[k].hp > 0.0 { g.wound(mut s, k, (150.0 + 34.0 * g.wave.to_f32()) * (if g.boons[7] { 1.5 } else { 1.0 }) * (1.0 - 0.3 * d / 2.7), 99, METEOR) }
@@ -327,7 +333,7 @@ priv fn Courtyard.fly(mut g: Courtyard, mut s: b3d.Stage) {
         s.tone(0, 112.0, 31.0, 0.46, 0.49, pan(at.x))
         s.sound("meteor", 0.9, pan(at.x))
     }
-    g.stars = [m for m in g.stars if m.t < 1.0]
+    g.meteors = [m for m in g.meteors if m.t < 1.0]
 }
 fn star_at(m: Star) -> math.Vec3 { m.at.add(math.Vec3.new(-5.0, 13.0, -3.0).scale(1.0 - m.t.min(1.0))) }
 

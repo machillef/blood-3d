@@ -19,7 +19,7 @@ hud.addEventListener("pointerout", () => { hovered = null; });
 const options = new URLSearchParams(location.hash.slice(1));
 const manual = options.has("manual");
 const persist = !manual || options.has("save");
-const savePrefix = manual ? "blood-3d.test." : "blood-3d.save.";
+const saveKey = (p, n) => manual ? "blood-3d.test" : "blood-3d.save." + str(p, n);
 if (manual) document.body.classList.add("manual");
 const quality = document.querySelector("#quality");
 if (!manual) try { const q = localStorage.getItem("blood-3d.quality"); if ([...quality.options].some(o => o.value === q)) quality.value = q; } catch {}
@@ -324,14 +324,14 @@ const calls = {
   page_load(np, nn, dest, capacity) {
     if (!persist) return 0;
     try {
-      const value = localStorage.getItem(savePrefix + str(np, nn)) ?? "";
+      const value = localStorage.getItem(saveKey(np, nn)) ?? "";
       const {read, written} = enc.encodeInto(value, u8v(dest, capacity));
       return read === value.length ? written : -1;
     } catch { return -1; }
   },
   page_save(np, nn, data, len) {
     if (!persist) return true;
-    try { localStorage.setItem(savePrefix + str(np, nn), str(data, len)); return true; }
+    try { localStorage.setItem(saveKey(np, nn), str(data, len)); return true; }
     catch { return false; }
   },
   page_hover_key: () => hovered?.isConnected ? +hovered.dataset.key : 0,

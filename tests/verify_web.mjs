@@ -19,13 +19,17 @@ const browser = await chromium.launch({
   headless: !process.env.B3D_HEADED,
   chromiumSandbox: true,
   executablePath: process.env.B3D_CHROME,
-  args: !process.env.B3D_HEADED || process.env.B3D_SOFTWARE ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [],
+  args: [
+    ...(!process.env.B3D_HEADED || process.env.B3D_SOFTWARE ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : []),
+    ...(process.env.B3D_NO_VSYNC ? ["--disable-gpu-vsync"] : []),
+  ],
 });
 
 try {
   const page = await browser.newPage({ offline: true, viewport: { width: 1280, height: 720 } });
   const errors = [];
   page.on("request", r => { if (/^https?:/.test(r.url())) errors.push(r.url()); });
+  page.setDefaultTimeout(30000);
   page.on("pageerror", (e) => errors.push(`pageerror: ${e.message}`));
   page.on("console", (m) => {
     if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
@@ -228,7 +232,7 @@ try {
     const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);
     const press = async (key) => { await page.locator(`#hud button[data-key="${key.charCodeAt()}"]`).click(); return step(2); };
     await step(2);
-    await page.locator("#menu-items button").focus();
+    await page.locator('#menu-items button[data-key="110"]').focus();
     await page.keyboard.press("Enter");
     const opened = await step(54);  // Follow the camera out to the board.
     const first = await page.evaluate(() => window.__B3D.sound().heard);
@@ -271,6 +275,39 @@ try {
       console.error("Expected a tower built, enemies beaten and the tower sold, all with the mouse");
       process.exit(1);
     }
+    // A normal replay never writes to either player or test storage. The opt-in
+    // slot exercises real browser reloads without touching a player's records.
+    assert.equal(await page.evaluate(() => localStorage.getItem("blood-3d.test")), null);
+    await page.goto("about:blank");
+    const again = async () => {
+      await page.waitForFunction(() => !!window.__B3D, null, { timeout: 30000 });
+      return press("n");
+    };
+    await page.goto(pathToFileURL(htmlPath).href + "#manual&save");
+    await again();
+    await step(55);
+    await page.mouse.click(574, 441);
+    await step(2);
+    await press("1");
+    await press("n");
+    await step(150);
+    await page.reload();
+    const resumed = await again();
+    assert.deepEqual([resumed.wave, resumed.towers, resumed.gold, resumed.fighting], [0, 1, 110, false]);
+    await press("p");
+    const restart = await press("r");
+    assert.deepEqual([restart.towers, restart.gold], [0, 170]);
+    await page.evaluate(() => localStorage.setItem("blood-3d.test", "{"));
+    await page.reload();
+    assert.equal((await again()).towers, 0);
+    await page.addInitScript(() => {
+      Object.defineProperty(window, "localStorage", { get() { throw new DOMException("Storage disabled"); } });
+    });
+    await page.reload();
+    assert.equal((await again()).phase, "play");
+    assert.equal((await press("p")).phase, "pause");
+    assert.match(await page.locator("#menu-caption").innerText(), /storage unavailable/i);
+    assert.deepEqual(errors, []);
   } else {
     console.log(JSON.stringify({ mode, initial, errors }, null, 2));
     if (errors.length > 0) process.exit(1);

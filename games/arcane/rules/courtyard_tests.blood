@@ -93,7 +93,7 @@ test "repelling the last wave and killing the king are distinct outcomes" {
             let gone = if slay { 1.0f32 } else { g.road.length - 0.001 }
             let (at, _) = g.road.sample(gone)
             g.enemies.push(Enemy { id: 1, breed: KING, gone, at, hp: 80.0, full: 80.0 })
-            if slay { g.stars.push(Star { at, t: 0.999 }) }
+            if slay { g.meteors.push(Star { at, t: 0.999 }) }
             s.tick<Courtyard>(mut g, b3d.Input {})
             assert g.phase == .Won && g.crown == slay
             assert s.hud.menu_caption == (if slay { "The king has fallen" } else { "The crystal held" })
@@ -139,5 +139,58 @@ test "rank three trades crowd control for focus and locks in one choice" {
         press(mut s, mut g, 't')
         press(mut s, mut g, 't')
         assert g.towers[2].priority == 0
+    }
+}
+
+test "a checkpoint restores the build and the next draft without duplicating a call bonus" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g, 'n')
+        g.wave = 3
+        g.boons[4] = true
+        g.gold = 370
+        g.rest = 10.0
+        assert g.build(mut s, 1, ARCANE)
+        assert g.upgrade(mut s, 1, false) && g.upgrade(mut s, 1, true)
+        g.chosen = .Some(1)
+        press(mut s, mut g, 't')
+        let expected = g.gold + g.bonus()
+        press(mut s, mut g, 'n')
+        assert g.wave == 4 && g.gold == expected
+        let backup = s.progress.clone()
+        assert g.build(mut s, 0, FROST)
+        assert s.progress == backup
+        g.offer_boons()
+        let fresh = b3d.Stage.open(SCENE)?
+        fresh.progress = backup
+        let other = Courtyard.start(mut fresh)?
+        press(mut fresh, mut other, 'n')
+        let t = other.towers[1]
+        assert other.towers[0].kind == 0 && t.focused && t.priority == 1 && t.spent == 210
+        assert other.wave == 3 && other.boons[4] && other.gold == expected
+        for _ in 0..960u64 { fresh.tick<Courtyard>(mut other, b3d.Input {}) }
+        assert !other.fighting && other.bonus() == 0
+        press(mut fresh, mut other, 'n')
+        assert other.wave == 4 && other.fighting && other.gold == expected
+        other.offer_boons()
+        assert other.offer == g.offer
+    }
+}
+
+test "incompatible or invalid checkpoints never index the combat tables" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g, 'n')
+        press(mut s, mut g, b3d.RIGHT)
+        press(mut s, mut g, '1')
+        let raw = s.progress.clone()
+        assert Journal.read(raw).camp.is_some()
+        for bad in ["", "!", "{", raw.replace("\"version\":1", "\"version\":2"),
+            raw.replace("\"kind\":1", "\"kind\":7"), raw.replace("\"cleared\":0", "\"cleared\":10"),
+            raw.replace("\"priority\":0", "\"priority\":4"), raw.replace("\"level\":1", "\"level\":0")] {
+            assert bad != raw && Journal.read(bad).camp.is_none()
+        }
     }
 }

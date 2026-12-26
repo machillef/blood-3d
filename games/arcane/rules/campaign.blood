@@ -1,0 +1,99 @@
+/// Campaign records and the last safe point between two waves. The browser
+/// and the native script runner carry the same versioned JSON.
+namespace courtyard
+
+const CHAPTERS: u64 = 1
+const RECORDS: u64 = CHAPTERS*2
+
+@derive(Copy, std.Json)
+struct Foundation {
+    kind: u8, level: u8, focused: bool, priority: u8, kills: u32
+}
+
+@derive(std.Json)
+struct Camp {
+    chapter: u64, veteran: bool, cleared: u64, lives: i32, gold: i32, score: i32, kills: u32
+    next_id: u32, draft: u32, time: f32, cooldown: f32, bonus: i32
+    sites: Vec<Foundation>, blessings: Vec<bool>
+}
+@derive(Copy, std.Json)
+struct Record { stars: u8 = 0, score: i32 = 0 }
+
+@derive(std.Json)
+struct Journal {
+    version: u8 = 1
+    results: Vec<Record> = Vec.filled(RECORDS, Record {})
+    camp: Option<Camp> = .None
+}
+
+/// Treat save data as untrusted. Keep good medals if a checkpoint is damaged.
+fn Journal.read(raw: str) -> Journal {
+    if raw == "" { return Journal {} }
+    let .Ok(j) = try std.json.decode<Journal>(raw) else { return Journal {} }
+    if j.version != 1 || j.results.len() != RECORDS { return Journal {} }
+    for r in j.results { if r.stars > 3 || r.score < 0 || r.score > 10000000 { return Journal {} } }
+    if j.camp is .Some(c) && !c.valid() { j.camp = .None }
+    j
+}
+
+priv fn Camp.valid(c: Camp) -> bool {
+    if c.chapter >= CHAPTERS || c.cleared >= WAVES.len() || c.lives < 1 || c.lives > 26 { return false }
+    if c.gold < 0 || c.gold > 100000 || c.bonus < 0 || c.bonus > 28 || c.draft == 0 { return false }
+    if c.score < 0 || c.score > 10000000 || c.kills > 10000 || c.next_id > 10000 { return false }
+    if !(c.time >= 0.0 && c.time <= 1e6 && c.cooldown >= 0.0 && c.cooldown <= 30.0) { return false }
+    if c.sites.len() != 8 || c.blessings.len() != BOONS.len() { return false }
+    let picked: u64 = 0
+    for b in c.blessings { if b { picked += 1 } }
+    if picked != c.cleared / 2 { return false }
+    for f in c.sites {
+        if f.kind > STORM || f.level > 3 || (f.kind == 0) != (f.level == 0) || f.focused && f.level != 3 { return false }
+        if f.priority > 2 || f.kind == PYRO && f.priority == 2 || f.kills > c.kills { return false }
+    }
+    true
+}
+
+/// A wave already under way restarts at its muster. Never serialize projectiles,
+/// poses, scene indices or a partially resolved damage or reward queue.
+fn Courtyard.remember(mut g: Courtyard, mut s: b3d.Stage, bonus: i32) {
+    if g.fighting { return }
+    let sites: Vec<Foundation> = []
+    for t in g.towers {
+        sites.push(Foundation { kind: t.kind, level: t.level, priority: t.priority, focused: t.focused, kills: t.kills })
+    }
+    g.book.camp = .Some(Camp {
+        chapter: g.chapter, veteran: g.veteran, cleared: g.wave, lives: g.lives, gold: g.gold, kills: g.kills, score: g.score
+        next_id: g.next_id, draft: g.draft, time: g.time, cooldown: g.meteor_wait, bonus, sites, blessings: g.boons.to_vec()
+    })
+    s.checkpoint(std.json.encode<Journal>(g.book))
+}
+
+fn Courtyard.resume(mut g: Courtyard, c: Camp) {
+    g.wave = c.cleared
+    g.gold = c.gold
+    g.lives = c.lives
+    g.kills = c.kills
+    g.score = c.score
+    g.next_id = c.next_id
+    g.draft = c.draft
+    g.time = c.time
+    g.meteor_wait = c.cooldown
+    g.prepared = .Some(c.bonus)
+    for k in 0..g.boons.len() { g.boons[k] = c.blessings[k] }
+    for p in 0..c.sites.len() {
+        let f = c.sites[p]
+        let spent = 0i32
+        for level in 0u8..f.level { spent += power(f.kind, level+1).cost }
+        g.towers[p] = Tower { kind: f.kind, level: f.level, focused: f.focused, priority: f.priority, kills: f.kills, spent }
+    }
+}
+
+fn Courtyard.record(g: Courtyard) -> u64 { 2*g.chapter + (if g.veteran { 1 } else { 0 }) }
+
+fn Courtyard.victory(mut g: Courtyard, mut s: b3d.Stage) {
+    let k = g.record()
+    g.stars = 1 + (if g.crown { 1 } else { 0 }) + (if g.lives >= (if g.veteran { 12 } else { 20 }) { 1 } else { 0 })
+    g.book.results[k].stars = std.num.max(g.book.results[k].stars, g.stars)
+    g.book.results[k].score = std.num.max(g.book.results[k].score, g.score)
+    g.book.camp = .None
+    s.checkpoint(std.json.encode<Journal>(g.book))
+}

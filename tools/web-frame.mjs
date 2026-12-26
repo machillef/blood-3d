@@ -11,7 +11,7 @@ import { parseArgs } from "node:util";
 const { chromium } = createRequire(import.meta.url)("playwright");
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-  keys: string, script: string, size: string, quality: string, views: string,
+  keys: string, script: string, load: string, save: string, size: string, quality: string, views: string,
   frames: string, step: string, profile: string, native: string, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
 const [file, dir] = positionals;
@@ -45,8 +45,13 @@ try {
       return get.call(this, name);
     };
   }, !!values.ldr);
+  const slot = "blood-3d.test";
+  if (values.load) {
+    const value = readFileSync(values.load, "utf8");
+    await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [slot, value]);
+  }
   if (count) await page.addInitScript(trackStorage);
-  await page.goto(pathToFileURL(resolve(file)).href + "#manual");
+  await page.goto(pathToFileURL(resolve(file)).href + (values.load || values.save ? "#manual&save" : "#manual"));
   await page.waitForFunction(() => window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error"), null, { timeout: 45000 });
   assert.deepEqual(errors, []);
   const info = await page.evaluate(({ keys, quality }) => {
@@ -76,7 +81,9 @@ try {
     const state = await page.evaluate(n => { window.__B3D.advance(n, true); return window.__B3D.tell(); }, i ? step : 0);
     report.frames.push(state);
     if (!i && values.native) {
-      const native = JSON.parse(execFileSync(values.native, ["--keys", keys], { encoding: "utf8" }));
+      const args = ["--keys", keys];
+      if (values.load) args.push("--load", values.load);
+      const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8" }));
       assert.deepEqual({ tick: state.tick, hash: state.hash, game: state.game }, native);
       report.nativeMatch = true;
     }
@@ -89,6 +96,11 @@ try {
       }, view);
       await page.screenshot({ path: resolve(dir, view + "-" + String(i).padStart(4,"0") + ".png") });
     }
+  }
+  if (values.save) {
+    const save = await page.evaluate(key => localStorage.getItem(key), slot);
+    assert.ok(save, "This script has no checkpoint");
+    writeFileSync(values.save, save);
   }
   if (count) report.profile = await page.evaluate(profile, { count, passes: values.passes });
   assert.equal(await page.evaluate(() => document.querySelector("#gl").getContext("webgl2").getError()), 0);

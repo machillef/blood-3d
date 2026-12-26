@@ -752,6 +752,20 @@ class Live(Program):
     def game(self, *args):
         return [str(Path(PROGRAM).with_name("lamplighter")), "--scene", str(ROOT / "games" / "lamplighter" / "scene.json"), *map(str, args)]
 
+    def test_arcane_can_rehearse_from_a_saved_wave(self):
+        save = self.dir / "save.json"
+
+        def run(keys, *options):
+            cmd = [Path(PROGRAM).with_name("arcane"), "--scene", ROOT / "games/arcane/scene.json", "--keys", keys, *options]
+            return json.loads(subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=True).stdout)
+
+        run("1 n, 1 >, 1 1, 1 >, 1 u, 1 t, 1 n, 300", "--save", save)
+        first = run("1 n, 50", "--load", save)
+        self.assertEqual((first["game"]["towers"], first["game"]["gold"]), (1, 55))
+        self.assertFalse(first["game"]["fighting"])
+        self.assertEqual(first, run("1 n, 50", "--load", save))
+        self.assertEqual(run("1 n, 50")["game"]["gold"], 170)
+
     def test_a_game_plays_the_same_from_a_script_every_time(self):
         run = lambda *more: json.loads(subprocess.run(self.game("--keys", "40 w, 1 e, 40 w, 1 e, 80 a, 20 w, 1 e, 200", *more), capture_output=True, text=True, timeout=120, check=True).stdout)
         first = run("--out", self.dir / "won.png")
