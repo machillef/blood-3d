@@ -451,7 +451,7 @@ def harbor(path):
     tide(site, lamps, pilings)
     for x, y, z in lamps:
         beacon(site, bronze, lamp, x, y, z)
-    masonry(stone, site.lights)
+    masonry(stone, site.lights, sky="#6195d0", ground="#486277", ambient=0.74)
     timber.object()
     bronze.object()
     lamp.object()

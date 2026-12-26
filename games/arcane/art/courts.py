@@ -102,7 +102,9 @@ def grain(name, seed, n=256, moss=False):
 
 class Site:
     def __init__(self, road="road", prefix=""):
-        nodes = {n["id"]: n for n in json.loads((HERE.parent / "scene.json").read_text())["nodes"]}
+        scene = json.loads((HERE.parent / "scene.json").read_text())
+        self.air = scene["environment"]
+        nodes = {n["id"]: n for n in scene["nodes"]}
         data = nodes[road]["shape"]
         if data["steps"] != 1:
             raise ValueError("Bake the route samples before laying stones")
@@ -654,7 +656,9 @@ def courtyard(path):
     water()
     site.lights.append(((0.5, 7.1, 0.51), (0.17, 1.72, 2.22), 3.5))
     terrain(site)
-    masonry(stone, site.lights)
+    masonry(
+        stone, site.lights, sky=site.air["zenith"], ground=site.air["ground"], ambient=site.air["ambient"]
+    )
     for batch in (iron, light):
         batch.object()
     export_glb(path)

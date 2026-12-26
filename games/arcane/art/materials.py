@@ -72,12 +72,16 @@ def compute_ao(height, depth):
     return np.clip(out, 0.25, 1.0)
 
 
-def make_image(name, pixels, non_color=False):
+def make_image(name, pixels, non_color=False, lossless=False):
     h, w, _ = pixels.shape
     img = bpy.data.images.new(name, w, h, alpha=False)
     rgba = np.concatenate([np.clip(pixels, 0.0, 1.0), np.ones((h, w, 1))], axis=2)
     img.pixels.foreach_set(rgba.ravel().astype(np.float32))
     img.pack()
+    # AUTO uses the source extension. Keep packed charts lossless and
+    # compress the larger repeating patterns, without writing sidecar files.
+    if not lossless:
+        img.filepath_raw = name + ".jpg"
     if non_color:
         img.colorspace_settings.name = "Non-Color"
     return img
@@ -188,7 +192,7 @@ def export_glb(path, skin=False):
         export_anim_scene_split_object=False,
         export_skins=skin,
         export_morph=False,
-        export_image_format="JPEG",
+        export_image_format="AUTO",
         export_image_quality=88,
         export_draco_mesh_compression_enable=False,
         export_extras=True,

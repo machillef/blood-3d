@@ -11,7 +11,7 @@ from mathutils import Vector
 from mathutils.bvhtree import BVHTree
 import numpy as np
 
-from materials import make_image
+from materials import hex_to_linear, make_image
 
 
 def irradiance(points, normals, lights):
@@ -47,10 +47,10 @@ def occlusion(material, ao):
     links.new(split.outputs["Red"], output.inputs["Occlusion"])
 
 
-def emission(material, pixels):
+def emission(material, pixels, *, lossless=False):
     tree = material.node_tree
     tex = tree.nodes.new("ShaderNodeTexImage")
-    tex.image = make_image(material.name + " light", pixels)
+    tex.image = make_image(material.name + " light", pixels, lossless=lossless)
     uv = tree.nodes.new("ShaderNodeUVMap")
     uv.uv_map = "Atlas"
     tree.links.new(uv.outputs[0], tex.inputs["Vector"])
@@ -59,7 +59,7 @@ def emission(material, pixels):
     shader.inputs["Emission Strength"].default_value = 1
 
 
-def exchange(batch, lights, corners, normals):
+def exchange(batch, lights, corners, normals, sky, ground, ambient):
     """Gather one diffuse bounce and sky visibility on permanent stone.
 
     Each corner looks out over a cosine-weighted hemisphere. The struck face
@@ -72,8 +72,12 @@ def exchange(batch, lights, corners, normals):
     # multiplied by its own albedo later, just like diffuse direct light.
     colours = np.asarray(batch.colours, np.float32)
     albedo = np.asarray([colours[list(f)].mean(axis=0) for f in batch.faces]) * 0.76
-    skylight = (0.37 + 0.26 * normals[:, 2:3]) * np.array([0.76, 0.90, 1.0], np.float32)
+    # Approximate the map's broad diffuse probe with two hemispheres.
+    upper = 0.5 + 0.5 * normals[:, 2:3]
+    top, bottom = np.array([hex_to_linear(sky), hex_to_linear(ground)], np.float32) * ambient
+    skylight = upper * top + (1 - upper) * bottom * 0.5
     sources = albedo * (skylight + irradiance(centres, normals, lights))
+    sources = np.vstack([sources, np.zeros((1, 3), np.float32)])
     count = 32
     rays = []
     for i in range(count):
@@ -90,7 +94,13 @@ def exchange(batch, lights, corners, normals):
             origin = Vector(0.93 * corner + 0.07 * centres[i]) + n * 0.005
             for r, ray in enumerate(probes):
                 _, other, face, dist = surface.ray_cast(origin, ray, 4.0)
-                if face is None or other.dot(ray) > 0:
+                if face is None:
+                    continue
+                if other.dot(ray) > 0:
+                    # A probe inside another stone sees neither sky nor
+                    # radiance from the interior of that stone.
+                    hits[i, k, r] = -1
+                    weights[i, k, r] = 1
                     continue
                 hits[i, k, r] = face
                 weights[i, k, r] = (1 - dist / 4) ** 2
@@ -99,7 +109,7 @@ def exchange(batch, lights, corners, normals):
     return visibility, bounce
 
 
-def masonry(batch, lights):
+def masonry(batch, lights, *, sky, ground, ambient):
     """A small padded tile per planar face, aligned with JPEG's 8x8 blocks.
 
     Bevels and cap stones have independent charts so that a bright edge cannot
@@ -114,25 +124,30 @@ def masonry(batch, lights):
     uv = np.empty((len(mesh.loops), 2), np.float32)
     positions = np.asarray(batch.points, np.float32)
     colours = np.asarray(batch.colours, np.float32)
-    corners = np.empty((count, 4), np.int32)
+    corners = np.empty((count, 4, 3), np.float32)
+    tints = np.empty_like(corners)
     normals = np.empty((count, 3), np.float32)
     mesh.polygons.foreach_get("normal", normals.ravel())
     grid = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32)
     start = 0
     for i, face in enumerate(batch.faces):
-        # Circular drum caps sample the centre of their tile.
-        obj_uv = grid if len(face) == 4 else 0.5
-        corners[i] = [face[k * len(face) // 4] for k in range(4)]
-        uv[start : start + len(face)] = (np.array([i % columns, i // columns]) * 8 + 1.5 + 5 * obj_uv) / size
+        # Non-rectangular caps sample their centroid. Two texels of padding
+        # on each side keep the bilinear footprint inside the tile at mip 2.
+        ids = list(face)
+        if len(face) == 4:
+            corners[i], tints[i], obj_uv = positions[ids], colours[ids], grid
+        else:
+            corners[i], tints[i], obj_uv = positions[ids].mean(axis=0), colours[ids].mean(axis=0), 0.5
+        uv[start : start + len(face)] = (np.array([i % columns, i // columns]) * 8 + 2 + 4 * obj_uv) / size
         start += len(face)
     mesh.uv_layers.new(name="Atlas").data.foreach_set("uv", uv.ravel())
     mesh.uv_layers[0].active_render = True
     mesh.uv_layers.active_index = 0
     y, x = np.mgrid[:8, :8].astype(np.float32)
-    u, v = np.clip((x - 1) / 5, 0, 1), np.clip((y - 1) / 5, 0, 1)
+    u, v = np.clip((x - 1.5) / 4, 0, 1), np.clip((y - 1.5) / 4, 0, 1)
     weights = np.stack([(1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v], axis=-1).reshape(64, 4)
-    points = weights @ positions[corners]
-    albedo = (weights @ colours[corners]) * 0.76
+    points = weights @ corners
+    albedo = (weights @ tints) * 0.76
 
     def pack(data):
         channels = data.shape[-1]
@@ -144,7 +159,7 @@ def masonry(batch, lights):
             .reshape(size[1], size[0], channels)
         )
 
-    visibility, bounce = exchange(batch, lights, positions[corners], normals)
+    visibility, bounce = exchange(batch, lights, corners, normals, sky, ground, ambient)
     light = radiance(points, normals[:, None, :], albedo, lights, weights @ bounce)
-    emission(batch.mat, pack(light))
+    emission(batch.mat, pack(light), lossless=True)
     occlusion(batch.mat, pack(weights @ visibility[..., None])[..., 0])

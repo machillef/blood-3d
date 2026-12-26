@@ -311,7 +311,7 @@ def forge(path):
     for x in (-10.1, 10.2):
         support(stone, metal, heat, x, 0, 1.65)
     foundry(stone, metal, heat, lights, rng)
-    masonry(stone, lights)
+    masonry(stone, lights, sky="#7993c3", ground="#f76229", ambient=0.83)
     metal.object()
     heat.object()
     export_glb(path)
