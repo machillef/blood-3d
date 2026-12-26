@@ -38,7 +38,7 @@ const $ = (s) => qs.get(s) ?? qs.set(s, document.querySelector(s)).get(s);
 
 let wasm, handle = 0n, activeProg = 0;
 const progs = [], locs = [], fbos = {}, texs = new Map(), vaosByBase = new Map();
-let vbo = null, ibo = null, emptyVao = gl.createVertexArray(), jointsTex = null;
+let vbo = null, ibo = null, emptyVao = gl.createVertexArray();
 const barEls = [], popEls = [];
 
 const str = (p, n) => dec.decode(new Uint8Array(wasm.memory.buffer, p, n));
@@ -64,18 +64,13 @@ function makeWhiteTex() {
 texs.set(0, makeWhiteTex());
 
 let jointCapacity = 1;
-function ensureJointsTex() {
-  if (jointsTex) return jointsTex;
-  jointsTex = gl.createTexture();
-  gl.bindTexture(gl.TEXTURE_2D, jointsTex);
-  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, 1, 0, gl.RGBA, gl.FLOAT, new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0]));
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-  return jointsTex;
-}
-ensureJointsTex();
+const jointsTex = gl.createTexture();
+gl.bindTexture(gl.TEXTURE_2D, jointsTex);
+gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, 1, 0, gl.RGBA, gl.FLOAT, new Float32Array([1,0,0,0, 0,1,0,0, 0,0,1,0]));
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
 
 function getVao(baseVertex) {
   let vao = vaosByBase.get(baseVertex);
@@ -163,6 +158,18 @@ function makeFbo(kind, w, h) {
 const casterDepth = gl.createSampler();
 for (const key of [gl.TEXTURE_MIN_FILTER, gl.TEXTURE_MAG_FILTER]) gl.samplerParameteri(casterDepth, key, gl.NEAREST);
 for (const key of [gl.TEXTURE_WRAP_S, gl.TEXTURE_WRAP_T]) gl.samplerParameteri(casterDepth, key, gl.CLAMP_TO_EDGE);
+
+// Sampler objects follow the unit, even when a subsequent pass replaces
+// its texture. Restore the texture's own filter and comparison settings.
+const samplers = [];
+function bindTexture(unit, texture, sampler = null) {
+  gl.activeTexture(gl.TEXTURE0 + unit);
+  if ((samplers[unit] ?? null) !== sampler) {
+    gl.bindSampler(unit, sampler);
+    samplers[unit] = sampler;
+  }
+  gl.bindTexture(gl.TEXTURE_2D, texture);
+}
 
 let motesVao = null, motesBuf = null;
 
@@ -295,8 +302,7 @@ const calls = {
     texs.set(slot, t);
   },
   gl_bind_texture(unit, slot) {
-    gl.activeTexture(gl.TEXTURE0 + unit);
-    gl.bindTexture(gl.TEXTURE_2D, texs.get(slot) ?? texs.get(0));
+    bindTexture(unit, texs.get(slot) ?? texs.get(0));
   },
   gl_reset_resources() {
     gl.activeTexture(gl.TEXTURE15);
@@ -307,7 +313,7 @@ const calls = {
   gl_upload_joints(jp, jn) {
     gl.activeTexture(gl.TEXTURE15);
     const count = Math.max(1, (jn / 12) | 0);
-    gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex());
+    gl.bindTexture(gl.TEXTURE_2D, jointsTex);
     if (count > jointCapacity) {
       jointCapacity = Math.min(maxSide, 2 ** Math.ceil(Math.log2(count)));
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA32F, 3, jointCapacity, 0, gl.RGBA, gl.FLOAT, null);
@@ -340,15 +346,10 @@ const calls = {
     gl.bindFramebuffer(gl.FRAMEBUFFER, makeFbo(kind, w, h).fb);
   },
   gl_bind_fbo_tex(unit, kind) {
-    gl.activeTexture(gl.TEXTURE0 + unit);
-    if (kind === 24) {
-      gl.bindSampler(unit, casterDepth);
-      gl.bindTexture(gl.TEXTURE_2D, fbos[1].tex);
-      return;
-    }
-    if (kind === 6) { gl.bindTexture(gl.TEXTURE_2D, fbos[2].depth); return; }
-    if (kind === 5) { gl.bindTexture(gl.TEXTURE_2D, ensureJointsTex()); return; }
-    gl.bindTexture(gl.TEXTURE_2D, fbos[kind]?.tex ?? texs.get(0));
+    if (kind === 24) return bindTexture(unit, fbos[1].tex, casterDepth);
+    if (kind === 6) return bindTexture(unit, fbos[2].depth);
+    if (kind === 5) return bindTexture(unit, jointsTex);
+    bindTexture(unit, fbos[kind]?.tex ?? texs.get(0));
   },
   page_load(np, nn, dest, capacity) {
     if (!persist) return 0;
