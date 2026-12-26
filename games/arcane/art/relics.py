@@ -4,7 +4,7 @@ from math import cos, sin, tau
 
 import numpy as np
 
-from craft import Batch, radial, tint, weather
+from craft import Batch, radial
 from courts import grain
 from materials import (
     clear_scene,
@@ -148,113 +148,4 @@ def pad(path):
     loop(pivot(marks.object(), (0, -0.774, 0.113)), 4, turn=(1, 0, 0))
     for batch in (stone, trim, light):
         batch.object()
-    export_glb(path)
-
-
-def vortex():
-    """A polar flow map. Noise travels around the rim as the spiral narrows."""
-    n = 256
-    r, a = np.mgrid[:n, :n] / n
-    fleck = fbm(139, (8, 13), (16, 39), (57, 125), n=n)
-    fog = fbm(851, (5, 5), (11, 18), (43, 83), n=n)
-    edge = 0.841 + 0.052 * np.sin(tau * 3 * a) + 0.14 * (fog - 0.5)
-    halo = np.exp(-np.square((r - edge) * 11))
-    core = np.exp(-np.square((r - edge) * 54))
-    swirl = 0.5 + 0.5 * np.cos(tau * (a * 5 + r * 2.1 + 0.67 * fleck))
-    t = np.minimum(
-        1.0, (0.26 + 0.74 * swirl) * smoothstep(0.14, 0.85, fog) * smoothstep(0.04, 0.78, r) + 0.7 * halo
-    )
-    dye = mix(rgb("#0e061f"), rgb("#9432ee"), t)
-    dye = mix(dye, rgb("#ffc8ff"), np.minimum(1.0, core * 0.94 + 0.13 * halo))
-    shimmer = (fleck > 0.802) & (r > 0.23) & (r < 0.89)
-    dye[shimmer] = rgb("#ffc2f9")
-    gas = pbr_surface("The breach", dye, fog * 0.008, 0.74, 0, glow=dye, glow_strength=3.7)
-    gas["blood_scroll"] = [-0.15, 0.0]
-    mist = Batch("Eye of dusk", gas, smooth=True)
-    uvs = []
-    for i in range(10):
-        t = 0.003 + 0.997 * i / 9
-        for k in range(49):
-            a = k * tau / 48
-            x = 0.929 * t * cos(a)
-            z = 1.38 + 1.146 * t * sin(a)
-            y = 0.16 * z + 0.67 * (1 - t) ** 2 - 0.087
-            mist.vertex((x, y, z), "#71439b")
-            uvs.append((k / 48 + 0.58 * (1 - t) ** 1.65, t * 0.967))
-            if k and i:
-                v = len(uvs) - 1
-                mist.faces.append((v - 50, v - 1, v, v - 49))
-    mist.object(uvs=uvs)
-
-
-def portal(path):
-    clear_scene()
-    arch = Batch("Shard gate", grain("Obsidian", 78, 128), 0.78)
-    trim = Batch("Old silver", alloy(), 1.0)
-    rune = Batch("Wards", mat_simple_gloss("Lost glyph", "#ba83ff", 0.28, 0.25, "#d45cff", 3.15))
-    arch.lathe(0, 0, [(1.29, -0.07), (1.29, 0.11), (1.22, 0.17), (1.1, 0.17), (1.09, 0.226)], "#483e5b", 12)
-    trim.inset(0, 0, 0.18, 1.132, 1.186, 0, tau, STEEL, 32)
-    rune.inset(0, 0, 0.23, 0.95, 0.969, 0, tau, IVORY, 32)
-    vortex()
-
-    def rim(a, r=1.0, offset=0.0):
-        z = 1.38 + 1.146 * r * sin(a)
-        return (0.929 * r * cos(a), 0.16 * z + offset, z)
-
-    for k in range(19):
-        a, b = (k + 0.028) * tau / 19, (k + 0.972) * tau / 19
-        mid = (a + b) * 0.5
-        d = 1.14 + 0.066 * cos(5 * mid) ** 2
-        outer = [rim(a, 0.968, -0.08), rim(a, d, -0.113), rim(b, d, -0.113), rim(b, 0.968, -0.08)]
-        front = arch.ring(outer, tint("#665975", 0.89 + 0.12 * sin(k * 2.2)))
-        back = arch.ring([(x, y + 0.39, z) for x, y, z in outer], "#2d2a44")
-        arch.join(back, front)
-        arch.faces.extend((front, back[::-1]))
-        trim.sweep([rim(a, 1.03, -0.123), rim(mid, 1.08, -0.132), rim(b, 1.03, -0.123)], 0.028, STEEL, 4)
-        if k % 2 == 0:
-            rune.beam(rim(mid, 1.03, -0.145), rim(mid, 1.146, -0.147), 0.027, IVORY, 0.014, 4)
-    trim.sweep([rim(i * tau / 44, 0.958, -0.118) for i in range(44)], 0.047, "#b99686", 6, True)
-    for sign in (-1, 1):
-        x = sign * 1.047
-        arch.lathe(
-            x, 0, [(0.369, 0.12), (0.387, 0.29), (0.318, 0.38), (0.219, 0.98), (0.254, 1.13)], SLATE, 7
-        )
-        trim.lathe(x, 0, [(0.345, 0.33), (0.368, 0.404), (0.342, 0.454)], GOLD, 7)
-        for j in (0, 1):
-            spine = [
-                (x, -0.148 + j * 0.39, 0.77),
-                (sign * (1.27 + j * 0.1), -0.098 + j * 0.37, 1.51),
-                (sign * (1.31 + j * 0.12), 0.119 + j * 0.39, 2.06 + j * 0.21),
-                (sign * (1.14 + j * 0.15), 0.32 + j * 0.42, 2.54 + j * 0.35),
-            ]
-            arch.sweep(spine, [0.157, 0.216, 0.138, 0.008], "#48394a", 5)
-            trim.sweep([(a, b - 0.17, c) for a, b, c in spine[:3]], [0.033, 0.052, 0.009], GOLD, 5)
-        trim.sweep(
-            [(sign * 1.11, -0.16, 0.74), (sign * 1.16, -0.184, 1.13), (sign * 1.29, -0.293, 1.43)],
-            [0.142, 0.087, 0.009],
-            GOLD,
-            5,
-        )
-    arch.blade(
-        (0, 0.23, 2.15),
-        (-0.38, 0.34, 2.72),
-        (0, 0.52, 3.34),
-        (0.38, 0.34, 2.72),
-        (0, 0.064, 2.71),
-        "#746783",
-        (0, 0.58, 0),
-    )
-    rune.blade(
-        (0, 0.01, 2.48),
-        (-0.126, 0.023, 2.737),
-        (0, 0.13, 3.084),
-        (0.126, 0.023, 2.737),
-        (0, -0.049, 2.75),
-        "#ecacff",
-        (0, 0.33, 0),
-    )
-    weather(arch, trim)
-    arch.object(polish=0.36)
-    trim.object(polish=0.73)
-    loop(pivot(rune.object(), (0, 0.22, 1.38)), 2, grow=0.012)
     export_glb(path)
