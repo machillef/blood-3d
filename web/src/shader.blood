@@ -258,7 +258,7 @@ precision highp float;
 
 layout(location=0) in vec4 a_spot;   // xyz=place, w=size
 layout(location=1) in vec4 a_light;  // rgb=light, a=cover
-layout(location=2) in vec4 a_flight; // xyz=speed, w=1+seed, negative for a spark
+layout(location=2) in vec4 a_flight; // xyz=velocity or age, w=type + seed
 uniform mat4 u_view_proj;
 uniform vec4 u_ray_x;
 uniform vec4 u_ray_y;
@@ -285,7 +285,13 @@ void main() {
     }
     vec2 flat_at = along * c.x * stretch + vec2(-along.y, along.x) * c.y;
     v_age = a_flight.x;
-    if (a_flight.w >= 3.0) {
+    if (a_flight.w >= 5.0) {
+        // One-sided strip of light travelling just above the ground.
+        right = vec3(1.0, 0.0, 0.0);
+        up = vec3(0.0, 0.0, -1.0);
+        float remain = 1.0 - min(v_age*1.37, 1.0);
+        flat_at = c * (1.09 - remain*remain);
+    } else if (a_flight.w >= 3.0) {
         float grow = 0.73 + 0.27 * sin(v_age*4.7 + a_flight.w*7.0);
         flat_at = vec2(c.x * 0.39, (c.y+0.92) * 0.5 * grow);
     }
@@ -314,6 +320,16 @@ float dot_noise(vec2 p) {
 }
 
 void main() {
+    if (v_seed >= 5.0) {
+        float r = length(v_at);
+        float pixel = max(fwidth(r), 0.003);
+        float noise = dot_noise(v_at * 7.0 + v_seed*31.0);
+        float d = 0.903 - r + (noise-0.5)*0.079;
+        float crest = 1.0 - smoothstep(0.0, 0.026 + pixel, abs(d));
+        float wake = smoothstep(-pixel, 0.075, d) * (1.0-smoothstep(0.07,0.32,d));
+        out_col = v_light * (0.29+0.95*noise) * (crest + 0.33*wake);
+        return;
+    }
     if (v_seed >= 3.0) {
         float y = v_at.y*0.5 + 0.5;
         float bend = (dot_noise(vec2(y*3.0-v_age*4.0,v_seed*21.0)) - 0.5) * (0.24 + 0.93*y);

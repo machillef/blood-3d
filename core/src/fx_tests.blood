@@ -57,12 +57,19 @@ test "seeded bolt keeps both contacts and forks share one draw" {
             for j in 0..5u64 { center = center.add(spot(posed.draws[0], p, [], ring * 5 + j)) }
             assert center.scale(0.2).distance(at) < 0.0001
         }
-        let .Some(no_forks) = build_shape(.Bolt { seed: 42, forks: 0 }) else { assert false; return }
+        let .Some(no_forks) = build_shape(.Bolt { seed: 42, forks: 0, width: 1.0 }) else { assert false; return }
         assert no_forks.triangles() < lib.models[0].triangles()
         let .Some(same) = build_shape(read_scene(scene_json(s))?.nodes[0].shape) else { assert false; return }
         assert same.meshes[0].parts[0].verts == p.verts
+        let wide = scene_of(r#"{"id":"arc","shape":{"kind":"bolt","seed":42,"width":2.4}}"#)?
+        let .Some(hot) = build_shape(read_scene(scene_json(wide))?.nodes[0].shape) else { assert false; return }
+        assert hot.triangles() == same.triangles()
+        let a = spot(posed.draws[0], p, [], 0)
+        let b = spot(posed.draws[0], hot.meshes[0].parts[0], [], 0)
+        assert b.distance(a.scale(2.4)) < 0.0001
     }
     assert refused(r#"{"blood3d":1,"nodes":[{"id":"arc","shape":{"kind":"bolt","forks":9}}]}"#).contains("forks")
+    assert refused(r#"{"blood3d":1,"nodes":[{"id":"arc","shape":{"kind":"bolt","width":0}}]}"#).contains("width")
 }
 
 test "noise is continuous at negative cell edges and easing clamps" {
@@ -85,4 +92,14 @@ test "a flame grows from a fixed foot and expires on the same clock as smoke" {
     assert rows[11] >= 3.0 && (rows[8] - 0.5).abs() < 0.001
     for _ in 0..8u64 { f.step(0.0) }
     assert f.count() == 0
+}
+
+test "a ground ripple keeps its centre and final radius in one instance" {
+    let f = Fx {}
+    f.ripple(math.Vec3.X, 0x4488ff, -1.0, 1.0)
+    f.ripple(math.Vec3.Z, 0x4488ff, 2.75, 0.5)
+    for _ in 0..15u64 { f.step(0.0) }
+    let row = f.rows(read_scene(js(r#"{"blood3d":1,"nodes":[]}"#))?)
+    assert row.len() == 12 && row[2] == 1.0 && row[3] == 2.75
+    assert (row[8] - 0.5).abs() < 0.001 && row[11] >= 5.0 && row[7] == 0.0
 }

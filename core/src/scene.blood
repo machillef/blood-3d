@@ -14,7 +14,7 @@ pub enum Shape {
     Plane { size: math.Vec2 }
     Water(Waves)
     Rain(Rain)
-    Bolt { seed: u64, forks: u64 }
+    Bolt { seed: u64, forks: u64, width: f32 }
     Tree { seed: u64, height: f32, leaves: u32, bark: u32 }
     Rock { seed: u64, radius: f32, height: f32 }
     Road { points: Vec<math.Vec3>, width: f32, steps: u64 }
@@ -202,7 +202,7 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         k if k == "rock" => "kind seed height radius"
         k if k == "road" => "kind points width steps"
         k if k == "terrain" => "kind seed size height steps island"
-        k if k == "bolt" => "kind seed forks"
+        k if k == "bolt" => "kind seed forks width"
         k if k == "box" => "kind size bevel", k if k == "sphere" => "kind radius", k if k == "cylinder" => "kind radius top height bevel",
         k if k == "capsule" => "kind radius height", k if k == "torus" => "kind radius tube", k if k == "plane" => "kind size", k if k == "model" => "kind file clip speed blend_clip blend",
         _ => fail Fault { code: "bad_scene", says: "$where: unknown shape ${v.encode()}", hint: "Shapes: $SHAPES. Example: {\"kind\":\"box\",\"size\":[1,2,1]}" },
@@ -244,7 +244,9 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     if kind == "bolt" {
         let forks = whole_of(v, "forks", where, 3)?
         if forks > 8 { fail wrong(where, "a bolt can have at most 8 forks") }
-        return .Bolt { seed, forks }
+        let width = above(v, "width", where, 1.0)?
+        if width > 8.0 { fail wrong(where, "a bolt width multiplier can be at most 8") }
+        return .Bolt { seed, forks, width }
     }
     if kind == "box" {
         let size = triple(v, "size", where, math.Vec3.ONE)?
@@ -300,7 +302,11 @@ priv fn shape_json(s: Shape) -> std.json.Value {
         .Terrain { seed, size, height, steps, island } => obj().put("kind", text("terrain")).put("seed", count(seed)).put("size", list([exact(size.x), exact(size.y)])).put("height", exact(height)).put("steps", count(steps)).put("island", flag(island)).done()
         .Rain(r) => obj().put("kind", text("rain")).put("seed", count(r.seed)).put("size", exact3(r.size)).put("drops", count(r.drops)).put("speed", exact(r.speed)).done()
         .Water(w) => obj().put("kind", text("water")).put("seed", count(w.seed)).put("size", list([exact(w.size.x), exact(w.size.y)])).put("height", exact(w.height)).put("period", exact(w.period)).put("steps", count(w.steps)).done()
-        .Bolt { seed, forks } => obj().put("kind", text("bolt")).put("seed", count(seed)).put("forks", count(forks)).done()
+        .Bolt { seed, forks, width } => {
+            let o = obj().put("kind", text("bolt")).put("seed", count(seed)).put("forks", count(forks))
+            if width != 1.0 { o = (move o).put("width", exact(width)) }
+            o.done()
+        }
         .Box { size, bevel } => { let o = obj().put("kind", text("box")).put("size", exact3(size)); if bevel > 0.0 { o = (move o).put("bevel", exact(bevel)) }; (move o).done() }
         .Sphere { radius } => obj().put("kind", text("sphere")).put("radius", exact(radius)).done()
         .Cylinder { radius, top, height, bevel } => {
