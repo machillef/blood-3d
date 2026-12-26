@@ -878,7 +878,12 @@ void main() {
     clip.z = clip.z*2.0 - clip.w;
     gl_Position = clip;
     v_uv = c;
-    v_bend = vec4(a_origin.w, a_right.w, dot(a_origin.xyz,vec3(1.24,2.1,-5.84)), a_up.w);
+    if (a_up.w > 0.0) {
+        vec4 centre = u_view_proj * vec4(a_origin.xyz,1.0);
+        v_bend = vec4(a_origin.w, centre.xy, max(centre.w,1e-5));
+    } else {
+        v_bend = vec4(a_origin.w, a_right.w, dot(a_origin.xyz,vec3(1.24,2.1,-5.84)), 0.0);
+    }
 }
 "#
 
@@ -909,9 +914,13 @@ vec2 refracted() {
     if (gl_FragCoord.z >= wall) discard;
     vec2 offset;
     if (v_bend.w > 0.0) {
-        float edge = (sqrt(r2)-0.864)*8.4;
+        float radius = sqrt(r2);
+        float edge = (radius-0.864)*8.4;
         if (abs(edge) > 1.0 || v_bend.x < 0.025) discard;
-        offset = v_uv * (1.0-edge*edge);
+        // The band lives on the ground, but refracts away from its
+        // projected centre in pixels, independent of camera yaw or tilt.
+        vec2 radial = (2.0*gl_FragCoord.xy - vec2(size))*v_bend.w - v_bend.yz*vec2(size);
+        offset = radial * (radius*(1.0-edge*edge) / max(length(radial),1e-5));
     } else {
         // Advect several unequal waves upwards. Integer harmonics match
         // at the minute boundary, including when the simulation is sought.

@@ -452,6 +452,8 @@ try {
     const impact = await page.evaluate(() => {
       const b = window.__B3D, gl = document.querySelector("#gl").getContext("webgl2");
       const draw = gl.drawArraysInstanced, elements = gl.drawElements;
+      const quality = b.quality();
+      b.quality("high");
       let straight = null;
       gl.drawElements = function(...args) {
         if (straight == null && gl.isEnabled(gl.BLEND) && gl.isEnabled(gl.STENCIL_TEST)) {
@@ -469,6 +471,27 @@ try {
         // on the ground, the sparks and the flash itself.
         b.advance(56,true);
         const lit = read();
+        // A circular wave has no preferred world axis. Turn its quad
+        // through 180 degrees, then remove the bend for a negative control.
+        const wave = scale => {
+          gl.drawArraysInstanced = function(...args) {
+            if (gl.getParameter(gl.CURRENT_PROGRAM)?.bloodName === "comp") {
+              const quads = new Float32Array(args[3]*12);
+              gl.getBufferSubData(gl.ARRAY_BUFFER, 0, quads);
+              for (let j=0; j<quads.length; j+=12) if (quads[j+11] > 0) {
+                for (const k of [4,5,6,8,9,10]) quads[j+k] *= scale;
+              }
+              gl.bufferSubData(gl.ARRAY_BUFFER, 0, quads);
+            }
+            draw.apply(this,args);
+          };
+          b.advance(0,true);
+          const pixels = read();
+          let delta = 0;
+          for (let i=0; i<lit.length; i++) if (Math.abs(lit[i]-pixels[i]) > 4) delta++;
+          return delta;
+        };
+        const rotated = wave(-1), removed = wave(0);
         gl.drawArraysInstanced = function(...args) {
           const program = gl.getParameter(gl.CURRENT_PROGRAM);
           if (program?.bloodName === "mote") {
@@ -504,15 +527,17 @@ try {
         const blank = read();
         let leak = 0;
         for (let i=0; i<blank.length; i++) leak = Math.max(leak,Math.abs(blank[i]-veiled[i]));
-        return { changed, warmer, straight, leak, error: gl.getError() };
+        return { changed, warmer, rotated, removed, straight, leak, error: gl.getError() };
       } finally {
         gl.drawArraysInstanced = draw;
         gl.drawElements = elements;
+        b.quality(quality);
       }
     });
     assert.equal(impact.error, 0);
     assert.equal(impact.straight, true, JSON.stringify(impact));
     assert.ok(impact.warmer > 100, JSON.stringify(impact));
+    assert.ok(impact.removed > 100 && impact.rotated < impact.removed * .05, JSON.stringify(impact));
     assert.ok(impact.leak <= 2, JSON.stringify(impact));
     assert.ok(impact.changed > 700 && impact.changed < 40000, JSON.stringify(impact));
     // A normal replay never writes to either player or test storage. The opt-in
