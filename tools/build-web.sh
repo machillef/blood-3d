@@ -29,4 +29,8 @@ if [[ -n "$TITLE" ]]; then
 else
   build/b3d-pack "build/${NAME}.wasm" "$SCENE" "dist/${NAME}"
 fi
-ls -lh "build/${NAME}.wasm" "dist/${NAME}.html"
+if [[ ${B3D_DIR_ONLY:-} == 1 ]]; then
+  ls -lh "build/${NAME}.wasm" "dist/${NAME}/index.html"
+else
+  ls -lh "build/${NAME}.wasm" "dist/${NAME}.html"
+fi

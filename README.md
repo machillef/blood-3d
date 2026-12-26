@@ -134,6 +134,11 @@ tools/build-web.sh tempest_web games/tempest/scene.json tempest "Tempest Ridge"
 # Open the single HTML file in dist/ directly in a WebGL2 browser.
 ```
 
+For local HTTP testing, prefix a build above with `B3D_DIR_ONLY=1` and serve `dist/` with
+`python3 -m http.server --bind 127.0.0.1 --directory dist`. Open the game directory.
+This skips base64 encoding and leaves any previous standalone HTML untouched.
+Run the default build again before sharing or verifying the offline file.
+
 [`games/sunstone`](games/sunstone) (**Sunstone Citadel**) is a 2.5D/3D pure-Blood action-tactics courtyard defense game (press `C` to toggle live between 2.5D Isometric Orthographic and 3D Perspective Orbit, `WASD` to move, Click/`Space` for Solar Bolts, `Q` for Solar Nova, `Shift` to Dash, `1`/`2`/`3` to build Arcane/Ember/Frost turrets, `U` to upgrade, `N` for next wave). Both `games/lamplighter` and `games/sunstone` run from the exact same Blood rules on native Vulkan, headless scripted tests, and browser WebGL2 (`0.03–0.27 ms/tick` in Chromium Wasm).
 
 ![Arcane Courtyard](docs/renders/web-arcane.png)

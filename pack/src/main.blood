@@ -15,7 +15,7 @@ priv fn basename(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override: str) needs { std.sys.Fs } fails { b3d.Fault } {
+priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override: str, dir_only: bool) needs { std.sys.Fs } fails { b3d.Fault } {
     let scene = b3d.load(scene_path)?
     let scene_dir = b3d.folder(scene_path)
     let title = if title_override != "" { title_override } else if scene.name != "" { scene.name.clone() } else { "blood-3d game" }
@@ -105,6 +105,7 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
         .replace("<!-- BUNDLE -->", "")
         .replace("<!-- HOST -->", "<script type=\"module\" src=\"./host.js\"></script>")
     b3d.write_file("$out_dir/index.html", std.bytes.of_str(dir_html))?
+    if dir_only { return }
 
     // 2. Write single self-contained offline HTML (<out_dir>.html)
     let files_obj = b3d.obj().put("scene.json", b3d.text(base64_bytes(scene_bytes)?))
@@ -136,8 +137,9 @@ pub fn main() -> u8 {
         }
         let title = if args.len() == 4 { args[3].clone() } else { "" }
         try {
-            pack_game(args[0], args[1], args[2], title)?
-            b3d.say("packed ${args[2]}/ and ${args[2]}.html\n", 0)
+            let dir_only = (std.sys.Env.var("B3D_DIR_ONLY") ?? "") == "1"
+            pack_game(args[0], args[1], args[2], title, dir_only)?
+            b3d.say(if dir_only { "packed ${args[2]}/ only\n" } else { "packed ${args[2]}/ and ${args[2]}.html\n" }, 0)
         } catch {
             b3d.Fault { code, says, hint } => b3d.sorry(code, says, hint)
         }
