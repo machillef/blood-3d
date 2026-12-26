@@ -46,134 +46,6 @@ from materials import (
 )
 
 
-def build_turret_arcane(out_path):
-    clear_scene()
-    sand = mat_sandstone("arcane_sandstone", light="#edd8b4", dark="#b28e63", seed=105, scale_cells=5)
-    gold = mat_gold("arcane_gold", light="#f7d272", dark="#d09a3c", seed=205)
-    crystal = mat_crystal("arcane_crystal", "#8e2de2", "#e65cff", strength=1.4, seed=405)
-    rune_glow = mat_crystal("arcane_rune_glow", "#9c3ff0", "#e99cff", strength=2.6, seed=415)
-
-    # 1. Carved circular rune stone base + octagonal stepped sandstone tower body
-    bm_stone = bmesh.new()
-    # Grounded circular slab with beveled rim
-    add_beveled_cylinder(bm_stone, 0.72, 0.70, 0.0, 0.13, segs=24, bevel=0.03)
-    # 8 carved wedge bevel slabs around circular dais
-    for i in range(8):
-        a = TAU * i / 8.0
-        add_beveled_box(
-            bm_stone,
-            size=(0.32, 0.18, 0.11),
-            center=(math.cos(a) * 0.56, math.sin(a) * 0.56, 0.065),
-            rot_euler=(0, 0, a),
-            bevel=0.025,
-        )
-    # Tapered octagonal wizard pedestal
-    add_beveled_cylinder(bm_stone, 0.46, 0.34, 0.12, 0.92, segs=8, bevel=0.03)
-    # Flared upper crown capital
-    add_beveled_cylinder(bm_stone, 0.36, 0.44, 0.88, 1.06, segs=8, bevel=0.025)
-    # 4 corner stone crenellations framing the floating crystal socket
-    for i in range(4):
-        a = TAU * i / 4.0 + math.pi / 4.0
-        add_beveled_box(
-            bm_stone,
-            size=(0.15, 0.15, 0.20),
-            center=(math.cos(a) * 0.33, math.sin(a) * 0.33, 1.11),
-            rot_euler=(0, 0, a),
-            bevel=0.025,
-        )
-    create_obj_from_bmesh(
-        "ArcanePedestal",
-        bm_stone,
-        sand,
-        smooth=False,
-        uv_scale=0.85,
-        bot_tint=(0.76, 0.70, 0.64),
-        top_tint=(1.04, 1.0, 0.96),
-    )
-
-    # 2. Brushed gold trim: corner buttresses, base collar, upper crown, interlocking astrolabe rings
-    bm_gold = bmesh.new()
-    # Base golden collar band
-    add_beveled_cylinder(bm_gold, 0.50, 0.48, 0.11, 0.20, segs=8, bevel=0.02)
-    # Upper golden rim band
-    add_beveled_cylinder(bm_gold, 0.45, 0.46, 0.94, 1.02, segs=8, bevel=0.015)
-    # 4 vertical golden corner ribs + diamond inlays
-    for i in range(4):
-        a = TAU * i / 4.0 + math.pi / 4.0
-        add_beveled_box(
-            bm_gold,
-            size=(0.11, 0.11, 0.78),
-            center=(math.cos(a) * 0.39, math.sin(a) * 0.39, 0.54),
-            rot_euler=(0, 0, a),
-            bevel=0.02,
-        )
-        # Crown corner spike cap
-        add_crystal(
-            bm_gold,
-            radius=0.085,
-            height=0.22,
-            sides=4,
-            center=(math.cos(a) * 0.34, math.sin(a) * 0.34, 1.20),
-            rot_euler=(0, 0, a),
-            top_ratio=0.65,
-        )
-    # 4 decorative diamond gold inlays on cardinal faces
-    for i in range(4):
-        a = TAU * i / 4.0
-        add_beveled_box(
-            bm_gold,
-            size=(0.05, 0.16, 0.22),
-            center=(math.cos(a) * 0.38, math.sin(a) * 0.38, 0.56),
-            rot_euler=(0.0, 0.0, a),
-            bevel=0.012,
-        )
-    create_obj_from_bmesh(
-        "ArcaneGoldTrim",
-        bm_gold,
-        gold,
-        smooth=True,
-        uv_scale=1.1,
-        bot_tint=(0.82, 0.76, 0.68),
-        top_tint=(1.05, 1.02, 0.96),
-    )
-
-    # 3. Separate animated top group: interlocking gold astrolabe rings (named clearly for the game spin!)
-    bm_rings = bmesh.new()
-    add_torus(bm_rings, 0.42, 0.036, 36, 14, center=(0, 0, 1.66), rot_euler=(0.55, 0.25, 0.0))
-    add_torus(bm_rings, 0.35, 0.030, 32, 12, center=(0, 0, 1.66), rot_euler=(-0.62, 0.48, 0.4))
-    # Small gold studs on outer ring
-    for i in range(4):
-        a = TAU * i / 4.0
-        p = Euler((0.55, 0.25, 0.0), "XYZ").to_matrix() @ Vector((math.cos(a) * 0.42, math.sin(a) * 0.42, 0))
-        add_uv_sphere(bm_rings, 0.052, 12, 8, center=(p.x, p.y, 1.66 + p.z))
-    rings = create_obj_from_bmesh("ArcaneRings", bm_rings, gold, smooth=True, uv_scale=1.4, vcol_grad=False)
-    loop(rings, 4, turn=(0, 0, 1))
-
-    # 4. Glowing violet rune disc in socket
-    bm_disc = bmesh.new()
-    add_beveled_cylinder(bm_disc, 0.25, 0.23, 1.03, 1.09, segs=16, bevel=0.015)
-    create_obj_from_bmesh("ArcaneSocketGlow", bm_disc, rune_glow, smooth=True, uv_scale=1.0, vcol_grad=False)
-
-    # 5. Faceted floating violet-magenta Arcane Crystal + tiny orbiting shards
-    bm_crys = bmesh.new()
-    add_crystal(bm_crys, radius=0.23, height=0.76, sides=6, center=(0, 0, 1.66), top_ratio=0.56)
-    # 3 tiny orbiting arcane shards
-    for i in range(3):
-        a = TAU * i / 3.0 + 0.4
-        add_crystal(
-            bm_crys,
-            radius=0.052,
-            height=0.16,
-            sides=5,
-            center=(math.cos(a) * 0.50, math.sin(a) * 0.50, 1.62 + 0.12 * math.sin(i * 2.1)),
-            rot_euler=(0.25, -0.2, a),
-        )
-    gem = create_obj_from_bmesh("ArcaneCrystal", bm_crys, crystal, smooth=False, uv_scale=1.0, vcol_grad=False)
-    loop(gem, 2, turn=(0, 0, -0.5), lift=0.06)
-
-    export_glb(out_path)
-
-
 def build_enemy_slime(out_path):
     clear_scene()
     slime_mat = mat_slime("slime_jelly", seed=511)
@@ -271,146 +143,6 @@ def build_enemy_slime(out_path):
             rot_euler=(math.pi / 2.0, a, 0.0),
         )
     create_obj_from_bmesh("SlimeStar", bm_star, star_gold, smooth=False, uv_scale=1.0)
-
-    export_glb(out_path)
-
-
-def build_turret_pyro(out_path):
-    clear_scene()
-    sand = mat_sandstone("pyro_sandstone", light="#d4b996", dark="#8e7152", seed=121, scale_cells=6)
-    bronze = mat_bronze("pyro_bronze", light="#d98c4a", dark="#6e3c1b", seed=221)
-    basalt = mat_basalt("pyro_basalt", light="#5c5761", dark="#2c2a33", seed=271)
-    embers = mat_crystal("pyro_embers", "#d93b0b", "#ffae2b", strength=3.2, seed=421)
-    flame = mat_crystal("pyro_flame", "#ff5500", "#ffd23a", strength=1.7, seed=431)
-
-    # Stone dais base
-    bm_base = bmesh.new()
-    add_beveled_cylinder(bm_base, 0.72, 0.70, 0.0, 0.13, segs=24, bevel=0.03)
-    for i in range(8):
-        a = TAU * i / 8.0
-        add_beveled_box(
-            bm_base,
-            size=(0.30, 0.16, 0.10),
-            center=(math.cos(a) * 0.56, math.sin(a) * 0.56, 0.06),
-            rot_euler=(0, 0, a),
-            bevel=0.02,
-        )
-    create_obj_from_bmesh("PyroBase", bm_base, sand, smooth=False, uv_scale=0.9)
-
-    # Dark basalt cauldron belly (lathe bowl)
-    bm_bowl = bmesh.new()
-    profile = [
-        (0.28, 0.18),
-        (0.46, 0.28),
-        (0.57, 0.48),
-        (0.58, 0.68),
-        (0.51, 0.86),
-        (0.46, 0.94),
-        (0.39, 0.94),
-        (0.38, 0.74),
-        (0.05, 0.72),
-    ]
-    add_lathe(bm_bowl, profile, segs=28, cap_bot=True, cap_top=False)
-    create_obj_from_bmesh("PyroCauldron", bm_bowl, basalt, smooth=True, uv_scale=1.0)
-
-    # Heavy bronze rim, lower collar, 4 clawed feet, 4 curved iron-bronze ribs & side rings
-    bm_bronze = bmesh.new()
-    # Thick mortar lip ring
-    add_torus(bm_bronze, 0.46, 0.075, 32, 14, center=(0, 0, 0.94))
-    # Lower cauldron belt
-    add_torus(bm_bronze, 0.48, 0.055, 28, 12, center=(0, 0, 0.30))
-    # 4 clawed bronze feet + vertical shoulder ribs + rivets
-    for i in range(4):
-        a = TAU * i / 4.0 + math.pi / 4.0
-        ca, sa = math.cos(a), math.sin(a)
-        # Foot block + 3 toes
-        add_beveled_box(bm_bronze, (0.20, 0.18, 0.22), center=(ca * 0.42, sa * 0.42, 0.20), rot_euler=(0, 0, a), bevel=0.03)
-        for toe in (-0.32, 0.0, 0.32):
-            ta = a + toe
-            add_uv_sphere(bm_bronze, 0.06, 12, 8, center=(math.cos(ta) * 0.54, math.sin(ta) * 0.54, 0.14), scale=(1.2, 0.85, 0.7))
-        # Curved rib strap hugging belly
-        add_beveled_box(bm_bronze, (0.09, 0.12, 0.58), center=(ca * 0.54, sa * 0.54, 0.60), rot_euler=(0, 0.14, a), bevel=0.02)
-        # Side handle ring on cardinal sides
-        ha = TAU * i / 4.0
-        add_torus(bm_bronze, 0.11, 0.028, 18, 10, center=(math.cos(ha) * 0.58, math.sin(ha) * 0.58, 0.66), rot_euler=(math.pi / 2.0, 0.0, ha + math.pi / 2.0))
-    create_obj_from_bmesh("PyroBronzeTrim", bm_bronze, bronze, smooth=True, uv_scale=1.1)
-
-    # Glowing molten coals bed inside mortar
-    bm_coals = bmesh.new()
-    add_beveled_cylinder(bm_coals, 0.39, 0.37, 0.72, 0.86, segs=18, bevel=0.02)
-    rng = random.Random(77)
-    for _ in range(14):
-        r = rng.uniform(0.0, 0.30)
-        a = rng.uniform(0.0, TAU)
-        add_uv_sphere(bm_coals, rng.uniform(0.065, 0.105), 10, 8, center=(math.cos(a) * r, math.sin(a) * r, 0.88 + rng.uniform(-0.02, 0.05)), scale=(1.1, 0.9, 0.75))
-    create_obj_from_bmesh("PyroEmbers", bm_coals, embers, smooth=False, uv_scale=1.2)
-
-    # Stylized hovering fireball orb with sculpted flame tongues (animated in the game!)
-    bm_fire = bmesh.new()
-    add_uv_sphere(bm_fire, 0.24, 18, 14, center=(0, 0, 1.38), scale=(1.0, 1.0, 1.12))
-    # Swirling flame wisps rising from fireball
-    add_crystal(bm_fire, 0.16, 0.52, sides=6, center=(0.03, 0.02, 1.62), rot_euler=(0.18, -0.22, 0.3), top_ratio=0.72)
-    add_crystal(bm_fire, 0.11, 0.36, sides=5, center=(-0.12, 0.08, 1.54), rot_euler=(-0.35, 0.25, 1.1), top_ratio=0.70)
-    add_crystal(bm_fire, 0.09, 0.30, sides=5, center=(0.13, -0.09, 1.50), rot_euler=(0.30, 0.35, 2.2), top_ratio=0.70)
-    fire = create_obj_from_bmesh("PyroFireball", bm_fire, flame, smooth=True, uv_scale=1.0)
-    loop(pivot(fire, (0, 0, 1.38)), 1, turn=(0, 0, 0.25), lift=0.05, grow=0.08)
-
-    export_glb(out_path)
-
-
-def build_turret_frost(out_path):
-    clear_scene()
-    marble = mat_marble("frost_marble", light="#f0f6fc", dark="#b2c6db", seed=311)
-    silver = mat_silver("frost_silver", light="#e2effc", dark="#8aa3bd", seed=341)
-    ice = mat_crystal("frost_ice", "#1ba8e8", "#a8f3ff", strength=2.8, seed=441)
-    frost_glow = mat_crystal("frost_core", "#26c6ff", "#ccf8ff", strength=2.4, seed=451)
-
-    # Stepped circular marble base + crisp tapered square-beveled obelisk pedestal
-    bm_marble = bmesh.new()
-    add_beveled_cylinder(bm_marble, 0.72, 0.69, 0.0, 0.13, segs=24, bevel=0.03)
-    add_beveled_box(bm_marble, (0.86, 0.86, 0.14), center=(0, 0, 0.19), bevel=0.03)
-    # Tapered 4-sided obelisk shaft
-    add_beveled_cylinder(bm_marble, 0.44, 0.30, 0.24, 0.96, segs=4, bevel=0.03)
-    # Flared frost crown collar
-    add_beveled_cylinder(bm_marble, 0.32, 0.44, 0.92, 1.10, segs=4, bevel=0.025)
-    create_obj_from_bmesh("FrostPedestal", bm_marble, marble, smooth=False, uv_scale=0.9)
-
-    # Brushed silver corner fins & 4 crystalline ice-fang brackets
-    bm_silver = bmesh.new()
-    add_beveled_cylinder(bm_silver, 0.46, 0.44, 0.24, 0.32, segs=4, bevel=0.02)
-    for i in range(4):
-        a = TAU * i / 4.0 + math.pi / 4.0
-        ca, sa = math.cos(a), math.sin(a)
-        # Corner silver buttress
-        add_beveled_box(bm_silver, (0.10, 0.14, 0.68), center=(ca * 0.34, sa * 0.34, 0.58), rot_euler=(0, 0, a), bevel=0.02)
-        # Angled crown spire bracket
-        add_crystal(bm_silver, 0.095, 0.38, sides=4, center=(ca * 0.35, sa * 0.35, 1.18), rot_euler=(0, 0.22, a), top_ratio=0.72)
-    create_obj_from_bmesh("FrostSilverTrim", bm_silver, silver, smooth=False, uv_scale=1.1)
-
-    # Glowing frost rune socket + inset chevrons
-    bm_glow = bmesh.new()
-    add_beveled_cylinder(bm_glow, 0.26, 0.24, 1.07, 1.13, segs=8, bevel=0.015)
-    for i in range(4):
-        a = TAU * i / 4.0
-        add_crystal(bm_glow, 0.07, 0.20, sides=4, center=(math.cos(a) * 0.33, math.sin(a) * 0.33, 0.64), rot_euler=(0, 0, a))
-    create_obj_from_bmesh("FrostRunes", bm_glow, frost_glow, smooth=False, uv_scale=1.0)
-
-    # Tall faceted glacial cyan ice prism + 4 hovering shards (animated in the game!)
-    bm_ice = bmesh.new()
-    add_crystal(bm_ice, 0.24, 0.96, sides=6, center=(0, 0, 1.74), top_ratio=0.60)
-    for i in range(4):
-        a = TAU * i / 4.0 + 0.35
-        add_crystal(
-            bm_ice,
-            0.062,
-            0.26,
-            sides=5,
-            center=(math.cos(a) * 0.44, math.sin(a) * 0.44, 1.62 + 0.14 * (i % 2)),
-            rot_euler=(0.28, -0.18, a),
-            top_ratio=0.62,
-        )
-    prism = create_obj_from_bmesh("FrostPrism", bm_ice, ice, smooth=False, uv_scale=1.0)
-    loop(prism, 4, turn=(0, 0, 1), lift=0.05)
 
     export_glb(out_path)
 
@@ -614,47 +346,6 @@ def build_enemy_golem(out_path, king=False):
     export_glb(out_path)
 
 
-def build_turret_storm(out_path):
-    clear_scene()
-    sand = mat_sandstone("storm_sandstone", light="#e6d6ba", dark="#a08461", seed=131, scale_cells=5)
-    slate = mat_basalt("storm_slate", light="#5b6f96", dark="#2b3654", seed=291)
-    copper = mat_bronze("storm_copper", light="#f0a25c", dark="#8a4722", seed=241)
-    spark = mat_crystal("storm_spark", "#ffb700", "#fff7a8", strength=3.2, seed=441)
-
-    bm_base = bmesh.new()
-    add_beveled_cylinder(bm_base, 0.72, 0.70, 0.0, 0.13, segs=24, bevel=0.03)
-    for i in range(8):
-        a = TAU * i / 8.0
-        add_beveled_box(bm_base, (0.30, 0.17, 0.10), center=(math.cos(a) * 0.56, math.sin(a) * 0.56, 0.06), rot_euler=(0, 0, a), bevel=0.02)
-    create_obj_from_bmesh("StormBase", bm_base, sand, smooth=False, uv_scale=0.9)
-
-    # A dark column that gets thinner, held by four feet.
-    bm_column = bmesh.new()
-    add_lathe(bm_column, [(0.46, 0.12), (0.42, 0.26), (0.26, 0.44), (0.20, 1.02), (0.30, 1.16), (0.26, 1.24)], segs=20)
-    for i in range(4):
-        a = TAU * i / 4.0 + math.pi / 4.0
-        add_beveled_box(bm_column, (0.26, 0.14, 0.34), center=(math.cos(a) * 0.40, math.sin(a) * 0.40, 0.26), rot_euler=(0, -0.35, a), bevel=0.03)
-    create_obj_from_bmesh("StormColumn", bm_column, slate, smooth=True, uv_scale=1.0)
-
-    # Fat copper coils and three prongs that hold the ball.
-    bm_coil = bmesh.new()
-    for k, (r, z) in enumerate([(0.36, 0.48), (0.33, 0.62), (0.30, 0.76), (0.27, 0.90), (0.25, 1.03)]):
-        add_torus(bm_coil, r, 0.062 - k * 0.004, 26, 10, center=(0, 0, z))
-    for i in range(3):
-        a = TAU * i / 3.0
-        add_crystal(bm_coil, 0.06, 0.62, sides=5, center=(math.cos(a) * 0.33, math.sin(a) * 0.33, 1.36), rot_euler=(0, 0.28, a), top_ratio=0.7)
-    create_obj_from_bmesh("StormCoils", bm_coil, copper, smooth=True, uv_scale=1.2)
-
-    bm_ball = bmesh.new()
-    add_uv_sphere(bm_ball, 0.23, 18, 14, center=(0, 0, 1.72))
-    for i in range(6):
-        a = TAU * i / 6.0
-        add_crystal(bm_ball, 0.05, 0.36, sides=4, center=(math.cos(a) * 0.26, math.sin(a) * 0.26, 1.72 + 0.1 * (i % 2)), rot_euler=(0, 1.2, a), top_ratio=0.8)
-    ball = create_obj_from_bmesh("StormBall", bm_ball, spark, smooth=False, uv_scale=1.0)
-    loop(pivot(ball, (0, 0, 1.72)), 1, turn=(0, 0, 0.5), grow=0.09)
-    export_glb(out_path)
-
-
 def build_enemy_bat(out_path):
     clear_scene()
     fur = mat_fabric("bat_fur", "#a8357f", "#f07ac0", seed=861)
@@ -699,13 +390,18 @@ def build_enemy_bat(out_path):
 
 def build(name):
     """Writes one model beside this file. The scene is emptied first, movement included."""
+    from towers import tower, POWER
     from relics import pad, portal, sanctum
     from courts import courtyard
     from grove import garden
     bpy.ops.wm.read_homefile(use_empty=True)
+    path = os.path.join(HERE,name+".glb")
+    kind,_,level = name.partition("-")
+    if kind in POWER:
+        tower(path,kind,int(level or 1))
+        return
     {
-        "arcane": build_turret_arcane, "pyro": build_turret_pyro, "frost": build_turret_frost, "storm": build_turret_storm,
         "slime": build_enemy_slime, "goblin": build_enemy_goblin, "golem": build_enemy_golem, "bat": build_enemy_bat,
         "king": lambda path: build_enemy_golem(path, king=True),
         "pad": pad, "portal": portal, "sanctum": sanctum, "arena": courtyard, "decor": garden,
-    }[name](os.path.join(HERE, name + ".glb"))
+    }[name](path)

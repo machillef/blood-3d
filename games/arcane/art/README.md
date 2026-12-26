@@ -39,3 +39,7 @@ result = {"built": True}
 - `craft.py` builds mesh batches by material and pivot. Flat face normals,
   bevels, vertex tint and tileable procedural textures give large surfaces
   their shape at typical desktop viewing distances.
+- `relics.py` makes `pad`, `portal` and `sanctum`. The portal has a polar flow
+  map. `towers.py` makes `arcane`, `pyro`, `frost` and `storm`. Append `-2` or
+  `-3` for each later tier. Each rank uses four mesh draws. Keep the bombards
+  facing Blender -Y and align their muzzle height with `Tower.tip` in Blood.

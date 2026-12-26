@@ -11,6 +11,8 @@ const DEGREES: f32 = 57.29578
     kind: u8 = 0
     level: u8 = 0
     wait: f32 = 0.0
+    yaw: f32 = 0.0
+    charge: f32 = 0.0
     /// Both go from 1 to 0: right after a shot, and right after building.
     kick: f32 = 0.0
     pop: f32 = 0.0
@@ -420,30 +422,59 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
     }
 }
 
+/// The resting turret faces +Z in game space. The bombard fires from the lips of
+/// its barrels, the other three towers channel through their central stone.
+priv fn Tower.tip(t: Tower) -> math.Vec3 {
+    let rise = 0.096 * (t.level.to_f32() - 1.0)
+    let angle = t.yaw / DEGREES
+    if t.kind == PYRO { return math.Vec3.new(std.f32.sin(angle)*0.614, 1.81 + rise, std.f32.cos(angle)*0.614) }
+    up(rise + (if t.kind == FROST { 2.3 } else if t.kind == ARCANE { 1.84 } else { 2.08 }))
+}
+
 priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
     let t = g.towers[p]
     if t.kind == 0 { return }
     t.pop = (t.pop - DT * 3.0).max(0.0)
     t.kick = (t.kick - DT * 4.5).max(0.0)
     t.wait -= DT
-    if t.wait <= 0.0 {
+    t.charge = 0.0
+    if t.wait <= 0.24 {
         let w = g.power(t.kind, t.level)
         let (best, most): (Option<Enemy>, f32) = (.None, -1.0)
+        let incoming: Option<Enemy> = .None
         for e in g.enemies {
-            if e.hp <= 0.0 || e.gone < 0.6 || flat_gap(e.at, pad_at(p)) > w.range || t.kind == PYRO && e.breed == BAT { continue }
+            if e.hp <= 0.0 || t.kind == PYRO && e.breed == BAT { continue }
+            let gap = flat_gap(e.at, pad_at(p))
+            if e.gone < 0.6 || gap > w.range {
+                if gap < w.range + 0.71 && incoming.is_none() { incoming = .Some(e) }
+                continue
+            }
             // The one farthest along. Frost likes those that are not cold yet.
             let worth = e.gone + (if t.kind == FROST && e.chill < 0.15 { 6.0 } else { 0.0 })
             if worth > most { best = .Some(e); most = worth }
         }
-        if best is .Some(e) {
+        let mark = if best.is_some() { best } else { incoming }
+        if mark is .Some(e) {
+            let delta = e.at.sub(pad_at(p))
+            let angle = std.f32.atan2(delta.x,delta.z)*DEGREES
+            // The pedestal stays put. Turn the shortest way across the seam.
+            let turn = (angle - t.yaw + 900.0) % 360.0 - 180.0
+            t.yaw = (t.yaw + (turn*0.32).min(17.0).max(-17.0) + 360.0) % 360.0
+            if t.wait > 0.0 || best.is_none() {
+                t.charge = if best.is_some() { 1.0 - t.wait / 0.24 } else { 0.18 }
+                g.towers[p] = t
+                return
+            }
             t.wait = w.wait
             t.kick = 1.0
-            let from = pad_at(p).add(up(1.75 + 0.15 * t.level.to_f32()))
+            let from = pad_at(p).add(t.tip())
             let to = e.at.add(up(e.lift + 0.5))
+            s.fx.flash(from, COLORS[t.kind.to_u64()], if t.kind == PYRO { 0.28 } else { 0.16 })
             let (speed, arc): (f32, f32) = if t.kind == ARCANE { (13.5, 0.35) } else if t.kind == PYRO { (8.2, 2.4) } else { (12.0, 0.2) }
             if t.kind == STORM { g.strike(mut s, p, from, e.id, w) } else {
-                // Fire aims at where a walker will be.
-                let time = (to.sub(from).length() / speed).max(0.14).min(0.95)
+                // Measure travel from the weapon's mount. Barrel pose is cosmetic.
+                let mount = pad_at(p).add(up(1.75 + 0.15 * t.level.to_f32()))
+                let time = (to.sub(mount).length() / speed).max(0.14).min(0.95)
                 let (ahead, _) = g.along(e.gone + BREEDS[e.breed.to_u64()].speed * (1.0 - e.slow) * time)
                 g.shots.push(Shot { kind: t.kind, pad: p, target: e.id, from, to: if t.kind == PYRO { ahead.add(up(0.3)) } else { to }, time, arc, at: from, p: w })
                 s.sound(SHOTS[t.kind.to_u64()], 1.0, pan(from.x))
@@ -659,9 +690,14 @@ priv fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         let (w, at) = (g.towers[p], pad_at(p))
         let color = COLORS[w.kind.to_u64()]
         if w.kind > 0 {
-            let l = w.level.to_f32()
-            let size = (0.86 + 0.13 * l) * (1.0 + std.f32.sin(w.pop * 9.0) * w.pop * 0.35)
-            let _ = g.put(mut s, TOWER_LOOK + w.kind.to_u64(), at.add(up(0.08)), math.Vec3.ZERO, math.Vec3.new(size * (1.0 + w.kick * 0.05), size * (1.0 - w.kick * 0.09), size * (1.0 + w.kick * 0.05)))
+            let model = TOWER_LOOK + w.kind.to_u64() + 4 * (w.level.to_u64() - 1)
+            let kick = w.kick * w.kick
+            let rise = w.pop * w.pop * (2.28 - 3.28*w.pop)
+            let height = 1.0 + rise*(if w.level == 1 { 0.94 } else { 0.25 }) + w.charge*0.044 - kick*0.115
+            let width = 1.0 + kick*0.04 - w.charge*0.025
+            let turn = if w.kind == PYRO { w.yaw } else { std.f32.sin(w.yaw/DEGREES)*24.0 }
+            let n = g.put(mut s, model, at.add(up(0.099)), math.Vec3.new(0.0, turn, 0.0), math.Vec3.new(width, height, width))
+            s.scene.nodes[n].paint.strength = 0.89 + w.charge * w.charge * 1.17 + kick*1.49
         }
         let chosen = g.chosen == .Some(p)
         if chosen || g.hover == .Some(p) && g.phase == .Play && !g.aiming { let _ = g.shine(mut s, HALO, at.add(up(0.17)), math.Vec3.ZERO, math.Vec3.splat(0.91 + std.f32.sin(t * 3.0) * 0.015), if chosen { 0xffdf9a } else { 0xbbf9e9 }, 2.2) }
