@@ -1,0 +1,72 @@
+/// Depth of field for perspective shots. The lens diameter and focus plane
+/// also drive the off-axis aperture samples in native stills.
+namespace b3d_web
+
+pub const CIRCLE: str = r#"
+uniform sampler2D u_depth;
+uniform vec4 u_circle; // radius at infinity, slope, limit in half-resolution pixels, sample count
+
+// Project a disc through the plane of focus. Signed radius is affine in
+// window depth. Keep the subtraction close to 1 for distant surfaces.
+float disc(vec2 uv) {
+    float z = textureLod(u_depth,uv,0.0).r;
+    return clamp(u_circle.x + (1.0-z)*u_circle.y, -u_circle.z, u_circle.z);
+}
+"#
+
+pub const FOCUS_BASE_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+#include_circle
+uniform sampler2D u_scene;
+in vec2 v_uv;
+out vec4 out_col;
+
+void main() {
+    vec2 pixel = 1.0/vec2(textureSize(u_scene,0));
+    vec4 sum = vec4(0.0);
+    float reach = 0.0;
+    for (int i = 0; i < 4; ++i) {
+        vec2 p = v_uv + (vec2(i&1,i>>1) - 0.5)*pixel;
+        float r = disc(p);
+        if (abs(r) > abs(reach)) reach = r;
+        float w = 1.0/(1.0+abs(r));
+        sum += vec4(textureLod(u_scene,p,0.0).rgb,1.0)*w;
+    }
+    out_col = vec4(sum.rgb/sum.a,0.5 + 0.5*reach/u_circle.z);
+}
+"#
+
+pub const FOCUS_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+uniform sampler2D u_base;
+uniform vec4 u_circle;
+in vec2 v_uv;
+out vec4 out_col;
+
+void main() {
+    float radius = u_circle.z;
+    vec2 pixel = 1.0 / vec2(textureSize(u_base,0));
+    vec4 centre = textureLod(u_base,v_uv,0.0);
+    float reach = (centre.a*2.0-1.0)*radius;
+    vec4 far_light = vec4(centre.rgb,1.0);
+    vec4 near_light = vec4(0.0);
+    vec2 dir = vec2(1.0,0.0);
+    for (int i = 0; i < int(u_circle.w); ++i) {
+        float d = radius * sqrt((float(i)+0.55) / u_circle.w);
+        vec4 s = textureLod(u_base,v_uv + dir*d*pixel,0.0);
+        dir = mat2(-0.737369,0.675490,-0.675490,-0.737369) * dir;
+        float r = (s.a*2.0-1.0)*radius;
+        // A foreground disc can spread over a sharp edge. A background
+        // disc can contribute only where both circles reach each other.
+        float a = clamp(min(reach,r)-d+0.75,0.0,1.0);
+        float b = clamp(-r-d+0.75,0.0,1.0);
+        far_light += vec4(s.rgb,1.0)*a;
+        near_light += vec4(s.rgb,1.0)*(b/max(1.0,r*r));
+    }
+    float coverage = min(1.0,near_light.a * radius * radius / u_circle.w);
+    vec3 front = near_light.rgb / max(near_light.a,0.0001);
+    out_col = vec4(mix(far_light.rgb/far_light.a,front,coverage),coverage);
+}
+"#

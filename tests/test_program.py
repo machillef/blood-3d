@@ -193,7 +193,7 @@ class Pictures(Program):
 
     def test_lens_keeps_only_the_selected_plane_sharp(self):
         def strip(name, x, scale):
-            return {"do": "add", "id": name, "position": [x, 1, 5-5*scale],
+            return {"do": "add", "id": name, "position": [x, 1 - 0.5*scale, 5 - 5*scale],
                     "shape": {"kind": "box", "size": [0.12*scale, scale, 0.01]},
                     "material": {"glow": "#ffffff"}}
 

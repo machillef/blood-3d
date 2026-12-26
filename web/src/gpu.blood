@@ -28,6 +28,8 @@ priv const MIRROR: i32 = 17
 priv const CLOUDS: i32 = 18
 priv const HAZE: i32 = 19
 priv const SUPERSAMPLED: i32 = 20
+priv const FOCUS_BASE: i32 = 21
+priv const FOCUS: i32 = 22
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -52,6 +54,8 @@ pub struct Progs {
     pub resolve: u32 = 0
     pub comp: u32 = 0
     pub grade: u32 = 0
+    prefilter: u32 = 0
+    focus: u32 = 0
     contrast: f32 = 0.0, saturation: f32 = 0.0
     pub mote: u32 = 0
     pub ready: bool = false
@@ -84,7 +88,7 @@ pub fn Progs.compile() -> Progs needs { Gl } {
         bloom: Gl.program("bloom", POST_VS, BLOOM_FS)
         aa: Gl.program("aa", POST_VS, AA_FS)
         resolve: Gl.program("resolve", POST_VS, RESOLVE_FS.replace("#include_output", OUTPUT))
-        comp: Gl.program("comp", POST_VS, COMP_FS.replace("#include_grade", GRADE).replace("#include_output", OUTPUT))
+        comp: Gl.program("comp", POST_VS, COMP_FS.replace("#include_circle", CIRCLE).replace("#include_grade", GRADE).replace("#include_output", OUTPUT))
         grade: Gl.program("grade", POST_VS, GRADE_FS.replace("#include_grade", GRADE).replace("#include_output", OUTPUT))
         mote: Gl.program("mote", MOTE_VS, MOTE_FS)
         ready: true
@@ -230,8 +234,40 @@ priv fn scatter(mut progs: Progs, v: View, g: [f32], tiles: [f32]) needs { Gl } 
     Gl.enable(DEPTH_TEST)
 }
 
+/// Gather the out-of-focus light at half display resolution. Retain the
+/// original full-resolution depth and colour for sharp areas at composite.
+priv fn focus(mut progs: Progs, c: b3d.Camera, v: View, g: [f32]) -> [f32; 4] needs { Gl } {
+    if progs.prefilter == 0 {
+        progs.prefilter = Gl.program("lens", POST_VS, FOCUS_BASE_FS.replace("#include_circle", CIRCLE))
+        progs.focus = Gl.program("defocus", POST_VS, FOCUS_FS)
+    }
+    let half_y = math.Vec3.new(g[96],g[97],g[98]).length()
+    let scale = v.out_h.to_f32()*c.aperture / (8.0*half_y)
+    let limit: f32 = match v.quality { 1 => 4.0, 2 => 6.5, _ => 8.5 }
+    let samples: f32 = match v.quality { 1 => 13.0, 2 => 23.0, _ => 35.0 }
+    let radius = (v.out_h.to_f32() * 0.006).min(limit).max(1.0)
+    let circle = [scale*(1.0/c.focus_distance()-1.0/g[103]),scale*(1.0/g[103]-1.0/g[99]),radius,samples]
+    let (w,h) = ((v.out_w+1)/2,(v.out_h+1)/2)
+    target(FOCUS_BASE,w,h)
+    Gl.use_program(progs.prefilter)
+    u4("u_circle", circle, 0)
+    Gl.uniform_int("u_scene", 0)
+    Gl.bind_fbo_tex(0, SCENE)
+    Gl.uniform_int("u_depth", 1)
+    Gl.bind_fbo_tex(1, DEPTH)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+    target(FOCUS,w,h)
+    Gl.use_program(progs.focus)
+    u4("u_circle", circle, 0)
+    Gl.uniform_int("u_base", 0)
+    Gl.bind_fbo_tex(0, FOCUS_BASE)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+    circle
+}
+
 /// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
-pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air, sun_size: f32, tick: u64, auto_level: i32) needs { Gl } {
+pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], scene: b3d.Scene, auto_level: i32) needs { Gl } {
+    let (air, sun_size, tick) = (scene.air,scene.sun.size,scene.tick)
     let requested = Gl.quality()
     let quality = if requested == 4 { auto_level } else { requested }
     let view = Gl.view()
@@ -482,12 +518,24 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
         progs.saturation = g[b3d.GRADE+1]
     }
 
+    let circle = if view == 0 && quality > 0 && scene.camera.ortho == 0.0 && scene.camera.aperture > 0.0 {
+        focus(mut progs, scene.camera, v, g)
+    } else {
+        Gl.release(FOCUS_BASE)
+        Gl.release(FOCUS)
+        [0.0f32; 4]
+    }
     // Only the edge filter needs a display-space intermediate. Diagnostics show raw values.
     let aa = quality >= 1 && view == 0
     let display = if zoom > 1.0 { SUPERSAMPLED } else { DISPLAY }
     Gl.release(if zoom > 1.0 { DISPLAY } else { SUPERSAMPLED })
     if aa { target(display, w, h) } else { Gl.release(DISPLAY); target(0, w, h) }
     Gl.use_program(progs.comp)
+    u4("u_circle", circle, 0)
+    Gl.uniform_int("u_depth", 3)
+    Gl.bind_fbo_tex(3, DEPTH)
+    Gl.uniform_int("u_defocus", 4)
+    Gl.bind_fbo_tex(4, FOCUS)
     Gl.uniform_int("u_linear", if zoom > 1.0 { 1 } else { 0 })
     Gl.bind_fbo_tex(0, SCENE)
     Gl.bind_fbo_tex(1, BLOOM)
