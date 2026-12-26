@@ -216,6 +216,14 @@ def check_silhouette(test, row):
     test.assertLess(wall[0] + wall[1], 6)
 
 
+def check_glass(test, row):
+    # The marked green actor contributes through a blue pane. Neither
+    # the glass nor the geometry behind it should add any red tint.
+    test.assertLess(max(r for r, g, b in row[29:51]), 6)
+    test.assertGreater(max(g for r, g, b in row[29:51]), 70)
+    test.assertGreater(max(b for r, g, b in row[29:51]), 70)
+
+
 def channel():
     # Looking down at 45 degrees. At each depth the image moves down
     # by cos(45) * tan(refracted angle) * depth rather than sin(45) * depth.
@@ -326,6 +334,14 @@ class Pictures(Program):
                                               environment=dict(ambient=0, bloom=0), **scene)))
         for passes in (1, 4):
             check_silhouette(self, pixels(self.draw(width=200, height=120, passes=passes))[60])
+
+    def test_glass_is_not_an_opaque_silhouette_blocker(self):
+        actors, scene = behind_wall()
+        actors[-1]["material"]["opacity"] = 0.5
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=actors, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        for passes in (1, 4):
+            check_glass(self, pixels(self.draw(width=200, height=120, passes=passes))[60])
 
     def test_spotlight_follows_parent(self):
         nodes, scene = spotlight()

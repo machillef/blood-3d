@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 
 from test_program import (ROOT, atlas_pair, behind_wall, board, channel, check_channel, check_rain,
-                          check_silhouette, inclined_glass,
+                          check_glass, check_silhouette, inclined_glass,
                           lacquer, light_chart, pixels, rain_plate, reflected_chart, check_reflected_chart,
                           reflector, check_spot, spotlight)
 
@@ -47,6 +47,12 @@ class Renderer(unittest.TestCase):
         self.nodes.extend(actors)
         for quality in ("low", "high"):
             check_silhouette(self, self.picture("200x120", "0,60,200,1", quality=quality, **scene)[0])
+
+    def test_glass_is_not_an_opaque_silhouette_blocker(self):
+        actors, scene = behind_wall()
+        actors[-1]["material"]["opacity"] = 0.5
+        self.nodes.extend(actors)
+        check_glass(self, self.picture("200x120", "0,60,200,1", **scene)[0])
 
     def test_spotlight_follows_parent(self):
         nodes, scene = spotlight()

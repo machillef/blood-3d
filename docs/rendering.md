@@ -114,7 +114,9 @@ restores the initial interval. Auto never selects Ultra.
 Set `"material": {"silhouette": "#ff7c43"}` on a node to keep it
 readable through a wall. The tint applies only to the hidden part of
 the actor in the main picture. It follows skinning, face winding,
-alpha cutouts and UV motion. Leave it off transparent effects.
+alpha cutouts and UV motion. Blended surfaces come after the tint
+on both backends. Looking through a pane does not mark the actor as
+hidden. The pane can still cover a wall and its tint.
 
 Both backends keep one bit of information per camera sample. It records
 whether a marked actor is visible. A second draw of the marked meshes
