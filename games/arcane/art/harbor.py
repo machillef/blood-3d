@@ -41,22 +41,33 @@ QUAYS = (
 
 
 def oak():
-    """Dark flecks collect in the soft grain between raised summer rings."""
-    n = 256
+    """Saw through branches and bend the annual rings around their eyes."""
+    n = 384
     y, x = np.mgrid[:n, :n] / n
-    warp = fbm(27, (4, 5), (9, 12), (20, 22), n=n)
-    knots = np.sin(tau * (y * 23 + warp * 3 + 0.15 * np.sin(5 * tau * x)))
-    pores = fbm(214, (6, 84), (21, 112), n=n)
-    streak = fbm(63, (5, 20), (10, 39), (22, 61), n=n)
+    warp = fbm(27, (3, 5), (7, 10), (17, 20), n=n)
+    pores = fbm(214, (6, 124), (17, 151), n=n)
+    streak = fbm(63, (4, 23), (9, 46), (22, 87), n=n)
     worn = fbm(6, (3, 4), (9, 26), (13, 48), n=n)
-    split = smoothstep(0.44, 0.61, worn) * smoothstep(0.63, 0.78, streak)
-    brown = np.clip(0.17 * knots + 0.73 * streak + 0.48 * pores - 0.46 * split, 0, 1)
+    spine = y + 0.024 * warp + 0.003 * streak
+    eyes = np.zeros_like(y)
+    for a, b, r in ((0.24, 0.22, 0.075), (0.81, 0.51, 0.043), (0.55, 0.79, 0.061)):
+        dx, dy = (x - a + 0.5) % 1 - 0.5, (y - b + 0.5) % 1 - 0.5
+        d = np.hypot(0.62 * dx, dy) / r
+        spine -= 0.64 * dy * np.exp(-1.44 * d * d)
+        eyes = np.maximum(eyes, np.exp(-6 * d * d) + 0.23 * np.exp(-d * d) * (1 + np.cos(21 * d)))
+    rings = (0.5 + 0.5 * np.cos(tau * spine * 39)) ** 4
+    split = smoothstep(0.49, 0.68, worn) * smoothstep(0.68, 0.81, pores)
+    dark = np.clip(0.33 * rings + 0.6 * eyes + 0.78 * split, 0, 1)
+    grain = np.clip(0.81 * streak + 0.55 * pores - dark, 0, 1)
+    wet = smoothstep(0.33, 0.62, 0.72 * warp + 0.28 * worn + 0.22 * (0.6 - grain))
+    oak = mix(rgb("#734c33"), rgb("#fff6dd"), grain)
     m = pbr_surface(
         "Oiled oak",
-        mix(rgb("#786353"), rgb("#fff6df"), brown),
-        0.009 * pores + 0.0012 * knots + streak * 0.012 - split * 0.01,
-        0.34 + 0.27 * pores + 0.18 * worn,
-        depth=0.7,
+        oak * (1 - 0.19 * wet[..., None]),
+        0.0035 * pores + 0.011 * streak - 0.014 * dark,
+        0.47 + 0.16 * pores + 0.13 * worn,
+        depth=0.56,
+        coat=(0.08 + 0.67 * wet, 0.31 - 0.18 * wet + 0.076 * pores, 0.26),
     )
     m.use_backface_culling = True
     return m
@@ -539,7 +550,7 @@ def breakwater(site, stone, bronze, timber, lamp, rng):
                 0.17,
                 rng.choice(OAK),
                 0.027,
-                angle
+                angle,
             )
         for side in (-1, 1):
             last = None
@@ -688,7 +699,7 @@ def cutter(oak_mat, x, y, angle, scale, paint, canvas=None):
                     (h + 0.025) * scale,
                     "#583c2c",
                     0.014,
-                    angle
+                    angle,
                 )
     weather(hull)
     loop(pivot(hull.object(), (x, y, -0.63)), 4, sway=(0.031, -0.026, 0.012), lift=0.082)
@@ -716,8 +727,18 @@ def harbor(path):
     tide(site, lamps, pilings)
     for x, y, z in lamps:
         beacon(site, bronze, lamp, x, y, z)
+    live = [light for light in site.sources if light.get("parent") == "harbor"]
+    for light in live:
+        x, y, z = light["position"]
+        if not any(np.linalg.norm([x - px, z + py, y - pz - 0.27]) < 0.001 for px, py, pz in lamps):
+            raise ValueError(f'Move {light["id"]} to the centre of a lantern on the causeway')
     bake(
-        {stone: None, deck: boards, timber: None}, site.lights, sky="#6195d0", ground="#486277", ambient=0.74
+        {stone: None, deck: boards, timber: None},
+        site.lights,
+        sky="#6195d0",
+        ground="#486277",
+        ambient=0.54,
+        live=live,
     )
     bronze.object()
     lamp.object()

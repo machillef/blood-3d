@@ -107,6 +107,7 @@ def pbr_surface(
     depth=0.4,
     glow=None,
     glow_strength=1.0,
+    coat=None,
 ):
     """Build a Principled BSDF material with packed Albedo, Normal, ORM, AO, and optional Emission."""
     n = height.shape[0]
@@ -148,6 +149,20 @@ def pbr_surface(
     ao_out = tree.nodes.new("ShaderNodeGroup")
     ao_out.node_tree = get_gltf_ao_group()
     tree.links.new(sep.outputs["Red"], ao_out.inputs["Occlusion"])
+
+    if coat is not None:
+        # One linear texture for coverage (R) and the second roughness (G).
+        # The liquid fills the pores so its normal follows less of the grain.
+        coverage, polish, relief = coat
+        film = tex_node("coat", np.stack([grid(coverage), grid(polish), grid(0.0)], axis=2))
+        rg = tree.nodes.new("ShaderNodeSeparateColor")
+        tree.links.new(film.outputs["Color"], rg.inputs["Color"])
+        tree.links.new(rg.outputs["Red"], bsdf.inputs["Coat Weight"])
+        tree.links.new(rg.outputs["Green"], bsdf.inputs["Coat Roughness"])
+        coat_normal = tree.nodes.new("ShaderNodeNormalMap")
+        coat_normal.inputs["Strength"].default_value = relief
+        tree.links.new(t_nrm.outputs["Color"], coat_normal.inputs["Color"])
+        tree.links.new(coat_normal.outputs["Normal"], bsdf.inputs["Coat Normal"])
 
     if glow is not None:
         t_glow = tex_node("glow", glow, non_color=False)

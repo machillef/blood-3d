@@ -104,6 +104,7 @@ class Site:
     def __init__(self, road="road", prefix=""):
         scene = json.loads((HERE.parent / "scene.json").read_text())
         self.air = scene["environment"]
+        self.sources = scene["lights"]
         nodes = {n["id"]: n for n in scene["nodes"]}
         data = nodes[road]["shape"]
         if data["steps"] != 1:

@@ -124,7 +124,7 @@ def exchange(surface, direct, albedo, corners, normals, sky, ground, ambient):
     return np.maximum(0.16, visibility), bounce
 
 
-def bake(batches, lights, *, sky, ground, ambient):
+def bake(batches, lights, *, sky, ground, ambient, live=()):
     """Bake sky visibility and diffuse light for a set of fixed surfaces.
 
     Map each batch to its UV0 list, or None for box projection. Materials
@@ -199,6 +199,18 @@ def bake(batches, lights, *, sky, ground, ambient):
     sites = 0.95 * points + 0.05 * corners.mean(axis=1, keepdims=True)
     direct = irradiance(sites, normals[:, None, :], lights, surface)
     visibility, bounce = exchange(surface, direct, albedo, corners, normals, sky, ground, ambient)
+    # Leave the bounce of permanent sources in the chart. Where a real
+    # point light supplies some of the direct light, reserve that portion
+    # for the moving specular highlight and the actors crossing its pool.
+    for lamp in live:
+        x, y, z = lamp["position"]
+        delta = np.array([x, -z, y], np.float32) - sites
+        d2 = np.maximum(0.0001, np.sum(delta * delta, axis=-1))
+        nl = np.maximum(0, np.sum(delta * normals[:, None, :], axis=-1)) / np.sqrt(d2)
+        fade = np.maximum(0, 1 - (d2 / lamp["range"] ** 2) ** 2)
+        flux = lamp["intensity"] * nl * fade**2 / np.maximum(d2, max(0.01, (lamp["size"] * 0.5) ** 2))
+        direct -= flux[..., None] * np.array(hex_to_linear(lamp["color"])) / math.pi
+    direct = np.maximum(0, direct)
     # The bake uses a coarse albedo to estimate what reaches the next
     # surface. The final receiver uses its full resolution albedo at run time.
     materials = list(dict.fromkeys(batch.mat for batch in batches))
