@@ -105,6 +105,32 @@ test "repelling the last wave and killing the king are distinct outcomes" {
     }
 }
 
+test "each bombard fires from its moving muzzle while its plinth stays fixed" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s, mut g, 'n')
+        for (level, focus) in [(1u8,false),(2,false),(3,false),(3,true)] {
+            for (yaw, pitch, kick) in [(27.0f32, 11.0f32, 0.0f32), (196.0, -14.0, 0.66)] {
+                let t = Tower { kind: PYRO, level, focused: focus, yaw, pitch, kick }
+                g.towers[1] = t
+                g.show(mut s)
+                let posed = b3d.pose(s.scene, s.set.lib, s.cast)
+                let coals: u64 = 0
+                for d in posed.draws {
+                    if s.set.lib.models[d.model].meshes[d.mesh].name != "Coals" { continue }
+                    coals += 1
+                    assert posed.worlds[d.node].x_axis == math.Vec3.X
+                    // The glowing face is recessed 286 mm inside every barrel.
+                    let gap = g.sites[1].add(t.tip()).distance(d.world.translation)
+                    assert (gap-0.286).abs() < 0.001
+                }
+                assert coals == 1
+            }
+        }
+    }
+}
+
 test "rank three trades crowd control for focus and locks in one choice" {
     provide { std.sys.SystemFs } {
         let s = b3d.Stage.open(SCENE)?

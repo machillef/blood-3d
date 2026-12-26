@@ -55,7 +55,11 @@ result = {"built": True}
 - `towers.py` makes `arcane`, `pyro`, `frost` and `storm`. Append `-2` for the
   second tier, then `-3` or `-focus` for the two final branches. Keep the
   bombards facing Blender -Y and align the muzzle and lightning contacts
-  with `Tower.tip` and `Courtyard.show` in Blood.
+  with `Tower.tip` and `Courtyard.show` in Blood. All sixteen models have a
+  `Turret` bearing above a stationary foundation. The bombard's `Barrel`
+  tilts and recoils in the turret's local frame. Keep the centre of the
+  `Coals` face 0.286 metres behind the lip. The rules test measures that
+  gap on the exported models at rest and under recoil.
 - `salvo.py` makes the `needle`, `icicle` and `cinder` projectiles. A warped
   spherical Voronoi field lets the magma show through the coals without a
   seam at the back. Both the meteors and the bombards use this shell.

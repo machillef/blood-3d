@@ -151,30 +151,39 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
     }
 }
 
-/// The same transform positions the model, its local light and the start of a shot.
-fn Tower.size(t: Tower) -> math.Vec3 {
-    let kick = t.kick * t.kick
+/// The foundation only moves as it is built. The bearing and its barrel
+/// have separate pivots. Distances are in model space, with +Z forward.
+fn Tower.height(t: Tower) -> f32 {
     let rise = t.pop * t.pop * (2.28 - 3.28*t.pop)
-    let height = 1.0 + rise*(if t.level == 1 { 0.94 } else { 0.25 }) + t.charge*0.044 - kick*0.115
-    let width = 1.0 + kick*0.04 - t.charge*0.025
-    math.Vec3.new(width, height, width)
+    1.0 + rise*(if t.level == 1 { 0.94 } else { 0.25 })
 }
 
-/// Local +Z is forward. Length and elevation follow the bores in art/towers.py.
+fn Tower.bore(t: Tower) -> math.Vec3 {
+    let (y,z) = if t.focused { (0.924f32,0.382f32) } else { (0.77f32,0.64f32) }
+    let (a,b) = std.f32.sin_cos(t.pitch / DEGREES)
+    math.Vec3.new(0.0, y*b-z*a, z*b+y*a)
+}
+
+/// At release the weapon is still fully extended. Peak recoil is four
+/// ticks later, with a slower recovery as the spring unloads.
+fn Tower.stroke(t: Tower) -> f32 {
+    let back = 6.75 * (1.0-t.kick) * t.kick*t.kick
+    if t.kind == PYRO { return -0.184*back }
+    0.067*(t.charge-back)
+}
+
 fn Tower.tip(t: Tower) -> math.Vec3 {
     let rise = 0.096 * (t.level.to_f32() - 1.0)
-    let size = t.size()
     if t.kind == PYRO {
         let length = if t.focused { 1.116f32 } else if t.level == 1 { 0.91 } else if t.level == 2 { 1.048 } else { 1.298 }
-        let reach = length * (if t.focused { 0.382 } else { 0.64 }) * size.x
-        let height = 0.979 + rise + length * (if t.focused { 0.924 } else { 0.77 })
+        let barrel = t.bore().scale(length + t.stroke())
         let (x,z) = std.f32.sin_cos(t.yaw / DEGREES)
-        return math.Vec3.new(x*reach, 0.099 + height*size.y, z*reach)
+        return math.Vec3.new(x*barrel.z, 0.099 + (0.979 + rise + barrel.y)*t.height(), z*barrel.z)
     }
     let height: f32 = if t.kind == FROST { if t.focused { 1.90 } else { 2.21 } }
         else if t.kind == ARCANE { if t.focused { 2.52 } else { 1.74 } }
         else if t.focused { 2.411 } else { 1.98 }
-    up(0.099 + (height + rise)*size.y)
+    up(0.099 + (height + rise + t.stroke())*t.height())
 }
 
 /// Air preference falls back to the front when the sky is clear. A siege
@@ -220,7 +229,28 @@ priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
         }
         let mark = if best.is_some() { best } else { incoming }
         if mark is .Some(e) {
-            let delta = e.at.sub(g.sites[p])
+            // Lead bombards throughout the wind-up. Measure time at the
+            // fixed mount so the rendered recoil never changes an impact.
+            let speed: f32 = if w.pierce { 21.0 } else if t.kind == ARCANE { 13.5 } else if t.kind == PYRO { 8.2 } else { 12.0 }
+            let mount = g.sites[p].add(up(1.75 + 0.15 * t.level.to_f32()))
+            let breed = BREEDS[e.breed.to_u64()]
+            let aim = e.at.add(up(e.lift + breed.tall*0.52))
+            let time = (aim.sub(mount).length() / speed).max(0.14).min(0.95)
+            let arc: f32 = if t.kind == ARCANE { 0.35 } else { 0.2 }
+            let to = e.centre()
+            if t.kind == PYRO {
+                let lead = time + t.wait.max(0.0) / (if t.surging() { 1.75 } else { 1.0 })
+                let (ahead, _) = g.along(e.gone + breed.speed * g.pace(e) * lead, e.lane, e.road)
+                to = ahead.add(up(0.3))
+                arc = if t.focused { 2.4 } else { 1.41 }
+                // The launch tangent of a parabola with peak offset A points
+                // at a point 4A above the impact. Rotate about the trunnions.
+                let rest: f32 = if t.focused { 67.54 } else { 50.27 }
+                let axle = 1.078 + (t.level.to_f32()-1.0)*0.096
+                let slope = std.f32.atan2(4.0*arc + 0.3-axle, flat_gap(to, g.sites[p]))*DEGREES
+                t.pitch += ((rest-slope).max(-18.0).min(12.0) - t.pitch)*0.34
+            }
+            let delta = to.sub(g.sites[p])
             let angle = std.f32.atan2(delta.x,delta.z)*DEGREES
             // The pedestal stays put. Turn the shortest way across the seam.
             let turn = (angle - t.yaw + 900.0) % 360.0 - 180.0
@@ -233,21 +263,14 @@ priv fn Courtyard.tower(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
             t.wait = w.wait
             t.kick = 1.0
             let from = g.sites[p].add(t.tip())
-            let to = e.centre()
             s.fx.flash(from, COLORS[t.kind.to_u64()], if t.kind == PYRO { 0.42 } else { 0.22 })
             if t.kind == PYRO {
                 s.fx.smoke(from, 0xb4aca0, 3, 0.37)
                 s.fx.sparks(from, 0xff7617, 5, 2.9)
             }
-            let (speed, arc): (f32, f32) = if t.kind == ARCANE { (13.5, 0.35) } else if t.kind == PYRO { (8.2, 2.4) } else { (12.0, 0.2) }
             if w.pierce { s.fx.ripple(from, 0xf0c7ff, 0.86, 0.23) }
             if t.kind == STORM { g.strike(mut s, p, from, e.id, w) } else {
-                // Measure travel from the weapon's mount. Barrel pose is cosmetic.
-                let mount = g.sites[p].add(up(1.75 + 0.15 * t.level.to_f32()))
-                let aim = e.at.add(up(e.lift + BREEDS[e.breed.to_u64()].tall*0.52))
-                let time = (aim.sub(mount).length() / (if w.pierce { 21.0 } else { speed })).max(0.14).min(0.95)
-                let (ahead, _) = g.along(e.gone + BREEDS[e.breed.to_u64()].speed * g.pace(e) * time, e.lane, e.road)
-                g.shots.push(Shot { kind: t.kind, pad: p, target: e.id, from, to: if t.kind == PYRO { ahead.add(up(0.3)) } else { to }, time, arc, at: from, p: w })
+                g.shots.push(Shot { kind: t.kind, pad: p, target: e.id, from, to, time, arc, at: from, p: w })
                 let tone = (s.scene.tick % 13).to_f32() * 0.009 - 0.054
                 s.sample(b3d.Sample { id: SHOTS[t.kind.to_u64()].clone(), gain: 0.79, pan: pan(from.x), rate: 1.063 - t.level.to_f32()*0.046 + tone })
             }

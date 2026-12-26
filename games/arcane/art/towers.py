@@ -2,6 +2,8 @@
 
 from math import cos, sin, tau
 
+import bpy
+
 from craft import Batch, radial, tint, weather
 from courts import grain
 from materials import clear_scene, export_glb, loop, mat_simple_gloss, pivot
@@ -362,8 +364,12 @@ def pyro(level, h, stone, brass, light, gem, focused):
                 "#ffab49",
                 6,
             )
-    # A real recessed bore casts a shadow inside the mouth. Advance the tube
-    # along -Y and up so its lip coincides with the launch point in the game.
+    # The tube moves independently of the trunnions. Work around its axis.
+    wings = gem
+    gem = Batch("Coals", wings.mat, wings.tile)
+    frame = brass
+    stone, brass, light = blanks(stone, brass, light)
+    axle = h + 0.289
     radius = 0.583 if focused else (0.336, 0.383, 0.447)[level - 1]
     length = 1.116 if focused else (0.91, 1.048, 1.298)[level - 1]
     forward, up = (0.382, 0.924) if focused else (0.64, 0.77)
@@ -371,7 +377,7 @@ def pyro(level, h, stone, brass, light, gem, focused):
 
     def polar(d, r, a):
         off = r * radius * sin(a)
-        return (r * radius * cos(a), -forward * d + up * off, h + 0.289 + up * d + forward * off)
+        return (r * radius * cos(a), -forward * d + up * off, up * d + forward * off)
 
     def sleeve(batch, profile, colour):
         previous = None
@@ -462,7 +468,7 @@ def pyro(level, h, stone, brass, light, gem, focused):
             )
         for k in range(3):
             x = (k - 1) * 0.231
-            brass.sweep(
+            frame.sweep(
                 [
                     (x, 0.31, h + 0.429),
                     (x * 1.32, 0.61, h + 0.829),
@@ -473,6 +479,9 @@ def pyro(level, h, stone, brass, light, gem, focused):
                 6,
             )
     loop(pivot(gem.object(), polar(length - 0.286, 0, 0)), 1, grow=0.031)
+    hardware(stone, brass, light)
+    bearing("Barrel").location.z = axle
+    wings.object()
 
 
 def frost(level, h, stone, brass, light, gem, focused):
@@ -659,6 +668,28 @@ def storm(level, h, stone, brass, light, gem, focused):
             brass.beam((x, y, b - 0.034), (x, y, b + 0.046), 0.049, GOLD, 0.037, 6)
 
 
+def blanks(*batches):
+    """Separate bearings share the foundation's materials and texture scale."""
+    return [Batch(b.name, b.mat, b.tile) for b in batches]
+
+
+def hardware(stone, brass, light):
+    weather(stone, brass)
+    stone.object(polish=0.39)
+    brass.object(polish=0.88)
+    light.object()
+
+
+def bearing(name):
+    """Group the assembly so far. The next one turns it as a unit."""
+    parent = bpy.data.objects.new(name, None)
+    for obj in bpy.context.scene.objects:
+        if not obj.parent:
+            obj.parent = parent
+    bpy.context.scene.collection.objects.link(parent)
+    return parent
+
+
 def tower(path, kind, level, focused=False):
     clear_scene()
     color, low, high = POWER[kind]
@@ -668,9 +699,9 @@ def tower(path, kind, level, focused=False):
     gem = Batch("Focus", jewel("Channel", low, high, 1.53 if kind == "pyro" else 1.36), 0.86)
     h = pedestal(kind, level, stone, brass, light)
     draw = {"arcane": arcane, "pyro": pyro, "frost": frost, "storm": storm}
-    draw[kind](level, h, stone, brass, light, gem, focused)
-    weather(stone, brass)
-    stone.object(polish=0.39)
-    brass.object(polish=0.88)
-    light.object()
+    head = blanks(stone, brass, light)
+    draw[kind](level, h, *head, gem, focused)
+    hardware(*head)
+    bearing("Turret")
+    hardware(stone, brass, light)
     export_glb(path)
