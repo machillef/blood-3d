@@ -312,7 +312,10 @@ void main() {
     vec2 flat_at = along * c.x * stretch + vec2(-along.y, along.x) * c.y;
     v_age = a_flight.x;
     v_width = clamp(a_spot.w * 0.5, 0.004, 0.35);
-    if (a_flight.w >= 5.0) {
+    if (a_flight.w >= 7.0) {
+        flat_at = c;
+        v_width = max(a_spot.w * 0.086, 0.003);
+    } else if (a_flight.w >= 5.0) {
         // One-sided strip of light travelling just above the ground.
         right = vec3(1.0, 0.0, 0.0);
         up = vec3(0.0, 0.0, -1.0);
@@ -355,6 +358,22 @@ void main() {
     // Preserve hard occlusion for ground waves. Else fade both colour
     // and coverage together over part of the billboard's world radius.
     float wall = texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;
+    if (v_seed >= 7.0) {
+        // Keep the thin arms stable below a pixel. As they widen in
+        // screen space reduce their peak by the same ratio.
+        float px = max(fwidth(v_at.x), fwidth(v_at.y));
+        if (gl_FragCoord.z >= wall) discard;
+        float visible = smoothstep(0.0, v_width, eye_depth(wall) - eye_depth(gl_FragCoord.z));
+        vec2 p = abs(v_at);
+        float r = length(p);
+        float width = max(0.019, 0.79*px);
+        vec2 arm = exp2(-p*p/(width*width) - p.yx * vec2(6.2,3.5));
+        float d = max(0.092, 0.97*px);
+        float core = exp2(-r*r/(d*d)) * (0.092/d);
+        float light = core + 0.28*exp2(-r*6.0) + dot(arm,vec2(0.37,0.62))*(0.019/width);
+        out_col = u_write * v_light * (visible * light * (1.0-smoothstep(0.59,1.0,r)));
+        return;
+    }
     if (v_seed >= 5.0) {
         float r = length(v_at);
         float pixel = max(fwidth(r), 0.003);

@@ -4,7 +4,7 @@ namespace b3d
 /// The most that can be there at once. What comes after that is left out.
 pub const MOTES: u64 = 1500
 
-@derive(Copy, Eq) enum Plume { Cloud, Spark, Flame, Ripple }
+@derive(Copy, Eq) enum Plume { Cloud, Spark, Flame, Ripple, Glint }
 
 /// A soft spot facing the camera, or a ring in the horizontal plane.
 @derive(Copy) struct Mote {
@@ -77,6 +77,15 @@ pub fn Fx.ripple(mut f: Fx, at: math.Vec3, color: u32, radius: f32, life: f32) {
     let c = linear(color)
     f.add(Mote { at, speed: math.Vec3.ZERO, life, size: radius, shape: .Ripple,
         from: c.scale(2.4).add(math.Vec3.splat(0.31)), to: c, seed: f.roll() })
+}
+
+/// A fine streak of light on a moving point. Renew at the current world
+/// position each tick. Like a heat plume it does not consume a random draw.
+pub fn Fx.glint(mut f: Fx, at: math.Vec3, color: u32, radius: f32, power: f32) {
+    if !(radius > 0.0 && power > 0.0) { return }
+    let c = linear(color).scale(power)
+    f.add(Mote { at, speed: math.Vec3.ZERO, life: 1.0/60.0, size: radius, shape: .Glint,
+        from: c, to: c, seed: 0.0 })
 }
 
 /// A single soft, additive mote with a chosen velocity. It fades at both ends
@@ -155,7 +164,7 @@ pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
         let m = f.motes[i]
         let u = m.age / m.life
         let fade = (u * 12.0).min(1.0) * (1.0 - u)
-        if m.shape == .Spark { fade = 1.0 - u * u }
+        if m.shape == .Spark || m.shape == .Glint { fade = 1.0 - u * u }
         let c = m.from.lerp(m.to, u)
         if m.lit { c = c.mul(light).scale(m.cover) }
         put3(mut out, m.at, m.size)
@@ -165,6 +174,7 @@ pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
             .Cloud => put3(mut out, m.speed, 1.0 + m.seed)
             .Flame => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 3.0 + m.seed)
             .Ripple => put3(mut out, math.Vec3.new(u, front(u), 0.0), 5.0 + m.seed)
+            .Glint => put3(mut out, math.Vec3.ZERO, 7.0)
         }
     }
     out
