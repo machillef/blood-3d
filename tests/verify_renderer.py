@@ -26,10 +26,10 @@ class Renderer(unittest.TestCase):
                       ("hero", "hunter", "gem-0", "gem-1", "gem-2", "gem-3")]
         (self.dir / "hud.css").write_text("#hud {display:none}")
 
-    def picture(self, size, clip, *, camera, sun, quality="high", view="lit", floor=False, **more):
+    def picture(self, size, clip, *, camera, sun, quality="high", view="lit", floor=False, haze=0, **more):
         scene = dict(blood3d=1, name="Light study", nodes=self.nodes, camera=camera, sun=sun,
                      floor=dict(show=floor, height=0), environment=dict(zenith="#000000", horizon="#000000",
-                     ambient=0, bloom=0, contact=0, haze=0, clouds=0, probe=1), **more)
+                     ambient=0, bloom=0, contact=0, haze=haze, clouds=0, probe=1), **more)
         src = self.dir / "scene.json"
         src.write_text(json.dumps(scene))
         subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "study"],
@@ -38,6 +38,13 @@ class Renderer(unittest.TestCase):
                         "--quality", quality, "--views", view, "--size", size, "--clip", clip],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
+
+    def test_procedural_floor_after_haze_without_local_reflections(self):
+        # The haze pass leaves the camera depth texture on unit zero.
+        # The floor has no albedo texture that would replace it.
+        row = self.picture("800x480", "395,235,10,10", floor=True, haze=.01, sun=dict(intensity=6),
+                           camera=dict(eye=[0, 4, 4], target=[0, 0, 0], fov=38))[5]
+        self.assertGreater(min(px[0] for px in row), 30)
 
     def test_water_bends_rays_and_filters_by_travel_distance(self):
         strips, scene = channel()
