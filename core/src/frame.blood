@@ -227,6 +227,7 @@ pub fn painted(m: Material, p: Paint) -> Material {
     if p.tint is .Some(c) { out.color = out.color.truncate().mul(linear(c)).extend(out.color.w) }
     if p.metallic is .Some(x) { out.metallic = x }
     if p.scroll is .Some(speed) { out.scroll = speed }
+    if p.mirror_y.is_some() { out.mirror_y = p.mirror_y }
     if p.roughness is .Some(x) { out.roughness = x }
     if p.glow is .Some(c) { out.glow = linear(c) }
     out.glow = out.glow.scale(p.strength)
@@ -281,9 +282,12 @@ pub struct Packed {
     pub parts: Vec<f32>, pub joints: Vec<f32>, pub draws: Vec<u32>, pub globals: Vec<f32>
 }
 
+@derive(Copy, Eq) enum Reflection { Sky, Plane, Rays }
+
 /// A single material layout for Vulkan and WebGL. A live frame does not need
 /// inverse transforms, reflection swatches or trees of triangles.
-priv fn batches(s: Scene, lib: Library, posed: Posed, sent: Sent, rays: bool, roots: [f32], smooth: [bool]) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+priv fn batches(s: Scene, lib: Library, posed: Posed, sent: Sent, reflection: Reflection, roots: [f32], smooth: [bool]) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+    let rays = reflection == .Rays
     let parts = Vec.with_capacity<f32>(posed.draws.len() * PART_WORDS)
     let draws = Vec.with_capacity<u32>(posed.draws.len() * 9)
     for n in 0..posed.draws.len() {
@@ -302,7 +306,14 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, sent: Sent, rays: bool, ro
         for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) && rays { sent.layers[first + i].to_f32() } else { 0.0 }) }
         // A skinned part lies in its tree as it stands in the scene.
         put_rows(mut parts, if !rays || d.joints.is_some() { math.Transform.IDENTITY } else { d.world.try_inverse() ?? math.Transform.IDENTITY })
-        put3(mut parts, offsets(k, s.tick), if rays { roots[n] } else { 0.0 })
+        // A live camera can reuse the native ray tree slots for a planar
+        // reflection. The water primitive has a horizontal rest plane
+        // even though its waves move on joints.
+        let plane = reflection == .Plane && k.mirror_y.is_some() && k.cutoff <= 0.0 && !k.blend
+            && (d.joints.is_none() || s.nodes[d.node].shape is .Water(_))
+            && d.world.x_axis.y.abs() < 0.0001 && d.world.z_axis.y.abs() < 0.0001
+        let height = if plane { d.world.translation.y + (k.mirror_y ?? 0.0)*d.world.y_axis.y } else { 0.0 }
+        put3(mut parts, offsets(k, s.tick), if rays { roots[n] } else { height })
         let paint = s.nodes[d.node].paint
         put3(mut parts, if paint.rim is .Some(c) { linear(c) } else { math.Vec3.ZERO }, if paint.rim.is_some() { paint.rim_strength.max(0.0) } else { 0.0 })
         let (index, vertex) = sent.first[place_of(lib, d, sent)]
@@ -313,7 +324,7 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, sent: Sent, rays: bool, ro
         for map in [k.normal_map, k.rough_map] { draws.push(if map is .Some(i) { sent.slots[first + i].1 } else { 0 }) }
         draws.push(if k.glow_map is .Some(i) { sent.slots[first + i].0 } else { 0 })
         draws.push(if k.shade_map is .Some(i) { sent.slots[first + i].1 } else { 0 })
-        draws.push(if rays && smooth[n] { 1 } else { 0 })
+        draws.push(if plane || rays && smooth[n] { 1 } else { 0 })
     }
     let joints = Vec.with_capacity<f32>(posed.joints.len() * 12)
     for j in posed.joints { put_rows(mut joints, j) }
@@ -323,7 +334,7 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, sent: Sent, rays: bool, ro
 /// Uploads scene geometry/textures through `Gpu` and packs a single live frame without raytracing.
 pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
     sent.upload(lib, posed, true)?
-    let (parts,joints,draws) = batches(s,lib,posed,sent,false,[],[])
+    let (parts,joints,draws) = batches(s, lib, posed, sent, if s.air.reflections { .Plane } else { .Sky }, [], [])
     let whole = sent.seen.around(posed, lib)
     let live = Shot { passes: 1, quick: true, ..shot }
     Packed { w: live.w, h: live.h, lamps: s.lamps.len().to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: globals(s, posed, whole, live, 0, 1.0) }
@@ -337,7 +348,7 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
     let roots: Vec<f32> = []
     let tree: Vec<u32> = []
     if smooth.len() > 0 { sent.weave(lib)?; if sent.roots.len() > 0 { tree = canopy(lib, posed, all, sent, mut roots) } }
-    let (parts,joints,draws) = batches(s,lib,posed,sent,tree.len() > 0,roots,smooth)
+    let (parts,joints,draws) = batches(s, lib, posed, sent, if tree.len() > 0 { .Rays } else { .Sky }, roots, smooth)
     let whole = around(s, posed, all, .None)
     Gpu.begin(shot.w, shot.h, s.lamps.len().to_u32(), if tree.len() > 0 && s.floor.show && s.floor.roughness < SMOOTH { 1 } else { 0 }, parts, joints, draws, tree)?
     // After a failure nobody knows what the cubes hold, so they count as unknown until the picture is done.

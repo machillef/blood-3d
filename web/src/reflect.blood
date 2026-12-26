@@ -1,0 +1,40 @@
+/// A second view for horizontal mirrors and water. Resolve the true shape,
+/// cutout, sun shadow and emission. Fine relief belongs to the main view.
+namespace b3d_web
+
+pub const REFLECT_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec3 v_world;
+in vec3 v_norm;
+in vec2 v_uv;
+in vec4 v_color;
+in vec2 v_shade_uv;
+
+uniform vec4 u_eye; // mirrored eye, height of reflecting plane
+uniform vec4 u_sun_dir, u_sun_color, u_zenith, u_horizon, u_ground, u_fog;
+uniform mat4 u_sun_vp;
+uniform highp sampler2DShadow u_sun_map;
+uniform sampler2D u_albedo, u_glow_map;
+uniform vec4 u_color, u_glow, u_extra, u_scroll;
+out vec4 out_col;
+
+void main() {
+    vec4 base = texture(u_albedo,v_uv)*v_color*u_color;
+    vec2 coord = u_scroll.z >= 2.0 ? v_shade_uv : v_uv;
+    vec3 emissive = u_glow.rgb * texture(u_glow_map,coord).rgb;
+    if (v_world.y < u_eye.w || base.a < u_extra.y) discard;
+    vec3 n = v_norm * inversesqrt(max(dot(v_norm,v_norm),1e-20));
+    if (gl_FrontFacing == (u_extra.w > 0.0)) n = -n;
+    vec3 sc = (u_sun_vp * vec4(v_world,1.0)).xyz;
+    vec2 uv = sc.xy*0.5+0.5;
+    float sun = max(dot(n,u_sun_dir.xyz),0.0);
+    if (max(abs(sc.x),abs(sc.y)) < 1.0 && sc.z > 0.0 && sc.z < 1.0)
+        sun *= texture(u_sun_map,vec3(uv,sc.z-0.001));
+    vec3 fill = mix(u_ground.rgb,mix(u_horizon.rgb,u_zenith.rgb,0.4),n.y*0.5+0.5);
+    vec3 c = base.rgb*(fill + u_sun_color.rgb*(sun/3.14159265)) + emissive;
+    if (u_fog.y > 0.0) c = mix(c,u_horizon.rgb,smoothstep(u_fog.x,u_fog.y,distance(v_world,u_eye.xyz)));
+    // 10 bits per channel at 1/8 scale and a coverage bit for the sky.
+    out_col = vec4(c*0.125,1.0);
+}
+"#

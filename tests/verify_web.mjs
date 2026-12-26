@@ -231,7 +231,26 @@ try {
     // With a real mouse: the buttons of the page, and a circle in the world.
     const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);
     const press = async (key) => { await page.locator(`#hud button[data-key="${key.charCodeAt()}"]`).click(); return step(2); };
-    await step(2);
+    assert.equal((await press("m")).phase, "campaign");
+    const scouting = await press("d");
+    assert.equal(scouting.chapter, 2);
+    assert.equal(scouting.unlocked, 1);
+    assert.ok(await page.locator('#menu-items button[data-key="110"]').isDisabled());
+    const water = await page.evaluate(() => {
+      const b = window.__B3D, gl = document.querySelector("#gl").getContext("webgl2");
+      const initial = b.quality();
+      const targets = level => { b.quality(level); b.advance(0, true); return b.targets(); };
+      const high = targets("high"), ultra = targets("ultra"), medium = targets("medium");
+      targets(initial);
+      return { high, ultra, medium, error: gl.getError() };
+    });
+    assert.equal(water.error, 0);
+    for (const [level, divisor] of [["high", 4], ["ultra", 2]]) {
+      assert.deepEqual(water[level][17], water[level][2].map(n => Math.ceil(n / divisor)));
+    }
+    assert.ok(!water.medium[17]);
+    await page.screenshot({ path: resolve(outDir, "arcane-harbor.png") });
+    assert.equal((await press("b")).chapter, 1);
     await page.locator('#menu-items button[data-key="110"]').focus();
     await page.keyboard.press("Enter");
     const opened = await step(54);  // Follow the camera out to the board.

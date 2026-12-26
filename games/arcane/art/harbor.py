@@ -8,7 +8,7 @@ import numpy as np
 from courts import Site, grain
 from craft import Batch, radial, tint
 from grove import boulder
-from lightmap import masonry
+from lightmap import emission, masonry
 from materials import (
     clear_scene,
     export_glb,
@@ -52,43 +52,74 @@ def oak():
     return m
 
 
-def tide(site):
+def tide(site, lamps, pilings):
     """Two scales of wavelets. Vertex paint maps the deep channel and shoals."""
-    n = 256
-    swell = fbm(125, (5, 17), (9, 35), (16, 69), n=n)
-    cap = fbm(333, (13, 49), (25, 92), (63, 141), n=n)
-    foam = smoothstep(0.63, 0.825, 0.55 * swell + 0.45 * cap)
-    tint_water = mix(rgb("#4e7699"), rgb("#89dae1"), smoothstep(0.23, 0.83, swell))
+    n = 512
+    v, u = np.mgrid[:n, :n] / n
+    ripple = fbm(311, (4, 7), (9, 16), (13, 24), n=n)
+    phase = tau * (ripple * 1.47 + u * 3 + v * 19)
+    swell = 0.89 * fbm(125, (7, 16), (10, 46), (29, 78), n=n) + 0.11 * (0.5 + 0.5 * np.sin(phase))
+    cap = fbm(333, (21, 65), (45, 112), (108, 188), n=n)
+    foam = smoothstep(0.608, 0.725, 0.50 * swell + 0.42 * cap + 0.08 * ripple)
+    tint_water = mix(rgb("#46767c"), rgb("#9bd6ba"), smoothstep(0.23, 0.83, swell))
     m = pbr_surface(
         "Tide",
         mix(tint_water, rgb("#ecffff"), foam),
-        swell * 0.033 + cap * 0.015,
-        0.21 + 0.37 * foam,
-        0.39,
-        depth=0.83,
+        swell * 0.028 + cap * 0.011,
+        0.23 + 0.34 * foam,
+        0.13,
+        depth=0.84,
     )
-    m["blood_scroll"] = [-0.021, 0.066]
-    water = Batch("Estuary", m, 0.21, True)
+    m["blood_scroll"] = [-0.017, 0.051]
+    m["blood_mirror_y"] = -0.67
+    water = Batch("Estuary", m, 0.173, True)
     nx, ny = 129, 93
     y, x = np.mgrid[-13 : 19 : ny * 1j, -21 : 21 : nx * 1j]
     near = site.clear(x, y)
     for px, py, r, _, _ in site.obstacles:
         near = np.minimum(near, np.hypot(x - px, y - py) - r)
-    depth = smoothstep(0.10, 2.56, near)
+    depth = smoothstep(-0.28, 2.72, near)
+    light = np.zeros_like(x)
+    for px, py, _ in lamps:
+        light += np.exp(-((x - px) ** 2 + (y - py) ** 2) * 1.02)
+    for px, py in site.pads:
+        # Something substantial rises from the channel under each foundation.
+        near = np.minimum(near, np.hypot(x - px, y - py) - 0.98)
+
     for j, i in np.ndindex(ny, nx):
         a, b = x[j, i], y[j, i]
-        hue = tint("#44b9b8", 0.54 + 0.26 * sin(a * 0.57 + b * 0.78))
-        color = np.array(hue) * (1 - depth[j, i]) + np.array(tint("#234980", 0.85)) * depth[j, i]
-        rim = 0.8 * exp(-abs(near[j, i] - 0.14) * 4.2)
+        hue = tint("#4cb2b4", 0.35 + 0.19 * sin(a * 0.57 + b * 0.78))
+        color = np.array(hue) * (1 - depth[j, i]) + np.array(tint("#1f4b63", 0.69)) * depth[j, i]
+        rim = 0.31 * exp(-abs(near[j, i] - 0.14) * 4.6)
         color += np.array(tint("#94f6f9", rim))
+        color += np.array(tint("#ffd38b", light[j, i] * 0.34))
         z = -0.67 + 0.028 * cos(b * 4.2 + a * 0.45) + 0.013 * sin(a * 3.1 + b * 5.4)
         k = water.vertex((a, b, z), color)
         if i * j:
             water.faces.append((k - nx - 1, k - nx, k, k - 1))
-    loop(water.object(), 4, lift=0.027)
+    # Waterline traces stay at the pilings as the normal map moves. Do not
+    # bake the passing skiffs, troops, towers or shadows into the shallows.
+    v, u = np.mgrid[-13:19:512j, -21:21:512j]
+    bank = np.full_like(u, 5)
+    for px, py, r in (
+        pilings
+        + [(x, y, 0.942) for x, y in site.pads]
+        + [(-10.1, 0, 1.29), (10.2, 0, 1.29)]
+        + [(x, y, r) for x, y, r, _, _ in site.obstacles]
+    ):
+        bank = np.minimum(bank, np.hypot(u - px, v - py) - r)
+    dust = fbm(77, 38, 169, 223, n=n)
+    crest = bank + 0.24 * (dust - 0.47)
+    lace = np.exp(-np.abs(crest) * 9) + 0.43 * np.exp(-np.abs(crest - 0.26) * 13)
+    white = lace * smoothstep(0.30, 0.67, dust)
+    scatter = white[..., None] * np.array([0.59, 0.8, 0.86])
+    for px, py, _ in lamps:
+        scatter += np.exp(-((u - px) ** 2 + (v - py) ** 2) * 1.97)[..., None] * np.array([0.55, 0.28, 0.104])
+    emission(m, scatter)
+    loop(water.object(atlas=(-21, -13, 42, 32)), 4, lift=0.027)
 
 
-def causeway(site, stone, oak_mat, timber, bronze, lanterns, rng):
+def causeway(site, stone, oak_mat, timber, bronze, lanterns, pilings, rng):
     """Wide sweeping switchbacks. Each wet board sits across the road, even at a bend."""
     deck = Batch("Pier boards", oak_mat)
     uv = []
@@ -109,7 +140,7 @@ def causeway(site, stone, oak_mat, timber, bronze, lanterns, rng):
         z = 0.056 + rng.uniform(-0.011, 0.011)
         first = len(deck.points)
         deck.slab(
-            footprint, -0.059, z, rng.choice(("#ffe3b2", "#fbdaab", "#e9c394", "#ffddb3", "#ecc8a1")), 0.014
+            footprint, -0.059, z, rng.choice(("#e0b38d", "#efc394", "#c7946a", "#eecfaf", "#dead81")), 0.014
         )
         u0, v0 = rng.random(), rng.random()
         for j in range(len(deck.points) - first):
@@ -127,6 +158,7 @@ def causeway(site, stone, oak_mat, timber, bronze, lanterns, rng):
             x, y = point(0.5, side * 1.07)
             if any((x - px) ** 2 + (y - py) ** 2 < 1.03 for px, py in site.pads):
                 continue
+            pilings.append((x, y, 0.13))
             timber.lathe(x, y, [(0.134, -1.2, 0.26), (0.119, 0.16), (0.09, 0.215)], rng.choice(OAK), 8)
             bronze.lathe(x, y, [(0.13, 0.059), (0.13, 0.139)], COPPER, 8)
             if i % 16 == 5 and (i // 16) % 2 == (side > 0):
@@ -408,15 +440,15 @@ def harbor(path):
     stone = Batch("Breakwater", grain("Limestone", 43), 0.55)
     bronze = Batch("Cladding", mat_bronze(), 0.73)
     lamp = Batch("Harbor lights", mat_simple_gloss("Lamp glass", "#f9b76a", 0.24, 0.13, "#ff9444", 4.24))
-    lamps = []
+    lamps, pilings = [], []
     breakwater(site, stone, bronze, timber, lamp, rng)
-    tide(site)
     cutter(oak_mat, -6.82, -7.57, -0.042, 1.23, "#97363c", True)
     cutter(oak_mat, 6.98, -6.96, 2.53, 1.07, "#247f84", True)
     cutter(oak_mat, -5.62, 2.85, 1.23, 0.51, "#447595", False)
     cutter(oak_mat, 3.1, 7.02, -0.08, 0.65, "#4b7875", False)
     cutter(oak_mat, 8.27, 1.91, -1.28, 0.51, "#905b48", False)
-    causeway(site, stone, oak_mat, timber, bronze, lamps, rng)
+    causeway(site, stone, oak_mat, timber, bronze, lamps, pilings, rng)
+    tide(site, lamps, pilings)
     for x, y, z in lamps:
         beacon(site, bronze, lamp, x, y, z)
     masonry(stone, site.lights)
