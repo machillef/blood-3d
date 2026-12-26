@@ -2,6 +2,7 @@
 
 from math import cos, sin, tau
 
+import bpy
 import numpy as np
 
 from craft import Batch, circle, radial
@@ -10,11 +11,9 @@ from materials import (
     clear_scene,
     export_glb,
     fbm,
-    loop,
     mat_simple_gloss,
     mix,
     pbr_surface,
-    pivot,
     rgb,
     smoothstep,
 )
@@ -95,74 +94,136 @@ def crystal(heart, bottom_z, lower_ring, upper_ring, top_z, sides=8, phase=0.12)
         )
 
 
-def compass(stone, trim, light, radius, z):
-    """The same eight notches fit the foundation of every tower."""
-    stone.lathe(0, 0, [(radius, -0.07), (radius, z - 0.044), (0.96 * radius, z)], "#727677", 16, tau / 32)
-    stone.lathe(0, 0, [(radius * 0.83, z), (radius * 0.79, z + 0.032)], "#485053", 16, tau / 32)
-    trim.inset(0, 0, z + 0.006, radius * 0.83, radius * 0.88, 0, tau, GOLD, 32)
-    trim.inset(0, 0, z + 0.036, radius * 0.49, radius * 0.515, 0, tau, HONEY, 32)
-    for i in range(8):
-        a = tau * i / 8
-        col = GOLD if i % 2 == 0 else "#ba9859"
-        trim.slab(
-            [
-                radial(0, 0, r * radius, a + da, 0)[:2]
-                for da, r in [(-0.081, 0.82), (0, 0.65), (0.081, 0.82), (0, 1.03)]
-            ],
-            z - 0.01,
-            z + 0.06,
-            col,
-            0.012,
-        )
-        light.inset(0, 0, z + 0.04, 0.685 * radius, 0.72 * radius, a + 0.114, a + 0.67, "#fff8dd", 4)
-
-
 def pad(path):
+    """An empty compass rose. A brass escutcheon unfolds with the first build."""
     clear_scene()
     stone = Batch("Carved slate", grain("Slate", 149, 128), 1.0)
     trim = Batch("Bearings", alloy(), 1.0)
-    light = Batch("Mark of the ward", mat_simple_gloss("Sunstone", "#fff0bd", 0.32, 0.39, "#ffcb70", 1.42))
-    compass(stone, trim, light, 0.834, 0.108)
-    # Four tapered arms read as a plus even in the small window.
-    for i in range(4):
-        a = tau * i / 4
-        q = [
-            (r * cos(a) - x * sin(a), r * sin(a) + x * cos(a))
-            for r, x in [(0.034, 0.055), (0.193, 0.053), (0.305, 0), (0.193, -0.053), (0.034, -0.055)]
-        ]
-        light.slab(q, 0.144, 0.162, "#fff3c9", 0.008)
-        trim.inset(0, 0, 0.149, 0.337, 0.36, a + 0.15, a + tau / 4 - 0.15, GOLD, 6)
-    light.lathe(0, 0, [(0.09, 0.144), (0.077, 0.176)], "#fffff0", 4, tau / 8)
-    # A quarter turn per level. Only the face that has rolled into the
-    # recessed window at the front of the dial is visible from the board.
-    marks = Batch("Rank", light.mat)
-    for side in (-1, 1):
-        trim.block(side * 0.346, -0.762, 0.0, 0.056, 0.229, 0.255, GOLD, 0.016)
-    rims = [
-        stone.ring(
-            [(x, -0.774 + y, 0.113 + z) for y, z in [(0, 0.15), (-0.15, 0), (0, -0.15), (0.15, 0)]], "#39353a"
+    light = Batch("Mark of the ward", mat_simple_gloss("Sunstone", "#fff0bd", 0.27, 0.26, "#ffc568", 1.42))
+    # Stepped outer stones with a recessed copper dial. The crest of the
+    # outer course sits just above the underside of an installed tower.
+    stone.lathe(
+        0,
+        0,
+        [(0.849, -0.059), (0.876, 0.041), (0.834, 0.106), (0.696, 0.117), (0.671, 0.095)],
+        "#929393",
+        24,
+        tau / 48,
+    )
+    trim.lathe(0, 0, [(0.734, 0.084), (0.725, 0.119), (0.689, 0.132), (0.666, 0.108)], HONEY, 24)
+    stone.lathe(0, 0, [(0.664, 0.066), (0.643, 0.134), (0.488, 0.127), (0.45, 0.145)], "#345057", 32)
+    trim.inset(0, 0, 0.147, 0.397, 0.423, 0, tau, GOLD, 32)
+    trim.inset(0, 0, 0.135, 0.63, 0.657, 0, tau, GOLD, 32)
+    for i in range(8):
+        a = tau * i / 8
+
+        def p(r, da, h):
+            return radial(0, 0, r, a + da, h)
+
+        stone.slab(
+            [
+                p(r, da, 0)[:2]
+                for r, da in ((0.756, 0.036), (0.845, 0.023), (0.861, 0.388), (0.841, 0.729), (0.758, 0.741))
+            ],
+            0.061,
+            0.139,
+            "#aaaba0" if i % 2 else "#7b837d",
+            0.021,
         )
-        for x in (-0.33, 0.33)
-    ]
-    stone.join(*rims)
-    trim.block(0, -0.774, 0.244, 0.682, 0.037, 0.026, HONEY, 0.008)
-    trim.block(0, -0.911, 0.091, 0.667, 0.041, 0.042, HONEY, 0.011)
-    for level in range(1, 4):
-        angle = tau * (3 / 8 - level / 4)
+        trim.blade(
+            p(0.494, 0, 0.141),
+            p(0.717, 0.105, 0.135),
+            p(0.902, 0, 0.076),
+            p(0.717, -0.105, 0.135),
+            p(0.714, 0, 0.193),
+            GOLD,
+            (0, 0, -0.116),
+        )
+        trim.inset(0, 0, 0.138, 0.476, 0.491, a + 0.091, a + 0.689, HONEY, 6)
+        for k in range(1, 6):
+            angle = a + k * tau / 48
+            trim.inset(0, 0, 0.139, 0.492, 0.531 if k % 3 else 0.564, angle - 0.017, angle + 0.017, HONEY, 1)
+        light.inset(0, 0, 0.139, 0.578, 0.601, a + 0.136, a + 0.651, "#ffc788", 5)
+    # Four bright points and their shared central key make a plus on the
+    # smallest board. The raised ridge separates the two faces at a distance.
+    for i in range(4):
+        a = i * tau / 4
 
-        def face(x, d):
-            return (
-                x,
-                -0.774 + cos(angle) * 0.116 + d * sin(angle),
-                0.113 + sin(angle) * 0.116 - d * cos(angle),
-            )
+        def arm(r, t, z):
+            return (r * cos(a) - t * sin(a), r * sin(a) + t * cos(a), z)
 
-        for i in range(level):
-            x = (i - (level - 1) * 0.5) * 0.201
-            marks.faces.append(
-                marks.ring([face(x - 0.063, 0), face(x, -0.081), face(x + 0.063, 0), face(x, 0.081)], IVORY)
-            )
-    loop(pivot(marks.object(), (0, -0.774, 0.113)), 4, turn=(1, 0, 0))
+        trim.blade(
+            arm(-0.05, 0, 0.151),
+            arm(0.228, 0.105, 0.151),
+            arm(0.421, 0, 0.15),
+            arm(0.228, -0.105, 0.151),
+            arm(0.172, 0, 0.181),
+            GOLD,
+            (0, 0, -0.06),
+        )
+        light.blade(
+            arm(-0.082, 0, 0.181),
+            arm(0.201, 0.069, 0.177),
+            arm(0.355, 0, 0.17),
+            arm(0.201, -0.069, 0.177),
+            arm(0.142, 0, 0.241),
+            "#ffd48e",
+            (0, 0, -0.076),
+        )
+        for k in (-1, 1):
+            trim.beam(arm(0.045, k * 0.089, 0.156), arm(0.112, k * 0.196, 0.151), 0.022, HONEY, 0.007, 4)
+        light.blade(
+            arm(0.181, 0.181, 0.15),
+            arm(0.204, 0.148, 0.15),
+            arm(0.274, 0.274, 0.15),
+            arm(0.148, 0.204, 0.15),
+            arm(0.194, 0.194, 0.172),
+            "#d99838",
+            (0, 0, -0.046),
+        )
+    trim.lathe(0, 0, [(0.109, 0.184), (0.122, 0.209), (0.109, 0.219)], GOLD, 4, tau / 8)
+    light.lathe(0, 0, [(0.087, 0.217), (0.069, 0.234), (0.018, 0.245)], IVORY, 4, tau / 8)
     for batch in (stone, trim, light):
         batch.object()
+    # A little enamelled shield, set at an angle facing the player.
+    brass = Batch("Rank plate", trim.mat, 1.41)
+    profile = [
+        (-0.366, 0.036),
+        (-0.288, 0.113),
+        (0.288, 0.113),
+        (0.366, 0.036),
+        (0.314, -0.079),
+        (0, -0.159),
+        (-0.314, -0.079),
+    ]
+    for factor, z, color in [(1, 0, GOLD), (0.95, 0.024, HONEY), (0.87, 0.043, "#202124")]:
+        brass.slab([(x * factor, y * factor) for x, y in profile], z - 0.06, z + 0.023, color, 0.019)
+    badge = brass.object()
+    badge.rotation_euler[0] = 0.726
+    gems = []
+    for k in range(3):
+        crystal = Batch("Rank", light.mat)
+        crystal.blade(
+            (0, -0.09, 0), (-0.058, 0, 0), (0, 0.077, 0), (0.058, 0, 0), (0, 0, 0.033), IVORY, (0, 0, -0.061)
+        )
+        jewel = crystal.object()
+        jewel.parent = badge
+        gems.append(jewel)
+    # The clip cursor is the rank. Retracted pieces fit under the dial at
+    # zero. The stage can drive it in either direction without a history.
+    scene = bpy.context.scene
+    scene.render.fps = 24
+    scene.frame_start, scene.frame_end = 1, 97
+    for level in range(5):
+        rank = min(3, level)
+        frame = 1 + level * 24
+        badge.location = (0, -0.861, 0.176) if rank else (0, -0.31, 0.061)
+        badge.scale = (1,) * 3 if rank else (0.032,) * 3
+        for k, mark in enumerate(gems):
+            on = k < rank
+            mark.scale = (1,) * 3 if on else (0.03,) * 3
+            mark.location = ((k - (rank - 1) * 0.5) * 0.183, -0.011, 0.075) if on else (0.187, 0, 0.032)
+        for part in [badge, *gems]:
+            part.keyframe_insert("scale", frame=frame)
+            part.keyframe_insert("location", frame=frame)
     export_glb(path)

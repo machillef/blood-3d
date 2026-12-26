@@ -49,8 +49,9 @@ result = {"built": True}
   bevels, vertex tint and tileable procedural textures give large surfaces
   their shape at typical desktop viewing distances.
 - `relics.py` builds the compass pad and cuts the two rings of a closed
-  refractive crystal. One second of the pad clip turns its rank drum through
-  one quarter. `portal.py` builds the gate and its polar flow map. `sanctum.py`
+  refractive crystal. The four-second pad clip takes the tower rank as
+  its cursor in seconds. At zero the enamel plate and all three jewels
+  sit below the dial. The clip unfolds them one rank at a time. `portal.py` builds the gate and its polar flow map. `sanctum.py`
   hangs the sapphire above a geared bronze and enamel astrolabe.
 - `towers.py` makes `arcane`, `pyro`, `frost` and `storm`. Append `-2` for the
   second tier, then `-3` or `-focus` for the two final branches. Keep the
