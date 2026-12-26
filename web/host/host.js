@@ -327,7 +327,7 @@ const calls = {
   gl_vec4(np, nn, x, y, z, w) { gl.uniform4f(uloc(np, nn), x, y, z, w); },
   gl_vec4v(np, nn, dp, dn) { gl.uniform4fv(uloc(np, nn), f32v(dp, dn)); },
   gl_int(np, nn, v) { gl.uniform1i(uloc(np, nn), v); },
-  gl_upload_geometry(vp, vn, ip, in_) {
+  gl_upload_streams(vp, vn, ip, in_) {
     for (const vao of vaosByBase.values()) gl.deleteVertexArray(vao);
     vaosByBase.clear();
     if (!vbo) vbo = gl.createBuffer();
@@ -603,11 +603,6 @@ const calls = {
   },
 };
 
-const env = new Proxy(calls, {
-  get: (t, k) => t[k] ?? (k.startsWith?.("gl_") ? (...a) => gl[k.slice(3)](...a) : undefined),
-  has: () => true,
-});
-
 function keyToB3d(code) {
   if (code === "ArrowLeft") return 1;
   if (code === "ArrowRight") return 2;
@@ -639,9 +634,16 @@ function b64ToBytes(b64) {
 // Compile the renderer while the rest of the package is inflating.
 async function loadWasm(bytes) {
   const mod = await WebAssembly.compile(bytes);
-  const inst = await WebAssembly.instantiate(mod, {
-    env: Object.fromEntries(WebAssembly.Module.imports(mod).map(({ name }) => [name, env[name]])),
-  });
+  // A changed vertex layout has a distinct import. Catch a stale Wasm
+  // module before any of its bytes reach the GPU.
+  const env = {};
+  for (const {name} of WebAssembly.Module.imports(mod)) {
+    const op = name.slice(3);
+    if (Object.hasOwn(calls, name)) env[name] = calls[name];
+    else if (name.startsWith("gl_") && typeof gl[op] === "function") env[name] = (...args) => gl[op](...args);
+    else throw new Error(`Unknown game import ${name}. Rebuild the game and host together.`);
+  }
+  const inst = await WebAssembly.instantiate(mod, {env});
   wasm = inst.exports;
   wasm.__wasm_call_ctors?.();
   if (gl.isContextLost()) await restored();
