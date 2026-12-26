@@ -28,6 +28,7 @@ priv const HALF_DEPTH: i32 = 15
 @derive(Copy)
 pub struct Progs {
     pub part: u32 = 0
+    pub opaque: u32 = 0
     pub shadow: u32 = 0
     pub cutout: u32 = 0
     pub floor: u32 = 0
@@ -48,6 +49,7 @@ pub fn Progs.compile() -> Progs needs { Gl } {
     let light = LIGHT.replace("#include_lens", LENS).replace("#include_probe", PROBE_SAMPLE)
     Progs {
         part: Gl.program("part", PART_VS, PART_FS.replace("#include_light", light))
+        opaque: Gl.program("opaque", PART_VS, PART_FS.replace("#include_light", "#define OPAQUE_PROBE\n$light"))
         shadow: Gl.program("shadow", SHADOW_VS, DEPTH_FS)
         cutout: Gl.program("cutout", SHADOW_VS, SHADOW_FS)
         floor: Gl.program("floor", FLOOR_VS, FLOOR_FS.replace("#include_light", light))
@@ -225,19 +227,18 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air, su
         Gl.draw_arrays(TRIANGLES, 0, 6)
     }
 
-    Gl.use_program(progs.part)
-    light(g, v)
-    Gl.uniform_int("u_albedo", 0)
-    Gl.uniform_int("u_normal", 1)
-    Gl.uniform_int("u_rough", 2)
-    Gl.uniform_int("u_glow_map", 3)
-    Gl.uniform_int("u_ao_map", 4)
-    Gl.uniform_int("u_joints", 6)
-
+    // Specialise the common lit path. Even a conditional discard can defeat
+    // early Z on integrated GPUs. Preserve the order of coplanar draws.
+    let fast = v.probe == 1.0 && v.debug == 0 && v.sun_size > 0.0 && (quality == 1 || quality == 2)
+    if fast { materials(progs.opaque, g, v) }
+    materials(progs.part, g, v)
+    let active = progs.part
     let trans: Vec<u64> = []
     for n in 0..draw_count {
         let po = n * b3d.PART_WORDS
         if p.parts[po + 23].abs() >= 2.5 { trans.push(n); continue }
+        let next = if fast && p.parts[po + 21] <= 0.0 { progs.opaque } else { progs.part }
+        if next != active { Gl.use_program(next); active = next }
         draw_part(p, n)
     }
 
@@ -382,6 +383,17 @@ priv fn shapes(progs: Progs, p: b3d.Packed, sun: bool) needs { Gl } {
             draw_shape(p, n)
         }
     }
+}
+
+priv fn materials(id: u32, g: [f32], v: View) needs { Gl } {
+    Gl.use_program(id)
+    light(g, v)
+    Gl.uniform_int("u_albedo", 0)
+    Gl.uniform_int("u_normal", 1)
+    Gl.uniform_int("u_rough", 2)
+    Gl.uniform_int("u_glow_map", 3)
+    Gl.uniform_int("u_ao_map", 4)
+    Gl.uniform_int("u_joints", 6)
 }
 
 priv fn surface(p: b3d.Packed, n: u64) needs { Gl } {
