@@ -4,7 +4,7 @@ from math import cos, sin, tau
 
 import numpy as np
 
-from craft import Batch, radial
+from craft import Batch, circle, radial
 from courts import grain
 from materials import (
     clear_scene,
@@ -76,6 +76,23 @@ def jewel(name, low, high, light, n=128):
     mat["blood_scroll"] = [0.015, 0.051]
     mat["blood_glow_depth"] = 0.37 if n >= 256 else 0.215
     return mat
+
+
+def crystal(heart, bottom_z, lower_ring, upper_ring, top_z, sides=8, phase=0.12):
+    """Cut a closed mineral with two staggered rings of triangular facets."""
+    bottom = heart.vertex((0, 0, bottom_z), "#8cfcff")
+    lower = heart.ring(circle(0, 0, *lower_ring, sides, phase), "#c2ffff")
+    upper = heart.ring(circle(0, 0, *upper_ring, sides, phase + tau / (2 * sides)), "#b9faff")
+    top = heart.vertex((0, 0, top_z), "#ffffff")
+    for i in range(sides):
+        heart.faces.extend(
+            [
+                (bottom, lower[i], lower[i - 1]),
+                (lower[i - 1], lower[i], upper[i - 1]),
+                (upper[i - 1], lower[i], upper[i]),
+                (upper[i - 1], upper[i], top),
+            ]
+        )
 
 
 def compass(stone, trim, light, radius, z):

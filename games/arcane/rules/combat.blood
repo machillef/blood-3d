@@ -151,16 +151,30 @@ priv fn Courtyard.walk(mut g: Courtyard, mut s: b3d.Stage) {
     }
 }
 
-/// The resting turret faces +Z in game space. The bombard fires from its muzzle, the other three towers channel through their central stone.
+/// The same transform positions the model, its local light and the start of a shot.
+fn Tower.size(t: Tower) -> math.Vec3 {
+    let kick = t.kick * t.kick
+    let rise = t.pop * t.pop * (2.28 - 3.28*t.pop)
+    let height = 1.0 + rise*(if t.level == 1 { 0.94 } else { 0.25 }) + t.charge*0.044 - kick*0.115
+    let width = 1.0 + kick*0.04 - t.charge*0.025
+    math.Vec3.new(width, height, width)
+}
+
+/// Local +Z is forward. Length and elevation follow the bores in art/towers.py.
 fn Tower.tip(t: Tower) -> math.Vec3 {
     let rise = 0.096 * (t.level.to_f32() - 1.0)
-    let angle = t.yaw / DEGREES
+    let size = t.size()
     if t.kind == PYRO {
-        let length = if t.level == 1 { 0.91f32 } else if t.level == 2 { 1.048 } else { 1.298 }
-        let reach = length * 0.64
-        return math.Vec3.new(std.f32.sin(angle)*reach, 1.078 + rise + 0.77*length, std.f32.cos(angle)*reach)
+        let length = if t.focused { 1.116f32 } else if t.level == 1 { 0.91 } else if t.level == 2 { 1.048 } else { 1.298 }
+        let reach = length * (if t.focused { 0.382 } else { 0.64 }) * size.x
+        let height = 0.979 + rise + length * (if t.focused { 0.924 } else { 0.77 })
+        let (x,z) = std.f32.sin_cos(t.yaw / DEGREES)
+        return math.Vec3.new(x*reach, 0.099 + height*size.y, z*reach)
     }
-    up(rise + (if t.kind == FROST { 2.3 } else if t.kind == ARCANE { 1.84 } else { 2.08 }))
+    let height: f32 = if t.kind == FROST { if t.focused { 1.90 } else { 2.21 } }
+        else if t.kind == ARCANE { if t.focused { 2.52 } else { 1.74 } }
+        else if t.focused { 2.411 } else { 1.98 }
+    up(0.099 + (height + rise)*size.y)
 }
 
 /// Air preference falls back to the front when the sky is clear. A siege

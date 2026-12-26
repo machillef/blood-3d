@@ -3,7 +3,7 @@
 from math import cos, sin, tau
 import numpy as np
 
-from craft import Batch, circle, radial, tint, weather
+from craft import Batch, radial, tint, weather
 from courts import grain
 from materials import (
     clear_scene,
@@ -17,7 +17,7 @@ from materials import (
     rgb,
     smoothstep,
 )
-from relics import alloy, jewel
+from relics import alloy, jewel, crystal
 
 GOLD = "#ffae52"
 GILT = "#ffda8a"
@@ -370,21 +370,7 @@ def sanctum(path):
             (0, 0.102, 0),
         )
 
-    # A half-step between the two rings gives sixteen triangular facets
-    # around the girdle. The upper and lower tips close the solid.
-    bottom = heart.vertex((0, 0, 0.954), "#8cfcff")
-    lower = heart.ring(circle(0, 0, 1.724, 0.457, 8, 0.12), "#c2ffff")
-    upper = heart.ring(circle(0, 0, 1.95, 0.418, 8, 0.12 + tau / 16), "#b9faff")
-    top = heart.vertex((0, 0, 2.598), "#ffffff")
-    for i in range(8):
-        heart.faces.extend(
-            [
-                (bottom, lower[i], lower[i - 1]),
-                (lower[i - 1], lower[i], upper[i - 1]),
-                (upper[i - 1], lower[i], upper[i]),
-                (upper[i - 1], upper[i], top),
-            ]
-        )
+    crystal(heart, 0.954, (1.724, 0.457), (1.95, 0.418), 2.598)
     escort = Batch("Orbit", jewel("Flares", "#034f85", "#8ce7ff", 2.81), 1.1)
     for k in range(3):
         a = k * tau / 3

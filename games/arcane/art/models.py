@@ -36,7 +36,7 @@ CREATURES = {
     "golem": bastion,
     "king": lambda path: bastion(path, king=True),
 }
-TIERS = [kind + suffix for kind in POWER for suffix in ("", "-2", "-3")]
+TIERS = [kind + suffix for kind in POWER for suffix in ("", "-2", "-3", "-focus")]
 
 
 def build(name):
@@ -44,7 +44,10 @@ def build(name):
     path = str(Path(__file__).with_name(name + ".glb"))
     if name in TIERS:
         kind, _, level = name.partition("-")
-        tower(path, kind, int(level or 1))
+        if level == "focus":
+            tower(path, kind, 3, focused=True)
+        else:
+            tower(path, kind, int(level or 1))
     elif name in STATIC:
         STATIC[name](path)
     else:

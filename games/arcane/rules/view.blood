@@ -160,16 +160,15 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
         let (w, at) = (g.towers[p], g.sites[p])
         let color = COLORS[w.kind.to_u64()]
         if w.kind > 0 {
-            let model = TOWER_LOOK + w.kind.to_u64() + 4 * (w.level.to_u64() - 1)
+            let tier = if w.focused { 3u64 } else { w.level.to_u64() - 1 }
+            let model = TOWER_LOOK + w.kind.to_u64() + 4 * tier
             let kick = w.kick * w.kick
-            let rise = w.pop * w.pop * (2.28 - 3.28*w.pop)
-            let height = 1.0 + rise*(if w.level == 1 { 0.94 } else { 0.25 }) + w.charge*0.044 - kick*0.115
-            let width = 1.0 + kick*0.04 - w.charge*0.025
+            let size = w.size()
             let turn = if w.kind == PYRO { w.yaw } else { std.f32.sin(w.yaw/DEGREES)*24.0 }
-            let n = g.put(mut s, model, at.add(up(0.099)), math.Vec3.new(0.0, turn, 0.0), math.Vec3.new(width, height, width))
+            let n = g.put(mut s, model, at.add(up(0.099)), math.Vec3.new(0.0, turn, 0.0), size)
             s.scene.nodes[n].paint = b3d.Paint { strength: 0.89 + w.charge * w.charge * 1.17 + kick*1.49 }
             let k = rig.flares[p]
-            s.scene.lamps[k].position = at.add(w.tip().scale(height))
+            s.scene.lamps[k].position = at.add(w.tip())
             s.scene.lamps[k].color = color
             s.scene.lamps[k].intensity = 1.9 + w.charge*w.charge*3.0 + 6.6*kick + w.pop*4.8
             if w.surging() {
@@ -178,9 +177,15 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
                 s.scene.nodes[n].paint.rim_strength = 0.85 + pulse
                 s.scene.lamps[k].intensity += 2.7 + 1.8*pulse
                 let _ = g.shine(mut s, HALO, at.add(up(0.2)), math.Vec3.ZERO, math.Vec3.splat(0.83), 0xffb128, 2.29 + pulse)
-            } else if w.focused {
-                s.scene.nodes[n].paint.rim = .Some(0xffbe56)
-                s.scene.nodes[n].paint.rim_strength = 0.39 + w.charge*0.41
+            }
+            if w.focused && w.kind == STORM {
+                // A small arc between the insulators tightens during the wind-up.
+                let (z,x) = std.f32.sin_cos(turn / DEGREES)
+                let axis = math.Vec3.new(x,0.0,-z)
+                let from = s.scene.lamps[k].position.sub(axis.scale(0.353*size.x))
+                let width = 0.58 + w.charge * 0.37
+                let roll = (s.scene.tick % 97).to_f32()*33.0
+                let _ = g.shine(mut s, BOLT, from, b3d.aim_z(axis, roll), math.Vec3.new(width,width,0.706*size.x), 0xffe393, 1.96 + w.charge*3.0 + kick*2.0)
             }
         }
         let chosen = g.chosen == .Some(p)

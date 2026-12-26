@@ -48,11 +48,14 @@ result = {"built": True}
 - `craft.py` builds mesh batches by material and pivot. Flat face normals,
   bevels, vertex tint and tileable procedural textures give large surfaces
   their shape at typical desktop viewing distances.
-- `relics.py` makes `pad`, `portal` and `sanctum`. The portal has a polar flow
-  map. `towers.py` makes `arcane`, `pyro`, `frost` and `storm`. Append `-2` or
-  `-3` for each later tier. Each rank uses four mesh draws. Keep the bombards
-  facing Blender -Y and align their muzzle height with `Tower.tip` in Blood.
-  One second of the pad's clip turns its rank drum through one quarter.
+- `relics.py` builds the compass pad and cuts the two rings of a closed
+  refractive crystal. One second of the pad clip turns its rank drum through
+  one quarter. `portal.py` builds the gate and its polar flow map. `sanctum.py`
+  hangs the sapphire above a geared bronze and enamel astrolabe.
+- `towers.py` makes `arcane`, `pyro`, `frost` and `storm`. Append `-2` for the
+  second tier, then `-3` or `-focus` for the two final branches. Keep the
+  bombards facing Blender -Y and align the muzzle and lightning contacts
+  with `Tower.tip` and `Courtyard.show` in Blood.
 - `salvo.py` makes the `needle`, `icicle` and `cinder` projectiles. A warped
   spherical Voronoi field lets the magma show through the coals without a
   seam at the back. Both the meteors and the bombards use this shell.

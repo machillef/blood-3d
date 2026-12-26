@@ -1,19 +1,18 @@
 """Defences of the shrine. Each upgrade is a new silhouette on the same bearing."""
 
 from math import cos, sin, tau
-from random import Random
 
 from craft import Batch, radial, tint, weather
 from courts import grain
 from materials import clear_scene, export_glb, loop, mat_simple_gloss, pivot
-from relics import GOLD, HONEY, IVORY, PATINA, SLATE, STEEL, alloy, jewel
+from relics import GOLD, HONEY, IVORY, PATINA, STEEL, alloy, crystal, jewel
 
 # The powered inlay along the column, the centre of the stone and its light.
 POWER = {
-    "arcane": ("#bd71fd", "#440e85", "#faa6ff"),
+    "arcane": ("#a660f1", "#29085e", "#d581fb"),
     "pyro": ("#ff6424", "#991304", "#ffbb2c"),
-    "frost": ("#73efff", "#0255a7", "#c4faff"),
-    "storm": ("#ffc63c", "#e5700a", "#fffa90"),
+    "frost": ("#48cbfe", "#013978", "#aaf2ff"),
+    "storm": ("#f6ad30", "#cc4603", "#ffe886"),
 }
 
 
@@ -22,7 +21,7 @@ def pedestal(kind, level, stone, brass, seams):
     h = {"arcane": 0.94, "pyro": 0.69, "frost": 0.67, "storm": 0.86}[kind] + (level - 1) * 0.096
     sides = {"arcane": 8, "pyro": 10, "frost": 6, "storm": 12}[kind]
     trim = STEEL if kind == "frost" else GOLD
-    base = {"arcane": "#685982", "pyro": "#684238", "frost": "#778f9f", "storm": "#364053"}[kind]
+    base = {"arcane": "#514062", "pyro": "#7a4731", "frost": "#94b5c2", "storm": "#203643"}[kind]
     phase = tau / (2 * sides)
     waist = {"arcane": 0.317, "pyro": 0.517, "frost": 0.374, "storm": 0.286}[kind]
     stone.lathe(
@@ -47,7 +46,16 @@ def pedestal(kind, level, stone, brass, seams):
     brass.lathe(
         0,
         0,
-        [(0.396, h - 0.054), (0.486, h - 0.014), (0.46, h + 0.055), (0.364, h + 0.081)],
+        [
+            (0.396, h - 0.054, 0.54),
+            (0.486, h - 0.014, 1.24),
+            (0.459, h + 0.029),
+            (0.448, h + 0.036, 0.37),
+            (0.45, h + 0.052),
+            (0.427, h + 0.078, 1.35),
+            (0.392, h + 0.083, 0.79),
+            (0.368, h + 0.068, 0.23),
+        ],
         trim,
         sides,
         phase,
@@ -61,7 +69,7 @@ def pedestal(kind, level, stone, brass, seams):
             brass.lathe(
                 0, 0, [(r * 0.78, z), (r, z + 0.017), (r, z + 0.056), (r * 0.78, z + 0.078)], "#c68452", 12
             )
-            seams.lathe(0, 0, [(0.342, z + 0.069), (0.331, z + 0.131)], IVORY, 12, caps=False)
+            seams.lathe(0, 0, [(0.342, z + 0.078), (0.331, z + 0.112)], IVORY, 12, caps=False)
         for k in range(4):
             a = tau * k / 4
             brass.sweep(
@@ -148,18 +156,87 @@ def pedestal(kind, level, stone, brass, seams):
     return h
 
 
-def arcane(level, h, stone, brass, light, gem):
-    """A focusing lens held over an open crescent. Two more leaves fold out at each tier."""
-    z = h + 0.704
-    gem.lathe(
-        0,
-        0,
-        [(0.003, z - 0.55), (0.243, z - 0.167), (0.311, z + 0.086), (0.268, z + 0.203), (0.006, z + 0.579)],
-        "#ffeaff",
-        6,
-        tau / 12,
-    )
-    light.lathe(0, 0, [(0.26, h + 0.075), (0.165, h + 0.16), (0.007, h + 0.41)], IVORY, 6)
+def focus(gem, ior, colour, core):
+    # Keep the convex part on its own. Smaller satellites can share
+    # the texture, but cannot be faces of the same optical solid.
+    lens = Batch("Lens", gem.mat.copy(), gem.tile)
+    lens.mat.name = "Mineral"
+    lens.mat["blood_prism"] = {"ior": ior, "filter": colour, "core": core}
+    return lens
+
+
+def arcane(level, h, stone, brass, light, gem, focused):
+    """A short rotary orrery or a long crystal sight on a Gothic bow."""
+    z = h + (0.896 if focused else 0.704)
+    lens = focus(gem, 1.97, "#741dd5", 0.022)
+    if focused:
+        crystal(lens, h + 0.138, (z - 0.18, 0.239), (z + 0.17, 0.185), h + 1.886, sides=6)
+    else:
+        crystal(lens, z - 0.515, (z - 0.114, 0.337), (z + 0.119, 0.311), z + 0.592, sides=7)
+    loop(pivot(lens.object(), (0, 0, z)), 4, turn=(0, 0, 1), lift=0.053)
+    stone.lathe(0, 0, [(0.338, h + 0.066), (0.305, h + 0.107), (0.188, h + 0.119)], "#241532", 16)
+    light.lathe(0, 0, [(0.177, h + 0.089), (0.151, h + 0.133), (0.044, h + 0.166)], IVORY, 8)
+    # Ticks on the graduated turntable catch the sun as it turns.
+    for i in range(12):
+        a = i * tau / 12
+        brass.beam(
+            radial(0, 0, 0.38, a, h + 0.083),
+            radial(0, 0, 0.306 if i % 3 else 0.247, a, h + 0.108),
+            0.015,
+            GOLD,
+            0.01,
+            4,
+        )
+    if focused:
+        for side in (-1, 1):
+            # The bowed limbs split into a brass spine and an ivory edge.
+            path = [
+                (side * x, y, h + t)
+                for x, y, t in [
+                    (0.18, 0, 0.054),
+                    (0.56, 0.081, 0.411),
+                    (0.463, 0.147, 0.86),
+                    (0.41, 0.207, 1.261),
+                    (0.652, 0.301, 1.737),
+                ]
+            ]
+            brass.curved(path, [0.133, 0.105, 0.072, 0.042, 0.004], GOLD, 6, 3)
+            stone.blade(
+                path[0],
+                (side * 0.763, 0.1, h + 0.574),
+                path[4],
+                path[2],
+                (side * 0.558, 0.006, h + 0.87),
+                "#5e426a",
+                (0, 0.31, 0),
+            )
+            brass.sweep(
+                [path[0], (side * 0.758, 0.087, h + 0.572), path[4]], [0.054, 0.081, 0.008], "#ffdc87", 5
+            )
+            for k in range(3):
+                a = 0.193 * k
+                gold = [(0.53, 0.27), (0.834 - 0.064 * k, 0.614 + a), (0.933 - k * 0.113, 0.916 + a)]
+                brass.sweep([(side * x, 0.206, h + t) for x, t in gold], [0.056, 0.039, 0.007], HONEY, 5)
+            light.curved(
+                [
+                    (side * 0.21, -0.065, h + 0.061),
+                    (side * 0.372, -0.08, h + 0.457),
+                    (side * 0.278, -0.066, h + 0.929),
+                    (side * 0.212, -0.01, h + 1.467),
+                ],
+                [0.009, 0.022, 0.015, 0.004],
+                IVORY,
+                4,
+                2,
+            )
+        # Three calibrated rings converge towards the tip.
+        for k in range(3):
+            r = 0.434 - 0.093 * k
+            rim = [radial(0, 0, r, i * tau / 24, z + 0.204 + 0.218 * k) for i in range(24)]
+            brass.sweep(rim, 0.028 if not k else 0.019, GOLD, 5, True)
+            for i in range(0, 24, 6):
+                light.beam(rim[i], rim[(i + 1) % 24], 0.036, IVORY, 0.032, 5)
+        return
     for sign in (-1, 1):
         outer = [
             (sign * 0.226, 0, h + 0.061),
@@ -222,15 +299,26 @@ def arcane(level, h, stone, brass, light, gem):
             5,
             True,
         )
+        for i in range(12):
+            a = i * tau / 12
+            x, y = 0.649 * cos(a), 0.564 * sin(a)
+            brass.beam(
+                (x, y, z - 0.26 * cos(a) - 0.035),
+                (x, y, z - 0.26 * cos(a) + 0.043),
+                0.042 if i % 3 else 0.057,
+                GOLD,
+                0.029,
+                5,
+            )
         for i in range(3):
             x, y, _ = radial(0, 0, 0.632, i * tau / 3, 0)
             gem.lathe(x, y, [(0.002, z - 0.116), (0.084, z), (0.006, z + 0.157)], "#ffeeff", 5)
-    loop(pivot(gem.object(), (0, 0, z)), 4, turn=(0, 0, 1), lift=0.075)
+        loop(pivot(gem.object(), (0, 0, z)), 4, turn=(0, 0, -1), lift=0.058)
 
 
-def pyro(level, h, stone, brass, light, gem):
+def pyro(level, h, stone, brass, light, gem, focused):
     """A furnace and elevating bombard. Local -Y is the firing direction."""
-    ember, cast = "#8c3220", "#412c26"
+    ember, cast = "#ac3d20", "#442f29"
     brass.lathe(
         0, 0, [(0.344, h + 0.032), (0.544, h + 0.225), (0.544, h + 0.313), (0.485, h + 0.377)], ember, 10
     )
@@ -244,7 +332,16 @@ def pyro(level, h, stone, brass, light, gem):
         stone.sweep(support, [0.199, 0.152, 0.061], cast, 5)
         brass.beam((sign * 0.31, 0, h + 0.589), (sign * 0.63, 0, h + 0.589), 0.199, HONEY, 0.171, 8)
         light.beam((sign * 0.628, 0, h + 0.589), (sign * 0.665, 0, h + 0.589), 0.107, IVORY, 0.092, 8)
-        if level >= 2:
+        if focused:
+            # The counterweights are strapped to a tall bronze trunnion.
+            x = 0.705 * sign
+            stone.block(x, 0.039, h + 0.116, 0.211, 0.526, 0.65, cast, 0.067)
+            for row in range(3):
+                z = h + 0.283 + row * 0.172
+                brass.block(x, 0.056, z, 0.249, 0.57, 0.057, HONEY, 0.017)
+                light.block(x + sign * 0.115, 0.058, z - 0.095, 0.014, 0.349, 0.041, IVORY, 0.004)
+            brass.beam((x, -0.191, h + 0.812), (x, 0.247, h + 0.812), 0.106, GOLD, 0.11, 8)
+        elif level >= 2:
             brass.sweep(
                 [
                     (sign * 0.397, 0.14, h + 0.19),
@@ -267,13 +364,14 @@ def pyro(level, h, stone, brass, light, gem):
             )
     # A real recessed bore casts a shadow inside the mouth. Advance the tube
     # along -Y and up so its lip coincides with the launch point in the game.
-    radius = (0.336, 0.383, 0.447)[level - 1]
-    length = (0.91, 1.048, 1.298)[level - 1]
-    sides = 16
+    radius = 0.583 if focused else (0.336, 0.383, 0.447)[level - 1]
+    length = 1.116 if focused else (0.91, 1.048, 1.298)[level - 1]
+    forward, up = (0.382, 0.924) if focused else (0.64, 0.77)
+    sides = 24 if focused else 16
 
     def polar(d, r, a):
         off = r * radius * sin(a)
-        return (r * radius * cos(a), -0.64 * d + 0.77 * off, h + 0.289 + 0.77 * d + 0.64 * off)
+        return (r * radius * cos(a), -forward * d + up * off, h + 0.289 + up * d + forward * off)
 
     def sleeve(batch, profile, colour):
         previous = None
@@ -295,16 +393,28 @@ def pyro(level, h, stone, brass, light, gem):
             (length, 1.025),
             (length, 0.804),
         ],
-        "#844733",
+        "#473545" if focused else "#86402b",
     )
     sleeve(stone, [(length, 0.804), (length - 0.062, 0.72), (length - 0.288, 0.693)], "#231e23")
+    # A recessed muzzle. The ring of coals peeks between iron baffles.
+    for k in range(sides // 2):
+        a = 2 * k * tau / sides
+        brass.sweep(
+            [polar(length + d, r, a) for d, r in [(-0.287, 0.681), (-0.129, 0.693), (-0.071, 0.713)]],
+            [0.031, 0.037, 0.013],
+            cast,
+            4,
+        )
+    for k in range(sides):
+        a = (k + 0.5) * tau / sides
+        brass.beam(polar(length + 0.009, 0.924, a), polar(length + 0.029, 0.924, a), 0.018, cast, 0.012, 5)
     sleeve(
         brass,
         [(length - 0.034, 1.088), (length + 0.012, 1.012), (length + 0.012, 0.82), (length - 0.022, 0.772)],
         GOLD,
     )
     # Light from the coals comes through a slit, behind the heavy muzzle ring.
-    sleeve(light, [(length - 0.188, 0.661), (length - 0.217, 0.65)], IVORY)
+    sleeve(light, [(length - 0.15, 0.697), (length - 0.213, 0.694)], IVORY)
     gem.beam(polar(length - 0.315, 0, 0), polar(length - 0.286, 0, 0), radius * 0.734, "#ff8a33", sides=sides)
     for d, r in ((-0.013, 1.119), (0.301, 1.044), (length - 0.294, 0.969)):
         sleeve(brass, [(d - 0.052, r), (d - 0.031, r + 0.056), (d + 0.054, r + 0.081), (d + 0.092, r)], GOLD)
@@ -325,14 +435,26 @@ def pyro(level, h, stone, brass, light, gem):
                 0.012,
                 4,
             )
-    if level == 3:
+    if focused:
+        sleeve(brass, [(0.48, 1.045), (0.55, 1.181), (0.737, 1.183), (0.779, 1.044)], "#52343b")
+        sleeve(light, [(0.586, 1.19), (0.653, 1.19)], IVORY)
+        for k in range(12):
+            a = k * tau / 12
+            brass.sweep(
+                [polar(d, r, a) for d, r in [(0.414, 1.033), (0.521, 1.195), (0.719, 1.205), (0.878, 0.989)]],
+                [0.043, 0.071, 0.078, 0.038],
+                GOLD,
+                6,
+            )
+            brass.beam(polar(0.624, 1.21, a), polar(0.624, 1.29, a), 0.05, "#572f1c", 0.031, 6)
+    elif level == 3:
         for i in range(6):
             a = tau * i / 6
             # Six heat-shields flare beyond the barrel like a dragon's jaws.
             brass.blade(
                 polar(length - 0.4, 1.025, a),
                 polar(length - 0.105, 1.13, a + 0.263),
-                polar(length + 0.204, 1.134, a),
+                polar(length + 0.253, 1.184, a),
                 polar(length - 0.105, 1.13, a - 0.263),
                 polar(length - 0.08, 1.293, a),
                 GOLD,
@@ -353,9 +475,50 @@ def pyro(level, h, stone, brass, light, gem):
     loop(pivot(gem.object(), polar(length - 0.286, 0, 0)), 1, grow=0.031)
 
 
-def frost(level, h, stone, brass, light, gem):
-    """A white-metal crown grows into a spray of long, inclined ice crystals."""
-    gem.lathe(0, 0, [(0.084, h + 0.18), (0.324, h + 0.57), (0.244, h + 1.081), (0.012, h + 1.689)], IVORY, 5)
+def frost(level, h, stone, brass, light, gem, focused):
+    """Slender blades for Winter, a massive blue beryl for Glacier."""
+    lens = focus(gem, 1.63, "#0a83be", 0.028)
+    if focused:
+        crystal(lens, h + 0.247, (h + 0.823, 0.577), (h + 1.087, 0.506), h + 1.408, sides=7)
+    else:
+        crystal(lens, h + 0.143, (h + 0.657, 0.341), (h + 1.092, 0.25), h + 1.676, sides=6)
+    loop(pivot(lens.object(), (0, 0, h + 0.81)), 4, turn=(0, 0, 1), lift=0.082)
+    if focused:
+        # Hammered silver jaws hold the glacier off the plinth. Fins
+        # reaching back under the lip give it the shape of a snowflake.
+        for i in range(8):
+            a = i * tau / 8
+
+            def p(r, t, da=0):
+                return radial(0, 0, r, a + da, h + t)
+
+            tip = p(0.832, 1.371 if i % 2 == 0 else 0.983)
+            stone.blade(
+                p(0.261, 0.074),
+                p(0.71, 0.466, -0.236),
+                tip,
+                p(0.71, 0.466, 0.236),
+                p(0.783, 0.637),
+                "#457691",
+                (-0.286 * cos(a), -0.286 * sin(a), 0),
+            )
+            brass.sweep(
+                [p(0.381, 0.07), p(0.652, 0.222), p(0.822, 0.615), tip],
+                [0.082, 0.076, 0.052, 0.005],
+                STEEL,
+                6,
+            )
+            for side in (-1, 1):
+                brass.sweep(
+                    [p(0.61, 0.317), p(0.783, 0.576, 0.21 * side), p(0.975, 0.703, 0.19 * side)],
+                    [0.062, 0.033, 0.006],
+                    STEEL,
+                    4,
+                )
+                light.beam(p(0.58, 0.432, 0.31 * side), p(0.7, 0.749, 0.21 * side), 0.044, IVORY, 0.006, 4)
+            gem.sweep([p(0.64, 0.351), p(0.814, 0.536), p(1.051, 0.664)], [0.032, 0.098, 0.003], "#c7fff9", 5)
+        gem.object()
+        return
     for k in range(6):
         a = tau * k / 6
         root = radial(0, 0, 0.282, a, h + 0.058)
@@ -373,7 +536,7 @@ def frost(level, h, stone, brass, light, gem):
             )
         if level == 3:
             x, y, _ = radial(0, 0, 0.719, a, 0)
-            light.sweep(
+            gem.sweep(
                 [(x, y, h + 0.04), (1.193 * x, 1.193 * y, h + 0.246), (1.276 * x, 1.276 * y, h + 0.416)],
                 [0.011, 0.067, 0.006],
                 STEEL,
@@ -387,63 +550,125 @@ def frost(level, h, stone, brass, light, gem):
             5,
             True,
         )
-    loop(pivot(gem.object(), (0, 0, h + 0.571)), 2, lift=0.064, sway=(0, 0, 0.12))
+    if level >= 2:
+        loop(pivot(gem.object(), (0, 0, h + 0.571)), 2, lift=0.064, sway=(0, 0, 0.12))
 
 
-def storm(level, h, stone, brass, light, gem):
+def storm(level, h, stone, brass, light, gem, focused):
     """Branching conductors on a stack of porcelain insulators."""
     stone.lathe(0, 0, [(0.34, h), (0.225, h + 0.329), (0.204, h + 0.73)], "#34455c", 10)
     for k in range(3):
         z = h + 0.141 + k * 0.173
         brass.lathe(0, 0, [(0.202, z), (0.33, z + 0.057), (0.32, z + 0.109), (0.235, z + 0.123)], GOLD, 10)
         light.lathe(0, 0, [(0.256, z + 0.116), (0.245, z + 0.169)], IVORY, 10)
-    nodes = 2 + level
-    points = []
+    if focused:
+        # Two swept copper electrodes with stacked ceramic insulators.
+        for side in (-1, 1):
+
+            def lead(x, t, y=0):
+                return (side * x, y, h + t)
+
+            path = [
+                lead(0.12, 0.148),
+                lead(0.495, 0.371),
+                lead(0.638, 0.824),
+                lead(0.541, 1.292),
+                lead(0.45, 1.587),
+            ]
+            brass.curved(path, [0.143, 0.122, 0.108, 0.105, 0.038], GOLD, 7, 3)
+            spine = [
+                lead(0.428, 0.288, 0.123),
+                lead(0.826, 0.759, 0.127),
+                lead(0.76, 1.232, 0.124),
+                lead(0.477, 1.768, 0.071),
+            ]
+            brass.sweep(spine, [0.062, 0.124, 0.106, 0.003], PATINA, 5)
+            brass.sweep([(x, y - 0.071, z) for x, y, z in spine], [0.028, 0.048, 0.035, 0.004], GOLD, 5)
+            for i in range(4):
+                z = 0.593 + i * 0.183
+                x = 0.634 - 0.69 * (z - 0.804) ** 2
+                stone.lathe(
+                    x * side,
+                    0,
+                    [(0.102, h + z - 0.062), (0.196, h + z), (0.182, h + z + 0.041), (0.099, h + z + 0.068)],
+                    "#c9c5ad",
+                    10,
+                )
+                brass.lathe(
+                    x * side, 0, [(0.183, h + z + 0.013), (0.176, h + z + 0.039)], HONEY, 10, caps=False
+                )
+            gem.sweep(
+                [lead(0.493, 1.353), lead(0.362, 1.493), lead(0.272, 1.662)],
+                [0.085, 0.133, 0.008],
+                "#ffe17e",
+                6,
+            )
+            light.beam(lead(0.556, 1.332), lead(0.489, 1.44), 0.126, IVORY, 0.091, 8)
+        gem.object()
+        return
+    # A sunstone hangs in the aperture of a corona of lightning rods.
+    # The rods rise at the back, leaving the stone open on the player's side.
+    lens = focus(gem, 1.88, "#ea8308", 0.031)
+    z = h + 0.954
+    crystal(lens, z - 0.362, (z - 0.116, 0.295), (z + 0.129, 0.283), z + 0.426)
+    loop(pivot(lens.object(), (0, 0, z)), 2, turn=(0, 0, -1), lift=0.057)
+    nodes = level + 2
     for i in range(nodes):
         a = tau * i / nodes + tau / 4
-        pos = [
-            (r * cos(a), r * sin(a), h + z)
-            for r, z in [(0.277, 0.118), (0.562, 0.495), (0.442, 0.819), (0.515, 1.117), (0.42, 1.348)]
+
+        def p(r, z, da=0):
+            return radial(0, 0, r, a + da, h + z)
+
+        height = 1.103 + 0.241 * sin(a) + 0.068 * level
+        spine = [
+            p(0.262, 0.112),
+            p(0.561, 0.527),
+            p(0.526, 0.773),
+            p(0.619, height - 0.069),
+            p(0.571, height + 0.105),
         ]
-        brass.sweep(pos, [0.148, 0.109, 0.089, 0.077, 0.009], GOLD, 5)
-        light.sweep([pos[2], pos[3], pos[4]], [0.036, 0.101, 0.024], IVORY, 5)
-        points.append(pos[3])
+        brass.curved(spine, [0.083, 0.11, 0.065, 0.045, 0.011], GOLD, 6, 2)
+        end = spine[-2]
+        x, y, b = end
+        brass.lathe(x, y, [(0.055, b - 0.114), (0.103, b - 0.079), (0.083, b - 0.053)], HONEY, 8)
+        light.lathe(x, y, [(0.092, b - 0.055), (0.095, b + 0.039), (0.047, b + 0.074)], IVORY, 8)
         if level >= 2:
             brass.sweep(
-                [pos[1], radial(0, 0, 0.764, a, h + 0.663), radial(0, 0, 0.824, a, h + 1.079)],
-                [0.109, 0.097, 0.004],
-                PATINA,
-                4,
+                [spine[1], p(0.77, 0.629), p(0.822, height - 0.239)], [0.117, 0.082, 0.004], PATINA, 5
             )
-    if level == 3:
-        for k, start in enumerate(points):
-            end = points[k - 1]
-            mid = tuple((x + y) / 2 for x, y in zip(start, end))
-            light.sweep(
-                [start, mid, (mid[0] * 1.22, mid[1] * 1.22, mid[2] + 0.082), end],
-                [0.022, 0.027, 0.034, 0.011],
-                IVORY,
-                3,
+            brass.beam(p(0.773, 0.633), p(0.823, height - 0.239), 0.036, GOLD, 0.012, 4)
+        if level == 3:
+            # Short foil pennants project into the gap without closing the cage.
+            brass.blade(
+                p(0.528, 0.472),
+                p(0.799, 0.519, -0.216),
+                p(0.933, 0.943),
+                p(0.803, 0.611, 0.21),
+                p(0.807, 0.683),
+                GOLD,
+                (-0.15 * cos(a), -0.15 * sin(a), 0),
             )
-    gem.lathe(0, 0, [(0.02, h + 0.52), (0.19, h + 0.771), (0.236, h + 1.05), (0.037, h + 1.393)], IVORY, 5)
-    rng = Random(321)
-    for i in range(7):
-        a = i * tau / 7
-        z = h + rng.uniform(0.85, 1.25)
-        gem.beam(radial(0, 0, 0.11, a, z), radial(0, 0, 0.356, a + 0.22, z + 0.28), 0.091, IVORY, 0.009, 4)
-    loop(pivot(gem.object(), (0, 0, h + 1.0)), 2, turn=(0, 0, -1), lift=0.082)
+    if level >= 2:
+        band = [
+            (0.61 * cos(a), 0.61 * sin(a), z + 0.254 * sin(a) - 0.163)
+            for a in (tau * i / 32 for i in range(32))
+        ]
+        brass.sweep(band, 0.034, HONEY, 6, True)
+        for k in range(0, 32, 4):
+            x, y, b = band[k]
+            brass.beam((x, y, b - 0.034), (x, y, b + 0.046), 0.049, GOLD, 0.037, 6)
 
 
-def tower(path, kind, level):
+def tower(path, kind, level, focused=False):
     clear_scene()
     color, low, high = POWER[kind]
     stone = Batch("Fluted plinth", grain("Quarried stone", 324, 128), 1.43)
     brass = Batch("Armature", alloy(), 0.98)
-    light = Batch("Inscriptions", mat_simple_gloss("Chased metal", high, 0.31, 0.22, color, 1.88))
-    gem = Batch("Focus", jewel("Channel", low, high, 1.73 if kind == "pyro" else 1.62), 0.86)
+    light = Batch("Inscriptions", mat_simple_gloss("Chased metal", high, 0.24, 0.41, color, 1.53))
+    gem = Batch("Focus", jewel("Channel", low, high, 1.53 if kind == "pyro" else 1.36), 0.86)
     h = pedestal(kind, level, stone, brass, light)
     draw = {"arcane": arcane, "pyro": pyro, "frost": frost, "storm": storm}
-    draw[kind](level, h, stone, brass, light, gem)
+    draw[kind](level, h, stone, brass, light, gem, focused)
     weather(stone, brass)
     stone.object(polish=0.39)
     brass.object(polish=0.88)
