@@ -20,10 +20,10 @@ pub const MOTES: u64 = 1500
     shape: Plume = Plume.Cloud
     seed: f32
 }
-pub struct Fx { motes: Vec<Mote> = [], dice: u64 = 0x2545f4914f6cdd1d }
+pub struct Fx { plumes: Vec<Heat> = [], motes: Vec<Mote> = [], dice: u64 = 0x2545f4914f6cdd1d }
 
 pub fn Fx.count(f: Fx) -> u64 { f.motes.len() }
-pub fn Fx.clear(mut f: Fx) { f.motes.clear() }
+pub fn Fx.clear(mut f: Fx) { f.motes.clear(); f.plumes.clear() }
 priv fn Fx.roll(mut f: Fx) -> f32 {
     f.dice = f.dice ^ (f.dice << 13)
     f.dice = f.dice ^ (f.dice >> 7)
@@ -122,6 +122,7 @@ pub fn Fx.blast(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
 
 /// One tick. What falls bounces at the height `floor`.
 pub fn Fx.step(mut f: Fx, floor: f32) {
+    f.plumes.clear()
     let dt: f32 = 1.0 / 60.0
     for i in 0..f.motes.len() {
         let m = f.motes[i]
@@ -134,6 +135,12 @@ pub fn Fx.step(mut f: Fx, floor: f32) {
         f.motes[i] = m
     }
     f.motes = [m for m in f.motes if m.age < m.life]
+}
+
+/// The luminous crest and its displacement travel together.
+priv fn front(age: f32) -> f32 {
+    let left = (1.0 - age*1.37).max(0.0)
+    1.09 - left*left
 }
 
 /// Twelve numbers for each, the farthest first: place and size, light and cover, flight and signed seed. Stationary effects use flight.x for age.
@@ -157,8 +164,42 @@ pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
             .Spark => put3(mut out, m.speed, -1.0 - m.seed)
             .Cloud => put3(mut out, m.speed, 1.0 + m.seed)
             .Flame => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 3.0 + m.seed)
-            .Ripple => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 5.0 + m.seed)
+            .Ripple => put3(mut out, math.Vec3.new(u, front(u), 0.0), 5.0 + m.seed)
         }
+    }
+    out
+}
+
+/// A column of hot air. Renew it each tick like a range marker. Width and
+/// height are half-extents in metres. Strength is the maximum shift in
+/// thousandths of the picture height, independent of the render scale.
+@derive(Copy) struct Heat { at: math.Vec3, width: f32, height: f32, strength: f32 }
+pub fn Fx.heat(mut f: Fx, at: math.Vec3, width: f32, height: f32, strength: f32) {
+    if width > 0.0 && height > 0.0 && strength > 0.0 && f.plumes.len() < MOTES {
+        f.plumes.push(Heat { at, width, height, strength: strength.min(10.0) })
+    }
+}
+
+/// Each quad carries an origin, displacement, two world axes, phase and kind.
+/// Heat faces the eye. A shock front follows the ground ring it belongs to.
+pub fn Fx.refraction(f: Fx, s: Scene) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if f.plumes.len() > 0 {
+        let (right, up, _) = axes(s.camera)
+        let phase = (s.tick % 3600).to_f32() * (2.0*PI / 3600.0)
+        for h in f.plumes {
+            put3(mut out, h.at, h.strength)
+            put3(mut out, right.scale(h.width), phase)
+            put3(mut out, up.scale(h.height), 0.0)
+        }
+    }
+    for m in f.motes {
+        if m.shape != .Ripple || m.size < 0.9 { continue }
+        let u = m.age/m.life
+        let r = m.size * front(u)
+        put3(mut out, m.at, (u*12.0).min(1.0) * (1.0-u) * (1.2*m.size).min(4.0))
+        put3(mut out, math.Vec3.X.scale(r), u)
+        put3(mut out, math.Vec3.NEG_Z.scale(r), 1.0)
     }
     out
 }

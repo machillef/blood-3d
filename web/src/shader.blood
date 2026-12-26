@@ -312,8 +312,7 @@ void main() {
         // One-sided strip of light travelling just above the ground.
         right = vec3(1.0, 0.0, 0.0);
         up = vec3(0.0, 0.0, -1.0);
-        float remain = 1.0 - min(v_age*1.37, 1.0);
-        flat_at = c * (1.09 - remain*remain);
+        flat_at = c * a_flight.y;
     } else if (a_flight.w >= 3.0) {
         // Flame size is its full height. Fit the fade to the narrow base.
         v_width = max(0.004, a_spot.w * 0.22);
@@ -520,6 +519,38 @@ void main() {
 }
 "#
 
+/// Reuse the display pass for local refraction. After its screen triangle,
+/// redraw only the affected quads from the original HDR buffers. A second
+/// full-screen target is unnecessary, even with a depth-of-field pass.
+pub const COMP_VS: str = r#"#version 300 es
+precision highp float;
+layout(location=0) in vec4 a_origin;
+layout(location=1) in vec4 a_right;
+layout(location=2) in vec4 a_up;
+uniform highp int u_warp;
+uniform mat4 u_view_proj;
+out vec2 v_uv;
+flat out vec4 v_bend;
+
+void main() {
+    if (u_warp == 0) {
+        vec2 p = vec2(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID >> 1) * 4 - 1));
+        gl_Position = vec4(p,1,1);
+        v_uv = p*0.5 + 0.5;
+        v_bend = vec4(0.0);
+        return;
+    }
+    int i = gl_VertexID;
+    vec2 c = vec2(i == 1 || i == 2 || i == 4 ? 1.0 : -1.0, i == 2 || i == 4 || i == 5 ? 1.0 : -1.0);
+    vec3 world = a_origin.xyz + a_right.xyz*c.x + a_up.xyz*c.y;
+    vec4 clip = u_view_proj * vec4(world,1.0);
+    clip.z = clip.z*2.0 - clip.w;
+    gl_Position = clip;
+    v_uv = c;
+    v_bend = vec4(a_origin.w, a_right.w, dot(a_origin.xyz,vec3(1.24,2.1,-5.84)), a_up.w);
+}
+"#
+
 pub const COMP_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
@@ -534,6 +565,41 @@ out vec4 out_col;
 #include_grade
 #include_circle
 uniform sampler2D u_defocus;
+uniform highp int u_warp;
+flat in vec4 v_bend;
+
+// Reject the whole bilinear footprint across a foreground silhouette.
+// An opaque unit must neither wobble nor be copied into the air behind it.
+vec2 refracted() {
+    float r2 = dot(v_uv,v_uv);
+    if (r2 >= 1.0) discard;
+    ivec2 size = textureSize(u_depth,0);
+    float wall = texelFetch(u_depth,ivec2(gl_FragCoord.xy),0).r;
+    if (gl_FragCoord.z >= wall) discard;
+    vec2 offset;
+    if (v_bend.w > 0.0) {
+        float edge = (sqrt(r2)-0.864)*8.4;
+        if (abs(edge) > 1.0 || v_bend.x < 0.025) discard;
+        offset = v_uv * (1.0-edge*edge);
+    } else {
+        // Advect several unequal waves upwards. Integer harmonics match
+        // at the minute boundary, including when the simulation is sought.
+        float t = v_bend.y;
+        vec2 p = v_uv * vec2(5.5,10.0) + v_bend.z;
+        float a = sin(2.0*p.y - t*81.0 + 1.4*sin(p.x + t*31.0));
+        float b = sin(2.7*p.x - 1.2*p.y + t*63.0 + a);
+        float c = sin(p.x + 2.7*p.y - t*107.0 + b);
+        offset = vec2(0.65*a + 0.35*c, b*0.43 + a*0.25) * (1.0-smoothstep(0.04,1.0,r2));
+    }
+    vec2 p = gl_FragCoord.xy + offset * (0.001*v_bend.x*float(size.y));
+    ivec2 q = ivec2(floor(p-0.5));
+    if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q+1,size))) discard;
+    float z = min(min(texelFetch(u_depth,q,0).r,texelFetch(u_depth,q+ivec2(1,0),0).r),
+                  min(texelFetch(u_depth,q+ivec2(0,1),0).r,texelFetch(u_depth,q+1,0).r));
+    if (gl_FragCoord.z >= z) discard;
+    return p / vec2(size);
+}
+
 vec3 develop_neutral(vec3 light) {
     float low = min(light.r, min(light.g, light.b));
     float offset = (low < 0.08) ? (low - 6.25 * low * low) : 0.04;
@@ -579,11 +645,12 @@ vec3 coverage(vec3 centre) {
 }
 
 void main() {
-    vec3 source = texture(u_scene, v_uv).rgb;
+    vec2 uv = u_warp == 0 ? v_uv : refracted();
+    vec3 source = texture(u_scene, uv).rgb;
     if (u_output == 2) source = coverage(source);
     if (u_circle.z > 0.0) {
-        vec4 blur = texture(u_defocus,v_uv);
-        float amount = smoothstep(0.36,1.6,abs(disc(v_uv)));
+        vec4 blur = texture(u_defocus,uv);
+        float amount = smoothstep(0.36,1.6,abs(disc(uv)));
         source = mix(source,blur.rgb,max(amount,blur.a));
     }
     vec3 light = source * u_params.x;
@@ -592,7 +659,7 @@ void main() {
         return;
     }
     if (u_params.w == 7.0) light = vec3(0.0);
-    if (u_params.y > 0.0) light += texture(u_bloom, v_uv).rgb * u_params.y * 0.40;
+    if (u_params.y > 0.0) light += texture(u_bloom, uv).rgb * u_params.y * 0.40;
     light *= 1.0 + vec3(0.22, 0.015, -0.26) * u_grade.z;
     vec3 s = u_params.z > 0.5 ? filmic(light) : display(develop_neutral(light));
     if (u_output == 1) {
