@@ -267,3 +267,19 @@ test "an exported skin keeps its smooth normals" {
         if height == 2.0 { assert n.distance(math.Vec3.new(0.0, 0.6, 0.8)) < 0.001 }
     }
 }
+
+test "instances seek a shared clip independently and can return to the scene clock" {
+    let lib = Library.new()
+    lib.models.push(read_glb(bending_strip())?)
+    let cast = Cast { models: [.Some(0), .Some(0)], troubles: [] }
+    let s = Scene { name: "times", tick: 30, nodes: [
+        Node { id: "a", shape: Shape.Model { file: "strip.glb", clip: "Bend", speed: 2.0 } }
+        Node { id: "b", shape: Shape.Model { file: "strip.glb", clip: "Bend", speed: 2.0 }, clip_time: .Some(-0.5) }
+    ] }
+    let back = read_scene(scene_json(s))?
+    let a = pose(back,lib,cast)
+    assert a.joints.len() == 4 && a.joints[1].x_axis.distance(a.joints[3].x_axis) > 1.0
+    back.nodes[1].clip_time = .None
+    let b = pose(back,lib,cast)
+    assert a.hash != b.hash && b.joints[1].x_axis == b.joints[3].x_axis
+}

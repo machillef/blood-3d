@@ -40,6 +40,8 @@ pub struct Node {
     pub scale: math.Vec3 = math.Vec3.ONE
     pub shape: Shape = Shape.Empty
     pub paint: Paint = Paint {}
+    /// An instance can hold or seek its model clips independently of the global clock.
+    pub clip_time: Option<f32> = .None
     pub motion: Vec<Motion> = []
     pub body: Option<Body> = .None
     pub fracture: Option<Fracture> = .None
@@ -353,7 +355,7 @@ priv fn motion_json(m: Motion) -> std.json.Value {
     (move o).done()
 }
 
-pub const NODE_KEYS: str = "id parent position rotation scale shape material motion body fracture hidden allow"
+pub const NODE_KEYS: str = "id parent position rotation scale shape material clip_time motion body fracture hidden allow"
 pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     let id = name_of(v, "node")?
     let where = "node $id"
@@ -382,6 +384,7 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     Node {
         id, parent
         position: triple(v, "position", where, math.Vec3.ZERO)?, rotation: triple(v, "rotation", where, math.Vec3.ZERO)?, scale: triple(v, "scale", where, math.Vec3.ONE)?
+        clip_time: if at(v, "clip_time").is_null() { .None } else { .Some(number(v, "clip_time", where, 0.0)?) }
         shape, fracture, paint: read_paint(at(v, "material"), where)?
         motion: [read_motion(m, where)? for m in list_of(v, "motion", where)?]
         body, hidden: bool_of(v, "hidden", where, false)?, allow
@@ -397,6 +400,7 @@ pub fn node_json(n: Node) -> std.json.Value {
     if !shape.is_null() { o = (move o).put("shape", shape) }
     let paint = paint_json(n.paint)
     if paint.len() > 0 { o = (move o).put("material", paint) }
+    if n.clip_time is .Some(t) { o = (move o).put("clip_time", exact(t)) }
     if n.motion.len() > 0 { o = (move o).put("motion", list([motion_json(m) for m in n.motion])) }
     if n.body is .Some(b) { o = (move o).put("body", obj().put("velocity", exact3(b.velocity)).put("gravity", exact(b.gravity)).put("bounce", exact(b.bounce)).done()) }
     if n.fracture is .Some(f) { o = (move o).put("fracture", obj().put("tick", count(f.tick)).put("seed", count(f.seed)).put("speed", exact(f.speed)).done()) }
