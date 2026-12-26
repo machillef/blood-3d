@@ -147,7 +147,7 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
             h.menu_style = "pause"
             h.menu_caption = if s.save_failed { "Session only  ·  Storage unavailable" } else { COURTS[g.chapter].clone() }
             h.menu_title = "Paused"
-            h.menu_text = "Guard the crystal for ten waves. Build on the sun marks."
+            h.menu_text = "Guard the crystal for ten waves. Click a foe or press G to focus fire."
             for (key, action) in [
                 ("← →", "Select a site"), ("1–4", "Build a tower")
                 ("U / E", "Upgrade path"), ("X", "Sell")
@@ -168,29 +168,34 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
             }
         }
         .Play => {
-            if g.aiming { h.banner = "Aim at the road  ·  Q targets the leader" }
+            let target = if g.marked == 0 { "leader" } else { "marked foe" }
+            if g.aiming { h.banner = "Aim at the road  ·  Q targets the $target" }
             else if g.chosen is .Some(p) { g.pad_menu(mut h, p) }
+            else if g.inspect == 'i' { h.banner = "Scout waves   ·   Pauses the battle" }
             else if g.wave == 0 && g.arrival < 0.22 && g.hover.is_none() {
                 h.banner = if (for w in g.towers { if w.kind > 0 { break false } } else { true }) { "Choose a sun mark to build" } else { "Call the first wave" }
             }
-            if !g.aiming && g.chosen.is_none() && (g.omen > 0.0 || g.wave == WAVES.len()-1 && !g.fighting) {
+            else if g.omen > 0.0 || g.wave == WAVES.len()-1 && !g.fighting {
                 h.banner = match g.chapter {
                     1 => "Storm or Meteor breaks the Admiral’s shield"
                     2 => "Frost grounds the Wyrm for Pyro"
                     _ => "The King calls hounds and deals 10 damage"
                 }
             }
-            else if !g.aiming && g.chosen.is_none() && g.hover is .Some(p) {
+            else if g.hover is .Some(p) && g.towers[p].kind > 0 {
                 let w = g.towers[p]
-                if w.kind > 0 {
-                    let cost = if w.level < 3 { power(w.kind, w.level+1).cost } else { 0 }
-                    let rank = if w.level == 3 && g.fighting && w.surge == 0 { "Surge for $SURGE_COST gold" } else if cost == 0 { "Max rank" } else if g.gold < cost { "Need ${cost-g.gold} gold" } else { "Upgrade for $cost gold" }
-                    h.hint = "${w.name()}  ${w.level}   ·   $rank"
-                }
+                let cost = if w.level < 3 { power(w.kind, w.level+1).cost } else { 0 }
+                let rank = if w.level == 3 && g.fighting && w.surge == 0 { "Surge for $SURGE_COST gold" } else if cost == 0 { "Max rank" } else if g.gold < cost { "Need ${cost-g.gold} gold" } else { "Upgrade for $cost gold" }
+                h.hint = "${w.name()}  ${w.level}   ·   $rank"
             }
-            if g.inspect == 'i' && g.chosen.is_none() && !g.aiming {
-                h.banner = "Scout waves   ·   Pauses the battle"
-                h.hint = ""
+            else if g.marked != 0 {
+                for e in g.enemies { if e.id == g.marked {
+                    let name = BREEDS[e.breed.to_u64()].name
+                    h.banner = "Focus fire   ·   $name   ·   ${e.hp.ceil().to_u64()} HP"
+                } }
+            }
+            else if g.wave == 1 && g.kills == 0 && g.enemies.len() > 0 {
+                h.hint = "Click an enemy to focus fire"
             }
             if !g.fighting {
                 let (incoming, _) = g.roster(g.wave)
@@ -202,7 +207,7 @@ fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
                 h.buttons.push(b3d.HudButton { key: 'n', label: title, price, note: "Wave ${g.wave+1}   ·   ${makeup(incoming)}" })
             }
             let timer = if g.meteor_wait > 0.0 { "${g.meteor_wait.ceil().to_i32()}s" } else { if g.aiming { "Aiming" } else { "Meteor" } }
-            h.buttons.push(b3d.HudButton { key: 'q', icon: FALL, label: timer, note: "Fire from the sky   ·   Q twice targets the leader", ready: g.meteor_wait <= 0.0 })
+            h.buttons.push(b3d.HudButton { key: 'q', icon: FALL, label: timer, note: "Fire from the sky   ·   Q twice targets the $target", ready: g.meteor_wait <= 0.0 })
             h.buttons.push(b3d.HudButton { key: 'f', label: if g.fast { "2×" } else { "1×" }, note: "Game speed" })
             h.buttons.push(b3d.HudButton { key: 'p', label: "Ⅱ", note: "Pause and controls" })
         }

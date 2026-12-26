@@ -413,7 +413,17 @@ try {
     });
     assert.ok(hit[0].fill > 0 && hit[0].fill === hit[1].fill &&
       hit[0].trail > hit[1].trail && hit[1].trail > hit[0].fill, JSON.stringify(hit));
-    const fought = await step(720 - 117 - 9);
+    // Pick the second scarab while shots are in flight. The first
+    // keeps its damage bar, the second gets the only focus marker.
+    await page.mouse.click(489, 255);
+    const focus = await step(1);
+    assert.equal(focus.marked, 3);
+    assert.equal(await page.locator(".wbar.marked:visible").count(), 1);
+    assert.match(await page.locator("#hud-banner").innerText(), /Focus fire.*scarab/);
+    await page.mouse.click(489, 255, { button: "right" });
+    assert.equal((await step(1)).marked, 0);
+    assert.equal(await page.locator(".wbar.marked:visible").count(), 0);
+    const fought = await step(720 - 117 - 9 - 2);
     await page.mouse.click(574, 441);
     await step(2);
     await page.screenshot({ path: resolve(outDir, `${mode}-tower.png`) });

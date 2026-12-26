@@ -41,7 +41,7 @@ fn play_through(careful: bool) -> Courtyard needs { std.sys.Fs, std.sys.Stdio } 
             let done = for (p, kind) in plan { if g.towers[p].kind == 0 { let _ = g.gold >= power(kind, 1).cost && g.build(mut s, p, kind); break false } 
                 if g.towers[p].level < 2 { let _ = g.gold >= power(kind, 2).cost && g.upgrade(mut s, p, false); break false } } else { true }
             if done { for (p, kind) in plan { if g.towers[p].level < 3 { let _ = g.gold >= power(kind, 3).cost && g.upgrade(mut s, p, false); break } } }
-            if g.meteor_wait <= 0.0 && g.enemies.len() > 4 && g.front() is .Some(at) { g.meteor(mut s, at) }
+            if g.meteor_wait <= 0.0 && g.enemies.len() > 4 && g.meteor_target() is .Some(at) { g.meteor(mut s, at) }
         } else if !careful && n % 30 == 0 {
             for (p, _) in plan { if g.towers[p].kind == 0 { let _ = g.gold >= 60 && g.build(mut s, p, ARCANE); break } }
         }
@@ -366,7 +366,7 @@ test "Cinder Gate divides the wave but both roads lead to the same crystal" {
         g.enemies = [a,b]
         let t = Tower { kind: ARCANE }
         assert b.gone < field.roads[1].length && t.worth(a,field) > t.worth(b,field)
-        assert g.front() == .Some(a.at)
+        assert g.meteor_target() == .Some(a.at)
         s.tick<Courtyard>(mut g, b3d.Input {})
         assert g.enemies.len() == 1 && g.enemies[0].road == 1 && g.lives == 19
         for _ in 0..22u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
@@ -637,5 +637,54 @@ test "range, landing and aim marks follow the paused effects clock" {
         press(mut s, mut g, 'p')
         for _ in 0..5u64 { s.tick<Courtyard>(mut g, b3d.Input {}) }
         assert s.marks[1].radius == 0.0
+    }
+}
+
+test "clicking a scarab singles it out until a right click" {
+    provide { std.sys.SystemFs, b3d.NoGpu } {
+        let s = b3d.Stage.open(SCENE)?
+        let script = "1 n, 60, 2 @0.448:0.613, 6 @0.448:0.613:left, 2 1, 1 n, 317 @0.5:0.5, 7 @0.387:0.358:left, 1 @0.387:0.358:right"
+        let frames = b3d.items(s.replay<Courtyard>(script, "", [389,390,396,397])?)
+        for (k, id) in [(0u64,0u64),(1,3),(2,3),(3,0)] {
+            let game = b3d.at(frames[k],"game")
+            assert b3d.whole(game,"towers",0) == 1 && b3d.whole(game,"gold",0) == 110
+            assert b3d.whole(game,"marked",999) == id
+        }
+    }
+}
+
+test "focus fire only overrides an order if the tower can hit the mark" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s,mut g,'n')
+        g.wave = 1
+        g.fighting = true
+        let (leader, _) = g.along(7.0,0.0,0)
+        let (wing, _) = g.along(4.5,0.0,0)
+        g.enemies = [
+            Enemy { id: 17, breed: SIEGE, gone: 7.0, at: leader, hp: 200.0, full: 200.0 }
+            Enemy { id: 28, breed: WING, gone: 4.5, at: wing, hp: 40.0, full: 40.0 }
+        ]
+        g.sites[0] = leader
+        g.sites[1] = leader
+        g.sites[2] = leader.add(leader.sub(wing).normalize_or_zero().scale(3.0))
+        for p in 0..3u64 { g.towers[p] = Tower { kind: if p == 1 { PYRO } else { ARCANE }, level: 1, priority: 1, wait: 2.0*DT } }
+        press(mut s,mut g,'g')
+        assert g.marked == 17
+        press(mut s,mut g,'g')
+        assert g.marked == 28 && g.shots.len() == 3
+        assert g.shots[0].target == 28 && g.shots[1].target == 17 && g.shots[2].target == 17
+        assert g.towers[0].priority == 1 && g.meteor_target() == .Some(g.enemies[1].at)
+        assert s.hud.bars.len() == 1 && s.hud.bars[0].marked
+        press(mut s,mut g,'p')
+        assert g.phase == .Pause && g.marked == 28
+        press(mut s,mut g,'p')
+        press(mut s,mut g,27)
+        assert g.phase == .Play && g.marked == 0 && g.meteor_target() == .Some(g.enemies[0].at)
+        g.marked = 28
+        g.enemies[1].hp = 0.0
+        s.tick<Courtyard>(mut g,b3d.Input {})
+        assert g.marked == 0 && g.enemies.len() == 1 && g.towers[0].priority == 1
     }
 }

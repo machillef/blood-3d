@@ -1,5 +1,5 @@
 /// Arcane Courtyard: defend the crystal through ten waves in each of three courts.
-/// Everything the player can do has a key, so a script can play it as well as a mouse can.
+/// Keyboard orders and pointer selections use the same inputs as scripted runs.
 namespace courtyard
 
 const DT: f32 = 1.0 / 60.0
@@ -126,6 +126,8 @@ pub struct Courtyard {
     offer: Vec<u64> = []
     meteor_wait: f32 = 0.0
     aiming: bool = false
+    /// Live enemy id. Zero leaves each tower on its own targeting order.
+    marked: u32 = 0
     chosen: Option<u64> = .None
     hover: Option<u64> = .None
     preview: u8 = 0
@@ -224,6 +226,7 @@ pub impl b3d.Game for Courtyard {
             .put("wave", b3d.count(g.wave))
             .put("kills", b3d.count(g.kills.to_u64()))
             .put("enemies", b3d.count(g.enemies.len()))
+            .put("marked", b3d.count(g.marked.to_u64()))
             .put("towers", b3d.count(built))
             .put("surging", b3d.count(surging))
             .put("score", b3d.count(g.score.to_u64()))
@@ -320,7 +323,7 @@ priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
         s.sound("click", 1.0, 0.0)
         return
     }
-    if g.phase == .Play && (i.hit('p') || i.hit(27) && !g.aiming && g.chosen.is_none()) {
+    if g.phase == .Play && (i.hit('p') || i.hit(27) && !g.aiming && g.chosen.is_none() && g.marked == 0) {
         g.phase = .Pause
         s.sound("click", 1.0, 0.0)
         return
@@ -342,15 +345,31 @@ priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
         if gift > 0 { g.say(math.Vec3.new(-8.6, 2.6, 0.0), "+$gift", 0xffe07a) }
         g.call_wave(mut s)
     }
+    if i.hit('g') && g.enemies.len() > 0 {
+        let next = g.enemies[0].id
+        for j in 1..g.enemies.len() { if g.enemies[j-1].id == g.marked { next = g.enemies[j].id; break } }
+        g.marked = next
+        g.chosen = .None
+        s.sound("click", 0.9, 0.0)
+    }
     if i.hit('q') && g.meteor_wait <= 0.0 {
-        // Pressed twice, it chooses the enemy that is farthest along.
-        if g.aiming && g.front() is .Some(at) { g.meteor(mut s, at) } else { g.aiming = !g.aiming; g.chosen = .None }
+        // A second press drops on the mark, or the leader if there is no mark.
+        if g.aiming && g.meteor_target() is .Some(at) { g.meteor(mut s, at) } else { g.aiming = !g.aiming; g.chosen = .None }
     } else if g.aiming && i.left_hit() { g.meteor(mut s, g.aim) }
     else if i.left_hit() {
-        if g.hover is .Some(_) { s.sound("click", 1.0, 0.0) }
+        // Keep pads selectable even when a flier passes in front of a tower.
+        if g.hover.is_none() {
+            let id = g.pick_enemy(s.scene.camera, i)
+            g.marked = if g.marked == id { 0 } else { id }
+        }
+        if g.hover.is_some() || g.marked != 0 { s.sound("click", 1.0, 0.0) }
         g.chosen = if g.hover == g.chosen { .None } else { g.hover }
     }
-    if i.hit(27) || i.hit(b3d.DOWN) || i.right_hit() { g.chosen = .None; g.aiming = false }
+    if i.hit(27) || i.hit(b3d.DOWN) || i.right_hit() {
+        if !g.aiming && g.chosen.is_none() { g.marked = 0 }
+        g.chosen = .None
+        g.aiming = false
+    }
     let turn: u64 = if i.hit(b3d.RIGHT) { 1 } else if i.hit(b3d.LEFT) { g.sites.len() - 1 } else { 0 }
     if turn > 0 { g.chosen = .Some(if g.chosen is .Some(p) { (p + turn) % g.sites.len() } else { 0 }) }
     g.inspect = i.hover_key
@@ -377,6 +396,23 @@ priv fn Courtyard.controls(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
         }
         if i.hit('x') { g.sell(mut s, p) }
     }
+}
+
+/// Use the visible body, including flight, lateral separation and the
+/// leap out of a cradle. A nearby large boss should not steal a direct hit.
+priv fn Courtyard.pick_enemy(g: Courtyard, camera: b3d.Camera, i: b3d.Input) -> u32 {
+    let (origin, dir) = i.ray(camera)
+    let (id, nearest): (u32, f32) = (0, 1000.0)
+    for e in g.enemies {
+        let to = e.centre().sub(origin)
+        let along = to.dot(dir)
+        if along <= 0.0 { continue }
+        let gap = to.sub(dir.scale(along)).length()
+        let (w, d) = HULL[e.breed.to_u64()]
+        let radius = (w + d)*0.5 + 0.14
+        if gap < radius && gap < nearest { id = e.id; nearest = gap }
+    }
+    id
 }
 
 /// The circle under the pointer, or the one whose tower is there.
@@ -445,9 +481,10 @@ priv fn Courtyard.poor(mut g: Courtyard, mut s: b3d.Stage, p: u64) {
 /// Compare routes by distance left. Larger progress means closer to the crystal.
 fn Field.progress(f: Field, e: Enemy) -> f32 { e.gone + (f.length - f.roads[e.road].length) }
 
-fn Courtyard.front(g: Courtyard) -> Option<math.Vec3> {
+fn Courtyard.meteor_target(g: Courtyard) -> Option<math.Vec3> {
     let (at, far): (Option<math.Vec3>, f32) = (.None, -1.0)
     for e in g.enemies {
+        if e.id == g.marked { return .Some(e.at) }
         let ahead = g.fields[g.chapter].progress(e)
         if ahead > far { at = .Some(e.at); far = ahead }
     }

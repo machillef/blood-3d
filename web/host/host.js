@@ -543,8 +543,9 @@ const calls = {
     for (let i = 0; i < barEls.length; i++) {
       const el = barEls[i];
       if (i >= count) { el.style.display = "none"; continue; }
-      const o = i * 7;
+      const o = i * 8;
       el.style.setProperty("--previous", arr[o+6]);
+      el.classList.toggle("marked", arr[o+7] !== 0);
       el.style.display = "block";
       el.style.transform = `translate3d(${arr[o]*100}vw,${arr[o+1]*100}vh,0) translate(-50%,-50%)`;
       const fill = el.firstChild;
