@@ -287,15 +287,18 @@ priv fn view_of(scene: Scene, posed: Posed, lib: Library, node: str) -> Vec<math
 priv fn aim(mut s: Session, mut scene: Scene, dir: str, c: std.json.Value) needs { std.sys.Fs } fails { Fault } {
     let lens = obj()
     for key in ["fov", "ortho"] { if !at(c, key).is_null() { lens = (move lens).put(key, at(c, key)) } }
-    let old = merged(camera_json(scene.camera), (move lens).done())
+    let end = if scene.intro is .Some(p) { p.to } else { scene.camera }
+    let intro = if c.get_view("intro").is_some() { at(c, "intro") } else if scene.intro is .Some(p) { intro_json(p) } else { std.json.Value.Null }
+    let old = merged(camera_json(end), (move lens).done())
     let fit = word(c, "fit")
     let turns = !at(c, "azimuth").is_null() || !at(c, "elevation").is_null() || !at(c, "distance").is_null()
     if fit != "" {
         let cast = s.lib.cast(scene, dir)
-        scene.camera = fitted(view_of(scene, pose(scene, s.lib, cast), s.lib, if fit == "scene" { "" } else { fit })?, given(c, "azimuth", 30.0), given(c, "elevation", 20.0), read_camera(old)?, WIDE)
+        let next = fitted(view_of(scene, pose(scene, s.lib, cast), s.lib, if fit == "scene" { "" } else { fit })?, given(c, "azimuth", 30.0), given(c, "elevation", 20.0), read_camera(old)?, WIDE)
+        scene.set_camera(next, intro)?
         return
     }
-    let next = read_camera(merged(old, without(c, ["do", "fit", "azimuth", "elevation", "distance", "fov", "ortho"])))?
+    let next = read_camera(merged(old, without(c, ["do", "fit", "azimuth", "elevation", "distance", "fov", "ortho", "intro"])))?
     if turns {
         let from = next.eye.sub(next.target)
         let far = given(c, "distance", from.length()).max(0.001)
@@ -303,7 +306,7 @@ priv fn aim(mut s: Session, mut scene: Scene, dir: str, c: std.json.Value) needs
         let elevation = given(c, "elevation", std.f32.atan2(from.y, (from.x * from.x + from.z * from.z).sqrt()) * 180.0 / PI).max(-89.0).min(89.0)
         next.eye = next.target.add(sun_dir(Sun { azimuth, elevation }).scale(far))
     }
-    scene.camera = next
+    scene.set_camera(next, intro)?
 }
 
 priv fn sized(args: std.json.Value, key: str, or: u64, low: u64, high: u64) -> u32 fails { Fault } {
@@ -333,7 +336,7 @@ priv fn picture(mut s: Session, move scene: Scene, cast: Cast, name: str, args: 
             fail Fault { code: "bad_argument", says: "tick $to cannot be shown, since falling bodies are only known from the saved tick ${scene.tick} on", hint: "Ask for a tick from ${scene.tick} to ${scene.tick + 100000}, or step and save the scene first." }
         }
         // Everything else depends on nothing but the tick.
-        if falls { advance(mut scene, s.lib, cast, to - scene.tick) } else { scene.tick = to }
+        if falls { advance(mut scene, s.lib, cast, to - scene.tick) } else { scene.tick = to; if scene.intro is .Some(p) { scene.camera = p.sample(to) } }
     }
     let views = if sheet { sized(args, "views", 4, 1, 16)? } else { 1 }
     let columns = std.num.min(views, if sheet { sized(args, "columns", if views <= 4 { 2 } else { 4 }, 1, 16)? } else { 1 })
@@ -511,7 +514,8 @@ priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std
     for f in 0..frames.to_u64() {
         let snap = base_scene.clone()
         snap.tick = (times[f].to_f64() * TICKS).round().to_u64()
-        card = draw(snap, s.lib, posed_frames[f], all_boxes[f], mut s.sent, Shot { w, h, passes, camera: cam }, mut one)?
+        let camera = if scene.intro is .Some(p) && node == "" && at(args, "azimuth").is_null() && at(args, "elevation").is_null() { p.sample(snap.tick) } else { cam }
+        card = draw(snap, s.lib, posed_frames[f], all_boxes[f], mut s.sent, Shot { w, h, passes, camera }, mut one)?
         hashes.push(text(posed_frames[f].hash))
         let (left, top) = ((f.to_u32() % columns * (w + gap)).to_u64(), (f.to_u32() / columns * (h + gap)).to_u64())
         for y in 0..h.to_u64() {

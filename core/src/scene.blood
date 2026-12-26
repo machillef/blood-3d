@@ -69,6 +69,7 @@ pub struct Scene {
     pub name: str
     pub tick: u64 = 0
     pub camera: Camera = Camera {}
+    pub intro: Option<CameraPath> = .None
     pub sun: Sun = Sun {}
     pub air: Air = Air {}
     pub floor: Floor = Floor {}
@@ -430,12 +431,13 @@ pub fn read_floor(v: std.json.Value) -> Floor fails { Fault } {
 pub fn floor_json(f: Floor) -> std.json.Value { obj().put("show", flag(f.show)).put("height", exact(f.height)).put("color", hex(f.color)).put("roughness", exact(f.roughness)).done() }
 
 pub fn read_scene(v: std.json.Value) -> Scene fails { Fault } {
-    known(v, "scene", "blood3d name tick camera sun environment floor lights nodes")?
+    known(v, "scene", "blood3d name tick camera intro sun environment floor lights nodes")?
     if at(v, "blood3d").as_u64() != .Some(1) { fail wrong("scene", "expected \"blood3d\": 1 at the top. This does not look like a scene file") }
     let s = Scene {
-        name: text_of(v, "name", "scene")?, tick: whole_of(v, "tick", "scene", 0)?, camera: read_camera(at(v, "camera"))?, sun: read_sun(at(v, "sun"))?, air: read_air(at(v, "environment"))?, floor: read_floor(at(v, "floor"))?
+        name: text_of(v, "name", "scene")?, tick: whole_of(v, "tick", "scene", 0)?, sun: read_sun(at(v, "sun"))?, air: read_air(at(v, "environment"))?, floor: read_floor(at(v, "floor"))?
         lamps: [read_lamp(x)? for x in list_of(v, "lights", "scene")?], nodes: [read_node(x)? for x in list_of(v, "nodes", "scene")?]
     }
+    s.set_camera(read_camera(at(v, "camera"))?, at(v, "intro"))?
     sound(s)?
     s
 }
@@ -461,6 +463,9 @@ pub fn sound(s: Scene) fails { Fault } {
     }
 }
 pub fn scene_json(s: Scene) -> std.json.Value {
-    obj().put("blood3d", count(1)).put("name", text(s.name)).put("tick", count(s.tick)).put("camera", camera_json(s.camera)).put("sun", sun_json(s.sun))
+    let o = obj().put("blood3d", count(1)).put("name", text(s.name)).put("tick", count(s.tick))
+    if s.intro is .Some(p) { o = (move o).put("camera", camera_json(p.to)).put("intro", intro_json(p)) }
+    else { o = (move o).put("camera", camera_json(s.camera)) }
+    (move o).put("sun", sun_json(s.sun))
         .put("environment", air_json(s.air)).put("floor", floor_json(s.floor)).put("lights", list([lamp_json(l) for l in s.lamps])).put("nodes", list([node_json(n) for n in s.nodes])).done()
 }

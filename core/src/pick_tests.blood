@@ -47,3 +47,43 @@ test "a fitted orthographic camera stays orthographic and holds every point" {
         assert uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0
     }
 }
+
+test "cinematic paths seek, skip and shake without drifting the lens" {
+    let a = Camera { eye: math.Vec3.new(-3.0, 2.0, 4.0), target: math.Vec3.ZERO, fov: 55.0, ortho: 2.0 }
+    let b = Camera { eye: math.Vec3.new(3.0, 2.0, 4.0), target: math.Vec3.Y, fov: 35.0, ortho: 6.0 }
+    let high = math.Vec3.new(0.0, 5.0, 4.0)
+    let track = CameraPath.new(a, [high], b, 120, .Smooth)
+    let mid = track.sample(60)
+    assert track.sample(120).eye == b.eye && track.sample(0).eye == a.eye
+    assert mid.eye.distance(high) < 0.0001 && mid.target.y == 0.5 && mid.fov == 45.0 && mid.ortho == 4.0
+    assert track.sample(500).eye == b.eye && a.transition(Camera {}, 0.5, .Linear).ortho == 2.0
+    let kick = a.shaken(7, 3, 12, 0.3)
+    assert kick.eye == a.shaken(7, 3, 12, 0.3).eye && kick.eye != a.shaken(8, 3, 12, 0.3).eye
+    assert kick.eye.sub(kick.target).distance(a.eye.sub(a.target)) < 0.0001 && a.shaken(7, 12, 12, 0.3).eye == a.eye
+    assert CameraPath.new(a, [], b, 0, .Linear).sample(0).eye == b.eye
+    let mixed = read_scene(js(r#"{"blood3d":1,"camera":{"ortho":3},"intro":{"from":{"ortho":0},"ticks":30}}"#))?
+    assert read_scene(scene_json(mixed))?.camera.ortho == 0.0
+}
+
+test "a saved camera intro keeps its destination across edits and split steps" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        let s = Session.new()
+        let _ = run(mut s, "open", js(r#"{"scene":"a.json","new":true}"#))?
+        let _ = send(mut s, "camera", r#"{"scene":"a.json","eye":[3,2,4],"intro":{"from":{"eye":[-3,2,4]},"via":[[0,5,4]],"ticks":120}}"#)
+        let start = load("a.json")?
+        assert start.camera.eye.x == -3.0
+        let _ = run(mut s, "step", js(r#"{"scene":"a.json","ticks":60}"#))?
+        let _ = run(mut s, "camera", js(r#"{"scene":"a.json","fov":45}"#))?
+        let skipped = load("a.json")?
+        assert skipped.camera.eye.y > 4.99 && skipped.camera.fov == 40.0
+        skipped.skip_intro()
+        assert skipped.camera.eye.x == 3.0 && skipped.tick == 60 && skipped.intro.is_none()
+        let _ = run(mut s, "step", js(r#"{"scene":"a.json","ticks":60}"#))?
+        assert load("a.json")?.camera.eye == skipped.camera.eye
+        let _ = run(mut s, "camera", js(r#"{"scene":"a.json","intro":{}}"#))?
+        assert load("a.json")?.intro.is_none()
+        for intro in [r#"{"from":{},"ticks":-1}"#, r#"{"from":{},"ticks":10,"ease":"oops"}"#, r#"{"via":[1],"ticks":10,"from":{}}"#] {
+            assert code(mut s, "camera", "{\"scene\":\"a.json\",\"intro\":$intro}") == "bad_scene"
+        }
+    }
+}
