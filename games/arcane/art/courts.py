@@ -13,7 +13,7 @@ from pathlib import Path
 import numpy as np
 
 from craft import Batch, radial, tint
-from lightmap import emission, masonry, radiance
+from lightmap import emission, occlusion, masonry, radiance
 from materials import (
     clear_scene,
     export_glb,
@@ -99,21 +99,6 @@ def grain(name, seed, n=256, moss=False):
     mat = pbr_surface(name, albedo, height, 0.56 + 0.32 * grit, depth=0.86)
     mat.use_backface_culling = True
     return mat
-
-
-def atlas(material, ao):
-    """A grey, independent UV1 map. The repeating roughness and normals stay on UV0."""
-    nodes = material.node_tree.nodes
-    links = material.node_tree.links
-    output = next(n for n in nodes if n.type == "GROUP")
-    tex = nodes.new("ShaderNodeTexImage")
-    tex.image = make_image("Horizon", np.repeat(ao[..., None], 3, axis=2), True)
-    uv = nodes.new("ShaderNodeUVMap")
-    uv.uv_map = "Atlas"
-    links.new(uv.outputs[0], tex.inputs["Vector"])
-    split = nodes.new("ShaderNodeSeparateColor")
-    links.new(tex.outputs["Color"], split.inputs[0])
-    links.new(split.outputs["Red"], output.inputs["Occlusion"])
 
 
 class Site:
@@ -306,7 +291,7 @@ def terrain(site, surface=True):
     colour = np.where(colour < 0.04045, colour / 12.92, ((colour + 0.055) / 1.055) ** 2.4)
     ground = grain("Lichen", 552, 512, True)
     shade = site.ambient()
-    atlas(ground, shade)
+    occlusion(ground, shade)
     # Use the underlying terrain tint and elevation at each lightmap texel.
     n = len(shade)
     j, i = np.mgrid[:n, :n].astype(np.float32)

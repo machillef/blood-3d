@@ -7,12 +7,14 @@ sun are evaluated at runtime. All input positions and colours are linear.
 
 import math
 
+from mathutils import Vector
+from mathutils.bvhtree import BVHTree
 import numpy as np
 
 from materials import make_image
 
 
-def radiance(points, normals, albedo, lights):
+def irradiance(points, normals, lights):
     """Approximate a broad source with a soft core and a little wrap for spill."""
     energy = np.zeros_like(points)
     for position, power, radius in lights:
@@ -22,8 +24,27 @@ def radiance(points, normals, albedo, lights):
         cutoff = np.maximum(0, 1 - (distance2 / (radius * radius)) ** 2)
         weight = cutoff**2 * np.maximum(0, 0.21 + 0.79 * facing) / (math.pi * (distance2 + 0.25))
         energy += weight[..., None] * np.array(power, np.float32)
-    light = np.clip(energy * albedo, 0, 1)
+    return energy
+
+
+def radiance(points, normals, albedo, lights, bounce=0.0):
+    light = np.clip((irradiance(points, normals, lights) + bounce) * albedo, 0, 1)
     return np.where(light < 0.0031308, 12.92 * light, 1.055 * light ** (1 / 2.4) - 0.055)
+
+
+def occlusion(material, ao):
+    """A grey, independent UV1 map. The repeating roughness and normals stay on UV0."""
+    nodes = material.node_tree.nodes
+    links = material.node_tree.links
+    output = next(n for n in nodes if n.type == "GROUP")
+    tex = nodes.new("ShaderNodeTexImage")
+    tex.image = make_image("Horizon", np.repeat(ao[..., None], 3, axis=2), True)
+    uv = nodes.new("ShaderNodeUVMap")
+    uv.uv_map = "Atlas"
+    links.new(uv.outputs[0], tex.inputs["Vector"])
+    split = nodes.new("ShaderNodeSeparateColor")
+    links.new(tex.outputs["Color"], split.inputs[0])
+    links.new(split.outputs["Red"], output.inputs["Occlusion"])
 
 
 def emission(material, pixels):
@@ -38,6 +59,46 @@ def emission(material, pixels):
     shader.inputs["Emission Strength"].default_value = 1
 
 
+def exchange(batch, lights, corners, normals):
+    """Gather one diffuse bounce and sky visibility on permanent stone.
+
+    Each corner looks out over a cosine-weighted hemisphere. The struck face
+    returns its diffuse response to fixed lamps and a broad sky. No mutable
+    light or actor participates. The direct sun stays entirely dynamic.
+    """
+    surface = BVHTree.FromPolygons(batch.points, batch.faces)
+    centres = np.array(corners.mean(axis=1), np.float32)
+    # Use each source patch's mean reflectance. Emission at the receiver is
+    # multiplied by its own albedo later, just like diffuse direct light.
+    colours = np.asarray(batch.colours, np.float32)
+    albedo = np.asarray([colours[list(f)].mean(axis=0) for f in batch.faces]) * 0.76
+    skylight = (0.37 + 0.26 * normals[:, 2:3]) * np.array([0.76, 0.90, 1.0], np.float32)
+    sources = albedo * (skylight + irradiance(centres, normals, lights))
+    count = 32
+    rays = []
+    for i in range(count):
+        angle = 2.3999632 * i
+        z = (i + 0.5) / count
+        rays.append(Vector((math.cos(angle) * z**0.5, math.sin(angle) * z**0.5, (1 - z) ** 0.5)))
+    hits = np.zeros((len(centres), 4, count), np.int32)
+    weights = np.zeros(hits.shape, np.float32)
+    for i, direction in enumerate(normals):
+        n = Vector(direction)
+        frame = n.to_track_quat("Z", "X")
+        probes = [frame @ v for v in rays]
+        for k, corner in enumerate(corners[i]):
+            origin = Vector(0.93 * corner + 0.07 * centres[i]) + n * 0.005
+            for r, ray in enumerate(probes):
+                _, other, face, dist = surface.ray_cast(origin, ray, 4.0)
+                if face is None or other.dot(ray) > 0:
+                    continue
+                hits[i, k, r] = face
+                weights[i, k, r] = (1 - dist / 4) ** 2
+    bounce = (sources[hits] * weights[..., None]).mean(axis=2)
+    visibility = np.maximum(0.16, 1.0 - weights.mean(axis=2))
+    return visibility, bounce
+
+
 def masonry(batch, lights):
     """A small padded tile per planar face, aligned with JPEG's 8x8 blocks.
 
@@ -47,8 +108,9 @@ def masonry(batch, lights):
     obj = batch.object()
     mesh = obj.data
     count = len(mesh.polygons)
-    tiles = 2 ** math.ceil(math.log2(math.sqrt(count)))
-    size = tiles * 8
+    columns = math.ceil(math.sqrt(count))
+    rows = math.ceil(count / columns)
+    size = np.array([columns, rows]) * 8
     uv = np.empty((len(mesh.loops), 2), np.float32)
     positions = np.asarray(batch.points, np.float32)
     colours = np.asarray(batch.colours, np.float32)
@@ -61,7 +123,7 @@ def masonry(batch, lights):
         # Circular drum caps sample the centre of their tile.
         obj_uv = grid if len(face) == 4 else 0.5
         corners[i] = [face[k * len(face) // 4] for k in range(4)]
-        uv[start : start + len(face)] = (np.array([i % tiles, i // tiles]) * 8 + 1.5 + 5 * obj_uv) / size
+        uv[start : start + len(face)] = (np.array([i % columns, i // columns]) * 8 + 1.5 + 5 * obj_uv) / size
         start += len(face)
     mesh.uv_layers.new(name="Atlas").data.foreach_set("uv", uv.ravel())
     mesh.uv_layers[0].active_render = True
@@ -71,6 +133,18 @@ def masonry(batch, lights):
     weights = np.stack([(1 - u) * (1 - v), u * (1 - v), u * v, (1 - u) * v], axis=-1).reshape(64, 4)
     points = weights @ positions[corners]
     albedo = (weights @ colours[corners]) * 0.76
-    pixels = np.zeros((tiles * tiles, 64, 3), np.float32)
-    pixels[:count] = radiance(points, normals[:, None, :], albedo, lights)
-    emission(batch.mat, pixels.reshape(tiles, tiles, 8, 8, 3).transpose(0, 2, 1, 3, 4).reshape(size, size, 3))
+
+    def pack(data):
+        channels = data.shape[-1]
+        pixels = np.zeros((rows * columns, 64, channels), np.float32)
+        pixels[:count] = data
+        return (
+            pixels.reshape(rows, columns, 8, 8, channels)
+            .transpose(0, 2, 1, 3, 4)
+            .reshape(size[1], size[0], channels)
+        )
+
+    visibility, bounce = exchange(batch, lights, positions[corners], normals)
+    light = radiance(points, normals[:, None, :], albedo, lights, weights @ bounce)
+    emission(batch.mat, pack(light))
+    occlusion(batch.mat, pack(weights @ visibility[..., None])[..., 0])
