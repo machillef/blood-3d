@@ -498,6 +498,7 @@ function allocBytes(u8) {
 }
 
 function b64ToBytes(b64) {
+  if (Uint8Array.fromBase64) return Uint8Array.fromBase64(b64);
   const bin = atob(b64);
   const out = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
@@ -507,8 +508,21 @@ function b64ToBytes(b64) {
 async function loadBundle() {
   if (window.__B3D_BUNDLE) {
     const b = window.__B3D_BUNDLE;
-    const files = Object.entries(b.files).map(([path, data]) => [path, b64ToBytes(data)]);
-    return { wasmBytes: b64ToBytes(b.wasm), scene: b.scene, files, sounds: b.sounds && { manifest: b.sounds.manifest, files: Object.fromEntries(Object.entries(b.sounds.files).map(([f, d]) => [f, b64ToBytes(d)])) }, icons: b.icons && `data:image/png;base64,${b.icons}` };
+    delete window.__B3D_BUNDLE;
+    document.querySelector("#b3d-bundle")?.remove();
+    if (b.deflate && !globalThis.DecompressionStream) {
+      throw new Error("This game needs a browser with DecompressionStream support.");
+    }
+    async function unpack(data) {
+      const bytes = b64ToBytes(data);
+      if (!b.deflate) return bytes;
+      const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("deflate"));
+      return new Uint8Array(await new Response(stream).arrayBuffer());
+    }
+    const entries = files => Promise.all(Object.entries(files).map(async ([name, data]) => [name, await unpack(data)]));
+    const [wasmBytes, files, audio] = await Promise.all([unpack(b.wasm), entries(b.files), entries(b.sounds?.files ?? {})]);
+    const sounds = b.sounds && { manifest: b.sounds.manifest, files: Object.fromEntries(audio) };
+    return { wasmBytes, scene: b.scene, files, sounds, icons: b.icons && `data:image/png;base64,${b.icons}` };
   }
   const manifest = await (await fetch("./manifest.json")).json();
   const [wasmBuf, ...assetBufs] = await Promise.all([

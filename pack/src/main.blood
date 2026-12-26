@@ -10,12 +10,19 @@ priv fn base64_bytes(bytes: [u8]) -> str fails { b3d.Fault } {
     try { std.text.from_utf8(out)? } catch { _ => fail b3d.Fault { code: "encode", says: "base64 output is not utf8" } }
 }
 
+/// Compress only the embedded payloads. The directory stays directly inspectable.
+priv fn embed(bytes: [u8], compress: bool) -> str fails { b3d.Fault } {
+    if !compress { return base64_bytes(bytes)? }
+    let data = std.compress.deflate.deflate_zlib_level(bytes, 3)
+    base64_bytes(data)?
+}
+
 priv fn basename(path: str) -> str {
     let parts = path.split("/")
     parts[parts.len() - 1].clone()
 }
 
-priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override: str, dir_only: bool) needs { std.sys.Fs } fails { b3d.Fault } {
+priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override: str, dir_only: bool, compress: bool) needs { std.sys.Fs } fails { b3d.Fault } {
     let scene = b3d.load(scene_path)?
     let scene_dir = b3d.folder(scene_path)
     let title = if title_override != "" { title_override } else if scene.name != "" { scene.name.clone() } else { "blood-3d game" }
@@ -113,22 +120,23 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
     if dir_only { return }
 
     // 2. Write single self-contained offline HTML (<out_dir>.html)
-    let files_obj = b3d.obj().put("scene.json", b3d.text(base64_bytes(scene_bytes)?))
+    let files_obj = b3d.obj().put("scene.json", b3d.text(embed(scene_bytes, compress)?))
     for k in 0..copied_mount.len() {
-        files_obj = (move files_obj).put(copied_mount[k], b3d.text(base64_bytes(copied_bytes[k])?))
+        files_obj = (move files_obj).put(copied_mount[k], b3d.text(embed(copied_bytes[k], compress)?))
     }
     let sound_files = b3d.obj()
-    for (name, bytes) in sounds { sound_files = (move sound_files).put(name, b3d.text(base64_bytes(bytes)?)) }
+    for (name, bytes) in sounds { sound_files = (move sound_files).put(name, b3d.text(embed(bytes, compress)?)) }
     let bundle_json = b3d.obj()
+        .put("deflate", b3d.flag(compress))
         .put("scene", b3d.text("scene.json"))
-        .put("wasm", b3d.text(base64_bytes(wasm_bytes)?))
+        .put("wasm", b3d.text(embed(wasm_bytes, compress)?))
         .put("files", (move files_obj).done())
         .put("icons", b3d.text(base64_bytes(icons)?))
         .put("sounds", if list_text != "" { b3d.obj().put("manifest", sound_list).put("files", (move sound_files).done()).done() } else { .Null })
         .done().encode().replace("<", "\\u003c")
     let single_html = index_tpl
         .replace("__TITLE__", shown)
-        .replace("<!-- BUNDLE -->", "<script>window.__B3D_BUNDLE=$bundle_json;</script>")
+        .replace("<!-- BUNDLE -->", "<script id=\"b3d-bundle\">window.__B3D_BUNDLE=$bundle_json;</script>")
         .replace("<!-- HOST -->", "<script type=\"module\">\n$host_js\n</script>")
     b3d.write_file("$out_dir.html", std.bytes.of_str(single_html))?
 }
@@ -143,7 +151,8 @@ pub fn main() -> u8 {
         let title = if args.len() == 4 { args[3].clone() } else { "" }
         try {
             let dir_only = (std.sys.Env.var("B3D_DIR_ONLY") ?? "") == "1"
-            pack_game(args[0], args[1], args[2], title, dir_only)?
+            let compress = (std.sys.Env.var("B3D_RAW") ?? "") != "1"
+            pack_game(args[0], args[1], args[2], title, dir_only, compress)?
             b3d.say(if dir_only { "packed ${args[2]}/ only\n" } else { "packed ${args[2]}/ and ${args[2]}.html\n" }, 0)
         } catch {
             b3d.Fault { code, says, hint } => b3d.sorry(code, says, hint)
