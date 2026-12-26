@@ -20,7 +20,8 @@ fn Kit.pack(k: Kit, rest: str) -> Vec<u8> {
 }
 
 /// A strip of two joints that bends half a turn over one second, with an embedded picture.
-pub fn bending_strip() -> Vec<u8> {
+pub fn bending_strip() -> Vec<u8> { dyed_strip(255) }
+fn dyed_strip(red: u8) -> Vec<u8> {
     let k = Kit.new()
     k.floats([-0.5, 0.0, 0.0, 0.5, 0.0, 0.0, -0.5, 1.0, 0.0, 0.5, 1.0, 0.0, -0.5, 2.0, 0.0, 0.5, 2.0, 0.0], "VEC3", 3)
     k.bytes([0, 0, 255, 0, 0, 128, 255, 128, 0, 255, 255, 255], "VEC2", 2, ",\"normalized\":true")
@@ -30,7 +31,7 @@ pub fn bending_strip() -> Vec<u8> {
     k.floats([1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 1.0], "MAT4", 16)
     k.floats([0.0, 1.0], "SCALAR", 1)
     k.floats([0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0], "VEC4", 4)
-    let png = (try image.png_encode(image.Image { w: 2, h: 2, pixels: [255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255] })).ok() ?? []
+    let png = (try image.png_encode(image.Image { w: 2, h: 2, pixels: [red, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255] })).ok() ?? []
     k.bytes(png, "SCALAR", 1, "")
     k.pack("\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"name\":\"rig\",\"children\":[1,3]},{\"name\":\"low\",\"children\":[2]},{\"name\":\"high\",\"translation\":[0,1,0]},{\"name\":\"strip\",\"mesh\":0,\"skin\":0}],
         \"skins\":[{\"joints\":[1,2],\"inverseBindMatrices\":5}],\"images\":[{\"bufferView\":8,\"mimeType\":\"image/png\"}],\"textures\":[{\"source\":0}],
@@ -310,6 +311,29 @@ test "GPU residency shares exact pixels only when the mip rules match" {
         assert p.draws[3] != p.draws[21] && p.draws[21] != p.draws[30]
         assert p.draws[4] == p.draws[31] && p.draws[4] != p.draws[40]
         assert p.draws[3] != p.draws[39]
+    }
+}
+
+test "one atlas can serve two alpha tests, a blend and an emissive surface" {
+    let m = read_glb(square_glb(false, "", "\"doubleSided\":true"))?
+    let part = m.meshes[0].parts[0].clone()
+    m.meshes[0].parts.clear()
+    m.materials.clear()
+    for cut in [0.5f32, 0.72, 0.0, 0.5] {
+        m.meshes[0].parts.push(Part { material: m.materials.len(), ..part.clone() })
+        m.materials.push(Material { image: .Some(0), glow_map: .Some(0), cutoff: cut, blend: cut == 0.0 })
+    }
+    m.images = [image.Image { w: 2, h: 2, pixels: Vec.filled(16, 155u8) }]
+    let lib = Library.new()
+    lib.models.push(m)
+    let s = scene_of(r#"{"id":"atlas","shape":{"kind":"model","file":"atlas.glb"}}"#)?
+    let stage = pose(s, lib, Cast { models: [Option.Some(0u64)], troubles: [] })
+    provide { NoGpu } {
+        let sent = Sent.new()
+        let p = pack_live(s, lib, stage, mut sent, Shot { w: 64, h: 64, camera: s.camera, passes: 1 })?
+        let a = p.draws
+        assert a[3] != a[12] && a[3] != a[21] && a[12] != a[21]
+        assert a[3] == a[30] && a[6] == a[21] && a[15] == a[21]
     }
 }
 

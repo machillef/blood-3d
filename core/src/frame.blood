@@ -36,7 +36,9 @@ pub const SHADOW_SIZE: f32 = 2048.0
 
 /// What was sent to the card last, so that an unchanged model is not sent again.
 pub struct Sent {
-    key: str, first: Vec<(u32, u32)>, slots: Vec<(u32, u32)>, starts: Vec<u64>, images: Vec<u64>
+    key: str, first: Vec<(u32, u32)>, starts: Vec<u64>, images: Vec<u64>
+    /// Each material has five slots. A single atlas may need several alpha coverage rules.
+    materials: Vec<u64>, slots: Vec<[u32; 5]>
     /// The smallest roughness in each image that is used as a roughness map.
     least: Vec<f32>
     /// For reflections: the key they were made for, the tree of each part and the swatch of each image.
@@ -45,7 +47,7 @@ pub struct Sent {
     lit: Vec<u64>
     seen: Seen
 }
-pub fn Sent.new() -> Sent { Sent { key: "", first: [], slots: [], starts: [], images: [], least: [], woven: "", roots: [], layers: [], lit: [], seen: Seen {} } }
+pub fn Sent.new() -> Sent { Sent { key: "", first: [], materials: [], slots: [], starts: [], images: [], least: [], woven: "", roots: [], layers: [], lit: [], seen: Seen {} } }
 
 /// Models exported separately often embed the same atlas. Sample a few
 /// bytes to find a candidate, then check every byte before sharing its slot.
@@ -57,7 +59,7 @@ priv fn Uploads.texture(mut u: Uploads, lib: Library, model: u64, k: u64, kind: 
     for i in 0..16u64 { d.word(img.pixels[(img.pixels.len() - 1) * i / 15].to_u64()) }
     let key = "${img.w} ${img.h} $kind $cut ${d.h}"
     if u.shared.lookup(key) is .Some(hit) {
-        if lib.models[hit.0].images[hit.1].pixels == img.pixels { return hit.2 }
+        if (model == hit.0 && k == hit.1) || lib.models[hit.0].images[hit.1].pixels == img.pixels { return hit.2 }
     }
     let (levels, pixels) = shrunk(img, kind != 1, cut, table)
     let slot = u.next
@@ -79,34 +81,37 @@ priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs 
     u.woven = ""
     u.lit = [0u64 for _ in u.lit]
     Gpu.forget()?
-    u.least.clear(); u.first.clear(); u.slots.clear(); u.starts.clear(); u.images.clear()
+    u.least.clear(); u.first.clear(); u.slots.clear(); u.materials.clear(); u.starts.clear(); u.images.clear()
     let verts: Vec<u32> = []
     let index: Vec<u32> = []
     let uploads = Uploads { shared: Map.new<str, (u64, u64, u32)>() }
     let table = srgb_table()
     for i in 0..used.len() {
         u.starts.push(u.first.len())
-        u.images.push(u.slots.len())
+        u.images.push(u.least.len())
+        u.materials.push(u.slots.len())
         if !used[i] { continue }
         for m in lib.models[i].meshes { for p in m.parts {
             u.first.push((index.len().to_u32(), (verts.len() / STRIDE).to_u32()))
             std.Vec.append_copy(mut verts, p.verts)
             std.Vec.append_copy(mut index, p.index)
         } }
-        for k in 0..lib.models[i].images.len() {
-            // An image can hold colours for one material and numbers for another. Each use gets its own slot.
-            let (colors, data, cut) = (false, false, 0u32)
-            for m in lib.models[i].materials {
-                if m.image == .Some(k) && m.cutoff > 0.0 && m.color.w > 0.0 {
-                    cut = (255.0 * m.cutoff / m.color.w).ceil().min(255.0).to_u32()
+        for m in lib.models[i].materials {
+            let slots: [u32; 5] = [0; 5]
+            let maps = [m.image, m.normal_map, m.rough_map, m.glow_map, m.shade_map]
+            for role in 0..5 {
+                if maps[role] is .Some(k) {
+                    let cut = if role == 0 && m.cutoff > 0.0 && m.color.w > 0.0 {
+                        (255.0 * m.cutoff / m.color.w).ceil().min(255.0).to_u32()
+                    } else { 0 }
+                    let kind: u32 = if cut > 0 { 2 } else if role == 0 || role == 3 { 0 } else { 1 }
+                    slots[role] = uploads.texture(lib, i, k, kind, cut, table)?
                 }
-                if m.image == .Some(k) || m.glow_map == .Some(k) { colors = true }
-                if m.normal_map == .Some(k) || m.rough_map == .Some(k) || m.shade_map == .Some(k) { data = true }
             }
+            u.slots.push(slots)
+        }
+        for k in 0..lib.models[i].images.len() {
             let img = lib.models[i].images[k]
-            let col = if colors { uploads.texture(lib, i, k, if cut > 0 { 2 } else { 0 }, cut, table)? } else { 0 }
-            let values = if data { uploads.texture(lib, i, k, 1, 0, table)? } else { 0 }
-            u.slots.push((col, values))
             let least: u8 = 255
             if (for m in lib.models[i].materials { if m.rough_map == .Some(k) { break true } } else { false }) { for x in 0..img.pixels.len() / 4 { least = std.num.min(least, img.pixels[x * 4 + 1]) } }
             u.least.push(least.to_f32() / 255.0)
@@ -380,10 +385,7 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, sent: Sent, reflection: Re
         draws.push(index)
         draws.push(p.index.len().to_u32())
         draws.push(vertex)
-        draws.push(if k.image is .Some(i) { sent.slots[first + i].0 } else { 0 })
-        for map in [k.normal_map, k.rough_map] { draws.push(if map is .Some(i) { sent.slots[first + i].1 } else { 0 }) }
-        draws.push(if k.glow_map is .Some(i) { sent.slots[first + i].0 } else { 0 })
-        draws.push(if k.shade_map is .Some(i) { sent.slots[first + i].1 } else { 0 })
+        for slot in sent.slots[sent.materials[d.model] + p.material] { draws.push(slot) }
         draws.push(if plane || rays && smooth[n] { 1 } else { 0 })
     }
     let joints = Vec.with_capacity<f32>(posed.joints.len() * 12)
