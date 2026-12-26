@@ -594,3 +594,26 @@ void main() {
     out_col = vec4(textureLod(u_tex, uv, 0.0).rgb, 1.0);
 }
 "#
+
+/// Resolve after display mapping so an extreme highlight cannot own the
+/// entire pixel. At 2x, a single bilinear tap integrates an exact 2x2 box.
+/// At 3:2, four overlapping footprints soften the alternating sample phase.
+pub const RESOLVE_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform int u_box;
+out vec4 out_col;
+void main() {
+    if (u_box == 1) {
+        out_col = vec4(texture(u_tex,v_uv).rgb,1.0);
+        return;
+    }
+    vec2 d = 0.31 / vec2(textureSize(u_tex,0));
+    vec2 e = vec2(-d.x,d.y);
+    vec3 sum = texture(u_tex,v_uv+d).rgb + texture(u_tex,v_uv-d).rgb
+             + texture(u_tex,v_uv+e).rgb + texture(u_tex,v_uv-e).rgb;
+    out_col = vec4(sum*0.25,1.0);
+}
+"#

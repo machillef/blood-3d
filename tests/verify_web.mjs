@@ -230,6 +230,8 @@ try {
     assert.deepEqual(config.targets.low[16], config.targets.high[16]);
     assert.ok(config.targets.low[2][0] < config.targets.high[2][0]);
     assert.deepEqual(config.targets.ultra[14], [96, 768]);
+    assert.deepEqual(config.targets.ultra[2], [2560, 1440]);
+    assert.deepEqual(config.targets.high[2], [1280, 720]);
     assert.ok(config.targets.ultra[9]);
     assert.deepEqual(config.targets.high[18], [256, 256]);
     assert.equal(!!config.targets.high[19], config.hdr);

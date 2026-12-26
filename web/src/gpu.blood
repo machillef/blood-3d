@@ -49,6 +49,7 @@ pub struct Progs {
     pub sky: u32 = 0
     pub bloom: u32 = 0
     pub aa: u32 = 0
+    pub resolve: u32 = 0
     pub comp: u32 = 0
     pub grade: u32 = 0
     contrast: f32 = 0.0, saturation: f32 = 0.0
@@ -77,6 +78,7 @@ pub fn Progs.compile() -> Progs needs { Gl } {
         sky: Gl.program("sky", POST_VS, SKY_FS)
         bloom: Gl.program("bloom", POST_VS, BLOOM_FS)
         aa: Gl.program("aa", POST_VS, AA_FS)
+        resolve: Gl.program("resolve", POST_VS, RESOLVE_FS)
         comp: Gl.program("comp", POST_VS, COMP_FS.replace("#include_grade", GRADE))
         grade: Gl.program("grade", POST_VS, GRADE_FS.replace("#include_grade", GRADE))
         mote: Gl.program("mote", MOTE_VS, MOTE_FS)
@@ -229,9 +231,18 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     // Small windows are already cheap, so use every pixel they have.
     let budget: f32 = match quality { 0 => 1152.0 * 648.0, 1 => 1440.0 * 810.0, _ => p.w.to_f32() * p.h.to_f32() }
     let scale = (budget / (p.w.to_f32() * p.h.to_f32())).sqrt().min(1.0).min(limit.to_f32() / std.num.max(p.w, p.h).to_f32())
-    let w = std.num.max((p.w.to_f32() * scale).round().to_i32(), 1)
-    let h = std.num.max((p.h.to_f32() * scale).round().to_i32(), 1)
-    Gl.canvas(w, h)
+    let out_w = std.num.max((p.w.to_f32() * scale).round().to_i32(), 1)
+    let out_h = std.num.max((p.h.to_f32() * scale).round().to_i32(), 1)
+    Gl.canvas(out_w, out_h)
+    // Supersample only while there is room for a meaningful step up.
+    // Above this budget render natively with FXAA. Never scale the HUD.
+    let zoom = if quality == 3 && view == 0 {
+        let room = (2880.0f32*1620.0 / (out_w.to_f32()*out_h.to_f32())).sqrt()
+            .min(limit.to_f32()/std.num.max(out_w,out_h).to_f32())
+        if room >= 2.0 { 2.0 } else if room >= 1.5 { 1.5 } else { 1.0 }
+    } else { 1.0f32 }
+    let w = (out_w.to_f32()*zoom).round().to_i32()
+    let h = (out_h.to_f32()*zoom).round().to_i32()
     // Use the same linear range for opaque, transparent, sky and premultiplied
     // particles. An sRGB attachment preserves shadow detail on fixed-point GPUs.
     let hdr = Gl.hdr()
@@ -459,8 +470,11 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, motes: [f32], air: b3d.Air
     Gl.uniform_vec4("u_params", g[79].to_f64() / v.store, bloom / (spread * bright_store), g[91].to_f64(), view.to_f64())
     Gl.draw_arrays(TRIANGLES, 0, 3)
     if aa {
-        target(0, w, h)
-        Gl.use_program(progs.aa)
+        target(0, out_w, out_h)
+        if zoom > 1.0 {
+            Gl.use_program(progs.resolve)
+            Gl.uniform_int("u_box", if zoom == 2.0 { 1 } else { 0 })
+        } else { Gl.use_program(progs.aa) }
         Gl.bind_fbo_tex(0, DISPLAY)
         Gl.uniform_int("u_tex", 0)
         Gl.draw_arrays(TRIANGLES, 0, 3)
