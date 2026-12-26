@@ -208,6 +208,7 @@ pub fn painted(m: Material, p: Paint) -> Material {
     let out = m.clone()
     if p.color is .Some(c) { out.color = linear(c).extend(out.color.w) }
     if p.metallic is .Some(x) { out.metallic = x }
+    if p.scroll is .Some(speed) { out.scroll = speed }
     if p.roughness is .Some(x) { out.roughness = x }
     if p.glow is .Some(c) { out.glow = linear(c) }
     out.glow = out.glow.scale(p.strength)
@@ -235,6 +236,12 @@ priv fn light_view(dir: math.Vec3, center: math.Vec3, r: f32) -> math.Mat4 {
     math.Mat4.orthographic_rh_zo(-r, r, -r, r, 0.0, r * 4.0).mul(math.Mat4.look_at_rh(center.add(dir.scale(r * 2.0)), center, up))
 }
 
+/// The same tick drives texture motion in both renderers, their shadows and ray hits.
+priv fn offsets(material: Material, tick: u64) -> math.Vec3 {
+    let t = tick.to_f64() / 60.0
+    math.Vec3.new((material.scroll.x.to_f64() * t % 1.0).to_f32(), (material.scroll.y.to_f64() * t % 1.0).to_f32(), if material.shade_uv1 { 0.0 } else { 1.0 })
+}
+
 /// Packed live-frame draw data ready for any single-pass renderer (such as b3d_web WebGL2).
 pub struct Packed {
     pub w: u32, pub h: u32, pub lamps: u32, pub bloom: bool
@@ -258,7 +265,7 @@ pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Sho
         let mirrored = d.world.matrix3().determinant() < 0.0
         for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }, if k.normal_map.is_some() { k.relief } else { 0.0 }, if k.shade_map.is_some() { k.shade } else { 0.0 }, 0.0, 0.0] { parts.push(x) }
         put_rows(mut parts, math.Transform.IDENTITY)
-        put3(mut parts, math.Vec3.ZERO, 0.0)
+        put3(mut parts, offsets(k, s.tick), 0.0)
         let first = sent.images[d.model]
         let (index, vertex) = sent.first[place_of(lib, d, sent)]
         draws.push(index)
@@ -303,7 +310,7 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
         for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) && tree.len() > 0 { sent.layers[first + i].to_f32() } else { 0.0 }) }
         // A skinned part lies in its tree as it stands in the scene.
         put_rows(mut parts, if d.joints.is_some() { math.Transform.IDENTITY } else { d.world.try_inverse() ?? math.Transform.IDENTITY })
-        put3(mut parts, math.Vec3.ZERO, if tree.len() > 0 { roots[n] } else { 0.0 })
+        put3(mut parts, offsets(k, s.tick), if tree.len() > 0 { roots[n] } else { 0.0 })
         let (index, vertex) = sent.first[place_of(lib, d, sent)]
         draws.push(index)
         draws.push(p.index.len().to_u32())

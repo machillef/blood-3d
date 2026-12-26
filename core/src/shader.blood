@@ -38,7 +38,7 @@ struct Globals {
 @group(1) @binding(4) var glow_map: texture_2d<f32>;
 @group(1) @binding(5) var shade_map: texture_2d<f32>;
 // Of `parts` for each draw: its place, colour, glow and roughness, (metallic, cutoff, skin, kind),
-// (relief, occlusion, swatches of colour and glow), the way back into the part, and in the last w its tree.
+// (relief, occlusion, swatches of colour and glow), the way back into the part, then the UV shift, whether it applies to occlusion, and the tree.
 const ROWS = 11u;
 
 struct Vertex {
@@ -76,8 +76,9 @@ fn place(v: Vertex, part: u32) -> Point {
   out.at = at;
   out.normal = vec3f(dot(c[0], v.normal), dot(c[1], v.normal), dot(c[2], v.normal)) * flip;
   out.tangent = vec4f(dot(m.x.xyz, v.tangent.xyz), dot(m.y.xyz, v.tangent.xyz), dot(m.z.xyz, v.tangent.xyz), v.tangent.w * flip);
-  out.uv = v.uv;
-  out.shade_uv = v.shade_uv;
+  let offset = parts[o + 10u];
+  out.uv = v.uv + offset.xy;
+  out.shade_uv = v.shade_uv + offset.xy * offset.z;
   out.color = vec4f(v.color.rgb * v.color.rgb, v.color.a * v.color.a);
   out.part = part;
   return out;
@@ -293,7 +294,7 @@ fn hit_paint(h: Hit, glow: bool) -> vec4f {
   let b = fetch(h.row + 4u);
   let uv = a.xy * (1. - h.side.x - h.side.y) + a.zw * h.side.x + bitcast<vec2f>(b.xy) * h.side.y;
   let extra = parts[h.part * ROWS + 6u];
-  let pixel = textureSampleLevel(swatches, smooth_repeat, uv, u32(select(extra.z, extra.w, glow)), 0.);
+  let pixel = textureSampleLevel(swatches, smooth_repeat, uv + parts[h.part * ROWS + 10u].xy, u32(select(extra.z, extra.w, glow)), 0.);
   if (glow) { return pixel * vec4f(parts[h.part * ROWS + 4u].rgb, 0.); }
   let own = unpack4x8unorm(b.z);
   return parts[h.part * ROWS + 3u] * own * own * pixel;
