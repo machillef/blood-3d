@@ -680,7 +680,10 @@ def forge(path):
     for x in (-10.1, 10.2):
         support(stone, metal, heat, x, 0, 1.65)
     foundry(stone, metal, heat, lights, rng)
-    bake({stone: None, plates: uvs}, lights, sky="#7993c3", ground="#f76229", ambient=0.83)
+    # Keep the bounce from the lava. Reserve the direct component for
+    # the broad live sources that also reach passing armour.
+    live = [light for light in sites[0].sources if light.get("parent") == "forge"]
+    bake({stone: None, plates: uvs}, lights, sky="#7993c3", ground="#f76229", ambient=0.83, live=live)
     metal.object()
     heat.object()
     export_glb(path, charts=(stone.mat, plates.mat))
