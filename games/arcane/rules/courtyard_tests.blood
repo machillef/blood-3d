@@ -82,6 +82,27 @@ test "a range preview spends nothing and the pause screen cannot advance combat"
     }
 }
 
+test "the hit on the health bar closes toward the surviving health" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(SCENE)?
+        let g = Courtyard.start(mut s)?
+        press(mut s,mut g,'n')
+        g.wave = 1
+        g.fighting = true
+        let (at, yaw) = g.along(2.0,0.0,0)
+        g.enemies.push(Enemy { id: 1, breed: SIEGE, gone: 2.0, at, yaw, hp: 800.0, full: 800.0 })
+        g.meteors.push(Star { at, t: 0.99 })
+        s.tick<Courtyard>(mut g,b3d.Input {})
+        let hit = s.hud.bars[0]
+        assert hit.pct < 0.8 && (hit.pct+hit.lost-1.0).abs() < 0.0001
+        for _ in 0..6u64 { s.tick<Courtyard>(mut g,b3d.Input {}) }
+        let next = s.hud.bars[0]
+        assert next.pct == hit.pct && next.lost > 0.0 && next.lost < hit.lost
+        for _ in 0..33u64 { s.tick<Courtyard>(mut g,b3d.Input {}) }
+        assert s.hud.bars[0].pct == hit.pct && s.hud.bars[0].lost == 0.0
+    }
+}
+
 test "a fast meteor draws one plume at its final position" {
     provide { std.sys.SystemFs } {
         for twice in [false,true] {

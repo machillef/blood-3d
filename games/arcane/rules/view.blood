@@ -1,16 +1,23 @@
 /// Pooled scene nodes, camera and environmental motion.
 namespace courtyard
 
-/// Ground-plane depth also projects upwards in the table view. Allow
-/// for the highest silhouette over a full stride, without making the
-/// label bob along with a wing, a nodding head or the hound's tail.
+/// Anchor to the head and shoulders. Allow for the depth of the
+/// carapace and the hound's raised tail. A wing can cross the label
+/// briefly without carrying it up and down on every stroke.
 fn Enemy.overhead(e: Enemy) -> math.Vec3 {
     let (at,scale) = e.body()
-    let crest = if e.breed == BROOD { 2.00f32 } else if e.breed == SIEGE { 2.19 }
-        else if e.breed == HOUND { 1.52 + 0.48*std.f32.cos(e.yaw/DEGREES).max(0.0) }
-        else if e.breed == WING { 1.52 + 0.59*std.f32.sin(e.yaw/DEGREES).abs() } else if e.breed == SCARAB { 1.24 }
+    let (side,facing) = std.f32.sin_cos(e.yaw/DEGREES)
+    let crest = if e.breed == BROOD { 1.95 + 0.17*facing.min(0.35) }
+        else if e.breed == SIEGE { 2.20 - 0.06*facing }
+        else if e.breed == HOUND {
+            let tail = facing.max(0.0)*facing.max(0.0)
+            1.42 + 0.18*(-facing).max(0.0) + 0.56*tail*tail
+        } else if e.breed == WING { 1.14 + 0.11*side.abs() - 0.18*facing }
+        else if e.breed == SCARAB { 1.30 }
+        else if e.breed == HATCHLING { 0.78 }
         else { BREEDS[e.breed.to_u64()].tall }
-    at.add(up(crest*scale+0.21))
+    let lead = if e.breed == WING { 0.40*side } else { 0.0 }
+    at.add(math.Vec3.new(lead*scale, crest*scale+0.17, 0.0))
 }
 
 /// The seven fixed fire bowls light the court through its baked maps. All
@@ -286,7 +293,7 @@ fn Courtyard.show(mut g: Courtyard, mut s: b3d.Stage) {
             e.shield(mut s, false)
         }
         s.scene.nodes[n].paint = look
-        if !boss(e.breed) && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: e.overhead(), pct: e.hp / e.full, color: if e.chill > 0.0 { 0x5fd8ff } else { 0xcee978 } }) }
+        if !boss(e.breed) && e.hp < e.full && e.hp > 0.0 { s.hud.bars.push(b3d.HudBar { world: e.overhead(), pct: e.hp / e.full, lost: e.lost, color: if e.chill > 0.0 { 0x5fd8ff } else { 0xcee978 } }) }
     }
 
     // Draw breath before the next creature leaps out, then spill light

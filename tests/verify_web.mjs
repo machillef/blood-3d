@@ -397,7 +397,23 @@ try {
     assert.equal(paused.phase, "pause");
     assert.deepEqual(await step(120), paused);
     await press("p");
-    const fought = await step(720);
+    // The first shot leaves a strip of recent damage behind the fill.
+    // It should recede while the next shot is still in flight.
+    const hit = await page.evaluate(() => {
+      function meter(ticks) {
+        window.__B3D.advance(ticks, true);
+        const bar = document.querySelector(".wbar");
+        const before = getComputedStyle(bar, "::before");
+        return {
+          fill: new DOMMatrixReadOnly(getComputedStyle(bar.querySelector("i")).transform).a,
+          trail: before.content === "none" ? 0 : new DOMMatrixReadOnly(before.transform).a
+        };
+      }
+      return [meter(117), meter(9)];
+    });
+    assert.ok(hit[0].fill > 0 && hit[0].fill === hit[1].fill &&
+      hit[0].trail > hit[1].trail && hit[1].trail > hit[0].fill, JSON.stringify(hit));
+    const fought = await step(720 - 117 - 9);
     await page.mouse.click(574, 441);
     await step(2);
     await page.screenshot({ path: resolve(outDir, `${mode}-tower.png`) });
