@@ -693,13 +693,14 @@ uniform sampler2D u_tex;
 out vec4 out_col;
 
 float luma(vec2 p) { return textureLod(u_tex, p, 0.0).a; }
+#define LUMA_AT(i,j) textureLodOffset(u_tex,v_uv,0.0,ivec2(i,j)).a
 
 void main() {
     vec2 px = 1.0 / vec2(textureSize(u_tex, 0));
     vec2 x = vec2(px.x, 0.0), y = vec2(0.0, px.y);
     vec4 mid = texture(u_tex, v_uv);
-    float a = luma(v_uv - x), b = luma(v_uv + x);
-    float c = luma(v_uv - y), d = luma(v_uv + y);
+    float a = LUMA_AT(-1,0), b = LUMA_AT(1,0);
+    float c = LUMA_AT(0,-1), d = LUMA_AT(0,1);
     float lo = min(mid.a, min(min(a,b), min(c,d)));
     float hi = max(mid.a, max(max(a,b), max(c,d)));
     float span = hi - lo;
@@ -707,8 +708,8 @@ void main() {
         out_col = vec4(mid.rgb, 1.0);
         return;
     }
-    float ac = luma(v_uv - x - y), bc = luma(v_uv + x - y);
-    float ad = luma(v_uv - x + y), bd = luma(v_uv + x + y);
+    float ac = LUMA_AT(-1,-1), bc = LUMA_AT(1,-1);
+    float ad = LUMA_AT(-1,1), bd = LUMA_AT(1,1);
     float gx = abs(ac + bc - 2.0*c) + 2.0*abs(a + b - 2.0*mid.a) + abs(ad + bd - 2.0*d);
     float gy = abs(ac + ad - 2.0*a) + 2.0*abs(c + d - 2.0*mid.a) + abs(bc + bd - 2.0*b);
     vec2 across = gx > gy ? x : y;
@@ -719,9 +720,13 @@ void main() {
     float delta = neg ? jumps.x : jumps.y;
     float boundary = mid.a + delta * 0.5;
     vec2 start = v_uv + 0.5 * across;
-    vec2 dist = vec2(0.0), change = vec2(0.0);
+    // The first search taps sit halfway between two known neighbours.
+    vec2 pair = gx > gy ? vec2(c,d) : vec2(a,b);
+    vec2 corners = gx > gy ? (neg ? vec2(ac,ad) : vec2(bc,bd)) : (neg ? vec2(ac,bc) : vec2(ad,bd));
+    vec2 change = 0.5*(pair+corners) - boundary;
+    vec2 dist = vec2(1.0);
     float cutoff = max(0.01, abs(delta) * 0.25);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 1; i < 5; ++i) {
         float stepSize = i < 2 ? 1.0 : (i < 4 ? 1.5 : 3.0);
         if (abs(change.x) < cutoff) {
             dist.x += stepSize;
