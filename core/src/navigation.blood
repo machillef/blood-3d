@@ -4,7 +4,8 @@ namespace b3d
 
 pub struct WalkMap {
     blocks: Vec<(u64, math.Aabb)> = []
-    corners: Vec<math.Vec3> = []
+    /// Filter these to a convex play area or add extra waypoints before routing.
+    pub corners: Vec<math.Vec3> = []
     y: f32
 }
 
@@ -40,6 +41,22 @@ pub fn WalkMap.hit(m: WalkMap, from: math.Vec3, to: math.Vec3) -> Option<(u64, f
             if best.is_some() && t == limit { continue }
             best = .Some((node, t))
             limit = t
+        }
+    }
+    best
+}
+
+/// A walker touching real geometry can be inside the more conservative map.
+/// Find a short way back out along X or Z. Walk to this point with collision on.
+pub fn WalkMap.exit(m: WalkMap, at: math.Vec3) -> math.Vec3 {
+    let p = math.Vec3.new(at.x, m.y, at.z)
+    if m.hit(p, p).is_none() { return p }
+    let (best, distance) = (p, 1.0e30f32)
+    for (_, b) in m.blocks {
+        for q in [math.Vec3.new(b.min.x - 0.01, m.y, p.z), math.Vec3.new(b.max.x + 0.01, m.y, p.z),
+                  math.Vec3.new(p.x, m.y, b.min.z - 0.01), math.Vec3.new(p.x, m.y, b.max.z + 0.01)] {
+            let d = p.distance(q)
+            if d < distance && m.hit(q, q).is_none() { best = q; distance = d }
         }
     }
     best

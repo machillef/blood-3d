@@ -1,0 +1,61 @@
+namespace tempest_rules
+
+const ISLAND: str = "games/tempest/scene.json"
+const WIN: str = "26 aw_, 46 a_, 55, 58 w_, 55, 43 d_, 69 sd_, 36 d_, 54, 36 a, 59 w, 180"
+
+test "Tempest Ridge lets the opening finish, punishes standing still and resets cleanly" {
+    provide { std.sys.SystemFs, b3d.NoGpu } {
+        let wait = b3d.at(b3d.rehearse<Play>(ISLAND, "400", "")?, "game")
+        assert b3d.word(wait, "phase") == "ready" && b3d.whole(wait, "clock", 3) == 0
+        let lost = b3d.at(b3d.rehearse<Play>(ISLAND, "1 _, 580", "")?, "game")
+        assert b3d.word(lost, "phase") == "lost" && b3d.whole(lost, "hull", 3) == 0
+        let won = b3d.rehearse<Play>(ISLAND, WIN, "")?
+        let game = b3d.at(won, "game")
+        assert b3d.word(game, "phase") == "won" && b3d.whole(game, "cells", 0) == 3 && b3d.whole(game, "hull", 0) == 3
+        let again = b3d.rehearse<Play>(ISLAND, "26 aw_, 46 a_, 600, 1 r, $WIN", "")?
+        assert won.encode() == again.encode()
+    }
+}
+
+test "Tempest Ridge takes pointer orders around rocks and releases each shattered case" {
+    provide { std.sys.SystemFs } {
+        for order in [[0u64, 1, 2, 3], [0, 2, 1, 3], [1, 0, 2, 3], [1, 2, 0, 3], [2, 0, 1, 3], [2, 1, 0, 3]] {
+            let s = b3d.Stage.open(ISLAND)?
+            let g = Play.start(mut s)?
+            let count = s.walls.len()
+            let screen = b3d.Input {}
+            for n in 0..4u64 {
+                let k = order[n]
+                let p = if k == 3 { s.scene.nodes[g.quay].position.add(up(3.4)) } else { s.scene.nodes[g.cargo[k].cell].position }
+                let .Some(uv) = b3d.project(g.view, screen.aspect, p) else { assert false; return }
+                s.tick<Play>(mut g, b3d.Input { mouse: math.Vec2.new(uv.x, uv.y), clicked: 1 })
+                if n == 0 && k == 1 { assert g.path.len() > 1 }
+                for _ in 0..300u64 {
+                    if g.phase == .Won || g.path.len() == 0 && g.lifting.is_none() { break }
+                    s.tick<Play>(mut g, screen)
+                }
+                if k == 3 { break }
+                assert g.cells == n + 1 && s.walls.len() == count - g.cells
+                assert s.scene.nodes[g.cargo[k].cell].hidden
+            }
+            assert g.phase == .Won && !s.scene.nodes[g.beams].hidden
+        }
+    }
+}
+
+test "the pointer can take over after driving into a rock" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open(ISLAND)?
+        let g = Play.start(mut s)?
+        let drive = b3d.Input {}
+        let key: u8 = 'w'
+        drive.keys[key.to_u64()] = 1
+        for _ in 0..100u64 { s.tick<Play>(mut g, drive) }
+        let p = g.walker.at
+        assert g.map.hit(p, p).is_some()
+        s.tick<Play>(mut g, b3d.Input { mouse: math.Vec2.new(0.715, 0.493), clicked: 1 })
+        assert g.walker.at.distance(p) <= SPEED + 0.001
+        for _ in 0..235u64 { s.tick<Play>(mut g, b3d.Input {}) }
+        assert g.cells == 1 && g.path.len() == 0
+    }
+}

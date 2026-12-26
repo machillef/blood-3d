@@ -1,9 +1,11 @@
 // Headless Chromium WebGL2 verification for pure-Blood b3d_web games.
-// Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone|arcane>
+// Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone|arcane|tempest>
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 
 const require = createRequire(import.meta.url);
 const { chromium } = require("playwright");
@@ -14,6 +16,9 @@ const mode = process.argv[4] ?? "lamplighter";
 mkdirSync(outDir, { recursive: true });
 
 const browser = await chromium.launch({
+  headless: !process.env.B3D_HEADED,
+  chromiumSandbox: true,
+  executablePath: process.env.B3D_CHROME,
   args: ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
 });
 
@@ -146,6 +151,45 @@ try {
       console.error("Expected built turrets and defeated enemies");
       process.exit(1);
     }
+  } else if (mode === "tempest") {
+    const step = async (ticks, shot) => {
+      const state = await page.evaluate((n) => {
+        window.__B3D.advance(n, true);
+        return window.__B3D.tell();
+      }, ticks);
+      if (shot) await page.screenshot({ path: resolve(outDir, `tempest-${shot}.png`) });
+      return state;
+    };
+    assert.equal(initial.game.phase, "intro");
+    assert.equal((await step(210, "ready")).game.phase, "ready");
+    await page.locator("#menu-items button").click();
+    assert.equal((await step(1, "play")).game.phase, "play");
+    // The second click queues the next trip before the magnet has put its load down.
+    await page.mouse.click(337, 386);
+    assert.equal((await step(89, "lift")).game.lifting, true);
+    await page.mouse.click(469, 239);
+    assert.equal((await step(150)).game.cells, 2);
+    await page.mouse.click(915, 355);
+    assert.ok((await step(1)).game.waypoints > 1);
+    assert.equal((await step(254, "return")).game.cells, 3);
+    await page.mouse.click(730, 145);
+    const won = await step(300, "won");
+    assert.equal(won.game.phase, "won");
+    assert.equal(won.game.waypoints, 0);
+    await page.locator("#hud-buttons button").click();
+    assert.equal((await step(1)).game.clock, 0);
+    assert.equal((await step(121, "warning")).game.cells, 0);
+    const hit = await step(59, "strike");
+    assert.equal(hit.game.hull, 2);
+    const lost = await step(413, "lost");
+    assert.equal(lost.game.phase, "lost");
+    if (existsSync("build/tempest")) {
+      const native = JSON.parse(execFileSync("build/tempest", ["--keys", "1 _, 179"]));
+      assert.deepEqual({ tick: hit.tick, hash: hit.hash, game: hit.game }, native);
+    }
+    assert.equal(await page.evaluate(() => document.querySelector("#gl").getContext("webgl2").getError()), 0);
+    assert.deepEqual(errors, []);
+    console.log(JSON.stringify({ mode, won, hit, lost, errors }, null, 2));
   } else if (mode === "arcane") {
     // With a real mouse: the buttons of the page, and a circle in the world.
     const step = (ticks) => page.evaluate((n) => { window.__B3D.advance(n, true); return window.__B3D.tell().game; }, ticks);
