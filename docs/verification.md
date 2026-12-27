@@ -7,7 +7,8 @@ Use a new output directory for each baseline.
 ## Focused feedback
 
 ```sh
-tools/verify --fast core/src/pace.blood core/src/pace_tests.blood
+tools/verify --fast core/src/pace.blood
+tools/verify --model
 tools/verify --lint
 ```
 
@@ -15,8 +16,13 @@ Pass the relevant test files or directories to `--fast`. It runs Blood with
 fresh verdicts and reports selected and executed counts. An empty, skipped
 or incomplete run fails. It does not choose tests from the Git diff.
 
-The [Auto model](../core/src/pace_tests.blood) uses Blood's test-only
-`verify` package. It replays each prefix through `FrameBudget.observe`
+The [Auto model](../tests/quality/model/pace_tests.blood) uses Blood's
+test-only `verify` package. `--model` copies the current core into a
+temporary workspace with [its own lock](../tests/quality/package.lock).
+This keeps `verify` available as a game name, including on upgrades.
+When updating Blood or core dependencies, update the workspace and lock
+under `tests/quality` too, with the same `core` copy in place.
+The model replays each prefix through `FrameBudget.observe`
 from High. Each block has one probe (16, 33.5, 45 or 1000 ms), three
 ignored intervals (0, −1, 1001 ms) and eight 17 ms frames. An independent
 integer sum after clipping, sorting and removing one maximum checks the
@@ -27,7 +33,7 @@ trials, display caps and actual GPU timings.
 
 Negative control in a disposable copy: change `average >` to `average >=`
 in `let too_slow` in [pace.blood](../core/src/pace.blood) and run the
-model file alone. Five 33.5 ms probes (`[67, 67, 67, 67, 67]` in half
+model with `tools/verify --model`. Five 33.5 ms probes (`[67, 67, 67, 67, 67]` in half
 milliseconds) give exactly 18.5 ms after trimming. Dropping to Medium
 there must fail.
 
@@ -44,7 +50,7 @@ tools/verify --lint ../base-lint.json
 
 Comparison counts occurrences by rule, file, definition, snippet and
 message. Moving a line alone does not mark it new. Use the same toolchain
-and directories for both reports. The advisory CI step compares a PR's
+and directories for both reports. The separate advisory lint job compares a PR's
 test merge with its first parent. On main and across toolchain changes
 it reports only the current findings. Warnings do not block a merge.
 
@@ -60,6 +66,7 @@ checks in the same build. Run lint and the renderer suite separately.
 ```sh
 tools/build.sh check
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test
+tools/verify --model
 python3 tests/test_new_game.py
 python3 tests/verify_consumer.py
 ```

@@ -27,7 +27,9 @@ From the repository root with Node 22+, npm and Bun on PATH (tested with
 Bun 1.3.14). Keep the pilot's Playwright version separate from the one in
 the renderer suite. Use a new scratch directory on each build:
 
-```sh
+```bash
+(
+set -euo pipefail
 unset B3D_DIR_ONLY
 tools/build-web.sh starter_web games/starter/scene.json starter
 pilot=$(mktemp -d)
@@ -39,9 +41,11 @@ npm install --ignore-scripts --no-save --no-package-lock @anomaly/tear@0.4.0 @an
 node_modules/.bin/playwright-core install --only-shell chromium
 node_modules/.bin/tear test tests/lifecycle/audio.system.ts --test webgl-audio \
   --replay tpbt1_VFBCVAEBMNMvF0Lztt0DAAACAAAAAAABAgAAAAAAAAIAAAAAdc9pRw
+)
 ```
 
-For generated orders use `node_modules/.bin/tear test tests/lifecycle/audio.system.ts --seed 7 --runs 5`.
+For generated orders replace the final replay command inside the subshell
+with `node_modules/.bin/tear test tests/lifecycle/audio.system.ts --seed 7 --runs 5`.
 Look for `assert:audio-state` at `show` with `lost: true`. A missing browser,
 extension or failing startup is a separate failure. Keep the replay as a
 regression when the handler changes.

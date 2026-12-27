@@ -6,6 +6,9 @@ on:
   pull_request:
 permissions:
   contents: read
+env:
+  BLOOD: 0.0.25
+  BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -13,15 +16,12 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    env:
-      BLOOD: 0.0.25
-      BLOOD_SHA256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
-      - name: Install Blood
+      - &install-blood
+        name: Install Blood
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
           echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c
@@ -30,6 +30,7 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - run: tools/build.sh check
       - run: tools/build.sh test
+      - run: tools/verify --model
       - name: Test project creation and a standalone consumer
         run: |
           if ! command -v wasm-ld || ! test -f /usr/include/X11/Xlib.h; then
@@ -38,8 +39,17 @@ jobs:
           fi
           python3 tests/test_new_game.py
           python3 tests/verify_consumer.py
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - *install-blood
       - name: Report Blood lint findings (advisory)
-        continue-on-error: true
         run: |
           # For a PR the first parent of the test merge is the base branch.
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then

@@ -5,8 +5,10 @@ from collections import Counter
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
+import tempfile
 
 
 def warnings(report):
@@ -26,12 +28,15 @@ def fingerprint(f):
 parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group(required=True)
 mode.add_argument("--fast", nargs="+", metavar="TARGET", help="Blood test files or directories")
+mode.add_argument("--model", action="store_true", help="run the isolated FrameBudget model")
 mode.add_argument("--pre-pr", action="store_true", help="headless CI checks on a clean commit")
 parser.add_argument("--browser", action="store_true", help="include consumer browser checks with --pre-pr")
 mode.add_argument("--lint", nargs="?", const="", metavar="BASE_JSON", help="optionally compare a saved lint report")
 args = parser.parse_args()
 if args.browser and not args.pre_pr:
     parser.error("--browser requires --pre-pr")
+if args.lint:
+    args.lint = Path(args.lint).absolute()
 os.chdir(Path(__file__).resolve().parent.parent)
 
 if args.lint is not None:
@@ -50,7 +55,7 @@ if args.lint is not None:
     remaining = Counter()
     if args.lint:
         try:
-            remaining.update(map(fingerprint, warnings(json.loads(Path(args.lint).read_text()))))
+            remaining.update(map(fingerprint, warnings(json.loads(args.lint.read_text()))))
         except (OSError, KeyError, TypeError, ValueError) as error:
             sys.exit(f"Lint comparison unavailable: {error}")
     new = 0
@@ -73,22 +78,42 @@ if args.pre_pr:
     subprocess.run(["git", "rev-parse", "HEAD"], check=True)
     subprocess.run(["tools/build.sh", "check"], check=True)
 
+
+def blood_tests(folder, targets):
+    run = subprocess.run(["tools/build.sh", "test", "--json", *targets], cwd=folder,
+                         stdout=subprocess.PIPE, text=True)
+    try:
+        result = json.loads(run.stdout)
+        if result["picked"] <= 10:
+            for choice in result["choices"]:
+                print(choice["name"])
+        print("Blood:", " ".join(f"{key}={result[key]}" for key in
+                                 ("picked", "executed", "cached", "passed", "failed", "skipped", "refused")), flush=True)
+        if (run.returncode or not result["ok"] or not result["picked"]
+                or result["executed"] != result["picked"] or result["passed"] != result["picked"]
+                or result["cached"] or result["failed"] or result["skipped"] or result["refused"]):
+            raise ValueError(f"failed or incomplete test run (exit {run.returncode})")
+    except (KeyError, TypeError, ValueError) as error:
+        print(run.stdout, file=sys.stderr)
+        sys.exit(f"Blood test evidence missing or invalid: {error}")
+
+
 os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
-run = subprocess.run(["tools/build.sh", "test", "--json", *(args.fast or [])], stdout=subprocess.PIPE, text=True)
-try:
-    result = json.loads(run.stdout)
-    if args.fast and result.get("picked", 0) <= 10:
-        for choice in result.get("choices", []):
-            print(choice["name"])
-    print("Blood:", " ".join(f"{key}={result[key]}" for key in
-                             ("picked", "executed", "cached", "passed", "failed", "skipped", "refused")), flush=True)
-    if (run.returncode or not result["ok"] or not result["picked"]
-            or result["executed"] != result["picked"] or result["passed"] != result["picked"]
-            or result["cached"] or result["failed"] or result["skipped"] or result["refused"]):
-        raise ValueError(f"failed or incomplete test run (exit {run.returncode})")
-except (KeyError, TypeError, ValueError) as error:
-    print(run.stdout, file=sys.stderr)
-    sys.exit(f"Blood test evidence missing or invalid: {error}")
+if not args.model:
+    blood_tests(".", args.fast or [])
+
+if args.model or args.pre_pr:
+    # Blood reserves even test-only dependency names across a workspace.
+    # Keep `verify` available as a game name in both kinds of project.
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        for manifest in ("workspace.blood", "package.lock"):
+            shutil.copy(Path("tests/quality") / manifest, root)
+        shutil.copytree("tests/quality/model", root / "model")
+        shutil.copytree("core", root / "core")
+        (root / "tools").mkdir()
+        shutil.copy("tools/build.sh", root / "tools")
+        blood_tests(root, ["model/pace_tests.blood"])
 
 if args.pre_pr:
     subprocess.run([sys.executable, "tests/test_new_game.py"], check=True)
