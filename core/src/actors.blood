@@ -29,22 +29,23 @@ priv struct ActorReview {
     fraction: f32 = 2.0, change: f32 = -1.0, edge: f32 = 256.0
     longest: u64 = 0, blocked: std.json.Value = .Null
     faintest: std.json.Value = .Null, contribution: f32 = 256.0
+    faint_target: std.json.Value = .Null, target_gap: f32 = 256.0
 }
 
 priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
-    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution moving_rig required_tracks foot_y")?
+    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y")?
     if v is .Object { keys, values } {
         let seen = Set.new<str>()
         for i in 0..keys.len() {
             if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("actors: null or repeated limit ${keys.get(i)}") }
         }
     }
-    for key in ["min_visible","min_target","min_fraction","max_occlusion","max_step","max_turn","max_scale_step","max_fx","min_edge","min_contribution"] {
+    for key in ["min_visible","min_target","min_fraction","max_occlusion","max_step","max_turn","max_scale_step","max_fx","min_edge","min_contribution","min_target_contribution"] {
         if at(v,key).is_null() { continue }
         let x = at(v,key).as_f64() ?? -1.0
         if !x.to_f32().is_finite() || x < 0.0 || (key == "min_visible" || key == "min_target" || key == "max_occlusion") && at(v,key).as_u64().is_none()
             || key == "min_fraction" && x > 1.0
-            || (key == "max_fx" || key == "min_edge" || key == "min_contribution") && x > 255.0 { fail bad("actors: invalid $key") }
+            || (key == "max_fx" || key == "min_edge" || key == "min_contribution" || key == "min_target_contribution") && x > 255.0 { fail bad("actors: invalid $key") }
     }
     if !at(v,"moving_rig").is_null() && !at(v,"moving_rig").is_bool() { fail bad("actors: moving_rig must be boolean") }
     let r = ActorReview { rules: v.clone() }
@@ -115,7 +116,9 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
     }
     if quiet is .Some(q) && (q.w != lit.w || q.h != lit.h) { fail bad("$file: --without-fx dimensions changed") }
     if quiet.is_none() && !at(r.rules,"max_fx").is_null() { fail bad("actors: max_fx requires --without-fx") }
-    if absent.is_none() && !at(r.rules,"min_contribution").is_null() { fail bad("actors: min_contribution requires --without-actors") }
+    if absent.is_none() && (!at(r.rules,"min_contribution").is_null() || !at(r.rules,"min_target_contribution").is_null()) {
+        fail bad("actors: contribution checks require --without-actors")
+    }
     let rows = items(at(coverage,"subjects"))
     let actors: Vec<ActorSample> = []
     let indices = Map.new<u32,u64>()
@@ -252,7 +255,7 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
                 r.found(a,"fx_change","mean effect change <= ${at(r.rules,"max_fx").encode()}",about(fx),true)
             }
         }
-        if absent.is_some() && a.seen > 0 {
+        if absent is .Some(bg) && a.seen > 0 {
             let value = a.contribution.to_f32()/a.seen.to_f32()
             if value < r.contribution {
                 r.contribution = value
@@ -260,6 +263,23 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
             }
             if value < (at(r.rules,"min_contribution").as_f64() ?? 0.0).to_f32() {
                 r.found(a,"low_contribution","mean change after removal >= ${at(r.rules,"min_contribution").encode()}",about(value),true)
+            }
+            // The HUD may hide the suggested click but leave the rest of
+            // the body visible. Owned squares of different actors never overlap.
+            let t = a.target
+            let sum = 0u64
+            for y in t.y..t.y+t.side { for x in t.x..t.x+t.side {
+                let i = screen_pixel(x,y,mask,lit)
+                sum += color_gap(lit,i,bg,i)
+            } }
+            let gap = sum.to_f32()/(t.side*t.side).to_f32()
+            if gap < r.target_gap {
+                r.target_gap = gap
+                r.faint_target = a.where().put("meanRgbGap",about(gap)).put("target",t.json()).put("absent",at(frame,"withoutActors")).done()
+            }
+            if at(r.rules,"min_target_contribution").as_f64() is .Some(limit) && gap < limit.to_f32() {
+                let observed = obj().put("meanRgbGap",about(gap)).put("target",t.json()).done()
+                r.found(a,"faint_target","mean change inside the target square >= $limit",move observed,true)
             }
         }
         if cut { continue }
@@ -297,7 +317,8 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
     if r.samples == 0 { fail bad("actors: no subjects in the capture") }
     if at(r.rules,"moving_rig").as_bool() == .Some(true) && r.rig_pairs == 0 { fail bad("actors: no comparable animated poses") }
     if !at(r.rules,"max_fx").is_null() && r.strongest.is_null() || !at(r.rules,"min_edge").is_null() && r.weakest.is_null()
-        || !at(r.rules,"min_contribution").is_null() && r.faintest.is_null() {
+        || !at(r.rules,"min_contribution").is_null() && r.faintest.is_null()
+        || !at(r.rules,"min_target_contribution").is_null() && r.faint_target.is_null() {
         fail bad("actors: no visible pixels for the requested comparison")
     }
     if r.pairs == 0 && (!at(r.rules,"max_step").is_null() || !at(r.rules,"max_turn").is_null() || !at(r.rules,"max_scale_step").is_null()) {
@@ -306,6 +327,6 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
     obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
         .put("zeroVisible",count(r.covered)).put("leastVisible",r.lowest.clone()).put("largestFxChange",r.strongest.clone())
         .put("longestOcclusion",r.blocked.clone())
-        .put("leastContribution",r.faintest.clone())
+        .put("leastContribution",r.faintest.clone()).put("leastTargetContribution",r.faint_target.clone())
         .put("weakestEdge",r.weakest.clone()).put("errors",count(r.errors)).put("findings",list(r.findings.clone())).done()
 }

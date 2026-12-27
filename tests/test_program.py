@@ -1216,6 +1216,32 @@ class Sequence(Program):
         self.report.write_text(json.dumps(report))
         self.assertIn("--without-actors", self.both(ok=False, actors=rules)["error"]["says"])
 
+    def test_hud_can_hide_the_target_while_the_actor_still_contributes(self):
+        # A 2x4 silhouette under a 4x8 patch. The top 2x2 square wins the tie.
+        # On the second tick a panel covers that square, leaving the legs visible.
+        report = self.capture([21, 22], lambda i, x, y: (180, 100, 50))
+        for i, frame in enumerate(report["frames"]):
+            actor = dict(node="pilot", track=7, maskColor="#ff0000", visible=8, isolated=8,
+                         submitted=1, world=[0]*3, rotation=[0]*3, scale=[1]*3, target=[0, 0, 2])
+            mask, absent = f"ids-{i:04}.png", f"absent-{i:04}.png"
+            frame.update(coverage=dict(width=6, height=4, subjects=[actor], mask=mask), withoutActors=absent)
+            for name, data in [(mask, png(6, 4, lambda x, y: (255 if x < 2 else 0, 0, 0))),
+                               (absent, png(12, 8, lambda x, y: (180 if i and y < 4 else 60, 100, 50)))]:
+                (self.dir / name).write_bytes(data)
+                report["imageSha256"][name] = hashlib.sha256(data).hexdigest()
+        self.report.write_text(json.dumps(report))
+        result = self.both(actors=dict(min_target=2, min_contribution=60, min_target_contribution=1))
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(result["actors"]["leastContribution"]["meanRgbGap"], 60)
+        worst = result["actors"]["leastTargetContribution"]
+        self.assertEqual((worst["tick"], worst["target"], worst["meanRgbGap"]), (22, [0, 0, 2], 0))
+        issue, = result["actors"]["findings"]
+        self.assertEqual((issue["code"], issue["tick"], issue["evidence"]), ("faint_target", 22, "heuristic"))
+        self.both(ok=False, actors=dict(min_target_contribution=256))
+        del report["frames"][0]["withoutActors"]
+        self.report.write_text(json.dumps(report))
+        self.assertIn("--without-actors", self.both(ok=False, actors=dict(min_target_contribution=1))["error"]["says"])
+
     def test_unusable_reports_and_leftover_images(self):
         report = self.capture([2, 4, 6], lambda i, x, y: (i, i, i))
         for text in ('{"incomplete":true}', '{"frames":', json.dumps(report).replace('"tick": 2', '"tick": 1, "tick": 2'),

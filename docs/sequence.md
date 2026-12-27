@@ -111,11 +111,14 @@ of `box`. Use a separate run for actors with different expectations.
 | `min_edge` | Mean strongest-channel RGB difference across four-connected silhouette edges in the displayed PNG, from 0 to 255. |
 | `max_fx` | Mean strongest-channel change over visible mask pixels versus the paired `--without-fx` picture, from 0 to 255. |
 | `min_contribution` | Mean strongest-channel change at the same pixels versus `--without-actors`, from 0 to 255. Low values can indicate a HUD covering the actor, opaque fog or camouflage. |
+| `min_target_contribution` | Same comparison only inside the largest owned square. A panel can cover the suggested click while leaving much of the body visible. `faint_target` includes the square and its mean change. |
 
-The last three are heuristics. Colours are sampled at mask pixel centres;
+The last four are heuristics. Colours are sampled at mask pixel centres;
 HUD, upscaling, neighbouring objects and light spill can affect the result.
 A high change can improve visibility. Inspect `weakestEdge`, `largestFxChange`
-and `leastContribution` and their images before setting limits. When several
+and both `leastContribution` and `leastTargetContribution` with their images
+before setting limits. A square with a high mean can still have an obscured
+centre. Check the HUD bounds and send a real pointer event. When several
 subjects are removed together, this measures the group at each subject's
 pixels. Inspect just one for an individual comparison. Shadows, reflections
 and effects can remain. Fully occluded actors have no samples for these
