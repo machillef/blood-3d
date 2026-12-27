@@ -74,6 +74,28 @@ try {
     assert.equal(warm.error, 0);
     assert.notEqual(warm.hash, initial.hash);
     assert.equal(warm.shown, "#" + warm.hash.slice(0, 8));
+    const trial = await page.evaluate(() => {
+      const b = window.__B3D, gl = document.querySelector("#gl").getContext("webgl2");
+      const pixels = () => {
+        const { drawingBufferWidth: w, drawingBufferHeight: h } = gl;
+        const bytes = new Uint8Array(w*h*4);
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+        return bytes;
+      };
+      b.advance(0);
+      const state = b.tell(), before = pixels();
+      const body = {id:"body",material:{color:"#ff0080",glow:"#ff0080",strength:8}};
+      b.relight({nodes:[body]});
+      const changed = pixels().reduce((n,c,i) => n + (Math.abs(c-before[i]) > 32), 0);
+      let rejected = false;
+      try { b.relight({sun:{intensity:0},nodes:[body,{id:"misspelled"}]}); }
+      catch (e) { rejected = e instanceof RangeError && e.message.includes("misspelled"); }
+      b.advance(0);
+      const after = b.tell();
+      return { changed, rejected, same: pixels().every((c,i) => c === before[i]),
+        held: state.hash === after.hash && state.tick === after.tick, error: gl.getError() };
+    });
+    assert.ok(trial.changed > 80 && trial.rejected && trial.same && trial.held && !trial.error, JSON.stringify(trial));
     assert.deepEqual(errors, []);
 
     // Watch the live context on the packed page. Count resume requests too:
@@ -200,7 +222,7 @@ try {
     assert(Math.abs(mix.masterLevel - 0.5) < 0.001);
     assert(mix.muted === 0 && mix.audible > 0.001 && mix.sfx < 0.00001, JSON.stringify(mix));
     await audio.close();
-    console.log(JSON.stringify({ mode, warm, mix, errors }));
+    console.log(JSON.stringify({ mode, warm, trial, mix, errors }));
   } else if (mode === "lamplighter") {
     // Walk to standing lantern, light it, walk to hanging, light it, walk to barrel lantern, light it -> dawn!
     const states = await page.evaluate(() => {

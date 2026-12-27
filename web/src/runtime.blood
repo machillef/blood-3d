@@ -371,8 +371,7 @@ pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { G
     if !a.ready_ok { return }
     for _ in 0..ticks { a.step_one() }
     if draw {
-        // Manual lighting trials last for exactly one draw. Restore both
-        // fields before a game, a save or another trial can observe them.
+        // Manual trials last for exactly one draw. No node copies on ordinary frames.
         let bytes: Vec<u8> = []
         let size = Gl.lighting_patch(mut bytes)
         if size == 0 { a.draw_now() } else {
@@ -381,14 +380,21 @@ pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { G
             let patch = (try std.json.Value.parse(std.text.from_utf8_lossy(bytes))).ok() ?? .Null
             let (sun,air) = (a.stages[0].scene.sun,a.stages[0].scene.air)
             try {
-                b3d.known(patch, "lighting trial", "sun environment")?
+                b3d.known(patch, "render trial", "sun environment nodes")?
+                let edits = a.stages[0].scene.trial_nodes(patch)?
                 if (try patch.get("sun")).ok() is .Some(p) {
                     a.stages[0].scene.sun = b3d.read_sun(b3d.merged(b3d.sun_json(sun), p))?
                 }
                 if (try patch.get("environment")).ok() is .Some(p) {
                     a.stages[0].scene.air = b3d.read_air(b3d.merged(b3d.air_json(air), p))?
                 }
+                let old: Vec<(u64,b3d.Node)> = []
+                while (try edits.pop()).ok() is .Some((i,n)) {
+                    old.push((i,a.stages[0].scene.nodes[i].clone()))
+                    a.stages[0].scene.nodes[i] = move n
+                }
                 a.draw_now()
+                while (try old.pop()).ok() is .Some((i,n)) { a.stages[0].scene.nodes[i] = move n }
             } catch {
                 b3d.Fault { says, .. } => Gl.patch_error(says)
             }

@@ -135,7 +135,7 @@ of the initial scene; `ready` includes manual link checks and browser
 input registration. Both precede the requested replay preset and script.
 Neither measures when the monitor finished presenting the image.
 
-## Compare lighting at a frozen tick
+## Compare lighting, materials and poses at a frozen tick
 
 In an offline build at `#manual`, run
 `__B3D.relight({sun:{elevation:29},environment:{exposure:1.1}})`.
@@ -149,7 +149,9 @@ For repeatable comparisons write a JSON array to `build/lights.json`.
 [
   {"sun":{"elevation":25,"azimuth":160}},
   {"environment":{"bloom":0,"contact":0}},
-  {"environment":{"haze":0.035,"warmth":-0.1}}
+  {"environment":{"haze":0.035,"warmth":-0.1}},
+  {"nodes":[{"id":"body","material":{"rim":"#ffc880","rim_strength":0.55}}]},
+  {"nodes":[{"id":"hero","position":[0,0.3,2.5],"rotation":[0,65,0]}]}
 ]
 ```
 
@@ -162,6 +164,16 @@ Each view produces the original, then one variant per entry, numbered
 from `-light-1`. The report includes the changes. The profiler always
 measures the game's lighting. A different sun direction rebuilds local
 reflections if the scene uses them. Baked illumination remains fixed.
+
+`nodes` can address each **current** node ID once. `position`, `rotation`,
+`scale` and `hidden` replace local values; `clip_time` seeks a model in
+seconds (`null` releases the override). `material` merges with the current
+instance paint; use `null` to clear a property. Shape, parent and game
+state stay fixed. A pooled node can represent a different actor on a later
+tick. Static reflection captures, HUD anchors, game hit areas and effects
+already in flight do not move with a trial. Use this to compare a look,
+then edit the source and replay to verify the whole interaction. A rejected
+trial also leaves the game intact.
 
 ## Choosing a WebGL preset
 

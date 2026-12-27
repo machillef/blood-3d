@@ -29,7 +29,7 @@ Replay an offline game in Chromium and write report.json plus numbered PNGs.
   --inspect hero,door | --inspect @tracked Measure opaque pixel ownership in lit view.
   --omit hero@12                           Drop one node at a sampled tick for a control.
   --without-fx                             Pair lit with a second draw without particle FX.
-  --no-hud --relight FILE                  Hide the HUD or try lighting changes.
+  --no-hud --relight FILE                  Hide the HUD or try lighting, material and pose changes.
   --load FILE --save FILE                  Read or write a checkpoint.
   --profile N [--live] [--passes]          Measure additional frames after capture.
   --pace N [--live]                        Only animation pacing, without GPU queries or fences.
@@ -100,7 +100,7 @@ if (values.omit !== undefined) assert.ok(subjects && omit && offsets.includes(+o
   "--omit NODE@TICK requires --inspect and a sampled tick");
 const relight = values.relight === undefined ? undefined : JSON.parse(readFileSync(values.relight, "utf8"));
 if (relight !== undefined) assert.ok(!values.states && Array.isArray(relight) && relight.length,
-  "--relight takes a file with an array of lighting changes and requires screenshots");
+  "--relight takes a file with an array of render trials and requires screenshots");
 const { chromium } = createRequire(import.meta.url)("playwright");
 const software = !!process.env.B3D_SOFTWARE || !process.env.B3D_HEADED;
 const flags = software ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [];
