@@ -6,6 +6,15 @@ WGSL pipeline with stochastic sampling and ray intersections. Compare game
 state and geometry across backends and use each backend's own images to
 judge its lighting.
 
+The native camera creates pipelines as it encounters material types.
+Opaque draws can reject hidden fragments before shading. One-sided parts
+cull back faces, or front faces for mirrored transforms. Two-sided parts
+keep both. Cutouts and blended surfaces still perform a per-fragment
+opacity test. Ray reflections keep their own pass. The camera switches
+pipelines in draw order so coincident surfaces and the silhouette stencil
+keep their previous owners. Measure first use separately from steady play:
+compiling another pipeline can stall the frame which introduces it.
+
 ## Compare two runs
 
 Use `node tools/web-frame.mjs --help` for options. For a quick crop

@@ -345,6 +345,34 @@ def check_spot(test, row):
 
 
 class Pictures(Program):
+    def test_opaque_pipelines_preserve_winding_cutouts_and_draw_order(self):
+        # A skinned board faces +Z. Reflecting X reverses its winding
+        # without reversing its front. Turning it around hides that side.
+        glow = dict(emissiveFactor=[.55, 0, 0], pbrMetallicRoughness=dict(metallicFactor=0, baseColorFactor=[0, 0, 0, 1]))
+        board(self.dir / "front.glb", skin=True, **glow)
+        board(self.dir / "both.glb", doubleSided=True, **glow)
+        board(self.dir / "cut.glb", alphaMode="MASK", alphaCutoff=.5, emissiveFactor=[1, 0, 0],
+              pbrMetallicRoughness=dict(metallicFactor=0, baseColorFactor=[0, 0, 0, .25]))
+        nodes = []
+        for i, (name, flip, yaw) in enumerate([("front", 1, 0), ("front", -1, 0), ("front", -1, 180),
+                                               ("both", 1, 180), ("cut", 1, 0), ("front", 1, 0)]):
+            nodes.append(dict(id=f"panel{i}", position=[2*i-5, 0, 0], scale=[flip, 1, 1],
+                              rotation=[0, yaw, 0], shape=dict(kind="model", file=f"{name}.glb")))
+        nodes[-1]["material"] = dict(opacity=0)
+        # Same depth, later submission. Sorting by pipeline would let
+        # the green board win over one of the original red faces.
+        for i, name in [(0, "both"), (3, "front")]:
+            nodes.append(dict(id=f"late{i}", position=nodes[i]["position"], material=dict(glow="#00ff00"),
+                              shape=dict(kind="model", file=f"{name}.glb")))
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=nodes, floor=dict(show=False),
+            camera=dict(eye=[0, 1, 8], target=[0, 1, 0], ortho=1.5), sun=dict(intensity=0),
+            environment=dict(ambient=0, bloom=0, horizon="#000000", zenith="#000000", ground="#000000"))))
+        row = pixels(self.draw(width=240, height=60, passes=1))[30]
+        for i, visible in enumerate([True, True, False, True, False, False]):
+            r, g, b = row[20+40*i]
+            self.assertLess(g+b, 10, i)
+            self.assertTrue(r > 170 if visible else r < 10, (i, r))
+
     def test_an_offscreen_wall_casts_into_an_empty_view(self):
         # At this angle a 3 m wall beyond the right edge shades the
         # centre of the floor. Its part must remain in the sun view.

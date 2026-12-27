@@ -398,6 +398,8 @@ priv fn offsets(material: Material, tick: u64) -> math.Vec3 {
 pub const PART_WORDS: u64 = 64
 /// First index, count, first vertex, 8 texture slots (see Material.single_level)
 /// and the reflection flag and depth class. Matches DRAW in the native bridge.
+/// In Gpu.begin the reflection word also carries the native camera pipeline
+/// above bit zero. In Packed the word remains a plain 0 or 1.
 pub const DRAW_WORDS: u64 = 13
 pub const MIRROR_FLAG: u64 = DRAW_WORDS - 2
 pub const DEPTH_CLASS: u64 = DRAW_WORDS - 1
@@ -438,9 +440,30 @@ pub fn visible(bounds: [math.Aabb], matrix: [f32]) -> Vec<u64> {
 
 @derive(Copy, Eq) enum Reflection { Sky, Plane, Rays }
 
+/// Match dropped() in the shader. Only a fully opaque surface can use
+/// early depth testing without a fragment discard. A reflected transform
+/// swaps which face the rasterizer should cull.
+priv fn solid_mode(k: Material, mirrored: bool) -> u32 {
+    if k.cutoff > 0.0 || k.blend { return 0 }
+    if k.double_sided { return 1 }
+    if mirrored { 3 } else { 2 }
+}
+
+test "native opaque draws keep both windings and honour instance opacity" {
+    let wall = Material { double_sided: false }
+    let sheet = Material { double_sided: true }
+    assert solid_mode(wall,false) == 2 && solid_mode(wall,true) == 3
+    for flipped in [false,true] {
+        assert solid_mode(sheet,flipped) == 1
+        assert solid_mode(Material { cutoff: 0.5, double_sided: false },flipped) == 0
+        assert solid_mode(Material { blend: true, double_sided: true },flipped) == 0
+        assert solid_mode(painted(wall,Paint { opacity: .Some(0.44) }),flipped) == 0
+    }
+}
+
 /// A single material layout for Vulkan and WebGL. A live frame does not need
 /// inverse transforms, reflection swatches or trees of triangles.
-priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection: Reflection, roots: [f32], smooth: [bool]) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection: Reflection, roots: [f32], smooth: [bool], native: bool) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
     let rays = reflection == .Rays
     let tail: Vec<f32> = []
     let words = posed.draws.len() * PART_WORDS
@@ -508,7 +531,9 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
         draws.push(p.index.len().to_u32())
         draws.push(vertex)
         for slot in sent.slots[sent.materials[d.model] + p.material] { draws.push(slot) }
-        draws.push(if plane || rays && smooth[n] { 1 } else { 0 })
+        let flags: u32 = if plane || rays && smooth[n] { 1 } else { 0 }
+        if native { flags |= solid_mode(k,mirrored) << 1 }
+        draws.push(flags)
         draws.push(if k.blend { BLENDED } else if paint.silhouette.is_some() { MARKED } else { 0 })
     }
     std.Vec.append_copy(mut parts, tail)
@@ -521,7 +546,7 @@ priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection
 pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
     s.light_limits(posed.shown)?
     sent.upload(lib, posed, .Web)?
-    let (parts,joints,draws) = batches(s, lib, posed, mut sent, if s.air.reflections { .Plane } else { .Sky }, [], [])
+    let (parts,joints,draws) = batches(s, lib, posed, mut sent, if s.air.reflections { .Plane } else { .Sky }, [], [], false)
     let (whole,bounds) = sent.seen.measure(posed, lib)
     let live = Shot { passes: 1, quick: true, ..shot }
     let frame = globals(s, posed, whole, live, 0, 1.0, [])
@@ -586,7 +611,7 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
     let roots: Vec<f32> = []
     let tree: Vec<u32> = []
     if smooth.len() > 0 { sent.weave(lib)?; if sent.roots.len() > 0 { tree = canopy(lib, posed, all, sent, mut roots) } }
-    let (parts,joints,draws) = batches(s, lib, posed, mut sent, if tree.len() > 0 { .Rays } else { .Sky }, roots, smooth)
+    let (parts,joints,draws) = batches(s, lib, posed, mut sent, if tree.len() > 0 { .Rays } else { .Sky }, roots, smooth, true)
     let whole = around(s, posed, all, .None)
     let cubes = [k for k in 0..s.lamps.len() if s.lamps[k].shadows]
     Gpu.begin(shot.w, shot.h, cubes.len().to_u32(), if tree.len() > 0 && s.floor.show && s.floor.roughness < SMOOTH { 1 } else { 0 }, parts, joints, draws, tree)?

@@ -632,7 +632,7 @@ fn rainfall(at: vec3f, n: vec3f) -> vec3f {
   return normalize(n+gain*slope*tilt/max(.09*g.shower.w,length(off)));
 }
 
-fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
+fn surface(p: Point, front: bool, smooth_one: bool, solid: bool) -> vec4f {
   let o = p.part * ROWS;
   let glow = parts[o + 4u];
   let extra = parts[o + 5u];
@@ -669,12 +669,12 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
     coat.weight = cover * (.04 + .96 * pow(1. - saturate(abs(dot(v,coat.n))),5.));
   }
   var shining = glow.rgb * gain * surface_texel(glow_map, uv).rgb;
-  if (dropped(c.a, p.part, p.clip, g.eye.w * .14)) { discard; }
+  if (!solid && dropped(c.a, p.part, p.clip, g.eye.w * .14)) { discard; }
   let base_layer = mapped(flat,p.tangent,bump,parts[o + 6u].x,max(glow.w * grit.g, .04));
   n = base_layer.xyz;
   let rough = base_layer.w;
   let both = abs(extra.w) % 2. == 1.;
-  if (!outside) { if (!both) { discard; } n = -n; flat = -flat; }
+  if (!outside) { if (!solid && !both) { discard; } n = -n; flat = -flat; }
   if (parts[o+13u].a > 0.) { n = rainfall(p.at,n); }
   var mirror = vec4f(0, 0, 0, select(0., mirroring(rough), g.ray_x.w < 0.));
   if (smooth_one) {
@@ -724,8 +724,9 @@ fn surface(p: Point, front: bool, smooth_one: bool) -> vec4f {
   return vec4f(parts[o+15u].rgb, .18+.42*edge);
 }
 
-@fragment fn part_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, false); }
-@fragment fn mirror_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, true); }
+@fragment fn part_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, false, false); }
+@fragment fn solid_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, false, true); }
+@fragment fn mirror_fs(p: Point, @builtin(front_facing) front: bool) -> @location(0) vec4f { return surface(p, front, true, false); }
 
 struct Ground { @builtin(position) clip: vec4f, @location(0) at: vec3f }
 @vertex fn floor_vs(@builtin(vertex_index) i: u32) -> Ground {
