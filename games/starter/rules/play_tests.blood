@@ -10,3 +10,27 @@ test "standing still loses, running around the crates wins" {
         assert phase("300, 1 r")? == "play"
     }
 }
+
+test "the south wall allows sliding and a short turn through zero" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open("games/starter/scene.json")?
+        let g = Play.start(mut s)?
+        let input = b3d.Input {}
+        input.keys[b3d.DOWN.to_u64()] = 1
+        // The near face is at 4.4 m and the capsule radius is 0.28 m.
+        for tick in 1..32u64 {
+            s.tick<Play>(mut g, input)
+            let expected = (2.5 + tick.to_f32()*3.4/60.0).min(4.12)
+            assert (g.walker.at.z-expected).abs() < 0.001
+        }
+        input.keys[b3d.LEFT.to_u64()] = 1
+        s.tick<Play>(mut g, input)
+        assert (g.walker.at.x+0.04007).abs() < 0.001 && (g.walker.at.z-4.12).abs() < 0.001
+        assert (s.scene.nodes[g.hero].rotation.y-348.75).abs() < 0.001
+        input.keys[b3d.LEFT.to_u64()] = 0
+        input.keys[b3d.RIGHT.to_u64()] = 1
+        s.tick<Play>(mut g, input)
+        assert g.walker.at.x.abs() < 0.001 && (g.walker.at.z-4.12).abs() < 0.001
+        assert (s.scene.nodes[g.hero].rotation.y-2.8125).abs() < 0.001
+    }
+}
