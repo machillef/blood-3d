@@ -10,6 +10,26 @@ fn codes(s: Scene) -> str needs { std.sys.Fs } {
     std.text.join(["${f.item}:${f.code}" for f in check(s, lib, cast, 1.5)], " ")
 }
 
+test "spawned actors keep unique, reloadable ids even when authors have used the next suffix" {
+    provide { std.sys.MemFs } {
+        let s = scene_of(r#"{"id":"ship","shape":{"kind":"box"}},{"id":"ship+3"},{"id":"long"}"#)?
+        s.lamps = [Lamp { id: "ship+4" }, Lamp { id: "spawn+3" }]
+        let long = ""
+        for _ in 0..25 { long.push("ship") }
+        s.nodes[2].id = long
+        std.sys.Fs.write_atomic("/spawn.json", pretty(scene_json(s)))?
+        let stage = Stage.open("/spawn.json")?
+        for source in [0u64, 0, 2, 3] {
+            let copy = stage.spawn(source)
+            let id = stage.scene.nodes[copy].id
+            assert stage.scene.find(id) == .Some(copy) && stage.scene.lamp(id).is_none()
+            assert stage.cast.models[copy] == stage.cast.models[source]
+            let loaded = read_scene(scene_json(stage.scene))?
+            assert loaded.nodes[copy].id == id
+        }
+    }
+}
+
 test "a reflection box sees only its rigid set at rest, regardless of the first rendered tick" {
     provide { std.sys.MemFs, NoGpu } {
         let s = scene_of(r#"{"id":"map","reflection_box":{"center":[0,2,0],"size":[12,5,9]}},
