@@ -480,6 +480,10 @@ class Renderer(unittest.TestCase):
 
     def test_rain_lands_on_the_coat(self):
         nodes, scene = rain_plate()
+        # A thin coated surface outside the sampled strip must leave
+        # the solid coat's rain uniforms and highlight intact.
+        nodes.append(dict(id="leaf", position=[-1.45, .3, 0], shape=dict(kind="plane", size=[.4, .4]),
+                          material=dict(translucency=.5, clearcoat=.7)))
         self.nodes.extend(nodes)
         check_rain(self, self.picture("800x480", "310,238,180,4", **scene)[2])
 
@@ -510,6 +514,23 @@ class Renderer(unittest.TestCase):
         cloth = self.picture("800x480", "398,237,4,6", **scene)[3][2]
         for before, after in zip(row[400], cloth):
             self.assertAlmostEqual(before, after, delta=1)
+
+    def test_mixed_coats_keep_transmission_in_both_camera_passes(self):
+        for name, mode in (("cloth", "OPAQUE"), ("veil", "BLEND")):
+            board(self.dir / f"{name}.glb", alphaMode=mode, doubleSided=True,
+                  pbrMetallicRoughness={"metallicFactor": 0})
+        for x, name, thin in [(-2.4, "cloth", 0), (0, "cloth", .65), (2.4, "veil", .65)]:
+            self.nodes.append(dict(id=f"panel{len(self.nodes)}", position=[x, 0, 0],
+                                   shape=dict(kind="model", file=f"{name}.glb"),
+                                   material=dict(color="#ff4008", clearcoat=.5, translucency=thin,
+                                                 opacity=.5 if name == "veil" else 1)))
+        row = self.picture("800x480", "0,237,800,6", quality="low",
+                           camera=dict(eye=[0, 1, 7], target=[0, 1, 0], fov=33),
+                           sun=dict(intensity=3, azimuth=180, elevation=18))[3]
+        self.assertLess(max(row[122]), 8, row[122])
+        for pixel in (row[400], row[678]):
+            self.assertGreater(pixel[0], max(85, pixel[1] * 1.3), pixel)
+        self.assertGreater(row[400][0] - row[678][0], 15)
 
 
 if __name__ == "__main__":
