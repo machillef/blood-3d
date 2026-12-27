@@ -89,8 +89,11 @@ class NativeHud(unittest.TestCase):
         self.do("mousemove", 440, 232, "mousedown", 1, "mousemove", 560, 60)
         self.expect(39, 35, 0xffdb73)  # Crystals
         self.expect(155, 35, 0x80f6e2)  # Hull
-        self.do("mouseup", 1, "mousemove", 39, 35, "click", 1, "windowsize", self.window, 384, 216)
+        # Capture must survive a resize, even when the pointer moves
+        # from the dismissed menu to a valid point in the world.
+        self.do("windowsize", self.window, 384, 216, "mousemove", 263, 139)
         self.expect(8, 10, 0x6de4cf)
+        self.do("mouseup", 1, "mousemove", 20, 18, "click", 1)
         state = self.finish()
         self.assertEqual(state["waypoints"], 0, state)
         self.assertEqual(state["at"], self.origin, state)

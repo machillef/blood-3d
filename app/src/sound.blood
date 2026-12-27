@@ -13,9 +13,17 @@ priv service Speaker {
     fn close()
 }
 
-priv layer Alsa: Speaker needs { SoundOutput } {
-    fn open() -> bool { SoundOutput.open() != 0 }
-    fn write(pcm: [i16]) -> i32 { SoundOutput.write(pcm) }
+priv layer Alsa: Speaker needs { SoundOutput, std.sys.Stdio } {
+    fn open() -> bool {
+        if SoundOutput.open() != 0 { return true }
+        std.sys.Stdio.eprintln("Audio unavailable: could not open the default ALSA device. Continuing silently.")
+        false
+    }
+    fn write(pcm: [i16]) -> i32 {
+        let n = SoundOutput.write(pcm)
+        if n < 0 { std.sys.Stdio.eprintln("Audio stopped: ALSA write failed. Continuing silently.") }
+        n
+    }
     fn close() { SoundOutput.close() }
 }
 

@@ -145,7 +145,8 @@ priv fn HudFrame.button(mut p: HudFrame, r: HudBox, b: b3d.HudButton) {
 
 priv fn HudFrame.menu(mut p: HudFrame, hud: b3d.Hud, top: f32, bottom: f32) -> HudBox {
     let paired = hud.guide.len() > 6 && p.w >= 320.0
-    let w = (p.w-16.0).min(if paired { 320.0 } else if hud.menu_text == "" && hud.guide.len() == 0 && hud.menu.len() <= 3 { 176.0 } else { 248.0 })
+    let base = if paired { 320.0f32 } else if hud.menu_text == "" && hud.guide.len() == 0 && hud.menu.len() <= 3 { 176.0 } else { 248.0 }
+    let w = (p.w-16.0).min(base.max((span(hud.menu_caption)+24.0).min(320.0)))
     let inner = w-24.0
     let caption = if hud.menu_caption == "" { 0.0f32 } else { 12.0 }
     let title = if hud.menu_title == "" { 0.0f32 } else { 20.0 }
@@ -154,9 +155,16 @@ priv fn HudFrame.menu(mut p: HudFrame, hud: b3d.Hud, top: f32, bottom: f32) -> H
     let guide = std.num.min(hud.guide.len(), 6*columns)
     let guide_rows = (guide+columns-1)/columns
     let gap = if lines.len()+guide > 0 { 5.0f32 } else { 0.0 }
-    let body = 24.0 + caption + title + (lines.len()+guide_rows).to_f32()*11.0 + gap
-    let split = hud.menu.len() > 4 || body + hud.menu.len().to_f32()*26.0 > bottom-top
-    let cols = if split && hud.menu.len() > 1 && inner >= 180.0 { 2u64 } else { 1u64 }
+    let space = if lines.len() > 0 && guide > 0 { 4.0f32 } else { 0.0 }
+    let body = 24.0 + caption + title + (lines.len()+guide_rows).to_f32()*11.0 + gap + space
+    // A short row of controls can leave room for two columns of help
+    // without halving the glyph size. Never compress a long button label.
+    let third = (inner-8.0)/3.0
+    let trio = hud.menu.len() == 3 && guide > 0 && for b in hud.menu {
+        if b.price != "" || span(shortcut(b.key))+20.0+span(b.label) > third { break false }
+    } else { true }
+    let split = hud.menu.len() > 4 || hud.menu_low && hud.menu.len() == 4 || body + hud.menu.len().to_f32()*26.0 > bottom-top
+    let cols = if trio { 3u64 } else if split && hud.menu.len() > 1 && inner >= 180.0 { 2 } else { 1 }
     let rows = (hud.menu.len()+cols-1)/cols
     let h = body + rows.to_f32()*26.0
     let x = ((p.w-w)*0.5).floor()
@@ -172,6 +180,7 @@ priv fn HudFrame.menu(mut p: HudFrame, hud: b3d.Hud, top: f32, bottom: f32) -> H
     p.label(box(x+12.0,at,inner,title), hud.menu_title, if span(hud.menu_title)*2.0 <= inner { 2.0 } else { 1.0 }, PAPER)
     at += title + 4.0
     for line in lines { p.label(box(x+12.0,at,inner,11.0), line, 1.0, PAPER); at += 11.0 }
+    at += space
     let cell = inner/columns.to_f32()
     for i in 0..guide {
         let line = hud.guide[i]
@@ -279,6 +288,20 @@ test "native HUD keeps navigation hints and the end of a two-column guide" (seed
     assert full.unit == 2.0 && full.words.len() == plain.words.len()+4*7
     for c in "←→‹›·Ⅱ".chars() { assert glyph(c) != glyph('?') && glyph(c) != 0 }
     assert shortcut(27) == "ESC" && shortcut(13) == "ENTER"
+
+    h.title = "Flight"
+    h.menu_caption = "Field notes  ·  Morning  ·  Navigation guide"
+    h.menu_text = "Use the compass to stay on course. Find the airfield before dusk."
+    h.menu = [b3d.HudButton { key: 'p', label: "Resume" }, b3d.HudButton { key: 'r', label: "Retry" },
+              b3d.HudButton { key: 'm', label: "Main menu" }]
+    let small = native_hud(h,b3d.Camera {},800.0,450.0,0.0,0.0)
+    assert small.unit == 2.0 && small.targets[1].area.w >= span(h.menu_caption)+24.0
+    assert small.targets[2].area.y == small.targets[4].area.y
+    for i in 2u64..5 {
+        let target = small.targets[i]
+        let r = target.area
+        assert small.at(2.0*r.x+r.w,2.0*r.y+r.h) is .Some(hit) && hit.key == h.menu[i-2].key
+    }
 }
 
 test "native HUD consumes a press and its drag across frames and window sizes" (seed: u64, mut t: std.Tape) {

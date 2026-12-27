@@ -14,7 +14,9 @@ provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
 `play` stays silent. Both entry points bypass audio entirely with `--keys`.
 Only the live window tries to open the default ALSA playback stream. The
 bridge loads `libasound.so.2` at runtime. A missing library or unavailable
-device leaves the game silent. No ALSA headers or package install are required.
+device leaves the game silent. The host reports an open or fatal write
+failure once on stderr. Set `B3D_MUTE=1` to skip device access and the
+mixer entirely. No ALSA headers or package install are required.
 
 ## What plays
 
