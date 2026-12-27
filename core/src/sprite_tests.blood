@@ -43,3 +43,40 @@ test "sprites pick the frontmost covered texel after pivot, flips and fitting" {
     assert s.pick(Input { aspect: 4.0, mouse: math.Vec2.new(0.24,0.1) }) == 0
     assert s.pick(Input { aspect: 4.0, mouse: math.Vec2.new(0.26,0.1) }) == 1
 }
+
+test "fractional sprite picks keep the original texel grid when clipped" {
+    let s = Sprites { width: 8, height: 4 }
+    // The region is a checkerboard with a transparent gutter on all sides.
+    let pixels = Vec.filled(6*4*4,0u8)
+    for k in [8u64,10,13,15] { pixels[4*k+3] = 128 }
+    s.set_atlas(6,4,move pixels)?
+    let frame = SpriteFrame { x: 1, y: 1, w: 4, h: 2, px: 1.0, py: 0.5 }
+    s.items = [Sprite { frame, x: 3.25, y: 1.625, sx: -1.5, sy: 1.25, id: 7 }]
+    // Sample every quarter pixel including the exact texel boundaries.
+    // After the flip only 1/4 pixel of the leftmost column remains.
+    for y in 0u64..16 {
+        for x in 0u64..32 {
+            let i = Input { aspect: 2.0, mouse: math.Vec2.new(x.to_f32()/32.0,y.to_f32()/16.0) }
+            let top = x < 1 || x >= 7 && x < 13
+            let hit = x < 19 && y >= 4 && y < 14 && (y < 9) == top
+            assert s.pick(i) == (if hit { 7 } else { 0 })
+        }
+    }
+}
+
+test "replay distinguishes sprite frames and order without altering the pose" {
+    let s = Stage { scene: Scene { name: "flips" }, set: Session.new(), cast: Cast { models: [], troubles: [] } }
+    let hash = pose(s.scene,s.set.lib,s.cast).hash
+    assert s.snapshot(hash,.Null).done().get_view("sprite_hash").is_none()
+    s.sprites.set_atlas(2,1,[255,0,0,255, 0,255,0,255])?
+    let a = Sprite { frame: SpriteFrame { w: 1, h: 1 }, x: 4.0, y: 5.0 }
+    let b = Sprite { frame: SpriteFrame { x: 1, ..a.frame }, ..a }
+    s.sprites.items = [a,b]
+    let first = word(s.snapshot(hash,.Null).done(),"sprite_hash")
+    assert first.len() == 16
+    s.sprites.items = [a,a]
+    assert word(s.snapshot(hash,.Null).done(),"sprite_hash") != first
+    s.sprites.items = [b,a]
+    let reversed = s.snapshot(hash,.Null).done()
+    assert word(reversed,"sprite_hash") != first && word(reversed,"hash") == hash
+}

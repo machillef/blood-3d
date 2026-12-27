@@ -5,6 +5,12 @@ the DOM HUD. Set `clear` to a background colour to skip the 3D passes.
 Native scripts can exercise the same timing and picking; native pictures
 and the 3D pose hash omit sprites.
 
+When `items` is nonempty, native replay snapshots and browser `tell()`
+also return `sprite_hash`. It covers the logical size, clear mode and
+ordered draw rows, including source frames, transforms, tint and opacity.
+It excludes atlas bytes, pick IDs and GPU output. Compare it separately
+from `hash` and check pixels for rendering changes.
+
 In `Game.start`, supply one top-down, straight-alpha RGBA8 atlas (up to
 2048×2048). Here `pixels` is a `Vec<u8>` made by the game:
 
@@ -28,7 +34,8 @@ s.sprites.items.push(b3d.Sprite { frame, x: 160.0, y: 90.0, sx: -1.0, tint: 0xff
 
 - `width` and `height` default to 320×180 logical pixels, fitted and centred.
   `(x,y)` places the pivot `(px,py)` measured from the region's top left
-  in source pixels. Negative scales mirror around the pivot.
+  in source pixels. Negative scales mirror around the pivot. Picking and
+  drawing include the top and left edges and exclude the bottom and right.
 - Clips use elapsed 60 Hz ticks. Pass `false` to hold the last frame.
   Zero-duration frames are skipped. Empty clips and invalid regions draw nothing.
 - Sampling is nearest, with no atlas padding required. Tint multiplies
@@ -48,12 +55,21 @@ tools/build-web.sh sunfin_web games/sunfin/scene.json sunfin Sunfin
 node tests/verify_sprites.mjs dist/sunfin.html build/sunfin
 ```
 
-Use the [browser prerequisites](verification.md#native-and-browser).
+Use the [browser prerequisites](verification.md#native-and-browser) and
+Python 3. The browser must expose `WEBGL_lose_context`.
 The script saves captures and `report.json`, including the offline page
 digest, renderer and ticks. At tick zero it hides one fish and reverses
 its order with its glow in the GPU stream, then restores the normal draw.
-It also exercises pointer input, restart, timeout and context restoration
-where available. After 12 warm-up frames it measures ten groups of 12
+It exercises pointer input, restart and timeout.
+
+With scene nodes present, Sunfin draws the swimmers over the 3D scene.
+The check mounts the renderer tests' textured GLB in the same offline
+game (`mixed.html`). It samples both materials and sprites, suppresses
+each layer separately and clicks adjacent pixels of a clipped, scaled
+fish. Both pages must reproduce their pixels on the first restored draw.
+
+Append `--no-bench` to skip the timing run. By default, after 12 warm-up
+frames the script measures ten groups of 12
 tick-and-draw calls at 1280×720, with one synchronous pixel read per group.
 Timings include simulation, submission and the readbacks. Check the
 renderer before comparing timings.

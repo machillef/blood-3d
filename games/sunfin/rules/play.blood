@@ -9,7 +9,8 @@ namespace sunfin_rules
 
 pub impl b3d.Game for Play {
     fn start(mut s: b3d.Stage) -> Play fails { b3d.Fault } {
-        s.sprites.clear = .Some(0x0b1530)
+        // With a 3D backdrop, draw the swimmers over the scene instead of the reef.
+        if s.scene.nodes.len() == 0 { s.sprites.clear = .Some(0x0b1530) }
         s.sprites.set_atlas(320,224,atlas())?
         let g = Play {}
         g.draw(mut s)
@@ -44,7 +45,7 @@ pub impl b3d.Game for Play {
     }
 }
 
-priv fn swimmer(n: u64, t: u64) -> b3d.Sprite {
+priv fn swimmer(n: u64, t: u64, overlay: bool) -> b3d.Sprite {
     let start = [52u64,342,148,471,246,134,299,173]
     let depth = [48.0f32,47.0,83.0,116.0,117.0,49.0,84.0,118.0]
     let step = (start[n]-32+t*(5+n%4)/12)%492
@@ -54,21 +55,29 @@ priv fn swimmer(n: u64, t: u64) -> b3d.Sprite {
     let clip = [mid,b3d.SpriteFrame { x: 0, ticks: 7, ..mid },mid,b3d.SpriteFrame { x: 56, ticks: 9, ..mid }]
     let frame = if n < 5 { b3d.sprite_frame(clip,t+9*n,true) }
         else { b3d.SpriteFrame { x: 84, y: 180, w: 24, h: 21, px: 12.0, py: 10.0 } }
-    b3d.Sprite { frame, x, y, sx: if step < 246 { 1.0 } else { -1.0 }, id: n.to_u32()+1 }
+    let p = b3d.Sprite { frame, x, y, sx: if step < 246 { 1.0 } else { -1.0 }, id: n.to_u32()+1 }
+    if overlay && n == 0 {
+        // A larger foreground fish enters from the left, pivoted near its tail.
+        p.x -= 46.0
+        p.frame.px = 9.0; p.frame.py = 8.0
+        p.sx *= 1.25; p.sy = 1.75
+    }
+    p
 }
 
 priv fn Play.draw(g: Play, mut s: b3d.Stage) {
-    reef(mut s.sprites.items,g.age)
+    let overlay = s.sprites.clear.is_none()
+    if overlay { s.sprites.items.clear() } else { reef(mut s.sprites.items,g.age) }
     let glow = b3d.SpriteFrame { x: 200, y: 180, w: 42, h: 42, px: 21.0, py: 21.0 }
     for n in 0u64..8 {
         if n < 5 && g.caught[n] { continue }
-        let p = swimmer(n,g.age)
+        let p = swimmer(n,g.age,overlay)
         s.sprites.items.push(b3d.Sprite { frame: glow, x: p.x, y: p.y, sx: 1.5, sy: 1.5,
             tint: if n < 5 { 0xffed69 } else { 0x460e62 }, alpha: 0.6 })
         s.sprites.items.push(p)
     }
     if g.score > 0 && g.score < 5 && g.left > 0 && g.age-g.when < 26 {
-        let p = swimmer(g.last,g.when)
+        let p = swimmer(g.last,g.when,overlay)
         let u = (g.age-g.when).to_f32()/26.0
         for j in 0u64..11 {
             let (a,b) = std.f32.sin_cos(j.to_f32()*0.5712)
