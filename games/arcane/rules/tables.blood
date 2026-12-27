@@ -1,8 +1,6 @@
 /// What every tower, enemy, wave and boon is worth. Change the game here.
 namespace courtyard
 
-/// Where towers can stand. The road is in scene.json.
-const PADS: [(f32, f32); 8] = [(-7.2, 1.85), (-4.3, -0.10), (-4.5, -4.40), (-1.2, 2.35), (1.2, -2.35), (4.3, 0.10), (4.5, 4.40), (7.2, -1.85)]
 const ARCANE: u8 = 1
 const PYRO: u8 = 2
 const FROST: u8 = 3
@@ -11,7 +9,7 @@ const METEOR: u8 = 5
 const TOWERS: [str; 5] = ["", "Arcane", "Pyro", "Frost", "Storm"]
 /// The sounds of their shots, from sounds/audio.json.
 const SHOTS: [str; 5] = ["", "arcane", "pyro", "frost", "storm"]
-const ROLES: [str; 5] = ["", "Arcane: fast, one enemy at a time", "Pyro: blasts groups, cannot hit bats", "Frost: slows enemies", "Storm: jumps between enemies"]
+const ROLES: [str; 5] = ["", "Arcane: fast, one enemy at a time", "Pyro: blasts groups, ground only", "Frost: slows enemies", "Storm: jumps between enemies"]
 const COLORS: [u32; 6] = [0xffffff, 0xa24dff, 0xff5a0a, 0x35ccff, 0xffc21a, 0xff4a0a]
 
 @derive(Copy) struct Power {
@@ -21,6 +19,7 @@ const COLORS: [u32; 6] = [0xffffff, 0xa24dff, 0xff5a0a, 0x35ccff, 0xffc21a, 0xff
     slow: f32 = 0.0
     chill: f32 = 0.0
     jumps: u64 = 0
+    pierce: bool = false
 }
 priv fn power(kind: u8, level: u8) -> Power {
     if kind == ARCANE {
@@ -42,37 +41,63 @@ priv fn power(kind: u8, level: u8) -> Power {
     }
 }
 
-const SLIME: u8 = 0
-const DROP: u8 = 1
-const BLOB: u8 = 2
-const GOBLIN: u8 = 3
-const GOLEM: u8 = 4
-const BAT: u8 = 5
+const RANKS: [str; 5] = ["", "Barrage", "Wildfire", "Winter", "Tempest"]
+const FOCUS: [str; 5] = ["", "Piercer", "Mortar", "Glacier", "Fork"]
+const SPECIALTY: [str; 5] = [
+    "", "Slow, long shots +60% vs armor", "Heavy rounds, half blast radius"
+    "78% slow in a smaller area", "Double damage, one jump"
+]
+const TARGETS: [str; 3] = ["First", "Strong", "Air"]
+const PREFER: [str; 3] = ["Attack the leader", "Most health first", "Flying enemies first"]
+
+const SCARAB: u8 = 0
+const HATCHLING: u8 = 1
+const BROOD: u8 = 2
+const HOUND: u8 = 3
+const SIEGE: u8 = 4
+const WING: u8 = 5
 const KING: u8 = 6
+const ADMIRAL: u8 = 7
+const WYRM: u8 = 8
+
+fn boss(breed: u8) -> bool { breed == KING || breed == ADMIRAL || breed == WYRM }
+fn Enemy.airborne(e: Enemy) -> bool { e.breed == WING || e.breed == WYRM && e.chill <= 0.0 }
 /// `body` is the place in LOOKS. Armor is taken from every hit.
 struct Breed { name: str, body: u64, size: f32, hp: f32, speed: f32, gold: i32, armor: f32 = 0.0, harm: i32 = 1, tall: f32 }
-const BREEDS: [Breed; 7] = [
-    Breed { name: "slime", body: 0, size: 1.0, hp: 66.0, speed: 2.00, gold: 11, tall: 0.95 }
-    Breed { name: "droplet", body: 0, size: 0.6, hp: 30.0, speed: 2.55, gold: 3, tall: 0.8 }
-    Breed { name: "big slime", body: 0, size: 1.3, hp: 165.0, speed: 1.65, gold: 16, tall: 1.3 }
-    Breed { name: "goblin", body: 1, size: 1.0, hp: 48.0, speed: 3.00, gold: 10, tall: 1.5 }
-    Breed { name: "golem", body: 2, size: 1.0, hp: 245.0, speed: 1.25, gold: 24, armor: 9.0, harm: 2, tall: 2.0 }
-    Breed { name: "bat", body: 3, size: 1.0, hp: 58.0, speed: 2.55, gold: 11, tall: 1.1 }
-    Breed { name: "Golem King", body: 4, size: 1.75, hp: 1050.0, speed: 0.80, gold: 150, armor: 6.0, harm: 10, tall: 3.5 }
+const BREEDS: [Breed; 9] = [
+    Breed { name: "scarab", body: 0, size: 1.0, hp: 66.0, speed: 2.00, gold: 11, tall: 0.95 }
+    Breed { name: "hatchling", body: 8, size: 0.6, hp: 30.0, speed: 2.55, gold: 3, tall: 0.8 }
+    Breed { name: "brood carrier", body: 7, size: 1.3, hp: 165.0, speed: 1.65, gold: 16, tall: 1.3 }
+    Breed { name: "hound", body: 1, size: 0.88, hp: 48.0, speed: 3.00, gold: 10, tall: 1.13 }
+    Breed { name: "siege beast", body: 2, size: 0.93, hp: 245.0, speed: 1.25, gold: 24, armor: 9.0, harm: 2, tall: 1.74 }
+    Breed { name: "bloodwing", body: 3, size: 0.89, hp: 58.0, speed: 2.55, gold: 11, tall: 1.1 }
+    Breed { name: "The Hollow King", body: 4, size: 1.44, hp: 1050.0, speed: 0.80, gold: 150, armor: 6.0, harm: 10, tall: 3.33 }
+    Breed { name: "The Drowned Admiral", body: 5, size: 1.06, hp: 1340.0, speed: 0.84, gold: 180, armor: 13.0, harm: 10, tall: 2.49 }
+    Breed { name: "The Ash Wyrm", body: 6, size: 0.94, hp: 1050.0, speed: 0.88, gold: 200, armor: 7.0, harm: 10, tall: 2.02 }
+]
+
+/// Radii of the moving torsos across and along the road, in metres.
+const HULL: [(f32,f32); 9] = [
+    (0.46,0.55), (0.23,0.35), (0.64,0.83), (0.45,0.82), (0.69,0.86), (1.01,0.77)
+    (0.90,0.88), (1.12,1.05), (1.16,0.96)
 ]
 
 /// The nodes that the game copies. Enemies come first, then towers, then effects.
-const LOOKS: [str; 15] = ["slime", "goblin", "golem", "bat", "king", "arcane", "pyro", "frost", "storm", "orb", "shard", "ring", "halo", "disc", "bolt"]
-const TOWER_LOOK: u64 = 4
-const ORB: u64 = 9
-const SHARD: u64 = 10
-const RING: u64 = 11
-const HALO: u64 = 12
-const DISC: u64 = 13
-const BOLT: u64 = 14
+const LOOKS: [str; 30] = [
+    "slime", "goblin", "golem", "bat", "king", "admiral", "wyrm", "brood", "hatchling",
+    "arcane", "pyro", "frost", "storm", "arcane-2", "pyro-2", "frost-2", "storm-2",
+    "arcane-3", "pyro-3", "frost-3", "storm-3", "arcane-focus", "pyro-focus", "frost-focus", "storm-focus",
+    "cinder", "needle", "icicle", "halo", "bolt"
+]
+const TOWER_LOOK: u64 = 8
+const CINDER: u64 = TOWER_LOOK + 17
+const NEEDLE: u64 = CINDER + 1
+const ICICLE: u64 = CINDER + 2
+const HALO: u64 = CINDER + 3
+const BOLT: u64 = CINDER + 4
 
 /// One letter an enemy, a dot for a pause of two seconds. Then the seconds between them.
-const LETTERS: str = "sdBgovK"
+const LETTERS: str = "sdBgovKAW"
 const WAVES: [(str, f32); 10] = [
     ("sssss.sss", 1.15)
     ("sgsgsg.gggg", 0.92)
@@ -105,3 +130,51 @@ const CRYSTAL: u8 = 6
 const PORTAL: u8 = 7
 const FALL: u8 = 8
 const ALL: u8 = 9
+
+const TIDES: [(str, f32); 10] = [
+    ("gssgg.gssgg", 0.81)
+    ("ggvvgg.vvgvg", 0.89)
+    ("ssB.gggg.Bvvv", 0.74)
+    ("ogg.vvvv.oggg", 0.82)
+    ("BBvvv.Bggg.oov", 0.79)
+    ("vvvvvv.gggggg.BBoo", 0.56)
+    ("oBggB.oggggo.vvvv", 0.66)
+    ("oovvv.BBgggg.BBvvvvo", 0.52)
+    ("BooB.gggg.vvvvvv.gggg.BooB", 0.51)
+    ("vvggvv.A...oooo...vvBBvv", 0.57)
+]
+
+const SIEGE_LINES: [(str, f32); 10] = [
+    ("ssssss.gggg", 0.88)
+    ("ggggvv.ssvvgg", 0.76)
+    ("Boggs.ggvvgg", 0.92)
+    ("oo.gggggg.BBvv", 0.82)
+    ("ggBggo.vvvvvv.oB", 0.72)
+    ("oBBogggg.oBBo.vvvv", 0.65)
+    ("vvvvvvvv.BBBB.gggggg.oo", 0.61)
+    ("BooB.vvvv.gggggggg.BooB", 0.54)
+    ("ggggggooo.BBvvvvBB.ooo.gggggg", 0.57)
+    ("oovvvv.W...gggggg...BBBB...oooo", 0.54)
+]
+
+fn Courtyard.order(g: Courtyard, wave: u64) -> (str, f32) {
+    match g.chapter { 1 => TIDES[wave].clone(), 2 => SIEGE_LINES[wave].clone(), _ => WAVES[wave].clone() }
+}
+
+fn Courtyard.pace(g: Courtyard, e: Enemy) -> f32 {
+    let slow = if boss(e.breed) { e.slow * 0.35 } else { e.slow }
+    (1.0-slow) * (if g.chapter == 1 { 1.23 } else { 1.0 })
+}
+
+/// Match the order of BREEDS and the portraits after the seal in icons.png.
+const COUNTERS: [str; 9] = [
+    "Slow ground packs. Strike the bends with Pyro."
+    "Small and quick. Keep Storm near the exit."
+    "Releases three hatchlings. Save a blast for the split."
+    "Fast runners. Frost keeps them in range longer."
+    "Armor absorbs 9 per hit. Upgrade Arcane to Piercer."
+    "Flies over Pyro blasts. Set Storm to target air."
+    "Calls hounds. Save a Surge for the king and his pack."
+    "Storm and Meteor break the Admiral’s shield."
+    "Frost grounds the Wyrm so Pyro can hit it."
+]

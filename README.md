@@ -1,8 +1,19 @@
 # blood-3d
 
-A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 20 commands edit, check, audit, export and draw it from the **command line** and over **MCP**, without a window.
+A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 21 commands edit, check, audit, export and draw it from the **command line** and over **MCP**, without a window.
 
 > Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
+
+![Sun Court during the eighth wave of Arcane Courtyard, drawn in WebGL2](docs/renders/web-arcane.png)
+
+[Arcane Courtyard](#arcane-courtyard) is the browser showcase. Build an offline copy with Blood 0.0.24 and the WebAssembly linker on your path.
+
+```sh
+tools/build.sh check
+tools/build-web.sh arcane_web games/arcane/scene.json arcane "Arcane Courtyard"
+```
+
+Open `dist/arcane.html` directly in a desktop WebGL2 browser. [Lighting and rendering](docs/rendering.md) covers the presets, material examples, diagnostic views and timing tools.
 
 ![The little observatory](docs/renders/observatory.png)
 
@@ -76,7 +87,7 @@ blood-3d filmstrip robot.glb --clip Walk --frames 8              # contact sheet
 blood-3d export scene.json --out scene.glb --preset unreal       # full glTF 2.0 + .manifest.json handoff
 ```
 
-`view` and `watch` reload when the scene or one of its GLB files changes. `blood-3d export` writes a scene back out as one glTF 2.0 GLB with `cameras` and `KHR_lights_punctual` (sun + point lamps). Pass `--rig` to keep live skeletons, skins, model animation clips, and node `Motion` tracks instead of baking one static pose, or `--preset unreal` / `--preset three` to enable `--rig` and emit a sibling `.manifest.json` (hierarchy, markers, collider AABBs, lights, environment, camera, and clips) for direct UE5 Interchange or Three.js import.
+`view` and `watch` reload when the scene or one of its GLB files changes. `blood-3d export` writes a scene back out as one glTF 2.0 GLB with `cameras` and `KHR_lights_punctual` (sun, point lamps and spotlights). Pass `--rig` to keep live skeletons, skins, model animation clips, and node `Motion` tracks instead of baking one static pose, or `--preset unreal` / `--preset three` to enable `--rig` and emit a sibling `.manifest.json` (hierarchy, markers, collider AABBs, lights, environment, camera, and clips) for direct UE5 Interchange or Three.js import.
 
 <details><summary>Animation contact sheet (<code>blood-3d filmstrip games/sunstone/scene.json --frames 8</code>)</summary>
 
@@ -113,9 +124,9 @@ build/lamplighter --keys "40 w, 1 e, 60" --out end.png # the same game from a sc
 ```
 
 - **Walking** (`Walker`) slides an upright capsule along the triangles of the models. Walls are taken once, where things stand at the start.
-- **Scripts** say how many ticks and which keys. The same script always ends in the same state and hash, so an agent can play and check a game.
+- **Scripts** give the tick count and optional held keys. Add `@0.25:0.75` to move the pointer to a fraction of the viewport from the top left. Append `:left` or `:right` for a one-tick click. The pointer stays there until moved. Use the same script at 16:9 in [native and browser checks](docs/rendering.md#compare-two-runs).
 - **2.5D & 3D cameras** (`Camera.ortho`) support both perspective 3D (`ortho: 0`) and orthographic/isometric 2.5D (`ortho > 0`), with matching screen-to-world raycasting, ground picking, and 3D-to-2D projection (`pick.blood`).
-- **Browser games (100% pure Blood, zero Three.js)**: `web/` (`b3d_web`) compiles any `b3d.Game` directly to `wasm32-unknown-unknown` with a pure-Blood WebGL2 PBR renderer (normal/roughness/metallic/AO/glow maps, GPU skeletal skinning, 2048x2048 sun shadow map, up to 8 dynamic point lights, HDR bloom, Khronos PBR Neutral & AgX Filmic tone mapping), procedural WebAudio synth cues, world-projected HUD bars/popups, and a thin `web/host/host.js` bridge (about 420 lines of JavaScript for WebGL2, sound and the page). `pack/` (`b3d_pack`) bundles everything into both a web directory (`dist/<name>/`) and a single offline `.html` file (`dist/<name>.html`).
+- **Browser games** compile a `b3d.Game` to `wasm32-unknown-unknown`. [The WebGL2 renderer](web/src) handles GPU skinning, PBR materials, sky and local reflections, shadows, contact shading, bloom and display conversion in Blood. [The host](web/host/host.js) binds WebGL2, the page, browser storage and Web Audio. [The packer](pack/) writes both a directory and one self-contained HTML file. The offline build uses `DecompressionStream`. Prefix the build with `B3D_RAW=1` for a larger uncompressed file on browsers without it.
 
 ![Sunstone Citadel — 2.5D Isometric WebGL2 in pure Blood](docs/renders/web-sunstone-25d.png)
 
@@ -141,19 +152,38 @@ Run the default build again before sharing or verifying the offline file.
 
 [`games/sunstone`](games/sunstone) (**Sunstone Citadel**) is a 2.5D/3D pure-Blood action-tactics courtyard defense game (press `C` to toggle live between 2.5D Isometric Orthographic and 3D Perspective Orbit, `WASD` to move, Click/`Space` for Solar Bolts, `Q` for Solar Nova, `Shift` to Dash, `1`/`2`/`3` to build Arcane/Ember/Frost turrets, `U` to upgrade, `N` for next wave). Both `games/lamplighter` and `games/sunstone` run from the exact same Blood rules on native Vulkan, headless scripted tests, and browser WebGL2 (`0.03–0.27 ms/tick` in Chromium Wasm).
 
-![Arcane Courtyard](docs/renders/web-arcane.png)
+### Arcane Courtyard
 
-[`games/arcane`](games/arcane) (**Arcane Courtyard**) is a tower defense to play in the browser with the mouse, from start to end in about seven minutes: four towers with three levels, ten waves, a blessing to choose after every second wave, a meteor, and the Golem King. All its numbers are in [`tables.blood`](games/arcane/rules/tables.blood), and [`models.py`](games/arcane/art/models.py) makes all its models.
+Hold the crystal for ten waves in each of three courts. Sun Court teaches the four towers, Tidewatch bends back on itself around the lighthouse and Cinder Gate splits the march across two roads. Each has its own boss. Veteran starts with twelve lives and tougher enemies.
 
-- **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. Their pictures come from `icons.png` beside the scene, a row of squares picked by number (Arcane Courtyard makes its own in [`icons.py`](games/arcane/art/icons.py)), and a button's note shows only under the pointer. The native window does not show the HUD yet.
-- **`Stage.fx`** offers `sparks`, `smoke`, `fire`, `flash`, `trail`, `streak` and `blast`, as in `s.fx.blast(at, 0xff7a20, 2.0)`. The card draws all of them, up to 1500 spots, in one call. No rule can read them and they are not in the hash. They are drawn after see-through models, so one behind glass looks as if it were in front. Browser only for now.
+- Click a sun mark to build. Use Frost to slow packs, Storm against fliers and Pyro for groups on the ground. Click an enemy to focus fire. A second press of `Q` calls a meteor onto the marked foe or the leader.
+- Click the wave counter to scout. Start the next wave early for bonus gold. Choose a blessing after each pair of waves before the last.
+- Select a tower to change target priority or choose its final upgrade. A rank III tower can spend 90 gold for an eight-second Surge once per wave. Press `P` for the full controls.
+- Winning unlocks the next court. Earn stars for holding the crystal, killing the boss and finishing at full health. Retry a lost wave from its build window. The browser keeps a local checkpoint and separate records for each difficulty when storage is available. Keep the HTML at the same location in the same browser profile.
+
+[Replay the campaign](games/arcane/verification.md) on native and WebAssembly, inspect the [rules](games/arcane/rules/) or [rebuild the original art](games/arcane/art/README.md).
+
+```sh
+build/arcane --scene games/arcane/scene.json --keys "$(cat games/arcane/campaign.keys)" --at 23792,48148,72504
+# With Node, Playwright and Chromium installed
+node tests/verify_web.mjs dist/arcane.html build/web-verify arcane
+node tools/web-frame.mjs dist/arcane.html build/combat --quality high --native build/arcane \
+  --size 1280x720 --script games/arcane/campaign.keys --at 390,442,16174,21698
+```
+
+The meteor and wave eight images on this page use ticks 442 and 16174 of this run. Use `--save FILE` and `--load FILE` to carry a checkpoint between scripted runs. Browser scripts use a dedicated test slot and start from an empty journal by default.
+
+### Browser game tools
+
+- **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. Assign `HudStat.key` to make a counter clickable. Arcane opens a report from the wave counter and lists portraits, health and advice with `Hud.guide` rows (`HudLine`). Their pictures come from `icons.png` beside the scene, a row of squares picked by number (Arcane Courtyard makes its own in [`icons.svg`](games/arcane/art/icons.svg)), and a button's note shows on hover or keyboard focus. An optional `hud.css` beside the scene styles both packages. Use `Hud.menu_style` to give a menu a CSS class, `Hud.menu_caption` and `HudStat.caption` for short labels, and `Input.hover_key` for previews. The native window does not show the HUD yet.
+- **[`Stage.fx`](docs/rendering.md#effects-in-webgl)** draws browser particles, shields, fire and shock waves. For example, `s.fx.blast(at, 0xff7a20, 2.0)` throws hot fragments, sparks and smoke. They have their own random stream and stay out of the pose hash.
 
 ![A meteor strikes in Arcane Courtyard](docs/renders/web-effects.png)
 
 - **`Stage.sound`** plays a sound by name, and `Stage.music` selects a piece. Use [blood-audio](https://github.com/machillef/blood-audio) `export` to write `sounds` beside the scene. WAV is the default; `--codec opus` reduces download size for browsers with Ogg Opus decoding. Both pack modes use the manifest. The browser respects `bus`, `cooldown` (ms, 40 if absent), `polyphony`, `priority` and `duck` (music attenuation in dB). Up to 32 effects play concurrently. After unlocking audio, `__B3D.volume("music", 0.5)` adjusts a bus from 0 to 1; custom effect buses feed `sfx`. `Stage.tone` and `Stage.noise` need no files.
 - **`Stage.spawn`** puts one more of a node in the scene while the game runs.
 - Not there yet: moving obstacles and ray-traced reflections in the WebGL2 backend.
-- `blood-3d pace SCENE` measures how fast a scene plays. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
+- `blood-3d pace SCENE` measures how fast a scene plays. The same `pace` call is available over MCP. It samples the live pose, bounds and draw work after ten warm-up frames. Run one measurement at a time. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
 
 ### Tempest Ridge
 
@@ -241,10 +271,10 @@ At 64 passes, reflections take 0.8 s of the observatory (30% on top) and 0.3 s o
 
 ## Limits
 
-- Linux only. The window needs X11 or XWayland, and the program links to `libX11` even when it draws without a window.
-- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness, occlusion and glow textures, vertex colours, skins and clips. Not drawn: second UV maps, shape keys and `KHR_texture_transform` (`inspect` lists what a file has of these). Draco and meshopt compressed GLBs are refused as `bad_glb`.
+- The native program runs on Linux. Its window needs X11 or XWayland. The program links to `libX11` even when drawing headlessly. The offline HTML runs in a desktop browser.
+- Models use GLB with embedded PNG or JPEG textures. Colour, normals, metallic-roughness and clearcoat use the first UV set. Occlusion and emission can each select the first or second set. Shape keys and `KHR_texture_transform` remain unsupported. Draco and meshopt compressed GLBs are refused as `bad_glb`.
 - Reflections have one bounce: a mirror in a mirror shows only the sky. A scene of more than a million triangles, or whose search trees need more than 128 MB, mirrors only the sky as well.
-- At most 8 point lights.
+- Up to 24 local light slots, including eight shadow casters. Hidden fills can share slots across rooms. See [light sources](docs/rendering.md#light-sources) for the rules and preset differences.
 - Hashes and scene files are exact. Pictures are the same on one card and driver, not across cards.
 - `validate` compares boxes and rays, not exact surfaces, so mark intended contact with `allow`.
 

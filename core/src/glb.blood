@@ -148,13 +148,15 @@ pub fn read_glb(file: [u8]) -> Model fails { Fault } {
     gather(doc.root(), bin)?
 }
 
-const KNOWN: str = "KHR_materials_emissive_strength KHR_mesh_quantization"
+const KNOWN: str = "KHR_materials_emissive_strength KHR_materials_clearcoat KHR_materials_diffuse_transmission KHR_mesh_quantization"
 priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
     if !root.is_object() { fail broken("its JSON is not an object") }
+    let needs_transmission = false
     if root.get("extensionsRequired") is .Some(all) {
         if !all.is_array() { fail broken("\"extensionsRequired\" must be a list") }
         for i in 0..all.len() {
             let name = if all.at(i) is .Some(e) { e.as_str() ?? "" } else { "" }
+            if name == "KHR_materials_diffuse_transmission" { needs_transmission = true }
             if !KNOWN.split(" ").contains(name) { fail broken("it needs the extension $name, which is not supported") }
         }
     }
@@ -162,14 +164,14 @@ priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
     // The place of each used image in the model.
     let places: Vec<Option<u64>> = [Option<u64>.None for _ in 0..size_of(root, "images")]
     for i in 0..size_of(root, "materials") {
-        let one = read_material(root, bin, i, mut m, mut places)?
+        let one = read_material(root, bin, i, needs_transmission, mut m, mut places)?
         m.materials.push(one)
     }
     // Used by parts that name no material.
     m.materials.push(Material { name: "default", roughness: 0.8 })
     let (vertices, corners) = (0u64, 0u64)
     for i in 0..size_of(root, "meshes") {
-        let one = read_mesh(root, bin, i, m.materials, mut vertices, mut corners, mut m.warnings)?
+        let one = read_mesh(root, bin, i, mut m.materials, mut vertices, mut corners, mut m.warnings)?
         m.meshes.push(one)
     }
     let order = read_bones(root, mut m)?
@@ -198,7 +200,7 @@ priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
 
 priv fn note(mut all: Vec<str>, says: str) { if !all.contains(says) { all.push(says.clone()) } }
 
-priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, mut places: Vec<Option<u64>>) -> Material fails { Fault } {
+priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, needs_transmission: bool, mut m: Model, mut places: Vec<Option<u64>>) -> Material fails { Fault } {
     let v = element(member(root, "materials")?, i)?
     let out = Material { name: label(v, "material $i"), metallic: 1.0, roughness: 1.0 }
     let what = "material \"${out.name}\""
@@ -208,9 +210,9 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
         out.color = math.Vec4.new(c[0], c[1], c[2], c[3])
         out.metallic = real(pbr, "metallicFactor", what, 1.0)?.max(0.0).min(1.0)
         out.roughness = real(pbr, "roughnessFactor", what, 1.0)?.max(0.0).min(1.0)
-        if pbr.get("baseColorTexture") is .Some(t) { out.image = read_image(root, bin, t, "$what: its colour texture", mut m, mut places)? }
+        if pbr.get("baseColorTexture") is .Some(t) { out.image = read_image(root, bin, t, "$what: its colour texture", false, mut out.single_level[0], mut m, mut places)? }
         if pbr.get("metallicRoughnessTexture") is .Some(t) {
-            out.rough_map = read_image(root, bin, t, "$what: its metallic-roughness texture", mut m, mut places)?
+            out.rough_map = read_image(root, bin, t, "$what: its metallic-roughness texture", false, mut out.single_level[2], mut m, mut places)?
             // Without the texture the factors alone would turn most surfaces into metal.
             if out.rough_map.is_none() { out.metallic = 0.0; out.roughness = 0.6 }
         }
@@ -218,20 +220,69 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
     let glow: [f32; 3] = [0.0; 3]
     reals(v, "emissiveFactor", what, mut glow)?
     let strength: f32 = 1.0
-    if v.get("extensions") is .Some(all) { if all.get("KHR_materials_emissive_strength") is .Some(e) { strength = real(e, "emissiveStrength", what, 1.0)? } }
+    let has_transmission = false
+    if v.get("extensions") is .Some(all) {
+        if all.get("KHR_materials_emissive_strength") is .Some(e) { strength = real(e, "emissiveStrength", what, 1.0)? }
+        if all.get("KHR_materials_clearcoat") is .Some(e) {
+            out.clearcoat = real(e, "clearcoatFactor", what, 0.0)?.max(0.0).min(1.0)
+            out.coat_roughness = real(e, "clearcoatRoughnessFactor", what, 0.0)?.max(0.0).min(1.0)
+            if e.get("clearcoatTexture") is .Some(t) {
+                out.coat_map = read_image(root, bin, t, "$what: its clearcoat texture", false, mut out.single_level[5], mut m, mut places)?
+            }
+            if e.get("clearcoatRoughnessTexture") is .Some(t) {
+                out.coat_rough_map = read_image(root, bin, t, "$what: its clearcoat roughness", false, mut out.single_level[6], mut m, mut places)?
+            }
+            if e.get("clearcoatNormalTexture") is .Some(t) {
+                out.coat_normal = read_image(root, bin, t, "$what: its clearcoat normal", false, mut out.single_level[7], mut m, mut places)?
+                out.coat_relief = real(t, "scale", what, 1.0)?
+            }
+        }
+        if all.get("KHR_materials_diffuse_transmission") is .Some(e) {
+            has_transmission = true
+            if e.get("diffuseTransmissionTexture").is_some() || e.get("diffuseTransmissionColorTexture").is_some() {
+                if needs_transmission { fail broken("$what requires diffuse transmission textures, which are not supported") }
+                note(mut m.warnings, "$what uses textures for diffuse transmission, so it is drawn without transmission")
+            } else {
+                let c: [f32; 3] = [1.0; 3]
+                let painted = reals(e, "diffuseTransmissionColorFactor", what, mut c)?
+                for k in 0..3 { c[k] = c[k].max(0.0).min(1.0) }
+                out.translucency = real(e, "diffuseTransmissionFactor", what, 0.0)?.max(0.0).min(1.0)
+                if painted || out.translucency > 0.0 {
+                    out.transmission_color = .Some(math.Vec3.new(c[0],c[1],c[2]))
+                }
+            }
+        }
+    }
     out.glow = math.Vec3.new(glow[0], glow[1], glow[2]).scale(strength)
     if v.get("normalTexture") is .Some(t) {
-        out.normal_map = read_image(root, bin, t, "$what: its normal texture", mut m, mut places)?
+        out.normal_map = read_image(root, bin, t, "$what: its normal texture", false, mut out.single_level[1], mut m, mut places)?
         out.relief = real(t, "scale", what, 1.0)?
     }
     if v.get("emissiveTexture") is .Some(t) {
-        out.glow_map = read_image(root, bin, t, "$what: its glow texture", mut m, mut places)?
+        out.glow_uv1 = natural(t, "texCoord", what, .Some(0))? == 1
+        out.glow_map = read_image(root, bin, t, "$what: its glow texture", out.glow_uv1, mut out.single_level[3], mut m, mut places)?
         // The factor alone would light up all of it.
-        if out.glow_map.is_none() { out.glow = math.Vec3.ZERO }
+        if out.glow_map.is_none() { out.glow = math.Vec3.ZERO; out.glow_uv1 = false }
     }
     if v.get("occlusionTexture") is .Some(t) {
-        out.shade_map = read_image(root, bin, t, "$what: its occlusion texture", mut m, mut places)?
+        out.shade_uv1 = natural(t, "texCoord", what, .Some(0))? == 1
+        out.shade_map = read_image(root, bin, t, "$what: its occlusion texture", out.shade_uv1, mut out.single_level[4], mut m, mut places)?
+        if out.shade_map.is_none() { out.shade_uv1 = false }
         out.shade = real(t, "strength", what, 1.0)?.max(0.0).min(1.0)
+    }
+    if v.get("extras") is .Some(extras) && extras.is_object() {
+        // A declared glTF extension wins even when its factor is zero
+        // or its optional texture is unavailable.
+        if !has_transmission {
+            out.translucency = real(extras, "blood_translucency", what, 0.0)?.max(0.0).min(1.0)
+        }
+        if out.glow_uv1 && extras.get("blood_irradiance") is .Some(t) { out.irradiance = t.as_bool() ?? false }
+        if extras.get("blood_water") is .Some(w) { out.water = .Some(read_water(w.to_value(), "$what water")?) }
+        if extras.get("blood_prism") is .Some(p) { out.prism = .Some(read_prism(p.to_value(), "$what prism")?) }
+        out.glow_depth = real(extras, "blood_glow_depth", what, 0.0)?.max(0.0).min(1.0)
+        if extras.get("blood_mirror_y").is_some() { out.mirror_y = .Some(real(extras, "blood_mirror_y", what, 0.0)?) }
+        let speed: [f32; 2] = [0.0, 0.0]
+        if reals(extras, "blood_scroll", what, mut speed)? { out.scroll = math.Vec2.new(speed[0], speed[1]) }
     }
     let mode = if v.get("alphaMode") is .Some(a) { a.as_str() ?? "" } else { "OPAQUE" }
     if mode == "MASK" { out.cutoff = real(v, "alphaCutoff", what, 0.5)?.max(0.001) } else if mode == "BLEND" { out.blend = true }
@@ -239,11 +290,16 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, mut m: Model, m
     out
 }
 
-priv fn read_image(root: std.json.DocNode, bin: [u8], t: std.json.DocNode, what: str, mut m: Model, mut places: Vec<Option<u64>>) -> Option<u64> fails { Fault } {
-    if natural(t, "texCoord", what, .Some(0))? != 0 { note(mut m.warnings, "$what uses a second UV map, so it is not drawn"); return .None }
+priv fn read_image(root: std.json.DocNode, bin: [u8], t: std.json.DocNode, what: str, second: bool, mut single: bool, mut m: Model, mut places: Vec<Option<u64>>) -> Option<u64> fails { Fault } {
+    if !second && natural(t, "texCoord", what, .Some(0))? != 0 { note(mut m.warnings, "$what uses a second UV map, so it is not drawn"); return .None }
     if t.get("extensions") is .Some(all) && all.get("KHR_texture_transform") is .Some(_) { note(mut m.warnings, "$what is drawn without its KHR_texture_transform") }
     let .Some(tex) = index_in(t, "index", what, size_of(root, "textures"))? else { fail broken("$what has no index") }
-    let .Some(i) = index_in(element(member(root, "textures")?, tex)?, "source", "texture $tex", places.len())? else { note(mut m.warnings, "$what has no PNG or JPEG image, so it is not drawn"); return .None }
+    let texture = element(member(root, "textures")?, tex)?
+    if index_in(texture, "sampler", "texture $tex", size_of(root, "samplers"))? is .Some(j) {
+        let sampler = element(member(root, "samplers")?, j)?
+        single = natural(sampler, "minFilter", "sampler $j", .Some(9987))? == 9729
+    }
+    let .Some(i) = index_in(texture, "source", "texture $tex", places.len())? else { note(mut m.warnings, "$what has no PNG or JPEG image, so it is not drawn"); return .None }
     if places[i].is_some() { return places[i] }
     let v = element(member(root, "images")?, i)?
     let .Some(view_id) = index_in(v, "bufferView", "image $i", size_of(root, "bufferViews"))? else { fail broken("image $i is a separate file, not inside the GLB") }
@@ -270,7 +326,7 @@ priv fn pack4(v: [f32], i: u64, by: f32) -> u32 {
 priv fn count_of(root: std.json.DocNode, id: u64) -> u64 fails { Fault } { natural(element(member(root, "accessors")?, id)?, "count", "accessor $id", .None)? }
 
 /// `vertices` and `corners` count what the whole file has made so far.
-priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, looks: [Material], mut vertices: u64, mut corners: u64, mut warnings: Vec<str>) -> Mesh fails { Fault } {
+priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut looks: Vec<Material>, mut vertices: u64, mut corners: u64, mut warnings: Vec<str>) -> Mesh fails { Fault } {
     let v = element(member(root, "meshes")?, i)?
     let out = Mesh { name: label(v, "mesh $i"), parts: [] }
     let .Some(all) = v.get("primitives") else { fail broken("mesh $i has no primitives") }
@@ -314,6 +370,30 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, looks: [Material], 
         let index = triangles(raw, mode)
         if mode == 4 && raw.len() % 3 != 0 { fail broken("$what: ${raw.len()} indices do not make whole triangles") }
         let part = Part { verts: [], index: [], material: index_in(p, "material", what, size_of(root, "materials"))? ?? size_of(root, "materials"), skinned: joints.len() > 0 }
+        let shade_uv: Vec<f32> = []
+        if looks[part.material].shade_uv1 || looks[part.material].glow_uv1 {
+            if index_in(a, "TEXCOORD_1", what, many)? is .Some(id) {
+                if count_of(root, id)? != n { fail broken("$what: its attributes have different lengths") }
+                shade_uv = floats(root, bin, id, [2], "second UVs")?
+            } else {
+                // A malformed primitive should not change another one sharing its material.
+                let fallback = looks[part.material].clone()
+                if fallback.shade_uv1 {
+                    note(mut warnings, "$what: its occlusion texture uses a second UV map but TEXCOORD_1 is missing, so it is not drawn")
+                    fallback.shade_map = .None
+                    fallback.shade_uv1 = false
+                }
+                if fallback.glow_uv1 {
+                    note(mut warnings, "$what: its glow texture uses a second UV map but TEXCOORD_1 is missing, so it is not drawn")
+                    fallback.glow_map = .None
+                    fallback.glow_uv1 = false
+                    fallback.irradiance = false
+                    fallback.glow = math.Vec3.ZERO
+                }
+                part.material = looks.len()
+                looks.push(fallback)
+            }
+        }
         let used: u32 = 0
         for x in joints { used = std.num.max(used, x) }
         if used > 255 { fail broken("$what uses joint $used, but 255 is the highest") }
@@ -337,9 +417,13 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, looks: [Material], 
                 shade = pack4(c4, 0, 255.0)
             }
             part.vertex(at3(pos, x), up, if uv.len() > 0 { uv[x * 2] } else { 0.0 }, if uv.len() > 0 { uv[x * 2 + 1] } else { 0.0 }, shade, packed, if weights.len() > 0 { pack4(weights, x * 4, 255.0) } else { 0 })
+            if shade_uv.len() > 0 {
+                part.verts[c * STRIDE + 12] = shade_uv[x * 2].to_bits()
+                part.verts[c * STRIDE + 13] = shade_uv[x * 2 + 1].to_bits()
+            }
         }
         part.index = if flat { [c.to_u32() for c in 0..index.len()] } else { index }
-        if uv.len() > 0 && looks[part.material].normal_map.is_some() {
+        if uv.len() > 0 && looks[part.material].needs_tangents() {
             if !flat && index_in(a, "TANGENT", what, many)? is .Some(id) {
                 let along = floats(root, bin, id, [4], "tangents")?
                 for v in 0..n { part.verts[v * STRIDE + 11] = pack_tangent(at3([along[v * 4], along[v * 4 + 1], along[v * 4 + 2]], 0).normalize_or_zero(), if along[v * 4 + 3] < 0.0 { -1.0 } else { 1.0 }) }

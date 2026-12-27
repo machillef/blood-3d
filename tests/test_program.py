@@ -6,6 +6,7 @@ B3D names another binary. Tests that need a graphics card, Xvfb or Blender say s
 """
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -74,12 +75,15 @@ def png(w, h, pixel):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, **material):
+def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, atlas=False, min_filter=None, **material):
     """A GLB with one upright board of 2 x 2 metres that faces +z, with one picture over all of it.
 
     `more` adds that many times 96,000 triangles without any size."""
     corners = [(-1, 0), (1, 0), (1, 2), (-1, 2)]
     parts = [struct.pack("<12f", *[v for x, y in corners for v in (x, y, 0)]), struct.pack("<12f", *[*normal] * 4), struct.pack("<8f", 0, 1, 1, 1, 1, 0, 0, 0), struct.pack("<6I", 0, 1, 2, 0, 2, 3), *images, struct.pack("<16f", *(tangent or (1, 0, 0, 1)) * 4), bytes(16), struct.pack("<16f", *(1, 0, 0, 0) * 4), bytes(288000)]
+    if atlas:
+        coords = (1, 1, 0, 1, 0, 0, 1, 0) if atlas is True else atlas
+        parts.append(struct.pack("<8f", *coords))
     views, blob = [], b""
     for p in parts:
         views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(p)})
@@ -95,9 +99,64 @@ def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=Fa
         "meshes": [{"primitives": [{"material": 0, "indices": 3, "attributes": parts}, *[dots] * more]}],
         **({"skins": [{"joints": [1]}]} if skin else {}),
     }
+    if atlas:
+        parts["TEXCOORD_1"] = len(doc["accessors"])
+        doc["accessors"].append(form(len(views) - 1, "VEC2", 4))
+    if min_filter is not None:
+        doc["samplers"] = [{"minFilter": min_filter}]
+        for t in doc["textures"]:
+            t["sampler"] = 0
     text = json.dumps(doc).encode()
     text += b" " * (-len(text) % 4)
     Path(path).write_bytes(struct.pack("<5I", 0x46546C67, 2, 28 + len(text) + len(blob), len(text), 0x4E4F534A) + text + struct.pack("<2I", len(blob), 0x004E4942) + blob)
+
+
+def light_chart(folder):
+    # UV1 runs in the opposite direction to UV0. The red paint receives
+    # 0.6 linear light and green gets about a quarter of that. Keep both
+    # samples below the Neutral highlight roll-off to test purity.
+    paint = png(16, 16, lambda x, y: (250, 1, 1) if x < 8 else (1, 250, 1))
+    light = png(16, 16, lambda x, y: (255, 255, 255) if x >= 8 else (137, 137, 137))
+    ao = png(16, 16, lambda x, y: (64 if x >= 8 else 192, 0, 0))
+    board(folder / "wall.glb", [paint, light, ao], atlas=True, min_filter=9729,
+          occlusionTexture=dict(index=2, texCoord=1),
+          pbrMetallicRoughness=dict(baseColorTexture=dict(index=0), metallicFactor=0),
+          emissiveFactor=[.6, .6, .6], emissiveTexture=dict(index=1, texCoord=1), extras=dict(blood_irradiance=True))
+    return dict(id="wall", shape=dict(kind="model", file="wall.glb"))
+
+
+def reflected_chart(folder):
+    # The factor defaults to one. The map makes the left third stone,
+    # the middle half metallic, and the right third fully metallic.
+    orm = png(24, 8, lambda x, y: (255, 211, (0, 128, 255)[x // 8]))
+    light = png(8, 8, lambda x, y: (255, 255, 255))
+    board(folder / "wall.glb", [orm, light], atlas=True,
+          pbrMetallicRoughness=dict(metallicRoughnessTexture=dict(index=0)),
+          emissiveFactor=[.55, .55, .55], emissiveTexture=dict(index=1, texCoord=1),
+          extras=dict(blood_irradiance=True))
+    nodes = [dict(id="chart", shape=dict(kind="model", file="wall.glb")),
+             dict(id="mirror", position=[0, -.1, 1.8], shape=dict(kind="box", size=[6, .1, 3.5]),
+                  material=dict(color="#ffffff", roughness=.04, metallic=1, mirror_y=.1))]
+    return nodes, dict(eye=[0, 4, 6], target=[0, 0, 0], ortho=1.92)
+
+
+def check_reflected_chart(case, row, stride):
+    stone, alloy, metal = (row[len(row)//2 + x][0] for x in (-stride, 0, stride))
+    case.assertGreater(stone, 165, (stone, alloy, metal))
+    case.assertTrue(120 < alloy < 152, (stone, alloy, metal))
+    case.assertLess(metal, 9)
+
+
+def atlas_pair(folder):
+    """At 32 px/m each horizontal pixel spans eight texels. Only the centre four belong to the red patch."""
+    stripes = png(512, 64, lambda x, y: (255, 0, 0) if 2 <= x % 8 < 6 else (0, 255, 0))
+    nodes = []
+    for x, kind in [(-1.5, 9729), (1.5, 9987)]:
+        file = f"strip{kind}.glb"
+        board(folder / file, [stripes], atlas=True, min_filter=kind,
+              emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0, "texCoord": 1})
+        nodes.append(dict(id=f"strip{kind}", position=[x, 0, 0], shape=dict(kind="model", file=file)))
+    return nodes
 
 
 def screen(display):
@@ -131,7 +190,248 @@ BALL = {"do": "add", "id": "ball", "shape": {"kind": "sphere", "radius": 0.5}, "
 LOOK = {"do": "camera", "eye": [0, 0.5, 4], "target": [0, 0.5, 0], "fov": 30}
 
 
+def behind_wall():
+    block = dict(kind="box", size=[.8, 1, .3], bevel=0)
+    actors = [(-1.5, 0), (-.5, 0), (-.5, -.5), (.5, 2), (.5, 0)]
+    nodes = [dict(id=f"actor{i}", shape=block, position=[x, 0, z],
+                  material=dict(glow="#00bb00", silhouette="#ff0000")) for i, (x, z) in enumerate(actors)]
+    nodes.append(dict(id="plain", shape=block, position=[1.5, 0, 0], material=dict(glow="#00bb00")))
+    nodes.append(dict(id="wall", shape=dict(kind="box", size=[5, 1, .2], bevel=0),
+                      position=[0, 0, 1], material=dict(glow="#0000bb")))
+    return nodes, dict(camera=dict(eye=[0, .5, 5], target=[0, .5, 0], ortho=1.5), sun=dict(intensity=0))
+
+
+def check_silhouette(test, row):
+    # One hidden actor, two hidden actors, a visible actor in front
+    # of the other two layers, and an unmarked actor behind the wall.
+    single, double, front, wall = (row[x] for x in (40, 80, 120, 160))
+    test.assertGreater(single[0], 65)
+    test.assertGreater(single[2], 55)
+    test.assertLess(single[1], 6)
+    for i in range(3):
+        test.assertAlmostEqual(single[i], double[i], delta=3)
+    test.assertGreater(front[1], 120)
+    test.assertLess(front[0] + front[2], 6)
+    test.assertGreater(wall[2], 120)
+    test.assertLess(wall[0] + wall[1], 6)
+
+
+def check_glass(test, row):
+    # The marked green actor contributes through a blue pane. Neither
+    # the glass nor the geometry behind it should add any red tint.
+    test.assertLess(max(r for r, g, b in row[29:51]), 6)
+    test.assertGreater(max(g for r, g, b in row[29:51]), 70)
+    test.assertGreater(max(b for r, g, b in row[29:51]), 70)
+
+
+def channel():
+    # Looking down at 45 degrees. At each depth the image moves down
+    # by cos(45) * tan(refracted angle) * depth rather than sin(45) * depth.
+    pool = dict(id="pool", shape=dict(kind="plane", size=[6, 6]),
+                material=dict(color="#000000", roughness=.09, water=dict(filter="#80cbff", caustics=0)))
+    beds = [dict(id=f"strip{i}", shape=dict(kind="plane", size=[1.3, .22]), position=[(i-1)*1.5, -d, 0],
+                 material=dict(glow="#c6c6c6")) for i, d in enumerate((.5, 1, 2))]
+    return [pool, *beds], dict(camera=dict(eye=[0, 5, 5], target=[0, 0, 0], ortho=1.5), sun=dict(intensity=0))
+
+
+def check_channel(test, rows):
+    for x, depth, red in [(40, .5, 116), (100, 1, 64), (160, 2, 6)]:
+        ys = [j for j, row in enumerate(rows) if row[x][2] > 95]
+        test.assertTrue(ys)
+        y = (ys[0] + ys[-1]) / 2
+        test.assertAlmostEqual(y, 59.5 + 40 * .75 * depth / math.sqrt(4 - 2 * .75**2), delta=1.5)
+        # Transmission acts on linear light along the entire refracted ray.
+        rgb = max((rows[j][x] for j in ys), key=lambda c: c[0])
+        test.assertAlmostEqual(rgb[0], red, delta=5)
+        test.assertAlmostEqual(rgb[2], 186, delta=6)
+
+
+def inclined_glass():
+    # An orthographic ray shifts 0.44 m sideways through the tilted plate.
+    # Its exit sees a small lamp outside the entry pixel's tile.
+    plate = dict(id="window", shape=dict(kind="box", size=[3.8, 1.5, 1], bevel=0), rotation=[0, 45, 0],
+                 material=dict(roughness=.055, prism=dict(ior=2)))
+    return plate, dict(lights=[dict(id="pin", position=[0, .75, -.82], size=.02, color="#ffffff",
+                                   intensity=.017, range=.19, shadows=False)],
+                       camera=dict(eye=[0, .75, 6], target=[0, .75, 0], ortho=.75), sun=dict(intensity=0))
+
+
+def lacquer(folder):
+    # A black metal catches a white highlight only in the second band.
+    # The others have no coverage, a rough finish or a tilted top layer.
+    images = [png(32, 4, f) for f in (
+        lambda x, y: (255 if x >= 8 else 0, 255, 0),
+        lambda x, y: (0, 255 if 16 <= x < 24 else 38, 0),
+        lambda x, y: (188, 128, 239) if x >= 24 else (128, 128, 255))]
+    board(folder / "coat.glb", images,
+          pbrMetallicRoughness=dict(baseColorFactor=[0, 0, 0, 1], metallicFactor=1, roughnessFactor=1),
+          extensions=dict(KHR_materials_clearcoat=dict(
+              clearcoatFactor=1, clearcoatRoughnessFactor=1, clearcoatTexture=dict(index=0),
+              clearcoatRoughnessTexture=dict(index=1), clearcoatNormalTexture=dict(index=2))))
+    return dict(id="plate", shape=dict(kind="model", file="coat.glb")), dict(
+        camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=1.2),
+        sun=dict(intensity=0.35, azimuth=0, elevation=1))
+
+
+def reflector():
+    # Equal power at the same distance. Only the apparent emitter size changes.
+    plate = dict(id="plate", shape=dict(kind="box", size=[7, 4, 0.08]), position=[0, -2, 0],
+                 material=dict(roughness=0.15, metallic=1, color="#ffffff"))
+    lamps = [dict(id=f"lamp{i}", position=[x, 0, 1.34], size=size, color="#ffffff",
+                  intensity=0.27, range=2.9) for i, (x, size) in enumerate([(-1.6, 0), (1.6, 1.2)])]
+    return plate, dict(lights=lamps, camera=dict(eye=[0, 0, 7], target=[0, 0, 0], ortho=2.4),
+                       sun=dict(intensity=0))
+
+
+def rough_reflector():
+    # At normal incidence, white metal of roughness one reflects a
+    # hemispherical source like a point of 4 * integral(z/(1+z), 0..1)
+    # times its intensity. Compare the two through the same tone curve.
+    plate, scene = reflector()
+    plate["material"]["roughness"] = 1
+    point, hemisphere = scene["lights"]
+    point.update(intensity=2 * 4 * (1 - math.log(2)), shadows=False)
+    hemisphere.update(intensity=2, size=2.6, shadows=False)
+    return plate, scene
+
+
+def rain_plate():
+    # At tick zero the single drop has passed through the centre of the
+    # scene 110 ms ago. Both halves are glossy, only the left has a coat.
+    nodes = [
+        dict(id="storm", position=[-0.3778, -1, -0.5224], material=dict(opacity=.21),
+             shape=dict(kind="rain", size=[4, 4, 4], speed=4, drops=1, seed=1, splash=.63)),
+        dict(id="coated", position=[-1, 0, 0], shape=dict(kind="plane", size=[2, 4]),
+             material=dict(color="#070607", roughness=1, clearcoat=1, coat_roughness=.167)),
+        dict(id="dry", position=[1, 0, 0], shape=dict(kind="plane", size=[2, 4]),
+             material=dict(color="#070607", roughness=.167)),
+    ]
+    return nodes, dict(sun=dict(intensity=.44, azimuth=180, elevation=45, size=1.35),
+                       camera=dict(eye=[0, 5, 5], target=[0, 0, 0], ortho=1.2))
+
+
+def check_rain(test, row):
+    # At 200 pixels per metre, only the coated half shows the wavefront.
+    values = [pixel[0] for pixel in row]
+    test.assertGreater(min(values[:17] + values[94:]), 190)
+    test.assertGreater(sum(x < 85 for x in values[40:87]), 12)
+
+
+def spotlight():
+    # 100 pixels per metre at 800x480. A rotated bracket points the
+    # local +X axis down -Z, at a wall two metres from the lamp.
+    rig = [dict(id="bracket", position=[0, 0, 2], rotation=[0, 90, 0]),
+           dict(id="card", position=[0, -2, -.1], shape=dict(kind="box", size=[8, 4, .2]),
+                material=dict(color="#aaaaaa", roughness=.92))]
+    beam = dict(id="beam", parent="bracket", position=[0, 0, 0], color="#ffffff", intensity=13,
+                size=0, range=7, spot=dict(direction=[2, 0, 0], inner=14, outer=32))
+    return rig, dict(sun=dict(intensity=0), lights=[beam],
+                     camera=dict(eye=[0, 0, 5], target=[0, 0, 0], ortho=2.4))
+
+
+def check_spot(test, row):
+    # Inner radius is 50 px, outer radius 125 px.
+    r = [p[0] for p in row]
+    test.assertGreater(r[400], 135)
+    test.assertGreater(r[450], r[400] - 12)
+    test.assertTrue(10 < r[500] < r[450] - 25)
+    test.assertLess(max(r[:267] + r[533:]), 4)
+    test.assertAlmostEqual(r[299], r[500], delta=4)
+
+
 class Pictures(Program):
+    def test_an_offscreen_wall_casts_into_an_empty_view(self):
+        # At this angle a 3 m wall beyond the right edge shades the
+        # centre of the floor. Its part must remain in the sun view.
+        wall = dict(id="wall", position=[4, 1.5, 0], shape=dict(kind="box", size=[.5, 3, 1], bevel=0))
+        scene = dict(blood3d=1, nodes=[wall], camera=dict(eye=[0, 7, 1], target=[0, 0, 0], ortho=1.6),
+                     sun=dict(azimuth=90, elevation=25, shadow_radius=7),
+                     environment=dict(ambient=.1, bloom=0), floor=dict(show=True, height=0))
+        self.scene.write_text(json.dumps(scene))
+        for passes in (1, 4):
+            image = pixels(self.draw(width=160, height=120, passes=passes))
+            self.assertLess(sum(image[60][80]), sum(image[16][80]) - 120)
+
+    def test_silhouettes_do_not_accumulate_or_cover_visible_actors(self):
+        actors, scene = behind_wall()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=actors, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        for passes in (1, 4):
+            check_silhouette(self, pixels(self.draw(width=200, height=120, passes=passes))[60])
+
+    def test_glass_is_not_an_opaque_silhouette_blocker(self):
+        actors, scene = behind_wall()
+        actors[-1]["material"]["opacity"] = 0.5
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=actors, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        for passes in (1, 4):
+            check_glass(self, pixels(self.draw(width=200, height=120, passes=passes))[60])
+
+    def test_spotlight_follows_parent(self):
+        nodes, scene = spotlight()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=nodes, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        check_spot(self, pixels(self.draw(width=800, height=480, passes=1))[240])
+
+    def test_rain_lands_on_the_coat(self):
+        nodes, scene = rain_plate()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=nodes, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        check_rain(self, pixels(self.draw(width=800, height=480, passes=1))[240][310:490])
+
+    def test_water_bends_rays_and_filters_by_travel_distance(self):
+        strips, scene = channel()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=strips, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        for passes in [1, 8]:
+            check_channel(self, pixels(self.draw(width=200, height=120, passes=passes)))
+
+    def test_a_prism_refracts_the_backlight(self):
+        plate, scene = inclined_glass()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[plate], floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        row = [p[0] for p in pixels(self.draw(passes=1))[48]]
+        self.assertGreater(max(row), 175)
+        self.assertAlmostEqual(row.index(max(row)), 108, delta=2)
+
+    def test_prism_filter_is_per_metre(self):
+        panels = [dict(id=f"plate{i}", shape=dict(kind="box", size=[1, 1.5, t], bevel=0),
+                       position=[(i-1)*1.5, 0, t/2], material=dict(roughness=.12,
+                       prism=dict(ior=1, filter="#80cbff"))) for i, t in enumerate((.5, 1, 2))]
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=panels, floor=dict(show=False),
+            camera=dict(eye=[0, .75, 6], target=[0, .75, 0], ortho=1.5), sun=dict(intensity=0),
+            environment=dict(bloom=0, ambient=.56, zenith="#ffffff", horizon="#ffffff", ground="#ffffff"))))
+        row = pixels(self.draw(passes=1))[48]
+        # Neutral applied to 0.56 * linear(128 / 255) ** thickness.
+        for x, red in [(32, 129), (80, 80), (128, 14)]:
+            self.assertAlmostEqual(row[x][0], red, delta=4)
+            self.assertAlmostEqual(row[x][2], 191, delta=4)
+
+    def test_an_independent_clearcoat_normal_can_turn_away_the_highlight(self):
+        plate, scene = lacquer(self.dir)
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[plate], floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        row = pixels(self.draw(passes=1))[48]
+        self.assertGreater(row[70][0], 190)
+        self.assertLess(max(row[50] + row[90] + row[110]), 10)
+
+    def test_single_pass_gloss_resolves_the_size_of_a_lamp(self):
+        plate, scene = reflector()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[plate], floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        row = [p[0] for p in pixels(self.draw(passes=1))[48]]
+        self.assertGreater(row[48], row[112] + 35)
+        self.assertLess(row[40], 40)
+        self.assertGreater(row[104], 90)
+
+    def test_a_large_source_on_rough_metal_matches_the_integral(self):
+        plate, scene = rough_reflector()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[plate], floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        row = pixels(self.draw(passes=1))[48]
+        self.assertGreater(row[48][0], 45)
+        self.assertAlmostEqual(row[48][0], row[112][0], delta=4)
+
     def test_what_is_drawn_is_what_the_scene_says(self):
         self.start(BALL, LOOK)
         first = self.draw()
@@ -157,6 +457,113 @@ class Pictures(Program):
         self.assertGreater(max(pixels(self.draw())[90][80]), 60)
         cli("update", self.scene, "--id", "ball", "--material", '{"opacity":0.3,"glow":null}')
         self.assertLess(pixels(self.draw())[48][80][1], 150)
+
+    def test_rim_light_keeps_the_centre_dark(self):
+        self.start({**BALL, "material": {"color": "#000000", "rim": "#00ccff", "rim_strength": 2}}, LOOK,
+                   {"do": "light", "id": "sun", "intensity": 0},
+                   {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}})
+        pic = pixels(self.draw())
+        centre, edge = pic[48][80], pic[48][101]
+        self.assertGreater(edge[2], centre[2]+50, (edge, centre))
+        self.assertLess(edge[0], 35)
+
+    def test_moving_albedo_with_static_baked_light(self):
+        dark = (0, 0, 0)
+        red = png(8, 8, lambda x, y: dark if x < 4 else (255, 0, 0))
+        blue = png(8, 8, lambda x, y: dark if x < 4 else (0, 0, 255))
+        board(self.dir / "b.glb", [red, blue], atlas=True,
+              pbrMetallicRoughness={"baseColorTexture": {"index": 0}, "metallicFactor": 0},
+              emissiveFactor=[1, 1, 1], emissiveTexture={"index": 1, "texCoord": 1})
+        self.start({"do": "add", "id": "board", "shape": {"kind": "model", "file": "b.glb"}, "material": {"scroll": [1, 0]}},
+                   {"do": "camera", "eye": [0, 1, 6], "target": [0, 1, 0], "fov": 20},
+                   {"do": "environment", "bloom": 0, "floor": {"show": False}})
+        a = pixels(self.draw())
+        cli("step", self.scene, "--ticks", 30)
+        b = pixels(self.draw())
+        # UV1 is reversed. Only red crosses the board at the half-second mark.
+        for pic in [a, b]:
+            self.assertGreater(pic[48][60][2], pic[48][100][2] + 80)
+        self.assertGreater(a[48][100][0], a[48][60][0] + 80)
+        self.assertGreater(b[48][60][0], b[48][100][0] + 80)
+
+    def test_lens_keeps_only_the_selected_plane_sharp(self):
+        def strip(name, x, scale):
+            return {"do": "add", "id": name, "position": [x, 1 - 0.5*scale, 5 - 5*scale],
+                    "shape": {"kind": "box", "size": [0.12*scale, scale, 0.01]},
+                    "material": {"glow": "#ffffff"}}
+
+        self.start(strip("near", -1, 1), strip("far", 2, 2),
+                   {"do": "camera", "eye": [0, 1, 5], "target": [0, 1, 0], "aperture": 0.9, "fov": 30},
+                   {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}},
+                   {"do": "light", "id": "sun", "intensity": 0})
+        # Two equally wide bars as seen by a pinhole. Only the defocused one spreads.
+        for distance, sharp, soft in [(0, 44, 116), (10, 116, 44)]:
+            cli("camera", self.scene, "--focus", str(distance))
+            row = pixels(self.draw(passes=24))[48]
+            width = lambda center: sum(r > 20 for r, g, b in row[center-14:center+14])
+            self.assertIn(width(sharp), range(4, 7))
+            self.assertGreater(width(soft), width(sharp) + 6)
+
+    def test_translucent_sail_takes_light_from_behind(self):
+        board(self.dir / "sail.glb", doubleSided=True, pbrMetallicRoughness={"metallicFactor": 0})
+        self.start({"do": "add", "id": "sail", "shape": {"kind": "model", "file": "sail.glb"}},
+                   {"do": "camera", "eye": [0, 1, 5], "target": [0, 1, 0]},
+                   {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}},
+                   {"do": "light", "id": "sun", "azimuth": 180, "elevation": 25, "intensity": 3})
+        self.assertLess(max(pixels(self.draw(passes=1))[48][80]), 4)
+        cli("update", self.scene, "--id", "sail", "--material", '{"translucency":0.5,"transmission_color":"#ffa030"}')
+        r, g, b = pixels(self.draw(passes=1))[48][80]
+        self.assertGreater(r, 130)
+        self.assertGreater(g, b * 2)
+        cli("update", self.scene, "--id", "sail", "--material", '{"metallic":1}')
+        self.assertLess(max(pixels(self.draw(passes=1))[48][80]), 4)
+
+    def test_relief_on_a_thin_sheet_cannot_move_the_shadow_receiver_behind_it(self):
+        board(self.dir / "cloth.glb", [png(2, 2, lambda x, y: (172, 128, 247))],
+              tangent=(1, 0, 0, 1), normalTexture={"index": 0}, doubleSided=True,
+              pbrMetallicRoughness={"metallicFactor": 0})
+        # The sun grazes the back of the cloth, but a thread faces the light.
+        self.start({"do": "add", "id": "cloth", "shape": {"kind": "model", "file": "cloth.glb"},
+                    "material": {"translucency": 0.53}},
+                   {"do": "camera", "eye": [0, 1, 6], "target": [0, 1, 0]},
+                   {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}},
+                   {"do": "light", "id": "sun", "azimuth": 98, "elevation": 11, "intensity": 6, "size": 0})
+        self.assertGreater(pixels(self.draw(passes=1))[48][80][0], 55)
+
+    def test_sun_coverage_does_not_set_the_bias_of_the_sky_map(self):
+        self.start({"do": "add", "id": "post", "shape": {"kind": "box"}, "position": [0, 0.5, 0]},
+                   {"do": "camera", "eye": [0, 5, 3], "target": [0, 0, 0], "ortho": 3},
+                   {"do": "light", "id": "sun", "intensity": 0})
+        sky = self.draw(passes=16).read_bytes()
+        cli("light", self.scene, "--id", "sun", "--shadow_radius", "0.06")
+        self.assertEqual(self.draw(passes=16).read_bytes(), sky)
+
+    def test_sky_rays_share_the_lens_sample(self):
+        self.start({"do": "camera", "eye": [0, 1, 0], "target": [0, 1, -1], "fov": 51},
+                   {"do": "environment", "zenith": "#ffffff", "horizon": "#000000",
+                    "ground": "#000000", "floor": {"show": False}, "bloom": 0},
+                   {"do": "light", "id": "sun", "intensity": 0})
+        # A wide aperture focused at one metre spreads the sky below the horizon.
+        self.assertLess(max(pixels(self.draw(passes=24))[52][80]), 4)
+        cli("camera", self.scene, "--aperture", "0.96")
+        self.assertGreater(min(pixels(self.draw(passes=24))[52][80]), 30)
+
+    def test_emission_under_glass_shifts_toward_the_eye_on_both_axes(self):
+        dot = png(64, 64, lambda x, y: (255, 0, 0) if (x - 31.5)**2 + (y - 31.5)**2 < 25 else (0, 0, 0))
+        board(self.dir / "b.glb", [dot], emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0},
+              extras={"blood_glow_depth": 0.38})
+        self.start({"do": "add", "id": "gem", "shape": {"kind": "model", "file": "b.glb"}},
+                   {"do": "camera", "eye": [2, 3, 5], "target": [0, 1, 0], "fov": 26},
+                   {"do": "environment", "ambient": 0, "bloom": 0, "floor": {"show": False}},
+                   {"do": "light", "id": "sun", "intensity": 0})
+        # From above and right, the ray to the recessed dot crosses the upper right of the glass.
+        for x, y, sign in [(2, 3, 1), (-2, -1, -1)]:
+            cli("camera", self.scene, "--eye", f"{x},{y},5")
+            pic = pixels(self.draw(passes=1))
+            red = [(i, j) for j, row in enumerate(pic) for i, c in enumerate(row) if c[0] > 110]
+            self.assertGreater(len(red), 40)
+            self.assertGreater(sum(sign * (i - 79.5) for i, _ in red), 4 * len(red))
+            self.assertGreater(sum(sign * (47.5 - j) for _, j in red), 4 * len(red))
 
     def test_each_texture_map_changes_what_it_should(self):
         """The left half of every map is neutral, so the left half of the board must look as if there was none."""
@@ -194,6 +601,49 @@ class Pictures(Program):
             self.assertEqual(self.draw("given.png").read_bytes(), (self.dir / f"{name}.png").read_bytes(), name)
         self.assertGreater(max(abs(a - b) for a, b in zip(got["metal"][1], plain)), 20, got)
         self.assertTrue(got["glow"][1][1] > plain[1] + 60 and got["glow"][1][0] <= plain[0] + 40, got)
+
+    def test_irradiance_lights_the_pigment_on_a_separate_uv(self):
+        self.start(dict(do="add", **light_chart(self.dir)),
+                   dict(do="camera", eye=[0, 1, 7], target=[0, 1, 0], ortho=1.5),
+                   dict(do="light", id="sun", intensity=0),
+                   dict(do="environment", ambient=0, bloom=0, floor=dict(show=False)))
+        row = pixels(self.draw(passes=1))[48]
+        self.assertAlmostEqual(row[64][0], 198, delta=4)
+        self.assertAlmostEqual(row[96][1], 106, delta=4)
+        self.assertLess(max(row[64][1], row[96][0]), 5)
+
+    def test_reflected_irradiance_reads_the_metal_texture(self):
+        nodes, camera = reflected_chart(self.dir)
+        self.start(*(dict(do="add", **n) for n in nodes), dict(do="camera", **camera),
+                   dict(do="light", id="sun", intensity=0),
+                   dict(do="environment", ambient=0, bloom=0, floor=dict(show=False)))
+        check_reflected_chart(self, pixels(self.draw(passes=1))[69], 17)
+
+    def test_linear_sampler_does_not_filter_across_light_charts(self):
+        self.start(*(dict(do="add", **n) for n in atlas_pair(self.dir)),
+                   dict(do="camera", eye=[0, 1, 7], target=[0, 1, 0], ortho=1.5),
+                   dict(do="light", id="sun", intensity=0),
+                   dict(do="environment", ambient=0, bloom=0, floor=dict(show=False)))
+        row = pixels(self.draw(passes=1))[48]
+        self.assertGreater(row[32][0] - row[32][1], 155)
+        self.assertLess(abs(row[128][0] - row[128][1]), 8)
+
+    def test_partial_msaa_coverage_stays_inside_the_light_chart(self):
+        # Cover one or two MSAA samples without covering the pixel centre.
+        # UV1 spans exactly the four red texels between two green charts.
+        atlas = png(8, 4, lambda x, y: (252, 0, 0) if 2 <= x < 6 else (0, 255, 0))
+        board(self.dir / "edge.glb", [atlas], min_filter=9729,
+              atlas=(.3125, .875, .6875, .875, .6875, .125, .3125, .125),
+              emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0, "texCoord": 1})
+        cards = [dict(do="add", id=f"edge{i}", shape=dict(kind="model", file="edge.glb"),
+                      scale=[(1.2 + .157*i)/64, 1, 1], position=[(-70 + 9.108*i)/32, 0, 0]) for i in range(16)]
+        self.start(*cards, dict(do="camera", eye=[0, 1, 7], target=[0, 1, 0], ortho=1.5),
+                   dict(do="light", id="sun", intensity=0),
+                   dict(do="environment", ambient=0, bloom=0, exposure=.7, floor=dict(show=False),
+                        zenith="#000000", horizon="#000000"))
+        row = pixels(self.draw(passes=1))[48]
+        self.assertGreater(sum(r > 20 for r, g, b in row), 30)
+        self.assertLess(max(g for r, g, b in row), 8)
 
     def test_an_occlusion_map_dims_only_the_light_from_all_around(self):
         plain = {"baseColorFactor": [0.5, 0.5, 0.5, 1], "metallicFactor": 0, "roughnessFactor": 1}
@@ -363,6 +813,14 @@ class Pictures(Program):
         self.assertEqual(plain, self.draw().read_bytes())
         self.assertIn("between 0 and 10", cli("environment", self.scene, "--bloom", 11, ok=False)["error"]["says"])
 
+    def test_colour_grade_changes_light_before_display(self):
+        self.start(BALL, LOOK, {"do": "environment", "saturation": 0})
+        grey = pixels(self.draw())[48][80]
+        self.assertLessEqual(max(grey) - min(grey), 1)
+        cli("environment", self.scene, "--saturation", 1, "--warmth", 0.5, "--contrast", 1.15)
+        warm = pixels(self.draw())[48][80]
+        self.assertGreater(warm[0], 2 * warm[2])
+
     def test_the_filmic_look_is_a_choice(self):
         self.start(BALL, LOOK)
         before, plain = self.scene.read_text(), self.draw().read_bytes()
@@ -390,10 +848,21 @@ class Pictures(Program):
         cli("edit", self.scene, "--changes", "-", input=json.dumps([post]))
         self.assertLess(spot(), 4)
         self.assertLess(spot(passes=1), 4, "a quick look has the shadow too")
+        cli("light", self.scene, "--id", "lamp", "--shadows", "false")
+        self.assertGreater(spot(), lit - 4, "a local fill needs no shadow cube")
+        cli("light", self.scene, "--id", "lamp", "--shadows", "true")
+        self.assertLess(spot(), 4)
         cli("update", self.scene, "--id", "post", "--material", '{"glow":"#ffffff"}')
         self.assertGreater(spot(), lit - 4, "what glows blocks no lamp")
         cli("update", self.scene, "--id", "post", "--material", "null", "--position", "0,0,2")
         self.assertGreater(spot(), lit - 4, "nothing behind the lamp blocks it")
+        # A second UV set can carry baked light on otherwise solid masonry.
+        board(self.dir / "stone.glb", [png(4, 4, lambda x, y: (135, 135, 135))], atlas=True,
+              emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0, "texCoord": 1})
+        stone = {**post, "id": "stone", "scale": [0.3, 1.5, 1], "shape": {"kind": "model", "file": "stone.glb"}}
+        cli("edit", self.scene, "--changes", "-", input=json.dumps([stone]))
+        self.assertLess(spot(passes=1), 4, "a baked lighting atlas does not let a lamp shine through")
+        cli("remove", self.scene, "--id", "stone")
         # A post a hand's width from the lamp, which may reach far.
         cli("update", self.scene, "--id", "post", "--position", "0,0,1.4")
         for far in 9, 100, 100000:
@@ -453,7 +922,7 @@ class Doors(Program):
     def test_seeking_a_storm_matches_stepping_it_through_mcp(self):
         changes = [
             {"do": "add", "id": "sea", "shape": {"kind": "water", "size": [6, 5], "seed": 27}},
-            {"do": "add", "id": "rain", "shape": {"kind": "rain", "drops": 80}, "material": {"opacity": 0.4}},
+            {"do": "add", "id": "rain", "shape": {"kind": "rain", "drops": 80, "splash": 0.17}, "material": {"opacity": 0.4}},
             {"do": "add", "id": "tree", "shape": {"kind": "tree", "height": 2}, "position": [-1, 0, -1]},
             {"do": "add", "id": "case", "shape": {"kind": "box"}, "fracture": {"tick": 12, "seed": 8}},
             {"do": "add", "id": "arc", "shape": {"kind": "bolt", "forks": 4}, "rotation": [-90, 0, 0]},
@@ -482,10 +951,23 @@ class Doors(Program):
         shutil.copy(ART / "rock.glb", self.dir)
         steps = [
             ("open", {"new": True, "name": "two doors"}),
-            ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2}),
-            ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "motion": [{"kind": "spin", "amount": 90}]}),
-            ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]}, {"do": "update", "id": "rock", "material": {"color": "#667788"}}, BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]}]}),
-            ("camera", {"fit": "scene", "azimuth": 40}), ("light", {"id": "sun", "elevation": 25}), ("environment", {"fog": [8, 40], "look": "filmic", "bloom": 2, "floor": {"roughness": 0.2}}),
+            ("add", {"id": "rock", "shape": {"kind": "model", "file": "rock.glb"}, "scale": 2,
+                     "bone_offsets": [{"bone": "rock", "rotation": [0, 19, 0]}],
+                     "reflection_box": {"center": [0, 1, 0], "size": [8, 3, 6]}}),
+            ("add", {"id": "spring", "shape": {"kind": "plane", "size": [2, 3]}, "position": [6, 0, 1],
+                     "material": {"water": {"filter": "#4795ad", "caustics": 0.38}, "mirror_y": 0.0}}),
+            ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "material": {"prism": {"ior": 1.5, "filter": "#cdeeff"}}, "motion": [{"kind": "spin", "amount": 90}]}),
+            ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]},
+                                  {"do": "update", "id": "rock", "material": {"color": "#667788", "silhouette": "#ff9748"}},
+                                  BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]},
+                                  {"do": "update", "id": "ball", "material": {"translucency": 0.3, "transmission_color": "#d07744", "clearcoat": 0.8, "coat_roughness": 0.2}}]}),
+            ("camera", {"fit": "scene", "azimuth": 40, "aperture": 0.16, "focus": 6}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
+            ("light", {"id": "firefly", "parent": "top", "position": [1, 1, 1], "range": 3, "shadows": False,
+                       "spot": {"direction": [0, -2, 1], "inner": 8, "outer": 16}}),
+            ("light", {"id": "firefly", "spot": {"outer": 28}}),
+            ("environment", {"fog": [8, 40], "look": "filmic", "bloom": 2, "floor": {"roughness": 0.2},
+                             "bloom_threshold": 1.2, "contrast": 1.1, "warmth": -0.3, "saturation": 0.9, "probe": 1, "contact": 0.5,
+                             "haze": 0.01, "haze_height": 2.6, "clouds": 0.4}),
             ("step", {"ticks": 45}), ("validate", {}), ("inspect", {}), ("remove", {"id": "ball"}),
             ("render", {"width": 200, "height": 120, "passes": 8}), ("turnaround", {"width": 80, "height": 60, "passes": 4}), ("add", {"id": "top"}),
         ]
@@ -498,8 +980,9 @@ class Doors(Program):
             if door == "mcp":
                 results = mcp(calls)
                 answers = [json.loads(r["content"][0]["text"]) for r in results]
-                self.assertEqual([c["type"] for c in results[11]["content"]], ["text", "image"])
-                self.assertTrue(results[13]["isError"])
+                render = next(r for (op, _), r in zip(steps, results) if op == "render")
+                self.assertEqual([c["type"] for c in render["content"]], ["text", "image"])
+                self.assertTrue(results[-1]["isError"])
             else:
                 answers = []
                 for name, args in calls:
@@ -507,6 +990,8 @@ class Doors(Program):
                     for k, v in args.items():
                         words += [f"--{k}"] if v is True else [f"--{k}", v if isinstance(v, str) else json.dumps(v)]
                     answers.append(cli(*words, ok=name != "add" or args != {"id": "top"}))
+            saved = json.loads((home / "s.json").read_text())
+            self.assertEqual(next(n for n in saved["nodes"] if n["id"] == "rock")["material"]["silhouette"], "#ff9748")
             for a in answers:
                 a.pop("stats", None)
             sides[door] = json.dumps(answers).replace(str(home), ""), [(home / f).read_bytes() for f in ("s.json", "render.png", "turnaround.png")]
@@ -518,7 +1003,7 @@ class Doors(Program):
         listed = json.loads(subprocess.run([PROGRAM, "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True).stdout)["result"]["tools"]
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
-        self.assertEqual(len(listed), 20)
+        self.assertEqual(len(listed), 21)
         for name, words in (("watch", ["times number", "passes number"]), ("view", ["frames number", "Drag to turn"]), ("pace", ["frames number", "rays flag"])):
             for flag in ("--help", "-h"):
                 r = subprocess.run([PROGRAM, name, flag], capture_output=True, text=True, timeout=10)
@@ -704,10 +1189,42 @@ class Live(Program):
         got = cli("pace", self.scene, "--frames", 5, "--width", 160, "--height", 96)
         self.assertEqual((got["frames"], got["width"], got["height"]), (5, 160, 96))
         self.assertTrue(0 < got["frame_ms"] <= got["slow_frame_ms"] and got["fps"] > 0, got)
+        timed = mcp([("pace", {"scene": str(self.scene), "frames": 5, "width": 160, "height": 96})])[0]
+        self.assertFalse(timed.get("isError"), timed)
+        live = json.loads(timed["content"][0]["text"])
+        self.assertEqual(live.keys(), got.keys())
+        for field in ("scene", "frames", "width", "height", "card"):
+            self.assertEqual(live[field], got[field])
+        self.assertTrue(0 < live["frame_ms"] <= live["slow_frame_ms"] and live["fps"] > 0, live)
         self.assertEqual(self.scene.read_bytes(), before)
 
     def game(self, *args):
         return [str(Path(PROGRAM).with_name("lamplighter")), "--scene", str(ROOT / "games" / "lamplighter" / "scene.json"), *map(str, args)]
+
+    def test_arcane_campaign_survives_the_three_bosses(self):
+        game = ROOT / "games/arcane"
+        run = subprocess.run([Path(PROGRAM).with_name("arcane"), "--scene", game / "scene.json",
+                              "--keys", (game / "campaign.keys").read_text(), "--at", "23792,48148,72504"],
+                             capture_output=True, text=True, timeout=60, check=True)
+        wins = [s["game"] for s in json.loads(run.stdout)]
+        self.assertEqual([(g["chapter"], g["phase"], g["lives"], g["kills"]) for g in wins],
+                         [(1, "won", 20, 198), (2, "won", 20, 200), (3, "won", 17, 240)])
+
+    def test_arcane_can_rehearse_from_a_saved_wave(self):
+        save = self.dir / "save.json"
+
+        def run(keys, *options):
+            cmd = [Path(PROGRAM).with_name("arcane"), "--scene", ROOT / "games/arcane/scene.json", "--keys", keys, *options]
+            return json.loads(subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=True).stdout)
+
+        run("1 n, 1 >, 1 1, 1 >, 1 u, 1 t, 1 n, 300", "--save", save)
+        first = run("1 n, 50", "--load", save)
+        self.assertEqual((first["game"]["towers"], first["game"]["gold"]), (1, 55))
+        self.assertFalse(first["game"]["fighting"])
+        samples = run("1 n, 200", "--load", save, "--at", "0,1,51")
+        self.assertEqual([s["tick"] for s in samples], [0, 1, 51])
+        self.assertEqual(first, samples[-1])
+        self.assertEqual(run("1 n, 50")["game"]["gold"], 170)
 
     def test_a_game_plays_the_same_from_a_script_every_time(self):
         run = lambda *more: json.loads(subprocess.run(self.game("--keys", "40 w, 1 e, 40 w, 1 e, 80 a, 20 w, 1 e, 200", *more), capture_output=True, text=True, timeout=120, check=True).stdout)
@@ -757,6 +1274,8 @@ class Live(Program):
             {"do": "add", "id": "crystal", "position": [0, 0.5, 0], "shape": {"kind": "box", "size": [0.4, 0.8, 0.4]},
              "motion": [{"kind": "spin", "axis": [0, 1, 0], "amount": 180}]},
             {"do": "light", "id": "torch", "position": [0, 2, 0], "color": "#ffaa44", "intensity": 12, "range": 8},
+            {"do": "light", "id": "beam", "parent": "crystal", "position": [1, 2, 3],
+             "spot": {"direction": [0, -4, 0], "inner": 15, "outer": 90}},
         )
         out_glb = self.dir / "level.glb"
         res = cli("export", self.scene, "--out", out_glb, "--preset", "unreal")
@@ -767,7 +1286,16 @@ class Live(Program):
         n = struct.unpack_from("<I", raw, 12)[0]
         gltf = json.loads(raw[20 : 20 + n].decode("utf-8"))
         self.assertEqual(len(gltf["cameras"]), 1)
-        self.assertEqual(len(gltf["extensions"]["KHR_lights_punctual"]["lights"]), 2)
+        lights = gltf["extensions"]["KHR_lights_punctual"]["lights"]
+        self.assertEqual([l["type"] for l in lights], ["directional", "point", "spot"])
+        self.assertAlmostEqual(lights[2]["spot"]["innerConeAngle"], math.pi / 12)
+        self.assertLessEqual(lights[2]["spot"]["outerConeAngle"], math.pi / 2)
+        beam = next(i for i, n in enumerate(gltf["nodes"]) if n.get("name") == "beam")
+        parent = next(n for n in gltf["nodes"] if n.get("name") == "crystal")
+        self.assertIn(beam, parent["children"])
+        matrix = gltf["nodes"][beam]["matrix"]
+        self.assertEqual(matrix[8:11], [0, 1, 0])
+        self.assertEqual(matrix[12:15], [1, 2, 3])
         self.assertEqual(len(gltf["animations"]), 1)
         mf = json.loads(manifest.read_text())
         self.assertEqual(mf["blood3d_manifest"], 1)

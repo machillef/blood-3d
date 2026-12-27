@@ -1,0 +1,679 @@
+# Lighting a Blood scene
+
+Use the same scene JSON through the CLI and MCP. The browser compiles the
+materials, light lists and passes from Blood. Native stills have a separate
+WGSL pipeline with stochastic sampling and ray intersections. Compare game
+state and geometry across backends and use each backend's own images to
+judge its lighting.
+
+## Compare two runs
+
+Capture the same script with two builds. For example, save the first
+game as `build/before.html`, build the next one and run this pair.
+
+```sh
+node tools/web-frame.mjs build/before.html build/before --keys "1 n, 60" --frames 8 --step 1 --quality high --no-hud
+node tools/web-frame.mjs dist/arcane.html build/after --keys "1 n, 60" --frames 8 --step 1 --quality high --no-hud
+python3 tools/compare-frames.py build/before build/after --view lit
+```
+
+`report.json` records `htmlSha256` and the byte count of the input file.
+Use the standalone HTML for comparisons so this includes the assets and
+WebAssembly. `captureRevision` identifies the checkout running the tool
+when Git is available. It may differ from the revision that built the game.
+Use `--note "unmodified shadow filter"` to label a trial or local patch.
+
+The capture tool isolates the script from desktop input. In a headed
+browser even a stationary pointer can move the camera during a screenshot.
+`--no-hud` hides the overlay, including bars, damage numbers and gradients.
+Leave it out when evaluating gameplay. With `--native build/arcane`, the
+tool compares each tick, pose and game state against one native rehearsal.
+At 16:9 it also checks cameras if both builds report them.
+
+For example, move over a tower site, click it once and buy the first
+tower. The four-tick segment clicks on tick 64, including when sampled
+twice. Movement uses normalized viewport coordinates. A trailing
+`:right` sends a right click. The pointer stays put during later key
+presses. Use the real browser input tests for DOM buttons and tooltips.
+
+```sh
+node tools/web-frame.mjs dist/arcane.html build/site --native build/arcane \
+  --keys "1 n, 60, 2 @0.448:0.613, 4 @0.448:0.613:left, 1 1" --at 63,64,67,68
+```
+
+The optional comparison script uses NumPy and Pillow. It checks the
+framing, pose and game state before reporting errors in displayed RGB
+units. For new artwork use `--art` to allow pose changes. Older games
+may omit camera data. Check `cameraChecked` in the report. A larger
+reference must have an integer scale factor and the same framing. Each
+output pixel then averages its patch of reference pixels. Use
+`--clip x,y,width,height` at the corresponding scale to compare a detail.
+`motionRms` measures how much the RGB error changes from the previous
+capture. For a strict regression check, `--limit 0` fails on any changed
+channel. Use the same browser and GPU when judging small differences.
+
+## Compare lighting at a frozen tick
+
+In an offline build at `#manual`, run
+`__B3D.relight({sun:{elevation:29},environment:{exposure:1.1}})`.
+Blood merges the changes into the current lighting using the scene schema.
+The override lasts for one draw. `__B3D.advance(0, true)` restores the
+normal image. Neither call steps the simulation.
+
+For repeatable comparisons write a JSON array to `build/lights.json`.
+
+```json
+[
+  {"sun":{"elevation":25,"azimuth":160}},
+  {"environment":{"bloom":0,"contact":0}},
+  {"environment":{"haze":0.035,"warmth":-0.1}}
+]
+```
+
+```sh
+node tools/web-frame.mjs dist/arcane.html build/light-test --keys "1 n, 60" \
+  --quality high --views lit,indirect --relight build/lights.json
+```
+
+Each view produces the original, then one variant per entry, numbered
+from `-light-1`. The report includes the changes. The profiler always
+measures the game's lighting. A different sun direction rebuilds local
+reflections if the scene uses them. Baked illumination remains fixed.
+
+## Choosing a WebGL preset
+
+Use the selector in the browser or call `__B3D.quality("high")` before
+the next draw. The world keeps the window aspect ratio and the HUD stays
+at display resolution. At 16:9 the fixed presets have these budgets.
+
+| Preset | World pixels | Sun map | Bloom levels | Additional lighting when enabled in the scene |
+| --- | --- | ---: | ---: | --- |
+| Low | Up to 1152 × 648 | 1024² | 2 | Analytical sky, dynamic lights and baked light |
+| Medium | Up to 1440 × 810 | 1536² | 3 | Filtered sky probe and a wider sun filter |
+| High | Window | 2048² | 4 | Local probes, contact shade, local shadows, reflections and refraction |
+| Ultra | Window with supersampling when it fits | 3072² | 4 | More shadow and contact samples, larger reflections and sharper underwater detail |
+
+On Low, the composite pass estimates edge coverage from five HDR samples
+under a luminance shoulder. Medium and High filter the tone-mapped image.
+The composite stores luma in alpha. A 3 × 3 neighbourhood gives four
+directions for reconstructing thin lines. Weighting both the slope and
+the second difference keeps a bright wire distinct from the dark pixels
+on either side. Follow long edges only where the colours on both sides
+are consistent. Two more pairs of samples locate the nearest turns.
+This needs no history across camera cuts, fast projectiles or menu changes.
+
+A single sample can still miss a subpixel wire. On Ultra the scene gets
+two samples per axis up to 1440 × 810 or 1.5 per axis up to 1920 × 1080,
+subject to device limits. Resolve the graded colours in linear light.
+At higher resolutions use the same edge filter as High. Diagnostics bypass
+both filters. The wire test in `tests/verify_renderer.py` measures the
+brightness and coverage of sloped geometry at known pixel widths.
+
+## Automatic quality
+
+Auto starts on High, with at most 1920 × 1080 pixels. Use a fixed setting
+for reproducible captures. Only live frames supply intervals to
+`FrameBudget`. It excludes the slowest interval in each window of 45
+frames or 900 ms, caps each at 45 ms and ignores long tab suspensions.
+Above 18.5 ms on average, reduce the quality by one step. If even Low
+averages more than 17.9 ms, Auto keeps the Low shaders and 1024 shadow
+map and trims the canvas budget from 1152 × 648 to 1024 × 576. Neither
+the HUD nor the fixed Low preset changes. The live profiler splits the
+trace at every change of scene size as well as shadow size.
+
+If the windows on both sides of a drop have steady intervals (standard
+deviation below 0.6 ms) and their means differ by less than 0.4 ms,
+try the remaining cheaper settings before inferring a display cap. A
+matching window can end after 15 samples. Two tiers that both miss every
+other refresh on a 60 Hz screen can look like a steady 30 Hz display.
+Restore the highest tier matching the best steady interval. A stable
+cap below High still permits periodic promotion trials, for example
+after a heavy battle ends on a 50 Hz display. Intervals clipped at 45 ms
+cannot establish a cap.
+
+After eight over-budget samples, submit any missing surface programs
+for the next tier, at most one per frame. Linking can overlap the rest
+of the window. The normal link check still runs on first use. See
+[WebGL shader compilation](https://developer.mozilla.org/en-US/docs/Web/API/WebGL_API/WebGL_best_practices#compile_shaders_and_link_programs_in_parallel).
+Auto reuses the canvas drawing buffer and presents only its lower-left
+viewport when dropping resolution. Its depth and colour targets still
+shrink. The default framebuffer needs no depth attachment. Use
+`__B3D.targets()[2]` for the actual scene size and viewport coordinates
+for picking. A window resize or fixed preset resets the backing size.
+
+A 60 Hz display cannot reveal headroom by presenting sooner. After
+twelve consecutive windows averaging at most 17.35 ms, try one step up.
+Windows below 12.5 ms count twice. During the first two windows on the
+new tier, roll back as soon as twelve samples establish an overrun.
+If the trial falls back before 32 good windows (about 24 seconds at 60 Hz),
+double the required run of good windows up to 96. A sustained recovery
+restores the initial interval. Auto never selects Ultra.
+
+## Tracking actors behind scenery
+
+Set `"material": {"silhouette": "#ff7c43"}` on a node to keep it
+readable through a wall. The tint applies only to the hidden part of
+the actor in the main picture. It follows skinning, face winding,
+alpha cutouts and UV motion. Blended surfaces come after the tint
+on both backends. Looking through a pane does not mark the actor as
+hidden. The pane can still cover a wall and its tint.
+
+Both backends keep one bit of information per camera sample. It records
+whether a marked actor is visible. A second draw of the marked meshes
+blends the tint only where the depth test says the actor is farther
+away. Each successful blend locks that sample. Visible actors stay
+untouched and several hidden actors cannot stack up the brightness.
+At an overlap the first hidden layer in scene draw order supplies the
+tint. The browser uses a
+[stencil operation](https://developer.mozilla.org/en-US/docs/Web/API/WebGLRenderingContext/stencilOp)
+on the same 24-bit depth texture it samples for fog and contact shading.
+It marks actors at the end of the depth pass to keep the terrain fast.
+The effect needs no full-screen pass. Diagnostic views omit the tint.
+
+## Light sources
+
+`light --id sun --size 3` sets a three-degree angular **diameter**. For a
+local lamp, `size` is a diameter in metres. A point can still have a large
+`range`. The range controls the falloff window and the set of surfaces the
+renderer needs to visit. The emitter size controls how a polished surface
+shows the light. The intensity describes the entire source, so growing the
+source spreads the reflection and lowers its peak.
+
+Each frame has 24 lamp slots. Fills under hidden parents can share
+slots across rooms. For example, switching between two harbours with
+16 lights each uses only 16 slots while one harbour stays hidden.
+Lights with shadows always reserve their slots to keep the native
+cube indices stable. A visible lamp with intensity zero also reserves
+a slot. The browser projects each bounding sphere into masks
+for 48 columns and 28 rows of the view. Each fragment intersects two masks
+and visits the set bits, checking the actual distance as well. Turn shadows
+off on fill lamps and frequent flashes with `shadows: false`. Both backends
+allow up to eight lamps with shadows. Low and Medium keep sunlight shadows
+and treat local sources as fills.
+
+A lamp with a `parent` uses the same transform and visibility as
+that node. Hiding an ancestor turns the lamp off. Reopening a scene
+section restores the light with its original colour and intensity.
+
+### Sweep a spotlight
+
+```sh
+build/blood-3d light scene.json --id beacon --position 0,4,0 --intensity 72 \
+  --spot '{"direction":[0,-1,0.5],"inner":12,"outer":21}'
+```
+
+The MCP `light` operation takes the same `spot` object. Set it to `null`
+to restore a point light. The direction defaults to local −Z. Give the
+inner and outer half-angles in degrees, with `0 <= inner < outer <= 90`.
+The default is 0 and 45. Put the lamp on a moving parent to move its
+position and aim together. The Tidewatch lantern uses a swaying parent.
+Keep opaque geometry clear of the aperture.
+
+The squared cosine ramp follows
+[KHR_lights_punctual](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_lights_punctual/README.md).
+GLB export rotates the local −Z axis to match and converts the angles
+to radians. The tile masks enclose only the spherical sector of the beam.
+For a range R and outer half-angle θ up to 45 degrees, use a sphere
+centred R/(2 cos θ) along the beam, with the same radius. Above that
+angle the sphere around the far rim already encloses the tip.
+
+With HDR and `environment.haze`, the browser also lights the air. Low
+through Ultra trace 4, 5, 8 or 16 sun samples per ray, respectively, at
+1/7, 1/6, 1/6 or 1/4 of the output dimensions. The local lights still
+contribute on Low and Medium, which skip local shadow maps.
+
+At each haze sample, intersect the camera ray with the range sphere and
+[clip to the cone](https://www.geometrictools.com/Documentation/IntersectionLineCone.pdf).
+Measure signed distance t along the ray from its closest point to the lamp.
+For softened perpendicular distance r, the change of variable to
+`atan(t/r)` absorbs the inverse-square factor `1/(r² + t²)`. Five samples
+of the remaining visibility, density, scattering phase and falloff cover
+even the sliver of a beam grazing the edge of a wall. Attenuation stops
+at each sample, so moving the background cannot darken a shaft. Sky
+pixels keep their authored colour and add local scattering. A four-tap
+filter excludes foreground sun haze at the silhouette. This is single
+scattering. Native surface lighting uses the cone without a volume pass.
+
+### Shadows from a local light
+
+High and Ultra include casters outside the main view. Each row of a depth
+atlas holds six faces of a bulb, or up to six focused spotlights. With an
+outer half-angle of 45 degrees or less a spotlight spends all the texels
+of one square on its cone. A wider beam uses a full row like a bulb. Two
+guard texels on each edge keep four bilinear comparisons inside the view.
+WebGL uses the centre of the light for visibility. Native multipass renders
+sample different points inside the bulb. Local shadows affect direct light
+on surfaces and the shafts of spotlights in the browser. Reflection sets
+and the cheaper point source fog approximation omit them.
+
+| Tier | Requested face width | Depth storage per row |
+| --- | ---: | ---: |
+| High | 192 px | 864 KiB |
+| Ultra | 384 px | 3.375 MiB |
+
+A driver limit on texture dimensions can reduce the width. The atlas keeps
+space for declared lights when a bulb dims or a spell ends. Emissive casings
+allow a lamp to shine through. Put baked illumination on UV1 to keep the
+underlying wall opaque. Colour draws keep the original index order. For local
+shadows the browser groups triangles by location and uploads that
+second index order at 12 extra bytes per triangle. This starts at
+2,048 triangles for rigid parts and 3,072 for skins. It keeps a small
+character together but lets each light visit only the nearby branches of
+a large forest. Each group bounds the complete triangles. A skinned
+group records just the joints that move those vertices. Each frame the
+union of those transformed boxes encloses the weighted blend, including
+any unweighted anchors that follow the mesh itself. See
+[GPU Gems on omnidirectional shadow mapping](https://developer.nvidia.com/gpugems/gpugems/part-ii-lighting-and-shadows/chapter-12-omnidirectional-shadow-mapping)
+for the six-view technique.
+
+### A finite source on a glossy surface
+
+High and Ultra approximate the average GGX lobe over the disc of the source.
+Native quick looks do the same. Multiple native passes already sample the
+solar disc and shadowed bulbs. Unshadowed bulbs still use the disc estimate.
+
+For the core of the lobe, model the light as a uniform disc of squared
+radius `b²` in the plane of half vectors. The average of the normalized
+radial peak `a² / (π (a² + x²)²)` over that disc at distance `x` is
+
+```text
+t = a² + x² - b²
+r = sqrt(t² + 4 a² b²)
+D = (1 - t/r) / (2 π b²)
+```
+
+Here `a` is roughness squared. For nonnegative `t`, use the algebraically
+equivalent `2 a² / (π r (r + t))` to keep the small-source limit stable.
+In the shaders, the angular radius sets the projected area. At grazing
+angles a circular footprint in half-vector space can give a stretched
+reflection. As the source grows relative to the lobe, the estimate moves
+towards angular distance from the mirror ray. Fresnel, masking and the
+diffuse cosine still use the centre direction. The approximation is least
+accurate when the light straddles the surface horizon.
+
+The footprint uses the solid angle of the source. On very rough metal,
+using that factor for brightness too would overstate the centre cosine.
+For a white metal facing the camera at roughness one, integrating a
+hemisphere gives a point-response ratio of
+`4 ∫₀¹ z/(1+z) dz = 4(1−ln 2)`. Interpolate the gain with GGX alpha
+squared so it reaches this value at the broadest limit and keeps the
+original mirror footprint. Both backends check the endpoint against a
+point light of the corresponding intensity.
+
+A useful counterexample for testing this approximation is a row of metal
+plates tilted by 60 degrees. Compare a point, a representative point on the
+source and the disc result with a reference that integrates the incident
+directions with equal solid angle. Check both brightness and the transition
+at the rim. Background on the representative point method is in
+[Real Shading in Unreal Engine 4](https://de45xmedrsdbp.cloudfront.net/Resources/files/2013SiggraphPresentationsNotes-26915738.pdf).
+
+## Environmental light
+
+Set `environment.probe` to 1 to use a procedurally lit sky on Medium and
+above. The default is 0 for existing scenes. Values between these blend
+with the analytical hemisphere model. The sky has six roughness slices,
+a cosine-weighted irradiance slice and a split-sum BRDF table. Precomputing
+weights for the zenith, horizon and ground lets the colours change without
+reintegrating the sky. The sun stays separate.
+
+### Local reflections
+
+For a fixed set, put a `reflection_box` on a stationary root. A group works
+as well as a model. Give the walls and terrain that root as their parent.
+Keep the actors and anything the player builds outside that subtree.
+
+```json
+{
+  "id": "hall",
+  "reflection_box": {
+    "center": [0, 2, 0],
+    "size": [16, 6, 12],
+    "strength": 0.9
+  }
+}
+```
+
+The dimensions are full widths along world X, Y, Z in metres. Place the
+centre in open space. Line up the boundaries with the surfaces a mirror
+would show. On High and Ultra the first visible box with positive strength
+provides a local environment when reflections and the sky probe are on.
+Switching the visibility of scenery roots can select a different map.
+
+High uses the box only on reflective materials. The renderer checks the
+smoothest and most metallic texels at upload time, accounting for the
+material factors. A roughness below 0.34 or metallic above 0.18 qualifies,
+except on thin sheets. Ultra also brings the local colour into matte
+surfaces. Medium and Low skip the capture. Native ray reflections keep
+using the actual scene.
+
+The reflected ray intersects the box in world space. Its hit point,
+viewed from the capture centre, supplies the direction to sample. This
+[box projection](https://developer.arm.com/community/arm-community-blogs/b/mobile-graphics-and-gaming-blog/posts/reflections-based-on-local-cubemaps-in-unity)
+works best near the centre and fades back to the sky at the edges. Local
+colour is premultiplied by coverage so a view of the sky through an opening
+lets the ordinary sky lighting through.
+
+The capture uses authored transforms, clips at the start of the scene,
+the key light, sky fill and emissive maps. Rigid cutouts cast shadows in
+the capture. Skinned and transparent parts are omitted. The set is static
+even after seeking a replay or restoring a lost WebGL context. Changing the
+sun or the sky palette requires a new capture. Keep these fixed on maps
+that use a box. Exposure and cloud motion do not require a recapture.
+
+A temporary strip of six 90-degree views supplies a small filtered atlas.
+Keep the sharp faces separate to preserve straight lines on smooth metal.
+Use octahedral coordinates for the broader lobes and irradiance. Filtered
+importance sampling selects a mip per direction using the solid angle of
+the sample and its location on the cube face. Limit the footprint to the
+current face at both trilinear levels. At 96 pixels per face the resident
+atlas is 576 × 192, using 864 KiB in RGBA16F or 432 KiB in sRGB8 with
+8-bit alpha on the fixed-point fallback. See
+[Filtered Importance Sampling](https://cgg.mff.cuni.cz/~jaroslav/papers/2008-egsr-fis/2008-egsr-fis-final-embedded.pdf)
+and the [Khronos IBL sampler](https://github.com/KhronosGroup/glTF-IBL-Sampler).
+
+## Clearcoat
+
+A rough, pigmented surface can have a smooth skin. Paint the base with its
+own normal and roughness maps. Set `"clearcoat": 1` and
+`"coat_roughness": 0.23` on its material for a continuous varnish. Reduce
+the first value to thin it out. Both values are optional overrides in
+the scene. Absent factors in a GLB default to zero.
+
+Both renderers implement the
+[glTF clearcoat model](https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_materials_clearcoat/README.md).
+The outer dielectric has IOR 1.5 and uses the mesh normal unless the
+asset supplies a separate normal map. Red modulates coverage and green
+modulates roughness. These and the scaled tangent-space normal may
+come from three different linear textures, all on UV0. A coat over
+leather can stay glossy without inheriting the bumps of the grain.
+
+The angle between the viewer and the outer normal sets one Fresnel
+weight. It mixes the fully shaded base, including emission, with a
+second specular response to the sky, sun and lamps. The two layers
+share shadows. A second light bounce sees just the base. Water, prisms
+and the `mirror_y` plane model their own interface and ignore clearcoat.
+
+WebGL compiles the two-layer shader on first use. Planar reflections
+and clearcoat use different programs so their textures can share units.
+On High the coat sees its local reflection box. The pigment underneath
+uses the regular roughness and metal thresholds for that box. Ultra
+evaluates local reflections for both layers. Coated transmitting
+sheets and diagnostic views keep the full shader.
+Uncoated draws keep their original programs and texture fetches.
+
+## Solid crystals
+
+Use a prism for a cut gem, a small window with a visible thickness or a
+glass paperweight. Both renderers take the following material on a node
+or the same prism object in a glTF material's `extras.blood_prism`.
+
+```json
+{
+  "roughness": 0.12,
+  "glow": "#358ec9",
+  "strength": 1.1,
+  "prism": { "ior": 1.65, "filter": "#52bbf4", "core": 0.04 }
+}
+```
+
+* Model one closed convex solid per mesh primitive, with outward winding.
+  Split the normals and UVs as needed. Each edge must have two opposite
+  incidences at identical positions. Use at most 32 planes and 64 triangles.
+  Box faces made of two triangles count as one plane.
+* Keep the part rigid, opaque and free of cutouts, planar mirrors and thin
+  transmission. A transform animation works. Other parts, including a
+  broken or open hull, keep the ordinary surface material.
+* `ior` sets the refractive index (1 through 3, default 1.5). `filter` is the
+  colour of initially white light after one metre, expressed in sRGB. White
+  leaves it unchanged. `core` is the radius in metres of a luminous inclusion
+  near the centre, default 0. It uses the glow colour and strength. A glow
+  map also colours the body. Use small values on large solids.
+
+The shader traces from the entry triangle through successive face planes.
+Each interval contributes to the total attenuation distance, including any
+legs due to total internal reflection. The web limits are 3 crossings on
+Low, 6 on Medium and High and 8 on Ultra. Native uses 8. At the exit the
+shader sees a cone of light from the sky and lamps, with the local probe
+where available on the web. It approximates Fresnel transmission, following
+one ray through each interface. It does not trace other scene meshes behind
+the glass, scatter caustics on adjacent surfaces or model dispersion.
+
+For an optical check, look straight at an unlit one-metre pane tilted 45°
+around Y. With index 2, Snell's law gives an internal angle of 20.7°.
+A small lamp on the other side appears 0.44 m off-centre. The entry and
+exit can be in different light tiles. The browser and native tests exercise
+this arrangement. See [PBRT on dielectric interfaces](https://www.pbr-book.org/4ed/Reflection_Models/Specular_Reflection_and_Transmission),
+[ray paths through faceted gems](https://andrewdetwiler.com/sdf/notes/faceted-gems)
+and the [glTF transmission and volume guide](https://github.khronos.org/glTF-Tutorials/AddingMaterialExtensions/AddingMaterialExtensions_003_TransmissionAndVolume.html).
+
+## Water
+
+Use a horizontal mesh with the opaque render mode. Keep the surface normal
+pointing up. Its base colour is the water seen at great depth. Give it a
+low roughness, a scrolling normal map, and a second set of coordinates for
+anything fixed to the shore such as foam. Put sand, stones and the submerged
+parts of the piers in the scene as ordinary meshes. A plane works too.
+
+```json
+{
+  "id": "pool",
+  "shape": {"kind": "plane", "size": [8, 6]},
+  "material": {
+    "color": "#14495b", "roughness": 0.18, "mirror_y": 0,
+    "water": {"filter": "#398eaf", "caustics": 0.83}
+  }
+}
+```
+
+`mirror_y` selects the local reflecting height. On its own it gives a
+mirror with no transmission. Adding `water` enables transmission and
+defaults the plane to local zero. `filter` is the sRGB colour of white
+light after one metre inside the water. Convert it to linear light before
+raising each channel to the distance travelled. For GLB materials use the
+same values in `extras.blood_mirror_y` and `extras.blood_water`. Keep
+skinned meshes, thin sheets and optical solids separate. The built-in
+animated water primitive has a known horizontal rest plane.
+
+High and Ultra use one surface height per view, the first visible mirror
+below the camera. A second camera reflected across this plane reverses
+winding, discards submerged fragments and supplies the specular image.
+The radiance target is RGBA16F with HDR and sRGB8 with alpha otherwise.
+The latter keeps finer steps near black than a linear 10-bit image at
+the same size. Both carry coverage so the sky can fill missing pixels.
+Parts below the surface are also drawn from the original side at their
+apparent depth. This gives the camera a view *under* the boardwalk even
+where the main colour buffer only shows a plank. For a ray at angle θ from
+vertical, Snell's law gives `sin(wet) = 0.75 sin(θ)`. A point one metre down
+appears `tan(wet) / tan(θ)` metres down. Solve this per vertex in perspective
+and once per view in orthographic projection. Use reasonably small triangles
+on the bottom, especially near the camera. A wave normal shifts the sample
+by the remaining difference between the two rays. Position and thickness
+are approximate near steep faces and at the edge of the screen.
+
+The submerged view holds colour and depth for meshes at half display width
+and height on High and full display resolution on Ultra. Use explicit
+geometry for the bottom, since the web pass skips the procedural floor.
+A 256² tile collects sunlight refracted by a moving wave field. Each
+triangle contributes in inverse proportion to its projected area and
+folds accumulate additively. The first water material on this plane sets
+the caustic strength from zero to one. Only direct sun receives this
+pattern. Its focal depth is one metre, fading toward both the surface and
+deep water. The waves are procedural, independent of the normal texture.
+
+Low and Medium retain the lit surface, foam and scrolling normals. Turning
+off `environment.reflections` also removes refraction. Native stills with a
+ray tree trace the transmitted ray to the first solid hit, including the
+floor, without the animated caustics. Quick native renders keep the
+surface material. For background on the optics see [GPU Gems on underwater
+caustics](https://developer.nvidia.com/gpugems/gpugems/part-i-natural-effects/chapter-2-rendering-water-caustics)
+and [WebGL Water](https://madebyevan.com/webgl-water/).
+
+## Rain on water and clearcoat
+
+```json
+{
+  "id": "shower",
+  "position": [-1,-0.8,0],
+  "shape": {"kind":"rain","size":[28,8,22],"drops":550,"seed":83,"speed":11,"splash":0.21},
+  "material": {"opacity":0.16,"color":"#adc2d6","glow":"#a6bfe8","strength":0.43}
+}
+```
+
+`splash` is the maximum radius of the travelling wave in local metres.
+Zero, the default, preserves the original rain mesh. With a radius set,
+the box contains one tapered streak per jittered cell. The first visible
+shower with impacts drives the normals of upward-facing water and
+clearcoat. In WebGL this requires High or Ultra. Other settings keep
+the falling rain. Put the bottom of the volume below every receiver.
+
+At a surface point, undo the rain's wind drift and look up the cell.
+Adding fractional height to the drop phase gives the time since that
+streak crossed the surface, even on the first frame after a seek. The
+ring slows down, fades and stays inside the cell. Use opacity to fade
+the shower in and out. Overhangs do not shelter lower surfaces. The
+effect has no simulation history and uses no render target.
+
+See [Sébastien Lagarde's dynamic rain study](https://seblagarde.wordpress.com/2013/01/03/water-drop-2b-dynamic-rain-and-its-effects/)
+for the appearance of drops on different surfaces.
+
+## Lighting atlases
+
+Use `TEXCOORD_1` to unwrap surfaces which share a repeating albedo texture
+on `TEXCOORD_0`. In a glTF material the occlusion and emissive textures can
+each specify `"texCoord": 1`. The red occlusion channel is linear. Emissive
+images use sRGB and store radiance by default. To store **diffuse irradiance
+divided by π**, set the material extra `"blood_irradiance": true` and use
+the second UV set on the emissive texture. In linear space the renderer
+multiplies that signal by the textured base colour, vertex paint and
+nonmetallic fraction. This keeps the full resolution of the grain and
+changes the reflected colour when a node receives a tint. Planar, submerged
+and local captures also read metallic from the blue channel on UV0.
+Native ray hits sample metal and roughness from the same 256² swatch
+array as colour. Colour and emissive maps have priority if the array
+fills up. Unallocated maps sample white, leaving the scalar factors.
+Other glTF viewers will interpret the image as ordinary emission.
+
+Use a `LINEAR` minification filter (9729) for a compact atlas with no
+padding. Map each chart from the centre of the first texel through the
+centre of the last. Avoid sliding its coordinates when animating a
+different texture. A chart may hold a static lamp's energy and the light
+reflected from permanent walls. Keep direct sunlight, actors and movable
+equipment out of the bake. A UV1 chart will not punch holes in the
+shadows as a glowing lamp casing can.
+
+## Effects in WebGL
+
+### Project a changing mark onto a surface
+
+Use a GLB card with a padded RGBA base colour texture on its first
+primitive. A hidden scene node is enough. Register the card during game
+start so WebGL links its shader before the first impact.
+
+```blood
+let ash = s.decal_source("scorch")?
+// Keep ash in the game and use it at the hit.
+s.fx.decal(b3d.Decal {
+    source: ash, at: point, radius: 1.1, reach: 0.06, angle: 41.0
+    life: 2.8, cover: 0.9, light: 0.04, flash: 3.0
+})
+```
+
+The projector is a square of side `2 * radius` in metres. It faces
+`normal` (default +Y). Rotate it in degrees with `angle`. Keep `reach`
+just large enough to catch the uneven stones or planks either side of
+its centre. Anything inside that slab can receive the print, including
+the feet of an actor. The texture alpha masks both `cover`, the fraction
+of existing light removed, and the added linear colour. `flash` falls
+off cubically over `life` seconds, leaving `light` as the whole print
+fades. Set `cover` to zero for light alone. A positive `spread` reveals the
+texture from the centre over that many seconds. Its pattern stays fixed
+to the world as the visible area grows. These are unlit surface
+effects. They do not change the material, shadows, physics or pose hash.
+
+The renderer draws a rectangle around each projected box after opaque
+lighting, before glass and particles. Each pixel samples camera depth
+to locate the receiver. The shader computes texture gradients along the
+projector plane so unrelated depths across a silhouette cannot spoil the
+mip level. See [Bart Wronski's analysis of deferred decal
+edges](https://bartwronski.com/2015/03/12/fixing-screen-space-deferred-decals/).
+Adjacent prints from one texture share an instanced draw. The queue
+holds 96 active prints in order, replacing the oldest at capacity.
+Both ink and glow fade into haze and fog with their receiver. `s.fx.clear()` removes
+them. Like the particles, these effects are WebGL only.
+
+### Attach effects to a model
+
+Place named empties in a glTF model to mark attachment points. For
+example, to put a spark on each marker called `Nozzle`, `Nozzle.001` and
+so on, use the node index returned by `s.node("engine")?`.
+
+```blood
+for nozzle in s.sockets(engine, "Nozzle") {
+    s.fx.sparks(nozzle.translation, 0xffbd76, 2, 1.8)
+}
+```
+
+`Stage.sockets` returns world transforms in model order, matching a
+case-sensitive prefix. Mesh nodes and joints work too. It samples a
+single instance at the current tick with its clip blend, offsets and
+parents. Visibility does not affect the result. Cache the transforms at
+startup for fixed scenery, including chapters that are currently hidden.
+
+By default the stage advances effects once before each game tick.
+A game with pauses or multiple steps per tick can set `s.auto_fx = false`
+at startup. Call `s.step_fx()` once per active step to retire the previous
+ground rings and age particles together. Skip both updates and emission
+while paused. A sustained effect needs one call each step at its current
+position. Give different fires different offsets in
+seconds so their flames vary independently.
+
+```blood
+let seconds = s.scene.tick.to_f32()/60.0
+s.fx.torch(foot, 0xff650f, 1.0, seconds + 3.7)
+s.fx.heat(foot.add(math.Vec3.Y.scale(0.6)), 0.37, 0.78, 1.6)
+```
+
+- `s.fx.jet(head, tail, 0xff6618, 0.35, seconds, 1.0/60.0)` draws a
+  directed plume between two world positions with a radius of 0.35 m.
+  For a projectile, sample the tail at an earlier point on its path.
+  The strip follows depth along the shot. On impact, give the final
+  plume a longer life such as 0.14 seconds to let it contract and
+  fade. Its clock drives the flow without consuming random numbers.
+- `torch` bends a bright core and cooler tongues using rising layers of
+  noise. The height is in metres. It needs a single camera-facing quad.
+  `flame` is a short burst with a fixed foot. `fire` scatters rising sparks
+  of colour. The moving turbulence in [NVIDIA's Perlin Fire
+  study](https://developer.download.nvidia.com/SDK/10.5/direct3d/Source/PerlinFire/doc/PerlinFire.pdf)
+  informed the effect. Here the shader evaluates a profile in two dimensions.
+- `glint` puts a thin highlight on a visible point. `shell` intersects the
+  view ray with a sphere and tests its front surface against opaque depth. To
+  break a shield, stop emitting and send a final shell with `shatter` set.
+  It expands and dissolves over 0.38 seconds.
+- `ripple` spreads along the horizontal plane. On High and Ultra, ripples
+  with radius at least 0.9 m bend the background at the crest. `heat` uses
+  the same pass. Its width and height are half-extents in metres and
+  strength is the maximum shift in thousandths of picture height. Only
+  the affected quads are shaded again, before the final edge filter.
+- `s.fx.streak(previous, current, color, radius)` joins two positions
+  with one camera-facing strip that tapers over 0.18 s. Call it each
+  tick along a path. Soft caps share light at the join. A long shot
+  still uses one instance and tests depth along its length. Skip the
+  call when teleporting. Use `trail` for loose drifting embers.
+- `drift`, `sparks`, `smoke`, `flash`, `blast` and `trail` take
+  one call per event. See [the effect definitions](../core/src/fx.blood)
+  for sizes, lifetimes and speeds.
+
+WebGL sorts up to 1,500 motes by depth, then draws them in one instanced
+pass. They read the opaque depth texture, which softens intersections
+with the ground. A transparent surface cannot hide a mote behind it.
+Each puff picks up the sky, sun and nearby lamps, including the spot
+cones and lamp shadows available at that quality. Its radius softens
+a light inside the puff. As smoke rises it thins into separate wisps.
+Haze and fog use the air path to the centre of the particle. Long
+streaks and jets interpolate between their two ends. These are
+billboard approximations, so a large cloud can cross a sharp shadow
+all at once.
+
+The glow feeds bloom. To illuminate objects, use a lamp or bake the light
+from a fixed source. Neither the particles nor their distortion affect
+the simulation. The native renderer omits both.

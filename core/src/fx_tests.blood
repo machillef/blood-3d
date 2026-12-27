@@ -33,10 +33,20 @@ test "a crowd of motes stops at the most there can be" {
 
 test "a streak fills a fast step but bounds a teleport and expires" {
     let f = Fx {}
+    let seed = f.dice
+    let s = Scene { name: "streak" }
     f.streak(math.Vec3.ZERO, math.Vec3.X, 0xffffff, 0.25)
-    assert f.count() == 5 && f.motes[4].at == math.Vec3.X
+    let first = f.rows(s)
+    assert f.count() == 1 && first[0] == 0.5 && first[8] == 1.0
+    assert first[3] == 0.25 && first[4] > 0.0
+    for _ in 0..5u64 { f.step(0.0) }
+    let later = f.rows(s)
+    assert first[0..3] == later[0..3] && first[8..12] == later[8..12]
+    assert later[3] < first[3] && later[3] > 0.0 && later[4] < first[4]
     f.streak(math.Vec3.X, math.Vec3.Y.scale(500.0), 0xffffff, 0.15)
-    assert f.count() == 17
+    f.streak(math.Vec3.ZERO, math.Vec3.Y, 0xffffff, 0.0)
+    f.streak(math.Vec3.Y, math.Vec3.Y, 0xffffff, 0.25)
+    assert f.count() == 2 && f.dice == seed
     for _ in 0..12u64 { f.step(0.0) }
     assert f.count() == 0
 }
@@ -57,12 +67,19 @@ test "seeded bolt keeps both contacts and forks share one draw" {
             for j in 0..5u64 { center = center.add(spot(posed.draws[0], p, [], ring * 5 + j)) }
             assert center.scale(0.2).distance(at) < 0.0001
         }
-        let .Some(no_forks) = build_shape(.Bolt { seed: 42, forks: 0 }) else { assert false; return }
+        let .Some(no_forks) = build_shape(.Bolt { seed: 42, forks: 0, width: 1.0 }) else { assert false; return }
         assert no_forks.triangles() < lib.models[0].triangles()
         let .Some(same) = build_shape(read_scene(scene_json(s))?.nodes[0].shape) else { assert false; return }
         assert same.meshes[0].parts[0].verts == p.verts
+        let wide = scene_of(r#"{"id":"arc","shape":{"kind":"bolt","seed":42,"width":2.4}}"#)?
+        let .Some(hot) = build_shape(read_scene(scene_json(wide))?.nodes[0].shape) else { assert false; return }
+        assert hot.triangles() == same.triangles()
+        let a = spot(posed.draws[0], p, [], 0)
+        let b = spot(posed.draws[0], hot.meshes[0].parts[0], [], 0)
+        assert b.distance(a.scale(2.4)) < 0.0001
     }
     assert refused(r#"{"blood3d":1,"nodes":[{"id":"arc","shape":{"kind":"bolt","forks":9}}]}"#).contains("forks")
+    assert refused(r#"{"blood3d":1,"nodes":[{"id":"arc","shape":{"kind":"bolt","width":0}}]}"#).contains("width")
 }
 
 test "noise is continuous at negative cell edges and easing clamps" {
@@ -72,4 +89,154 @@ test "noise is continuous at negative cell edges and easing clamps" {
         assert e.sample(-0.2) == 0.0 && e.sample(1.2) == 1.0
     }
     assert Ease.In.sample(0.5) < Ease.Smooth.sample(0.5) && Ease.Out.sample(0.5) > 0.5
+}
+
+test "a flame grows from a fixed foot and expires on the same clock as smoke" {
+    let f = Fx {}
+    f.flame(math.Vec3.X, 0xff7711, 0.5, 0.2)
+    f.flame(math.Vec3.Y, 0xff7711, 0.0, 0.2)
+    assert f.count() == 1
+    for _ in 0..6u64 { f.step(0.0) }
+    let rows = f.rows(Scene { name: "Brazier" })
+    assert rows.len() == 12 && rows[0] == 1.0 && rows[1] == 0.0
+    assert rows[11] >= 3.0 && (rows[8] - 0.5).abs() < 0.001
+    for _ in 0..8u64 { f.step(0.0) }
+    assert f.count() == 0
+}
+
+test "a torch follows the source clock and clears on the next tick" {
+    let f = Fx {}
+    let s = Scene { name: "Lamp" }
+    f.torch(math.Vec3.Y, 0xff6214, 1.2, 4.25)
+    let a = f.rows(s)
+    assert a.len() == 12 && a[7] > 0.7 && a[8] == 4.25 && a[11] == 4.5
+    f.step(0.0)
+    assert f.count() == 0
+    f.torch(math.Vec3.Y, 0xff6214, 1.2, 4.25)
+    assert a == f.rows(s)
+}
+
+test "a ground ripple keeps its centre and final radius in one instance" {
+    let f = Fx {}
+    f.ripple(math.Vec3.X, 0x4488ff, -1.0, 1.0)
+    f.ripple(math.Vec3.Z, 0x4488ff, 2.75, 0.5)
+    for _ in 0..15u64 { f.step(0.0) }
+    let row = f.rows(read_scene(js(r#"{"blood3d":1,"nodes":[]}"#))?)
+    assert row.len() == 12 && row[2] == 1.0 && row[3] == 2.75
+    assert (row[8] - 0.5).abs() < 0.001 && row[11] >= 5.0 && row[7] == 0.0
+}
+
+test "a glint can follow a facet without leaving a trail or consuming random draws" {
+    let f = Fx {}
+    let s = Scene { name: "facet" }
+    let first = f.dice
+    f.glint(math.Vec3.Y, 0xffffff, 0.7, 2.0)
+    f.glint(math.Vec3.X, 0xffffff, 0.0, 1.0)
+    let row = f.rows(s)
+    assert row.len() == 12 && row[1] == 1.0 && row[3] == 0.7 && row[4] == 2.0
+    assert row[7] == 0.0 && row[11] == 7.0 && first == f.dice
+    f.step(0.0)
+    assert f.count() == 0
+}
+
+test "a shell follows its centre until the hit, then breaks apart" {
+    let f = Fx {}
+    let s = Scene { name: "ward" }
+    let start = f.dice
+    f.shell(math.Vec3.Y, 0xffffff, 1.7, 2.0, 0.57, false)
+    let row = f.rows(s)
+    assert row.len() == 12 && row[3] == 1.7 && row[4] == 2.0 && row[8] == 0.57 && row[11] == 9.0
+    f.step(0.0)
+    assert f.count() == 0
+    f.shell(math.Vec3.X, 0xffffff, 1.7, 2.0, 0.61, true)
+    for _ in 0..9u64 { f.step(0.0) }
+    let broken = f.rows(s)
+    assert broken[0] == 1.0 && broken[3] > 1.7 && broken[4] < 2.0 && broken[11] > 9.0
+    for _ in 0..14u64 { f.step(0.0) }
+    assert f.count() == 0 && f.dice == start
+}
+
+test "hot air lasts one tick and leaves the effects stream alone" {
+    let f = Fx {}
+    let other = Fx {}
+    let s = Scene { name: "waves", tick: 31 }
+    f.heat(math.Vec3.Y, 0.7, 1.8, 2.0)
+    f.heat(math.Vec3.X, 0.0, 1.8, 2.0)
+    f.ripple(math.Vec3.ZERO, 0x55ffaa, 3.0, 0.45)
+    other.ripple(math.Vec3.ZERO, 0x55ffaa, 3.0, 0.45)
+    let quads = f.refraction(s)
+    assert quads.len() == 24 && quads[1] == 1.0 && quads[3] == 2.0
+    assert quads[11] == 0.0 && quads[23] == 1.0
+    assert f.rows(s) == other.rows(s)
+    f.step(0.0)
+    assert f.refraction(s).len() == 12 && f.refraction(s)[3] > 0.0
+    f.clear()
+    assert f.refraction(s).len() == 0
+}
+
+test "projected colour keeps order, fades on ticks and shares consecutive images" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, StubGpu } {
+        for (name,red) in [("a",255u8),("b",101)] { std.sys.Fs.write_atomic("/$name.glb",dyed_strip(red))? }
+        std.sys.Fs.write_atomic("/play.json","{\"blood3d\":1,\"nodes\":[${placed("a")},${placed("b")}]}")?
+        let s = Stage.open("/play.json")?
+        s.scene.nodes[0].hidden = true
+        let shot = Shot { w: 640, h: 360, passes: 1, camera: s.scene.camera }
+        let p = pose(s.scene,s.set.lib,s.cast)
+        let _ = pack_live(s.scene,s.set.lib,p,mut s.set.sent,shot)?
+        let first = s.fx.dice
+        let image = s.set.lib.models[0].materials[0].image
+        s.set.lib.models[0].materials[0].image = .None
+        let rejected = try { let _ = s.decal_source("a")?; false } catch { Fault { .. } => true }
+        assert rejected && !s.fx.projects
+        s.set.lib.models[0].materials[0].image = image
+        let a = s.decal_source("a")?
+        let b = s.decal_source("b")?
+        assert s.fx.projects
+        let mark = Decal { source: a, at: math.Vec3.X, radius: 0.25, life: 1.0, angle: 90.0, light: 0.0, flash: 4.0 }
+        for k in [a,a,b,a] { s.fx.decal(Decal { source: k, ..mark }) }
+        s.fx.decal(Decal { radius: 0.0, ..mark })
+        let groups = s.decal_batches()
+        assert groups.len() == 3 && groups[0].rows.len() == 24 && groups[1].rows.len() == 12 && groups[2].rows.len() == 12
+        assert groups[0].slot == groups[2].slot && groups[0].slot != groups[1].slot
+        let row = groups[0].rows
+        assert row[0] == 1.0 && row[3] == 0.25 && row[5] == 1.0 && row[8] > 0.999 && row[11] == 4.0
+        for _ in 0..30 { s.fx.step(0.0) }
+        let late = s.decal_batches()[0].rows
+        assert (late[10]-0.5).abs() < 0.001 && (late[11]-0.25).abs() < 0.001
+        for _ in 0..32 { s.fx.step(0.0) }
+        assert s.decal_batches().len() == 0 && s.fx.dice == first
+        s.fx.decal(Decal { spread: 0.5, ..mark })
+        let start = s.decal_batches()[0].rows
+        assert start[8] < 0.06 && start[3] == 0.25
+        for _ in 0..15 { s.fx.step(0.0) }
+        let half = s.decal_batches()[0].rows
+        assert half[8] > 0.54 && half[8] < 0.56 && half[3] == start[3]
+        // At capacity the latest impact must still be visible. Keep
+        // the remaining marks in arrival order for correct blending.
+        for i in 1..98u64 {
+            s.fx.decal(Decal { at: math.Vec3.X.scale(i.to_f32()), ..mark })
+        }
+        let batch = s.decal_batches()[0].rows
+        assert batch.len() == 96*12 && batch[0] == 2.0 && batch[95*12] == 97.0
+        s.fx.clear()
+        assert s.decal_batches().len() == 0
+    }
+}
+
+test "a jet spans its endpoints for one tick without drawing random numbers" {
+    let f = Fx {}
+    let seed = f.dice
+    f.jet(math.Vec3.X,math.Vec3.X,0xff0000,0.4,0.0,0.1)
+    f.jet(math.Vec3.X,math.Vec3.Y,0xff0000,0.4,0.75,1.0/60.0)
+    let row = f.rows(Scene { name: "tail" })
+    assert row.len() == 12 && row[0] == 1.0 && row[3] == 0.4 && row[4] > 1.0
+    assert row[8] == -1.0 && row[9] == 1.0 && row[10] == 0.0 && row[11] == 11.75
+    f.step(0.0)
+    assert f.count() == 0 && f.dice == seed
+
+    f.jet(math.Vec3.X,math.Vec3.Y,0xff0000,0.4,0.75,0.12)
+    f.step(0.0)
+    let dying = f.rows(Scene { name: "tail" })
+    assert dying[0] == 1.0 && dying[1] == 0.0 && dying[4] < row[4]
+    assert dying[9] < row[9] && dying[11] > row[11]
 }

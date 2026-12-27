@@ -14,16 +14,39 @@ pub enum Shape {
     Plane { size: math.Vec2 }
     Water(Waves)
     Rain(Rain)
-    Bolt { seed: u64, forks: u64 }
+    Bolt { seed: u64, forks: u64, width: f32 }
     Tree { seed: u64, height: f32, leaves: u32, bark: u32 }
     Rock { seed: u64, radius: f32, height: f32 }
     Road { points: Vec<math.Vec3>, width: f32, steps: u64 }
     Terrain { seed: u64, size: math.Vec2, height: f32, steps: u64, island: bool }
     Model { file: str, clip: str = "", speed: f32 = 1.0, blend_clip: str = "", blend: f32 = 0.0 }
 }
+/// The filter is the colour of white light after a metre inside the solid.
+/// A positive core radius concentrates the material's glow at its centre.
+@derive(Copy)
+pub struct Prism { pub ior: f32 = 1.5, pub filter: u32 = 0xffffff, pub core: f32 = 0.0 }
+
+/// Light transmitted per metre of water, and strength of the focused sunlight.
+@derive(Copy)
+pub struct WaterLight { pub filter: u32 = 0x6cc4d8, pub caustics: f32 = 0.65 }
+
 /// What a node changes about the material its shape brings along.
 @derive(Copy)
-pub struct Paint { pub color: Option<u32> = .None, pub metallic: Option<f32> = .None, pub roughness: Option<f32> = .None, pub glow: Option<u32> = .None, pub strength: f32 = 1.0, pub opacity: Option<f32> = .None }
+pub struct Paint {
+    pub color: Option<u32> = .None, pub tint: Option<u32> = .None
+    pub metallic: Option<f32> = .None, pub roughness: Option<f32> = .None
+    pub clearcoat: Option<f32> = .None, pub coat_roughness: Option<f32> = .None
+    pub translucency: Option<f32> = .None, pub transmission_color: Option<u32> = .None
+    pub glow: Option<u32> = .None, pub strength: f32 = 1.0, pub glow_depth: Option<f32> = .None
+    pub prism: Option<Prism> = .None
+    pub water: Option<WaterLight> = .None
+    pub mirror_y: Option<f32> = .None
+    pub opacity: Option<f32> = .None, pub scroll: Option<math.Vec2> = .None
+    /// A view-dependent highlight that leaves the authored emission intact.
+    pub rim: Option<u32> = .None, pub rim_strength: f32 = 1.0
+    /// Colour for the portions of an opaque actor hidden by other geometry.
+    pub silhouette: Option<u32> = .None
+}
 @derive(Copy, Eq)
 pub enum Move { Spin, Bob, Sway }
 /// Movement that depends on nothing but the tick.
@@ -32,6 +55,16 @@ pub struct Motion { pub kind: Move, pub axis: math.Vec3, pub amount: f32, pub pe
 /// A falling body. Its position and velocity change with every tick.
 @derive(Copy)
 pub struct Body { pub velocity: math.Vec3, pub gravity: f32, pub bounce: f32 }
+/// A room or outdoor enclosure in world metres. Its static scenery is
+/// authored as a root node with the rest of the set below it.
+@derive(Copy)
+pub struct ReflectionBox { pub center: math.Vec3, pub size: math.Vec3, pub strength: f32 = 1.0 }
+/// A displacement in the local axes of one named glTF node, after clip blending.
+pub struct BoneOffset {
+    pub bone: str
+    pub position: math.Vec3 = math.Vec3.ZERO
+    pub rotation: math.Vec3 = math.Vec3.ZERO
+}
 pub struct Node {
     pub id: str
     pub parent: str = ""
@@ -40,6 +73,10 @@ pub struct Node {
     pub scale: math.Vec3 = math.Vec3.ONE
     pub shape: Shape = Shape.Empty
     pub paint: Paint = Paint {}
+    pub reflection_box: Option<ReflectionBox> = .None
+    /// An instance can hold or seek its model clips independently of the global clock.
+    pub clip_time: Option<f32> = .None
+    pub bone_offsets: Vec<BoneOffset> = []
     pub motion: Vec<Motion> = []
     pub body: Option<Body> = .None
     pub fracture: Option<Fracture> = .None
@@ -48,10 +85,33 @@ pub struct Node {
     pub allow: Vec<str> = []
 }
 @derive(Copy)
-pub struct Camera { pub eye: math.Vec3 = math.Vec3 { x: 6.0, y: 4.0, z: 8.0 }, pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }, pub fov: f32 = 35.0, pub ortho: f32 = 0.0 }
+pub struct Camera {
+    pub eye: math.Vec3 = math.Vec3 { x: 6.0, y: 4.0, z: 8.0 }
+    pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub fov: f32 = 35.0, pub ortho: f32 = 0.0
+    /// Diameter of the entrance pupil and distance to the focus plane in metres.
+    pub aperture: f32 = 0.0, pub focus: f32 = 0.0
+}
+
+pub fn Camera.focus_distance(c: Camera) -> f32 {
+    if c.focus > 0.0 { c.focus } else { c.eye.distance(c.target).max(0.001) }
+}
 @derive(Copy)
-pub struct Sun { pub azimuth: f32 = 40.0, pub elevation: f32 = 42.0, pub color: u32 = 0xfff1dc, pub intensity: f32 = 3.0, pub size: f32 = 2.0 }
-pub struct Lamp { pub id: str, pub parent: str = "", pub position: math.Vec3 = math.Vec3.ZERO, pub color: u32 = 0xffd9a0, pub intensity: f32 = 10.0, pub range: f32 = 10.0, pub size: f32 = 0.1 }
+pub struct Sun { pub azimuth: f32 = 40.0, pub elevation: f32 = 42.0, pub color: u32 = 0xfff1dc, pub intensity: f32 = 3.0, pub size: f32 = 2.0,
+    /// Optional fixed shadow projection. Zero radius fits the scene.
+    pub shadow_center: math.Vec3 = math.Vec3.ZERO, pub shadow_radius: f32 = 0.0
+}
+/// Light lists share a 24-bit mask in the live renderer. A shadowed
+/// point light also occupies six depth maps on Vulkan and higher WebGL tiers.
+pub const MAX_LIGHTS: u64 = 24
+/// Angles in degrees from the centre line, expressed in the parent's space.
+@derive(Copy)
+pub struct Spot { pub direction: math.Vec3, pub inner: f32 = 0.0, pub outer: f32 = 45.0 }
+pub struct Lamp {
+    pub id: str, pub shadows: bool = true, pub parent: str = "", pub position: math.Vec3 = math.Vec3.ZERO
+    pub color: u32 = 0xffd9a0, pub intensity: f32 = 10.0, pub range: f32 = 10.0, pub size: f32 = 0.1
+    pub spot: Option<Spot> = .None
+}
 @derive(Copy)
 pub struct Floor { pub show: bool = true, pub height: f32 = 0.0, pub color: u32 = 0xb9b4aa, pub roughness: f32 = 0.9 }
 /// Neutral keeps colours as they were chosen. Filmic has softer highlights and more contrast, like a photograph.
@@ -65,6 +125,14 @@ pub struct Air {
     pub look: Look = Look.Neutral
     /// How far bright spots glow into their surroundings. 0 for not at all.
     pub bloom: f32 = 1.0
+    pub bloom_threshold: f32 = 1.0
+    pub contrast: f32 = 1.0, pub saturation: f32 = 1.0, pub warmth: f32 = 0.0
+    /// WebGL indirect light. A probe blends in the procedural environment. Contact shade needs a depth pass.
+    pub probe: f32 = 0.0, pub contact: f32 = 1.0
+    /// Optical density per metre at floor height and its vertical scale.
+    pub haze: f32 = 0.0, pub haze_height: f32 = 2.0
+    /// The fraction of incident sunlight a passing cloud can absorb.
+    pub clouds: f32 = 0.0
     /// Whether smooth surfaces mirror the scene, or only the sky.
     pub reflections: bool = true
 }
@@ -180,13 +248,13 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     if v.is_null() { return .Empty }
     let kind = word(v, "kind")
     let keys = match kind {
-        k if k == "rain" => "kind seed size speed drops"
+        k if k == "rain" => "kind seed size speed drops splash"
         k if k == "water" => "kind seed size height period steps"
         k if k == "tree" => "kind seed height leaves bark"
         k if k == "rock" => "kind seed height radius"
         k if k == "road" => "kind points width steps"
         k if k == "terrain" => "kind seed size height steps island"
-        k if k == "bolt" => "kind seed forks"
+        k if k == "bolt" => "kind seed forks width"
         k if k == "box" => "kind size bevel", k if k == "sphere" => "kind radius", k if k == "cylinder" => "kind radius top height bevel",
         k if k == "capsule" => "kind radius height", k if k == "torus" => "kind radius tube", k if k == "plane" => "kind size", k if k == "model" => "kind file clip speed blend_clip blend",
         _ => fail Fault { code: "bad_scene", says: "$where: unknown shape ${v.encode()}", hint: "Shapes: $SHAPES. Example: {\"kind\":\"box\",\"size\":[1,2,1]}" },
@@ -223,12 +291,15 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         let r = Rain { size, seed }
         let drops = whole_of(v, "drops", where, r.drops)?
         if drops == 0 || drops > 2048 { fail wrong(where, "rain needs 1 to 2048 drops") }
-        return .Rain(Rain { speed: above(v, "speed", where, r.speed)?, drops, ..r })
+        let splash = bounded(v,"splash",where,0.0,0.0,2.0)?
+        return .Rain(Rain { speed: above(v, "speed", where, r.speed)?, drops, splash, ..r })
     }
     if kind == "bolt" {
         let forks = whole_of(v, "forks", where, 3)?
         if forks > 8 { fail wrong(where, "a bolt can have at most 8 forks") }
-        return .Bolt { seed, forks }
+        let width = above(v, "width", where, 1.0)?
+        if width > 8.0 { fail wrong(where, "a bolt width multiplier can be at most 8") }
+        return .Bolt { seed, forks, width }
     }
     if kind == "box" {
         let size = triple(v, "size", where, math.Vec3.ONE)?
@@ -282,9 +353,17 @@ priv fn shape_json(s: Shape) -> std.json.Value {
         .Rock { seed, radius, height } => obj().put("kind", text("rock")).put("seed", count(seed)).put("radius", exact(radius)).put("height", exact(height)).done()
         .Road { points, width, steps } => obj().put("kind", text("road")).put("points", list([exact3(p) for p in points])).put("width", exact(width)).put("steps", count(steps)).done()
         .Terrain { seed, size, height, steps, island } => obj().put("kind", text("terrain")).put("seed", count(seed)).put("size", list([exact(size.x), exact(size.y)])).put("height", exact(height)).put("steps", count(steps)).put("island", flag(island)).done()
-        .Rain(r) => obj().put("kind", text("rain")).put("seed", count(r.seed)).put("size", exact3(r.size)).put("drops", count(r.drops)).put("speed", exact(r.speed)).done()
+        .Rain(r) => {
+            let o = obj().put("kind", text("rain")).put("seed", count(r.seed)).put("size", exact3(r.size)).put("drops", count(r.drops)).put("speed", exact(r.speed))
+            if r.splash > 0.0 { o = (move o).put("splash",exact(r.splash)) }
+            (move o).done()
+        }
         .Water(w) => obj().put("kind", text("water")).put("seed", count(w.seed)).put("size", list([exact(w.size.x), exact(w.size.y)])).put("height", exact(w.height)).put("period", exact(w.period)).put("steps", count(w.steps)).done()
-        .Bolt { seed, forks } => obj().put("kind", text("bolt")).put("seed", count(seed)).put("forks", count(forks)).done()
+        .Bolt { seed, forks, width } => {
+            let o = obj().put("kind", text("bolt")).put("seed", count(seed)).put("forks", count(forks))
+            if width != 1.0 { o = (move o).put("width", exact(width)) }
+            o.done()
+        }
         .Box { size, bevel } => { let o = obj().put("kind", text("box")).put("size", exact3(size)); if bevel > 0.0 { o = (move o).put("bevel", exact(bevel)) }; (move o).done() }
         .Sphere { radius } => obj().put("kind", text("sphere")).put("radius", exact(radius)).done()
         .Cylinder { radius, top, height, bevel } => {
@@ -308,18 +387,59 @@ priv fn shape_json(s: Shape) -> std.json.Value {
     }
 }
 
+fn read_prism(v: std.json.Value, where: str) -> Prism fails { Fault } {
+    known(v, where, "ior filter core")?
+    let ior = number(v, "ior", where, 1.5)?
+    let core = number(v, "core", where, 0.0)?
+    if !(ior >= 1.0 && ior <= 3.0) { fail wrong(where, "use a refractive index between 1 and 3") }
+    if !(core >= 0.0 && core < 1.0e6) { fail wrong(where, "use a nonnegative core radius below 1000000") }
+    Prism { ior, core, filter: tint(v, "filter", where)? ?? 0xffffff }
+}
+fn prism_json(p: Prism) -> std.json.Value {
+    obj().put("ior", exact(p.ior)).put("filter", hex(p.filter)).put("core", exact(p.core)).done()
+}
+
+fn read_water(v: std.json.Value, where: str) -> WaterLight fails { Fault } {
+    known(v, where, "filter caustics")?
+    let defaults = WaterLight {}
+    WaterLight { filter: tint(v, "filter", where)? ?? defaults.filter, caustics: unit(v, "caustics", where)? ?? defaults.caustics }
+}
+fn water_json(p: WaterLight) -> std.json.Value {
+    obj().put("filter", hex(p.filter)).put("caustics", exact(p.caustics)).done()
+}
+
 priv fn read_paint(v: std.json.Value, where: str) -> Paint fails { Fault } {
     if v.is_null() { return Paint {} }
-    known(v, "$where material", "color metallic roughness glow strength opacity")?
-    Paint { color: tint(v, "color", where)?, metallic: unit(v, "metallic", where)?, roughness: unit(v, "roughness", where)?, glow: tint(v, "glow", where)?, strength: number(v, "strength", where, 1.0)?, opacity: unit(v, "opacity", where)? }
+    known(v, "$where material", "color tint metallic roughness clearcoat coat_roughness glow strength glow_depth prism water translucency transmission_color opacity scroll mirror_y rim rim_strength silhouette")?
+    Paint { color: tint(v, "color", where)?, tint: tint(v, "tint", where)?, metallic: unit(v, "metallic", where)?, roughness: unit(v, "roughness", where)?, glow: tint(v, "glow", where)?, strength: number(v, "strength", where, 1.0)?, opacity: unit(v, "opacity", where)?,
+        clearcoat: unit(v, "clearcoat", where)?, coat_roughness: unit(v, "coat_roughness", where)?,
+        translucency: unit(v, "translucency", where)?, transmission_color: tint(v, "transmission_color", where)?,
+        glow_depth: unit(v, "glow_depth", where)?, silhouette: tint(v, "silhouette", where)?, rim: tint(v, "rim", where)?, rim_strength: number(v, "rim_strength", where, 1.0)?,
+        water: if at(v, "water").is_null() { .None } else { .Some(read_water(at(v, "water"), "$where water")?) }
+        prism: if at(v, "prism").is_null() { .None } else { .Some(read_prism(at(v, "prism"), "$where prism")?) }
+        mirror_y: if at(v, "mirror_y").is_null() { .None } else { .Some(number(v, "mirror_y", where, 0.0)?) },
+        scroll: if at(v, "scroll").is_null() { .None } else { .Some(pair(v, "scroll", where, math.Vec2.ZERO)?) } }
 }
 priv fn paint_json(p: Paint) -> std.json.Value {
     let o = obj()
     if p.color is .Some(c) { o = (move o).put("color", hex(c)) }
+    if p.tint is .Some(c) { o = (move o).put("tint", hex(c)) }
+    if p.silhouette is .Some(c) { o = (move o).put("silhouette", hex(c)) }
+    if p.rim is .Some(c) { o = (move o).put("rim", hex(c)) }
+    if p.rim_strength != 1.0 { o = (move o).put("rim_strength", exact(p.rim_strength)) }
     if p.metallic is .Some(x) { o = (move o).put("metallic", exact(x)) }
     if p.roughness is .Some(x) { o = (move o).put("roughness", exact(x)) }
+    if p.clearcoat is .Some(x) { o = (move o).put("clearcoat", exact(x)) }
+    if p.coat_roughness is .Some(x) { o = (move o).put("coat_roughness", exact(x)) }
     if p.glow is .Some(c) { o = (move o).put("glow", hex(c)) }
     if p.strength != 1.0 { o = (move o).put("strength", exact(p.strength)) }
+    if p.translucency is .Some(k) { o = (move o).put("translucency", exact(k)) }
+    if p.transmission_color is .Some(c) { o = (move o).put("transmission_color", hex(c)) }
+    if p.water is .Some(k) { o = (move o).put("water", water_json(k)) }
+    if p.prism is .Some(k) { o = (move o).put("prism", prism_json(k)) }
+    if p.glow_depth is .Some(d) { o = (move o).put("glow_depth", exact(d)) }
+    if p.scroll is .Some(uv) { o = (move o).put("scroll", list([exact(uv.x), exact(uv.y)])) }
+    if p.mirror_y is .Some(y) { o = (move o).put("mirror_y", exact(y)) }
     if p.opacity is .Some(x) { o = (move o).put("opacity", exact(x)) }
     (move o).done()
 }
@@ -344,7 +464,7 @@ priv fn motion_json(m: Motion) -> std.json.Value {
     (move o).done()
 }
 
-pub const NODE_KEYS: str = "id parent position rotation scale shape material motion body fracture hidden allow"
+pub const NODE_KEYS: str = "id parent position rotation scale shape material reflection_box clip_time bone_offsets motion body fracture hidden allow"
 pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     let id = name_of(v, "node")?
     let where = "node $id"
@@ -365,6 +485,35 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     }
     let parent = text_of(v, "parent", where)?
     if body.is_some() && parent != "" { fail wrong(where, "a body moves freely, so it cannot have a parent") }
+    let motion = [read_motion(m, where)? for m in list_of(v, "motion", where)?]
+    let reflection_box: Option<ReflectionBox> = .None
+    let box = at(v, "reflection_box")
+    if !box.is_null() {
+        let label = "$where reflection_box"
+        known(box, label, "center size strength")?
+        if parent != "" || body.is_some() || motion.len() != 0 || fracture.is_some() {
+            fail wrong(label, "put the box on a stationary root without motion, a body or fracture")
+        }
+        let center = triple(box, "center", label, math.Vec3.ZERO)?
+        let size = triple(box, "size", label, math.Vec3.ZERO)?
+        if !center.is_finite() || !size.is_finite() || size.x.min(size.y).min(size.z) < 0.01 {
+            fail wrong(label, "use a finite center and three dimensions of at least 1 cm")
+        }
+        reflection_box = .Some(ReflectionBox { center, size, strength: unit(box, "strength", label)? ?? 1.0 })
+    }
+    let bone_offsets: Vec<BoneOffset> = []
+    for entry in list_of(v, "bone_offsets", where)? {
+        let label = "$where bone_offsets"
+        if !(shape is .Model { .. }) { fail wrong(label, "only a model has bones") }
+        known(entry, label, "bone position rotation")?
+        let bone = text_of(entry, "bone", label)?
+        if bone == "" { fail wrong(label, "give the bone name") }
+        for b in bone_offsets { if b.bone == bone { fail wrong(label, "repeated bone $bone") } }
+        let position = triple(entry, "position", label, math.Vec3.ZERO)?
+        let rotation = triple(entry, "rotation", label, math.Vec3.ZERO)?
+        if !position.is_finite() || !rotation.is_finite() { fail wrong(label, "use finite offsets") }
+        bone_offsets.push(BoneOffset { bone, position, rotation })
+    }
     let allow: Vec<str> = []
     for a in list_of(v, "allow", where)? {
         let .Some(s) = a.as_str() else { fail wrong(where, "\"allow\" entries must be text, not ${a.encode()}") }
@@ -373,8 +522,9 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     Node {
         id, parent
         position: triple(v, "position", where, math.Vec3.ZERO)?, rotation: triple(v, "rotation", where, math.Vec3.ZERO)?, scale: triple(v, "scale", where, math.Vec3.ONE)?
-        shape, fracture, paint: read_paint(at(v, "material"), where)?
-        motion: [read_motion(m, where)? for m in list_of(v, "motion", where)?]
+        clip_time: if at(v, "clip_time").is_null() { .None } else { .Some(number(v, "clip_time", where, 0.0)?) }
+        shape, fracture, reflection_box, bone_offsets, paint: read_paint(at(v, "material"), where)?
+        motion
         body, hidden: bool_of(v, "hidden", where, false)?, allow
     }
 }
@@ -388,6 +538,16 @@ pub fn node_json(n: Node) -> std.json.Value {
     if !shape.is_null() { o = (move o).put("shape", shape) }
     let paint = paint_json(n.paint)
     if paint.len() > 0 { o = (move o).put("material", paint) }
+    if n.reflection_box is .Some(b) {
+        o = (move o).put("reflection_box", obj().put("center", exact3(b.center)).put("size", exact3(b.size)).put("strength", exact(b.strength)).done())
+    }
+    if n.clip_time is .Some(t) { o = (move o).put("clip_time", exact(t)) }
+    if n.bone_offsets.len() > 0 {
+        o = (move o).put("bone_offsets", list([
+            obj().put("bone", text(b.bone)).put("position", exact3(b.position)).put("rotation", exact3(b.rotation)).done()
+            for b in n.bone_offsets
+        ]))
+    }
     if n.motion.len() > 0 { o = (move o).put("motion", list([motion_json(m) for m in n.motion])) }
     if n.body is .Some(b) { o = (move o).put("body", obj().put("velocity", exact3(b.velocity)).put("gravity", exact(b.gravity)).put("bounce", exact(b.bounce)).done()) }
     if n.fracture is .Some(f) { o = (move o).put("fracture", obj().put("tick", count(f.tick)).put("seed", count(f.seed)).put("speed", exact(f.speed)).done()) }
@@ -398,58 +558,108 @@ pub fn node_json(n: Node) -> std.json.Value {
 
 pub fn read_camera(v: std.json.Value) -> Camera fails { Fault } {
     if v.is_null() { return Camera {} }
-    known(v, "camera", "eye target fov ortho")?
+    known(v, "camera", "eye target fov ortho aperture focus")?
     let or = Camera {}
     let fov = number(v, "fov", "camera", or.fov)?
     if !(fov >= 1.0 && fov <= 150.0) { fail wrong("camera", "\"fov\" must be between 1 and 150 degrees") }
     let ortho = number(v, "ortho", "camera", 0.0)?
     if !(ortho >= 0.0 && ortho < 1.0e5) { fail wrong("camera", "\"ortho\" must be 0 (perspective) or a positive half-height") }
-    Camera { eye: triple(v, "eye", "camera", or.eye)?, target: triple(v, "target", "camera", or.target)?, fov, ortho }
+    let aperture = bounded(v, "aperture", "camera", 0.0, 0.0, 1000.0)?
+    let focus = bounded(v, "focus", "camera", 0.0, 0.0, 1.0e6)?
+    if focus > 0.0 && focus < 0.001 { fail wrong("camera", "focus must be zero or at least 0.001") }
+    Camera { eye: triple(v, "eye", "camera", or.eye)?, target: triple(v, "target", "camera", or.target)?, fov, ortho, aperture, focus }
 }
 pub fn camera_json(c: Camera) -> std.json.Value {
     let o = obj().put("eye", exact3(c.eye)).put("target", exact3(c.target)).put("fov", exact(c.fov))
     if c.ortho > 0.0 { o = (move o).put("ortho", exact(c.ortho)) }
+    if c.aperture > 0.0 { o = (move o).put("aperture", exact(c.aperture)) }
+    if c.focus > 0.0 { o = (move o).put("focus", exact(c.focus)) }
     (move o).done()
+}
+
+priv fn bounded(v: std.json.Value, key: str, where: str, or: f32, low: f32, high: f32) -> f32 fails { Fault } {
+    let x = number(v, key, where, or)?
+    if !(x >= low && x <= high) { fail wrong(where, "\"$key\" must be between ${exact(low).encode()} and ${exact(high).encode()}") }
+    x
 }
 
 pub fn read_sun(v: std.json.Value) -> Sun fails { Fault } {
     if v.is_null() { return Sun {} }
-    known(v, "sun", "azimuth elevation color intensity size")?
+    known(v, "sun", "azimuth elevation color intensity size shadow_center shadow_radius")?
     let or = Sun {}
-    Sun { azimuth: number(v, "azimuth", "sun", or.azimuth)?, elevation: number(v, "elevation", "sun", or.elevation)?.max(2.0).min(90.0), color: tint(v, "color", "sun")? ?? or.color, intensity: number(v, "intensity", "sun", or.intensity)?.max(0.0), size: number(v, "size", "sun", or.size)?.max(0.0).min(30.0) }
+    let center = triple(v, "shadow_center", "sun", or.shadow_center)?
+    if !center.is_finite() || center.length() > 1.0e6 { fail wrong("sun", "invalid shadow_center") }
+    let radius = bounded(v, "shadow_radius", "sun", 0.0, 0.0, 1.0e6)?
+    if radius > 0.0 && radius < 0.01 { fail wrong("sun", "shadow_radius must be zero or at least 0.01") }
+    Sun { shadow_center: center, shadow_radius: radius, azimuth: number(v, "azimuth", "sun", or.azimuth)?, elevation: number(v, "elevation", "sun", or.elevation)?.max(2.0).min(90.0), color: tint(v, "color", "sun")? ?? or.color, intensity: number(v, "intensity", "sun", or.intensity)?.max(0.0), size: number(v, "size", "sun", or.size)?.max(0.0).min(30.0) }
 }
-pub fn sun_json(s: Sun) -> std.json.Value { obj().put("azimuth", exact(s.azimuth)).put("elevation", exact(s.elevation)).put("color", hex(s.color)).put("intensity", exact(s.intensity)).put("size", exact(s.size)).done() }
+pub fn sun_json(s: Sun) -> std.json.Value {
+    let o = obj().put("azimuth", exact(s.azimuth)).put("elevation", exact(s.elevation)).put("color", hex(s.color)).put("intensity", exact(s.intensity)).put("size", exact(s.size))
+    if s.shadow_center != math.Vec3.ZERO { o = (move o).put("shadow_center", exact3(s.shadow_center)) }
+    if s.shadow_radius != 0.0 { o = (move o).put("shadow_radius", exact(s.shadow_radius)) }
+    (move o).done()
+}
 
 pub fn read_lamp(v: std.json.Value) -> Lamp fails { Fault } {
     let id = name_of(v, "light")?
     let where = "light $id"
-    known(v, where, "id parent position color intensity range size")?
-    Lamp { id, parent: text_of(v, "parent", where)?, position: triple(v, "position", where, math.Vec3.ZERO)?, color: tint(v, "color", where)? ?? 0xffd9a0, intensity: number(v, "intensity", where, 10.0)?.max(0.0), range: above(v, "range", where, 10.0)?, size: number(v, "size", where, 0.1)?.max(0.0).min(10.0) }
+    known(v, where, "id parent position color intensity range size shadows spot")?
+    let cone = at(v,"spot")
+    let spot: Option<Spot> = .None
+    if !cone.is_null() {
+        known(cone,where,"direction inner outer")?
+        spot = .Some(Spot {
+            direction: triple(cone,"direction",where,math.Vec3.new(0.0,0.0,-1.0))?
+            inner: number(cone,"inner",where,0.0)?, outer: number(cone,"outer",where,45.0)?
+        })
+    }
+    Lamp { id, spot, shadows: bool_of(v, "shadows", where, true)?, parent: text_of(v, "parent", where)?, position: triple(v, "position", where, math.Vec3.ZERO)?, color: tint(v, "color", where)? ?? 0xffd9a0, intensity: number(v, "intensity", where, 10.0)?.max(0.0), range: above(v, "range", where, 10.0)?, size: number(v, "size", where, 0.1)?.max(0.0).min(10.0) }
 }
 pub fn lamp_json(l: Lamp) -> std.json.Value {
     let o = obj().put("id", text(l.id))
     if l.parent != "" { o = (move o).put("parent", text(l.parent)) }
+    if !l.shadows { o = (move o).put("shadows", flag(false)) }
+    if l.spot is .Some(b) {
+        o = (move o).put("spot",obj().put("direction",exact3(b.direction)).put("inner",exact(b.inner)).put("outer",exact(b.outer)).done())
+    }
     (move o).put("position", exact3(l.position)).put("color", hex(l.color)).put("intensity", exact(l.intensity)).put("range", exact(l.range)).put("size", exact(l.size)).done()
 }
 
 pub fn read_air(v: std.json.Value) -> Air fails { Fault } {
     if v.is_null() { return Air {} }
-    known(v, "environment", "zenith horizon ground ambient exposure fog look bloom reflections")?
+    known(v, "environment", "zenith horizon ground ambient exposure fog look bloom bloom_threshold contrast saturation warmth probe contact haze haze_height clouds reflections")?
     let or = Air {}
     let fog = pair(v, "fog", "environment", or.fog)?
     if fog != math.Vec2.ZERO && !(fog.x >= 0.0 && fog.y > fog.x) { fail wrong("environment", "\"fog\" needs two rising distances [start, end], or [0, 0] for none") }
     let look = word(v, "look")
     if !at(v, "look").is_null() && look != "neutral" && look != "filmic" { fail wrong("environment", "\"look\" must be \"neutral\" or \"filmic\", not ${at(v, "look").encode()}") }
-    let bloom = number(v, "bloom", "environment", or.bloom)?
-    if !(bloom >= 0.0 && bloom <= 10.0) { fail wrong("environment", "\"bloom\" must be between 0 and 10") }
-    if !at(v, "reflections").is_null() && at(v, "reflections").as_bool().is_none() { fail wrong("environment", "\"reflections\" must be true or false, not ${at(v, "reflections").encode()}") }
-    Air { zenith: tint(v, "zenith", "environment")? ?? or.zenith, horizon: tint(v, "horizon", "environment")? ?? or.horizon, ground: tint(v, "ground", "environment")? ?? or.ground, ambient: number(v, "ambient", "environment", or.ambient)?.max(0.0), exposure: above(v, "exposure", "environment", or.exposure)?, fog, look: if look == "filmic" { Look.Filmic } else { Look.Neutral }, bloom, reflections: at(v, "reflections").as_bool() ?? true }
+    Air {
+        zenith: tint(v, "zenith", "environment")? ?? or.zenith, horizon: tint(v, "horizon", "environment")? ?? or.horizon
+        ground: tint(v, "ground", "environment")? ?? or.ground, ambient: number(v, "ambient", "environment", or.ambient)?.max(0.0)
+        exposure: above(v, "exposure", "environment", or.exposure)?, fog, look: if look == "filmic" { Look.Filmic } else { Look.Neutral }
+        bloom: bounded(v, "bloom", "environment", or.bloom, 0.0, 10.0)?
+        bloom_threshold: bounded(v, "bloom_threshold", "environment", or.bloom_threshold, 0.0, 10.0)?
+        contrast: bounded(v, "contrast", "environment", or.contrast, 0.5, 1.5)?
+        saturation: bounded(v, "saturation", "environment", or.saturation, 0.0, 2.0)?
+        warmth: bounded(v, "warmth", "environment", or.warmth, -1.0, 1.0)?
+        probe: unit(v, "probe", "environment")? ?? or.probe
+        contact: bounded(v, "contact", "environment", or.contact, 0.0, 2.0)?
+        haze: unit(v, "haze", "environment")? ?? or.haze
+        haze_height: bounded(v, "haze_height", "environment", or.haze_height, 0.01, 10000.0)?
+        clouds: unit(v, "clouds", "environment")? ?? or.clouds
+        reflections: bool_of(v, "reflections", "environment", true)?
+    }
 }
 pub fn air_json(a: Air) -> std.json.Value {
     let o = obj().put("zenith", hex(a.zenith)).put("horizon", hex(a.horizon)).put("ground", hex(a.ground)).put("ambient", exact(a.ambient)).put("exposure", exact(a.exposure))
     if a.fog != math.Vec2.ZERO { o = (move o).put("fog", list([exact(a.fog.x), exact(a.fog.y)])) }
     if a.look == .Filmic { o = (move o).put("look", text("filmic")) }
-    if a.bloom != 1.0 { o = (move o).put("bloom", exact(a.bloom)) }
+    for (key, value, default) in [("bloom", a.bloom, 1.0f32), ("bloom_threshold", a.bloom_threshold, 1.0),
+        ("contrast", a.contrast, 1.0), ("saturation", a.saturation, 1.0), ("warmth", a.warmth, 0.0),
+        ("probe", a.probe, 0.0), ("contact", a.contact, 1.0),
+        ("haze", a.haze, 0.0), ("haze_height", a.haze_height, 2.0), ("clouds", a.clouds, 0.0)] {
+        if value != default { o = (move o).put(key, exact(value)) }
+    }
     if !a.reflections { o = (move o).put("reflections", flag(false)) }
     (move o).done()
 }
@@ -472,6 +682,26 @@ pub fn read_scene(v: std.json.Value) -> Scene fails { Fault } {
     sound(s)?
     s
 }
+/// Games can add lights between draws. Verify the same packed limits for
+/// live frames as for scenes arriving from a file or a tool.
+fn Scene.light_limits(s: Scene, shown: [bool]) fails { Fault } {
+    let (slots, shadows) = (s.lamps.len(),0u64)
+    for l in s.lamps {
+        // A shadow caster keeps its index on the native card, even
+        // while hidden. Only a hidden fill can lend its slot.
+        if l.shadows { shadows += 1 }
+        else if slots > MAX_LIGHTS && !l.shown(s,shown) { slots -= 1 }
+        if l.spot is .Some(b) {
+            if !(b.direction.length() > 0.000001 && b.direction.length().is_finite()) { fail wrong("light ${l.id}","spot needs a nonzero direction") }
+            if !(b.inner >= 0.0 && b.inner < b.outer && b.outer <= 90.0) {
+                fail wrong("light ${l.id}","spot needs 0 <= inner < outer <= 90 degrees")
+            }
+        }
+    }
+    if slots > MAX_LIGHTS { fail wrong("scene", "at most $MAX_LIGHTS light slots, $slots required. Hide unused fills with their parent") }
+    if shadows > 8 { fail wrong("scene", "at most 8 point lights with shadows, not $shadows. Set shadows to false on the others") }
+}
+
 /// The rules between nodes: every id once, every parent there, and no loops.
 pub fn sound(s: Scene) fails { Fault } {
     let seen: Set<str> = Set.new<str>()
@@ -480,18 +710,25 @@ pub fn sound(s: Scene) fails { Fault } {
         if !seen.insert(l.id.clone()) || l.id == "sun" { fail wrong("light ${l.id}", "this id is used twice") }
         if l.parent != "" && s.find(l.parent).is_none() { fail wrong("light ${l.id}", "there is no node \"${l.parent}\"") }
     }
-    if s.lamps.len() > 8 { fail wrong("scene", "at most 8 point lights, not ${s.lamps.len()}") }
     let up: Vec<u64> = []
     for n in s.nodes {
         if n.parent == "" { up.push(s.nodes.len()); continue }
         let .Some(p) = s.find(n.parent) else { fail wrong("node ${n.id}", "there is no node \"${n.parent}\" to be its parent") }
         up.push(p)
     }
+    let shown: Vec<bool> = []
     for i in 0..up.len() {
-        let at = up[i]
-        for _ in 0..up.len() { if at < up.len() { at = up[at] } }
+        let at = i
+        let visible = true
+        for _ in 0..up.len() {
+            if at == up.len() { break }
+            if s.nodes[at].hidden { visible = false }
+            at = up[at]
+        }
         if at < up.len() { fail wrong("node ${s.nodes[i].id}", "its parents form a loop") }
+        shown.push(visible)
     }
+    s.light_limits(shown)?
 }
 pub fn scene_json(s: Scene) -> std.json.Value {
     let o = obj().put("blood3d", count(1)).put("name", text(s.name)).put("tick", count(s.tick))

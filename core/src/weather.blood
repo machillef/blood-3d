@@ -83,7 +83,13 @@ pub fn Air.transition(a: Air, b: Air, progress: f32, ease: Ease) -> Air {
     if a.fog.y == 0.0 && b.fog.y > 0.0 { fog = math.Vec2.new(b.fog.y / t - (b.fog.y - b.fog.x), b.fog.y / t) }
     if b.fog.y == 0.0 && a.fog.y > 0.0 { fog = math.Vec2.new(a.fog.y / (1.0 - t) - (a.fog.y - a.fog.x), a.fog.y / (1.0 - t)) }
     Air { zenith: colors[0], horizon: colors[1], ground: colors[2], fog, ambient: a.ambient + (b.ambient - a.ambient) * t,
-        exposure: a.exposure + (b.exposure - a.exposure) * t, bloom: a.bloom + (b.bloom - a.bloom) * t, ..a }
+        exposure: a.exposure + (b.exposure - a.exposure) * t, bloom: a.bloom + (b.bloom - a.bloom) * t,
+        bloom_threshold: a.bloom_threshold + (b.bloom_threshold - a.bloom_threshold) * t,
+        contrast: a.contrast + (b.contrast - a.contrast) * t, saturation: a.saturation + (b.saturation - a.saturation) * t,
+        warmth: a.warmth + (b.warmth - a.warmth) * t, probe: a.probe + (b.probe - a.probe) * t,
+        contact: a.contact + (b.contact - a.contact) * t,
+        haze: a.haze + (b.haze - a.haze) * t, haze_height: a.haze_height + (b.haze_height - a.haze_height) * t,
+        clouds: a.clouds + (b.clouds - a.clouds) * t, ..a }
 }
 
 /// Rain falls through a box with its base at the node. Staggered groups
@@ -93,27 +99,67 @@ pub fn Air.transition(a: Air, b: Air, progress: f32, ease: Ease) -> Air {
     pub seed: u64 = 0
     pub drops: u64 = 300
     pub speed: f32 = 10.0
+    /// Radius in metres of a drop's last wave. Zero keeps free scattering.
+    pub splash: f32 = 0.0
+}
+
+/// One streak per jittered cell when impacts are on. The same 64
+/// trajectories repeat across the box, offset by a prime each row of 64.
+fn Rain.grid(r: Rain) -> (u64, u64) {
+    let nx = (r.drops.to_f32() * (r.size.x / r.size.z)).sqrt().round().max(1.0).min(r.drops.to_f32()).to_u64()
+    (nx, (r.drops+nx-1)/nx)
+}
+
+fn Rain.offset(r: Rain, k: u64) -> math.Vec2 {
+    math.Vec2.new(0.26 + 0.48*sample01(r.seed,k,0),0.26 + 0.48*sample01(r.seed,k,1))
+}
+
+/// The phase at the base of the volume and the period in seconds.
+/// Evaluate directly at the requested tick so a seek needs no warmup.
+fn Rain.phase(r: Rain, i: u64, tick: u64) -> (f32, f32) {
+    let speed = r.speed * (0.8 + 0.4 * sample01(r.seed, i, 3))
+    let t = tick.to_f64() / TICKS * speed.to_f64() / r.size.y.to_f64() + sample01(r.seed, i, 4).to_f64()
+    ((t % 1.0).to_f32(), (r.size.y.to_f64()/speed.to_f64()).min(1.0e6).to_f32())
 }
 
 fn Rain.mesh(r: Rain, mut p: Part) {
     p.skinned = true
+    let (nx,nz) = r.grid()
     for i in 0..r.drops {
-        let x = (sample01(r.seed, i, 0) - 0.5) * r.size.x
-        let z = (sample01(r.seed, i, 1) - 0.5) * r.size.z
+        let k = if r.splash > 0.0 { (i + 19*(i/64))%64 } else { i%64 }
+        let x = sample01(r.seed, i, 0) - 0.5
+        let z = sample01(r.seed, i, 1) - 0.5
+        if r.splash > 0.0 {
+            let jitter = r.offset(k)
+            x = ((i%nx).to_f32() + jitter.x)/nx.to_f32() - 0.5
+            z = ((i/nx).to_f32() + jitter.y)/nz.to_f32() - 0.5
+        }
         let h = (0.12 + sample01(r.seed, i, 2) * 0.23).min(r.size.y)
-        let a = math.Vec3.new(x, 0.0, z)
-        for off in [math.Vec3.X.scale(-0.012), math.Vec3.X.scale(0.012), math.Vec3.new(-0.25 * h, h, 0.0)] {
-            p.index.push(p.count().to_u32())
-            p.vertex(a.add(off), math.Vec3.Z, 0.0, 0.0, WHITE, (i % 64).to_u32(), 255)
+        let a = math.Vec3.new(x*r.size.x, 0.0, z*r.size.z)
+        let tail = math.Vec3.new(-0.25 * h, h, 0.0)
+        if r.splash > 0.0 {
+            // Fade across and along a streak. The wider base covers a few
+            // samples even when the bright part crosses between pixels.
+            let b = p.count().to_u32()
+            let center = a.add(tail.scale(0.28))
+            p.vertex(center, math.Vec3.Z, 0.0, 0.0, WHITE, k.to_u32(), 255)
+            for point in [a, center.add(math.Vec3.X.scale(0.032)), a.add(tail), center.sub(math.Vec3.X.scale(0.032))] {
+                p.vertex(point, math.Vec3.Z, 0.0, 0.0, 0x00ffffff, k.to_u32(), 255)
+            }
+            for j in 0u32..4 { p.index.push(b); p.index.push(b+1+j); p.index.push(b+1+(j+1)%4) }
+        } else {
+            for off in [math.Vec3.X.scale(-0.012), math.Vec3.X.scale(0.012), tail] {
+                p.index.push(p.count().to_u32())
+                p.vertex(a.add(off), math.Vec3.Z, 0.0, 0.0, WHITE, k.to_u32(), 255)
+            }
         }
     }
 }
 
 fn Rain.pose(r: Rain, world: math.Transform, tick: u64, mut joints: Vec<math.Transform>) {
     for i in 0..std.num.min(64u64, r.drops) {
-        let speed = r.speed * (0.8 + 0.4 * sample01(r.seed, i, 3))
-        let t = tick.to_f64() / TICKS * speed.to_f64() / r.size.y.to_f64() + sample01(r.seed, i, 4).to_f64()
-        let y = (1.0 - (t % 1.0).to_f32()) * r.size.y
+        let (phase,_) = r.phase(i,tick)
+        let y = (1.0 - phase) * r.size.y
         let shift = math.Vec3.new(0.25 * (0.5 * r.size.y - y), y, 0.0)
         joints.push(world.mul(math.Transform.from_translation(shift)))
     }

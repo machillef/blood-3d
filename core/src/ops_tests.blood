@@ -103,7 +103,7 @@ test "the tool table is sound" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
         let s = Session.new()
         let listed = at(at(respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")) ?? .Null, "result"), "tools")
-        assert listed.len() == tools().len() && listed.len() == 20
+        assert listed.len() == tools().len() && listed.len() == 21
         for t in tools() {
             assert t.says.len() > 10 && !t.says.contains("'do'")
             for a in t.args { let k = a.kind; assert a.says.len() > 4 && (k == "text" || k == "number" || k == "flag" || k == "vec" || k == "list" || k == "object") }
@@ -176,17 +176,41 @@ layer Shelf(move slots: std.sync.Shared<std.sync.Mutex<Vec<u32>>>): Gpu {
     }
     fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault } { let _ = (words.len(), size, pixels.len()) }
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault } { let _ = (w, h, lamps, floor, parts.len(), joints.len(), draws.len(), tree.len()) }
-    fn shade(rays: u32, globals: [f32], casts: [u32]) fails { Fault } { let _ = (rays, globals.len(), casts.len()) }
+    fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { Fault } { let _ = (rays, globals.len(), camera.len(), sun.len(), casts.len()) }
     fn finish(bloom: u32, mut pixels: [u8]) fails { Fault } { let _ = (bloom, pixels.len()) }
 }
 fn placed(name: str) -> str { "{\"id\":\"$name\",\"shape\":{\"kind\":\"model\",\"file\":\"$name.glb\"}}" }
+test "a live stage keeps both actors resident when the visible one changes" {
+    let slots = std.sync.Shared.new_mutex<Vec<u32>>([])
+    defer std.sync.Shared.release_mutex<Vec<u32>>(move slots)
+    let given = slots.share()
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, Shelf(move given) } {
+        for (name,red) in [("a",255u8),("b",101)] { std.sys.Fs.write_atomic("/$name.glb",dyed_strip(red))? }
+        std.sys.Fs.write_atomic("/play.json","{\"blood3d\":1,\"nodes\":[${placed("a")},${placed("b")}]}")?
+        let s = Stage.open("/play.json")?
+        for first in [true,false] {
+            s.scene.nodes[0].hidden = !first
+            s.scene.nodes[1].hidden = first
+            s.present(640,360)?
+            // The two colour/normal pairs should be uploaded only on the first frame.
+            let count = std.sync.Shared.with_mutex<Vec<u32>, u64>(slots, |mut all: Vec<u32>| -> u64 {
+                let n = all.len()
+                all.clear()
+                n
+            })
+            assert count == (if first { 4 } else { 0 })
+        }
+    }
+}
+
 test "the card forgets the textures of the scene before" {
     let slots = std.sync.Shared.new_mutex<Vec<u32>>([])
     defer std.sync.Shared.release_mutex<Vec<u32>>(move slots)
     let given = slots.share()
     provide { std.sys.MemFs, std.sys.Clock.Fixed, Shelf(move given) } {
         let s = Session.new()
-        for name in ["a", "b", "c"] { std.sys.Fs.write_atomic("/$name.glb", bending_strip())? }
+        // Distinct pixels keep the three images from sharing a GPU slot.
+        for (name, red) in [("a", 255u8), ("b", 182), ("c", 101)] { std.sys.Fs.write_atomic("/$name.glb", dyed_strip(red))? }
         for (file, nodes, want) in [("/many.json", "${placed("a")},${placed("b")},${placed("c")}", 6u64), ("/one.json", placed("b"), 2), ("/none.json", "{\"id\":\"box\",\"shape\":{\"kind\":\"box\"}}", 0), ("/many.json", "${placed("a")},${placed("b")},${placed("c")}", 6)] {
             std.sys.Fs.write_atomic(file, "{\"blood3d\":1,\"nodes\":[$nodes]}")?
             // The one image of a model is colour and normal map at once, which takes two slots. Twice, since an unchanged scene is not sent again.
@@ -195,13 +219,20 @@ test "the card forgets the textures of the scene before" {
                 assert std.sync.Shared.with_mutex<Vec<u32>, u64>(slots, |mut all: Vec<u32>| -> u64 { all.len() }) == want
             }
         }
+        // A profiling run has its own game assets. Rendering the
+        // previous scene again must restore its bindings on the card.
+        for (command,path,want) in [("pace","one",2u64),("render","many",6)] {
+            let args = obj().put("scene",text("/$path.json")).put("width",count(16)).put("height",count(16))
+            let _ = run(mut s,command,args.put(if command == "pace" { "frames" } else { "passes" },count(1)).done())?
+            assert std.sync.Shared.with_mutex<Vec<u32>, u64>(slots, |mut all: Vec<u32>| -> u64 { all.len() }) == want
+        }
     }
 }
 
 /// Enough numbers for `casts`, which only compares them.
 fn sides(s: Scene, posed: Posed, all: [math.Aabb], i: u32) -> Vec<u32> {
     let lit = [0u64 for _ in s.lamps]
-    casts(s, posed, all, i, Vec.filled(all.len() * 44, 0.0f32), Vec.filled(all.len() * 9, 0u32), mut lit)
+    casts(s, posed, [k for k in 0..s.lamps.len() if s.lamps[k].shadows], all, i, Vec.filled(all.len() * PART_WORDS, 0.0f32), Vec.filled(all.len() * DRAW_WORDS, 0u32), mut lit)
 }
 test "each side of a lamp's shadow cube draws only what it can see" {
     provide { std.sys.MemFs } {
@@ -215,17 +246,17 @@ test "each side of a lamp's shadow cube draws only what it can see" {
         // Later passes take turns: one lamp each.
         assert sides(s, posed, all, 3) == [6, 0, 7, 0, 8, 0, 9, 0, 10, 0, 11, 0] && sides(s, posed, all, 4).len() == 16
         // What stands still is not drawn again. A lamp notices only what is in its reach.
-        let parts: Vec<f32> = Vec.filled(all.len() * 44, 0.0f32)
-        let draws: Vec<u32> = Vec.filled(all.len() * 9, 0u32)
+        let parts: Vec<f32> = Vec.filled(all.len() * PART_WORDS, 0.0f32)
+        let draws: Vec<u32> = Vec.filled(all.len() * DRAW_WORDS, 0u32)
         let lit = [0u64 for _ in s.lamps]
-        assert casts(s, posed, all, 0, parts, draws, mut lit).len() > 0 && casts(s, posed, all, 0, parts, draws, mut lit).len() == 0
+        assert casts(s, posed, [0,1], all, 0, parts, draws, mut lit).len() > 0 && casts(s, posed, [0,1], all, 0, parts, draws, mut lit).len() == 0
         parts[3] = 0.5
-        assert casts(s, posed, all, 0, parts, draws, mut lit)[0] == 0 && casts(s, posed, all, 0, parts, draws, mut lit).len() == 0
+        assert casts(s, posed, [0,1], all, 0, parts, draws, mut lit)[0] == 0 && casts(s, posed, [0,1], all, 0, parts, draws, mut lit).len() == 0
         // A lamp stays where its shadows were drawn from until its next turn, and never leaves its bulb.
         for i in 0u32..20 {
-            let at = bulb(s, posed, 1, i)
-            assert at.distance(math.Vec3.new(50.0, 0.0, 0.0)) <= 0.0501 && bulb(s, posed, 0, i) == math.Vec3.ZERO
-            if i % 2 == 1 { assert at == bulb(s, posed, 1, i + 1) && at != bulb(s, posed, 1, i + 2) }
+            let at = bulb(s, posed, [0,1], 1, i)
+            assert at.distance(math.Vec3.new(50.0, 0.0, 0.0)) <= 0.0501 && bulb(s, posed, [0,1], 0, i) == math.Vec3.ZERO
+            if i % 2 == 1 { assert at == bulb(s, posed, [0,1], 1, i + 1) && at != bulb(s, posed, [0,1], 1, i + 2) }
         }
     }
 }
@@ -262,6 +293,147 @@ test "watch and view have help, and only the command line has them" {
     assert door("add")?.args.len() == tool("add")?.args.len() && (try tool("watch")).ok().is_none() && (try door("fly")).ok().is_none()
 }
 
+test "local shadow clusters cover every triangle once and preserve the colour indices" {
+    let p = Part { material: 0, verts: [], index: [] }
+    for i in 0u64..2048 {
+        let start = math.Vec3.new((i%16).to_f32(),-1.0,(i/16%16).to_f32())
+        facet(mut p,start,start.add(math.Vec3.X),start.add(math.Vec3.Z),WHITE)
+    }
+    let index = p.index.clone()
+    let blocks = groups(p,mut index)
+    assert blocks.len() > 1 && index.len() == 2*p.index.len()
+    let seen = Vec.filled(p.index.len()/3,false)
+    let next = p.index.len().to_u32()
+    for block in blocks {
+        assert block.first == next && block.count%3 == 0
+        for k in block.first..block.first+block.count {
+            let v = index[k.to_u64()].to_u64()
+            let at = p.point(v)
+            assert holds(block.bounds,math.Aabb.new(at,at))
+            if k%3 == 0 {
+                assert !seen[v/3] && index[k.to_u64()+1] == (v+1).to_u32() && index[k.to_u64()+2] == (v+2).to_u32()
+                seen[v/3] = true
+            }
+        }
+        next += block.count
+    }
+    assert next.to_u64() == index.len() && !seen.contains(false)
+    for i in 0..p.index.len() { assert index[i] == p.index[i] }
+    p.skinned = true
+    assert groups(p,mut index).len() == 0
+}
+
+test "moving shadow blocks include blended vertices and unweighted anchors" {
+    let p = Part { material: 0, verts: [], index: [], skinned: true }
+    for k in 0u64..3072 {
+        let a = math.Vec3.new((k%12).to_f32(),0.0,(k/12%18).to_f32())
+        facet(mut p,a,a.add(math.Vec3.X),a.add(math.Vec3.Z),WHITE)
+        let i = 3*k
+        p.verts[i*STRIDE+10] = 0
+        p.verts[(i+1)*STRIDE+9] = 0x0100
+        p.verts[(i+1)*STRIDE+10] = 0x8007
+        p.verts[(i+2)*STRIDE+9] = 1
+        p.verts[(i+2)*STRIDE+10] = 255
+    }
+    let lib = Library.new()
+    lib.models.push(Model { meshes: [Mesh { name: "banner", parts: [p.clone()] }] })
+    let d = Draw { node: 0, model: 0, mesh: 0, part: 0, joints: .Some(1), world: math.Transform.IDENTITY }
+    let pose = Posed { draws: [d], joints: [d.world,math.Transform.from_translation(math.Vec3.Z),math.Transform.from_translation(math.Vec3.Y)], shown: [], worlds: [], hash: "" }
+    let sent = Sent.new()
+    sent.starts = [0]
+    let index = p.index.clone()
+    sent.clusters = [groups(p,mut index)]
+    let frame = Packed { bounds: boxes(pose,lib), w: 1, h: 1, lamps: 1, bloom: false, parts: [], joints: [], draws: [0,p.index.len().to_u32()], globals: [] }
+    for offset in [-4.0f32,7.0f32] {
+        pose.joints[2] = math.Transform.from_translation(math.Vec3.Y.scale(offset))
+        let blocks = sent.casters(lib,pose,frame)
+        assert blocks.len() > 1
+        for c in blocks {
+            for j in c.first..c.first+c.count {
+                let at = spot(d,p,pose.joints,index[j.to_u64()].to_u64())
+                assert holds(c.bounds,math.Aabb.new(at,at))
+            }
+        }
+    }
+}
+
+test "local shadow culling keeps the guard texels of all adjoining faces" {
+    let eye = math.Vec3.new(2.0,3.0,4.0)
+    let a = eye.add(math.Vec3.new(-2.0,1.99,2.0))
+    let b = math.Aabb.new(a,a)
+    assert cube_mask(b,eye,4.0,1.0) == 18
+    assert cube_mask(b,eye,4.0,0.98) == 22
+    assert cube_mask(b,eye,1.0,0.98) == 0
+    assert cube_mask(math.Aabb.new(eye,a.max(eye)),eye,1.0,0.98) == 63
+}
+
+test "view bounds clip at zero to w and leave crossing parts in scene order" {
+    let eye = [
+        1.0f32,0.0,0.0,0.0, 0.0,1.0,0.0,0.0,
+        0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0
+    ]
+    let boxes = [math.Aabb.new(p.sub(math.Vec3.splat(0.25)), p.add(math.Vec3.splat(0.25))) for p in [
+        math.Vec3.ZERO, math.Vec3.NEG_Z, math.Vec3.X.scale(1.25), math.Vec3.Y.scale(1.26),
+        math.Vec3.Z.scale(1.26), math.Vec3.NEG_X.scale(2.0), math.Vec3.Z
+    ]]
+    assert visible(boxes,eye) == [0u64,2,6]
+    // A different view sees a caster that was off screen. Do not clip
+    // the whole scene once and feed that same set into the shadow pass.
+    eye[12] = 2.0
+    assert visible(boxes,eye) == [5u64]
+    // A box just in front of the eye can straddle more than one
+    // clipping plane. The one entirely behind the eye cannot be seen.
+    eye[12] = 0.0
+    eye[10] = -1.0
+    eye[11] = -1.0
+    eye[14] = -0.1
+    eye[15] = 0.0
+    assert visible(boxes,eye) == [0u64,1]
+}
+
+test "moving joint bounds preserve every vertex and exact scene limits" {
+    // Some positions use one of the bones, some span both, and a zero
+    // weight vertex stays on the part transform. Reuse the same mesh twice.
+    let p = Part { material: 0, verts: [], index: [], skinned: true }
+    for i in 0..837u64 {
+        let x = (i%13).to_f32() + (i/123).to_f32()*3.7
+        let point = math.Vec3.new(x, (i%7).to_f32(), -(i%31).to_f32())
+        let weights: u32 = if i < 128 { 255 } else if i == 836 { 0 } else if i < 458 { 0x6400 } else { 0x1282 }
+        p.vertex(point, math.Vec3.Y, 0.0,0.0,0,0x0100,weights)
+    }
+    let lib = Library.new()
+    lib.models.push(Model { meshes: [Mesh { name: "test", parts: [p] }] })
+    let d = Draw { node: 0, model: 0, mesh: 0, part: 0, joints: .Some(0), world: math.Transform.from_translation(math.Vec3.new(5.0,14.0,0.0)) }
+    let posed = Posed { draws: [d, Draw { joints: .Some(2), ..d }], joints: [math.Transform.IDENTITY, d.world, d.world, math.Transform.IDENTITY], shown: [], worlds: [], hash: "" }
+    let cache = Seen {}
+    for k in 0..12u64 {
+        posed.joints[0] = math.Transform.from_scale_rotation_translation(math.Vec3.new(0.57,-1.8,1.03), orientation(math.Vec3.new(-60.0,k.to_f32()*21.0,5.0)), math.Vec3.new(0.0,1.3,30.0))
+        let (whole, bounds) = cache.measure(posed,lib)
+        let b = boxes(posed,lib)
+        assert whole == join(b[0],b[1])
+        for i in 0..2u64 {
+            let exact = nothing()
+            let mesh = lib.models[0].meshes[0].parts[0]
+            for j in 0..mesh.count() {
+                let at = spot(posed.draws[i],mesh,posed.joints,j)
+                exact = join(exact,math.Aabb.new(at,at))
+            }
+            assert b[i] == exact && join(bounds[i],b[i]) == bounds[i]
+        }
+    }
+    // Normalising a byte weight can round the blended translation
+    // past the same translation applied to a rigid vertex.
+    let tip = Part { material: 0, verts: [], index: [], skinned: true }
+    tip.vertex(math.Vec3.ZERO,math.Vec3.Y,0.0,0.0,0,0,255)
+    lib.models[0].meshes[0].parts.push(tip)
+    lib.loads += 1
+    let t = math.Transform.from_translation(math.Vec3.new(0.1,0.0,0.0))
+    posed.draws = [Draw { world: t, part: 1, joints: .None, ..d }, Draw { world: t, part: 1, ..d }]
+    posed.joints = [t]
+    let all = boxes(posed,lib)
+    assert cache.around(posed,lib) == join(all[0],all[1])
+}
+
 test "the box around a scene in motion is the one that measuring everything finds" {
     provide { std.sys.MemFs } {
         let cube = "\"shape\":{\"kind\":\"box\",\"size\":[1,1,1]}"
@@ -276,5 +448,181 @@ test "the box around a scene in motion is the one that measuring everything find
             let (a, b) = (seen.around(posed, lib), around(s, posed, boxes(posed, lib), .None))
             assert a.min == b.min && a.max == b.max
         }
+    }
+}
+
+test "live lighting skips dark lamps while native shadow indices remain stable" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r#"{"id":"rock","shape":{"kind":"box"}}"#)?
+        s.lamps = [Lamp { id: "unlit", intensity: 0.0, size: 0.0 }, Lamp { id: "lit", position: math.Vec3.new(3.0,4.0,5.0), size: 0.0 }]
+        let lib = Library.new()
+        let posed = pose(s, lib, lib.cast(s, ""))
+        let sent = Sent.new()
+        let shot = Shot { w: 64, h: 64, camera: s.camera, passes: 1 }
+        let p = pack_live(s, lib, posed, mut sent, shot)?
+        assert p.lamps == 1 && p.globals[104] == 3.0
+        let native = globals(s, posed, boxes(posed, lib)[0], shot, 0, 1.0, [0,1])
+        assert native[71] == 2.0 && native[104] == 0.0 && native[112] == 3.0
+        let all = boxes(posed, lib)
+        assert sides(s, posed, all, 0)[0] == 6
+        s.lamps[0].intensity = 9.0
+        s.lamps[0].size = 1.5
+        assert sides(s, posed, all, 0)[0] == 0
+        let both = pack_live(s, lib, posed, mut sent, shot)?
+        assert both.lamps == 2 && both.globals[111] == 0.5625
+        let shadowed = globals(s, posed, all[0], shot, 0, 1.0, [0,1])
+        assert shadowed[111] == -0.5625 && shadowed[104] == both.globals[104]
+    }
+}
+
+test "hiding scenery takes its lamps out of the live frame and preserves native shadow indices" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r#"{"id":"stone","shape":{"kind":"box"}}"#)?
+        s.nodes.push(Node { id: "wick", parent: "stand" })
+        s.nodes.push(Node { id: "stand", hidden: true })
+        s.lamps = [Lamp { id: "fill", parent: "wick", shadows: false }, Lamp { id: "key", parent: "wick" }, Lamp { id: "sunset", position: math.Vec3.new(0.0,1.0,3.0) }]
+        let lib = Library.new()
+        let cast = lib.cast(s, "")
+        let posed = pose(s,lib,cast)
+        let shot = Shot { w: 64, h: 64, camera: s.camera, passes: 1 }
+        let sent = Sent.new()
+        let live = pack_live(s, lib, posed, mut sent, shot)?
+        assert live.lamps == 1 && live.globals[106] == 3.0
+        let all = boxes(posed,lib)
+        let still = globals(s,posed,all[0],shot,0,1.0,[1,2])
+        assert still[71] == 2.0 && still[108] == 0.0 && still[116] > 0.0
+        assert sides(s, posed, all, 0)[0] >= 6
+        s.nodes[2].hidden = false
+        let again = pack_live(s,lib,pose(s,lib,cast),mut sent,shot)?
+        assert again.lamps == 3
+    }
+}
+
+test "unshadowed lamps use no cube and never shift the cubes of their neighbours" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r#"{"id":"rock","shape":{"kind":"box"},"position":[1,0,0]}"#)?
+        s.lamps = [Lamp { id: "spark", parent: "rock", shadows: false, size: 0.5 }, Lamp { id: "lamp", position: math.Vec3.new(3.0,1.0,2.0), size: 0.0 }]
+        let lib = Library.new()
+        let posed = pose(s, lib, lib.cast(s, ""))
+        let all = boxes(posed, lib)
+        let shot = Shot { w: 64, h: 64, camera: s.camera, passes: 1 }
+        let native = globals(s, posed, all[0], shot, 0, 1.0, [1])
+        assert native.len() == GLOBAL_WORDS && native[71] == 2.0
+        assert native[104] == 3.0 && native[111] < 0.0 && native[112] == 1.0 && native[119] == 0.0625
+        let sent = Sent.new()
+        let live = pack_live(s, lib, posed, mut sent, shot)?
+        assert live.lamps == 2 && live.globals[104] == 1.0 && live.globals[112] == 3.0
+        assert sides(s, posed, all, 1)[0] == 0
+        s.lamps[1].shadows = false
+        assert sides(s, posed, all, 0).len() == 0
+        s.lamps = [Lamp { id: "lamp-$k", shadows: k < 8 } for k in 0..MAX_LIGHTS]
+        let back = read_scene(scene_json(s))?
+        assert back.lamps.len() == 24 && back.lamps[7].shadows && !back.lamps[8].shadows
+        s.lamps[16].shadows = true
+        assert refused(scene_json(s).encode()).contains("at most 8")
+        assert (try pack_live(s, lib, posed, mut sent, shot)).is_err()
+        s.lamps.push(Lamp { id: "overflow", shadows: false })
+        assert refused(scene_json(s).encode()).contains("at most 24")
+        assert (try pack_live(s, lib, posed, mut sent, shot)).is_err()
+    }
+}
+
+test "a spotlight restricts its tiles and keeps its cone when shadowed lamps move to the front" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of("")?
+        let lib = Library.new()
+        let posed = pose(s,lib,lib.cast(s,""))
+        let sent = Sent.new()
+        let camera = Camera { eye: math.Vec3.new(0.0,0.0,5.0), target: math.Vec3.ZERO, ortho: 3.0 }
+        let shot = Shot { w: 96, h: 48, passes: 1, camera }
+        s.lamps = [Lamp { id: "beam", range: 4.0, shadows: false }, Lamp { id: "point" }]
+        let cone = Spot { direction: math.Vec3.X, inner: 15.0, outer: 24.0 }
+        for outer in [24.0f32, 44.0f32, 47.0f32, 59.0f32, 90.0f32] {
+            s.lamps[0].spot = .Some(Spot { outer, ..cone })
+            let p = pack_live(s,lib,posed,mut sent,shot)?
+            let tiles = p.light_tiles(48,24)
+            assert (tiles[24].to_u32() & 1) != 0 && (tiles[39].to_u32() & 1) != 0
+            if outer < 45.0 { assert (tiles[15].to_u32() & 1) == 0 }
+            let rim = 3.999 * std.f32.sin(outer*PI/180.0)
+            assert (tiles[48+((3.0+rim)*4.0).min(23.0).to_u64()].to_u32() & 1) != 0
+            let n = globals(s,posed,nothing(),shot,0,1.0,[1])
+            assert n[CONES+3] == 1.0 && n[CONES+4] == p.globals[CONES] && n[CONES+7] == p.globals[CONES+3]
+        }
+        for invalid in [Spot { direction: math.Vec3.ZERO, ..cone }, Spot { inner: -0.1, ..cone },
+            Spot { inner: 24.0, ..cone }, Spot { outer: 91.0, ..cone }] {
+            s.lamps[0].spot = .Some(invalid)
+            assert refused(scene_json(s).encode()).contains("spot")
+            assert (try pack_live(s,lib,posed,mut sent,shot)).is_err()
+        }
+    }
+}
+
+test "light tiles keep the nearer tangent when a lamp almost cuts the eye plane" {
+    let (left, right) = lamp_span(1.5, 1.0000001, 1.0, 1.0, false)
+    assert (left - 1.25/3.0).abs() < 0.00001 && right > 100000.0
+    assert lamp_span(-1.5, 1.0000001, 1.0, 1.0, false) == (-right, -left)
+}
+
+test "light tiles cover every ray crossing a bulb and keep all 24 bits" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of("")?
+        let lib = Library.new()
+        let posed = pose(s, lib, lib.cast(s, ""))
+        let sent = Sent.new()
+        let eye = math.Vec3.new(1.0,3.0,5.0)
+        s.lamps = [Lamp { id: "fill-$k", shadows: false, position: math.Vec3.ZERO, range: 0.8 } for k in 0..MAX_LIGHTS]
+        s.lamps[1].position = math.Vec3.new(-1.55,0.43,-0.85)
+        s.lamps[2].position = eye
+        s.lamps[3].position = eye.scale(1.7)
+        for height in [0.0f32,3.6f32] {
+            let camera = Camera { eye, target: math.Vec3.ZERO, fov: 53.0, ortho: height }
+            let p = pack_live(s, lib, posed, mut sent, Shot { w: 160, h: 90, passes: 1, camera })?
+            let tiles = p.light_tiles(48,28)
+            let middle = tiles[24].to_u32() & tiles[48+14].to_u32()
+            assert (middle & 0xfffff1) == 0xfffff1 && (middle & 4) != 0
+            assert (tiles[0].to_u32() & 1) == 0
+            if height == 0.0 { assert (middle & 8) == 0 }
+            for y in 0..90u64 { for x in 0..160u64 {
+                let u = (x.to_f32()+0.5)/160.0
+                let v = (y.to_f32()+0.5)/90.0
+                let (origin,dir) = screen_ray(camera, 16.0/9.0, u, 1.0-v)
+                let mask = tiles[(u*48.0).to_u64()].to_u32() & tiles[48+(v*28.0).to_u64()].to_u32()
+                for i in 0..4u64 {
+                    let l = s.lamps[i]
+                    let d = l.position.sub(origin)
+                    if (height > 0.0 || d.dot(dir) >= 0.0) && d.cross(dir).length() < l.range {
+                        assert (mask & (1u32 << i.to_u32())) != 0
+                    }
+                }
+            } }
+        }
+    }
+}
+
+test "hidden rooms share fill slots and keep their shadow reservations" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r#"{"id":"stone","shape":{"kind":"box"}}"#)?
+        s.nodes.push(Node { id: "lamp", parent: "room" })
+        s.nodes.push(Node { id: "room", hidden: true })
+        s.lamps = [Lamp { id: "bulb-$k", shadows: false } for k in 0..MAX_LIGHTS-1]
+        s.lamps.push(Lamp { id: "cold", parent: "lamp" })
+        s.lamps.push(Lamp { id: "warm", parent: "lamp", shadows: false })
+        let file = read_scene(js(scene_json(s).encode()))?
+        assert file.lamps.len() == MAX_LIGHTS+1
+        let lib = Library.new()
+        let cast = lib.cast(s, "")
+        let shot = Shot { w: 64, h: 64, camera: s.camera, passes: 1 }
+        let sent = Sent.new()
+        let frame = pack_live(s,lib,pose(s,lib,cast),mut sent,shot)?
+        assert frame.lamps == 23 && frame.globals.len() == GLOBAL_WORDS
+        s.nodes[2].hidden = false
+        assert refused(scene_json(s).encode()).contains("at most 24")
+        assert (try pack_live(s,lib,pose(s,lib,cast),mut sent,shot)).is_err()
+        s.nodes[2].hidden = true
+        s.lamps.push(Lamp { id: "extra", shadows: false })
+        assert refused(scene_json(s).encode()).contains("at most 24")
+        assert (try pack_live(s,lib,pose(s,lib,cast),mut sent,shot)).is_err()
+        s.nodes[2].parent = "lamp"
+        assert refused(scene_json(s).encode()).contains("form a loop")
     }
 }

@@ -4,6 +4,8 @@ namespace b3d_web
 
 /// WebGL2 rendering & resource upload bridge.
 pub extern service Gl {
+    /// Zero while lost, otherwise changes whenever the context is restored.
+    fn generation() -> u32 = "gl_generation";
     fn enable(cap: u32) = "gl_enable";
     fn disable(cap: u32) = "gl_disable";
     fn clear_color(r: f64, g: f64, b: f64, a: f64) = "gl_clearColor";
@@ -12,31 +14,43 @@ pub extern service Gl {
     fn cull_face(face: u32) = "gl_cullFace";
     fn depth_mask(on: bool) = "gl_depthMask";
     fn color_mask(r: bool, g: bool, b: bool, a: bool) = "gl_colorMask";
+    fn stencil_func(func: u32, reference: i32, mask: u32) = "gl_stencilFunc";
+    fn stencil_op(fail: u32, hidden: u32, pass: u32) = "gl_stencilOp";
     fn depth_func(func: u32) = "gl_depthFunc";
     fn blend_func(src: u32, dst: u32) = "gl_blendFunc";
     /// Compile & link a GLSL 300 es program; returns program handle.
-    fn program(vs: [u8], fs: [u8]) -> u32 = "gl_program";
+    fn program(name: [u8], vs: [u8], fs: [u8]) -> u32 = "gl_program";
     fn use_program(prog: u32) = "gl_program_use";
     fn uniform_mat4(name: [u8], m: [f32]) = "gl_mat4";
     fn uniform_vec4(name: [u8], x: f64, y: f64, z: f64, w: f64) = "gl_vec4";
     fn uniform_vec4v(name: [u8], data: [f32]) = "gl_vec4v";
     fn uniform_int(name: [u8], v: i32) = "gl_int";
-    /// Upload b3d's packed geometry (12 u32 words/vertex + u32 indices).
-    fn upload_geometry(verts: [u32], index: [u32]) = "gl_upload_geometry";
-    fn draw_elements(count: i32, first_index: i32, base_vertex: i32) = "gl_draw_elements";
+    /// Upload b3d's packed geometry (14 u32 words/vertex + u32 indices).
+    fn upload_streams(verts: [u32], index: [u32]) = "gl_upload_streams";
+    fn draw_elements(count: i32, first_index: i32, base_vertex: i32, instances: i32) = "gl_draw_elements";
     /// Draws soft spots in one go. Each has 12 floats: place and size, light and cover, way of flight and seed.
     fn motes(rows: [f32], count: i32) = "gl_motes";
     fn draw_arrays(mode: u32, first: i32, count: i32) = "gl_drawArrays";
-    /// Upload RGBA8 texture with mip levels to a slot. data=1 linear, data=0 sRGB.
+    /// Upload RGBA8 texture with mip levels to a slot. data=1 linear, 0 sRGB, 2 sRGB cutout.
     fn upload_texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) = "gl_upload_texture";
     fn bind_texture(unit: i32, slot: u32) = "gl_bind_texture";
     fn reset_resources() = "gl_reset_resources";
     /// Upload bone joint matrices (flat f32, 12 floats per joint) into an RGBA32F data texture.
     fn upload_joints(joints: [f32]) = "gl_upload_joints";
-    /// Render targets: 0 = canvas, 1 = sun shadow(2048), 2 = hdr scene, 3 = bloom A, 4 = bloom B.
+    fn max_side() -> i32 = "gl_max_side";
+    fn canvas(w: i32, h: i32, automatic: bool) = "gl_canvas";
+    fn quality() -> i32 = "gl_quality";
+    fn view() -> i32 = "gl_view";
+    fn lighting_patch(mut dest: [u8]) -> u32 = "gl_lighting_patch";
+    fn patch_error(message: [u8]) = "gl_patch_error";
+    fn float_bits() -> i32 = "gl_float_bits";
+    fn allocated(kind: i32) -> bool = "gl_allocated";
+    fn release(kind: i32) = "gl_release";
+    /// 0 canvas, 1 sun, 2 HDR, 7-8 contact shade, 9-12 bloom, 13 display colour, 14 environment, 15 half depth, 27 lamp shadows.
     fn target(kind: i32, w: i32, h: i32) = "gl_target";
-    /// Bind offscreen FBO texture: 1 = shadow depth, 2 = hdr color, 3 = bloom A, 4 = bloom B, 5 = joints data tex.
+    /// Bind the indicated attachment, or 5 for joints and 6 for scene depth.
     fn bind_fbo_tex(unit: i32, kind: i32) = "gl_bind_fbo_tex";
+    fn mipmap() = "gl_mipmap";
 }
 
 /// Minimal DOM & timing bridge.
@@ -49,9 +63,13 @@ pub extern service Page {
     fn items(sel: [u8], lines: [u8]) = "page_items";
     /// Gives an element a class, and a width as a part of the whole when that is above 0.
     fn place(sel: [u8], class: [u8], part: f64) = "page_place";
+    fn load(game: [u8], mut buffer: [u8]) -> i32 = "page_load";
+    fn save(game: [u8], data: [u8]) -> bool = "page_save";
+    fn hover_key() -> u32 = "page_hover_key";
     fn cursor(pointer: bool) = "page_cursor";
     fn now_ms() -> f64 = "page_now";
-    /// Sync floating world-space bars: flat f32 [u, v, pct, r, g, b] * count.
+    fn debug() -> bool = "page_debug";
+    /// Sync floating world-space bars: flat f32 [u, v, pct, r, g, b, previous pct] * count.
     fn set_bars(data: [f32], count: i32) = "page_bars";
     /// Sync a floating world-space text popup.
     fn set_pop(slot: i32, show: bool, u: f64, v: f64, alpha: f64, text: [u8], color: [u8]) = "page_pop";
@@ -65,7 +83,7 @@ pub extern service Audio {
     /// Synthesize filtered noise burst: cutoff Hz, dur sec, gain, pan (-1..1).
     fn noise(cutoff: f64, dur: f64, gain: f64, pan: f64) = "audio_noise";
     /// Plays a sound of the game by name. A sound with several takes never gives the same one twice in a row.
-    fn play(id: [u8], gain: f64, pan: f64) = "audio_play";
+    fn play(id: [u8], gain: f64, pan: f64, rate: f64) = "audio_play";
     /// Fades to another piece of music, or to silence when the name is empty.
     fn music(id: [u8]) = "audio_music";
     fn set_muted(muted: bool) = "audio_muted";

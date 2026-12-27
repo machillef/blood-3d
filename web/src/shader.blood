@@ -14,29 +14,37 @@ layout(location=3) in vec4 a_color;
 layout(location=4) in uvec4 a_joints;
 layout(location=5) in vec4 a_weights;
 layout(location=6) in vec4 a_tangent;
+layout(location=7) in vec2 a_shade_uv;
 
 uniform mat4 u_view_proj;
-uniform vec4 u_m0;
-uniform vec4 u_m1;
-uniform vec4 u_m2;
-uniform int u_skin;
+#ifdef SUBMERGED
+uniform vec4 u_eye;
+uniform vec4 u_dive;
+#endif
+// The first six rows of each packed part. Eight instances per draw.
+uniform vec4 u_pose[48];
+uniform vec4 u_scroll;
 uniform sampler2D u_joints;
 
 out vec3 v_world;
 out vec3 v_norm;
 out vec2 v_uv;
 out vec4 v_color;
+flat out vec4 v_paint;
 out vec4 v_tangent;
+out vec2 v_shade_uv;
 
 invariant gl_Position;
 void main() {
-    vec4 rx = u_m0;
-    vec4 ry = u_m1;
-    vec4 rz = u_m2;
+    int i0 = gl_InstanceID * 6;
+    vec4 rx = u_pose[i0];
+    vec4 ry = u_pose[i0+1];
+    vec4 rz = u_pose[i0+2];
+    int skin = int(u_pose[i0+5].z);
     float total = dot(a_weights, vec4(1.0));
-    if (u_skin > 0 && total > 0.0) {
+    if (skin > 0 && total > 0.0) {
         rx = vec4(0.0); ry = vec4(0.0); rz = vec4(0.0);
-        int base = u_skin - 1;
+        int base = skin - 1;
         for (int i = 0; i < 4; i++) {
             float w = a_weights[i] / total;
             if (w <= 0.0) continue;
@@ -55,59 +63,30 @@ void main() {
     v_world = at;
     v_norm = vec3(dot(cof[0], a_norm), dot(cof[1], a_norm), dot(cof[2], a_norm)) * flip;
     v_tangent = vec4(dot(rx.xyz, a_tangent.xyz), dot(ry.xyz, a_tangent.xyz), dot(rz.xyz, a_tangent.xyz), a_tangent.w * flip);
-    v_uv = a_uv;
+    v_uv = a_uv + u_scroll.xy;
+    v_shade_uv = a_shade_uv;
     v_color = a_color * a_color;
+    v_paint = u_pose[i0+3];
 
-    vec4 clip = u_view_proj * vec4(at, 1.0);
-    clip.z = clip.z * 2.0 - clip.w;
-    gl_Position = clip;
-}
-"#
-
-pub const SHADOW_VS: str = r#"#version 300 es
-precision highp float;
-precision highp sampler2D;
-precision highp int;
-
-layout(location=0) in vec3 a_pos;
-layout(location=2) in vec2 a_uv;
-layout(location=3) in vec4 a_color;
-layout(location=4) in uvec4 a_joints;
-layout(location=5) in vec4 a_weights;
-
-uniform mat4 u_sun_vp;
-uniform vec4 u_m0;
-uniform vec4 u_m1;
-uniform vec4 u_m2;
-uniform int u_skin;
-uniform sampler2D u_joints;
-
-out vec2 v_uv;
-out float v_alpha;
-
-invariant gl_Position;
-void main() {
-    vec4 rx = u_m0;
-    vec4 ry = u_m1;
-    vec4 rz = u_m2;
-    float total = dot(a_weights, vec4(1.0));
-    if (u_skin > 0 && total > 0.0) {
-        rx = vec4(0.0); ry = vec4(0.0); rz = vec4(0.0);
-        int base = u_skin - 1;
-        for (int i = 0; i < 4; i++) {
-            float w = a_weights[i] / total;
-            if (w <= 0.0) continue;
-            int ji = base + int(a_joints[i]);
-            rx += texelFetch(u_joints, ivec2(0, ji), 0) * w;
-            ry += texelFetch(u_joints, ivec2(1, ji), 0) * w;
-            rz += texelFetch(u_joints, ivec2(2, ji), 0) * w;
+#ifdef SUBMERGED
+    // Flat water shortens a vertical distance by tan(wet)/tan(air).
+    // Solve Snell's law for the apparent point, since a narrow pier
+    // may not even cover the unrefracted camera ray.
+    float d = u_eye.w - at.y;
+    float k = u_dive.x;
+    if (k < 0.0) {
+        vec2 span = at.xz-u_eye.xz;
+        float h = u_eye.y-u_eye.w;
+        float q = (1.0-0.75*0.75)*dot(span,span);
+        k = 0.75;
+        for (int i=0;i<4;i++) {
+            float z = max(h+max(0.0,d)*k,0.0001);
+            k = 0.75*z*inversesqrt(z*z+q);
         }
     }
-    vec4 p = vec4(a_pos, 1.0);
-    vec3 at = vec3(dot(rx, p), dot(ry, p), dot(rz, p));
-    v_uv = a_uv;
-    v_alpha = a_color.a * a_color.a;
-    vec4 clip = u_sun_vp * vec4(at, 1.0);
+    at.y = u_eye.w-d*k;
+#endif
+    vec4 clip = u_view_proj * vec4(at, 1.0);
     clip.z = clip.z * 2.0 - clip.w;
     gl_Position = clip;
 }
@@ -118,17 +97,39 @@ precision highp float;
 precision highp sampler2D;
 
 in vec2 v_uv;
-in float v_alpha;
+in vec4 v_color;
 
 uniform sampler2D u_albedo;
-uniform vec4 u_color;
+flat in vec4 v_paint;
 uniform vec4 u_extra; // x=metallic, y=cutoff, z=skin, w=kind
+#ifdef SILHOUETTE
+in vec3 v_world;
+in vec3 v_norm;
+uniform vec4 u_eye;
+uniform vec4 u_ray_z;
+uniform vec4 u_tint;
+uniform vec4 u_write;
+out vec4 out_col;
+#endif
+#ifdef LAMP
+uniform sampler2D u_glow_map;
+uniform vec4 u_luminous;
+#endif
 
 void main() {
+#ifdef LAMP
+    vec3 glow = texture(u_glow_map,v_uv).rgb*u_luminous.rgb;
+    if (max(glow.x,max(glow.y,glow.z)) > 0.05) discard;
+#endif
     if (u_extra.y > 0.0) {
-        float a = u_color.a * v_alpha * texture(u_albedo, v_uv).a;
+        float a = v_paint.a * v_color.a * texture(u_albedo, v_uv).a;
         if (a < u_extra.y) discard;
     }
+#ifdef SILHOUETTE
+    vec3 v = u_eye.w < 0.0 ? -u_ray_z.xyz : normalize(u_eye.xyz-v_world);
+    float edge = 1.0 - min(1.0,abs(dot(v_norm,v))*inversesqrt(max(dot(v_norm,v_norm),1e-16)));
+    out_col = u_write * vec4(u_tint.rgb,0.18+0.42*edge);
+#endif
 }
 "#
 
@@ -141,159 +142,109 @@ in vec3 v_norm;
 in vec2 v_uv;
 in vec4 v_color;
 in vec4 v_tangent;
+in vec2 v_shade_uv;
 
-uniform mat4 u_sun_vp;
-uniform vec4 u_eye;
-uniform vec4 u_sun_dir;    // xyz=dir, w=texel_world
-uniform vec4 u_sun_color;
-uniform vec4 u_zenith;     // xyz=zenith, w=lamp_count
-uniform vec4 u_horizon;    // xyz=horizon, w=floor_y
-uniform vec4 u_ground;     // xyz=ground, w=exposure
-uniform vec4 u_fog;        // x=start, y=end, z=passes, w=look
-uniform vec4 u_lamps[16];  // pairs: (pos.xyz, range), (color.rgb, 0)
-
-uniform vec4 u_color;      // linear rgb, alpha
+flat in vec4 v_paint;      // linear rgb, alpha
 uniform vec4 u_glow;       // linear emissive rgb, roughness
 uniform vec4 u_extra;      // x=metallic, y=cutoff, z=skin, w=kind
-uniform vec4 u_maps;       // x=relief, y=shade
+uniform vec4 u_scroll;     // xy=flow, z=atlas flags, w=waterline or ray root
+uniform vec4 u_rim;        // linear rim light, UV0 depth of the emission
 
 uniform sampler2D u_albedo;
 uniform sampler2D u_normal;
 uniform sampler2D u_rough;
 uniform sampler2D u_glow_map;
 uniform sampler2D u_ao_map;
-uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digits it has.
-
+uniform vec4 u_write;
 out vec4 out_col;
 
 vec3 safe_unit(vec3 v, vec3 fallback) {
+    float d = dot(v,v);
+    if (d > 1e-30 && d < 1e30) return v * inversesqrt(d);
+    // Cofactors can overflow a squared length with extreme non-uniform scales.
     float m = max(abs(v.x), max(abs(v.y), abs(v.z)));
     if (!(m > 0.0)) return fallback;
     return normalize(v / m);
 }
 
-vec3 sky_col(vec3 dir) {
-    return mix(u_horizon.rgb, u_zenith.rgb, smoothstep(0.0, 0.7, dir.y));
+vec4 mapped(vec3 face, vec3 sample_n, float scale, float rough) {
+    vec3 bump = sample_n * (255.0 / 127.0) - (128.0 / 127.0);
+    vec3 t = safe_unit(v_tangent.xyz - face * dot(face, v_tangent.xyz), vec3(0.0));
+    if (dot(v_tangent.xyz,v_tangent.xyz) <= 1e-6 || dot(t,t) <= 0.5) return vec4(face,rough);
+    vec3 n = normalize(t * bump.x * scale + cross(face, t) * sign(v_tangent.w) * bump.y * scale + face * max(bump.z, 0.01));
+    float wild = max(0.98 - length(bump), 0.0) * scale * scale;
+    return vec4(n, min(sqrt(sqrt(rough*rough*rough*rough + min(wild, 0.3))), 1.0));
 }
 
-float sun_vis(vec3 at, vec3 flat_n) {
-    float side = clamp(dot(flat_n, u_sun_dir.xyz), 0.02, 1.0);
-    float slope = min(sqrt(1.0 - side * side) / side, 3.0);
-    vec3 lifted = at + flat_n * u_sun_dir.w * (1.6 + 1.4 * slope);
-    vec4 sc = u_sun_vp * vec4(lifted, 1.0);
-    vec2 uv = sc.xy * 0.5 + 0.5;
-    float d = sc.z;
-    if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999 || d >= 1.0 || d <= 0.0) return 1.0;
-    float texel = 1.6 / 2048.0;
-    float sum = 0.0;
-    sum += texture(u_sun_map, vec3(uv + vec2(-texel, -texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2( texel, -texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2(-texel,  texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2( texel,  texel), d));
-    return sum * 0.25;
-}
-
-vec3 ggx_spec(vec3 n, vec3 v, vec3 l, float rough, vec3 f0) {
-    vec3 h = normalize(v + l);
-    float nl = max(dot(n, l), 0.0);
-    float nv = max(dot(n, v), 1e-3);
-    float nh = max(dot(n, h), 0.0);
-    float a = max(rough * rough, 0.003);
-    float d = nh * nh * (a * a - 1.0) + 1.0;
-    float k = a * 0.5;
-    float vis = 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
-    vec3 f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
-    return f * min(a * a / (3.14159265 * d * d) * vis * nl, 60.0);
-}
-
-vec3 env_around(vec3 r, float rough) {
-    float blur = 0.04 + rough * 0.9;
-    vec3 far_c = mix(u_ground.rgb, sky_col(normalize(vec3(r.x, max(r.y, 0.0) + rough * 0.3, r.z))), smoothstep(-blur, blur, r.y));
-    return far_c + u_sun_color.rgb * 0.22 * pow(max(dot(r, u_sun_dir.xyz), 0.0), mix(20.0, 3.0, rough));
-}
-
-vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, float rough, float ao) {
-    vec3 diffuse = albedo * (1.0 - metal);
-    vec3 f0 = mix(vec3(0.04), albedo, metal);
-    vec3 sum = vec3(0.0);
-
-    float nl = max(dot(n, u_sun_dir.xyz), 0.0);
-    if (nl > 0.0) {
-        float vis = sun_vis(at, flat_n);
-        sum += vis * u_sun_color.rgb * (diffuse / 3.14159265 * nl + ggx_spec(n, v, u_sun_dir.xyz, rough, f0));
-    }
-
-    sum += diffuse * mix(u_horizon.rgb, u_zenith.rgb, 0.4) * (0.5 + 0.5 * n.y) * ao;
-    sum += diffuse * u_ground.rgb * (0.5 - 0.5 * n.y) * ao;
-
-    float nv = max(dot(n, v), 0.0);
-    float spec_ao = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
-    vec4 q = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
-    float e = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
-    vec3 refl = env_around(reflect(-v, n), rough);
-    sum += refl * spec_ao * (f0 * (-1.04 * e + q.z) + (1.04 * e + q.w));
-
-    int lamp_count = int(u_zenith.w + 0.5);
-    for (int i = 0; i < 8; i++) {
-        if (i >= lamp_count) break;
-        vec4 lp = u_lamps[i * 2];
-        vec3 lc = u_lamps[i * 2 + 1].rgb;
-        vec3 to = lp.xyz - at;
-        float d2 = max(dot(to, to), 1e-4);
-        vec3 l = to / sqrt(d2);
-        float ratio = d2 / (lp.w * lp.w);
-        float fade = clamp(1.0 - ratio * ratio, 0.0, 1.0);
-        fade *= fade;
-        float front = max(dot(n, l), 0.0);
-        if (front * fade <= 0.0 || dot(flat_n, l) <= -0.05) continue;
-        sum += lc * fade / max(d2, 0.01) * (diffuse / 3.14159265 * front + ggx_spec(n, v, l, rough, f0));
-    }
-    return sum;
-}
-
+#include_light
 void main() {
-    vec4 base = u_color * v_color * texture(u_albedo, v_uv);
-    if (u_extra.y > 0.0 && base.a < u_extra.y) discard;
-
-    vec3 bump = texture(u_normal, v_uv).xyz * (255.0 / 127.0) - (128.0 / 127.0);
-    vec4 grit = texture(u_rough, v_uv);
-    float crease = texture(u_ao_map, v_uv).r;
-    vec3 emissive = u_glow.rgb * texture(u_glow_map, v_uv).rgb;
+    vec4 base = v_paint * v_color * texture(u_albedo, v_uv);
 
     bool outside = gl_FrontFacing == (u_extra.w > 0.0);
-    vec3 v = normalize(u_eye.xyz - v_world);
+    vec3 v = parallel_view ? -u_forward.xyz : normalize(u_eye.xyz - v_world);
     vec3 flat_n = safe_unit(v_norm, outside ? v : -v);
     vec3 n = flat_n;
+#ifdef PLAIN_SHEET
+    const float metal = 0.0, crease = 1.0, relief = 0.0;
+    float rough = u_glow.w;
+#else
+    vec4 grit = texture(u_rough, v_uv);
+    float crease = grit.r;
+    if (u_maps.y != 0.0 && u_maps.z == 0.0) {
+        crease = texture(u_ao_map, mod(u_scroll.z, 2.0) > 0.0 ? v_shade_uv : v_uv).r;
+    }
     float rough = max(u_glow.w * grit.g, 0.04);
     float relief = u_maps.x;
-    if (relief != 0.0 && dot(v_tangent.xyz, v_tangent.xyz) > 1e-6) {
-        vec3 t = safe_unit(v_tangent.xyz - flat_n * dot(flat_n, v_tangent.xyz), vec3(0.0));
-        if (dot(t, t) > 0.5) {
-            n = normalize(t * bump.x * relief + cross(flat_n, t) * sign(v_tangent.w) * bump.y * relief + flat_n * max(bump.z, 0.01));
-            float wild = max(0.98 - length(bump), 0.0) * relief * relief;
-            rough = min(pow(pow(rough, 4.0) + min(wild, 0.3), 0.25), 1.0);
-        }
+    float metal = u_extra.x * grit.b;
+#endif
+    if (relief != 0.0) {
+        vec4 layer = mapped(flat_n,texture(u_normal,v_uv).xyz,relief,rough);
+        n = layer.xyz;
+        rough = layer.w;
     }
     float akind = abs(u_extra.w);
-    bool both = mod(floor(akind + 0.5), 2.0) > 0.5;
     if (!outside) {
-        if (!both) discard;
         n = -n;
         flat_n = -flat_n;
     }
 
-    float ao = 1.0 + u_maps.y * (crease - 1.0);
-    vec3 lit = shade_pbr(v, v_world, n, flat_n, base.rgb, u_extra.x * grit.b, rough, ao) + emissive;
-    if (u_fog.y > 0.0) {
-        lit = mix(lit, u_horizon.rgb, smoothstep(u_fog.x, u_fog.y, distance(v_world, u_eye.xyz)));
+    float edge = 1.0 - clamp(dot(v,flat_n),0.0,1.0);
+    vec3 emissive = u_glow.rgb;
+#ifndef PLAIN_SHEET
+    if (any(notEqual(emissive, vec3(0.0)))) {
+        vec2 uv = u_scroll.z >= 2.0 ? v_shade_uv : v_uv;
+        if (u_rim.w > 0.0) {
+            // Trace through a plane of glass (IOR 1.5) to the layer below.
+            // Use the facet normal so small scratches don't distort the image.
+            vec3 axis = outside ? flat_n : -flat_n;
+            vec3 t = safe_unit(v_tangent.xyz - axis*dot(axis,v_tangent.xyz), vec3(0.0));
+            vec3 b = cross(axis,t) * sign(v_tangent.w);
+            float nv = abs(dot(v,axis));
+            // The bitangent points up the image, towards decreasing V.
+            uv += vec2(-dot(t,v),dot(b,v)) * (u_rim.w * inversesqrt(1.25 + nv*nv));
+            emissive *= 0.14 + 1.26*nv*nv;
+        }
+        emissive *= texture(u_glow_map, uv).rgb;
+        if (u_scroll.z >= 4.0) emissive *= base.rgb*(1.0-metal);
     }
-    out_col = vec4(clamp(lit, vec3(0.0), vec3(40.0)), base.a);
+#endif
+#ifdef PRISM
+    // Use the triangle plane even with smooth or perturbed shading normals.
+    vec3 face = safe_unit(cross(dFdx(v_world),dFdy(v_world)),flat_n);
+    emissive = through_glass(v_world,v,face,rough,emissive);
+#endif
+    emissive += u_rim.rgb * (0.026 + edge*edge*edge);
+    float ao = 1.0 + u_maps.y * (crease - 1.0);
+    vec3 lit = shade_pbr(v, v_world, n, flat_n, base.rgb, metal, rough, ao, emissive, akind < 2.5);
+    float alpha = akind < 2.5 ? 1.0 : base.a;
+    out_col = u_write * vec4(clamp(lit, vec3(0.0), vec3(40.0)), step(u_extra.y,base.a)*alpha);
 }
 "#
 
 pub const FLOOR_VS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
+invariant gl_Position;
 
 uniform mat4 u_view_proj;
 uniform vec4 u_center;  // xyz=center, w=radius
@@ -322,95 +273,18 @@ precision highp sampler2D;
 
 in vec3 v_world;
 
-uniform mat4 u_sun_vp;
-uniform vec4 u_eye;
-uniform vec4 u_sun_dir;
-uniform vec4 u_sun_color;
-uniform vec4 u_zenith;
-uniform vec4 u_horizon;
-uniform vec4 u_ground;
-uniform vec4 u_floor;   // rgb=color, w=roughness
-uniform vec4 u_center;  // xyz=center, w=radius
-uniform vec4 u_fog;
-uniform vec4 u_lamps[16];
-uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digits it has.
-
+uniform vec4 u_floor;
+uniform vec4 u_center;
+uniform vec4 u_write;
 out vec4 out_col;
 
-vec3 sky_col(vec3 dir) {
-    return mix(u_horizon.rgb, u_zenith.rgb, smoothstep(0.0, 0.7, dir.y));
-}
-
-float sun_vis(vec3 at) {
-    float side = clamp(u_sun_dir.y, 0.02, 1.0);
-    float slope = min(sqrt(1.0 - side * side) / side, 3.0);
-    vec3 lifted = at + vec3(0.0, 1.0, 0.0) * u_sun_dir.w * (1.6 + 1.4 * slope);
-    vec4 sc = u_sun_vp * vec4(lifted, 1.0);
-    vec2 uv = sc.xy * 0.5 + 0.5;
-    float d = sc.z;
-    if (uv.x <= 0.001 || uv.x >= 0.999 || uv.y <= 0.001 || uv.y >= 0.999 || d >= 1.0 || d <= 0.0) return 1.0;
-    float texel = 1.6 / 2048.0;
-    float sum = 0.0;
-    sum += texture(u_sun_map, vec3(uv + vec2(-texel, -texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2( texel, -texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2(-texel,  texel), d));
-    sum += texture(u_sun_map, vec3(uv + vec2( texel,  texel), d));
-    return sum * 0.25;
-}
-
-vec3 ggx_spec(vec3 n, vec3 v, vec3 l, float rough, vec3 f0) {
-    vec3 h = normalize(v + l);
-    float nl = max(dot(n, l), 0.0);
-    float nv = max(dot(n, v), 1e-3);
-    float nh = max(dot(n, h), 0.0);
-    float a = max(rough * rough, 0.003);
-    float d = nh * nh * (a * a - 1.0) + 1.0;
-    float k = a * 0.5;
-    float vis = 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
-    vec3 f = f0 + (1.0 - f0) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
-    return f * min(a * a / (3.14159265 * d * d) * vis * nl, 60.0);
-}
-
+#include_light
 void main() {
-    vec3 n = vec3(0.0, 1.0, 0.0);
-    vec3 v = normalize(u_eye.xyz - v_world);
-    float rough = max(u_floor.w, 0.04);
-    vec3 albedo = u_floor.rgb;
-    vec3 f0 = vec3(0.04);
-    vec3 sum = vec3(0.0);
-
-    float nl = max(u_sun_dir.y, 0.0);
-    if (nl > 0.0) {
-        sum += sun_vis(v_world) * u_sun_color.rgb * (albedo / 3.14159265 * nl + ggx_spec(n, v, u_sun_dir.xyz, rough, f0));
-    }
-    sum += albedo * mix(u_horizon.rgb, u_zenith.rgb, 0.4);
-    float nv = max(v.y, 0.0);
-    vec4 q = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
-    float e = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
-    vec3 r = reflect(-v, n);
-    vec3 refl = sky_col(normalize(vec3(r.x, max(r.y, 0.0) + rough * 0.3, r.z))) + u_sun_color.rgb * 0.22 * pow(max(dot(r, u_sun_dir.xyz), 0.0), mix(20.0, 3.0, rough));
-    sum += refl * (f0 * (-1.04 * e + q.z) + (1.04 * e + q.w));
-
-    int lamp_count = int(u_zenith.w + 0.5);
-    for (int i = 0; i < 8; i++) {
-        if (i >= lamp_count) break;
-        vec4 lp = u_lamps[i * 2];
-        vec3 lc = u_lamps[i * 2 + 1].rgb;
-        vec3 to = lp.xyz - v_world;
-        float d2 = max(dot(to, to), 1e-4);
-        vec3 l = to / sqrt(d2);
-        float ratio = d2 / (lp.w * lp.w);
-        float fade = clamp(1.0 - ratio * ratio, 0.0, 1.0);
-        fade *= fade;
-        float front = max(l.y, 0.0);
-        if (front * fade <= 0.0) continue;
-        sum += lc * fade / max(d2, 0.01) * (albedo / 3.14159265 * front + ggx_spec(n, v, l, rough, f0));
-    }
-    if (u_fog.y > 0.0) {
-        sum = mix(sum, u_horizon.rgb, smoothstep(u_fog.x, u_fog.y, distance(v_world, u_eye.xyz)));
-    }
-    float dist_fade = smoothstep(1.6, 12.0, distance(v_world.xz, u_center.xz) / max(u_center.w, 1.0));
-    out_col = vec4(clamp(mix(sum, u_horizon.rgb, dist_fade), vec3(0.0), vec3(40.0)), 1.0);
+    vec3 n = vec3(0.0,1.0,0.0);
+    vec3 v = parallel_view ? -u_forward.xyz : normalize(u_eye.xyz - v_world);
+    vec3 sum = shade_pbr(v, v_world, n, n, u_floor.rgb, 0.0, max(u_floor.w,0.04), 1.0, vec3(0.0), true);
+    float dist_fade = u_surface.w > 0.0 ? 0.0 : smoothstep(1.6, 12.0, distance(v_world.xz, u_center.xz) / max(u_center.w, 1.0));
+    out_col = u_write * vec4(clamp(mix(sum, u_horizon.rgb, dist_fade), vec3(0.0), vec3(40.0)), 1.0);
 }
 "#
 
@@ -419,7 +293,7 @@ precision highp float;
 
 layout(location=0) in vec4 a_spot;   // xyz=place, w=size
 layout(location=1) in vec4 a_light;  // rgb=light, a=cover
-layout(location=2) in vec4 a_flight; // xyz=speed, w=1+seed, negative for a spark
+layout(location=2) in vec4 a_flight; // xyz=velocity or age, w=type + seed
 uniform mat4 u_view_proj;
 uniform vec4 u_ray_x;
 uniform vec4 u_ray_y;
@@ -427,9 +301,113 @@ uniform vec4 u_ray_y;
 out vec2 v_at;
 out vec4 v_light;
 flat out float v_seed;
+flat out float v_age;
+flat out float v_width;
+flat out vec4 v_shell;
+uniform vec4 u_lens;
+uniform vec4 u_zenith,u_ray_z;
+#include_air
+out vec4 v_air;
+
+// Billboards share one sample through the air. Long strips use their
+// endpoints and interpolate, keeping the per-pixel cost to a multiply-add.
+vec4 mist(vec3 at) {
+    vec4 path = vec4(0,0,0,1);
+    if (aerial) {
+        vec4 p = u_view_proj * vec4(at,1.0);
+        float depth = parallel_view ? (2.0*p.z-1.0)*u_lens.w : p.w;
+        vec3 v = parallel_view ? -u_ray_z.xyz : normalize(u_eye.xyz-at);
+        path = air_path(at,depth,v,0.5*p.xy/max(p.w,0.001)+0.5);
+    }
+    if (u_fog.y > 0.0) {
+        float fog = smoothstep(u_fog.x,u_fog.y,distance(at,u_eye.xyz));
+        path = mix(path,vec4(u_horizon.rgb,0),fog);
+        if (fog >= 1.0) return vec4(0);
+    }
+    return path;
+}
+
+#include_tiles
+#include_cubes
+
+// Sample at the centre of a puff. Scatter isotropically, integrating
+// over a soft core so a light inside the cloud does not blow it out.
+vec3 smoke(vec4 clip) {
+    uint lamps = candidates(clip.xy*(0.5/max(clip.w,0.001))+0.5);
+    vec3 sum = vec3(0.0);
+    while (lamps != 0u) {
+        int i = next_lamp(lamps);
+        vec4 lp = u_lamps[i*2];
+        vec4 lc = u_lamps[i*2+1];
+        vec3 to = lp.xyz - a_spot.xyz;
+        float d2 = max(dot(to,to),1e-4);
+        if (d2 >= lp.w*lp.w) continue;
+        vec3 l = to * inversesqrt(d2);
+        float angle = clamp(dot(u_cones[i],vec4(-l,1.0)),0.0,1.0);
+        if (angle <= 0.0) continue;
+        float ratio = d2/(lp.w*lp.w);
+        float fade = angle*(1.0-ratio*ratio);
+        float area = max(abs(lc.w),a_spot.w*a_spot.w);
+        sum += lc.rgb*(fade*fade*from_lamp(i,to,l,l)/(d2+area+0.04));
+    }
+    vec3 ambient = mix(u_horizon.rgb,u_zenith.rgb,0.4) + 0.2*u_sun_color.rgb;
+    return ambient + sum*(1.0/(12.56637+0.12*max(max(sum.x,sum.y),sum.z)));
+}
+
+// Span the exact tangent rectangle, then intersect the ray with the
+// sphere in view space. A billboard's plane would cut the subject in two.
+void shell(vec2 corner) {
+    vec4 p = u_view_proj * vec4(a_spot.xyz,1.0);
+    float r = a_spot.w;
+    bool ortho = u_lens.z < 0.0;
+    float z = ortho ? (2.0*p.z-1.0)*u_lens.w : p.w;
+    vec2 xy = p.xy*u_lens.xy;
+    vec2 uv = corner;
+    if (ortho) uv = (xy + corner*r) / u_lens.xy;
+    else if (z > r*1.001) {
+        float d = (z-r)*(z+r);
+        uv = (xy*z + corner*r*sqrt(xy*xy+d)) / (d*u_lens.xy);
+    }
+    gl_Position = vec4(uv,0.0,1.0);
+    v_at = uv * u_lens.xy;
+    v_shell = vec4(xy,z,r);
+}
 
 void main() {
     vec2 c = vec2(gl_VertexID == 1 || gl_VertexID == 2 || gl_VertexID == 4 ? 1.0 : -1.0, gl_VertexID == 2 || gl_VertexID == 4 || gl_VertexID == 5 ? 1.0 : -1.0);
+    v_shell = vec4(0.0);
+    vec3 point = a_spot.xyz;
+    if (a_flight.w == -3.0) point += a_flight.xyz*(0.5*c.y);
+    if (a_flight.w >= 11.0) point += a_flight.xyz*(0.5*c.y+0.5);
+    v_air = mist(point);
+    v_width = clamp(a_spot.w * 0.5, 0.004, 0.35);
+    if (a_flight.w == -3.0) {
+        // Project the line direction at its midpoint. Only the soft
+        // caps face the camera. Interpolate the true depth of the axis.
+        vec4 mid = u_view_proj * vec4(a_spot.xyz,1.0);
+        vec4 axis = u_view_proj * vec4(a_flight.xyz,0.0);
+        vec2 projected = (axis.xy*mid.w - mid.xy*axis.w)*u_lens.xy;
+        float span = length(projected);
+        vec2 dir = span > 0.0001 ? projected/span : vec2(1,0);
+        vec2 offset = (dir*c.y+vec2(-dir.y,dir.x)*c.x)*a_spot.w;
+        vec4 p = mid + axis*(0.5*c.y);
+        p.xy += offset/u_lens.xy;
+        p.z = p.z*2.0-p.w;
+        gl_Position = p;
+        v_age = 0.5*span / (a_spot.w*max(0.0001,abs(mid.w)));
+        v_at = vec2(c.x,c.y*(v_age+1.0));
+        v_seed = -3.0;
+        v_light = a_light;
+        return;
+    }
+    if (a_flight.w >= 9.0 && a_flight.w < 11.0) {
+        v_light = a_light;
+        v_age = a_flight.x;
+        v_width = 0.0;
+        v_seed = a_flight.w;
+        shell(c);
+        return;
+    }
     vec3 right = normalize(u_ray_x.xyz);
     vec3 up = normalize(u_ray_y.xyz);
     vec2 way = vec2(dot(a_flight.xyz, right), dot(a_flight.xyz, up));
@@ -438,18 +416,54 @@ void main() {
     float stretch = 1.0;
     if (a_flight.w < 0.0) {
         if (fast > 0.01) along = way / fast;
-        stretch = 1.0 + min(fast * 0.35, 3.0);
+        stretch = 1.0 + min(fast * (a_flight.w <= -4.0 ? 0.76 : 0.35), 4.2);
     } else {
         float turn = a_flight.w * 40.0;
         along = vec2(cos(turn), sin(turn));
     }
     vec2 flat_at = along * c.x * stretch + vec2(-along.y, along.x) * c.y;
+    v_age = a_flight.w < 0.0 ? fast : a_flight.x;
+    if (a_flight.w >= 11.0) {
+        // Keep the axis in world space. A tipped plume can pass behind
+        // a tower halfway along its length or almost face the eye.
+        along = fast > 0.0001 ? way/fast : vec2(1.0,0.0);
+        vec3 across = right*along.y-up*along.x;
+        vec3 p = a_spot.xyz + a_flight.xyz*(c.y*0.5+0.5) + across*(c.x*a_spot.w);
+        p += (right*along.x+up*along.y) * (c.y*max(0.0,a_spot.w-fast*0.5));
+        vec4 clip = u_view_proj * vec4(p,1.0);
+        clip.z = clip.z * 2.0 - clip.w;
+        gl_Position = clip;
+        v_at = c;
+        v_light = a_light;
+        v_seed = 11.0;
+        v_age = a_flight.w-11.0;
+        return;
+    }
+    if (a_flight.w >= 7.0) {
+        flat_at = c;
+        v_width = max(a_spot.w * 0.086, 0.003);
+    } else if (a_flight.w >= 5.0) {
+        // One-sided strip of light travelling just above the ground.
+        right = vec3(1.0, 0.0, 0.0);
+        up = vec3(0.0, 0.0, -1.0);
+        flat_at = c * a_flight.y;
+    } else if (a_flight.w >= 4.25) {
+        v_width = a_spot.w * 0.135;
+        flat_at = vec2(c.x * 0.36, (c.y+0.86)*0.53);
+    } else if (a_flight.w >= 3.0) {
+        // Flame size is its full height. Fit the fade to the narrow base.
+        v_width = max(0.004, a_spot.w * 0.22);
+        float grow = 0.73 + 0.27 * sin(v_age*4.7 + a_flight.w*7.0);
+        flat_at = vec2(c.x * 0.39, (c.y+0.92) * 0.5 * grow);
+    }
     vec4 clip = u_view_proj * vec4(a_spot.xyz + (right * flat_at.x + up * flat_at.y) * a_spot.w, 1.0);
     clip.z = clip.z * 2.0 - clip.w;
     gl_Position = clip;
     v_at = c;
     v_light = a_light;
     v_seed = a_flight.w;
+    if (v_seed >= 1.0 && v_seed < 2.25 && v_age >= 0.0)
+        v_light.rgb *= smoke(u_view_proj*vec4(a_spot.xyz,1.0));
 }
 "#
 
@@ -458,7 +472,14 @@ precision highp float;
 in vec2 v_at;
 in vec4 v_light;
 flat in float v_seed;
+flat in float v_age;
+flat in float v_width;
+flat in vec4 v_shell;
+uniform highp sampler2D u_depth;
+uniform vec4 u_write;
 out vec4 out_col;
+#include_lens
+in vec4 v_air;
 
 float dot_noise(vec2 p) {
     vec2 i = floor(p), f = fract(p);
@@ -467,18 +488,215 @@ float dot_noise(vec2 p) {
     return mix(mix(h.x, h.y, f.x), mix(h.z, h.w, f.x), f.y);
 }
 
-void main() {
+// The difference between the two nearest squared distances is zero at
+// a fracture. Curl the pattern around the rim by stereographic projection.
+float crack(vec2 p) {
+    vec2 cell = floor(p);
+    vec2 local = p-cell;
+    vec2 best = vec2(4.0);
+    for(int i=0; i<9; ++i) {
+        vec2 grid = vec2(i%3,i/3)-1.0;
+        vec2 id = grid + cell;
+        vec2 angle = vec2(dot(id,vec2(43.2,31.3)),dot(id,vec2(75.3,16.7)));
+        vec2 d = grid + 0.08 + 0.84*fract(sin(angle)*334.49) - local;
+        float dist = dot(d,d);
+        best = vec2(min(best.x,dist),min(best.y,max(best.x,dist)));
+    }
+    return best.y-best.x;
+}
+vec4 shell_light(float depth) {
+    bool ortho = u_lens.z < 0.0;
+    vec3 dir = ortho ? vec3(0,0,1) : normalize(vec3(v_at,1.0));
+    vec3 q = v_shell.xyz - (ortho ? vec3(v_at,0.0) : vec3(0.0));
+    float r = v_shell.w;
+    float centre = dot(q,dir);
+    vec3 side = (dir*centre - q)/r;
+    float h = 1.0 - dot(side,side);
+    float pixel = max(0.0001,fwidth(h));
+    float span = sqrt(max(h,0.0));
+    float front = (centre - r*span)*dir.z;
+    float gap = (depth - front)/r;
+    if (h < 0.0 || gap < 0.0 || (!ortho && front < u_lens.z)) discard;
+
+    // Ripples of light along the rim. At contact the opaque depth
+    // traces either side of the sphere against the ground.
+    vec3 n = side - dir*span;
+    float phase = v_age*3.2;
+    float tide = sin(6.0*n.x + phase + sin(9.0*n.z - phase));
+    float wave = sin(n.y*11.0 + tide*1.3 - phase*1.5);
+    float edge = 0.96*exp2(-span*12.0);
+    float line = abs(h - 0.047 - 0.029*tide);
+    float crest = .53 * (1.0 - smoothstep(0.0,max(0.021,pixel),line));
+    float wall = min(gap,abs(gap - 2.0*span*dir.z));
+    float base = exp2(-wall*28.0);
+    float flare = (edge + crest + base*0.093) * (1.0 + wave*0.28 + tide*0.28);
+    flare += 0.059*exp2(-h*1.9)*smoothstep(0.92,1.0,wave);
+    float broken = v_seed-9.0;
+    if (broken > 0.0) {
+        float d = crack(n.xy*(6.1/(1.0+span)));
+        float fade = broken*(1.0-0.46*n.x-0.25*n.y+0.3*tide);
+        float width = fade*0.94;
+        float inset = d-width;
+        float seam = smoothstep(-0.062,0.034,inset);
+        float bevel = exp2(-abs(inset-0.027)*23.0);
+        flare = (flare + 0.32*bevel*(0.15+0.79*(1.0-span))*(1.0-broken))*seam;
+    }
+    return v_light*(flare*smoothstep(0.0,pixel,h));
+}
+
+vec4 particle() {
+    // Preserve hard occlusion for ground waves. Else fade both colour
+    // and coverage together over part of the billboard's world radius.
+    float wall = texelFetch(u_depth, ivec2(gl_FragCoord.xy), 0).r;
+    if (v_seed == -3.0) {
+        float px = max(0.2,0.66*fwidth(v_at.x));
+        if (gl_FragCoord.z >= wall) discard;
+        float visible = smoothstep(0.0,v_width,eye_depth(wall)-eye_depth(gl_FragCoord.z));
+        float cap = smoothstep(-0.8,0.8,v_at.y+v_age)-smoothstep(-0.8,0.8,v_at.y-v_age);
+        float w = v_at.x*v_at.x;
+        float core = exp2(-w/(px*px))*(0.2/px);
+        vec3 line = 0.86*v_light.rgb*exp2(-w*5.0)+sqrt(v_light.rgb)*(1.56*core);
+        return vec4(line*(visible*cap),0.0);
+    }
+    if (v_seed == 11.0) {
+        if (gl_FragCoord.z >= wall) discard;
+        float y = v_at.y*0.5+0.5;
+        float t = y - v_age*1.73;
+        float curl = dot_noise(vec2(t*4.2,v_age*2.8))-0.5;
+        float x = v_at.x+(0.12+0.54*y)*curl;
+        vec2 uv = vec2(x*3.5,t*2.9);
+        float flow = dot_noise(uv+curl*0.79);
+        float flame = dot_noise(uv*vec2(2.95,3.5)+flow-vec2(0.0,v_age*2.5));
+        float shear = dot_noise(uv*vec2(6.1,8.4)+flame*1.22);
+        float r = abs(x)+0.33*y+0.46*y*y;
+        float f = r-(flow-0.5)*0.42-(flame-0.5)*0.43-(shear-0.5)*0.34;
+        float plume = 1.0-smoothstep(0.55,0.75,f);
+        float hot = 1.0-smoothstep(0.09,0.59,f+y*0.13);
+        float fade = smoothstep(0.0,v_width,eye_depth(wall)-eye_depth(gl_FragCoord.z));
+        fade *= (1.0-smoothstep(0.79,1.0,abs(v_at.x)))*smoothstep(0.0,0.12,y)*(1.0-smoothstep(0.60,1.0,y));
+        vec3 fire = v_light.rgb*(plume*(0.28+0.87*flame)+0.15*exp2(-r*r*2.5));
+        vec3 core = min(vec3(3.1),4.1*sqrt(v_light.rgb));
+        return vec4(fire+core*hot*hot*(0.5+shear),v_light.a*plume) * fade;
+    }
+    if (v_seed >= 9.0) {
+        return shell_light(eye_depth(wall));
+    }
+    if (v_seed >= 7.0) {
+        // Keep the thin arms stable below a pixel. As they widen in
+        // screen space reduce their peak by the same ratio.
+        float px = max(fwidth(v_at.x), fwidth(v_at.y));
+        if (gl_FragCoord.z >= wall) discard;
+        float visible = smoothstep(0.0, v_width, eye_depth(wall) - eye_depth(gl_FragCoord.z));
+        vec2 p = abs(v_at);
+        float r = length(p);
+        float width = max(0.019, 0.79*px);
+        vec2 arm = exp2(-p*p/(width*width) - p.yx * vec2(6.2,3.5));
+        float d = max(0.092, 0.97*px);
+        float core = exp2(-r*r/(d*d)) * (0.092/d);
+        float light = core + 0.28*exp2(-r*6.0) + dot(arm,vec2(0.37,0.62))*(0.019/width);
+        return v_light * (visible * light * (1.0-smoothstep(0.59,1.0,r)));
+    }
+    if (v_seed >= 5.0) {
+        float r = length(v_at);
+        float pixel = max(fwidth(r), 0.003);
+        if (gl_FragCoord.z > wall) discard;
+        float noise = dot_noise(v_at * 7.0 + v_seed*31.0);
+        float d = 0.903 - r + (noise-0.5)*0.079;
+        float crest = 1.0 - smoothstep(0.0, 0.026 + pixel, abs(d));
+        float wake = smoothstep(-pixel, 0.075, d) * (1.0-smoothstep(0.07,0.32,d));
+        return v_light * (0.29+0.95*noise) * (crest + 0.33*wake);
+    }
+    if (v_seed <= -4.0) {
+        // The tail tapers with speed. Conserve its brightness when
+        // widening a subpixel ember, including at the apex of a bounce.
+        float speed = smoothstep(0.0,1.7,v_age);
+        float t = v_at.x-0.36*speed;
+        float width = mix(0.26,0.13,speed)*(1.0+0.63*min(t,0.0)*speed);
+        float w = max(width, 0.53*fwidth(v_at.y));
+        if (gl_FragCoord.z >= wall) discard;
+        float fade = smoothstep(0.0,v_width,eye_depth(wall)-eye_depth(gl_FragCoord.z));
+        float core = t*mix(3.8, t < 0.0 ? 1.42 : 3.76, speed);
+        float hot = exp2(-core*core - (v_at.y*v_at.y)/(w*w))*(width/w);
+        float halo = exp2(-dot(v_at, v_at)*4.0);
+        return v_light*((mix(2.45,3.8,speed)*hot+0.16*halo)*fade);
+    }
+    if (gl_FragCoord.z >= wall) discard;
+    float gap = eye_depth(wall) - eye_depth(gl_FragCoord.z);
+    float fade = smoothstep(0.0, v_width, gap);
+    if (v_seed >= 4.25) {
+        // Two rising currents fold the edge of the plume into the core.
+        float y = 0.5+0.5*v_at.y;
+        float stream = y - 1.56*v_age;
+        float gust = dot_noise(vec2(9.0, stream*2.5))-0.5;
+        float x = v_at.x + gust*(0.32+0.71*y);
+        vec2 st = vec2(4.7*x, stream*4.2);
+        float push = dot_noise(st*0.53+vec2(13.0,0.47*v_age))-0.5;
+        st += vec2((0.78+2.5*y)*push, 0.88*gust);
+        float whirl = dot_noise(st) - 0.5;
+        float flicker = dot_noise(st*2.27+vec2(1.0,1.56*v_age)) - 0.5;
+        float fine = dot_noise(st*4.2+whirl+vec2(0.0,7.1*v_age))-0.5;
+        float r = x + (0.20+0.57*y)*push;
+        float fuel = 0.54 - abs(r) - 0.96*y*y + (0.74*whirl+0.39*flicker + 0.22*fine)*(0.54+1.16*y);
+        float glow = smoothstep(-0.22,0.06,fuel);
+        float shape = smoothstep(-0.041,0.16,fuel);
+        float core = smoothstep(0.10,0.42,fuel-0.25*y);
+        float hot = smoothstep(0.10,0.25,fuel);
+        float tip = smoothstep(0.0,0.14,y)*(1.0-smoothstep(0.74,1.0,y));
+        tip *= 1.0-smoothstep(0.79,0.988,abs(v_at.x));
+        float cover = tip*shape*v_light.a;
+        vec3 heart = min(vec3(1.32), 2.76*sqrt(v_light.rgb));
+        vec3 fire = v_light.rgb*(0.86*shape+0.31*glow+0.89*hot) + heart*core;
+        return vec4(fire*tip, cover) * fade;
+    }
+    if (v_seed >= 3.0) {
+        float y = v_at.y*0.5 + 0.5;
+        float bend = (dot_noise(vec2(y*3.0-v_age*4.0,v_seed*21.0)) - 0.5) * (0.24 + 0.93*y);
+        float x = abs(v_at.x + bend);
+        float r = x + 0.76*y*y + dot_noise(v_at*2.9-vec2(v_seed*23.0,v_age*5.4))*0.24;
+        float shape = (1.0-smoothstep(0.47,0.86,r)) * smoothstep(0.0,0.17,y) * (1.0-smoothstep(0.64,0.98,y));
+        float core = 1.0-smoothstep(0.05,0.61,r+y*0.31);
+        return vec4(v_light.rgb + core*vec3(1.65,1.03,0.23)*v_light.a*3.0, v_light.a) * (shape * fade);
+    }
     float r = length(v_at);
     if (r >= 1.0) discard;
+    if (v_seed >= 2.25) {
+        // Hot gas cools first at the edge. Advect the finer detail over
+        // the moving folds until the body breaks up into separate wisps.
+        vec2 p = v_at*(2.3-v_age*0.92)+v_seed*39.0;
+        float roll = dot_noise(p + vec2(0.0,-v_age*1.9));
+        float detail = dot_noise(2.7*p+vec2(roll*0.85,roll-v_age*2.4));
+        float heat = 1.15-0.83*r-1.07*v_age + (roll-0.5)*0.86 + (detail-0.5)*0.51;
+        float shell = smoothstep(0.18,0.47,heat)*(1.0-smoothstep(0.55,1.0,r));
+        float hot = smoothstep(0.37,0.95,heat);
+        vec3 light = v_light.rgb*(0.35+0.71*hot)+sqrt(v_light.rgb)*(1.94*hot*hot);
+        return vec4(light,v_light.a)*(fade*shell);
+    }
     float thick;
     if (v_seed < 0.0) {
         thick = (1.0 - r * r) * (1.0 - r * r);
+    } else if (v_age >= 0.0) {
+        // Turbulent pockets separate as smoke cools, leaving glimpses
+        // of the battlefield through the plume.
+        vec2 p = v_at*2.3 + v_seed*37.0;
+        float roll = dot_noise(p+vec2(0.0,1.54*v_age));
+        float detail = dot_noise(p*2.75+vec2(roll,roll-v_age)*1.63);
+        float body = 0.7*roll+0.3*detail;
+        float mass = 0.92-body-0.29*r-0.23*v_age;
+        thick = smoothstep(0.08,0.49,mass)*(1.0-smoothstep(0.47,1.0,r));
+        thick *= 1.23 + 0.63*v_age;
     } else {
         vec2 p = v_at * 1.6 + v_seed * 37.0;
         float lumps = dot_noise(p) * 0.65 + dot_noise(p * 2.3) * 0.35;
         thick = (1.0 - smoothstep(0.35, 1.0, r + (lumps - 0.5) * 0.9)) * (1.0 - smoothstep(0.8, 1.0, r));
     }
-    out_col = v_light * thick;
+    return v_light * (thick * fade);
+}
+
+void main() {
+    vec4 p = particle();
+    if (v_air.a <= 0.0 && all(equal(v_air.rgb,vec3(0)))) discard;
+    p.rgb = p.rgb*v_air.a + p.a*v_air.rgb;
+    out_col = u_write*p;
 }
 "#
 
@@ -499,71 +717,108 @@ pub const SKY_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
 in vec2 v_ndc;
+in vec2 v_uv;
+uniform sampler2D u_haze;
+uniform bool u_scatter;
 uniform vec4 u_zenith;
 uniform vec4 u_horizon;
 uniform vec4 u_ray_x;
 uniform vec4 u_ray_y;
 uniform vec4 u_ray_z;
+uniform int u_view;
+uniform vec4 u_write;
 out vec4 out_col;
+// Sky texels hold only local in-scatter and have zero extinction.
+// Exclude haze on geometry so sunlit silhouettes cannot bleed into sky.
+vec3 shafts() {
+    vec2 size = vec2(textureSize(u_haze,0));
+    vec2 at = v_uv*size-0.5;
+    vec2 f = fract(at);
+    vec4 sum = vec4(0.0);
+    for (int i=0;i<4;i++) {
+        vec2 c = vec2(i%2,i/2);
+        vec2 w = mix(1.0-f,f,c);
+        vec2 p = (floor(at)+c+0.5)/size;
+        vec4 tap = textureLod(u_haze,p,0.0);
+        if (tap.a == 0.0) sum += vec4(tap.rgb,1.0)*w.x*w.y;
+    }
+    return sum.rgb/max(sum.a,0.0001);
+}
 void main() {
+    if (u_view != 0 && u_view != 7 && u_view != 9) {
+        out_col = vec4(vec3(u_view == 1 || u_view == 3 || u_view == 4 ? 1.0 : 0.0),1.0);
+        return;
+    }
     vec3 dir = normalize(u_ray_x.xyz * v_ndc.x + u_ray_y.xyz * v_ndc.y + u_ray_z.xyz);
     vec3 c = mix(u_horizon.rgb, u_zenith.rgb, smoothstep(0.0, 0.7, dir.y));
-    out_col = vec4(c, 1.0);
+    vec3 light = u_scatter ? shafts() : vec3(0.0);
+    out_col = u_write * vec4(u_view == 9 ? 6.0*light : c+light, 1.0);
 }
 "#
 
-pub const BRIGHT_FS: str = r#"#version 300 es
+/// A half-size bright image followed by progressively wider footprints.
+/// The return trip adds a fraction of the coarser image to the finer one.
+pub const BLOOM_FS: str = r#"#version 300 es
 precision highp float;
 precision highp sampler2D;
 in vec2 v_uv;
 uniform sampler2D u_tex;
-uniform vec4 u_params; // x=exposure
+uniform vec4 u_params; // exposure (0 after extraction), threshold, step in source pixels, weight
 out vec4 out_col;
+
+// Reduce the leverage of an isolated hot texel before the first reduction.
+vec4 weighted(vec3 c) {
+    float w = 1.0 / (1.0 + 0.22 * u_params.x * max(c.r,max(c.g,c.b)));
+    return vec4(c*w,w);
+}
 void main() {
-    vec3 c = texture(u_tex, v_uv).rgb * u_params.x;
-    float peak = max(c.r, max(c.g, c.b));
-    float over = max(peak - 1.0, 0.0);
-    out_col = vec4(c * min(over, 8.0) / max(peak, 1e-4), 1.0);
+    vec2 t = u_params.z / vec2(textureSize(u_tex, 0));
+    vec3 a = texture(u_tex, v_uv + t).rgb;
+    vec3 b = texture(u_tex, v_uv - t).rgb;
+    vec3 d = texture(u_tex, v_uv + vec2(t.x,-t.y)).rgb;
+    vec3 e = texture(u_tex, v_uv - vec2(t.x,-t.y)).rgb;
+    vec3 c = (a+b+d+e) * 0.25;
+    if (u_params.x > 0.0) {
+        vec4 taps = weighted(a)+weighted(b)+weighted(d)+weighted(e)+4.0*weighted(texture(u_tex,v_uv).rgb);
+        c = taps.rgb / taps.a;
+        c *= u_params.x;
+        float peak = max(c.r, max(c.g, c.b));
+        float over = max(peak - u_params.y, 0.0);
+        float ramp = smoothstep(0.0, max(0.001, 0.45 * u_params.y), over);
+        c *= ramp * min(over, 8.0) / max(peak, 0.0001);
+    }
+    out_col = vec4(c * u_params.w, 1.0);
 }
 "#
 
-pub const BLUR_FS: str = r#"#version 300 es
-precision highp float;
-precision highp sampler2D;
-in vec2 v_uv;
-uniform sampler2D u_tex;
-uniform vec4 u_dir; // xy=texel step
-out vec4 out_col;
-void main() {
-    vec3 sum = texture(u_tex, v_uv).rgb * 0.227027;
-    sum += texture(u_tex, v_uv + u_dir.xy * 1.3846).rgb * 0.316216;
-    sum += texture(u_tex, v_uv - u_dir.xy * 1.3846).rgb * 0.316216;
-    sum += texture(u_tex, v_uv + u_dir.xy * 3.2307).rgb * 0.070270;
-    sum += texture(u_tex, v_uv - u_dir.xy * 3.2307).rgb * 0.070270;
-    out_col = vec4(sum, 1.0);
+pub const OUTPUT: str = r#"
+vec3 encode(vec3 c) {
+    return mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, lessThanEqual(c, vec3(0.0031308)));
+}
+float dither() {
+    return (fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5) / 255.0;
 }
 "#
 
-pub const COMP_FS: str = r#"#version 300 es
-precision highp float;
-precision highp sampler2D;
-in vec2 v_uv;
-uniform sampler2D u_scene;
-uniform sampler2D u_bloom;
-uniform vec4 u_params; // x=exposure, y=bloom_strength, z=look (1=filmic, 0=neutral)
-out vec4 out_col;
-
-vec3 develop_neutral(vec3 light) {
-    float low = min(light.r, min(light.g, light.b));
-    float offset = (low < 0.08) ? (low - 6.25 * low * low) : 0.04;
-    vec3 c = light - offset;
-    float peak = max(c.r, max(c.g, c.b));
-    if (peak < 0.76) return c;
-    float d = 0.24;
-    float top = 1.0 - d * d / (peak + d - 0.76);
-    c *= top / peak;
-    return mix(c, vec3(top), 1.0 - 1.0 / (0.15 * (peak - top) + 1.0));
+/// The neutral curve has a sharp corner where two channels meet. Evaluate
+/// it directly to preserve very dark greys. Both looks share display grading.
+pub const GRADE: str = r#"
+#include_output
+uniform vec4 u_grade; // contrast, saturation, warmth, threshold
+vec3 display(vec3 c) {
+    c = clamp(c, 0.0, 1.0);
+    c += 3.0 * (u_grade.x - 1.0) * c * (1.0 - c) * (c - 0.25);
+    c = clamp(mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, u_grade.y), 0.0, 1.0);
+    return encode(c);
 }
+"#
+
+/// A square-root shaped RGB cube for the photographic transform. Red and green
+/// interpolate inside a slice. Adjacent slices interpolate along blue.
+pub const GRADE_FS: str = r#"#version 300 es
+precision highp float;
+out vec4 out_col;
+#include_grade
 
 vec3 develop_agx(vec3 light) {
     mat3 into = mat3(
@@ -586,13 +841,291 @@ vec3 develop_agx(vec3 light) {
 }
 
 void main() {
-    vec3 light = texture(u_scene, v_uv).rgb * u_params.x;
-    if (u_params.y > 0.0) {
-        light += texture(u_bloom, v_uv).rgb * u_params.y * 0.22;
+    vec2 p = floor(gl_FragCoord.xy);
+    vec2 tile = floor(p/64.0);
+    vec3 cell = vec3(p - 64.0*tile, tile.x + 8.0*tile.y);
+    vec3 t = cell * cell / (63.0 * 63.0);
+    vec3 light = 1.9*t/max(1.0-t, vec3(0.008));
+    out_col = vec4(display(develop_agx(light)), 1.0);
+}
+"#
+
+/// Reuse the display pass for local refraction. After its screen triangle,
+/// redraw only the affected quads from the original HDR buffers. A second
+/// full-screen target is unnecessary, even with a depth-of-field pass.
+pub const COMP_VS: str = r#"#version 300 es
+precision highp float;
+layout(location=0) in vec4 a_origin;
+layout(location=1) in vec4 a_right;
+layout(location=2) in vec4 a_up;
+uniform highp int u_warp;
+uniform mat4 u_view_proj;
+out vec2 v_uv;
+flat out vec4 v_bend;
+
+void main() {
+    if (u_warp == 0) {
+        vec2 p = vec2(float((gl_VertexID & 1) * 4 - 1), float((gl_VertexID >> 1) * 4 - 1));
+        gl_Position = vec4(p,1,1);
+        v_uv = p*0.5 + 0.5;
+        v_bend = vec4(0.0);
+        return;
     }
-    vec3 c = (u_params.z > 0.5) ? clamp(develop_agx(light), 0.0, 1.0) : clamp(develop_neutral(light), 0.0, 1.0);
-    vec3 s = mix(1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, c * 12.92, vec3(lessThanEqual(c, vec3(0.0031308))));
-    float grain = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
-    out_col = vec4(s + grain / 255.0, 1.0);
+    int i = gl_VertexID;
+    vec2 c = vec2(i == 1 || i == 2 || i == 4 ? 1.0 : -1.0, i == 2 || i == 4 || i == 5 ? 1.0 : -1.0);
+    vec3 world = a_origin.xyz + a_right.xyz*c.x + a_up.xyz*c.y;
+    vec4 clip = u_view_proj * vec4(world,1.0);
+    clip.z = clip.z*2.0 - clip.w;
+    gl_Position = clip;
+    v_uv = c;
+    if (a_up.w > 0.0) {
+        vec4 centre = u_view_proj * vec4(a_origin.xyz,1.0);
+        v_bend = vec4(a_origin.w, centre.xy, max(centre.w,1e-5));
+    } else {
+        v_bend = vec4(a_origin.w, a_right.w, dot(a_origin.xyz,vec3(1.24,2.1,-5.84)), 0.0);
+    }
+}
+"#
+
+pub const COMP_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 v_uv;
+uniform sampler2D u_scene;
+uniform sampler2D u_bloom;
+uniform vec4 u_params; // exposure, bloom strength, cinematic look, debug view
+uniform sampler2D u_look;
+uniform int u_output; // 0 display, 1 linear supersamples, 2 filter in place
+out vec4 out_col;
+
+#include_grade
+#include_circle
+uniform sampler2D u_defocus;
+uniform highp int u_warp;
+flat in vec4 v_bend;
+
+// Reject the whole bilinear footprint across a foreground silhouette.
+// An opaque unit must neither wobble nor be copied into the air behind it.
+vec2 refracted() {
+    float r2 = dot(v_uv,v_uv);
+    if (r2 >= 1.0) discard;
+    ivec2 size = textureSize(u_depth,0);
+    float wall = texelFetch(u_depth,ivec2(gl_FragCoord.xy),0).r;
+    if (gl_FragCoord.z >= wall) discard;
+    vec2 offset;
+    if (v_bend.w > 0.0) {
+        float radius = sqrt(r2);
+        float edge = (radius-0.864)*8.4;
+        if (abs(edge) > 1.0 || v_bend.x < 0.025) discard;
+        // The band lives on the ground, but refracts away from its
+        // projected centre in pixels, independent of camera yaw or tilt.
+        vec2 radial = (2.0*gl_FragCoord.xy - vec2(size))*v_bend.w - v_bend.yz*vec2(size);
+        offset = radial * (radius*(1.0-edge*edge) / max(length(radial),1e-5));
+    } else {
+        // Advect several unequal waves upwards. Integer harmonics match
+        // at the minute boundary, including when the simulation is sought.
+        float t = v_bend.y;
+        vec2 p = v_uv * vec2(5.5,10.0) + v_bend.z;
+        float a = sin(2.0*p.y - t*81.0 + 1.4*sin(p.x + t*31.0));
+        float b = sin(2.7*p.x - 1.2*p.y + t*63.0 + a);
+        float c = sin(p.x + 2.7*p.y - t*107.0 + b);
+        offset = vec2(0.65*a + 0.35*c, b*0.43 + a*0.25) * (1.0-smoothstep(0.04,1.0,r2));
+    }
+    vec2 p = gl_FragCoord.xy + offset * (0.001*v_bend.x*float(size.y));
+    ivec2 q = ivec2(floor(p-0.5));
+    if (any(lessThan(q,ivec2(0))) || any(greaterThanEqual(q+1,size))) discard;
+    float z = min(min(texelFetch(u_depth,q,0).r,texelFetch(u_depth,q+ivec2(1,0),0).r),
+                  min(texelFetch(u_depth,q+ivec2(0,1),0).r,texelFetch(u_depth,q+1,0).r));
+    if (gl_FragCoord.z >= z) discard;
+    return p / vec2(size);
+}
+
+vec3 develop_neutral(vec3 light) {
+    float low = min(light.r, min(light.g, light.b));
+    float offset = (low < 0.08) ? (low - 6.25 * low * low) : 0.04;
+    vec3 c = light - offset;
+    float peak = max(c.r, max(c.g, c.b));
+    if (peak < 0.76) return c;
+    float d = 0.24;
+    float top = 1.0 - d * d / (peak + d - 0.76);
+    c *= top / peak;
+    return mix(c, vec3(top), 1.0 - 1.0 / (0.15 * (peak - top) + 1.0));
+}
+
+vec3 slice(vec2 p, float blue) {
+    vec2 tile = vec2(mod(blue,8.0), floor(blue/8.0));
+    return texture(u_look, (tile*64.0 + p + 0.5)/512.0).rgb;
+}
+vec3 filmic(vec3 light) {
+    vec3 p = sqrt(light/(1.9+light)) * 63.0;
+    float i = min(62.0, floor(p.b));
+    return mix(slice(p.rg, i), slice(p.rg, i+1.0), p.b-i);
+}
+
+// Low has no display-sized intermediate. Estimate unresolved coverage
+// from the centre's deviation from its four neighbours. Blend under a
+// luminance shoulder, so a single HDR spark can't bleach the whole cross.
+vec3 coverage(vec3 centre) {
+    vec2 px = 1.0 / vec2(textureSize(u_scene,0));
+    vec3 a = texture(u_scene, v_uv - vec2(px.x,0)).rgb;
+    vec3 b = texture(u_scene, v_uv + vec2(px.x,0)).rgb;
+    vec3 c = texture(u_scene, v_uv - vec2(0,px.y)).rgb;
+    vec3 d = texture(u_scene, v_uv + vec2(0,px.y)).rgb;
+    vec3 luma = vec3(0.299,0.587,0.114) * u_params.x;
+    vec4 w = 1.0 / (0.18 + vec4(dot(a,luma),dot(b,luma),dot(c,luma),dot(d,luma)));
+    float mid = 1.0 / (0.18 + dot(centre,luma));
+    float lo = min(mid,min(min(w.x,w.y),min(w.z,w.w)));
+    float hi = max(mid,max(max(w.x,w.y),max(w.z,w.w)));
+    float span = hi - lo;
+    float sub = abs(dot(w,vec4(0.25)) - mid) / max(0.0001,span);
+    float mixin = 0.42 * smoothstep(0.11,0.25,span) * smoothstep(0.0,0.18,sub);
+    mid *= 1.0 - mixin;
+    w *= 0.25 * mixin;
+    return (centre*mid + a*w.x + b*w.y + c*w.z + d*w.w) / (mid+dot(w,vec4(1.0)));
+}
+
+void main() {
+    vec2 uv = u_warp == 0 ? v_uv : refracted();
+    vec3 source = texture(u_scene, uv).rgb;
+    if (u_output == 2) source = coverage(source);
+    if (u_circle.z > 0.0) {
+        vec4 blur = texture(u_defocus,uv);
+        float amount = smoothstep(0.36,1.6,abs(disc(uv)));
+        source = mix(source,blur.rgb,max(amount,blur.a));
+    }
+    vec3 light = source * u_params.x;
+    if (u_params.w > 0.0 && u_params.w != 6.0 && u_params.w != 7.0 && u_params.w != 9.0) {
+        out_col = vec4(source, 1.0);
+        return;
+    }
+    if (u_params.w == 7.0) light = vec3(0.0);
+    if (u_params.y > 0.0) light += texture(u_bloom, uv).rgb * u_params.y * 0.40;
+    light *= 1.0 + vec3(0.22, 0.015, -0.26) * u_grade.z;
+    vec3 s = u_params.z > 0.5 ? filmic(light) : display(develop_neutral(light));
+    if (u_output == 1) {
+        // The target encodes sRGB on write and decodes BEFORE filtering.
+        // Convert the display LUT result back to linear light for it.
+        out_col = vec4(mix(pow((s+0.055)/1.055,vec3(2.4)),s/12.92,lessThanEqual(s,vec3(0.04045))),1.0);
+    } else {
+        out_col = vec4(s + dither(), dot(s, vec3(0.299,0.587,0.114)));
+    }
+}
+"#
+
+/// Display-space coverage at a 1:1 resolve. The composite leaves luma
+/// in alpha. The browser draws the HUD independently at display resolution.
+pub const AA_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 out_col;
+
+float luma(vec2 p) { return textureLod(u_tex, p, 0.0).a; }
+#define SAMPLE(i,j) textureLodOffset(u_tex, v_uv, 0.0, ivec2(i,j))
+
+void main() {
+    vec4 m = SAMPLE(0,0);
+    vec4 a = SAMPLE(-1,0), b = SAMPLE(1,0), c = SAMPLE(0,-1), d = SAMPLE(0,1);
+    float lo = min(m.a, min(min(a.a,b.a), min(c.a,d.a)));
+    float hi = max(m.a, max(max(a.a,b.a), max(c.a,d.a)));
+    float span = hi - lo;
+    if (span <= 0.032) {
+        out_col = vec4(m.rgb,1.0);
+        return;
+    }
+
+    // Prefer pairs that continue the centre's colour along an edge.
+    // A one-pixel wire has equal neighbours on both sides, so slope
+    // alone would mistake the direction across the wire for a flat area.
+    vec4 ac = SAMPLE(-1,-1), bc = SAMPLE(1,-1);
+    vec4 ad = SAMPLE(-1, 1), bd = SAMPLE(1, 1);
+    vec4 left = vec4(a.a,c.a,ac.a,ad.a);
+    vec4 right = vec4(b.a,d.a,bd.a,bc.a);
+    vec4 slope = abs(left-right);
+    vec4 bend = abs(left+right - 2.0*m.a);
+    vec4 w = vec4(1.0,1.0,0.44,0.44) / (0.21*span + 0.28*slope + 0.72*bend);
+    vec3 sum = w.x*(a.rgb+b.rgb) + w.y*(c.rgb+d.rgb) + w.z*(ac.rgb+bd.rgb) + w.w*(ad.rgb+bc.rgb);
+    float gain = smoothstep(0.032,0.14,span) * (0.39 + 0.17*smoothstep(0.09,0.43,span));
+    vec3 local = mix(m.rgb,sum*(0.5/dot(w,vec4(1))),gain);
+
+    // Long shallow steps have two consistent sides. Confirm at least
+    // one adjacent pair before following their boundary any farther.
+    vec2 cross_edge = 2.0*slope.xy + abs(vec2(ac.a+ad.a-bc.a-bd.a, ac.a+bc.a-ad.a-bd.a));
+    bool horizontal = cross_edge.y > cross_edge.x;
+    vec4 minus = horizontal ? c : a;
+    vec4 plus = horizontal ? d : b;
+    bool neg = abs(minus.a-m.a) > abs(plus.a-m.a);
+    vec4 other = neg ? minus : plus;
+    vec2 far = horizontal ? (neg ? vec2(ac.a,bc.a) : vec2(ad.a,bd.a)) : (neg ? vec2(ac.a,ad.a) : vec2(bc.a,bd.a));
+    vec2 near = horizontal ? vec2(a.a,b.a) : vec2(c.a,d.a);
+    vec2 err = abs(far-other.a) + abs(near-m.a);
+    float jump = abs(minus.a-plus.a);
+    float trust = smoothstep(max(0.12,0.82*span), max(0.22,0.98*span), jump);
+    trust *= 1.0-smoothstep(0.04,0.19,min(err.x,err.y)/span);
+    if (trust <= 0.0) {
+        out_col = vec4(local,1.0);
+        return;
+    }
+
+    // The first two midpoint samples already lie in the 3x3 window.
+    // Bound the cost to two more pairs, one bilinear fetch per midpoint.
+    vec2 px = 1.0 / vec2(textureSize(u_tex,0));
+    vec2 across = horizontal ? vec2(0.0,px.y) : vec2(px.x,0.0);
+    vec2 along = px-across;
+    vec2 start = v_uv + across*(neg ? -0.5 : 0.5);
+    float level = (other.a+m.a)*0.5;
+    vec2 change = (far+near)*0.5-level;
+    float delta = other.a-m.a;
+    // Ideal step responses are 0, 1/4 and 1/2 of the contrast.
+    // Keep both thresholds away from those values so quantisation
+    // cannot move the same turn as its brightness changes.
+    vec2 cutoff = vec2(0.20*abs(delta));
+    vec2 fullStep = vec2(0.375*abs(delta));
+    // A neighbouring turn is half a pixel away. At 2.5 pixels a
+    // bilinear sample sees either half or all of the next step, so
+    // distinguish endpoints at 2.5 and 1.5 pixels. The final probe
+    // brackets more distant turns between 3 and 5 pixels.
+    vec2 dist = vec2(0.5);
+    for (int i=1; i<=2; i++) {
+        float stepSize = 2.5*float(i);
+        vec2 probe = vec2(luma(start - along*stepSize), luma(start + along*stepSize)) - level;
+        bvec2 openSide = lessThan(abs(change),cutoff);
+        change = mix(change,probe,openSide);
+        vec2 reach = i == 1 ? mix(vec2(1.5),vec2(2.5),lessThan(abs(probe),fullStep)) : vec2(4.0);
+        dist = mix(dist,reach,openSide);
+    }
+    bvec2 unbroken = lessThan(abs(change),cutoff);
+    dist = mix(dist,vec2(8.0),unbroken);
+    float turn = dist.x < dist.y ? change.x : change.y;
+    float cover = turn*delta > 0.0 ? 0.5 - min(dist.x,dist.y)/(dist.x+dist.y) : 0.0;
+    // With no visible turn the slope is unknown. Leave the edge
+    // mostly sharp. Always keep the centre as the majority sample.
+    if (all(unbroken)) cover = 0.10;
+    out_col = vec4(mix(local,mix(m.rgb,other.rgb,min(cover,0.42)),trust),1.0);
+}
+"#
+
+/// Resolve after display mapping so an extreme highlight cannot own the
+/// entire pixel. At 2x, a single bilinear tap integrates an exact 2x2 box.
+/// At 3:2, four overlapping footprints soften the alternating sample phase.
+pub const RESOLVE_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+uniform int u_box;
+out vec4 out_col;
+#include_output
+void main() {
+    if (u_box == 1) {
+        out_col = vec4(encode(texture(u_tex,v_uv).rgb)+dither(),1.0);
+        return;
+    }
+    vec2 d = 0.31 / vec2(textureSize(u_tex,0));
+    vec2 e = vec2(-d.x,d.y);
+    vec3 sum = texture(u_tex,v_uv+d).rgb + texture(u_tex,v_uv-d).rgb
+             + texture(u_tex,v_uv+e).rgb + texture(u_tex,v_uv-e).rgb;
+    out_col = vec4(encode(sum*0.25)+dither(),1.0);
 }
 "#

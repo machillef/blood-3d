@@ -1,0 +1,109 @@
+/// Cube and perspective shadow maps for local lights.
+namespace b3d_web
+
+/// Each active local light uses its packed position, including any
+/// parent transform. Positive addresses are rows for bulbs, negative
+/// addresses are individual cells for narrow beams. Zero is a fill.
+priv fn lamp_maps(mut progs: Progs, p: b3d.Packed, stage: b3d.Stage, posed: b3d.Posed, quality: i32, limit: i32) -> [f32; 24] needs { Gl } {
+    let rows = [0.0f32; 24]
+    let lights: Vec<u64> = []
+    // Reserve room even for dark lights. A flash fading in and out
+    // must not resize the entire atlas in the middle of a fight.
+    let (bulbs,cones) = (0i32,0i32)
+    let slot = 0u64
+    for lamp in stage.scene.lamps {
+        let narrow = lamp.spot is .Some(s) && s.outer <= 45.0
+        if lamp.shadows {
+            if narrow { cones += 1 } else { bulbs += 1 }
+        }
+        if !lamp.active(stage.scene,posed) { continue }
+        if lamp.shadows {
+            lights.push(slot)
+            rows[slot] = if narrow { -cones.to_f32() } else { bulbs.to_f32() }
+        }
+        slot += 1
+    }
+    let capacity = bulbs + (cones+5)/6
+    if capacity == 0 { Gl.release(CUBES) }
+    if lights.len() == 0 { return rows }
+    if progs.lamp == 0 {
+        progs.lamp = Gl.program("lamp_cutout",PART_VS,SHADOW_FS.replace("#version 300 es","#version 300 es\n#define LAMP"))
+    }
+    let side = std.num.min(limit / 8,if quality == 3 { 384i32 } else { 192i32 })
+    target(CUBES,6*side,capacity*side)
+    Gl.clear(DEPTH_BIT)
+    let scale = 1.0-4.0/side.to_f32()
+    let all = stage.set.sent.casters(stage.set.lib,posed,p)
+    for slot in lights {
+        let j = 104 + 8*slot
+        let eye = math.Vec3.new(p.globals[j],p.globals[j+1],p.globals[j+2])
+        let focused = rows[slot] < 0.0
+        let cell = (rows[slot].to_i32()-1)*6
+        let projection: Vec<f32> = []
+        let masks = if focused {
+            rows[slot] -= (bulbs*6).to_f32()
+            cell = -rows[slot].to_i32()-1
+            // A cone up to 90 degrees across fits in one cell. Use the
+            // whole cell even when the opening is only a few degrees.
+            let k = b3d.CONES+4*slot
+            let a = math.Vec3.new(p.globals[k],p.globals[k+1],p.globals[k+2])
+            let up = if a.y.abs() > a.x.abs().max(a.z.abs()) { math.Vec3.Z } else { math.Vec3.Y }
+            let cos = -p.globals[k+3]/a.length()
+            let width = (1.0/(cos*cos)-1.0).max(0.001).sqrt()
+            projection = light_camera(eye,a.normalize_or_zero(),up,0.004,scale/width)
+            let bits = Vec.filled(all.len(),0u32)
+            for n in b3d.visible([c.bounds for c in all],projection) { bits[n] = 1 }
+            bits
+        } else { [b3d.cube_mask(c.bounds,eye,p.globals[j+3],scale) for c in all] }
+        for i in 0..(if focused { 1u64 } else { 6u64 }) {
+            let view = if focused { projection } else { cube_camera(eye,i,0.004,scale) }
+            Gl.viewport((cell%6+i.to_i32())*side,(cell/6)*side,side,side)
+            let solid: Vec<b3d.Cluster> = []
+            let cutout: Vec<b3d.Cluster> = []
+            let bit = 1u32 << i.to_u32()
+            let k = 0u64
+            while k < all.len() {
+                if masks[k] & bit == 0 { k += 1; continue }
+                let c = all[k]
+                k += 1
+                while k < all.len() && all[k].part == c.part && masks[k] & bit != 0 {
+                    c.count += all[k].count
+                    k += 1
+                }
+                let po = c.part * b3d.PART_WORDS
+                if p.parts[po+23].abs() >= 2.5 || p.parts[po+55] > 0.0 { continue }
+                // A lamp may be inside a glowing casing. As on Vulkan,
+                // never mistake a UV1 lightmap for an open casing.
+                if p.parts[po+42] < 2.0 && p.parts[po+16].max(p.parts[po+17]).max(p.parts[po+18]) > 0.05 {
+                    if p.draws[c.part*b3d.DRAW_WORDS+6] != 0 { cutout.push(c) }
+                } else if p.parts[po+21] > 0.0 { cutout.push(c) }
+                else { solid.push(c) }
+            }
+            for masked in [false,true] {
+                let list = if masked { cutout } else { solid }
+                if list.len() == 0 { continue }
+                Gl.use_program(if masked { progs.lamp } else { progs.shadow })
+                Gl.uniform_mat4("u_view_proj",view)
+                Gl.uniform_int("u_joints",6)
+                if masked { Gl.uniform_int("u_glow_map",3); Gl.uniform_int("u_albedo",0) }
+                let last = p.bounds.len()
+                for c in list {
+                    let n = c.part
+                    if last != n {
+                        let po = n*b3d.PART_WORDS
+                        if masked {
+                            surface(p,n)
+                            if p.parts[po+42] < 2.0 { u4("u_luminous",p.parts,po+16) }
+                            else { Gl.uniform_vec4("u_luminous",0.0,0.0,0.0,0.0) }
+                            Gl.bind_texture(3,p.draws[n*b3d.DRAW_WORDS+6])
+                        }
+                        Gl.uniform_vec4v("u_pose",p.parts[po..po+24])
+                        last = n
+                    }
+                    Gl.draw_elements(c.count.to_i32(),c.first.to_i32(),p.draws[n*b3d.DRAW_WORDS+2].to_i32(),1)
+                }
+            }
+        }
+    }
+    rows
+}

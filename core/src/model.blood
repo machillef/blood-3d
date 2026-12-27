@@ -1,8 +1,8 @@
 /// Geometry in memory. GLB files and built-in shapes both end up as a `Model`.
 namespace b3d
 
-/// Words of one vertex: position 3, normal 3, uv 2 as float bits, then colour, joints, weights and tangent as four bytes each.
-pub const STRIDE: u64 = 12
+/// Words of one vertex: position 3, normal 3, uv 2 as float bits, then colour, joints, weights and tangent as four bytes each. Two floats for the occlusion UV follow.
+pub const STRIDE: u64 = 14
 pub const WHITE: u32 = 0xffffffff
 
 pub struct Part { pub verts: Vec<u32>, pub index: Vec<u32>, pub material: u64, pub skinned: bool = false }
@@ -17,6 +17,8 @@ pub fn Part.vertex(mut p: Part, at: math.Vec3, normal: math.Vec3, u: f32, v: f32
     p.verts.push(joints)
     p.verts.push(weights)
     p.verts.push(0)
+    p.verts.push(u.to_bits())
+    p.verts.push(v.to_bits())
 }
 pub fn Part.normal(p: Part, i: u64) -> math.Vec3 { let o = i * STRIDE + 3; math.Vec3.new(std.f32.from_bits(p.verts[o]), std.f32.from_bits(p.verts[o + 1]), std.f32.from_bits(p.verts[o + 2])) }
 
@@ -99,11 +101,42 @@ pub struct Material {
     pub shade_map: Option<u64> = .None
     /// How much it does so, from 0 to 1.
     pub shade: f32 = 1.0
+    /// glTF clearcoat is a second dielectric reflection with its own
+    /// normal and roughness, above both the base material and its glow.
+    pub clearcoat: f32 = 0.0, pub coat_roughness: f32 = 0.0, pub coat_relief: f32 = 1.0
+    pub coat_map: Option<u64> = .None, pub coat_rough_map: Option<u64> = .None, pub coat_normal: Option<u64> = .None
+    /// A glTF LINEAR minification filter samples only the base level.
+    /// In slot order: colour, normal, roughness, emission, occlusion,
+    /// clearcoat weight, clearcoat roughness and clearcoat normal.
+    pub single_level: [bool; 8] = [false; 8]
+    /// A second, unwrapped UV set can carry baked light and occlusion across a tiled surface.
+    pub shade_uv1: bool = false
+    pub glow_uv1: bool = false
+    /// UV1 stores incident diffuse light divided by pi, before pigment.
+    pub irradiance: bool = false
+    /// Trace through the facets of a closed, convex dielectric.
+    pub prism: Option<Prism> = .None
+    /// Refracted distance to the emissive layer in UV0 units. Zero for surface paint.
+    pub glow_depth: f32 = 0.0
+    /// Fraction of diffuse light passing through a thin surface. Without
+    /// an explicit colour the pigment comes from the albedo and vertex tint.
+    pub translucency: f32 = 0.0
+    pub transmission_color: Option<math.Vec3> = .None
+    /// UV0 texture repeats per second, in glTF coordinates. A baked UV1 stays still.
+    pub scroll: math.Vec2 = math.Vec2.ZERO
+    /// Height of a horizontal reflecting surface in mesh coordinates.
+    pub mirror_y: Option<f32> = .None
+    pub water: Option<WaterLight> = .None
     /// Pixels with less opacity than this are holes. Zero for none.
     pub cutoff: f32 = 0.0
     pub blend: bool = false
     pub double_sided: bool = false
 }
+/// A node may set glow_depth even when the model has no normal map.
+fn Material.needs_tangents(m: Material) -> bool {
+    m.normal_map.is_some() || m.coat_normal.is_some() || m.glow_map.is_some() && !m.glow_uv1
+}
+
 pub struct Bone {
     pub name: str
     pub parent: Option<u64> = .None
@@ -200,37 +233,46 @@ priv fn sample_local(m: Model, clip: Option<u64>, time: f32) -> (Vec<math.Vec3>,
     (moves, turns, scales)
 }
 
-priv fn compose_bones(m: Model, moves: [math.Vec3], turns: [math.Quat], scales: [math.Vec3]) -> Vec<math.Transform> {
+/// Where every bone is, `time` seconds into a clip, in the model's own space.
+pub fn Model.pose(m: Model, clip: Option<u64>, time: f32) -> Vec<math.Transform> {
+    m.placed(clip, time, .None, 0.0, 0.0, [])
+}
+
+/// Crossfade with shortest-arc slerp. A weight of 0 selects A, 1 selects B.
+pub fn Model.pose_blend(m: Model, clip_a: Option<u64>, time_a: f32, clip_b: Option<u64>, time_b: f32, weight: f32) -> Vec<math.Transform> {
+    m.placed(clip_a, time_a, clip_b, time_b, weight, [])
+}
+
+fn Bone.offset(b: Bone, offsets: [BoneOffset]) -> Option<math.Transform> {
+    for o in offsets {
+        if b.name == o.bone {
+            return .Some(math.Transform.from_scale_rotation_translation(math.Vec3.ONE, orientation(o.rotation), o.position))
+        }
+    }
+    .None
+}
+
+/// Apply local, instance-specific offsets between clip sampling and parenting.
+/// A sight attached to an animated arm follows the arm and takes its children
+/// with it. The source clips, bind matrices and other instances stay untouched.
+fn Model.placed(m: Model, clip_a: Option<u64>, time_a: f32, clip_b: Option<u64>, time_b: f32, weight: f32, offsets: [BoneOffset]) -> Vec<math.Transform> {
+    let w = if clip_b.is_some() { weight.max(0.0).min(1.0) } else { 0.0 }
+    let (moves, turns, scales) = if w == 1.0 { sample_local(m,clip_b,time_b) } else { sample_local(m,clip_a,time_a) }
+    if w > 0.0 && w < 1.0 {
+        let (mb, tb, sb) = sample_local(m,clip_b,time_b)
+        for i in 0..m.bones.len() {
+            moves[i] = moves[i].lerp(mb[i], w)
+            let qa = turns[i]
+            let qb = if qa.dot(tb[i]) < 0.0 { math.Quat.from_xyzw(-tb[i].x, -tb[i].y, -tb[i].z, -tb[i].w) } else { tb[i] }
+            turns[i] = qa.slerp(qb, w).normalize_or_identity()
+            scales[i] = scales[i].lerp(sb[i], w)
+        }
+    }
     let out: Vec<math.Transform> = []
     for i in 0..m.bones.len() {
         let own = m.bones[i].fixed ?? math.Transform.from_scale_rotation_translation(scales[i], turns[i], moves[i])
+        if m.bones[i].offset(offsets) is .Some(delta) { own = own.mul(delta) }
         out.push(if m.bones[i].parent is .Some(p) { out[p].mul(own) } else { own })
     }
     out
-}
-
-/// Where every bone is, `time` seconds into a clip, in the model's own space.
-pub fn Model.pose(m: Model, clip: Option<u64>, time: f32) -> Vec<math.Transform> {
-    let (moves, turns, scales) = sample_local(m, clip, time)
-    compose_bones(m, moves, turns, scales)
-}
-
-/// Crossfades between two clips per bone (`weight` in 0..1: 0 = clip A, 1 = clip B) using lerp + shortest-arc slerp.
-pub fn Model.pose_blend(m: Model, clip_a: Option<u64>, time_a: f32, clip_b: Option<u64>, time_b: f32, weight: f32) -> Vec<math.Transform> {
-    let w = weight.max(0.0).min(1.0)
-    if w <= 0.0 || clip_b.is_none() { return m.pose(clip_a, time_a) }
-    if w >= 1.0 { return m.pose(clip_b, time_b) }
-    let (ma, ta, sa) = sample_local(m, clip_a, time_a)
-    let (mb, tb, sb) = sample_local(m, clip_b, time_b)
-    let moves: Vec<math.Vec3> = []
-    let turns: Vec<math.Quat> = []
-    let scales: Vec<math.Vec3> = []
-    for i in 0..m.bones.len() {
-        moves.push(ma[i].lerp(mb[i], w))
-        let qa = ta[i]
-        let qb = if qa.dot(tb[i]) < 0.0 { math.Quat.from_xyzw(-tb[i].x, -tb[i].y, -tb[i].z, -tb[i].w) } else { tb[i] }
-        turns.push(qa.slerp(qb, w).normalize_or_identity())
-        scales.push(sa[i].lerp(sb[i], w))
-    }
-    compose_bones(m, moves, turns, scales)
 }

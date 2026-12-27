@@ -19,6 +19,8 @@ pub struct Input {
     pub buttons: u8 = 0
     /// Pointer buttons newly pressed since the last tick.
     pub clicked: u8 = 0
+    /// Key of a displayed HUD button under the pointer, or zero. A preview does not press a key.
+    pub hover_key: u8 = 0
     /// Scroll wheel delta since the last tick (positive = scroll down / zoom out).
     pub wheel: f32 = 0.0
     /// Viewport width / height aspect ratio.
@@ -50,15 +52,37 @@ pub fn Input.ground(i: Input, cam: Camera, y: f32) -> Option<math.Vec3> {
 }
 
 /// A recorded sound of the game, by its name in `sounds/manifest.json` beside the scene.
-pub struct Sample { pub id: str, pub gain: f32 = 1.0, pub pan: f32 = 0.0 }
+pub struct Sample {
+    pub id: str, pub gain: f32 = 1.0, pub pan: f32 = 0.0
+    /// Playback speed, including pitch. One is the recorded sound.
+    pub rate: f32 = 1.0
+}
 
 /// World-space projected bar (e.g. HP or progress meter).
-@derive(Copy) pub struct HudBar { pub world: math.Vec3, pub pct: f32, pub color: u32 = 0x58e28c }
+@derive(Copy) pub struct HudBar {
+    pub world: math.Vec3, pub pct: f32, pub color: u32 = 0x58e28c
+    /// A trailing fraction of the bar that has just been lost, e.g. to a hit.
+    pub lost: f32 = 0.0
+    /// Give selected actors a distinct marker without changing bar layout.
+    pub marked: bool = false
+}
 /// World-space projected floating popup label.
-pub struct HudPop { pub world: math.Vec3, pub text: str, pub color: u32 = 0xffe078, pub alpha: f32 = 1.0 }
+pub struct HudPop {
+    pub world: math.Vec3
+    pub text: str
+    pub color: u32 = 0xffe078
+    pub alpha: f32 = 1.0
+    /// Reserve a rectangle around this label, in viewport widths like
+    /// Hud.bar_space. The optional lower limit follows a CSS minimum font size.
+    pub space: math.Vec2 = math.Vec2.ZERO
+    pub min_px: math.Vec2 = math.Vec2.ZERO
+}
 /// A short value at the top of the page, such as gold or lives.
 /// `icon` counts from 1 along `icons.png`, a row of square pictures beside the scene file. 0 is no picture.
-pub struct HudStat { pub text: str, pub color: u32 = 0xf3f6ff, pub icon: u8 = 0 }
+/// A nonzero key turns the value into a button, e.g. open a report.
+pub struct HudStat { pub text: str, pub caption: str = "", pub color: u32 = 0xf3f6ff, pub icon: u8 = 0, pub key: u8 = 0 }
+/// A line of illustrated instructions or figures in a menu.
+pub struct HudLine { pub label: str, pub value: str, pub note: str = "", pub icon: u8 = 0 }
 /// A button of the HUD. Pressing it is pressing its key, so a script or a window without buttons can do all it does.
 /// The note shows only while the pointer is over the button.
 pub struct HudButton { pub key: u8, pub label: str = "", pub price: str = "", pub note: str = "", pub icon: u8 = 0, pub ready: bool = true }
@@ -69,6 +93,9 @@ pub struct Hud {
     pub hint: str = ""
     pub banner: str = ""
     pub bars: Vec<HudBar> = []
+    /// Minimum screen spacing for crowded bars. Both axes are fractions
+    /// of viewport width, like vw. Zero preserves their exact projections.
+    pub bar_space: math.Vec2 = math.Vec2.ZERO
     pub pops: Vec<HudPop> = []
     pub stats: Vec<HudStat> = []
     /// A wide bar at the top while it has a name, such as the life of a boss.
@@ -77,35 +104,163 @@ pub struct Hud {
     /// The buttons that are always there.
     pub buttons: Vec<HudButton> = []
     /// A menu is there while it has a title or buttons: in the middle of the page, or low enough to see the game above it.
+    /// Optional CSS class and eyebrow supplied to the game's hud.css.
+    pub menu_style: str = ""
+    pub menu_caption: str = ""
     pub menu_title: str = ""
     pub menu_text: str = ""
+    /// Optional rows between the instructions and buttons.
+    pub guide: Vec<HudLine> = []
     pub menu: Vec<HudButton> = []
     pub menu_low: bool = false
 }
 
+/// Start with the lowest bar and lift neighbours just enough to separate
+/// them. Ties retain their input order. This only moves labels on screen.
+pub fn Hud.project_bars(h: Hud, camera: Camera, aspect: f32) -> Vec<(HudBar, math.Vec2)> {
+    let shown: Vec<(HudBar, math.Vec2)> = []
+    for b in h.bars {
+        if project(camera, aspect, b.world) is .Some(p) {
+            if p.x < -0.05 || p.x > 1.05 || p.y < -0.05 || p.y > 1.05 { continue }
+            shown.push((b, math.Vec2.new(p.x, p.y)))
+            if h.bar_space.x <= 0.0 { continue }
+            let at = shown.len() - 1
+            while at > 0 && shown[at-1].1.y < p.y {
+                let old = shown[at-1]
+                shown[at-1] = shown[at]
+                shown[at] = old
+                at -= 1
+            }
+        }
+    }
+    if h.bar_space.x <= 0.0 { return shown }
+    for i in 0..shown.len() {
+        let (bar, p) = shown[i]
+        for j in 0..i {
+            let q = shown[j].1
+            if (q.x-p.x).abs() < h.bar_space.x { p.y = p.y.min(q.y - h.bar_space.y * aspect) }
+        }
+        shown[i] = (bar,p)
+    }
+    shown
+}
+
+/// Place the newest labels first, leaving the health bars where they
+/// were. Lifting past one row may put an older reward over the next.
+pub fn Hud.project_pops(h: Hud, camera: Camera, aspect: f32, width: f32, bars: [(HudBar, math.Vec2)]) -> Vec<(u64, math.Vec2)> {
+    let shown: Vec<(u64, math.Vec2)> = []
+    let taken: Vec<(math.Vec2, math.Vec2)> = []
+    let i = std.num.min(16u64,h.pops.len())
+    if i > 0 && h.bar_space.x > 0.0 {
+        for (_, uv) in bars { taken.push((uv,h.bar_space)) }
+    }
+    while i > 0 {
+        i -= 1
+        let pop = h.pops[i]
+        if project(camera, aspect, pop.world) is .Some(p) {
+            let uv = math.Vec2.new(p.x,p.y)
+            let size = math.Vec2.new(pop.space.x.max(pop.min_px.x/width.max(1.0)), pop.space.y.max(pop.min_px.y/width.max(1.0)))
+            if size.x > 0.0 && size.y > 0.0 {
+                for _ in 0..taken.len() {
+                    let y = uv.y
+                    for (at,box) in taken {
+                        let gap = 0.5*(box.y+size.y)*aspect
+                        if (uv.x-at.x).abs() < 0.5*(box.x+size.x) && uv.y < at.y+gap {
+                            uv.y = uv.y.min(at.y-gap)
+                        }
+                    }
+                    if y == uv.y { break }
+                }
+                taken.push((uv,size))
+            }
+            shown.push((i,uv))
+        }
+    }
+    shown
+}
+
+test "projected rewards clear stacked bars and newer labels at desktop and minimum size" {
+    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let bar = HudBar { world: math.Vec3.ZERO, pct: 1.0 }
+    let h = Hud { bars: [bar, bar], bar_space: math.Vec2.new(0.04,0.01) }
+    for _ in 0..2 {
+        h.pops.push(HudPop { world: math.Vec3.ZERO, text: "+1", space: math.Vec2.new(0.02,0.02), min_px: math.Vec2.new(20.0,20.0) })
+    }
+    h.pops.push(HudPop { world: math.Vec3.ZERO, text: "fixed" })
+    let bars = h.project_bars(cam,2.0)
+    for width in [800.0f32, 1600.0] {
+        let labels = h.project_pops(cam,2.0,width,bars)
+        assert labels[0].1.y == 0.5 && labels[1].0 == 1
+        let side = 0.02f32.max(20.0/width)
+        assert (labels[1].1.y - (0.47-side)).abs() < 0.0001
+        assert (labels[2].1.y - (0.47-3.0*side)).abs() < 0.0001
+    }
+}
+
+test "projected bars only move to clear neighbours and retain their health" {
+    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let h = Hud { bars: [
+        HudBar { world: math.Vec3.ZERO, pct: 0.2 },
+        HudBar { world: math.Vec3.new(1.0,0.0,0.0), pct: 0.3 },
+        HudBar { world: math.Vec3.new(0.0,-0.01,0.0), pct: 0.4 },
+        HudBar { world: math.Vec3.ZERO, pct: 0.5 }
+    ] }
+    assert h.project_bars(cam, 2.0)[0].1.y == 0.5
+    h.bar_space = math.Vec2.new(0.04,0.01)
+    let bars = h.project_bars(cam,2.0)
+    assert bars.len() == 4 && bars[0].0.pct == 0.4
+    assert bars[2].1.y == 0.5 && bars[2].0.pct == 0.3
+    assert bars[1].1.y < 0.486 && bars[3].1.y < 0.466
+}
+
+/// The game owns the format. Hosts move one bounded UTF-8 record at a time.
+pub const SAVE_BYTES: u64 = 16384
+
 pub struct Stage {
+    pub progress: str = ""
+    pub save_pending: bool = false
+    pub save_failed: bool = false
     pub scene: Scene
     pub set: Session
     pub cast: Cast
+    /// Authored transforms and paints for maps with baked reflection sets.
+    /// Runtime placement, including actors spawned later, cannot change them.
+    scenery_nodes: Vec<Node> = []
     pub walls: Vec<Solid> = []
     pub hud: Hud = Hud {}
+    /// Cleared on the next effect step. Ground marks add no geometry to the pose.
+    pub marks: [GroundRing; 2] = [GroundRing {}; 2]
     /// Sparks, smoke, fire and blasts. Browser only for now.
     pub fx: Fx = Fx {}
+    /// Opt out when pauses or fast-forward require a separate effect clock.
+    /// Call step_fx once per simulation step in that case.
+    pub auto_fx: bool = true
     pub cues: Vec<Cue> = []
     pub samples: Vec<Sample> = []
     /// The piece of music that plays now. An empty one is silence.
     pub music: str = ""
+}
+/// Keep the latest checkpoint in memory even when the player has disabled storage.
+pub fn Stage.checkpoint(mut s: Stage, value: str) {
+    if value.len() > SAVE_BYTES { s.save_failed = true; return }
+    s.progress = value.clone()
+    s.save_pending = true
 }
 pub fn Stage.open(path: str) -> Stage needs { std.sys.Fs } fails { Fault } {
     let scene = load(path)?
     let set = Session.new()
     let cast = set.lib.cast(scene, folder(path))
     for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: "node \"${t.node}\": ${t.fault.says}", hint: t.fault.hint.clone() } }
-    Stage { scene, set, cast }
+    let scenery_nodes: Vec<Node> = []
+    for n in scene.nodes {
+        if n.reflection_box.is_some() { scenery_nodes = scene.nodes.clone(); break }
+    }
+    Stage { scene, set, cast, scenery_nodes }
 }
 /// One more of a node, without what is below it. Its model is already in memory, so a game can do this at any tick.
 pub fn Stage.spawn(mut s: Stage, of: u64) -> u64 {
     let n = s.scene.nodes[of].clone()
+    n.reflection_box = .None
     n.id = "${n.id}+${s.scene.nodes.len()}"
     s.scene.nodes.push(n)
     s.cast.models.push(s.cast.models[of])
@@ -121,7 +276,19 @@ pub fn Stage.noise(mut s: Stage, cutoff: f32, dur: f32, gain: f32, pan: f32) {
 }
 /// Plays a sound that `blood-audio export` put in the folder `sounds` beside the scene.
 pub fn Stage.sound(mut s: Stage, id: str, gain: f32, pan: f32) {
-    if s.samples.len() < 16 { s.samples.push(Sample { id: id.clone(), gain, pan }) }
+    s.sample(Sample { id: id.clone(), gain, pan })
+}
+/// Keep the strongest of simultaneous instances of one sound. A single hit
+/// on a group should leave room for other sounds in the same tick.
+pub fn Stage.sample(mut s: Stage, p: Sample) {
+    if !(p.rate > 0.0 && p.gain > 0.0) { return }
+    for j in 0..s.samples.len() {
+        if s.samples[j].id == p.id {
+            if s.samples[j].gain < p.gain { s.samples[j] = p.clone() }
+            return
+        }
+    }
+    if s.samples.len() < 16 { s.samples.push(p.clone()) }
 }
 /// The place of a node in the scene, for a game that needs it to be there.
 pub fn Stage.node(s: Stage, id: str) -> u64 fails { Fault } { node_at(s.scene, id)? }
@@ -148,47 +315,106 @@ pub fn Stage.tick<G: Game>(mut s: Stage, mut g: G, i: Input) {
     s.samples.clear()
     advance(mut s.scene, s.set.lib, s.cast, 1)
     s.clear_broken()
-    s.fx.step(s.scene.floor.height)
+    if s.auto_fx { s.step_fx() }
     g.tick(mut s, i)
 }
 
-/// Reads a script such as "60 wa, 1 e, 30": how many ticks, and the keys held down for them. < > ^ v are the arrows, _ is space.
-priv fn moves(script: str) -> Vec<(u64, Vec<u8>)> fails { Fault } {
-    let out: Vec<(u64, Vec<u8>)> = []
+/// Retire marks and age particles together. Between steps a game can
+/// redraw a paused frame without clearing or emitting anything.
+pub fn Stage.step_fx(mut s: Stage) {
+    s.marks = [GroundRing {}; 2]
+    s.fx.step(s.scene.floor.height)
+}
+
+struct ReplayMove { ticks: u64, keys: Vec<u8>, mouse: math.Vec2, click: u8 }
+
+/// "60 wa, 1 e, 30" holds keys for a number of ticks. < > ^ v are arrows,
+/// _ is space. A final @x:y moves the pointer in viewport coordinates.
+/// Append :left or :right for a one-tick click at the start of the move.
+priv fn moves(script: str) -> Vec<ReplayMove> fails { Fault } {
+    let out: Vec<ReplayMove> = []
+    let mouse = math.Vec2.new(0.5,0.5)
     for part in script.split(",") {
         let words = part.trim().split(" ")
         let ticks = std.num.parse_u64(words[0]) ?? 0
-        if ticks == 0 || ticks > 100000 || words.len() > 2 { fail bad("\"$part\" is not a number of ticks and the keys held, as in \"60 wa, 1 e, 30\"") }
+        let n = words.len()
+        let click: u8 = 0
+        if n > 1 && words[n-1].starts_with("@") && words[n-1].contains(":") {
+            n -= 1
+            let xy = words[n][1..].clone().split(":")
+            let x = std.num.parse_f64(xy[0]) ?? -1.0
+            let y = std.num.parse_f64(xy[1]) ?? -1.0
+            if !(x >= 0.0 && x <= 1.0 && y >= 0.0 && y <= 1.0) || xy.len() > 3 {
+                fail bad("\"$part\": expected @x:y in the unit square")
+            }
+            mouse = math.Vec2.new(x.to_f32(),y.to_f32())
+            if xy.len() == 3 {
+                click = match xy[2] { "left" => 1, "right" => 2, _ => fail bad("expected :left or :right") }
+            }
+        }
+        if ticks == 0 || ticks > 100000 || n > 2 { fail bad("\"$part\" is not a number of ticks and the keys held, as in \"60 wa, 1 e, 30\"") }
         let keys: Vec<u8> = []
-        if words.len() == 2 { for k in 0..words[1].len() {
+        if n == 2 { for k in 0..words[1].len() {
             let c = words[1].byte(k)
             if c >= 'A' && c <= 'Z' { fail bad("\"$part\": key letters must be lower case") }
             keys.push(if c == '<' { LEFT } else if c == '>' { RIGHT } else if c == '^' { UP } else if c == 'v' { DOWN } else if c == '_' { ' ' } else { c })
         } }
-        out.push((ticks, keys))
+        out.push(ReplayMove { ticks, keys, mouse, click })
     }
     out
 }
+/// The pose hash covers actors and geometry. Report the camera separately
+/// so a change of framing is visible even in a replay with no pictures.
+pub fn Stage.snapshot(s: Stage, hash: str, move game: std.json.Value) -> Obj {
+    obj().put("tick", count(s.scene.tick)).put("hash", text(hash))
+        .put("camera", camera_json(s.scene.camera)).put("game", move game)
+}
+
 /// Plays a script and tells how the game stands. Saves a picture of the end when `out` names a file.
 pub fn rehearse<G: Game>(path: str, script: str, out: str) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
     let s = Stage.open(path)?
+    s.replay<G>(script, out, [])?
+}
+/// With no offsets, return the final state. Otherwise visit the requested
+/// offsets in a single run and stop at the last, even part way through a
+/// held key. Only the last pose needs a GPU if a picture was requested.
+pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
+    let actions = moves(script)?
+    let stop: u64 = 0
+    for a in actions { stop += a.ticks }
+    for k in 0..offsets.len() {
+        if offsets[k] > stop || k > 0 && offsets[k] <= offsets[k-1] { fail bad("tick offsets must increase from 0 to at most $stop") }
+    }
+    if offsets.len() > 0 { stop = offsets[offsets.len()-1] }
+    let frames: Vec<std.json.Value> = []
+    let elapsed: u64 = 0
     let g = G.start(mut s)?
     let before: Vec<u8> = []
-    for (ticks, keys) in moves(script)? {
-        for t in 0..ticks {
-            let i = Input {}
-            for k in keys { i.keys[k.to_u64()] = if t == 0 && !before.contains(k) { 3 } else { 1 } }
+    for a in actions {
+        if elapsed == stop { break }
+        for t in 0..std.num.min(a.ticks,stop-elapsed) {
+            if frames.len() < offsets.len() && elapsed == offsets[frames.len()] {
+                let hash = pose(s.scene, s.set.lib, s.cast).hash
+                frames.push(s.snapshot(hash, g.tell()).done())
+            }
+            let click: u8 = if t == 0 { a.click } else { 0 }
+            let i = Input { mouse: a.mouse, clicked: click, buttons: click }
+            for k in a.keys { i.keys[k.to_u64()] = if t == 0 && !before.contains(k) { 3 } else { 1 } }
             s.tick<G>(mut g, i)
+            elapsed += 1
         }
-        before = keys.clone()
+        before = a.keys.clone()
     }
     let posed = pose(s.scene, s.set.lib, s.cast)
     if out != "" {
         let (w, h) = (1280u32, 720u32)
         let shot = image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8) }
-        draw(s.scene, s.set.lib, posed, boxes(posed, s.set.lib), mut s.set.sent, Shot { w, h, passes: 32, camera: s.scene.camera }, mut shot.pixels)?
+        draw(s.scene, s.set.lib, posed, boxes(posed, s.set.lib), mut s.set.sent, Shot { w, h, passes: 32, camera: s.scene.camera, marks: s.marks }, mut shot.pixels)?
         let png = try { image.png_encode(shot)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
         write_file(out, png)?
     }
-    obj().put("tick", count(s.scene.tick)).put("hash", text(posed.hash)).put("game", g.tell()).done()
+    let end = s.snapshot(posed.hash, g.tell()).done()
+    if offsets.len() == 0 { return end }
+    frames.push(move end)
+    list(move frames)
 }

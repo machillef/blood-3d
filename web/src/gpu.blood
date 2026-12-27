@@ -1,12 +1,19 @@
 /// Pure-Blood WebGL2 PBR renderer implementing b3d's geometry/texture upload and live frame drawing.
 namespace b3d_web
 
+priv const STENCIL_TEST: u32 = 0x0b90
+priv const STENCIL_BIT: u32 = 0x0400
+priv const GREATER: u32 = 0x0204
+priv const ALWAYS: u32 = 0x0207
+priv const KEEP: u32 = 0x1e00
+priv const REPLACE: u32 = 0x1e01
+priv const INCR: u32 = 0x1e02
 priv const DEPTH_TEST: u32 = 0x0b71
 priv const CULL_FACE: u32 = 0x0b44
 priv const BLEND: u32 = 0x0be2
 priv const FRONT: u32 = 0x0404
 priv const BACK: u32 = 0x0405
-priv const LESS: u32 = 0x0201
+priv const EQUAL: u32 = 0x0202
 priv const LEQUAL: u32 = 0x0203
 priv const ONE: u32 = 1
 priv const SRC_ALPHA: u32 = 0x0302
@@ -14,40 +21,104 @@ priv const ONE_MINUS_SRC_ALPHA: u32 = 0x0303
 priv const COLOR_BIT: u32 = 0x4000
 priv const DEPTH_BIT: u32 = 0x0100
 priv const TRIANGLES: u32 = 4
-priv const SHADOW_RES: i32 = 2048
+priv const SHADOW: i32 = 1
+priv const SCENE: i32 = 2
+priv const DEPTH: i32 = 6
+priv const RAW_SHADE: i32 = 7
+priv const CONTACT: i32 = 8
+priv const BLOOM: i32 = 9
+priv const DISPLAY: i32 = 13
+priv const PROBE: i32 = 14
+priv const HALF_DEPTH: i32 = 15
+priv const LOOK: i32 = 16
+priv const MIRROR: i32 = 17
+priv const CLOUDS: i32 = 18
+priv const HAZE: i32 = 19
+priv const SUPERSAMPLED: i32 = 20
+priv const FOCUS_BASE: i32 = 21
+priv const FOCUS: i32 = 22
+priv const OVERLAY: i32 = 23
+priv const CASTERS: i32 = 24
+priv const LOCAL: i32 = 25
+priv const FACES: i32 = 26
+priv const CUBES: i32 = 27
+priv const BOTTOM: i32 = 28
+priv const LATTICE: i32 = 29
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
 pub struct Progs {
     pub part: u32 = 0
+    tier: [u32; 8] = [0; 8]
+    polished: [u32; 2] = [0; 2]
+    prism: u32 = 0
+    coated: [u32; 4] = [0; 4]
+    sheet: [u32; 8] = [0; 8]
+    pub reflected: u32 = 0
+    bottom: u32 = 0
+    lattice: u32 = 0
+    planar: [u32; 2] = [0; 2]
+    pub clouds: u32 = 0
+    pub haze: u32 = 0
     pub shadow: u32 = 0
+    silhouette: u32 = 0
+    pub cutout: u32 = 0
+    lamp: u32 = 0
     pub floor: u32 = 0
+    pub floor_depth: u32 = 0
+    pub half_depth: u32 = 0
+    pub contact: u32 = 0
+    pub bilateral: u32 = 0
+    pub probe: u32 = 0
+    local: u32 = 0
+    local_key: u64 = 0
     pub sky: u32 = 0
-    pub bright: u32 = 0
-    pub blur: u32 = 0
+    pub bloom: u32 = 0
+    pub aa: u32 = 0
+    pub resolve: u32 = 0
     pub comp: u32 = 0
+    pub grade: u32 = 0
+    prefilter: u32 = 0
+    focus: u32 = 0
+    contrast: f32 = 0.0, saturation: f32 = 0.0
     pub mote: u32 = 0
-    pub ready: bool = false
+    decal: u32 = 0
+    pub generation: u32 = 0
+}
+
+priv fn lighting() -> str {
+    LIGHT.replace("#include_lens", LENS).replace("#include_atmosphere","$AIR_PATH\n$ATMOSPHERE").replace("#include_probe", "$FACE_UV\n$PROBE_SAMPLE").replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_cubes", LAMP_FILTER).replace("#include_transmission", TRANSMISSION)
 }
 
 pub fn Progs.compile() -> Progs needs { Gl } {
+    let light = lighting()
     Progs {
-        part: Gl.program(PART_VS, PART_FS)
-        shadow: Gl.program(SHADOW_VS, SHADOW_FS)
-        floor: Gl.program(FLOOR_VS, FLOOR_FS)
-        sky: Gl.program(POST_VS, SKY_FS)
-        bright: Gl.program(POST_VS, BRIGHT_FS)
-        blur: Gl.program(POST_VS, BLUR_FS)
-        comp: Gl.program(POST_VS, COMP_FS)
-        mote: Gl.program(MOTE_VS, MOTE_FS)
-        ready: true
+        part: Gl.program("part", PART_VS, PART_FS.replace("#include_light", light))
+        shadow: Gl.program("shadow", PART_VS, DEPTH_FS)
+        cutout: Gl.program("cutout", PART_VS, SHADOW_FS)
+        floor: Gl.program("floor", FLOOR_VS, FLOOR_FS.replace("#include_light", light))
+        floor_depth: Gl.program("floor_depth", FLOOR_VS, DEPTH_FS)
+        half_depth: Gl.program("half_depth", POST_VS, HALF_DEPTH_FS.replace("#include_lens", if Gl.float_bits() == 16 { "#define HALF_ONLY\n$LENS" } else { LENS }))
+        contact: Gl.program("contact", POST_VS, CONTACT_FS.replace("#include_lens", LENS))
+        bilateral: Gl.program("bilateral", POST_VS, BILATERAL_FS.replace("#include_lens", LENS))
+        probe: Gl.program("probe", POST_VS, PROBE_FS.replace("#include_room",""))
+        sky: Gl.program("sky", POST_VS, SKY_FS)
+        bloom: Gl.program("bloom", POST_VS, BLOOM_FS)
+        aa: Gl.program("aa", POST_VS, AA_FS)
+        resolve: Gl.program("resolve", POST_VS, RESOLVE_FS.replace("#include_output", OUTPUT))
+        comp: Gl.program("comp", COMP_VS, COMP_FS.replace("#include_circle", CIRCLE).replace("#include_grade", GRADE).replace("#include_output", OUTPUT))
+        grade: Gl.program("grade", POST_VS, GRADE_FS.replace("#include_grade", GRADE).replace("#include_output", OUTPUT))
+        mote: Gl.program("mote", MOTE_VS.replace("#include_air",AIR_PATH).replace("#include_tiles",LIGHT_LIST).replace("#include_cubes","$FACE_UV\n$LAMP_FILTER"), MOTE_FS.replace("#include_lens",LENS))
+        generation: Gl.generation()
     }
 }
 
 /// Stateless `b3d.Gpu` uploader that forwards geometry and textures from `b3d.pack_live` to WebGL2.
 pub layer WebGlUpload: b3d.Gpu needs { Gl } {
     fn open(shader: str) -> str fails { b3d.Fault } { let _ = shader; "webgl2" }
-    fn geometry(verts: [u32], index: [u32]) fails { b3d.Fault } { Gl.upload_geometry(verts, index) }
+    fn geometry(verts: [u32], index: [u32]) fails { b3d.Fault } {
+        Gl.upload_streams(verts, index)
+    }
     fn forget() fails { b3d.Fault } { Gl.reset_resources() }
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { b3d.Fault } {
         Gl.upload_texture(slot, data, w, h, levels, pixels)
@@ -56,7 +127,7 @@ pub layer WebGlUpload: b3d.Gpu needs { Gl } {
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { b3d.Fault } {
         let _ = (w, h, lamps, floor, parts.len(), joints.len(), draws.len(), tree.len())
     }
-    fn shade(rays: u32, globals: [f32], casts: [u32]) fails { b3d.Fault } { let _ = (rays, globals.len(), casts.len()) }
+    fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { b3d.Fault } { let _ = (rays, globals.len(), camera.len(), sun.len(), casts.len()) }
     fn finish(bloom: u32, mut pixels: [u8]) fails { b3d.Fault } { let _ = (bloom, pixels.len()) }
 }
 
@@ -64,115 +135,540 @@ priv fn u4(name: str, g: [f32], at: u64) needs { Gl } {
     Gl.uniform_vec4(name, g[at].to_f64(), g[at + 1].to_f64(), g[at + 2].to_f64(), g[at + 3].to_f64())
 }
 
-/// Renders one `b3d.Packed` frame through WebGL2: sun shadow map -> HDR PBR scene -> bloom -> Neutral/AgX tone mapping.
-/// `motes` are the rows of `b3d.Fx`.
-pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
-    let w = p.w.to_i32()
-    let h = p.h.to_i32()
+/// Dimensions and effects in use for this frame. Input and the HUD always use the full canvas.
+@derive(Copy)
+priv struct View {
+    w: i32, h: i32, out_w: i32, out_h: i32, footprint: i32
+    room: Option<b3d.ReflectionBox> = .None
+    rows: [f32; 24] = [0.0; 24]
+    map: i32, quality: i32, debug: i32
+    contact: f32, probe: f32, sun_size: f32, penumbra: f32, store: f64, clouds: f32, drift: f64, haze: f32, height: f32
+}
+
+priv fn lens(g: [f32]) needs { Gl } {
+    let half_y = math.Vec3.new(g[96],g[97],g[98]).length()
+    let half_x = math.Vec3.new(g[92],g[93],g[94]).length()
+    let scale = if g[99] < 0.0 { -g[99] / half_y } else { 1.0 }
+    Gl.uniform_vec4("u_lens", (half_x * scale).to_f64(), (half_y * scale).to_f64(), g[99].to_f64(), g[103].to_f64())
+}
+
+priv fn output_gain(v: View) needs { Gl } {
+    Gl.uniform_vec4("u_write", v.store, v.store, v.store, 1.0)
+}
+
+priv fn shower(g: [f32], quality: i32) needs { Gl } {
+    let i = b3d.SHOWER
+    if quality < 2 || g[i+3] <= 0.0 { Gl.uniform_vec4("u_shower",0.0,0.0,0.0,0.0); return }
+    u4("u_shower",g,i)
+    u4("u_grid",g,i+4)
+    Gl.uniform_vec4v("u_volume",g[i+8..i+20])
+    Gl.uniform_vec4v("u_drop",g[i+20..b3d.CONES])
+}
+
+priv fn weather(v: View) needs { Gl } {
+    Gl.uniform_int("u_clouds", 10)
+    Gl.uniform_vec4("u_weather", v.clouds.to_f64(), 0.36+2.0*v.drift, 0.50-v.drift, 34.2)
+}
+
+priv fn atmosphere(g: [f32], v: View) needs { Gl } {
+    u4("u_eye", g, 48)
+    u4("u_sun_dir", g, 52)
+    u4("u_sun_color", g, 56)
+    u4("u_horizon", g, 72)
+    u4("u_fog", g, 88)
+    Gl.uniform_int("u_haze", 11)
+    if v.haze > 0.0 {
+        let h = (g[49] - g[75]) / v.height
+        let origin = h.min(0.0) - std.f32.exp(-h.max(0.0).min(4.0))
+        Gl.uniform_vec4("u_air", (v.haze*v.height).to_f64(), 1.0/v.height.to_f64(), origin.to_f64(), v.haze.to_f64())
+    } else { Gl.uniform_vec4("u_air", 0.0,0.0,0.0,0.0) }
+    Gl.uniform_vec4("u_frame", 1.0 / v.w.to_f64(), 1.0 / v.h.to_f64(), v.map.to_f64(), v.sun_size.to_f64())
+}
+
+priv fn lamps(g: [f32], v: View, tiles: [f32]) needs { Gl } {
+    Gl.uniform_vec4v("u_lamps", g[104..b3d.GRADE])
+    Gl.uniform_vec4v("u_cones",g[b3d.CONES..b3d.GLOBAL_WORDS])
+    Gl.uniform_vec4v("u_tiles", tiles)
+    Gl.uniform_int("u_cubes", 14)
+    Gl.uniform_vec4v("u_rows",v.rows)
+}
+
+priv fn light(g: [f32], v: View, tiles: [f32]) needs { Gl } {
+    weather(v)
+    atmosphere(g,v)
+    Gl.uniform_mat4("u_view_proj", g[0..16])
+    Gl.uniform_mat4("u_sun_vp", g[16..32])
+    u4("u_zenith", g, 68)
+    u4("u_ground", g, 76)
+    lamps(g,v,tiles)
+    Gl.uniform_vec4v("u_marks", g[b3d.GRADE+4..b3d.GRADE+20])
+    Gl.uniform_int("u_sun_map", 5)
+    Gl.uniform_int("u_contact", 7)
+    Gl.uniform_int("u_footprint", if v.contact > 0.0 || v.penumbra > 0.0 { v.footprint } else { 0 })
+    u4("u_forward", g, 100)
+    Gl.uniform_int("u_probe", 8)
+    // A sampler stays active when its run-time weight is zero. Unit
+    // zero may still name scene depth from the preceding haze pass.
+    Gl.uniform_int("u_local", 13)
+    if v.room is .Some(b) {
+        Gl.uniform_vec4("u_box", b.center.x.to_f64(), b.center.y.to_f64(), b.center.z.to_f64(), b.strength.to_f64())
+        Gl.uniform_vec4("u_half", 0.5*b.size.x.to_f64(), 0.5*b.size.y.to_f64(), 0.5*b.size.z.to_f64(), 0.0)
+    } else { Gl.uniform_vec4("u_box", 0.0, 0.0, 0.0, 0.0) }
+    output_gain(v)
+    Gl.uniform_vec4("u_surface", v.contact.to_f64(), v.probe.to_f64(), v.quality.to_f64(), v.debug.to_f64())
+    lens(g)
+}
+
+/// The half-resolution passes read from different targets. Unbind the
+/// scene framebuffer before sampling its depth, even with depth writes off.
+priv fn contacts(progs: Progs, v: View, g: [f32]) needs { Gl } {
+    let w = (v.out_w + 1) / 2
+    let h = (v.out_h + 1) / 2
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULL_FACE)
+    target(HALF_DEPTH, w, h)
+    Gl.use_program(progs.half_depth)
+    Gl.uniform_int("u_footprint", v.footprint)
+    lens(g)
+    Gl.uniform_int("u_depth", 0)
+    Gl.bind_fbo_tex(0, DEPTH)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+    target(RAW_SHADE, w, h)
+    Gl.use_program(progs.contact)
+    Gl.uniform_mat4("u_sun_vp", g[16..32])
+    u4("u_sun_dir", g, 52)
+    u4("u_eye", g, 48)
+    u4("u_ray_x", g, 92)
+    u4("u_ray_y", g, 96)
+    u4("u_ray_z", g, 100)
+    Gl.uniform_int("u_casters", 12)
+    Gl.uniform_int("u_sun_map", 5)
+    Gl.bind_fbo_tex(5, SHADOW)
+    Gl.bind_fbo_tex(12, CASTERS)
+    Gl.uniform_vec4("u_shadow", v.map.to_f64(), v.penumbra.to_f64(), 0.0, 0.0)
+    lens(g)
+    Gl.uniform_int("u_depth", 0)
+    Gl.uniform_int("u_samples", if v.contact <= 0.0 { 0 } else if v.quality >= 3 { 16 } else { 9 })
+    Gl.bind_fbo_tex(0, HALF_DEPTH)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+    target(CONTACT, w, h)
+    Gl.use_program(progs.bilateral)
+    lens(g)
+    Gl.uniform_int("u_tex", 0)
+    Gl.bind_fbo_tex(0, RAW_SHADE)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+    target(SCENE, v.w, v.h)
+    Gl.enable(DEPTH_TEST)
+}
+
+/// Use the depth prepass even on scenes without contact shade. In-scatter
+/// affects reflections on surfaces, translucent meshes and bloom sources.
+priv fn scatter(mut progs: Progs, v: View, g: [f32], tiles: [f32]) needs { Gl } {
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULL_FACE)
+    if progs.haze == 0 {
+        progs.haze = Gl.program("haze", POST_VS, HAZE_FS.replace("#include_lens", LENS).replace("#include_filter", SKY_FILTER).replace("#include_tiles", LIGHT_LIST).replace("#include_cubes", "$FACE_UV\n$LAMP_FILTER"))
+    }
+    let (div,steps): (i32,f64) = match v.quality {
+        0 => (7,4.0), 1 => (6,5.0), 2 => (6,8.0), _ => (4,16.0)
+    }
+    target(HAZE, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
+    Gl.use_program(progs.haze)
+    Gl.bind_fbo_tex(0, DEPTH)
+    Gl.uniform_int("u_depth", 0)
+    Gl.uniform_int("u_sun_map", 5)
+    Gl.uniform_mat4("u_sun_vp", g[16..32])
+    lamps(g,v,tiles)
+    Gl.uniform_vec4("u_volume", v.haze.to_f64(), v.height.to_f64(), steps, 0.0)
+    weather(v)
+    lens(g)
+    u4("u_eye", g, 48)
+    u4("u_sun_dir", g, 52)
+    u4("u_sun_color", g, 56)
+    u4("u_zenith", g, 68)
+    u4("u_horizon", g, 72)
+    u4("u_ray_x", g, 92)
+    u4("u_ray_y", g, 96)
+    u4("u_ray_z", g, 100)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+    target(SCENE, v.w, v.h)
+    Gl.enable(DEPTH_TEST)
+}
+
+/// Gather the out-of-focus light at half display resolution. Retain the
+/// original full-resolution depth and colour for sharp areas at composite.
+priv fn focus(mut progs: Progs, c: b3d.Camera, v: View, g: [f32]) -> [f32; 4] needs { Gl } {
+    if progs.prefilter == 0 {
+        progs.prefilter = Gl.program("lens", POST_VS, FOCUS_BASE_FS.replace("#include_circle", CIRCLE))
+        progs.focus = Gl.program("defocus", POST_VS, FOCUS_FS)
+    }
+    let half_y = math.Vec3.new(g[96],g[97],g[98]).length()
+    let scale = v.out_h.to_f32()*c.aperture / (8.0*half_y)
+    let limit: f32 = match v.quality { 1 => 4.0, 2 => 6.5, _ => 8.5 }
+    let samples: f32 = match v.quality { 1 => 13.0, 2 => 23.0, _ => 35.0 }
+    let radius = (v.out_h.to_f32() * 0.006).min(limit).max(1.0)
+    let circle = [scale*(1.0/c.focus_distance()-1.0/g[103]),scale*(1.0/g[103]-1.0/g[99]),radius,samples]
+    let (w,h) = ((v.out_w+1)/2,(v.out_h+1)/2)
+    target(FOCUS_BASE,w,h)
+    Gl.use_program(progs.prefilter)
+    Gl.uniform_int("u_footprint", v.footprint)
+    u4("u_circle", circle, 0)
+    Gl.uniform_int("u_scene", 0)
+    Gl.bind_fbo_tex(0, SCENE)
+    Gl.uniform_int("u_depth", 1)
+    Gl.bind_fbo_tex(1, DEPTH)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+    target(FOCUS,w,h)
+    Gl.use_program(progs.focus)
+    u4("u_circle", circle, 0)
+    Gl.uniform_int("u_base", 0)
+    Gl.bind_fbo_tex(0, FOCUS_BASE)
+    Gl.draw_arrays(TRIANGLES, 0, 3)
+    circle
+}
+
+priv enum Surface { Solid, Sheet, Coat }
+
+/// Four tiers per surface family. Linking and first use can be on
+/// separate frames. Only first use checks the link status.
+priv fn variant(mut programs: [u32], family: Surface, index: u64) -> u32 needs { Gl } {
+    if programs[index] != 0 { return programs[index] }
+    let quality = index%4
+    let (name, mode) = match family {
+        .Solid => ("lit$quality", if index < 4 { "#define BULB_VIEW\n" } else { "" })
+        .Sheet => ("sheet$quality", if index < 4 { "#define SHEET\n#define PLAIN_SHEET\n" } else { "#define SHEET\n" })
+        .Coat => ("coated", "#define COAT\n")
+    }
+    let tier = if family is .Coat && index == 3 { "" } else { "#define TIER $quality\n" }
+    let source = lighting()
+    programs[index] = Gl.program(name, PART_VS, PART_FS.replace("#include_light", "$tier$mode$source"))
+    programs[index]
+}
+
+/// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
+pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, posed: b3d.Posed, pace: b3d.FrameBudget) needs { Gl } {
+    if stage.fx.projects && progs.decal == 0 {
+        progs.decal = Gl.program("decal",DECAL_VS,DECAL_FS.replace("#include_lens",LENS).replace("#include_atmosphere","$AIR_PATH\n$ATMOSPHERE"))
+    }
+    let (air, sun_size, tick) = (stage.scene.air,stage.scene.sun.size,stage.scene.tick)
+    let requested = Gl.quality()
+    let level = if requested == 4 { pace.level } else { requested }
+    let quality = std.num.max(level, 0)
+    let view = Gl.view()
+    let limit = Gl.max_side()
+    let edge: i32 = match quality { 0 => 1024, 1 => 1536, 2 => 2048, _ => 3072 }
+    let shadow_res = std.num.min(limit, edge)
+    // Let the browser scale the finished canvas. The edge filter needs exact texel centres.
+    // Small windows are already cheap, so use every pixel they have.
+    let budget: f32 = match quality {
+        0 => if level < 0 { 1024.0 * 576.0 } else { 1152.0 * 648.0 }
+        1 => 1440.0 * 810.0
+        _ => if requested == 4 { 1920.0 * 1080.0 } else { p.w.to_f32() * p.h.to_f32() }
+    }
+    let scale = (budget / (p.w.to_f32() * p.h.to_f32())).sqrt().min(1.0).min(limit.to_f32() / std.num.max(p.w, p.h).to_f32())
+    // Bloom, reflection, contact and haze follow output pixels. Extra
+    // samples are for silhouette and material detail at the camera.
+    let out_w = std.num.max((p.w.to_f32() * scale).round().to_i32(), 1)
+    let out_h = std.num.max((p.h.to_f32() * scale).round().to_i32(), 1)
+    Gl.canvas(out_w, out_h, requested == 4)
+    // Supersample only while there is room for a meaningful step up.
+    // Above this budget filter the native image. Never scale the HUD.
+    let zoom = if quality == 3 && view == 0 {
+        let room = (2880.0f32*1620.0 / (out_w.to_f32()*out_h.to_f32())).sqrt()
+            .min(limit.to_f32()/std.num.max(out_w,out_h).to_f32())
+        if room >= 2.0 { 2.0 } else if room >= 1.5 { 1.5 } else { 1.0 }
+    } else { 1.0f32 }
+    let w = (out_w.to_f32()*zoom).round().to_i32()
+    let h = (out_h.to_f32()*zoom).round().to_i32()
+    // Use the same linear range for opaque, transparent, sky and premultiplied
+    // particles. An sRGB attachment preserves shadow detail on fixed-point GPUs.
+    let hdr = Gl.float_bits() > 0
+    let v = View { w, h, out_w, out_h, footprint: (2.0*zoom).to_i32(), clouds: air.clouds, drift: (tick % 72000).to_f64() / 72000.0, map: shadow_res, quality, debug: view, sun_size,
+        store: if !hdr && (view == 0 || view == 6 || view == 7) { 0.25 } else { 1.0 }
+        probe: if quality >= 1 { air.probe } else { 0.0 }
+        haze: if hdr && (view == 0 || view == 7 || view == 9) { air.haze } else { 0.0 }
+        height: air.haze_height
+        penumbra: if quality >= 2 && hdr && sun_size > 0.5 && (view == 0 || view == 4 || view == 7) {
+            2.0 * std.f32.tan(sun_size * 0.0087266463)
+        } else { 0.0 }
+        contact: if quality >= 2 && hdr { air.contact } else { 0.0 } }
+    if v.probe > 0.0 && !Gl.allocated(PROBE) {
+        target(PROBE, 96, 96 * 8)
+        Gl.disable(DEPTH_TEST)
+        Gl.disable(BLEND)
+        Gl.disable(CULL_FACE)
+        Gl.use_program(progs.probe)
+        Gl.draw_arrays(TRIANGLES, 0, 3)
+    }
+    if air.clouds > 0.0 && !Gl.allocated(CLOUDS) {
+        if progs.clouds == 0 { progs.clouds = Gl.program("clouds", POST_VS, CLOUD_FS) }
+        target(CLOUDS, 256, 256)
+        Gl.disable(DEPTH_TEST)
+        Gl.disable(BLEND)
+        Gl.disable(CULL_FACE)
+        Gl.use_program(progs.clouds)
+        Gl.draw_arrays(TRIANGLES, 0, 3)
+    }
+    if quality >= 2 && limit >= 768 && stage.scene.reflection_set() is .Some((root,b,key)) {
+        if !Gl.allocated(LOCAL) || progs.local_key != key {
+            let model = provide { WebGlUpload } { try stage.scenery(root) }
+            if model is .Ok(set) {
+                capture(mut progs, set, b.center)
+                progs.local_key = key
+            }
+        }
+        if Gl.allocated(LOCAL) && progs.local_key == key { v.room = .Some(b) }
+    } else { Gl.release(LOCAL) }
     let g = p.globals
-    let draw_count = p.draws.len() / 9
+    let seen = b3d.visible(p.bounds,g[0..16])
 
     if p.joints.len() > 0 { Gl.upload_joints(p.joints) }
 
     // 1. Directional Sun Shadow Pass
-    Gl.target(1, SHADOW_RES, SHADOW_RES)
-    Gl.viewport(0, 0, SHADOW_RES, SHADOW_RES)
+    target(SHADOW, shadow_res, shadow_res)
     Gl.enable(DEPTH_TEST)
     Gl.depth_func(LEQUAL)
     Gl.depth_mask(true)
     Gl.disable(BLEND)
     Gl.disable(CULL_FACE)
     Gl.clear(DEPTH_BIT)
-    Gl.use_program(progs.shadow)
-    Gl.uniform_mat4("u_sun_vp", g[16..32])
-    Gl.uniform_int("u_albedo", 0)
-    Gl.uniform_int("u_joints", 6)
     Gl.bind_fbo_tex(6, 5)
-    for n in 0..draw_count {
-        let po = n * 44
-        let kind = p.parts[po + 23].abs()
-        // Transparent or bright glowing bulbs do not cast hard shadows.
-        if kind >= 2.5 { continue }
-        let glow_max = p.parts[po + 16].max(p.parts[po + 17]).max(p.parts[po + 18])
-        if glow_max > 0.5 { continue }
-        draw_shape(p, n)
+    shapes(progs, p, b3d.visible(p.bounds,g[16..32]), true)
+    if quality >= 2 && (view == 0 || view == 7 || view == 9 || view == 10) {
+        v.rows = lamp_maps(mut progs,p,stage,posed,quality,limit)
+    } else { Gl.release(CUBES) }
+    Gl.bind_fbo_tex(10, CLOUDS)
+
+    // One plane can serve many surfaces. Further levels of water keep sky lighting.
+    let plane: Option<f32> = .None
+    if quality >= 2 && (view == 0 || view == 6 || view == 7) {
+        for n in seen {
+            let y = p.parts[n*b3d.PART_WORDS+43]
+            if p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 && y < g[49] { plane = .Some(y); break }
+        }
     }
+    let fast = view == 0 && (quality == 0 || (v.probe == 1.0 && (if quality == 3 { sun_size > 0.5 } else { sun_size > 0.0 })))
+    let bottom = false
+    let planar = 0u32
+    if plane is .Some(y) {
+        // Share a program across the plane. Any translucent or
+        // matte receiver needs the general, per-material probe test.
+        let glazed = fast && quality == 2
+        for n in seen {
+            let at = n*b3d.PART_WORDS
+            if p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 && p.parts[at+43] == y &&
+                (p.parts[at+51] > 0.0 || !polished(p,at)) { glazed = false; break }
+        }
+        let k = if glazed { 1u64 } else { 0 }
+        if progs.planar[k] == 0 {
+            let mode = if glazed { "#define TIER 2\n#define POLISHED\n" } else { "" }
+            let source = lighting()
+            progs.planar[k] = Gl.program("planar", PART_VS, PART_FS.replace("#include_light", "$mode#define PLANAR\n$source"))
+        }
+        planar = progs.planar[k]
+        mirror(mut progs, p, v, y)
+        for n in seen {
+            let at = n*b3d.PART_WORDS
+            if p.parts[at+55] > 0.0 && p.parts[at+43] == y {
+                bottom = true
+                seabed(mut progs,p,v,y,p.parts[at+55]-1.0,tick)
+                break
+            }
+        }
+    } else { Gl.release(MIRROR) }
+    if !bottom { Gl.release(BOTTOM); Gl.release(LATTICE) }
 
     // 2. HDR Scene Pass
-    Gl.target(2, w, h)
-    Gl.viewport(0, 0, w, h)
+    target(SCENE, w, h)
     Gl.clear_color(0.0, 0.0, 0.0, 1.0)
-    Gl.clear(COLOR_BIT | DEPTH_BIT)
+    Gl.clear(COLOR_BIT | DEPTH_BIT | STENCIL_BIT)
 
-    // 2a. Depth alone, so that the costly shader runs once for each pixel
-    Gl.enable(DEPTH_TEST)
-    Gl.depth_mask(true)
-    Gl.disable(BLEND)
+    // Preserve early depth testing for solid models. The lit draws then only read depth.
     Gl.color_mask(false, false, false, false)
-    Gl.use_program(progs.shadow)
-    Gl.uniform_mat4("u_sun_vp", g[0..16])
-    for n in 0..draw_count { if p.parts[n * 44 + 23].abs() < 2.5 { skip_backs(p, n); draw_shape(p, n) } }
-    Gl.color_mask(true, true, true, true)
-
-    // 2b. Opaque & Cutout PBR Parts
-    Gl.enable(DEPTH_TEST)
-    Gl.depth_mask(true)
-    Gl.disable(BLEND)
-    Gl.bind_fbo_tex(5, 1)
-    Gl.bind_fbo_tex(6, 5)
-    Gl.use_program(progs.part)
-    Gl.uniform_mat4("u_view_proj", g[0..16])
-    Gl.uniform_mat4("u_sun_vp", g[16..32])
-    u4("u_eye", g, 48)
-    u4("u_sun_dir", g, 52)
-    u4("u_sun_color", g, 56)
-    u4("u_zenith", g, 68)
-    u4("u_horizon", g, 72)
-    u4("u_ground", g, 76)
-    u4("u_fog", g, 88)
-    Gl.uniform_vec4v("u_lamps", g[104..168])
-    Gl.uniform_int("u_albedo", 0)
-    Gl.uniform_int("u_normal", 1)
-    Gl.uniform_int("u_rough", 2)
-    Gl.uniform_int("u_glow_map", 3)
-    Gl.uniform_int("u_ao_map", 4)
-    Gl.uniform_int("u_sun_map", 5)
-    Gl.uniform_int("u_joints", 6)
-
-    let trans: Vec<u64> = []
-    for n in 0..draw_count {
-        let po = n * 44
-        if p.parts[po + 23].abs() >= 2.5 { trans.push(n); continue }
-        draw_part(p, n)
-    }
-
-    // 2b. Procedural Ground Floor, after the parts that hide most of it
-    Gl.disable(CULL_FACE)
+    let actors = [n for n in seen if view == 0 && p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.MARKED]
+    if actors.len() == 0 { shapes(progs, p, seen, false) }
+    else { shapes(progs, p, [n for n in seen if p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == 0], false) }
     if g[83] >= 0.0 {
-        Gl.use_program(progs.floor)
+        Gl.disable(CULL_FACE)
+        Gl.use_program(progs.floor_depth)
         Gl.uniform_mat4("u_view_proj", g[0..16])
-        Gl.uniform_mat4("u_sun_vp", g[16..32])
-        u4("u_eye", g, 48)
-        u4("u_sun_dir", g, 52)
-        u4("u_sun_color", g, 56)
-        u4("u_zenith", g, 68)
-        u4("u_horizon", g, 72)
-        u4("u_ground", g, 76)
-        u4("u_floor", g, 80)
         u4("u_center", g, 84)
-        u4("u_fog", g, 88)
-        Gl.uniform_vec4v("u_lamps", g[104..168])
-        Gl.uniform_int("u_sun_map", 5)
-        // Ground of the game's own at the same height stays in front.
-        Gl.depth_func(LESS)
+        u4("u_horizon", g, 72)
         Gl.draw_arrays(TRIANGLES, 0, 6)
-        Gl.depth_func(LEQUAL)
     }
+    // Mark visible actors last. Enabling stencil writes over the whole
+    // battlefield would also slow down terrain and foliage depth tests.
+    if actors.len() > 0 {
+        Gl.enable(STENCIL_TEST)
+        Gl.stencil_func(ALWAYS,1,255)
+        Gl.stencil_op(KEEP,KEEP,REPLACE)
+        shapes(progs,p,actors,false)
+        Gl.disable(STENCIL_TEST)
+    }
+    Gl.depth_mask(false)
+    Gl.depth_func(EQUAL)
+    Gl.color_mask(true, true, true, true)
+    if v.contact > 0.0 || v.penumbra > 0.0 { contacts(progs, v, g) } else { Gl.release(HALF_DEPTH); Gl.release(RAW_SHADE); Gl.release(CONTACT) }
+
+    Gl.bind_fbo_tex(5, SHADOW)
+    Gl.bind_fbo_tex(6, 5)
+    Gl.bind_fbo_tex(7, CONTACT)
+    Gl.bind_fbo_tex(8, PROBE)
+    Gl.bind_fbo_tex(13, LOCAL)
+    Gl.bind_fbo_tex(14,if Gl.allocated(CUBES) { CUBES } else { SHADOW })
+    let tiles = p.light_tiles(48,28)
+    if v.haze > 0.0 { scatter(mut progs, v, g, tiles) } else { Gl.release(HAZE) }
+    Gl.bind_fbo_tex(11, HAZE)
+    // The plane is coplanar with some games' own ground. Draw it first at equal depth.
+    if g[83] >= 0.0 {
+        Gl.disable(CULL_FACE)
+        Gl.use_program(progs.floor)
+        light(g, v, tiles)
+        u4("u_floor", g, 80)
+        Gl.uniform_vec4("u_maps",0.0,0.0,0.0,if g[83] < 0.34 { 1.0 } else { 0.0 })
+        u4("u_center", g, 84)
+        Gl.draw_arrays(TRIANGLES, 0, 6)
+    }
+
+    // On a perspective view with only bulbs the compiler can remove
+    // cone projection and the per-ray origin of parallel fog. Check
+    // the active list each frame, including unshadowed spotlights.
+    // Medium can be using the general program (no environment probe
+    // or a pin-sharp sun). Low always has dedicated surface variants.
+    let warm = requested == 4 && view == 0 && (fast || quality == 1) && pace.overrun()
+    let bulbs = false
+    if fast || warm {
+        let spot = for i in 0..p.lamps.to_u64() { if g[b3d.CONES+4*i+3] <= 0.0 { break true } } else { false }
+        bulbs = g[99] > 0.0 && !spot
+    }
+    let solid_key = quality.to_u64() + if bulbs { 0 } else { 4 }
+    let solid = if fast { variant(mut progs.tier,.Solid,solid_key) } else { progs.part }
+    if plane.is_some() {
+        materials(planar, g, v, tiles)
+        shower(g,quality)
+        Gl.uniform_int("u_mirror", 9)
+        Gl.uniform_int("u_bottom",12)
+    }
+    // Foliage often only needs base colour. Compile the mapped version
+    // instead if any visible sheet needs more, e.g. normal-mapped cloth.
+    let sheet = progs.part
+    let thin = false
+    let plain = true
+    if fast || warm {
+        for n in seen {
+            let po = n*b3d.PART_WORDS
+            if p.parts[po+51] <= 0.0 || p.parts[po+56] > 0.0 { continue }
+            thin = true
+            let o = n*b3d.DRAW_WORDS
+            let maps = p.draws[o+4] | p.draws[o+5] | p.draws[o+6] | p.draws[o+7]
+            // The plain variant reads the roughness directly, without the 0.04 floor.
+            if p.parts[po+19] < 0.04 || p.parts[po+20] != 0.0 || maps != 0 {
+                plain = false
+                break
+            }
+        }
+    }
+    let sheet_key = quality.to_u64() + if plain { 0 } else { 4 }
+    if fast && thin {
+        sheet = variant(mut progs.sheet,.Sheet,sheet_key)
+        materials(sheet, g, v, tiles)
+    }
+    // On High, keep the box projection out of the program that covers
+    // most of the ground. Ultra uses the local probe for all materials.
+    let finish = solid
+    if quality == 2 && fast && v.room.is_some() {
+        let k = if bulbs { 1u64 } else { 0 }
+        if progs.polished[k] == 0 {
+            let mode = if bulbs { "#define BULB_VIEW\n" } else { "" }
+            let source = lighting()
+            progs.polished[k] = Gl.program("polished", PART_VS, PART_FS.replace("#include_light", "#define TIER 2\n$mode#define POLISHED\n$source"))
+        }
+        finish = progs.polished[k]
+        materials(finish, g, v, tiles)
+    }
+    if p.parts.len() > p.bounds.len()*b3d.PART_WORDS {
+        if progs.prism == 0 {
+            let source = lighting()
+            progs.prism = Gl.program("prism", PART_VS, PART_FS.replace("#include_light", "#define PRISM\n$source\n$PRISM_PATH"))
+        }
+        materials(progs.prism, g, v, tiles)
+    }
+    // Share the general coating program with Ultra and diagnostics.
+    // For the other tiers a specialised draw drops unused probe, shadow
+    // and transmission paths. A coated sheet still needs transmission.
+    let coated: u32 = 0
+    let coat_level = quality.to_u64()
+    let coating = false
+    for n in seen {
+        if p.parts[n*b3d.PART_WORDS+56] <= 0.0 { continue }
+        coating = true
+        if p.parts[n*b3d.PART_WORDS+51] > 0.0 { coat_level = 3; break }
+    }
+    if coating {
+        coated = variant(mut progs.coated,.Coat,if fast { coat_level } else { 3 })
+        materials(coated,g,v,tiles)
+        shower(g,quality)
+        Gl.uniform_int("u_coat_map",9)
+        Gl.uniform_int("u_coat_rough",12)
+        Gl.uniform_int("u_coat_normal",15)
+    }
+    // Submit at most one missing link per frame. Coated sheets keep
+    // the general program (slot 3) even when the pixel budget drops.
+    if warm {
+        if progs.tier[solid_key-1] == 0 {
+            let _ = variant(mut progs.tier,.Solid,solid_key-1)
+        } else if thin && progs.sheet[sheet_key-1] == 0 {
+            let _ = variant(mut progs.sheet,.Sheet,sheet_key-1)
+        } else if coating && coat_level != 3 && progs.coated[coat_level-1] == 0 {
+            let _ = variant(mut progs.coated,.Coat,coat_level-1)
+        }
+    }
+    materials(solid, g, v, tiles)
+    let active = solid
+    let masked = false
+    Gl.blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
+    let trans: Vec<u64> = []
+    let first: u64 = 0
+    while first < seen.len() {
+        let n = seen[first]
+        let po = n*b3d.PART_WORDS
+        if p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.BLENDED { trans.push(n); first += 1; continue }
+        let water = p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 && plane == .Some(p.parts[po+43])
+        // Depth is already final. At exact depth ties a hole in a mask
+        // must still reveal its coplanar neighbour. Use binary coverage
+        // instead of discard to preserve early depth rejection.
+        let holes = p.parts[po + 21] > 0.0
+        if masked != holes {
+            masked = holes
+            if holes { Gl.enable(BLEND) } else { Gl.disable(BLEND) }
+        }
+        let next = if p.parts[po+22] < 0.0 { progs.prism } else if water { planar }
+            else { surface_program(p,po,solid,sheet,finish,coated) }
+        if next != active { Gl.use_program(next); active = next }
+        if water {
+            // A coating and a water interface never share one surface.
+            // Reuse the same two units within WebGL2's minimum of 16.
+            Gl.bind_fbo_tex(9,MIRROR)
+            Gl.bind_fbo_tex(12,BOTTOM)
+            u4("u_water",p.parts,po+52)
+        }
+        if !fast || next != solid { u4("u_thin", p.parts, po+48) }
+        let end = first+1
+        while end < seen.len() && end-first < INSTANCES && same_surface(p,n,seen[end]) { end += 1 }
+        draw_part(p, seen[first..end])
+        first = end
+    }
+
+    if masked { Gl.disable(BLEND) }
 
     // 2c. Sky Dome, only where nothing else is
-    Gl.depth_mask(false)
+    Gl.depth_func(LEQUAL)
     Gl.disable(CULL_FACE)
     Gl.use_program(progs.sky)
+    Gl.uniform_int("u_haze",11)
+    Gl.uniform_int("u_scatter", if v.haze > 0.0 && p.lamps > 0 { 1 } else { 0 })
+    output_gain(v)
+    Gl.uniform_int("u_view", view)
     u4("u_zenith", g, 68)
     u4("u_horizon", g, 72)
     u4("u_ray_x", g, 92)
@@ -180,8 +676,41 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
     u4("u_ray_z", g, 100)
     Gl.draw_arrays(TRIANGLES, 0, 3)
 
+    // Project onto opaque receivers before silhouettes and glass.
+    if stage.fx.projects && (view == 0 || view == 7) { draw_decals(progs.decal,stage.decal_batches(),g,v) }
+
+    // Stencil is one where an actor won the camera depth test. Spend
+    // each remaining sample at most once, even if several actors overlap.
+    if actors.len() > 0 {
+        if progs.silhouette == 0 {
+            let fs = SHADOW_FS.replace("#version 300 es", "#version 300 es\n#define SILHOUETTE")
+            progs.silhouette = Gl.program("silhouette", PART_VS, fs)
+        }
+        Gl.use_program(progs.silhouette)
+        Gl.uniform_mat4("u_view_proj",g[0..16])
+        Gl.uniform_vec4("u_eye",g[48].to_f64(),g[49].to_f64(),g[50].to_f64(),g[99].to_f64())
+        u4("u_ray_z",g,100)
+        Gl.uniform_int("u_joints",6)
+        Gl.uniform_int("u_albedo",0)
+        output_gain(v)
+        Gl.enable(BLEND)
+        Gl.enable(STENCIL_TEST)
+        Gl.stencil_func(EQUAL,0,255)
+        Gl.stencil_op(KEEP,KEEP,INCR)
+        Gl.depth_func(GREATER)
+        for n in actors {
+            skip_backs(p,n,false)
+            surface(p,n)
+            u4("u_tint",p.parts,n*b3d.PART_WORDS+60)
+            draw_shape(p,[n])
+        }
+        Gl.depth_func(LEQUAL)
+        Gl.disable(STENCIL_TEST)
+        Gl.disable(BLEND)
+    }
+
     // 2d. Alpha-Blended Parts (back-to-front by distance from eye)
-    if trans.len() > 0 {
+    if trans.len() > 0 && (view == 0 || view == 7) {
         let eye = math.Vec3.new(g[48], g[49], g[50])
         for i in 1..trans.len() {
             let k = i
@@ -193,18 +722,34 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
                 k -= 1
             }
         }
-        Gl.use_program(progs.part)
         Gl.enable(BLEND)
-        Gl.blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
         Gl.depth_mask(false)
-        for n in trans { draw_part(p, n) }
+        active = progs.sky
+        for n in trans {
+            let po = n*b3d.PART_WORDS
+            let next = surface_program(p,po,solid,sheet,finish,coated)
+            if next != active { Gl.use_program(next); active = next }
+            if !fast || next != solid { u4("u_thin", p.parts, po+48) }
+            draw_part(p, [n])
+        }
         Gl.disable(BLEND)
     }
     Gl.disable(CULL_FACE)
 
     // 2e. Sparks, smoke and fire, already in order. Their light is multiplied by their cover beforehand.
-    if motes.len() > 0 {
+    if stage.fx.count() > 0 && (view == 0 || view == 7) {
+        let motes = stage.fx.rows(stage.scene)
+        target(OVERLAY, w, h)
+        Gl.disable(DEPTH_TEST)
         Gl.use_program(progs.mote)
+        lens(g)
+        atmosphere(g,v)
+        lamps(g,v,tiles)
+        u4("u_zenith",g,68)
+        u4("u_ray_z",g,100)
+        Gl.bind_fbo_tex(6, DEPTH)
+        Gl.uniform_int("u_depth", 6)
+        output_gain(v)
         Gl.uniform_mat4("u_view_proj", g[0..16])
         u4("u_ray_x", g, 92)
         u4("u_ray_y", g, 96)
@@ -216,87 +761,408 @@ pub fn render_packed(progs: Progs, p: b3d.Packed, motes: [f32]) needs { Gl } {
     }
     Gl.depth_mask(true)
 
-    // 3. Bloom Pass (Bright Extract + Dual Separable Blur)
-    let exposure = g[79].to_f64()
-    let bloom_strength = if p.bloom { g[67].to_f64() } else { 0.0 }
-    if bloom_strength > 0.0 {
-        let bw = std.num.max(w / 2, 1)
-        let bh = std.num.max(h / 2, 1)
-        Gl.disable(DEPTH_TEST)
-        Gl.depth_mask(false)
-        Gl.target(3, bw, bh)
-        Gl.viewport(0, 0, bw, bh)
-        Gl.use_program(progs.bright)
-        Gl.bind_fbo_tex(0, 2)
-        Gl.uniform_int("u_tex", 0)
-        Gl.uniform_vec4("u_params", exposure, 0.0, 0.0, 0.0)
-        Gl.draw_arrays(TRIANGLES, 0, 3)
-
-        let dx = 1.0 / bw.to_f64()
-        let dy = 1.0 / bh.to_f64()
-        Gl.use_program(progs.blur)
-        Gl.uniform_int("u_tex", 0)
-        for _ in 0u64..2 {
-            Gl.target(4, bw, bh)
-            Gl.bind_fbo_tex(0, 3)
-            Gl.uniform_vec4("u_dir", dx, 0.0, 0.0, 0.0)
-            Gl.draw_arrays(TRIANGLES, 0, 3)
-
-            Gl.target(3, bw, bh)
-            Gl.bind_fbo_tex(0, 4)
-            Gl.uniform_vec4("u_dir", 0.0, dy, 0.0, 0.0)
-            Gl.draw_arrays(TRIANGLES, 0, 3)
-        }
-    }
-
-    // 4. Final Composite + Tone Mapping to Canvas
-    Gl.target(0, w, h)
-    Gl.viewport(0, 0, w, h)
     Gl.disable(DEPTH_TEST)
     Gl.depth_mask(false)
+    let bright_store = if hdr { 1.0f64 } else { 1.0f64 / 24.0 }
+    let bloom = if view == 0 || view == 7 { g[67].to_f64() } else { 0.0 }
+    let levels: i32 = if bloom <= 0.0 { 0 } else if quality == 0 { 2 } else if quality == 1 { 3 } else { 4 }
+    for i in levels..4 { Gl.release(BLOOM + i) }
+    let spread = 1.0f64
+    if levels > 0 {
+        Gl.use_program(progs.bloom)
+        Gl.uniform_int("u_tex", 0)
+        for i in 0i32..levels {
+            let size = 2i32 << i
+            target(BLOOM + i, std.num.max(out_w / size, 1), std.num.max(out_h / size, 1))
+            Gl.bind_fbo_tex(0, if i == 0 { SCENE } else { BLOOM + i - 1 })
+            Gl.uniform_vec4("u_params", if i == 0 { g[79].to_f64() / v.store } else { 0.0 }, g[b3d.GRADE+3].to_f64(), if i == 0 { zoom.to_f64() } else { 1.0 },
+                if i == 0 { bright_store } else { 1.0 })
+            Gl.draw_arrays(TRIANGLES, 0, 3)
+        }
+        // Read only the smaller neighbour. Blending keeps the fine detail in the destination.
+        Gl.enable(BLEND)
+        Gl.blend_func(ONE, ONE)
+        Gl.uniform_vec4("u_params", 0.0, 0.0, 0.75, 0.72)
+        for n in 1i32..levels {
+            spread = 1.0 + spread * 0.72
+            let i = levels - n
+            let size = 1i32 << i
+            target(BLOOM + i - 1, std.num.max(out_w / size, 1), std.num.max(out_h / size, 1))
+            Gl.bind_fbo_tex(0, BLOOM + i)
+            Gl.draw_arrays(TRIANGLES, 0, 3)
+        }
+        Gl.disable(BLEND)
+    }
+
+    // Bake on first use or a grade change. Exposure and white balance
+    // act on linear light before the cube so weather can animate both.
+    if g[91] > 0.5 && (!Gl.allocated(LOOK) || progs.contrast != g[b3d.GRADE] || progs.saturation != g[b3d.GRADE+1]) {
+        Gl.use_program(progs.grade)
+        target(LOOK, 512, 512)
+        u4("u_grade", g, b3d.GRADE)
+        Gl.draw_arrays(TRIANGLES, 0, 3)
+        progs.contrast = g[b3d.GRADE]
+        progs.saturation = g[b3d.GRADE+1]
+    }
+
+    let circle = if view == 0 && quality > 0 && stage.scene.camera.ortho == 0.0 && stage.scene.camera.aperture > 0.0 {
+        focus(mut progs, stage.scene.camera, v, g)
+    } else {
+        Gl.release(FOCUS_BASE)
+        Gl.release(FOCUS)
+        [0.0f32; 4]
+    }
+    // Only the edge filter needs a display-space intermediate. Diagnostics show raw values.
+    let aa = quality >= 1 && view == 0
+    let display = if zoom > 1.0 { SUPERSAMPLED } else { DISPLAY }
+    Gl.release(if zoom > 1.0 { DISPLAY } else { SUPERSAMPLED })
+    if aa { target(display, w, h) } else { Gl.release(DISPLAY); target(0, w, h) }
     Gl.use_program(progs.comp)
-    Gl.bind_fbo_tex(0, 2)
-    Gl.bind_fbo_tex(1, 3)
+    Gl.uniform_int("u_warp", 0)
+    u4("u_circle", circle, 0)
+    Gl.uniform_int("u_depth", 3)
+    Gl.bind_fbo_tex(3, DEPTH)
+    Gl.uniform_int("u_defocus", 4)
+    Gl.bind_fbo_tex(4, FOCUS)
+    Gl.uniform_int("u_output", if zoom > 1.0 { 1 } else if view == 0 && !aa { 2 } else { 0 })
+    Gl.bind_fbo_tex(0, SCENE)
+    Gl.bind_fbo_tex(1, BLOOM)
     Gl.uniform_int("u_scene", 0)
     Gl.uniform_int("u_bloom", 1)
-    Gl.uniform_vec4("u_params", exposure, bloom_strength, g[91].to_f64(), 0.0)
+    Gl.bind_fbo_tex(2, LOOK)
+    Gl.uniform_int("u_look", 2)
+    u4("u_grade", g, b3d.GRADE)
+    Gl.uniform_vec4("u_params", g[79].to_f64() / v.store, bloom / (spread * bright_store), g[91].to_f64(), view.to_f64())
     Gl.draw_arrays(TRIANGLES, 0, 3)
+    if aa && quality >= 2 {
+        let warps = stage.fx.refraction(stage.scene)
+        if warps.len() > 0 {
+            Gl.uniform_int("u_warp", 1)
+            Gl.uniform_mat4("u_view_proj", g[0..16])
+            Gl.motes(warps, (warps.len()/12).to_i32())
+        }
+    }
+    if aa {
+        target(0, out_w, out_h)
+        if zoom > 1.0 {
+            Gl.use_program(progs.resolve)
+            Gl.uniform_int("u_box", if zoom == 2.0 { 1 } else { 0 })
+        } else { Gl.use_program(progs.aa) }
+        Gl.bind_fbo_tex(0, display)
+        Gl.uniform_int("u_tex", 0)
+        Gl.draw_arrays(TRIANGLES, 0, 3)
+    }
+}
+
+priv fn target(kind: i32, w: i32, h: i32) needs { Gl } {
+    Gl.target(kind, w, h)
+    Gl.viewport(0, 0, w, h)
 }
 
 priv fn part_dist_sq(parts: [f32], n: u64, eye: math.Vec3) -> f32 {
-    let po = n * 44
+    let po = n * b3d.PART_WORDS
     let pos = math.Vec3.new(parts[po + 3], parts[po + 7], parts[po + 11])
     pos.sub(eye).length_sq()
 }
 
 /// The shaders throw away the wrong side of a one-sided part. Here the card skips it before that.
-priv fn skip_backs(p: b3d.Packed, n: u64) needs { Gl } {
-    let kind = p.parts[n * 44 + 23]
+priv fn skip_backs(p: b3d.Packed, n: u64, flipped: bool) needs { Gl } {
+    let kind = p.parts[n * b3d.PART_WORDS + 23]
     if kind.abs().round().to_i32() % 2 == 1 { Gl.disable(CULL_FACE); return }
     Gl.enable(CULL_FACE)
-    Gl.cull_face(if kind > 0.0 { BACK } else { FRONT })
+    Gl.cull_face(if (kind > 0.0) != flipped { BACK } else { FRONT })
 }
 
-/// The place, the outline and the holes of a part, which is all that a depth picture needs.
-priv fn draw_shape(p: b3d.Packed, n: u64) needs { Gl } {
-    let po = n * 44
-    let doff = n * 9
-    u4("u_m0", p.parts, po)
-    u4("u_m1", p.parts, po + 4)
-    u4("u_m2", p.parts, po + 8)
-    u4("u_color", p.parts, po + 12)
-    u4("u_extra", p.parts, po + 20)
-    Gl.uniform_int("u_skin", p.parts[po + 22].to_i32())
-    Gl.bind_texture(0, p.draws[doff + 3])
-    Gl.draw_elements(p.draws[doff + 1].to_i32(), p.draws[doff].to_i32(), p.draws[doff + 2].to_i32())
+/// Mirror the view across world y = height, including the winding. A single
+/// reduced target stores reflected radiance and coverage. A clear pixel lets the
+/// normal sky probe show through. Never sample the target while drawing into it.
+priv fn mirror(mut progs: Progs, p: b3d.Packed, v: View, height: f32) needs { Gl } {
+    let div = if v.quality == 3 { 2i32 } else { 4i32 }
+    target(MIRROR, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
+    Gl.clear_color(0.0, 0.0, 0.0, 0.0)
+    Gl.clear(COLOR_BIT | DEPTH_BIT)
+    reflected_view(mut progs,p.globals,false)
+    weather(v)
+    let g = p.globals
+    let flip = g[0..16].to_vec()
+    for i in 0..4u64 {
+        flip[i+12] += 2.0*height*g[i+4]
+        flip[i+4] = -flip[i+4]
+    }
+    Gl.uniform_mat4("u_view_proj", flip)
+    Gl.uniform_vec4("u_eye", g[48].to_f64(), (2.0*height-g[49]).to_f64(), g[50].to_f64(), height.to_f64())
+    reflected_parts(p,flip,true,.Some(height))
 }
 
-priv fn draw_part(p: b3d.Packed, n: u64) needs { Gl } {
-    let po = n * 44
-    let doff = n * 9
-    skip_backs(p, n)
+/// Camera basis matches cube_face in the shaders. Extend the field
+/// slightly for filtered shadows, keeping the centre of each face fixed.
+priv fn cube_camera(eye: math.Vec3, i: u64, near: f32, scale: f32) -> Vec<f32> {
+    let directions = [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_Z]
+    let up = if i == 2 || i == 3 { math.Vec3.NEG_Z } else { math.Vec3.Y }
+    light_camera(eye,directions[i],up,near,scale)
+}
+
+priv fn light_camera(eye: math.Vec3, axis: math.Vec3, up: math.Vec3, near: f32, scale: f32) -> Vec<f32> {
+    let lens = math.Mat4.perspective_rh_zo(1.5707963,1.0,near,1.0e6)
+    lens.x_axis.x = scale
+    lens.y_axis.y = scale
+    let m = lens.mul(math.Mat4.look_to_rh(eye,axis,up))
+    let frame: Vec<f32> = []
+    for c in [m.x_axis,m.y_axis,m.z_axis,m.w_axis] { frame.push(c.x); frame.push(c.y); frame.push(c.z); frame.push(c.w) }
+    frame
+}
+
+/// Render a static set once to a strip of square views. Reuse the mirror
+/// shader and release the source strip as soon as the atlas is ready.
+priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
+    if progs.local == 0 {
+        progs.local = Gl.program("local", POST_VS, PROBE_FS.replace("#include_room","#define LOCAL\n$FACE_UV"))
+    }
+    target(SHADOW, 768, 768)
+    Gl.enable(DEPTH_TEST)
+    Gl.depth_func(LEQUAL)
+    Gl.depth_mask(true)
+    Gl.disable(BLEND)
+    Gl.disable(CULL_FACE)
+    Gl.clear(DEPTH_BIT)
+    Gl.bind_fbo_tex(6,5)
+    shapes(progs, p, b3d.visible(p.bounds,p.globals[16..32]), true)
+    target(FACES,96*6,96)
+    Gl.clear_color(0.0,0.0,0.0,0.0)
+    Gl.clear(COLOR_BIT | DEPTH_BIT)
+    reflected_view(mut progs,p.globals,false)
+    Gl.uniform_int("u_clouds",10)
+    Gl.uniform_vec4("u_weather",0.0,0.0,0.0,1.0)
+    Gl.uniform_vec4("u_eye",eye.x.to_f64(),eye.y.to_f64(),eye.z.to_f64(),-1.0e8)
+    for i in 0..6u64 {
+        let frame = cube_camera(eye,i,0.01,1.0)
+        Gl.viewport(i.to_i32()*96,0,96,96)
+        Gl.uniform_mat4("u_view_proj",frame)
+        reflected_parts(p,frame,false,.None)
+    }
+    target(LOCAL,96*6,96*2)
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULL_FACE)
+    Gl.use_program(progs.local)
+    Gl.bind_fbo_tex(0,FACES)
+    Gl.mipmap()
+    Gl.uniform_int("u_faces",0)
+    Gl.draw_arrays(TRIANGLES,0,3)
+    Gl.release(FACES)
+}
+
+/// Clip everything above the surface. Project what remains to its
+/// apparent depth, including parts which straddle the waterline.
+priv fn seabed(mut progs: Progs, p: b3d.Packed, v: View, y: f32, focus: f32, tick: u64) needs { Gl } {
+    let g = p.globals
+    let caustics = focus * ((g[53]-0.22)*3.0).max(0.0).min(1.0)
+    if caustics > 0.0 && g[56]+g[57]+g[58] > 0.0 {
+        if progs.lattice == 0 { progs.lattice = Gl.program("caustics",LATTICE_VS,LATTICE_FS) }
+        target(LATTICE,256,256)
+        Gl.clear_color(0.0,0.0,0.0,0.0)
+        Gl.clear(COLOR_BIT)
+        Gl.disable(CULL_FACE)
+        Gl.disable(DEPTH_TEST)
+        Gl.enable(BLEND)
+        Gl.blend_func(ONE,ONE)
+        Gl.use_program(progs.lattice)
+        let turn = (tick % 1440).to_f64()*(6.283185307179586/1440.0)
+        Gl.uniform_vec4("u_ray",g[52].to_f64(),g[53].to_f64(),g[54].to_f64(),turn)
+        Gl.draw_arrays(TRIANGLES,0,74*74*6)
+        Gl.disable(BLEND)
+        Gl.enable(DEPTH_TEST)
+    } else { Gl.release(LATTICE); caustics = 0.0 }
+    let div = if v.quality >= 3 { 1i32 } else { 2i32 }
+    target(BOTTOM,(v.out_w+div-1)/div,(v.out_h+div-1)/div)
+    Gl.clear_color(0.0,0.0,0.0,1.0)
+    Gl.clear(COLOR_BIT | DEPTH_BIT)
+    reflected_view(mut progs,g,true)
+    weather(v)
+    let cosine = g[101].abs()
+    let flat = if g[99] < 0.0 { 0.75*cosine / (0.4375+0.5625*cosine*cosine).sqrt() } else { -1.0f32 }
+    Gl.uniform_vec4("u_dive",flat.to_f64(),caustics.to_f64(),0.0,0.0)
+    Gl.uniform_int("u_lattice",11)
+    Gl.bind_fbo_tex(11,LATTICE)
+    Gl.uniform_mat4("u_view_proj",g[0..16])
+    Gl.uniform_vec4("u_eye",g[48].to_f64(),g[49].to_f64(),g[50].to_f64(),y.to_f64())
+    reflected_parts(p,g[0..16],false,.Some(y))
+}
+
+priv fn reflected_view(mut progs: Progs, g: [f32], below: bool) needs { Gl } {
+    let handle = if below { progs.bottom } else { progs.reflected }
+    if handle == 0 {
+        let fragment = REFLECT_FS.replace("#include_filter", SKY_FILTER).replace("#include_transmission", TRANSMISSION)
+        if below {
+            let version = "#version 300 es"
+            let header = "$version\n#define SUBMERGED"
+            progs.bottom = Gl.program("seabed",PART_VS.replace(version,header),fragment.replace(version,header))
+        } else { progs.reflected = Gl.program("reflection",PART_VS,fragment) }
+    }
+    Gl.bind_fbo_tex(5, SHADOW)
+    Gl.use_program(if below { progs.bottom } else { progs.reflected })
+    Gl.uniform_mat4("u_sun_vp", g[16..32])
+    u4("u_sun_dir", g, 52)
+    u4("u_sun_color", g, 56)
+    u4("u_zenith", g, 68)
+    u4("u_horizon", g, 72)
+    u4("u_ground", g, 76)
+    u4("u_fog", g, 88)
+    Gl.uniform_int("u_albedo", 0)
+    Gl.uniform_int("u_rough", 2)
+    Gl.uniform_int("u_glow_map", 3)
+    Gl.uniform_int("u_sun_map", 5)
+    Gl.uniform_int("u_joints", 6)
+}
+
+priv fn reflected_parts(p: b3d.Packed, matrix: [f32], flipped: bool, plane: Option<f32>) needs { Gl } {
+    Gl.uniform_int("u_flipped",if flipped { 1 } else { 0 })
+    // Submerged points can project into view from outside the frustum.
+    // The mirror camera needs only the half-space above the same plane.
+    let seen = if plane is .Some(y) && !flipped {
+        [n for n in 0..p.bounds.len() if p.bounds[n].min.y <= y]
+    } else if plane is .Some(y) {
+        [n for n in b3d.visible(p.bounds,matrix) if p.bounds[n].max.y >= y]
+    } else { b3d.visible(p.bounds,matrix) }
+    let first = 0u64
+    while first < seen.len() {
+        let n = seen[first]
+        let po = n*b3d.PART_WORDS
+        if p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 || p.parts[po+23].abs() >= 2.5 { first += 1; continue }
+        skip_backs(p,n,flipped)
+        surface(p,n)
+        u4("u_glow", p.parts, po+16)
+        u4("u_thin", p.parts, po+48)
+        Gl.bind_texture(2,p.draws[n*b3d.DRAW_WORDS+5])
+        Gl.bind_texture(3,p.draws[n*b3d.DRAW_WORDS+6])
+        let end = first+1
+        while end < seen.len() && end-first < INSTANCES && same_surface(p,n,seen[end]) { end += 1 }
+        draw_shape(p,seen[first..end])
+        first = end
+    }
+}
+
+/// The empty fragment stage needs no material uniforms or image lookups.
+/// Only the masked subset pays for the alpha test in either depth pass.
+priv fn shapes(progs: Progs, p: b3d.Packed, seen: [u64], sun: bool) needs { Gl } {
+    let start = if sun { 16u64 } else { 0 }
+    let solid: Vec<(u64,u64)> = []
+    let masked: Vec<u64> = []
+    for n in seen {
+        let po = n * b3d.PART_WORDS
+        let kind = p.parts[po+23]
+        if kind.abs() >= 2.5 || sun && p.parts[po+55] > 0.0 { continue }
+        // Emission can be baked light on opaque stone. Only coverage
+        // determines which texels occlude the sun.
+        if p.parts[po+21] > 0.0 { masked.push(n); continue }
+        // Equal depth can be written in any order. Batch by index range
+        // and winding. Keep the scene's exact order for the colour pass.
+        let side = if sun || kind.abs() < 1.5 { 0u64 } else if kind > 0.0 { 1u64 } else { 2u64 }
+        solid.push((p.draws[n*b3d.DRAW_WORDS].to_u64()*3+side,n))
+    }
+    Gl.use_program(progs.shadow)
+    Gl.uniform_mat4("u_view_proj", p.globals[start..start + 16])
+    Gl.uniform_int("u_joints", 6)
+    solid.sort_by(|a,b| a.0.cmp(b.0))
+    let order = [n for (_,n) in solid]
+    let first: u64 = 0
+    while first < order.len() {
+        if !sun { skip_backs(p,order[first],false) }
+        let end = first+1
+        while end < order.len() && end-first < INSTANCES && solid[end].0 == solid[first].0 { end += 1 }
+        draw_shape(p, order[first..end])
+        first = end
+    }
+    if masked.len() == 0 { return }
+    Gl.use_program(progs.cutout)
+    Gl.uniform_mat4("u_view_proj", p.globals[start..start + 16])
+    Gl.uniform_int("u_joints", 6)
+    Gl.uniform_int("u_albedo", 0)
+    for n in masked {
+        if !sun { skip_backs(p,n,false) }
+        surface(p,n)
+        draw_shape(p,[n])
+    }
+}
+
+priv fn materials(id: u32, g: [f32], v: View, tiles: [f32]) needs { Gl } {
+    Gl.use_program(id)
+    light(g, v, tiles)
+    Gl.uniform_int("u_albedo", 0)
+    Gl.uniform_int("u_normal", 1)
+    Gl.uniform_int("u_rough", 2)
+    Gl.uniform_int("u_glow_map", 3)
+    Gl.uniform_int("u_ao_map", 4)
+    Gl.uniform_int("u_joints", 6)
+}
+
+priv fn surface(p: b3d.Packed, n: u64) needs { Gl } {
+    u4("u_extra", p.parts, n * b3d.PART_WORDS + 20)
+    u4("u_scroll", p.parts, n * b3d.PART_WORDS + 40)
+    Gl.bind_texture(0, p.draws[n * b3d.DRAW_WORDS + 3])
+}
+
+priv fn surface_program(p: b3d.Packed, i: u64, solid: u32, sheet: u32, finish: u32, coated: u32) -> u32 {
+    if p.parts[i+56] > 0.0 { return coated }
+    if p.parts[i+51] > 0.0 { return sheet }
+    if finish != solid && polished(p,i) { return finish }
+    solid
+}
+
+priv fn polished(p: b3d.Packed, i: u64) -> bool {
+    p.parts[i+27] > 0.18 || p.parts[i+26] < 0.34
+}
+
+/// Repeated surfaces can use a single draw without reordering any faces.
+/// Mesh indices identify the source material. Check per-node overrides too.
+/// Paint colour and joint offset travel with each transform. A prism needs its own hull.
+priv fn same_surface(p: b3d.Packed, n: u64, other: u64) -> bool {
+    let (a,b) = (n*b3d.PART_WORDS,other*b3d.PART_WORDS)
+    if p.draws[n*b3d.DRAW_WORDS] != p.draws[other*b3d.DRAW_WORDS] || p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != p.draws[other*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] { return false }
+    if p.parts[a+22] < 0.0 || p.parts[b+22] < 0.0 { return false }
+    for k in 16..b3d.PART_WORDS { if k != 22 && p.parts[a+k] != p.parts[b+k] { return false } }
+    true
+}
+
+priv const INSTANCES: u64 = 8
+priv fn draw_shape(p: b3d.Packed, group: [u64]) needs { Gl } {
+    let doff = group[0]*b3d.DRAW_WORDS
+    if group.len() == 1 {
+        let po = group[0]*b3d.PART_WORDS
+        Gl.uniform_vec4v("u_pose",p.parts[po..po+24])
+    } else {
+        let batch = [0.0f32; 192] // INSTANCES × 6 vec4s, as in PART_VS
+        for i in 0..group.len() {
+            let po = group[i]*b3d.PART_WORDS
+            for j in 0u64..24 { batch[i*24+j] = p.parts[po+j] }
+        }
+        Gl.uniform_vec4v("u_pose", batch[0..group.len()*24])
+    }
+    Gl.draw_elements(p.draws[doff+1].to_i32(), p.draws[doff].to_i32(), p.draws[doff+2].to_i32(), group.len().to_i32())
+}
+
+priv fn draw_part(p: b3d.Packed, group: [u64]) needs { Gl } {
+    let n = group[0]
+    let po = n * b3d.PART_WORDS
+    let doff = n * b3d.DRAW_WORDS
+    skip_backs(p, n, false)
+    surface(p, n)
+    if p.parts[po+22] < 0.0 {
+        let start = (-p.parts[po+22]).to_u64()*4
+        let end = start+12+4*p.parts[start+8].to_u64()
+        Gl.uniform_vec4v("u_hull", p.parts[start..end])
+    }
+    if p.parts[po+56] > 0.0 {
+        u4("u_coat",p.parts,po+56)
+        Gl.bind_texture(9,p.draws[doff+8])
+        Gl.bind_texture(12,p.draws[doff+9])
+        Gl.bind_texture(15,p.draws[doff+10])
+    }
+    u4("u_rim", p.parts, po + 44)
     u4("u_glow", p.parts, po + 16)
-    u4("u_maps", p.parts, po + 24)
+    // glTF often stores occlusion, roughness and metal in one RGB image.
+    // Only share that lookup when both maps also use the same UV set.
+    let packed = p.draws[doff + 5] == p.draws[doff + 7] && p.parts[po + 42].to_i32() % 2 == 0
+    Gl.uniform_vec4("u_maps", p.parts[po + 24].to_f64(), p.parts[po + 25].to_f64(), if packed { 1.0 } else { 0.0 }, if polished(p,po) { 1.0 } else { 0.0 })
     for k in 1u64..5 { Gl.bind_texture(k.to_i32(), p.draws[doff + 3 + k]) }
-    draw_shape(p, n)
+    draw_shape(p,group)
 }

@@ -1,0 +1,220 @@
+/// Campaign records and the last safe point between two waves. The browser
+/// and the native script runner carry the same versioned JSON.
+namespace courtyard
+
+const CHAPTERS: u64 = 3
+const COURTS: [str; 3] = ["Sun Court", "Tidewatch", "Cinder Gate"]
+const TACTICS: [str; 3] = [
+    "Build on the sun marks and guard the crystal for ten waves."
+    "Hold the bends. The tide brings fast packs and bloodwings."
+    "Two roads to the crystal. Cover both or fight at the gates."
+]
+const RECORDS: u64 = CHAPTERS*2
+
+@derive(Copy, std.Json)
+struct Foundation {
+    kind: u8, level: u8, focused: bool, priority: u8, kills: u32
+}
+
+@derive(std.Json)
+struct Camp {
+    chapter: u64, veteran: bool, cleared: u64, lives: i32, gold: i32, score: i32, kills: u32
+    next_id: u32, draft: u32, time: f32, cooldown: f32, bonus: i32
+    sites: Vec<Foundation>, blessings: Vec<bool>
+}
+@derive(Copy, std.Json)
+struct Record { stars: u8 = 0, score: i32 = 0 }
+
+@derive(std.Json)
+struct Journal {
+    version: u8 = 1
+    results: Vec<Record> = Vec.filled(RECORDS, Record {})
+    camp: Option<Camp> = .None
+}
+
+/// Treat save data as untrusted. Keep good medals if a checkpoint is damaged.
+fn Journal.read(raw: str) -> Journal {
+    if raw == "" { return Journal {} }
+    let .Ok(j) = try std.json.decode<Journal>(raw) else { return Journal {} }
+    if j.version != 1 || j.results.len() < 2 || j.results.len() > RECORDS || j.results.len() % 2 != 0 { return Journal {} }
+    while j.results.len() < RECORDS { j.results.push(Record {}) }
+    for r in j.results { if r.stars > 3 || r.score < 0 || r.score > 10000000 { return Journal {} } }
+    if j.camp is .Some(c) && (!c.valid() || c.chapter >= j.unlocked()) { j.camp = .None }
+    j
+}
+
+priv fn Camp.valid(c: Camp) -> bool {
+    if c.chapter >= CHAPTERS || c.cleared >= WAVES.len() || c.lives < 1 || c.lives > 26 { return false }
+    if c.gold < 0 || c.gold > 100000 || c.bonus < 0 || c.bonus > 28 || c.draft == 0 { return false }
+    if c.score < 0 || c.score > 10000000 || c.kills > 10000 || c.next_id > 10000 { return false }
+    if !(c.time >= 0.0 && c.time <= 1e6 && c.cooldown >= 0.0 && c.cooldown <= 30.0) { return false }
+    if c.sites.len() != 8 || c.blessings.len() != BOONS.len() { return false }
+    let picked: u64 = 0
+    for b in c.blessings { if b { picked += 1 } }
+    if picked != c.cleared / 2 { return false }
+    for f in c.sites {
+        if f.kind > STORM || f.level > 3 || (f.kind == 0) != (f.level == 0) || f.focused && f.level != 3 { return false }
+        if f.priority > 2 || f.kind == PYRO && f.priority == 2 || f.kills > c.kills { return false }
+    }
+    true
+}
+
+/// A wave already under way restarts at its muster. Never serialize projectiles,
+/// poses, scene indices or a partially resolved damage or reward queue.
+fn Courtyard.remember(mut g: Courtyard, mut s: b3d.Stage, bonus: i32) {
+    if g.fighting { return }
+    let sites: Vec<Foundation> = []
+    for t in g.towers {
+        sites.push(Foundation { kind: t.kind, level: t.level, priority: t.priority, focused: t.focused, kills: t.kills })
+    }
+    g.book.camp = .Some(Camp {
+        chapter: g.chapter, veteran: g.veteran, cleared: g.wave, lives: g.lives, gold: g.gold, kills: g.kills, score: g.score
+        next_id: g.next_id, draft: g.draft, time: g.time, cooldown: g.meteor_wait, bonus, sites, blessings: g.boons.to_vec()
+    })
+    s.checkpoint(std.json.encode<Journal>(g.book))
+}
+
+fn Courtyard.resume(mut g: Courtyard, c: Camp) {
+    g.wave = c.cleared
+    g.gold = c.gold
+    g.lives = c.lives
+    g.kills = c.kills
+    g.score = c.score
+    g.next_id = c.next_id
+    g.draft = c.draft
+    g.time = c.time
+    g.meteor_wait = c.cooldown
+    g.prepared = .Some(c.bonus)
+    for k in 0..g.boons.len() { g.boons[k] = c.blessings[k] }
+    for p in 0..c.sites.len() {
+        let f = c.sites[p]
+        let spent = 0i32
+        for level in 0u8..f.level { spent += power(f.kind, level+1).cost }
+        g.towers[p] = Tower { kind: f.kind, level: f.level, focused: f.focused, priority: f.priority, kills: f.kills, spent }
+    }
+}
+
+fn Courtyard.record(g: Courtyard) -> u64 { 2*g.chapter + (if g.veteran { 1 } else { 0 }) }
+
+fn Courtyard.unscathed(g: Courtyard) -> bool { g.lives >= (if g.veteran { 12 } else { 20 }) }
+
+fn Courtyard.victory(mut g: Courtyard, mut s: b3d.Stage) {
+    let k = g.record()
+    g.stars = 1 + (if g.crown { 1 } else { 0 }) + (if g.unscathed() { 1 } else { 0 })
+    g.book.results[k].stars = std.num.max(g.book.results[k].stars, g.stars)
+    g.book.results[k].score = std.num.max(g.book.results[k].score, g.score)
+    g.book.camp = .None
+    s.checkpoint(std.json.encode<Journal>(g.book))
+}
+
+fn Courtyard.enter(mut g: Courtyard, mut s: b3d.Stage, phase: Phase) {
+    s.fx.clear()
+    g = Courtyard {
+        chapter: g.chapter, veteran: g.veteran, book: g.book.clone(), lives: if g.veteran { 12 } else { 20 }
+        draft: (g.dice & 0xffffffff).to_u32() | 1
+        copies: g.copies.clone(), used: g.used.clone(), fields: g.fields.clone()
+        fixtures: g.fixtures
+        arrival: if phase == .Play && g.phase == .Title { 1.0 } else { 0.0 }
+        dice: g.dice, clock: g.clock, flat: g.flat, zoom: g.zoom, sway: g.sway, fast: g.fast
+        towers: Vec.filled(g.sites.len(), Tower {}), phase
+    }
+    g.site(mut s)
+}
+
+fn Courtyard.begin(mut g: Courtyard, mut s: b3d.Stage, resume: bool) {
+    if resume && g.book.camp is .Some(c) { g.chapter = c.chapter; g.veteran = c.veteran }
+    g.enter(mut s, .Play)
+    if resume && g.book.camp is .Some(c) { g.resume(c.clone()) } else { g.remember(mut s, 0) }
+    s.sound("clear", 1.0, 0.0)
+}
+
+struct Field {
+    root: u64, roads: Vec<b3d.Route> = [], length: f32 = 0.0, pads: [u64; 8] = [0; 8]
+    sun: b3d.Sun, air: b3d.Air
+    braziers: Vec<math.Vec3> = []
+    outlets: Vec<math.Vec3> = []
+}
+
+fn Field.read(s: b3d.Stage, id: str, roads: [str], prefix: str) -> Field fails { b3d.Fault } {
+    let f = Field { root: s.node(id)?, sun: s.scene.sun, air: s.scene.air }
+    f.braziers = [t.translation for t in s.sockets(f.root,"Brazier")]
+    for name in roads {
+        let road = s.route(name)?
+        f.length = f.length.max(road.length)
+        f.roads.push(move road)
+    }
+    for p in 0..f.pads.len() { f.pads[p] = s.node("${prefix}pad-$p")? }
+    if id == "harbor" {
+        f.sun = b3d.Sun { azimuth: 186.0, elevation: 55.0, intensity: 3.3, size: 3.5, color: 0xc0defc, ..f.sun }
+        f.air = b3d.Air {
+            zenith: 0x6195d0, horizon: 0x7999b5, ground: 0x486277, ambient: 0.54, exposure: 1.1
+            fog: math.Vec2.new(31.0,50.0), clouds: 0.82, haze: 0.018, haze_height: 1.57, contrast: 1.23, saturation: 0.90, warmth: 0.07, ..f.air
+        }
+    } else if id == "forge" {
+        f.outlets = [l.position for l in s.scene.lamps if l.parent == id]
+        f.sun = b3d.Sun { azimuth: 138.0, elevation: 39.0, intensity: 4.63, color: 0xd2e0ff, ..f.sun }
+        f.air = b3d.Air {
+            zenith: 0x7993c3, horizon: 0x785361, ground: 0xf76229, ambient: 0.83, exposure: 1.13
+            fog: math.Vec2.new(31.0,49.0), clouds: 0.44, haze: 0.021, haze_height: 1.7, contrast: 1.19, saturation: 0.86, warmth: -0.13, ..f.air
+        }
+    }
+    f
+}
+
+priv fn Courtyard.site(mut g: Courtyard, mut s: b3d.Stage) {
+    for k in 0..g.fields.len() { s.scene.nodes[g.fields[k].root].hidden = k != g.chapter }
+    let f = g.fields[g.chapter]
+    s.scene.sun = f.sun
+    s.scene.air = f.air
+    for p in 0..g.sites.len() { g.sites[p] = s.scene.nodes[f.pads[p]].position }
+}
+
+fn Journal.unlocked(j: Journal) -> u64 {
+    for k in 0..CHAPTERS-1 {
+        if j.results[2*k].stars == 0 && j.results[2*k+1].stars == 0 { return k+1 }
+    }
+    CHAPTERS
+}
+
+fn Courtyard.navigate(mut g: Courtyard, mut s: b3d.Stage, i: b3d.Input) {
+    let go = i.hit('n') || i.hit(13)
+    if g.phase == .Scout {
+        if i.hit('i') || i.hit(27) || i.hit(13) { g.phase = .Play }
+        else if g.scout > 0 && (i.hit('a') || i.hit(b3d.LEFT)) { g.scout -= 1 }
+        else if g.scout+1 < WAVES.len() && (i.hit('d') || i.hit(b3d.RIGHT)) { g.scout += 1 }
+        else { return }
+        s.sound("click", 1.0, 0.0)
+        return
+    }
+    if g.phase == .Pause {
+        if i.hit('p') || i.hit(27) { g.phase = .Play }
+        else if i.hit('r') { g.begin(mut s, false) }
+        else if i.hit('m') { g.enter(mut s, .Title) }
+        return
+    }
+    if g.phase == .Campaign {
+        if i.hit(27) || i.hit('b') {
+            if g.book.camp is .Some(c) { g.chapter = c.chapter; g.veteran = c.veteran }
+            else { g.chapter = 0; g.veteran = false }
+            g.enter(mut s, .Title)
+        } else if i.hit('h') {
+            g.veteran = !g.veteran
+            s.sound("click", 1.0, 0.0)
+        } else if i.hit('a') || i.hit('d') || i.hit(b3d.LEFT) || i.hit(b3d.RIGHT) {
+            let back = i.hit('a') || i.hit(b3d.LEFT)
+            g.chapter = (g.chapter + (if back { CHAPTERS-1 } else { 1 })) % CHAPTERS
+            s.fx.clear()
+            g.site(mut s)
+            s.sound("click", 1.0, 0.0)
+        } else if go {
+            if g.chapter < g.book.unlocked() { g.begin(mut s, false) }
+            else { s.sound("refuse", 1.0, 0.0) }
+        }
+        return
+    }
+    if i.hit('m') { g.enter(mut s, .Campaign) }
+    else if go {
+        if g.phase == .Won && g.chapter+1 < CHAPTERS { g.chapter += 1 }
+        g.begin(mut s, true)
+    } else if i.hit('r') && g.phase != .Title { g.begin(mut s, false) }
+}

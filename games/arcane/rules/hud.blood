@@ -1,0 +1,276 @@
+/// The same actions drive the HUD, keyboard, native play and scripted replays.
+namespace courtyard
+
+/// Whole numbers without a tail, others with one digit.
+fn short(x: f32) -> str {
+    let n = (x * 10.0).round().to_i32()
+    if n % 10 == 0 { "${n / 10}" } else { "${n / 10}.${n % 10}" }
+}
+/// The report counts the original marching order. Summons and hatchlings
+/// arrive in response to combat and are described separately.
+priv fn Courtyard.roster(g: Courtyard, index: u64) -> ([u64; 9], [u64; 9]) {
+    let (who, _) = g.order(index)
+    let counts: [u64; 9] = [0; 9]
+    let upper: [u64; 9] = [0; 9]
+    // The first road alternates by wave. Pauses do not change roads.
+    let road = index
+    for j in 0..who.len() {
+        for k in 0..LETTERS.len() {
+            if who.byte(j) != LETTERS.byte(k) { continue }
+            counts[k] += 1
+            if road % g.fields[g.chapter].roads.len() == 0 { upper[k] += 1 }
+            road += 1
+            break
+        }
+    }
+    (counts, upper)
+}
+
+priv fn Courtyard.report(g: Courtyard, mut h: b3d.Hud) {
+    let (counts, upper) = g.roster(g.scout)
+    let wave = g.scout+1
+    h.menu_style = "scout"
+    h.menu_caption = "${COURTS[g.chapter]}   ·   ${if g.veteran { "Veteran" } else { "Normal" }}   ·   Scout report"
+    h.menu_title = "Wave $wave"
+    for k in 0..counts.len() {
+        if counts[k] == 0 { continue }
+        let b = BREEDS[k]
+        let label = if g.fields[g.chapter].roads.len() == 2 {
+            "${b.name}   ·   ${upper[k]} upper, ${counts[k]-upper[k]} lower"
+        } else if boss(k.to_u8()) { b.name.clone() } else { "${counts[k]} × ${b.name}" }
+        let health = g.health(k.to_u8(),wave).ceil().to_u64()
+        h.guide.push(b3d.HudLine { label, value: "$health HP", note: COUNTERS[k].clone(), icon: 11+k.to_u8() })
+    }
+    h.menu = [
+        b3d.HudButton { key: 'a', label: "‹", note: "Previous wave", ready: g.scout > 0 }
+        b3d.HudButton { key: 'i', label: "Return" }
+        b3d.HudButton { key: 'd', label: "›", note: "Next wave", ready: wave < WAVES.len() }
+    ]
+}
+
+/// What a wave is made of, such as "4 scarabs, 2 bloodwings".
+priv fn makeup(counts: [u64; 9]) -> str {
+    let out = ""
+    for k in 0..counts.len() {
+        let n = counts[k]
+        if n > 0 && boss(k.to_u8()) { out = "${BREEDS[k].name}   ·   $out" }
+        else if n > 0 { out = "$out${if out == "" { "" } else { ", " }}$n ${BREEDS[k].name}${if n > 1 { "s" } else { "" }}" }
+    }
+    out
+}
+
+/// One useful counter in the short gap between waves. The report
+/// behind the wave button has the full roster, even during combat.
+priv fn Courtyard.warning(g: Courtyard, incoming: [u64; 9]) -> str {
+    let wings = incoming[WING.to_u64()]
+    let carriers = incoming[BROOD.to_u64()]
+    let armor = incoming[SIEGE.to_u64()]
+    let hounds = incoming[HOUND.to_u64()]
+    if wings > 0 && (for t in g.towers { if t.kind > 0 && t.kind != PYRO { break false } } else { true }) {
+        "$wings bloodwings   ·   Pyro cannot hit air"
+    } else if armor > 0 { "$armor siege beast${if armor == 1 { "" } else { "s" }}   ·   Pierce armor" }
+    else if carriers > 0 { "Brood carriers   ·   Up to ${3*carriers} hatchlings" }
+    else if wings > 0 { "$wings bloodwings   ·   Set Storm to Air" }
+    else if hounds > 0 { "$hounds hounds   ·   Slow them with Frost" }
+    else { makeup(incoming) }
+}
+
+fn Courtyard.words(g: Courtyard, mut s: b3d.Stage) {
+    let h = b3d.Hud { title: "Arcane Courtyard", bar_space: math.Vec2.new(0.026,0.0066) }
+    for b in s.hud.bars { h.bars.push(b) }
+    for p in g.pops {
+        // A figure is about half a line high in the reward typeface.
+        let line = math.Vec2.new(p.text.len().to_f32()*0.5, 1.0)
+        h.pops.push(b3d.HudPop {
+            world: p.at, text: p.text.clone(), color: p.color, alpha: (p.life * 2.0).min(1.0)
+            space: line.scale(0.0146), min_px: line.scale(19.0)
+        })
+    }
+    if g.phase == .Play || g.phase == .Boon {
+        h.stats = [
+            b3d.HudStat { text: "${g.gold}", caption: "Gold", icon: COIN, color: 0xffda83 }
+            b3d.HudStat { text: "${g.lives}", caption: "Crystal", icon: CRYSTAL, color: if g.hurt > 0.0 { 0xff8870 } else { 0xb3eff6 } }
+            b3d.HudStat { text: "${g.wave}/${WAVES.len()}", caption: "Wave", key: if g.phase == .Play { 'i' } else { 0 }, icon: PORTAL, color: 0xf7e6c9 }
+        ]
+        for e in g.enemies { if boss(e.breed) {
+            h.meter = BREEDS[e.breed.to_u64()].name.clone()
+            if e.ward > 0.0 { h.meter = "Admiral   ·   Shielded" }
+            if e.breed == WYRM && !e.airborne() { h.meter = "Wyrm   ·   Grounded" }
+            h.meter_pct = e.hp / e.full
+        } }
+    }
+    match g.phase {
+        .Title => {
+            h.menu_style = "title"
+            h.menu_title = "Arcane"
+            h.menu_text = "Courtyard"
+            let action = if g.book.camp is .Some(c) { "Continue  ·  Wave ${c.cleared+1}" } else { "Defend the crystal" }
+            h.menu = [b3d.HudButton { key: 'n', label: action }, b3d.HudButton { key: 'm', label: "Campaign" }]
+            if s.save_failed { h.hint = "Browser storage unavailable  ·  This session only" }
+        }
+        .Campaign => {
+            let open = g.chapter < g.book.unlocked()
+            let result = g.book.results[g.record()]
+            let rank = if result.stars == 0 { "Unplayed" } else { "${result.stars}/3 stars   ·   Best ${result.score}" }
+            h.menu_style = "campaign"
+            h.menu_caption = "Chapter ${g.chapter+1} / $CHAPTERS     ·     ${if open { rank } else { "Locked" }}"
+            h.menu_title = COURTS[g.chapter].clone()
+            h.menu_text = if open { TACTICS[g.chapter].clone() } else { "Win ${COURTS[g.chapter-1]} to unlock this route." }
+            h.menu = [
+                b3d.HudButton { key: 'n', label: if open { "New run" } else { "Locked" }, ready: open,
+                    note: if open && g.book.camp.is_some() { "Replaces your saved wave" } else { "" } }
+                b3d.HudButton { key: 'h', label: if g.veteran { "Veteran" } else { "Normal" }, note: "Toggle Veteran   ·   12 lives and stronger enemies" }
+                b3d.HudButton { key: 'a', label: "‹", note: "Previous chapter" }
+                b3d.HudButton { key: 'd', label: "›", note: "Next chapter" }
+                b3d.HudButton { key: 'b', label: "Back" }
+            ]
+        }
+        .Won | .Lost => {
+            let won = g.phase == .Won
+            h.menu_style = if won { "won" } else { "lost" }
+            h.menu_caption = if !won { "The crystal shattered" } else if g.crown {
+                match g.chapter { 1 => "The Admiral has sunk", 2 => "The Wyrm has fallen", _ => "The king has fallen" }
+            } else { "The crystal held" }
+            h.menu_title = if won { "Victory" } else { "Defeat" }
+            if won {
+                h.menu_text = "${COURTS[g.chapter]}   ·   ${g.stars}/3 stars   ·   ${g.score} points"
+                for (goal, met) in [("Crystal held", true), ("Boss slain", g.crown), ("Full health", g.unscathed())] {
+                    h.guide.push(b3d.HudLine {
+                        label: goal.clone(), value: if met { "Earned" } else { "Missed" }, icon: if met { 20 } else { 21 }
+                    })
+                }
+            } else {
+                h.menu_text = "Wave ${g.wave}/${WAVES.len()}   ·   ${g.kills} slain   ·   ${g.score} points"
+                let k = g.breach.to_u64()
+                h.guide = [b3d.HudLine {
+                    label: BREEDS[k].name.clone(), value: "Last breach", note: COUNTERS[k].clone(), icon: 11+g.breach
+                }]
+            }
+            let more = won && g.chapter + 1 < CHAPTERS
+            let action = if more { "Next chapter" } else if won { "Play again" } else { "Retry wave ${g.wave}" }
+            h.menu = [b3d.HudButton { key: 'n', label: action }]
+            if !won || more { h.menu.push(b3d.HudButton { key: 'r', label: "Restart" }) }
+            h.menu.push(b3d.HudButton { key: 'm', label: "Campaign" })
+        }
+        .Scout => g.report(mut h)
+        .Pause => {
+            h.menu_style = "pause"
+            h.menu_caption = if s.save_failed { "Session only  ·  Storage unavailable" } else { COURTS[g.chapter].clone() }
+            h.menu_title = "Paused"
+            h.menu_text = "Guard the crystal for ten waves. Click a foe or press G to focus fire."
+            for (key, action) in [
+                ("← →", "Select a site"), ("1–4", "Build a tower")
+                ("U / E", "Upgrade path"), ("X", "Sell")
+                ("N", "Call a wave"), ("Q", "Aim a meteor")
+                ("F", "Game speed"), ("C", "Change view")
+                ("T", "Target priority"), ("B", "Rank III surge")
+                ("I", "Scout waves"), ("Esc", "Back")
+            ] { h.guide.push(b3d.HudLine { label: action.clone(), value: key.clone() }) }
+            h.menu = [b3d.HudButton { key: 'p', label: "Resume" }, b3d.HudButton { key: 'r', label: "Restart" }, b3d.HudButton { key: 'm', label: "Main menu", note: "Continue from the start of this wave" }]
+        }
+        .Boon => {
+            h.menu_style = "blessing"
+            h.menu_caption = "Wave ${g.wave} cleared"
+            h.menu_title = "Choose a blessing"
+            for k in 0..g.offer.len() {
+                let (icon, label) = BOONS[g.offer[k]]
+                h.menu.push(b3d.HudButton { key: '1' + k.to_u8(), icon, label: label.clone() })
+            }
+        }
+        .Play => {
+            let target = if g.marked == 0 { "leader" } else { "marked foe" }
+            if g.aiming { h.banner = "Aim at the road  ·  Q targets the $target" }
+            else if g.chosen is .Some(p) { g.pad_menu(mut h, p) }
+            else if g.inspect == 'i' { h.banner = "Scout waves   ·   Pauses the battle" }
+            else if g.wave == 0 && g.arrival < 0.22 && g.hover.is_none() {
+                h.banner = if (for w in g.towers { if w.kind > 0 { break false } } else { true }) { "Choose a sun mark to build" } else { "Call the first wave" }
+            }
+            else if g.omen > 0.0 || g.wave == WAVES.len()-1 && !g.fighting {
+                h.banner = match g.chapter {
+                    1 => "Storm or Meteor breaks the Admiral’s shield"
+                    2 => "Frost grounds the Wyrm for Pyro"
+                    _ => "The King calls hounds and deals 10 damage"
+                }
+            }
+            else if g.hover is .Some(p) && g.towers[p].kind > 0 {
+                let w = g.towers[p]
+                let cost = if w.level < 3 { power(w.kind, w.level+1).cost } else { 0 }
+                let rank = if w.level == 3 && g.fighting && w.surge == 0 { "Surge for $SURGE_COST gold" } else if cost == 0 { "Max rank" } else if g.gold < cost { "Need ${cost-g.gold} gold" } else { "Upgrade for $cost gold" }
+                h.hint = "${w.name()}  ${w.level}   ·   $rank"
+            }
+            else if g.marked != 0 {
+                for e in g.enemies { if e.id == g.marked {
+                    let name = BREEDS[e.breed.to_u64()].name
+                    h.banner = "Focus fire   ·   $name   ·   ${e.hp.ceil().to_u64()} HP"
+                } }
+            }
+            else if g.wave == 1 && g.kills == 0 && g.enemies.len() > 0 {
+                h.hint = "Click an enemy to focus fire"
+            }
+            if !g.fighting {
+                let (incoming, _) = g.roster(g.wave)
+                if g.wave > 0 && g.chosen.is_none() && !g.aiming && h.banner == "" && h.hint == "" {
+                    h.banner = g.warning(incoming)
+                }
+                let price = if g.wave > 0 && g.bonus() > 0 { "+${g.bonus()}" } else { "" }
+                let title = if g.wave == 0 { "Start wave" } else if g.prepared.is_some() { "Start wave ${g.wave+1}" } else { "Next · ${g.rest.ceil().to_i32()}s" }
+                h.buttons.push(b3d.HudButton { key: 'n', label: title, price, note: "Wave ${g.wave+1}   ·   ${makeup(incoming)}" })
+            }
+            let timer = if g.meteor_wait > 0.0 { "${g.meteor_wait.ceil().to_i32()}s" } else { if g.aiming { "Aiming" } else { "Meteor" } }
+            h.buttons.push(b3d.HudButton { key: 'q', icon: FALL, label: timer, note: "Fire from the sky   ·   Q twice targets the $target", ready: g.meteor_wait <= 0.0 })
+            h.buttons.push(b3d.HudButton { key: 'f', label: if g.fast { "2×" } else { "1×" }, note: "Game speed" })
+            h.buttons.push(b3d.HudButton { key: 'p', label: "Ⅱ", note: "Pause and controls" })
+        }
+    }
+    s.hud = h
+    let music = match g.phase { .Won | .Lost => "", .Title => "theme", _ => if g.wave == WAVES.len() { "battle" } else { "theme" } }
+    if s.music != music { s.music = music }
+}
+
+fn Tower.name(t: Tower) -> str {
+    let k = t.kind.to_u64()
+    if t.level < 3 { TOWERS[k].clone() } else if t.focused { FOCUS[k].clone() } else { RANKS[k].clone() }
+}
+
+priv fn Courtyard.pad_menu(g: Courtyard, mut h: b3d.Hud, p: u64) {
+    let w = g.towers[p]
+    h.menu_low = true
+    if w.kind == 0 {
+        h.menu_style = "build"
+        for k in 1u8..5u8 {
+            let cost = power(k, 1).cost
+            let role = ROLES[k.to_u64()]
+            let note = if g.gold < cost { "$role   ·   Need ${cost-g.gold} gold" } else { role.clone() }
+            h.menu.push(b3d.HudButton { key: '0' + k, label: TOWERS[k.to_u64()].clone(), icon: k, price: "$cost", note, ready: g.gold >= cost })
+        }
+        return
+    }
+    let current = g.stats(w)
+    h.menu_style = "tower"
+    h.menu_title = "${w.name()}   ·   ${if w.level == 1 { "I" } else if w.level == 2 { "II" } else { "III" }}"
+    h.menu_text = "${short(current.damage)} dmg   ·   ${short(current.range)} reach   ·   ${w.kills} kills"
+    if w.level < 3 {
+        for alt in [false, true] {
+            if alt && w.level == 1 { break }
+            let t = Tower { kind: w.kind, level: w.level+1, focused: alt }
+            let next = g.stats(t)
+            let k = t.kind.to_u64()
+            let label = if t.level == 2 { "Upgrade" } else { t.name() }
+            let detail = if alt { SPECIALTY[k].clone() } else { "${short(next.damage)} damage   ·   ${short(next.range)} range" }
+            let note = if g.gold < next.cost { "$detail   ·   Need ${next.cost-g.gold} gold" } else { detail.clone() }
+            h.menu.push(b3d.HudButton { key: if alt { 'e' } else { 'u' }, label, price: "${next.cost}", ready: g.gold >= next.cost, note })
+        }
+    }
+    if w.level == 3 {
+        let title = if w.surging() { "Surge ${1+(SURGE_TICKS-w.surge)/60}s" } else if w.surge != 0 { "Spent" } else { "Surge" }
+        let detail = if w.surge > 0 { "Ready again next wave" } else if !g.fighting { "Use in combat   ·   +75% fire rate for 8s" }
+            else if g.gold < SURGE_COST { "Need ${SURGE_COST-g.gold} gold   ·   +75% fire rate for 8s" } else { "+75% fire rate for 8s   ·   Once per wave" }
+        h.menu.push(b3d.HudButton {
+            key: 'b', label: title, note: detail, ready: w.surge == 0 && g.fighting && g.gold >= SURGE_COST
+            price: if w.surge == 0 { "$SURGE_COST" } else { "" }
+        })
+    }
+    let key = w.priority.to_u64()
+    h.menu.push(b3d.HudButton { key: 't', label: TARGETS[key].clone(), note: "${PREFER[key]}   ·   Change target" })
+    h.menu.push(b3d.HudButton { key: 'x', label: "Sell", price: "+${w.spent * 7 / 10}", note: "Recover 70% of the gold spent" })
+}

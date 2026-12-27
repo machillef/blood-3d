@@ -1,0 +1,412 @@
+// Replay the native --keys notation in a real browser. All probes live in this test process.
+// node tools/web-frame.mjs dist/arcane.html build/frame --keys "1 n, 60" --views lit,ao --profile 90
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { createReadStream, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { parseArgs } from "node:util";
+
+const { chromium } = createRequire(import.meta.url)("playwright");
+const string = { type: "string" };
+const { values, positionals } = parseArgs({ allowPositionals: true, options: {
+  note: string, keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
+  states: { type: "boolean" }, "no-hud": { type: "boolean" },
+  frames: string, step: string, profile: string, native: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
+} });
+const [file, dir] = positionals;
+assert.ok(file && dir, "Use web-frame.mjs <game.html> <out-dir> [--keys '1 n, 60'] [--profile 90]");
+const [width, height] = (values.size ?? "1280x720").split("x").map(Number);
+let clip;
+if (values.clip !== undefined) {
+  const box = values.clip.split(",").map(n => /^\d+$/.test(n.trim()) ? Number(n) : NaN);
+  const [x,y,w,h] = box;
+  assert.ok(!values.states && box.length === 4 && box.every(Number.isSafeInteger)
+    && x >= 0 && y >= 0 && w > 0 && h > 0 && x+w <= width && y+h <= height,
+    "--clip x,y,width,height must be inside the viewport and requires screenshots");
+  clip = { x, y, width: w, height: h };
+}
+const frames = Number(values.frames ?? 1), step = Number(values.step ?? 1), count = Number(values.profile ?? 0);
+assert.ok([width, height, frames, step, count + 1].every(n => Number.isSafeInteger(n) && n > 0));
+assert.ok(!values.live || count > 0, "--live needs --profile <frames>");
+assert.ok(!values.states || (!count && !values.views), "--states skips captures and profiling");
+assert.ok(!values.half || !values.ldr, "Choose --ldr or --half");
+assert.ok(!values.script || !values.keys, "Use either --keys or --script");
+const keys = values.script ? readFileSync(values.script, "utf8").trim() : values.keys ?? "";
+assert.ok(!values.at || (!values.frames && !values.step), "--at replaces --frames and --step");
+const actions = keys ? keys.split(",").map(item => {
+  const words = item.trim().split(" ");
+  let pointer;
+  if (words.length > 1 && /^@.*:/.test(words.at(-1))) {
+    const [x,y,button,...extra] = words.pop().slice(1).split(":");
+    if (extra.length || ![undefined, "left", "right"].includes(button) ||
+        ![x,y].every(s => /^(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s) && +s <= 1)) {
+      throw new Error("Expected @x:y in the unit square, optionally followed by :left or :right");
+    }
+    pointer = { x:+x, y:+y, button };
+  }
+  const match = /^(\d+)(?: ([^ A-Z]+))?$/.exec(words.join(" "));
+  if (!match || +match[1] < 1 || +match[1] > 100000) throw new Error("Invalid --keys segment " + item);
+  const held = [...(match[2] ?? "")].map(c => ({ "<":1, ">":2, "^":3, v:4, _:32 })[c] ?? c.charCodeAt(0));
+  return { ticks: +match[1], held, pointer };
+}) : [];
+const end = actions.reduce((t, a) => t + a.ticks, 0);
+const offsets = values.at === undefined ? Array.from({ length: frames }, (_, i) => end + i * step)
+  : values.at.split(",").map(n => /^\d+$/.test(n.trim()) ? Number(n) : NaN);
+assert.ok(offsets.every((n,i) => Number.isSafeInteger(n) && (!values.at || n <= end) && (!i || n > offsets[i-1])),
+  "--at must list increasing offsets within the script");
+const tail = offsets.at(-1) - end;
+if (tail > 0) actions.push({ ticks: tail, held: [] });
+const views = values.states ? [] : (values.views ?? "lit").split(",");
+assert.ok(views.every(name => /^[a-z]+$/.test(name)), "Invalid view");
+const relight = values.relight === undefined ? undefined : JSON.parse(readFileSync(values.relight, "utf8"));
+if (relight !== undefined) assert.ok(!values.states && Array.isArray(relight) && relight.length,
+  "--relight takes a file with an array of lighting changes and requires screenshots");
+const software = !!process.env.B3D_SOFTWARE || !process.env.B3D_HEADED;
+const flags = software ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [];
+if (process.env.B3D_NO_VSYNC) flags.push("--disable-gpu-vsync");
+// A saved build can predate the checkout by many commits. Fingerprint
+// the actual input separately from the revision running this probe.
+const digest = createHash("sha256");
+let bytes = 0;
+for await (const chunk of createReadStream(file)) {
+  bytes += chunk.length;
+  digest.update(chunk);
+}
+const htmlSha256 = digest.digest("hex");
+const repo = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
+  cwd: new URL("..", import.meta.url), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+});
+const captureRevision = repo.status === 0 ? repo.stdout.trim() : undefined;
+mkdirSync(dir, { recursive: true });
+const browser = await chromium.launch({
+  headless: !process.env.B3D_HEADED, executablePath: process.env.B3D_CHROME,
+  chromiumSandbox: true, args: flags,
+});
+
+try {
+  const page = await browser.newPage({ viewport: { width, height }, offline: true });
+  const errors = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
+  page.on("request", r => { if (/^https?:/.test(r.url())) errors.push(r.url()); });
+  // A headed screenshot can dispatch pointermove at the desktop cursor,
+  // even if the operator never touches it. Keep the camera, hover state
+  // and held keys driven solely by the script. Interactive #manual pages
+  // and the browser input tests still use the normal event handlers.
+  await page.addInitScript(() => {
+    for (const type of ["pointermove", "pointerover", "pointerout", "pointerdown", "pointerup",
+                        "pointercancel", "click", "wheel", "keydown", "keyup", "blur"]) {
+      addEventListener(type, e => e.stopImmediatePropagation(), true);
+    }
+  });
+  if (values.ldr || values.half) await page.addInitScript(ldr => {
+    const proto = WebGL2RenderingContext.prototype, get = proto.getExtension;
+    proto.getExtension = function(name) {
+      if (name === "EXT_color_buffer_float" || (ldr && name === "EXT_color_buffer_half_float")) return null;
+      return get.call(this, name);
+    };
+  }, !!values.ldr);
+  const slot = "blood-3d.test";
+  if (values.load) {
+    const value = readFileSync(values.load, "utf8");
+    await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [slot, value]);
+  }
+  if (count) await page.addInitScript(trackStorage);
+  await page.goto(pathToFileURL(resolve(file)).href + (values.load || values.save ? "#manual&save" : "#manual"));
+  const hud = !values["no-hud"];
+  await page.addStyleTag({ content: "body * { pointer-events: none !important }" +
+    (hud ? "" : "#hud, #world-bars, #world-pops { visibility: hidden !important }") });
+  await page.waitForFunction(() => window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error"), null, { timeout: 45000 });
+  assert.deepEqual(errors, []);
+  const info = await page.evaluate(quality => {
+    const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
+    if (quality) {
+      b.quality(quality);
+      // The selected tier changes the canvas and offscreen sizes on the next draw.
+      b.advance(0, true);
+    }
+    const debug = gl.getExtension("WEBGL_debug_renderer_info");
+    return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER),
+      viewport: [innerWidth,innerHeight], width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
+      hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")),
+      timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
+  }, values.quality);
+  if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
+  const report = { browser: browser.version(), flags, bytes, htmlSha256, captureRevision, note: values.note,
+    ...info, hud, clip, relight, frames: [] };
+  let cursor = 0, elapsed = 0, held = [];
+  for (const [i, stop] of offsets.entries()) {
+    // Split holds at sample boundaries without turning them into repeated presses.
+    const steps = [];
+    while (elapsed < stop) {
+      const a = actions[cursor], ticks = Math.min(stop - elapsed, a.ticks);
+      steps.push({ ticks, pointer:a.pointer, down: a.held.filter(k => !held.includes(k)), up: held.filter(k => !a.held.includes(k)) });
+      a.pointer = undefined;
+      held = a.held;
+      elapsed += ticks;
+      a.ticks -= ticks;
+      if (!a.ticks) ++cursor;
+    }
+    const state = await page.evaluate(({ steps, release, first }) => {
+      const b = window.__B3D;
+      for (const { ticks, down, up, pointer } of steps) {
+        for (const k of up) b.key(k, false);
+        for (const k of down) b.key(k, true);
+        if (pointer?.button) {
+          b.click(pointer.x, pointer.y, pointer.button === "left" ? 0 : 2);
+          if (ticks > 1) b.advance(ticks - 1, false);
+        } else {
+          if (pointer) b.move(pointer.x, pointer.y);
+          b.advance(ticks, false);
+        }
+      }
+      for (const k of release) b.key(k, false);
+      if (first) {
+        if (first !== "lit" || b.view) b.view(first);
+        b.advance(0, true);
+      }
+      return b.tell();
+    }, { steps, release: i === offsets.length - 1 ? held : [], first: views[0] });
+    report.frames.push(state);
+    for (const [index, view] of views.entries()) {
+      if (index) await page.evaluate(name => {
+        const b = window.__B3D;
+        if (name !== "lit" || b.view) b.view(name);
+        b.advance(0, true);
+      }, view);
+      const name = view + "-" + String(i).padStart(4, "0");
+      await page.screenshot({ clip, path: resolve(dir, name + ".png") });
+      for (const [k, changes] of (relight ?? []).entries()) {
+        await page.evaluate(patch => window.__B3D.relight(patch), changes);
+        await page.screenshot({ clip, path: resolve(dir, name + "-light-" + (k+1) + ".png") });
+      }
+    }
+  }
+  if (values.native) {
+    const script = keys ? [keys] : [];
+    for (let n = tail; n > 0; n -= 100000) script.push(Math.min(n, 100000));
+    const args = ["--keys", script.join(", ") || "1", "--at", offsets.join(",")];
+    if (values.load) args.push("--load", values.load);
+    const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8", maxBuffer: 16 << 20 }));
+    const state = ({ tick, hash, game }) => ({ tick, hash, game });
+    assert.deepEqual(report.frames.map(state), native.map(state));
+    report.nativeMatch = true;
+    // Native rehearsals use 16:9. Other viewports can frame the same pose differently.
+    if (width*9 === height*16 && native[0].camera && report.frames[0].camera) {
+      assert.deepEqual(report.frames.map(f => f.camera), native.map(f => f.camera));
+      report.cameraMatch = true;
+    }
+  }
+  if (values.save) {
+    const save = await page.evaluate(key => localStorage.getItem(key), slot);
+    assert.ok(save, "This script has no checkpoint");
+    writeFileSync(values.save, save);
+  }
+  if (count) report.profile = await page.evaluate(profile, { count, passes: values.passes, live: values.live });
+  assert.equal(await page.evaluate(() => document.querySelector("#gl").getContext("webgl2").getError()), 0);
+  assert.deepEqual(errors, []);
+  writeFileSync(resolve(dir,"report.json"), JSON.stringify(report, null, 2) + "\n");
+  console.log(JSON.stringify({ ...report, frames: offsets.length > 1 ? [report.frames[0], report.frames.at(-1)] : report.frames }));
+} finally {
+  await browser.close();
+}
+
+// Live allocations, not total uploads. The host uses RGBA8, RGB11/11/10, RG16F, D24 and D24S8
+// (estimate 4 B/pixel each), except R8 clouds, RGBA16F and the RGBA32F joint palette.
+function trackStorage() {
+  const proto = WebGL2RenderingContext.prototype, restore = [];
+  const textures = new Map(), buffers = new Map(), targets = new Map(), bound = [], boundBuffer = {};
+  let unit = 0, wasm;
+  function hook(method, before) {
+    const original = proto[method];
+    proto[method] = function(...args) { before(...args); return original.apply(this, args); };
+    restore.push(() => { proto[method] = original; });
+  }
+  hook("activeTexture", u => { unit = u - proto.TEXTURE0; });
+  hook("bindTexture", (_,tex) => { bound[unit] = tex; });
+  hook("texImage2D", (_,level,format,w,h) => {
+    const tex = bound[unit], old = level ? textures.get(tex) : 0;
+    textures.set(tex, old + w * h * (format === proto.RGBA32F ? 16 : 4));
+  });
+  hook("texStorage2D", (_,levels,format,w,h) => {
+    let pixels = 0;
+    for (let i = 0; i < levels; i++) pixels += Math.max(1, w >> i) * Math.max(1, h >> i);
+    targets.set(bound[unit], pixels * (format === proto.R8 ? 1 : format === proto.RGBA16F ? 8 : 4));
+  });
+  hook("deleteTexture", tex => { textures.delete(tex); targets.delete(tex); });
+  hook("bindRenderbuffer", (_,rb) => { boundBuffer.rb = rb; });
+  hook("renderbufferStorage", (_,format,w,h) => targets.set(boundBuffer.rb, w*h*4));
+  hook("deleteRenderbuffer", rb => targets.delete(rb));
+  hook("bindBuffer", (target,buf) => { boundBuffer[target] = buf; });
+  hook("bufferData", (target,data) => buffers.set(boundBuffer[target], data.byteLength ?? data));
+  hook("deleteBuffer", b => buffers.delete(b));
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = async (...args) => {
+    const built = await instantiate(...args);
+    wasm = (built.instance ?? built).exports.memory;
+    return built;
+  };
+  const sum = map => [...map.values()].reduce((a,b) => a+b, 0);
+  window.finishTracking = () => {
+    for (const undo of restore) undo();
+    WebAssembly.instantiate = instantiate;
+    return { wasm: wasm?.buffer.byteLength, textures: sum(textures), targets: sum(targets), buffers: sum(buffers) };
+  };
+}
+
+// Separate static GPU queries from animation frame spacing. A readback bounds the
+// queue and gives us a wall-clock fallback when the timer extension is unavailable.
+async function profile({ count, passes, live }) {
+  const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
+  const timer = gl.getExtension("EXT_disjoint_timer_query_webgl2"), pixel = new Uint8Array(4);
+  const fence = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  let stamp;
+  const next = () => new Promise(r => requestAnimationFrame(ts => { stamp = ts; r(performance.now()); }));
+  const stats = samples => {
+    if (!samples.length) return null;
+    samples.sort((a,b) => a-b);
+    const pct = p => +samples[Math.floor(samples.length * p)].toFixed(3);
+    return { n: samples.length, p50: pct(.5), p95: pct(.95), p99: pct(.99),
+      mean: +(samples.reduce((a,b) => a+b,0)/samples.length).toFixed(3) };
+  };
+  b.view?.("lit");
+  for (let i = 0; i < 18; ++i) b.advance(0,true);
+  fence();
+  const bytes = window.finishTracking();
+  let draws = 0, triangles = 0;
+  const drawing = ["drawArrays", "drawArraysInstanced", "drawElements", "drawElementsInstanced"];
+  for (const method of drawing) {
+    const orig = gl[method];
+    gl[method] = function(...args) {
+      ++draws;
+      const vertices = method.startsWith("drawElements") ? args[1] : args[2];
+      triangles += vertices * (method.endsWith("Instanced") ? args.at(-1) : 1) / 3;
+      return orig.apply(this, args);
+    };
+  }
+  b.advance(0,true);
+  for (const method of drawing) delete gl[method];
+  fence();
+  await next();
+  const cpu = [], wall = [], gpu = [], queries = [], raf = [];
+  if (timer) gl.getParameter(timer.GPU_DISJOINT_EXT);
+  for (let i = 0; i < count; ++i) {
+    if (timer) {
+      const q = gl.createQuery();
+      gl.beginQuery(timer.TIME_ELAPSED_EXT,q);
+      queries.push(q);
+    }
+    const start = performance.now();
+    b.advance(0,true);
+    cpu.push(performance.now() - start);
+    if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
+    fence();
+    wall.push(performance.now() - start);
+  }
+  async function collect(queue, add) {
+    for (let i = 0; queue.length && i < 60; ++i) {
+      await next();
+      if (gl.getParameter(timer.GPU_DISJOINT_EXT)) return false;
+      while (queue.length && gl.getQueryParameter(queue[0],gl.QUERY_RESULT_AVAILABLE)) {
+        const q = queue.shift();
+        add(q, gl.getQueryParameter(q,gl.QUERY_RESULT) / 1e6);
+        gl.deleteQuery(q);
+      }
+    }
+    return true;
+  }
+  const disjoint = !await collect(queries, (_,ms) => gpu.push(ms));
+  if (disjoint) gpu.length = 0;
+  for (const q of queries) gl.deleteQuery(q);
+
+  // Time program groups on separate draws, never nesting elapsed queries.
+  // Per-pass numbers include transitions and should not be summed as a frame time.
+  const passMs = {};
+  if (passes && timer) {
+    const queue = [], samples = {};
+    const use = gl.useProgram.bind(gl), bind = gl.bindFramebuffer.bind(gl);
+    let group, target, frame;
+    gl.bindFramebuffer = (kind, fb) => {
+      // Close shadow queries before clearing a different framebuffer.
+      if (group && (target === 1 || target === 27) && fb?.bloodTarget !== target) {
+        gl.endQuery(timer.TIME_ELAPSED_EXT);
+        group = null;
+      }
+      target = fb?.bloodTarget;
+      bind(kind, fb);
+    };
+    gl.useProgram = program => {
+      if (group) gl.endQuery(timer.TIME_ELAPSED_EXT);
+      group = gl.createQuery();
+      const name = program.bloodName ?? "unnamed";
+      group.stage = target === 27 ? "lamp_shadow" : name === "cutout" ? (target === 1 ? "shadow_cutout" : "depth_cutout")
+        : name === "shadow" && target === 2 ? "depth" : name;
+      group.frame = frame;
+      queue.push(group);
+      gl.beginQuery(timer.TIME_ELAPSED_EXT, group);
+      use(program);
+    };
+    const n = Math.min(count, 30);
+    for (frame = 0; frame < n; ++frame) {
+      b.advance(0,true);
+      if (group) gl.endQuery(timer.TIME_ELAPSED_EXT);
+      group = null;
+      fence();
+    }
+    delete gl.useProgram;
+    delete gl.bindFramebuffer;
+    const valid = await collect(queue, (q,ms) => {
+      samples[q.stage] ??= Array(n).fill(0);
+      samples[q.stage][q.frame] += ms;
+    });
+    if (valid && !queue.length) for (const [key, samplesMs] of Object.entries(samples)) passMs[key] = stats(samplesMs);
+    for (const q of queue) gl.deleteQuery(q);
+  }
+  // Time animation separately. The default advances one tick per draw, even
+  // on a slow renderer. --live exercises real pacing, including Auto changes.
+  const targets = b.targets?.(), segments = [];
+  // Read the next set of queries only after the animation. A fence
+  // between these frames would measure the stall as well as the game.
+  const motion = [], moving = [], submit = [];
+  if (timer) gl.getParameter(timer.GPU_DISJOINT_EXT);
+  let prev = await next();
+  for (let i = 0; i < count + 6; ++i) {
+    if (timer && i >= 6) {
+      const q = gl.createQuery();
+      motion.push(q);
+      gl.beginQuery(timer.TIME_ELAPSED_EXT,q);
+    }
+    const start = performance.now();
+    if (live) b.frame(stamp);
+    else b.advance(1,true);
+    if (i >= 6) {
+      submit.push(performance.now() - start);
+      if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
+    }
+    const now = await next();
+    if (i >= 6) {
+      raf.push(now - prev);
+      if (live) {
+        const t = b.targets(), last = segments.at(-1);
+        if (last?.shadow !== t[1][0] || last.scene[0] !== t[2][0] || last.scene[1] !== t[2][1]) {
+          segments.push({ start: i - 6, scene: t[2], shadow: t[1][0], samples: [] });
+        }
+        segments.at(-1).samples.push(now - prev);
+      }
+    }
+    prev = now;
+  }
+  const motionDisjoint = !await collect(motion, (_,ms) => moving.push(ms));
+  if (motionDisjoint) moving.length = 0;
+  for (const q of motion) gl.deleteQuery(q);
+  const pacing = live ? segments.map(({ samples, ...v }) => ({ ...v, animationMs: stats(samples),
+    cpuMs: stats(submit.slice(v.start, v.start + samples.length)),
+    gpuMs: stats(moving.slice(v.start, v.start + samples.length)) })) : undefined;
+  return { bytes, draws, triangles, targets, pacing, cpuMs: stats(cpu), readbackMs: stats(wall),
+    gpuMs: stats(gpu), passMs, disjoint, missedQueries: queries.length,
+    motionGpuMs: stats(moving), motionCpuMs: stats(submit), motionDisjoint, missedMotionQueries: motion.length,
+    animationMs: stats(raf), endTick: b.tell().tick };
+}

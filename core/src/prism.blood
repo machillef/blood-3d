@@ -1,0 +1,67 @@
+/// A rigid dielectric can use the same small set of half-spaces on both
+/// GPUs. Work relative to an interior point to keep distances accurate.
+namespace b3d
+
+struct Facets { center: math.Vec3 = math.Vec3.ZERO, faces: Vec<math.Vec4> = [] }
+
+/// The solid must be closed, convex and consistently wound. Test actual
+/// positions since hard edges and UV seams duplicate the index vertices.
+fn Part.facets(p: Part) -> Option<Facets> {
+    if p.index.len() < 12 || p.index.len() > 192 { return .None }
+    let points = [p.point(i.to_u64()) for i in p.index]
+    let center = math.Vec3.ZERO
+    for point in points { center = center.add(point) }
+    center = center.scale(1.0 / points.len().to_f32())
+    let radius = 0.0f32
+    for i in 0..points.len() {
+        points[i] = points[i].sub(center)
+        radius = radius.max(points[i].length())
+    }
+    let tolerance = 0.00001 * radius
+    let open: Vec<(math.Vec3,math.Vec3)> = []
+    let faces: Vec<math.Vec4> = []
+    for i in 0..points.len()/3 {
+        let (a,b,c) = (points[3*i], points[3*i+1], points[3*i+2])
+        for (u,v) in [(a,b),(b,c),(c,a)] {
+            let back: Option<u64> = for j in 0..open.len() { if open[j] == (v,u) { break .Some(j) } } else { .None }
+            if back is .Some(j) {
+                let _ = try open.remove(j)
+            } else { open.push((u,v)) }
+        }
+        let n = b.sub(a).cross(c.sub(a)).normalize_or_zero()
+        let h = n.dot(a)
+        if !(h > tolerance) { return .None }
+        if for f in faces { if n.sub(f.truncate()).length_sq() < 1.0e-10 && (h-f.w).abs() < tolerance { break true } } else { false } { continue }
+        if faces.len() >= 32 { return .None }
+        for q in points { if n.dot(q) > h+tolerance { return .None } }
+        faces.push(n.extend(h))
+    }
+    if open.len() != 0 || faces.len() < 4 { return .None }
+    .Some(Facets { center, faces })
+}
+
+/// Append three header rows and a unit plane per facet. The sign of the
+/// skin index distinguishes this rigid part from the joint palette.
+fn Facets.write(cut: Facets, t: math.Transform, prism: Prism, mut data: Vec<f32>) -> bool {
+    if cut.faces.len() == 0 { return false }
+    let .Some(inv) = t.try_inverse() else { return false }
+    let center = t.transform_point3(cut.center)
+    if !center.is_finite() { return false }
+    let filter = linear(prism.filter)
+    let f = (prism.ior-1.0)/(prism.ior+1.0)
+    let start = data.len()
+    put3(mut data, center, prism.core)
+    put3(mut data, filter, prism.ior)
+    put3(mut data, math.Vec3.new(cut.faces.len().to_f32(), f*f, 0.0), 0.0)
+    for face in cut.faces {
+        let n = face.truncate()
+        let world = math.Vec3.new(inv.x_axis.dot(n), inv.y_axis.dot(n), inv.z_axis.dot(n))
+        let length = world.length()
+        if !(length > 0.0 && length < 1e30 && face.w/length < 1e8) {
+            data.truncate(start)
+            return false
+        }
+        put3(mut data, world.scale(1.0 / length), face.w / length)
+    }
+    true
+}

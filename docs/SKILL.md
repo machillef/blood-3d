@@ -5,7 +5,7 @@ description: Build, check and render 3D scenes without a window using blood-3d, 
 
 # blood-3d
 
-A scene is one JSON file. Editing commands read it, apply their change and write it back; read-only commands (`inspect`, `validate`, `audit`, `render`, `turnaround`, `filmstrip`, `export`, `usage`) leave it unchanged. MCP tools and CLI commands have the same names, arguments and answers.
+A scene is one JSON file. Editing commands read it, apply their change and write it back; read-only commands (`inspect`, `validate`, `audit`, `render`, `turnaround`, `filmstrip`, `export`, `pace`, `usage`) leave it unchanged. MCP tools and CLI commands have the same names, arguments and answers.
 
 - **MCP tools listed?** Use them. `render` and `turnaround` show you the picture directly. Give `out` as well to keep a PNG.
 - **Otherwise** run `blood-3d COMMAND SCENE [--argument value]`. The picture goes to a PNG that you then open. `blood-3d COMMAND --help` lists every argument.
@@ -69,7 +69,11 @@ Use `add` and `update` with a `shape` object. Keep the seed fixed when comparing
 ```
 
 - `tree`, `rock`, `terrain`, `water`, `rain` and `bolt` accept a seed. A bolt points along +Z and spans one metre before scaling. Rain falls through a volume whose base is at its node.
+- Rain accepts `splash` (0–2 metres). A positive radius makes drops disturb water and clearcoat on High, Ultra and in native pictures. Put the base of the rain volume below the lowest receiving surface.
+- Use `material.mirror_y` for a flat reflecting plane. Add `"water":{"filter":"#398eaf","caustics":0.8}` on horizontal water to see submerged meshes through the surface. The filter is the colour of white light after one metre. See [Water](rendering.md#water) for quality settings and GLB extras.
 - Road points are local XYZ positions. Use 1 step per span for a polyline or 2–32 for a smooth curve. An island has a level centre at its full height. The terrain and water overlap at the shoreline by design.
+- Inspect a GLB for unique node names. On a model instance, `"bone_offsets":[{"bone":"Sight","position":[0,0,-0.2],"rotation":[0,35,0]}]` turns the sight and its descendants 35 degrees around local Y and slides it back along its parented, animated Z axis. The offset multiplies the sampled local matrix on the right, after both clips are blended. Rigid and skinned parts use the same pose. Use `[]` to release all offsets, and validate for missing or ambiguous names.
+- Set `clip_time` in seconds on an instance to sample a clip independently of scene time. Negative values wrap. Use `null` to restore the scene clock.
 - `render` with `tick` seeks without changing the file. `step` saves the new tick. A box splits into eight pieces at its fracture tick. The pieces disappear 90 ticks later.
 - The saved camera is the destination. `intro.from` inherits any omitted fields. `ease` can be `linear`, `in`, `out`, `smooth` or `hold`. Pass `intro: {}` to clear it. `filmstrip` follows the move unless given a node or angle to frame.
 - Water, rain, the intro camera and broken boxes export at their current pose. Keep the scene JSON to replay those effects.
@@ -89,8 +93,9 @@ blood-3d watch room.json --passes 16                             # draw again af
 ## Limits
 
 - Linux. Drawing needs a Vulkan driver. `B3D_SOFTWARE=1` uses the software one, if installed. `view` needs X11, everything else works without a display.
-- GLB only, with PNG or JPEG textures inside. Drawn: colour, normal, metallic-roughness, occlusion and glow textures. Not drawn: second UV maps, shape keys and `KHR_texture_transform` (`inspect` lists them). Draco and meshopt compressed GLBs are refused as `bad_glb`.
-- At most 8 point lights. They cast shadows, and `size` softens those. A glowing surface lets their light through, any other shape around a light blocks it.
+- GLB only, with PNG or JPEG textures inside. Colour, normal, metallic-roughness and clearcoat maps use `TEXCOORD_0`. Occlusion and glow can each use `TEXCOORD_0` or `TEXCOORD_1`. Use the second set and a LINEAR minification filter for a baked lighting atlas. Shape keys and `KHR_texture_transform` remain unsupported. Draco and meshopt compressed GLBs are refused as `bad_glb`.
+- Use material `{"clearcoat":0.85,"coat_roughness":0.21}` for a layer of lacquer over the base pigment. Both factors run from 0 to 1. GLB supports the three independent textures in `KHR_materials_clearcoat`. See [rendering.md](rendering.md#clearcoat).
+- 24 local light slots. A fill whose parent is hidden frees its slot. Use `light --id beacon --spot '{"direction":[0,-1,0.5],"inner":12,"outer":21}'` to focus one. The angles are degrees from the centre. Up to 8 lights cast shadows. Give the others `"shadows": false` or pass `light --id torch --shadows false`. Glowing casings let a light through. UV1 lighting atlases keep their shadows. See [Lighting a Blood scene](rendering.md) for local light size, browser quality levels and reflections.
 - Only surfaces with a roughness below 0.5 mirror other objects. A mirror inside a mirror shows the sky, and what is mirrored has coarser textures.
 - `validate` compares boxes and rays, not exact surfaces.
 - With falling bodies, `render` can show only the saved tick and later ones.

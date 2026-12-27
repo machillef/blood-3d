@@ -1,0 +1,596 @@
+/// One lighting model for meshes and the procedural plane.
+namespace b3d_web
+
+pub const TRANSMISSION: str = r#"
+vec3 transmitted(vec3 base, float metal, vec4 thin) {
+    vec3 pigment = thin.r < 0.0 ? base*(1.0 + 0.63*(1.0-min(base,1.0))) : thin.rgb;
+    return pigment * ((1.0-metal)*thin.a);
+}
+"#
+
+pub const LIGHT_LIST: str = r#"
+precision highp int;
+#ifdef BULB_VIEW
+const bool beams = false;
+#else
+const bool beams = true;
+#endif
+uniform vec4 u_lamps[48];  // position and range, linear colour and squared radius
+uniform vec4 u_cones[24];
+uniform vec4 u_tiles[19];  // 48 column masks followed by 28 row masks
+
+uint candidates(vec2 screen) {
+    ivec2 q = clamp(ivec2(screen*vec2(48.0,28.0)),ivec2(0),ivec2(47,27));
+    return uint(u_tiles[q.x>>2][q.x&3]) & uint(u_tiles[12+(q.y>>2)][q.y&3]);
+}
+
+int next_lamp(inout uint mask) {
+    // GLSL ES 3.00 has no findLSB. A single set bit converts exactly
+    // to a power of two. Its unbiased exponent is the lamp's index.
+    uint bit = mask & (0u-mask);
+    mask ^= bit;
+    return (floatBitsToInt(float(bit)) >> 23) - 127;
+}
+"#
+
+pub const LAMP_FILTER: str = r#"
+// A bulb uses a row of six views. A narrow spotlight uses one cell.
+// Two guard texels around each view keep the PCF taps inside.
+#if !defined(TIER) || TIER >= 2
+uniform highp sampler2DShadow u_cubes;
+uniform vec4 u_rows[6];
+float from_lamp(int i, vec3 to, vec3 normal, vec3 direction) {
+    float row = u_rows[i>>2][i&3];
+    if (row == 0.0) return 1.0;
+    vec2 atlas = vec2(textureSize(u_cubes,0));
+    float w = atlas.x/6.0;
+    vec3 a = abs(to);
+    bool focused = beams && row < 0.0;
+    vec3 axis, up;
+    float width = 1.0;
+    float distance_z = max(a.x,max(a.y,a.z));
+    if (focused) {
+        vec4 cone = u_cones[i];
+        axis = normalize(cone.xyz);
+        vec3 c = abs(cone.xyz);
+        up = c.y > max(c.x,c.z) ? vec3(0,0,1) : vec3(0,1,0);
+        width = sqrt(max(0.001,dot(c,c)/(cone.w*cone.w)-1.0));
+        distance_z = dot(-to,axis);
+    }
+    float texel = 2.0*distance_z*width/(w-4.0);
+    float nl = dot(normal,direction);
+    float bias = 1.0+1.6*(1.0-abs(nl));
+    vec3 q = (nl < 0.0 ? -normal : normal)*(texel*bias)-to;
+    a = abs(q);
+    float depth = focused ? dot(q,axis) : max(a.x,max(a.y,a.z));
+    if (depth <= 0.004) return 1.0;
+    vec3 face;
+    if (focused) {
+        vec3 right = normalize(cross(axis,up));
+        vec2 xy = vec2(dot(q,right),dot(q,cross(right,axis))) / (depth*width);
+        float cell = -row-1.0;
+        face = vec3(clamp(xy,-1.0,1.0),mod(cell,6.0));
+        row = 1.0+floor(cell/6.0);
+    } else face = cube_face(q);
+    vec2 uv = (vec2(face.z+0.5,row-0.5)*w + (0.5*w-2.0)*face.xy)/atlas;
+    float z = 1.0-0.004/depth;
+    vec2 t = 0.65/atlas;
+    return 0.25*(texture(u_cubes,vec3(uv+t,z))+texture(u_cubes,vec3(uv-t,z))+
+        texture(u_cubes,vec3(uv+vec2(-t.x,t.y),z))+texture(u_cubes,vec3(uv+vec2(t.x,-t.y),z)));
+}
+#endif
+"#
+
+/// Receivers and projected ink share a light path. The layer's
+/// premultiplied coverage controls how much scattered light to restore.
+priv const AIR_PATH: str = r#"
+uniform vec4 u_eye;
+uniform vec4 u_sun_dir;    // xyz=dir, w=texel_world
+uniform vec4 u_sun_color;
+uniform vec4 u_horizon;    // xyz=horizon, w=floor_y
+uniform vec4 u_fog;        // x=start, y=end, z=passes, w=look
+uniform vec4 u_frame;   // inverse resolution, shadow resolution, sun size
+uniform highp sampler2D u_haze;
+uniform vec4 u_air; // vertical optical depth, inverse scale height, camera column, density
+#ifdef BULB_VIEW
+#define parallel_view false
+#else
+#define parallel_view (u_lens.z < 0.0)
+#endif
+#define aerial (u_air.x > 0.0)
+
+// Analytic extinction removes low-resolution stair steps at silhouettes.
+// The normalised scattering colour varies much more slowly than visibility.
+float column(float height) {
+    return min(0.0,height) - exp(-clamp(height,0.0,4.0));
+}
+float extinction(vec3 at, float depth, float slope) {
+    float end = (at.y-u_horizon.w)*u_air.y;
+    float start = parallel_view ? column(end + max(depth,0.0)*u_air.y*slope) : u_air.z;
+    float air;
+    if (abs(slope) < 0.0001) {
+        float d = parallel_view ? max(0.0,depth) : distance(at,u_eye.xyz);
+        air = end > 4.0 ? 0.0 : d*u_air.w*exp(-max(end,0.0));
+    } else {
+        air = (start-column(end))*u_air.x/slope;
+    }
+    return 1.0-exp(-max(air,0.0));
+}
+
+vec4 air_path(vec3 at, float depth, vec3 v, vec2 uv) {
+    vec4 haze = textureLod(u_haze,uv,0.0);
+    float amount = extinction(at,depth,v.y);
+    // A nearby silhouette can contribute almost no optical depth
+    // but still catch an entire point light. Do not stretch that
+    // light along a much longer ray. Fill the gap with sky and sun.
+    float scale = min(1.5, amount / max(0.0001, haze.a));
+    float phase = 0.106 / (1.16 + 0.8*dot(v,u_sun_dir.xyz));
+    vec3 sky = 0.38*u_horizon.rgb + 0.5*phase*u_sun_color.rgb;
+    vec3 in_light = haze.rgb*scale + sky*max(0.0, amount-haze.a*scale);
+    return vec4(in_light,1.0-amount);
+}
+"#
+
+priv const ATMOSPHERE: str = r#"
+vec3 through_air(vec3 sum, float cover, vec3 at, float depth, vec3 v, int view) {
+    if (aerial) {
+        vec4 path = air_path(at,depth,v,gl_FragCoord.xy*u_frame.xy);
+        if (view == 9) return 6.0*path.rgb;
+        sum = sum*path.a + cover*path.rgb;
+    } else if (view == 9) return vec3(0.0);
+    if (u_fog.y > 0.0) sum = mix(sum, cover*u_horizon.rgb, smoothstep(u_fog.x,u_fog.y,distance(at,u_eye.xyz)));
+    return sum;
+}
+"#
+
+pub const LIGHT: str = r#"
+uniform mat4 u_sun_vp;
+uniform vec4 u_zenith;     // xyz=zenith, w=lamp_count
+uniform vec4 u_ground;     // xyz=ground, w=exposure
+uniform vec4 u_marks[4];   // centre and radius, then colour and height
+#include_tiles
+
+uniform highp sampler2DShadow u_sun_map; // The card compares, with all the digits it has.
+
+uniform sampler2D u_contact;
+uniform int u_footprint;
+uniform vec4 u_forward;
+uniform vec4 u_maps; // relief, shade, packed ORM, polished
+uniform vec4 u_surface; // contact strength, probe mix, quality, diagnostic
+#ifdef TIER
+#define settings vec4(u_surface.x, float(TIER > 0), float(TIER), 0.0)
+const float solar_size = 1.0;
+#else
+#define settings u_surface
+#define solar_size u_frame.w
+#endif
+#if defined(TIER) && !defined(SHEET)
+const vec4 u_thin = vec4(0.0);
+#else
+uniform vec4 u_thin; // transmitted colour, fraction. Negative red selects the pigment.
+#endif
+#ifdef SHEET
+const bool backlit = true;
+#else
+#define backlit (u_thin.a > 0.0)
+#endif
+#if defined(TIER) && TIER < 2
+const bool contacts = false;
+#else
+#define contacts (u_footprint > 0)
+#endif
+#include_lens
+#include_atmosphere
+#include_probe
+#include_filter
+#include_transmission
+
+#include_cubes
+
+vec3 sky_col(vec3 dir) {
+    return mix(u_horizon.rgb, u_zenith.rgb, smoothstep(0.0, 0.7, dir.y));
+}
+
+// Tent PCF with pairs of adjacent weights folded into each bilinear comparison.
+// Work in texels, keeping the kernel centred as the receiver crosses a texel.
+float sun_vis(vec3 at, vec3 flat_n) {
+    float side = clamp(dot(flat_n, u_sun_dir.xyz), 0.02, 1.0);
+    float sine = sqrt(max(0.0, 1.0 - side * side));
+    float slope = min(sine / side, 3.0);
+    float size = u_frame.z;
+    float step_m = u_sun_dir.w * (2048.0 / size);
+    bool wide = settings.z >= 3.0 && solar_size > 0.5;
+    float bias = wide ? 1.35 : 1.0;
+    vec3 lifted = at + flat_n * step_m * (0.32 + 1.18*sine) * bias;
+    vec3 sc = (u_sun_vp * vec4(lifted,1.0)).xyz;
+    float z = sc.z - (0.22 + 0.53*slope) * bias * 0.5 / size;
+    vec2 uv = sc.xy * 0.5 + 0.5;
+    if (any(lessThan(uv,vec2(0.0))) || any(greaterThan(uv,vec2(1.0))) || z <= 0.0 || z >= 1.0) return 1.0;
+    if (settings.z < 0.5 || solar_size == 0.0) return texture(u_sun_map,vec3(uv,z));
+    vec2 pos = uv * size - 0.5;
+    vec2 base = floor(pos) + 0.5;
+    vec2 f = fract(pos);
+    if (!wide) {
+        vec2 a = 3.0 - 2.0*f, b = 1.0 + 2.0*f;
+        vec2 p = (base - 1.0 + (2.0-f)/a) / size;
+        vec2 q = (base + 1.0 + f/b) / size;
+        return (a.x*a.y*texture(u_sun_map,vec3(p,z)) +
+                b.x*a.y*texture(u_sun_map,vec3(q.x,p.y,z)) +
+                a.x*b.y*texture(u_sun_map,vec3(p.x,q.y,z)) +
+                b.x*b.y*texture(u_sun_map,vec3(q,z))) / 16.0;
+    }
+    vec2 a = 3.0 - 2.0*f, b = 1.0 + 2.0*f;
+    vec2 p = (base - 2.0 + (2.0-f)/a) / size;
+    vec2 q = (base + (2.0+f)*0.2) / size;
+    vec2 r = (base + 2.0 + f/b) / size;
+    return (a.x*a.y*texture(u_sun_map,vec3(p,z)) + 5.0*a.y*texture(u_sun_map,vec3(q.x,p.y,z)) + b.x*a.y*texture(u_sun_map,vec3(r.x,p.y,z))
+          + a.x*5.0*texture(u_sun_map,vec3(p.x,q.y,z)) + 25.0*texture(u_sun_map,vec3(q,z)) + b.x*5.0*texture(u_sun_map,vec3(r.x,q.y,z))
+          + a.x*b.y*texture(u_sun_map,vec3(p.x,r.y,z)) + 5.0*b.y*texture(u_sun_map,vec3(q.x,r.y,z)) + b.x*b.y*texture(u_sun_map,vec3(r,z))) / 81.0;
+}
+
+float sunlight(vec3 at, vec3 flat_n, vec2 broad) {
+    return clear_sun(at) * (broad.x + (1.0 - broad.y) * sun_vis(at,flat_n));
+}
+
+// Average the GGX peak over a disc in half-vector space. aperture is
+// sine squared of the angular radius, area converts projected to solid angle.
+// As the light overtakes the lobe, use distance from the reflection ray
+// so a round emitter stays round at grazing angles.
+float distribution(float d, float a2, float nv, float alignment, float aperture) {
+    if (settings.z < 2.0 || aperture <= 0.0) return a2 / (d*d);
+    float s = min(1.0,aperture);
+    float area = 2.0 / (1.0 + sqrt(1.0-s));
+    float stretch = (1.0-a2) / max(nv,0.05);
+    float b2 = 0.25*s*area*stretch;
+    float radial = a2 + 0.5*stretch*max(0.0,1.0-alignment);
+    float t = mix(d,radial,b2/(3.0*a2+b2)) - b2;
+    float r = sqrt(t*t + 4.0*a2*b2);
+    // Rationalize the disc integral on the side where r-t cancels.
+    // Keep the mirror footprint. For rough metal the centre cosine
+    // overweights a wide source. At unit roughness a hemisphere gives
+    // 4*(1-log(2)) times the point response at normal incidence, not 2.
+    float gain = mix(area,1.0,0.77258872*a2);
+    return gain / r * (t >= 0.0 ? 2.0*a2/(r+t) : 0.5*(r-t)/b2);
+}
+
+vec3 ggx_spec(vec3 n, vec3 v, vec3 l, float rough, vec3 f0, float aperture) {
+    vec3 h = normalize(v + l);
+    float nl = max(dot(n, l), 0.0);
+    float nv = max(dot(n, v), 1e-3);
+    float nh = max(dot(n, h), 0.0);
+    float a = clamp(rough * rough, 0.003, 1.0);
+    float d = nh * nh * (a * a - 1.0) + 1.0;
+    float peak = distribution(d,a*a,nv,dot(l,reflect(-v,n)),aperture);
+    float k = a * 0.5;
+    float vis = 0.25 / ((nl * (1.0 - k) + k) * (nv * (1.0 - k) + k));
+    float edge = 1.0 - clamp(dot(v,h), 0.0, 1.0);
+    float edge2 = edge*edge;
+    vec3 f = f0 + (1.0 - f0) * (edge2*edge2*edge);
+    return f * min(peak * (1.0 / 3.14159265) * vis * nl, 60.0);
+}
+
+vec3 env_around(vec3 r, float rough) {
+    float blur = 0.04 + rough * 0.9;
+    vec3 far_c = mix(u_ground.rgb, sky_col(normalize(vec3(r.x, max(r.y, 0.0) + rough * 0.3, r.z))), smoothstep(-blur, blur, r.y));
+    return far_c + u_sun_color.rgb * 0.22 * pow(max(dot(r, u_sun_dir.xyz), 0.0), mix(20.0, 3.0, rough));
+}
+
+#ifdef PLANAR
+uniform sampler2D u_mirror;
+uniform sampler2D u_bottom;
+uniform vec4 u_water;
+uniform mat4 u_view_proj;
+
+void underwater(vec3 n, vec3 v, inout vec3 pigment, inout vec3 glow) {
+    vec2 uv = gl_FragCoord.xy*u_frame.xy;
+    vec4 bed = textureLod(u_bottom,uv,0.0);
+    if (bed.a >= 0.999) return;
+    vec3 flat_ray = refract(-v,vec3(0,1,0),0.75);
+    vec3 ray = refract(-v,dot(n,v)>0.0 ? n : vec3(0,1,0),0.75);
+    // Flat refraction is already in the projection. Move only by the
+    // difference due to a wave slope, and fade at the edge of the view.
+    float depth = bed.a/(1.0-bed.a);
+    vec3 step_ray = ray/max(-ray.y,0.05) - flat_ray/(-flat_ray.y);
+    vec4 drift = u_view_proj*vec4(step_ray*min(depth,4.0),0.0);
+    vec2 move = (drift.xy-(2.0*uv-1.0)*drift.w)*(0.5*gl_FragCoord.w);
+    vec2 point = uv+move;
+    vec2 border = min(point,1.0-point);
+    vec4 displaced = textureLod(u_bottom,point,0.0);
+    float blend = smoothstep(0.0,0.018,min(border.x,border.y));
+    bed = mix(bed,displaced,blend);
+    if (bed.a >= 0.999 || ray.y >= -0.001) return;
+    float travel = max(0.0,bed.a/(1.0-bed.a) + (v_world.y-u_scroll.w))/(-ray.y);
+    vec3 transmit = exp2(log2(max(u_water.rgb,vec3(1e-6)))*travel);
+    float entering = 0.96*(1.0-pow(clamp(1.0-dot(n,v),0.0,1.0),5.0));
+    pigment *= 1.0-transmit;
+    glow += bed.rgb*8.0*entering*transmit;
+}
+#endif
+vec3 reflected(vec3 light, vec3 n, float rough) {
+#ifdef PLANAR
+    // Project the change of normal onto the camera axes. A short screen-space
+    // offset breaks up the image on wavelets. Fade back to the sky at the edge.
+    vec2 uv = gl_FragCoord.xy * u_frame.xy;
+    // Divide the projected world-space displacement by clip.w. A single
+    // limit in pixel space keeps steep waves round on a wide canvas.
+    vec2 delta = (u_view_proj * vec4(n.x,0.0,n.z,0.0)).xy * (0.32 * gl_FragCoord.w);
+    vec2 pixels = delta * vec2(u_frame.y / u_frame.x, 1.0);
+    vec2 at = uv + delta * (0.025 * inversesqrt(max(0.025*0.025,dot(pixels,pixels))));
+    vec4 scene = texture(u_mirror,at);
+    vec2 edge = min(at,1.0-at);
+    float weight = smoothstep(0.0,0.035,min(edge.x,edge.y)) * (1.0-smoothstep(0.30,0.76,rough));
+    light += weight*(scene.rgb*8.0 - light*scene.a);
+#endif
+    return light;
+}
+
+uniform highp sampler2D u_local;
+uniform vec4 u_box; // capture position and strength
+#ifdef PRISM
+uniform vec4 u_hull[35];  // centre and radius, filter and IOR, plane count and F0, planes
+#endif
+uniform vec4 u_half; // half extents
+vec4 local_layer(vec2 p, float i) {
+    float pad = 1.0 / float(textureSize(u_local,0).y);
+    vec2 uv = clamp(p,vec2(pad),vec2(1.0-pad));
+    return textureLod(u_local,vec2((uv.x+i-1.0)/6.0,0.5*uv.y+0.5),0.0);
+}
+
+vec4 enclosure(vec3 at, vec3 r, float level, out float fade) {
+    // Intersect the reflection ray with the walls, then look from
+    // the capture point to that hit. Fade out before leaving the box.
+    vec3 p = at-u_box.xyz;
+    vec3 edge = abs(p)/u_half.xyz;
+    fade = u_box.w*(1.0-smoothstep(0.84,1.0,max(max(edge.x,edge.y),edge.z)));
+    vec3 t = (u_half.xyz - p*sign(r))/max(abs(r),vec3(1e-5));
+    vec3 hit = p + r*min(min(t.x,t.y),t.z);
+    vec2 lookup = sky_uv(hit);
+    vec4 sharp = level >= 1.0 ? local_layer(lookup,floor(level)) :
+        textureLod(u_local,face_uv(hit,1.0/float(textureSize(u_local,0).y))*vec2(1.0,0.5),0.0);
+    vec4 local = mix(sharp,local_layer(lookup,min(5.0,floor(level)+1.0)),fract(level));
+    return local;
+}
+
+vec3 indirect(vec3 at, vec3 n, vec3 v, float rough, vec3 diffuse, vec3 f0, float ao, bool varnish) {
+    float nv = clamp(dot(n,v), 0.0, 1.0);
+    vec3 r = reflect(-v,n);
+    float spec_ao = clamp(pow(nv + ao, exp2(-16.0 * rough - 1.0)) - 1.0 + ao, 0.0, 1.0);
+    vec3 env = vec3(0.0);
+    if (settings.y > 0.0) {
+        vec2 uv = sky_uv(r);
+        float level = rough * 5.0;
+        vec3 w = mix(layer(uv, floor(level)), layer(uv, min(floor(level)+1.0,5.0)), fract(level));
+        vec2 brdf = layer(vec2(nv,rough), 7.0).rg;
+        vec3 gain = 1.0 + f0 * (1.0 / max(0.28,brdf.x+brdf.y) - 1.0);
+        vec3 ambient = sky_light(layer(sky_uv(n),6.0));
+        float sun = max(dot(r, u_sun_dir.xyz),0.0);
+        vec3 halo = 0.075 * u_sun_color.rgb * pow(sun, mix(18.0,3.0,rough));
+        vec3 spec = sky_light(w) + halo;
+#ifdef POLISHED
+        const bool receive = true;
+#elif defined(COAT) && defined(TIER)
+        bool receive = TIER == 2 && (varnish || u_maps.w > 0.0);
+#elif defined(TIER)
+        const bool receive = TIER == 3;
+#else
+        bool receive = settings.z >= 3.0 || ((varnish || u_maps.w > 0.0) && !backlit);
+#endif
+        if (receive && u_box.w > 0.0) {
+            float fade;
+            vec4 local = enclosure(at,r,level,fade);
+            vec4 fill = local_layer(sky_uv(n),6.0);
+            spec += fade*(8.0*local.rgb - local.a*spec);
+            ambient += 0.38*fade*(8.0*fill.rgb - fill.a*ambient);
+        }
+        env = ambient * diffuse * ao;
+        env += reflected(spec, n, rough) * (f0 * brdf.x + brdf.y) * spec_ao * gain;
+        if (settings.y == 1.0) return env;
+    }
+    vec3 top = mix(u_horizon.rgb, u_zenith.rgb, 0.4);
+    vec3 fill = diffuse * mix(u_ground.rgb, top, 0.5 + 0.5*n.y) * ao;
+    vec4 q = rough * vec4(-1.0, -0.0275, -0.572, 0.022) + vec4(1.0, 0.0425, 1.04, -0.04);
+    float e = min(q.x * q.x, exp2(-9.28 * nv)) * q.x + q.y;
+    fill += reflected(env_around(r, rough), n, rough) * spec_ao * (f0 * (-1.04 * e + q.z) + (1.04 * e + q.w));
+    return mix(fill, env, settings.y);
+}
+
+// Bilinear interpolation would blend foreground and background depth.
+// Test each of the four candidates against this fragment before weighting it.
+vec3 contact_at(float z) {
+    vec2 p = gl_FragCoord.xy / float(u_footprint) - 0.5;
+    ivec2 base = ivec2(floor(p)), edge = textureSize(u_contact,0) - 1;
+    vec2 f = fract(p);
+    vec4 sum = vec4(0.0);
+    float scale = 1.0 / max(1e-5, radius(z)*0.16);
+    for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) {
+        ivec2 cell = clamp(base+ivec2(x,y), ivec2(0), edge);
+        vec4 c = texelFetch(u_contact,cell,0);
+        vec2 w = 1.0 - abs(f-vec2(x,y));
+        float diff = (c.y-z)*scale;
+        float weight = w.x*w.y / (1.0+diff*diff);
+        sum += vec4(1.0-c.x,1.0,c.zw)*weight;
+    }
+    return sum.xzw / max(0.08,sum.y);
+}
+
+// Ground markings follow steps and banks. The centre stays clear, with a
+// thin line and eight short ticks at the limit. Derivatives adapt it to zoom.
+vec3 ground_mark(vec3 c, vec3 at, float facing, vec4 ring, vec4 ink) {
+    if (ring.w <= 0.0) return c;
+    vec3 p = at - ring.xyz;
+    float d = ring.w - length(p.xz);
+    float a = clamp(0.68 * fwidth(d), 0.009, 0.057);
+    float cover = (1.0-smoothstep(0.53*ink.w, ink.w, abs(p.y))) * smoothstep(0.32,0.73,facing);
+    float line = 1.0 - smoothstep(0.014, 0.014+a, abs(d));
+    vec2 q = abs(p.xz);
+    float cut = min(min(q.x,q.y),0.7071*abs(q.x-q.y));
+    float tick = 1.0 - smoothstep(0.013,0.013+a,cut);
+    line = max(line, tick * (1.0-smoothstep(0.11,0.12+a,abs(d-0.047))));
+    float field = smoothstep(-a, a, d) * (0.034 + 0.17*(1.0-smoothstep(0.0,0.33,d)));
+    return c + cover * (ink.rgb * field + (ink.rgb+0.115) * line * 1.39);
+}
+
+#if defined(COAT) || defined(PLANAR)
+uniform vec4 u_shower; // local extents, splash radius
+uniform vec4 u_grid; // columns, rows, streak count, strength
+uniform vec4 u_volume[3];
+uniform vec4 u_drop[64]; // within cell XY, phase at the base, period
+vec3 rainfall(vec3 at, vec3 n) {
+    if (u_shower.w <= 0.0) return n;
+    vec4 q = vec4(at,1.0);
+    vec3 p = vec3(dot(q,u_volume[0]),dot(q,u_volume[1]),dot(q,u_volume[2]));
+    // Follow the wind back to the centre layer of the volume.
+    p.x -= 0.25*(0.5*u_shower.y-p.y);
+    vec2 grid = (p.xz/u_shower.xz+0.5)*u_grid.xy;
+    if (any(lessThan(grid,vec2(0.0))) || any(greaterThanEqual(grid,u_grid.xy)) || p.y < 0.0 || p.y > u_shower.y) return n;
+    int i = int(grid.y)*int(u_grid.x)+int(grid.x);
+    if (float(i) >= u_grid.z) return n;
+    vec4 drop = u_drop[(i+19*(i>>6))&63];
+    vec2 off = (fract(grid)-drop.xy)*(u_shower.xz/u_grid.xy);
+    float age = fract(drop.z + p.y/u_shower.y)*drop.w / (0.19+u_shower.w*0.82);
+    float d = length(off)/u_shower.w;
+    if (age >= 1.0 || d >= 1.0) return n;
+    float front = age*(1.32-0.32*age);
+    float delta = d-front;
+    float damp = smoothstep(0.0,0.19,age)*(1.0-age);
+    float slope = 0.225*damp*exp2(-23.0*delta*delta)*sin(17.0*delta);
+    vec3 normal = normalize(u_volume[1].xyz);
+    vec3 tilt = normalize(u_volume[0].xyz)*off.x + normalize(u_volume[2].xyz)*off.y;
+    float gain = u_grid.w*smoothstep(0.45,0.94,dot(normal,n))*(1.0-smoothstep(0.81,1.0,d));
+    return normalize(n+gain*slope*tilt/max(0.09*u_shower.w,length(off)));
+}
+#endif
+
+#ifdef COAT
+uniform vec4 u_coat;
+uniform sampler2D u_coat_map;
+uniform sampler2D u_coat_rough;
+uniform sampler2D u_coat_normal;
+#endif
+
+vec3 shade_pbr(vec3 v, vec3 at, vec3 n, vec3 flat_n, vec3 albedo, float metal, float rough, float ao, vec3 emission, bool solid) {
+    float depth = eye_depth(gl_FragCoord.z);
+    vec3 soft = vec3(0.0);
+    if (solid && contacts) {
+        soft = contact_at(depth);
+        // A baked crevice and a screen-space crevice may be the same occluder.
+        ao = min(ao, max(0.08, 1.0 - soft.x * u_surface.x));
+    }
+#ifdef PLANAR
+    if (u_water.a > 0.0) n = rainfall(at,n);
+#endif
+    int view = int(settings.w);
+    if (view == 1) return vec3(u_lens.z > 0.0 ? depth / (u_lens.z * 100.0) : 0.5 + depth / (2.0*u_lens.w));
+    if (view == 2) return n * 0.5 + 0.5;
+    if (view == 3) return vec3(ao);
+    // A normal map changes the response but not which side of a sheet
+    // the sun is on. The prepass only estimates penumbra on the visible side.
+    bool behind = backlit && dot(flat_n,u_sun_dir.xyz) < 0.0;
+    vec3 face = behind ? -flat_n : flat_n;
+    vec2 penumbra = behind ? vec2(0.0) : soft.yz;
+    if (view == 4) return vec3(sunlight(at,face,penumbra));
+    if (view == 5) return vec3(rough);
+    if (view == 8) return pow(max(albedo,vec3(0.0)),vec3(1.0/2.2));
+
+#ifdef PLANAR
+    if (u_water.a > 0.0 && flat_n.y > 0.0) {
+        underwater(n,v,albedo,emission);
+        metal = 0.0;
+    }
+#endif
+    vec3 through = transmitted(albedo,metal,u_thin);
+    vec3 diffuse = albedo * (1.0 - metal) * (1.0-u_thin.a);
+#ifdef PRISM
+    // A solid dielectric transmits the diffuse portion through its body.
+    vec3 f0 = vec3(u_hull[2].y);
+    diffuse = vec3(0.0);
+#else
+    vec3 f0 = mix(vec3(0.04), albedo, metal);
+#endif
+    vec3 sum = indirect(at,n,v,rough,diffuse,f0,ao,false);
+    if (backlit) {
+        vec3 back = mix(u_ground.rgb,mix(u_horizon.rgb,u_zenith.rgb,0.4),0.5-0.5*n.y);
+        if (settings.y > 0.0) back = mix(back, sky_light(layer(sky_uv(-n),6.0)), settings.y);
+        sum += through * ao * back;
+    }
+#ifdef COAT
+    // The glTF layer sits above both the base BRDF and emission. Its
+    // Fresnel weight depends only on the eye and the coating normal.
+    float coverage = u_coat.x * texture(u_coat_map, v_uv).r;
+    float cr = max(0.04, u_coat.y * texture(u_coat_rough, v_uv).g);
+    vec3 cn = flat_n;
+    if (u_coat.z != 0.0) {
+        float side = gl_FrontFacing == (u_extra.w > 0.0) ? 1.0 : -1.0;
+        vec4 layer = mapped(flat_n * side,texture(u_coat_normal,v_uv).xyz,u_coat.z,cr);
+        cn = layer.xyz * side;
+        cr = layer.w;
+    }
+    cn = rainfall(at,cn);
+    float edge = 1.0 - min(abs(dot(cn,v)),1.0);
+    float weight = coverage * (0.04 + 0.96 * edge*edge*edge*edge*edge);
+    vec3 shell = indirect(at,cn,v,cr,vec3(0.0),vec3(1.0),ao,true);
+    if (view == 6) return mix(sum,shell,weight);
+    bool coat_sun = dot(cn,u_sun_dir.xyz) > 0.0;
+#else
+    if (view == 6) return sum;
+    const bool coat_sun = false;
+#endif
+    sum += emission;
+    float nl = dot(n,u_sun_dir.xyz);
+    if (nl > 0.0 || backlit || coat_sun) {
+        float vis = sunlight(at,face,penumbra);
+        vec3 response = nl > 0.0 ? diffuse / 3.14159265 * nl + ggx_spec(n,v,u_sun_dir.xyz,rough,f0,u_sun_color.w)
+            : through / 3.14159265 * -nl;
+        sum += vis * u_sun_color.rgb * response;
+#ifdef COAT
+        if (coat_sun) shell += vis * u_sun_color.rgb * ggx_spec(cn,v,u_sun_dir.xyz,cr,vec3(1),u_sun_color.w);
+#endif
+    }
+
+    if (view == 10) {
+        sum = vec3(0.0);
+#ifdef COAT
+        shell = vec3(0.0);
+#endif
+    }
+    uint lamps = candidates(gl_FragCoord.xy*u_frame.xy);
+    while (lamps != 0u) {
+        int i = next_lamp(lamps);
+        vec4 lp = u_lamps[i * 2];
+        vec4 lc = u_lamps[i * 2 + 1];
+        vec3 to = lp.xyz - at;
+        float d2 = max(dot(to, to), 1e-4);
+        if (d2 >= lp.w * lp.w) continue;
+        vec3 l = to * inversesqrt(d2);
+        float ratio = d2 / (lp.w * lp.w);
+        float angle = beams ? clamp(dot(u_cones[i],vec4(-l,1.0)),0.0,1.0) : 1.0;
+        if (angle <= 0.0) continue;
+        float fade = angle * (1.0 - ratio * ratio);
+        fade *= fade;
+        float front = max(dot(n, l), 0.0);
+#ifdef COAT
+        bool coat_lit = dot(cn,l) > 0.0;
+#else
+        const bool coat_lit = false;
+#endif
+        if (!backlit && ((!coat_lit && front <= 0.0) || dot(flat_n,l) <= -0.05)) continue;
+#if !defined(TIER) || TIER >= 2
+        fade *= from_lamp(i,to,flat_n,l);
+#endif
+        vec3 flux = lc.rgb * fade / max(d2,max(0.01,lc.w));
+#ifdef COAT
+        if (coat_lit) shell += flux * ggx_spec(cn,v,l,cr,vec3(1),lc.w/d2);
+#endif
+        if (backlit && front <= 0.0) sum += flux * (through / 3.14159265 * -dot(n,l));
+        if (front <= 0.0) continue;
+        sum += flux * (diffuse / 3.14159265 * front + ggx_spec(n,v,l,rough,f0,lc.w/d2));
+    }
+#ifdef COAT
+    sum = mix(sum,shell,weight);
+#endif
+    if (view == 10) return sqrt(max(sum,vec3(0.0)));
+    sum = ground_mark(sum, at, flat_n.y, u_marks[0], u_marks[1]);
+    sum = ground_mark(sum, at, flat_n.y, u_marks[2], u_marks[3]);
+    return through_air(sum,1.0,at,depth,v,view);
+}
+"#

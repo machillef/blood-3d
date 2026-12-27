@@ -10,6 +10,42 @@ fn codes(s: Scene) -> str needs { std.sys.Fs } {
     std.text.join(["${f.item}:${f.code}" for f in check(s, lib, cast, 1.5)], " ")
 }
 
+test "a reflection box sees only its rigid set at rest, regardless of the first rendered tick" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = scene_of(r#"{"id":"map","reflection_box":{"center":[0,2,0],"size":[12,5,9]}},
+            {"id":"door","parent":"map","shape":{"kind":"box"},"motion":[{"kind":"spin","amount":120}]},
+            {"id":"tower","shape":{"kind":"box"}} "#)?
+        assert s.reflection_set().is_none()
+        s.air.probe = 1.0
+        let .Some((root,_,key)) = s.reflection_set() else { assert false; return }
+        std.sys.Fs.write_atomic("/set.json", pretty(scene_json(s)))?
+        let stage = Stage.open("/set.json")?
+        let .Some(box) = stage.scene.nodes[root].reflection_box else { assert false; return }
+        assert root == 0 && box.size.y == 5.0
+        let start = stage.scenery(root)?
+        stage.scene.tick = 31
+        stage.scene.nodes[1].paint.strength = 2.8
+        stage.scene.nodes[1].position.x = 19.0
+        let _ = stage.spawn(1)
+        stage.scene.air.exposure = 2.5
+        let .Some((_,_,later)) = stage.scene.reflection_set() else { assert false; return }
+        let next = stage.scenery(root)?
+        assert key == later && next.draws.len() == DRAW_WORDS && next.parts == start.parts
+        stage.scene.sun.azimuth += 40.0
+        let .Some((_,_,sunset)) = stage.scene.reflection_set() else { assert false; return }
+        assert key != sunset
+        stage.scene.nodes[root].hidden = true
+        assert stage.scene.reflection_set().is_none()
+        assert (try read_node(js(r#"{"id":"bad","reflection_box":{"size":[3,0,4]}}"#))).is_err()
+        for body in [
+            r#"{"id":"moving","reflection_box":{"size":[4,4,4]},"motion":[{"kind":"spin","amount":90}]}"#
+            r#"{"id":"break","reflection_box":{"size":[4,4,4]},"shape":{"kind":"box"},"fracture":{"tick":32}}"#
+        ] {
+            assert (try read_node(js(body))).is_err()
+        }
+    }
+}
+
 test "every shape is closed, faces outwards and stands on its origin" {
     let all: Vec<Shape> = [.Box { size: math.Vec3.new(1.0, 2.0, 3.0), bevel: 0.0 }, .Box { size: math.Vec3.ONE, bevel: 0.1 }, .Sphere(0.5), .Cylinder { radius: 0.5, top: 0.5, height: 1.0, bevel: 0.0 }
         .Cylinder { radius: 0.5, top: 0.0, height: 1.0, bevel: 0.0 }, .Cylinder { radius: 0.5, top: 0.3, height: 1.0, bevel: 0.05 }, .Capsule { radius: 0.3, height: 1.5 }, .Torus { radius: 1.0, tube: 0.2 }]
@@ -151,4 +187,28 @@ test "a fitted camera sees every corner and fills the picture" {
         }
         assert edge <= 0.9201 && edge > 0.9199
     } }
+}
+
+test "light bounds and colour controls round trip, blend and reject impossible values" {
+    let a = read_air(js(r#"{"bloom_threshold":1.45,"warmth":-0.5,"contrast":1.1,"saturation":0.8,"probe":0.4,"contact":0.6,"haze":0.03125,"haze_height":4,"clouds":0.5}"#))?
+    let b = read_air(air_json(a))?
+    assert b.bloom_threshold == 1.45 && b.warmth == -0.5 && b.contrast == 1.1 && b.saturation == 0.8 && b.probe == 0.4 && b.contact == 0.6
+    let c = b.transition(Air {}, 0.5, .Linear)
+    assert c.haze == 0.015625 && c.haze_height == 3.0 && c.clouds == 0.25
+    assert c.warmth == -0.25 && c.probe == 0.2 && c.contact == 0.8
+    let sun = read_sun(sun_json(Sun { shadow_radius: 18.0, shadow_center: math.Vec3.X }))?
+    assert sun.shadow_radius == 18.0 && sun.shadow_center == math.Vec3.X
+    for field in [r#""bloom_threshold":-1"#, r#""warmth":2"#, r#""contrast":0"#, r#""saturation":3"#, r#""probe":2"#, r#""contact":-1"#, r#""haze":4"#, r#""haze_height":0"#, r#""clouds":-0.1"#] {
+        assert (try read_air(js("{$field}"))).is_err()
+    }
+    assert (try read_sun(js(r#"{"shadow_radius":-1}"#))).is_err()
+}
+
+test "scroll UV0 at the simulation tick but leave a baked atlas fixed" {
+    let paint = read_paint(js("{\"scroll\":[-0.25,0.625],\"mirror_y\":-0.5}"), "river")?
+    assert paint_json(paint).encode() == "{\"scroll\":[-0.25,0.625],\"mirror_y\":-0.5}"
+    let k = painted(Material { shade_uv1: true }, paint)
+    assert k.mirror_y == .Some(-0.5)
+    assert offsets(k,120) == math.Vec3.new(-0.5,0.25,1.0)
+    assert offsets(k,480) == math.Vec3.new(0.0,0.0,1.0)
 }

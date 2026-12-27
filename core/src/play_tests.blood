@@ -54,10 +54,25 @@ impl Game for Counter {
     fn tick(mut g: Counter, mut s: Stage, i: Input) {
         let _ = s.scene.tick
         g.ticks += 1
-        if i.down('e') || i.down(' ') { g.held += 1 }
+        if i.down('e') || i.down(' ') || i.mouse == math.Vec2.new(0.25,0.75) { g.held += 1 }
         if i.hit('e') || i.hit(' ') { g.hits += 1 }
+        if i.left_hit() && i.left_down() && i.down('e') { g.hits += 1 }
+        if i.right_hit() && i.right_down() && i.mouse == math.Vec2.new(0.0,1.0) { g.hits += 1 }
     }
     fn tell(g: Counter) -> std.json.Value { list([count(g.ticks), count(g.held), count(g.hits)]) }
+}
+test "a replay moves the pointer, clicks once and keeps its position across samples" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = hall()?
+        let script = "1 @0.25:0.75, 4 e @0.25:0.75:left, 3, 1 @0:1:right"
+        let frames = items(s.replay<Counter>(script, "", [1, 2, 5, 8, 9])?)
+        for (k, want) in [(0u64,"[1,1,0]"), (1,"[2,2,2]"), (2,"[5,5,2]"), (3,"[8,8,2]"), (4,"[9,8,3]")] {
+            assert at(frames[k], "game").encode() == want
+        }
+        for wrong in ["1 @1.1:0", "1 @0:-1", "1 @x:0", "1 @0:", "1 @:0", "1 @0:0:tap", "1 @0:1:left:right"] {
+            assert (try rehearse<Counter>("/hall.json", wrong, "")).is_err()
+        }
+    }
 }
 test "a script holds keys down and presses them once" {
     provide { std.sys.MemFs, NoGpu } {
@@ -71,5 +86,52 @@ test "a script holds keys down and presses them once" {
         let ek: u8 = 'e'
         tap.keys[ek.to_u64()] = 2
         assert tap.hit('e') && !tap.down('e')
+    }
+}
+
+test "a burst shares one voice and carries the louder sample's pan and pitch" {
+    provide { std.sys.MemFs } {
+        let s = hall()?
+        for _ in 0..20u64 { s.sound("hit", 0.6, -1.0) }
+        s.sample(Sample { id: "hit", gain: 1.0, pan: 0.4, rate: 0.81 })
+        s.sound("hit", 0.8, -0.8)
+        s.sound("defeat", 1.0, 0.0)
+        s.sample(Sample { id: "invalid", rate: -1.0 })
+        assert s.samples.len() == 2 && s.samples[0].rate == 0.81 && s.samples[0].pan == 0.4
+        assert s.samples[1].id == "defeat" && s.samples[1].rate == 1.0
+    }
+}
+
+test "a checkpoint stays with its stage and rejects oversized records" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = hall()?
+        s.checkpoint("one")
+        assert s.save_pending && s.progress == "one"
+        s.save_pending = false
+        let long = "x"
+        while long.len() <= SAVE_BYTES { long = "$long$long" }
+        s.checkpoint(long)
+        assert !s.save_pending && s.save_failed && s.progress == "one"
+        let _ = s.replay<Counter>("2 e", "", [])?
+        assert s.progress == "one"
+        let fresh = Stage.open("/hall.json")?
+        assert !fresh.save_pending && !fresh.save_failed && fresh.progress == ""
+    }
+}
+
+test "replay samples held keys once, including the initial and partial final pose" {
+    provide { std.sys.MemFs, NoGpu } {
+        let s = hall()?
+        let script = "5 e, 5 e, 2, 9 _"
+        for invalid in [[8u64, 7u64], [2u64, 2u64], [1u64, 22u64]] {
+            assert (try s.replay<Counter>(script, "", invalid)).is_err()
+        }
+        let frames = items(s.replay<Counter>(script, "", [0, 5, 9, 14])?)
+        assert frames.len() == 4 && s.scene.tick == 14
+        assert at(frames[3], "camera").encode() == camera_json(s.scene.camera).encode()
+        assert at(frames[0], "game").encode() == "[0,0,0]"
+        assert at(frames[1], "game").encode() == "[5,5,1]"
+        assert at(frames[2], "game").encode() == "[9,9,1]"
+        assert frames[3].encode() == rehearse<Counter>("/hall.json", "10 e, 2, 2 _", "")?.encode()
     }
 }

@@ -1,0 +1,387 @@
+"""Pixel probes for the real WebGL2 passes, independent of the games' content.
+
+    tools/build-web.sh starter_web games/starter/scene.json starter
+    python3 tests/verify_renderer.py -v
+
+Uses the same Playwright install and B3D_HEADED/B3D_CHROME settings as web-frame.
+"""
+import json
+import math
+import statistics
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+from test_program import (ROOT, atlas_pair, behind_wall, board, channel, check_channel, check_rain,
+                          check_glass, check_silhouette, inclined_glass,
+                          lacquer, light_chart, pixels, rain_plate, reflected_chart, check_reflected_chart,
+                          reflector, rough_reflector, check_spot, spotlight)
+
+
+class Renderer(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory(dir=ROOT / "build")
+        self.addCleanup(folder.cleanup)
+        self.dir = Path(folder.name)
+        # Starter has six optional actors. Leave them out of the camera's view.
+        self.nodes = [dict(id=name, position=[0, 0, -16]) for name in
+                      ("hero", "hunter", "gem-0", "gem-1", "gem-2", "gem-3")]
+        (self.dir / "hud.css").write_text("#hud {display:none}")
+
+    def picture(self, size, clip, *, camera, sun, quality="high", view="lit", floor=False, haze=0, **more):
+        scene = dict(blood3d=1, name="Light study", nodes=self.nodes, camera=camera, sun=sun,
+                     floor=dict(show=floor, height=0), environment=dict(zenith="#000000", horizon="#000000",
+                     ambient=0, bloom=0, contact=0, haze=haze, clouds=0, probe=1), **more)
+        src = self.dir / "scene.json"
+        src.write_text(json.dumps(scene))
+        subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "study"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        subprocess.run(["node", "tools/web-frame.mjs", self.dir / "study.html", self.dir,
+                        "--quality", quality, "--views", view, "--size", size, "--clip", clip],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        return pixels(self.dir / (view + "-0000.png"))
+
+    def test_thin_bright_wires_keep_coverage_on_a_shallow_diagonal(self):
+        # One metre spans 100 pixels. Each wire crosses many pixel phases
+        # along its length. Normalize against the broad wire's interior
+        # so the test measures coverage independently of the tone curve.
+        wires = [(1, 6), (1.3, 9), (12, 5)]
+        for i, (width, angle) in enumerate(wires):
+            slope = math.tan(math.radians(angle))
+            self.nodes.append(dict(id=f"wire{i}", position=[i - 1 + 1.4*slope, -1.4, 0],
+                                   rotation=[0, 0, angle], shape=dict(kind="box", size=[width/100, 3.4, .05], bevel=0),
+                                   material=dict(glow="#ffffff", strength=1.8)))
+        rows = self.picture("400x240", "50,40,300,160", camera=dict(eye=[0, 0, 5], target=[0, 0, 0], ortho=1.2),
+                            sun=dict(intensity=0))
+        black, white = rows[80][0][0], rows[80][250][0]
+        self.assertGreater(white - black, 150)
+        for i, (width, angle) in enumerate(wires):
+            slope = math.tan(math.radians(angle))
+            half = .5 * width / math.cos(math.radians(angle))
+            error, coverage = 0, 0
+            for y, row in enumerate(rows):
+                center = 50 + i*100 + (y - 79.5)*slope
+                for x in range(int(center)-9, int(center)+10):
+                    actual = (row[x][0]-black)/(white-black)
+                    # At this angle the horizontal overlap at mid-row
+                    # approximates the covered area of a square pixel.
+                    expected = max(0, min(x+1, center+half) - max(x, center-half))
+                    error += (actual - expected)**2
+                    coverage += actual
+            self.assertAlmostEqual(coverage / len(rows), 2*half, delta=.16)
+            self.assertLess(math.sqrt(error / len(rows)), .27 if i == 0 else .19)
+
+    def test_shallow_steps_have_consistent_coverage_across_brightness(self):
+        # The right edge crosses an integer column every four rows. On
+        # rows 0 and 3 the closest turn lies 1.5 px away and the other is
+        # at 2.5 px, exactly halfway through the bilinear search footprint.
+        angle = math.atan(.25)
+        levels = [.23, .45, .82, 1.4, 2.4]
+        for i, level in enumerate(levels):
+            self.nodes.append(dict(id=f"back{i}", position=[i - 2, -1.5, -.2],
+                                   shape=dict(kind="box", size=[1, 3, .05], bevel=0),
+                                   material=dict(glow="#ffffff", strength=.009 * (i+1))))
+            self.nodes.append(dict(id=f"step{i}", position=[i - 2 + .35, -1.4, 0],
+                                   rotation=[0, 0, math.degrees(angle)],
+                                   shape=dict(kind="box", size=[.24*math.cos(angle), 3.4, .05], bevel=0),
+                                   material=dict(glow="#ffffff", strength=level)))
+        rows = self.picture("500x240", "0,40,500,160", camera=dict(eye=[0, 0, 5], target=[0, 0, 0], ortho=1.2),
+                            sun=dict(intensity=0))
+        for i in range(len(levels)):
+            for y, row in enumerate(rows):
+                if y % 4 in (0, 3):
+                    x = 62 + i*100 + (y - 80)//4
+                    dark, bright = row[x+10][0], row[x-10][0]
+                    fraction = (row[x][0] - dark) / (bright - dark)
+                    self.assertAlmostEqual(fraction, .125 if y % 4 == 0 else .875, delta=.03)
+
+    def test_silhouettes_do_not_accumulate_or_cover_visible_actors(self):
+        actors, scene = behind_wall()
+        self.nodes.extend(actors)
+        for quality in ("low", "high"):
+            check_silhouette(self, self.picture("200x120", "0,60,200,1", quality=quality, **scene)[0])
+
+    def test_glass_is_not_an_opaque_silhouette_blocker(self):
+        actors, scene = behind_wall()
+        actors[-1]["material"]["opacity"] = 0.5
+        self.nodes.extend(actors)
+        check_glass(self, self.picture("200x120", "0,60,200,1", **scene)[0])
+
+    def test_spotlight_follows_parent(self):
+        nodes, scene = spotlight()
+        self.nodes.extend(nodes)
+        check_spot(self, self.picture("800x480", "0,240,800,2", **scene)[0])
+
+        # Match the footprint at the wall with a perspective camera.
+        # Even a fill without a shadow map must retain its cone.
+        scene["lights"][0]["shadows"] = False
+        camera = scene["camera"]
+        camera["fov"] = math.degrees(2 * math.atan(camera.pop("ortho") / 5))
+        check_spot(self, self.picture("800x480", "0,240,800,2", **scene)[0])
+
+    def test_seven_spotlights_resolve_slender_shadows_in_separate_cells(self):
+        # Include a dark bulb reserving the first row. Vary the wire
+        # position so looking up a neighbouring lamp also fails the probe.
+        lights = [dict(id="off", intensity=0)]
+        self.nodes.append(dict(id="wall", position=[0, -2, -.15], shape=dict(kind="box", size=[9, 6, .3]),
+                               material=dict(color="#bfbfbf", roughness=.85)))
+        checks = []
+        for i in range(7):
+            x, y = (i % 4 - 1.5)*2, 2*(i // 4)
+            offset = (i-3)*.047
+            lights.append(dict(id=f"key{i}", position=[x-.9, y, 4], intensity=47, range=6, size=0,
+                               spot=dict(direction=[.9, 0, -4], inner=8, outer=10)))
+            self.nodes.append(dict(id=f"wire{i}", position=[x-.45+offset, y-.23, 2],
+                                   shape=dict(kind="box", size=[.015, .46, .008])))
+            checks.append((round(400+100*(x+2*offset)), 340-100*y))
+        rows = self.picture("800x480", "0,0,800,480", lights=lights, sun=dict(intensity=0),
+                            camera=dict(eye=[0, 1, 5], target=[0, 1, 0], ortho=2.4))
+        for x, y in checks:
+            self.assertLess(min(rows[y][u][0] for u in range(x-2, x+2)), 32)
+            self.assertGreater(rows[y][x+7][0], 110)
+
+    def test_haze_clips_the_beam_against_a_shadow(self):
+        self.nodes.extend([
+            dict(id="wall", position=[0, -4, -1.15], shape=dict(kind="box", size=[10, 10, .3])),
+            dict(id="block", position=[-.9, .76, 1.1], shape=dict(kind="box", size=[.16, .48, 1.1])),
+        ])
+        lamp = dict(id="lamp", position=[-2.6, 1, 1.1], color="#fff2df", intensity=34, range=6, size=.5,
+                    spot=dict(direction=[1, 0, 0], inner=12, outer=18))
+        beam = dict(view="haze", haze=.12, lights=[lamp], sun=dict(intensity=0),
+                    camera=dict(eye=[0, 1, 5], target=[0, 1, 0], ortho=2.4))
+        rows = self.picture("800x480", "0,120,640,140", **beam)
+        self.assertLess(rows[119][85][0], 2)       # behind the source
+        self.assertGreater(rows[119][212][0], 90)  # in the beam
+        self.assertLess(rows[119][462][0], 4)      # beyond the post
+        self.assertGreater(rows[57][462][0], 15)   # over the top
+        self.assertLess(rows[1][462][0], 3)        # outside the outer cone
+
+        # Low retains the shaft without allocating a local shadow map.
+        low = self.picture("800x480", "0,120,640,140", quality="low", **beam)
+        self.assertGreater(low[119][462][0], 15)
+        self.assertLess(low[1][462][0], 3)
+
+    def test_haze_beam_crosses_the_skyline(self):
+        # The lower half of a horizontal beam has a black wall behind
+        # it. The upper half has open sky. Neither blocks any of the light.
+        self.nodes.append(dict(id="wall", position=[0, -4, -8], shape=dict(kind="box", size=[10, 5, .3]),
+                               material=dict(color="#000000")))
+        lamp = dict(id="lamp", position=[-2.6, 1, 1], intensity=45, range=6, size=.5, shadows=False,
+                    spot=dict(direction=[1, 0, 0], inner=12, outer=18))
+        rows = self.picture("800x480", "395,200,10,80", view="haze", haze=.1, lights=[lamp],
+                            sun=dict(intensity=0), camera=dict(eye=[0, 1, 5], target=[0, 1, 0], ortho=2.4))
+        top, bottom = rows[20][5][0], rows[59][5][0]
+        self.assertGreater(min(top, bottom), 45, (top, bottom))
+        self.assertAlmostEqual(top, bottom, delta=9)
+
+    def test_procedural_floor_after_haze_without_local_reflections(self):
+        # The haze pass leaves the camera depth texture on unit zero.
+        # The floor has no albedo texture that would replace it.
+        row = self.picture("800x480", "395,235,10,10", floor=True, haze=.01, sun=dict(intensity=6),
+                           camera=dict(eye=[0, 4, 4], target=[0, 0, 0], fov=38))[5]
+        self.assertGreater(min(px[0] for px in row), 30)
+
+    def test_water_bends_rays_and_filters_by_travel_distance(self):
+        strips, scene = channel()
+        self.nodes.extend(strips)
+        rows = self.picture("800x480", "0,0,800,480", **scene)
+        check_channel(self, [row[2::4] for row in rows[2::4]])
+
+    def test_sunlight_collects_in_the_shallows(self):
+        self.nodes.extend([
+            dict(id="water", shape=dict(kind="plane", size=[5, 3]),
+                 material=dict(color="#000000", water=dict(filter="#ffffff", caustics=1))),
+            dict(id="sand", position=[0, -.7, 0], shape=dict(kind="plane", size=[5, 3]),
+                 material=dict(color="#888888")),
+        ])
+        rows = self.picture("800x480", "200,129,400,198", camera=dict(eye=[0, 6, 0], target=[0, 0, 0], ortho=1.5),
+                            sun=dict(elevation=63, azimuth=140, color="#ffffff", intensity=2.85))
+        bright = [p[0] for row in rows for p in row]
+        self.assertGreater(statistics.pstdev(bright), 16)
+        self.assertTrue(85 < statistics.mean(bright) < 120)
+
+    def test_repeated_meshes_keep_their_paint_and_winding_across_draws(self):
+        # Cross the instance limit twice and reverse just one of the boxes.
+        for k in range(20):
+            self.nodes.append(dict(id=f"block{k}", shape=dict(kind="box", size=[0.75, 1, 1]),
+                                   scale=[-1 if k == 17 else 1, 1, 1], position=[k - 9.5, 0, 0],
+                                   material=dict(color=("#ff0000", "#00ff00", "#0000ff")[k % 3])))
+        row = self.picture("800x480", "0,218,800,4", view="albedo", quality="low", sun=dict(intensity=0),
+                           camera=dict(eye=[0, 0, 9], target=[0, 0, 0], ortho=6, fov=45))[2]
+        for k in range(20):
+            for channel, level in enumerate(row[k * 40 + 20][:3]):
+                self.assertLess(abs(level - (255 if channel == k % 3 else 0)), 3, (k, channel))
+
+    def test_local_shadows_cross_cube_edges_and_leave_fill_lights_alone(self):
+        # A vertical post between the lamp and the wall. View it from the
+        # other side, clear of its own shadow. The centre ray is on -X/-Z.
+        self.nodes.extend([
+            dict(id="wall", position=[0,0,-1], shape=dict(kind="box",size=[6,4,0.2]),
+                 material=dict(color="#c0c0c0", roughness=0.9)),
+            dict(id="post", position=[1.4,0,0.5], shape=dict(kind="box", size=[0.3,3,0.1])),
+        ])
+        light = dict(id="lamp", position=[2.4,1.5,1.5], intensity=30, range=9, size=0)
+        def sample():
+            row = self.picture("800x480", "380,238,38,4", sun=dict(intensity=0),
+                               camera=dict(eye=[5,1.5,6], target=[0,1.5,-0.9], fov=30),
+                               lights=[dict(id="off", intensity=0), light])[2]
+            return [px[0] for px in row]
+        self.assertLess(max(sample()), 5)
+        light["shadows"] = False
+        self.assertGreater(min(sample()), 95)
+        light["shadows"] = True
+        self.nodes[-1]["material"] = dict(glow="#ffffff")
+        self.assertGreater(min(sample()), 95)
+
+    def test_gloss_resolves_the_size_of_a_lamp(self):
+        plate, scene = reflector()
+        self.nodes.append(plate)
+        row = [p[0] for p in self.picture("800x480", "0,238,800,4", **scene)[2]]
+        self.assertGreater(row[240], row[560] + 35)
+        self.assertLess(row[200], 40)
+        self.assertGreater(row[520], 90)
+
+    def test_a_large_source_on_rough_metal_matches_the_integral(self):
+        plate, scene = rough_reflector()
+        self.nodes.append(plate)
+        row = self.picture("160x96", "0,48,160,1", **scene)[0]
+        self.assertGreater(row[48][0], 45)
+        self.assertAlmostEqual(row[48][0], row[112][0], delta=4)
+
+    def test_a_prism_refracts_light_from_outside_its_tile(self):
+        plate, scene = inclined_glass()
+        self.nodes.append(plate)
+        row = [rgb[0] for rgb in self.picture("160x96", "0,46,160,4", **scene)[2]]
+        self.assertGreater(max(row), 175)
+        self.assertAlmostEqual(row.index(max(row)), 108, delta=2)
+
+    def test_a_reflection_box_projects_the_set_without_game_actors(self):
+        # One emitter and two sunlit walls. Emissive panes alone
+        # would not catch a reversal of winding in a cube capture.
+        self.nodes.append(dict(id="walls", reflection_box=dict(size=[8, 6, 4])))
+        for i, (x, color) in enumerate([(-1.35, "#ff1400"), (0.65, "#0fc700"), (2.65, "#001fff")]):
+            self.nodes.append(dict(id=f"window{i}", parent="walls", position=[x, -1.5, 2.025],
+                                   shape=dict(kind="box", size=[2, 3, 0.05]),
+                                   material=dict(glow=color, color="#000000") if i == 0 else dict(color=color)))
+        # Behind the eye, a white wall would cover every window if included.
+        self.nodes.append(dict(id="actor", position=[0, -2, 1.68], shape=dict(kind="box", size=[8, 4, 0.02]),
+                               material=dict(glow="#ffffff", strength=5)))
+        for i, r in enumerate([0.04, 0.8]):
+            self.nodes.append(dict(id=f"mirror{i}", position=[0, 0.04 - i * 0.8, -0.1],
+                                   shape=dict(kind="box", size=[7, 0.76, 0.2]),
+                                   material=dict(color="#ffffff", metallic=1, roughness=r)))
+        rows = self.picture("800x480", "0,110,800,210", camera=dict(eye=[0, 0, 1.5], target=[0, 0, 0], fov=60),
+                            sun=dict(intensity=4, azimuth=180, elevation=43, color="#ffffff"))
+        # The virtual camera sees the two transitions 1.5 + 2 metres away.
+        sharp, rough = rows[40], rows[200]
+        for channel, x in enumerate([-0.35, 1.65]):
+            at = 400 + 240 * x / (3.5 * math.tan(math.pi / 6))
+            crossing = next(i for i, rgb in enumerate(sharp) if rgb[channel + 1] > max(rgb[channel], 80))
+            self.assertAlmostEqual(at, crossing, delta=9)
+        self.assertGreater(sharp[465][1] - rough[465][1], 45)
+        self.assertLess(max(sharp[465][0], sharp[465][2]), 55)
+
+    def test_irradiance_lights_the_pigment_on_a_separate_uv(self):
+        self.nodes.append(light_chart(self.dir))
+        row = self.picture("800x480", "340,237,120,6", camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=7.5),
+                           sun=dict(intensity=0))[3]
+        self.assertAlmostEqual(row[44][0], 198, delta=4)
+        self.assertAlmostEqual(row[76][1], 106, delta=4)
+        self.assertLess(max(row[44][1], row[76][0]), 5)
+        # Red occlusion runs in the same UV direction but stays linear.
+        ao = self.picture("800x480", "340,237,120,6", camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=7.5),
+                          sun=dict(intensity=0), view="ao")[3]
+        self.assertAlmostEqual(ao[44][0], 64, delta=1)
+        self.assertAlmostEqual(ao[76][0], 192, delta=1)
+
+    def test_reflected_irradiance_reads_the_metal_texture(self):
+        nodes, camera = reflected_chart(self.dir)
+        self.nodes.extend(nodes)
+        row = self.picture("800x480", "270,342,260,6", camera=camera, sun=dict(intensity=0))[3]
+        check_reflected_chart(self, row, 85)
+
+    def test_linear_sampler_does_not_filter_across_light_charts(self):
+        self.nodes.extend(atlas_pair(self.dir))
+        row = self.picture("800x480", "340,237,120,6", camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=7.5),
+                           sun=dict(intensity=0))[3]
+        self.assertGreater(row[12][0] - row[12][1], 155)
+        self.assertLess(abs(row[108][0] - row[108][1]), 8)
+
+    def test_low_draws_sorted_glass_after_the_sky(self):
+        board(self.dir / "pane.glb", alphaMode="BLEND")
+        for z, glow in [(1, "#0000ff"), (0, "#ff0000")]:
+            self.nodes.append(dict(id=f"pane{z}", shape=dict(kind="model", file="pane.glb"),
+                                   position=[0, 0, z], material=dict(glow=glow, opacity=0.5,
+                                                                    translucency=0.2*z)))
+        pixel = self.picture("800x480", "398,238,4,4", quality="low", sun=dict(intensity=0),
+                             camera=dict(eye=[0, 1, 7], target=[0, 1, 0], fov=33))[2][2]
+        self.assertGreater(pixel[0], pixel[1] + 45, pixel)
+        self.assertGreater(pixel[2], pixel[0] + 15, pixel)
+
+    def test_lens_crosses_half_a_pixel_without_popping(self):
+        # Project the same high-contrast comb at two depths just either
+        # side of a half-pixel foreground disc. It must stay equally sharp.
+        scale = 2 * math.tan(math.radians(15)) / 720
+        for left, radius in ((560, 0.49), (640, 0.51)):
+            distance = 1 / (0.2 + radius * 4 * scale / 0.1)
+            for i in range(8):
+                m = scale * distance
+                x = left + 7 + i * 9
+                self.nodes.append(dict(id=f"bar{x}", shape=dict(kind="box", size=[3*m, 80*m, 0.001]),
+                                       position=[(x - 640) * m, 1, 5 - distance], material=dict(glow="#ffffff")))
+        row = self.picture("1280x720", "560,354,160,12", quality="ultra", sun=dict(intensity=0),
+                           camera=dict(eye=[0, 1, 5], target=[0, 1, 0], fov=30, aperture=0.1, focus=5))[6]
+        values = [rgb[0] for rgb in row]
+        self.assertGreater(max(values) - min(values), 80)
+        self.assertLess(statistics.mean(abs(values[i] - values[i + 80]) for i in range(6, 73)), 5)
+
+    def test_penumbra_grows_with_separation_even_without_contact_shading(self):
+        # Slide each card along the sun direction, keeping its shadow on the same grid.
+        for i, y in enumerate((0, 0.35, 1.35, 2.75)):
+            self.nodes.append(dict(id=f"card{i}", shape=dict(kind="box", size=[0.75, 0.24, 2.5]),
+                                   position=[-4 + i*2.5 + y + (0.5 if not i else 0.4), y, 0]))
+        row = self.picture("1080x540", "0,266,1080,8", view="shadow", floor=True,
+                           camera=dict(eye=[0, 10, 0], target=[0, 0, 0], ortho=3.15, fov=40),
+                           sun=dict(azimuth=90, elevation=45, size=3, shadow_center=[0, 1, 0], shadow_radius=12))[4]
+        widths = [sum(15 < rgb[0] < 240 for rgb in row[x-18:x+19]) for x in (188, 394, 609, 824)]
+        self.assertLess(widths[0], 7, widths)
+        self.assertGreater(widths[3], widths[0] + 7, widths)
+        self.assertGreater(widths[2], widths[1] + 2, widths)
+
+    def test_rain_lands_on_the_coat(self):
+        nodes, scene = rain_plate()
+        self.nodes.extend(nodes)
+        check_rain(self, self.picture("800x480", "310,238,180,4", **scene)[2])
+
+    def test_a_lamp_picks_out_the_polished_band_of_a_clearcoat(self):
+        plate, scene = lacquer(self.dir)
+        self.nodes.append(plate)
+        scene["sun"]["intensity"] = 0
+        lamp = dict(id="key", position=[-0.25, 1, 4], color="#ffffff", intensity=6, range=8, size=0.14)
+        row = self.picture("800x480", "0,238,800,4", lights=[lamp], **scene)[2]
+        self.assertGreater(row[350][0], 190)
+        self.assertLess(max(row[250] + row[450] + row[550]), 10)
+
+    def test_only_thin_dielectrics_transmit_the_backlight(self):
+        board(self.dir / "cloth.glb", doubleSided=True, pbrMetallicRoughness={"metallicFactor": 0},
+              extensions={"KHR_materials_diffuse_transmission": {
+                  "diffuseTransmissionFactor": 0.51, "diffuseTransmissionColorFactor": [1, 0.2, 0.02]}})
+        for x, material in [(-2.4, {"translucency": 0}), (0, {}), (2.4, {"metallic": 1})]:
+            self.nodes.append(dict(id=f"sail{len(self.nodes)}", shape=dict(kind="model", file="cloth.glb"),
+                                   position=[x, 0, 0], material=material))
+        scene = dict(camera=dict(eye=[0, 1, 7], target=[0, 1, 0], fov=33),
+                     sun=dict(intensity=3, azimuth=180, elevation=18))
+        row = self.picture("800x480", "0,237,800,6", **scene)[3]
+        self.assertLess(max(row[122] + row[678]), 8)
+        self.assertGreater(row[400][0], max(105, row[400][1] * 1.3))
+
+        # With the metal outside the view the same cloth takes the plain sheet path.
+        self.nodes[-1]["position"][0] = 30
+        cloth = self.picture("800x480", "398,237,4,6", **scene)[3][2]
+        for before, after in zip(row[400], cloth):
+            self.assertAlmostEqual(before, after, delta=1)
+
+
+if __name__ == "__main__":
+    unittest.main()

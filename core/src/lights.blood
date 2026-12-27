@@ -1,0 +1,133 @@
+/// Screen-space bounds for forward lighting. Each axis needs one bit per
+/// point light. Intersect a column and a row to get all candidates for a tile.
+namespace b3d
+
+/// The tangents from the eye to the circle (p,z,r), as slopes. If the
+/// eye plane cuts the sphere, use the entire axis. Orthographic cameras
+/// have parallel rays and need no division by depth.
+priv fn lamp_span(p: f32, z: f32, r: f32, half: f32, ortho: bool) -> (f32,f32) {
+    if ortho { return ((p-r)/half, (p+r)/half) }
+    if z <= r { return (-1.0,1.0) }
+    let d = (z-r)*(z+r)
+    let h = r * (p*p+d).sqrt()
+    // Near z = r, subtracting nearly equal products loses the near
+    // tangent. Rationalize it using the conjugate of the numerator.
+    let sum = p.abs()*z + h
+    let near = ((p.abs()-r)*(p.abs()+r))/(sum*half)
+    let far = sum/(d*half)
+    if p < 0.0 { (-far,-near) } else { (near,far) }
+}
+
+/// Row zero is the bottom. All masks through 0xffffff fit exactly in f32.
+pub fn Packed.light_tiles(p: Packed, cols: u64, rows: u64) -> Vec<f32> {
+    let bits = Vec.filled(cols + rows, 0.0f32)
+    let g = p.globals
+    let eye = math.Vec3.new(g[48],g[49],g[50])
+    let right = math.Vec3.new(g[92],g[93],g[94])
+    let up = math.Vec3.new(g[96],g[97],g[98])
+    let dir = math.Vec3.new(g[100],g[101],g[102])
+    let ortho = g[99] < 0.0
+    let scale = if ortho { -g[99] / up.length() } else { 1.0 }
+    for i in 0..p.lamps.to_u64() {
+        let j = 104 + 8*i
+        let offset = math.Vec3.new(g[j],g[j+1],g[j+2]).sub(eye)
+        let r = g[j+3]
+        let k = CONES+4*i
+        if g[k+3] <= 0.0 {
+            // The smallest sphere containing the sector touches both
+            // its tip and its far rim up to 45 degrees. Beyond that the
+            // rim's own sphere also contains the tip.
+            let axis = math.Vec3.new(g[k],g[k+1],g[k+2])
+            let inv = 1.0 / axis.length().max(1.0e-6)
+            let cos = (-g[k+3]*inv).min(1.0)
+            let shift = if cos > 0.7071068 { r/(2.0*cos) } else { r*cos }
+            offset = offset.add(axis.scale(shift*inv))
+            r = if cos > 0.7071068 { shift } else { r*(1.0-cos*cos).sqrt() }
+        }
+        let z = offset.dot(dir)
+        if !ortho && z+r <= 0.0 { continue }
+        let bit = (1u32 << i.to_u32()).to_f32()
+        for (axis,first,n) in [(right,0u64,cols),(up,cols,rows)] {
+            let half = axis.length()
+            let (lo,hi) = lamp_span(offset.dot(axis)/half, z, r, half*scale, ortho)
+            let start = ((lo*0.5+0.49999)*n.to_f32()).max(0.0).min(n.to_f32()).to_u64()
+            let end = ((hi*0.5+0.50001)*n.to_f32()).ceil().max(0.0).min(n.to_f32()).to_u64()
+            for k in start..end { bits[first+k] += bit }
+        }
+    }
+    bits
+}
+
+/// A contiguous run of depth indices with its world-space bound.
+@derive(Copy)
+pub struct Cluster { pub bounds: math.Aabb, pub first: u32, pub count: u32, pub part: u64 = 0 }
+
+// Large canopies often span several light volumes. Keep small actors
+// together, since intersecting a light rarely clips much of one.
+priv fn grouped(p: Part) -> bool {
+    p.index.len() >= 3 * (if p.skinned { 3072u64 } else { 2048u64 })
+}
+
+/// Bin triangle centres along the longest span. Use all three corners
+/// to bound a cell so even a triangle spanning several cells stays visible.
+/// This only changes the additional depth indices, never the main order.
+priv fn groups(p: Part, mut index: Vec<u32>) -> Vec<SkinRun> {
+    let out: Vec<SkinRun> = []
+    if !grouped(p) { return out }
+    let whole = own_box(p)
+    let side = size(whole)
+    let bins = if p.skinned { 6u64 } else { 10u64 }
+    let scale = bins.to_f32() / (3.0 * side.x.max(side.y).max(side.z).max(1.0e-6))
+    let cells: Vec<Vec<u32>> = [[] for _ in 0u64..bins*bins*bins]
+    for i in 0..p.index.len()/3 {
+        let tri = p.index[3*i..3*i+3]
+        let sum = p.point(tri[0].to_u64()).add(p.point(tri[1].to_u64())).add(p.point(tri[2].to_u64()))
+        let v = sum.sub(whole.min.scale(3.0)).scale(scale).max(math.Vec3.ZERO).min(math.Vec3.splat((bins-1).to_f32()))
+        let cell = (v.z.to_u64()*bins + v.y.to_u64())*bins + v.x.to_u64()
+        for v in tri { cells[cell].push(v) }
+    }
+    for cell in cells {
+        if cell.len() == 0 { continue }
+        out.push(span(p,index.len().to_u32(),cell.len().to_u32(),cell))
+        std.Vec.append_copy(mut index,cell)
+    }
+    out
+}
+
+/// Reuse the same joint bounds as the camera, for each spatial cell.
+pub fn Sent.casters(s: Sent, lib: Library, pose: Posed, p: Packed) -> Vec<Cluster> {
+    let out: Vec<Cluster> = []
+    for n in 0..pose.draws.len() {
+        let d = pose.draws[n]
+        let index = place_of(lib,d,s)
+        if index < s.clusters.len() && s.clusters[index].len() > 0 {
+            for c in s.clusters[index] {
+                out.push(Cluster { part: n, first: c.first, count: c.count, bounds: moving_bounds(c,d,pose.joints) })
+            }
+        } else {
+            out.push(Cluster { part: n, bounds: p.bounds[n], first: p.draws[DRAW_WORDS*n], count: p.draws[DRAW_WORDS*n+1] })
+        }
+    }
+    out
+}
+
+/// The least distance of the box from each axis plane gives all six
+/// frustum tests at once. The guard band widens each face for filtering.
+pub fn cube_mask(b: math.Aabb, eye: math.Vec3, range: f32, scale: f32) -> u32 {
+    let lo = b.min.sub(eye)
+    let hi = b.max.sub(eye)
+    let m = lo.max(eye.sub(b.max)).max(math.Vec3.ZERO)
+    if m.dot(m) > range*range { return 0 }
+    let r = m.scale(scale)
+    let x = r.y.max(r.z)
+    let y = r.x.max(r.z)
+    let z = r.x.max(r.y)
+    let bits = 0u32
+    if hi.x >= x { bits |= 1 }
+    if -lo.x >= x { bits |= 2 }
+    if hi.y >= y { bits |= 4 }
+    if -lo.y >= y { bits |= 8 }
+    if hi.z >= z { bits |= 16 }
+    if -lo.z >= z { bits |= 32 }
+    bits
+}

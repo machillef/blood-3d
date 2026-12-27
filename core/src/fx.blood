@@ -4,7 +4,9 @@ namespace b3d
 /// The most that can be there at once. What comes after that is left out.
 pub const MOTES: u64 = 1500
 
-/// A soft spot that always faces the camera.
+@derive(Copy, Eq) enum Plume { Cloud, Spark, Glow, Flame, Torch, Ripple, Glint, Shell, Jet, Streak, Burst }
+
+/// A soft spot facing the camera, or a ring in the horizontal plane.
 @derive(Copy) struct Mote {
     at: math.Vec3, speed: math.Vec3, age: f32 = 0.0, life: f32
     size: f32, grow: f32 = 0.0
@@ -15,14 +17,85 @@ pub const MOTES: u64 = 1500
     fall: f32 = 0.0, drag: f32 = 0.0
     /// Smoke takes the light of the scene. The rest shines by itself.
     lit: bool = false
-    /// A spark is drawn long, the way it flies. The rest are clouds.
-    spark: bool = false
+    shape: Plume = Plume.Cloud
     seed: f32
 }
-pub struct Fx { motes: Vec<Mote> = [], dice: u64 = 0x2545f4914f6cdd1d }
+pub struct Fx { pub projects: bool = false, ink: Vec<Decal> = [], plumes: Vec<Heat> = [], motes: Vec<Mote> = [], dice: u64 = 0x2545f4914f6cdd1d }
 
 pub fn Fx.count(f: Fx) -> u64 { f.motes.len() }
-pub fn Fx.clear(mut f: Fx) { f.motes.clear() }
+pub fn Fx.clear(mut f: Fx) { f.motes.clear(); f.plumes.clear(); f.ink.clear() }
+/// A reference to a texture in this stage. Re-resolve its GPU slot
+/// after an upload, including after a browser context restore.
+@derive(Copy) pub struct DecalSource { model: u64, material: u64 }
+
+/// Register a card before play so the renderer can link its shader
+/// before the first hit. The source can remain hidden.
+pub fn Stage.decal_source(mut s: Stage, id: str) -> DecalSource fails { Fault } {
+    let node = s.node(id)?
+    if s.cast.models[node] is .Some(k) {
+        let m = s.set.lib.models[k]
+        if m.meshes.len() > 0 && m.meshes[0].parts.len() > 0 {
+            let index = m.meshes[0].parts[0].material
+            if m.materials[index].image.is_some() {
+                s.fx.projects = true
+                return DecalSource { model: k, material: index }
+            }
+        }
+    }
+    fail bad("The first part of $id needs a base colour image for a decal.")
+}
+
+/// Project a colour texture along the local normal onto nearby opaque
+/// surfaces. The source node supplies its first mesh's first base colour
+/// map and may stay hidden. Radius is half the width in metres. Reach
+/// limits how far either side of the plane receives ink. Angle in degrees.
+@derive(Copy) pub struct Decal {
+    pub source: DecalSource, pub at: math.Vec3, pub radius: f32, pub life: f32
+    pub normal: math.Vec3 = math.Vec3.Y, pub reach: f32 = 0.1, pub angle: f32 = 0.0
+    /// Seconds to reveal the image outwards from the centre, without
+    /// sliding the projected texture over the surface.
+    pub spread: f32 = 0.0
+    /// Cover controls how much scene colour is removed. Light is the
+    /// linear brightness left when the short initial flash cools.
+    pub cover: f32 = 1.0, pub light: f32 = 1.0, pub flash: f32 = 0.0
+    age: f32 = 0.0
+}
+
+pub fn Fx.decal(mut f: Fx, d: Decal) {
+    if d.radius <= 0.0 || d.reach <= 0.0 || d.life <= 0.0 || d.normal.dot(d.normal) < 1.0e-8 { return }
+    if f.ink.len() >= 96 { let _ = try f.ink.remove(0) }
+    f.ink.push(d)
+}
+
+pub struct DecalBatch { pub slot: u32, pub rows: Vec<f32> = [] }
+
+/// Draw overlapping prints in arrival order. Share a draw across
+/// consecutive projectors with the same uploaded image.
+pub fn Stage.decal_batches(s: Stage) -> Vec<DecalBatch> {
+    let groups: Vec<DecalBatch> = []
+    let sent = s.set.sent
+    for d in s.fx.ink {
+        let k = d.source.model
+        if k >= sent.materials.len() { continue }
+        let index = sent.materials[k]+d.source.material
+        if index >= sent.slots.len() { continue }
+        let slot = sent.slots[index][0]
+        if slot == 0 { continue }
+        let u = d.age/d.life
+        let hot = 1.0-u
+        let fade = 1.0-u*u*(3.0-2.0*u)
+        let (sin,cos) = std.f32.sin_cos(d.angle*PI/180.0)
+        // Send the growing radius as the length of the rotation vector.
+        let reveal = if d.spread > 0.0 { (0.05+d.age/d.spread).min(1.0) } else { 1.0 }
+        if groups.len() == 0 || groups[groups.len()-1].slot != slot { groups.push(DecalBatch { slot }) }
+        let n = groups.len()-1
+        put3(mut groups[n].rows,d.at,d.radius)
+        put3(mut groups[n].rows,d.normal.normalize_or_zero(),d.reach)
+        put3(mut groups[n].rows,math.Vec3.new(sin*reveal,cos*reveal,d.cover.max(0.0).min(1.0)*fade),(d.light+d.flash*hot*hot*hot).max(0.0)*fade)
+    }
+    groups
+}
+
 priv fn Fx.roll(mut f: Fx) -> f32 {
     f.dice = f.dice ^ (f.dice << 13)
     f.dice = f.dice ^ (f.dice >> 7)
@@ -41,8 +114,9 @@ pub fn Fx.sparks(mut f: Fx, at: math.Vec3, color: u32, n: u64, force: f32) {
     let hot = linear(color).scale(3.0).add(math.Vec3.splat(0.25))
     for _ in 0..n {
         let (a, out) = (f.roll() * PI * 2.0, force * (0.25 + f.roll() * 0.45))
-        let speed = math.Vec3.new(std.f32.cos(a) * out, force * (0.35 + f.roll() * 0.65), std.f32.sin(a) * out)
-        f.add(Mote { at, speed, life: 0.35 + f.roll() * 0.4, size: 0.05 + f.roll() * 0.05, from: hot, to: linear(color), fall: 11.0, drag: 0.6, spark: true, seed: f.roll() })
+        let (z,x) = std.f32.sin_cos(a)
+        let speed = math.Vec3.new(x * out, force * (0.35 + f.roll() * 0.65), z * out)
+        f.add(Mote { at, speed, life: 0.35 + f.roll() * 0.4, size: 0.05 + f.roll() * 0.05, from: hot, to: linear(color), fall: 11.0, drag: 0.6, shape: .Spark, seed: f.roll() })
     }
 }
 /// Slow clouds that rise and spread. `size` is how wide the place is that smokes.
@@ -61,26 +135,87 @@ pub fn Fx.fire(mut f: Fx, at: math.Vec3, color: u32, n: u64, size: f32) {
         f.add(Mote { at: at.add(off), speed: math.Vec3.new(off.x, size * (1.0 + f.roll() * 1.4), off.z), life: 0.3 + f.roll() * 0.35, size: size * (0.3 + f.roll() * 0.25), grow: -size * 0.2, from: c.scale(1.2).add(math.Vec3.new(0.1, 0.4, 0.02)), to: c.scale(0.45), cover: 0.8, drag: 1.0, seed: f.roll() })
     }
 }
+/// A tapered flame anchored at its foot. Overlap short lives for a steady fire.
+pub fn Fx.flame(mut f: Fx, foot: math.Vec3, color: u32, height: f32, life: f32) {
+    if !(life > 0.0 && height > 0.0) { return }
+    let c = linear(color)
+    f.add(Mote { at: foot, speed: math.Vec3.ZERO, life, size: height, shape: .Flame,
+        from: c.scale(2.1), to: c.scale(0.9), cover: 0.48, seed: f.roll() })
+}
+
+/// A directed plume between two points, with a radius in metres.
+/// Start the flow at `seconds`. Emit for one tick on a moving source,
+/// or give the last plume a longer life to let the flame burn out.
+pub fn Fx.jet(mut f: Fx, start: math.Vec3, end: math.Vec3, color: u32, radius: f32, seconds: f32, life: f32) {
+    let axis = end.sub(start)
+    if radius <= 0.0 || life <= 0.0 || axis.dot(axis) <= 1.0e-8 { return }
+    f.add(Mote { at: start, speed: axis, size: radius, shape: .Jet, life,
+        from: linear(color).scale(2.3), to: math.Vec3.ZERO, cover: 0.75, seed: seconds.max(0.0) })
+}
+
+
+/// A steady burner, renewed every tick. Give each source its own offset
+/// in seconds. The flame follows the clock without consuming random rolls.
+pub fn Fx.torch(mut f: Fx, foot: math.Vec3, color: u32, height: f32, seconds: f32) {
+    if height <= 0.0 { return }
+    let heat = linear(color)
+    f.add(Mote { at: foot, speed: math.Vec3.ZERO, life: 1.0/60.0, size: height, shape: .Torch,
+        from: heat, to: heat, cover: 0.77, seed: seconds })
+}
+
+/// An expanding, additive wave in the XZ plane. Place just above the ground
+/// so objects can interrupt the front. The last part fades at full radius.
+pub fn Fx.ripple(mut f: Fx, at: math.Vec3, color: u32, radius: f32, life: f32) {
+    if !(life > 0.0 && radius > 0.0) { return }
+    let c = linear(color)
+    f.add(Mote { at, speed: math.Vec3.ZERO, life, size: radius, shape: .Ripple,
+        from: c.scale(2.4).add(math.Vec3.splat(0.31)), to: c, seed: f.roll() })
+}
+
+/// A fine streak of light on a moving point. Renew at the current world
+/// position each tick. Like a heat plume it does not consume a random draw.
+pub fn Fx.glint(mut f: Fx, at: math.Vec3, color: u32, radius: f32, power: f32) {
+    if !(radius > 0.0 && power > 0.0) { return }
+    let c = linear(color).scale(power)
+    f.add(Mote { at, speed: math.Vec3.ZERO, life: 1.0/60.0, size: radius, shape: .Glint,
+        from: c, to: c, seed: 0.0 })
+}
+
+/// Renew the shell at its centre each tick. On impact, send one last
+/// instance with shatter set. It expands and dissolves in place.
+pub fn Fx.shell(mut f: Fx, at: math.Vec3, color: u32, radius: f32, power: f32, seconds: f32, shatter: bool) {
+    if !(radius > 0.0 && power > 0.0) { return }
+    let c = linear(color).scale(power)
+    f.add(Mote { at, speed: math.Vec3.ZERO, life: if shatter { 0.38 } else { 1.0/60.0 }
+        size: radius, grow: if shatter { radius * 0.56 } else { 0.0 }
+        shape: .Shell, from: c, to: c, seed: seconds })
+}
+
+/// A single soft, additive mote with a chosen velocity. It fades at both ends
+/// of its life, so a steady emitter never changes brightness all at once.
+pub fn Fx.drift(mut f: Fx, at: math.Vec3, speed: math.Vec3, color: u32, size: f32, life: f32, power: f32) {
+    if !(life > 0.0 && size > 0.0 && power > 0.0) { return }
+    let c = linear(color).scale(power)
+    f.add(Mote { at, speed, life, size, from: c, to: c.scale(0.71), seed: f.roll() })
+}
+
 /// A flash of light that is gone at once.
 pub fn Fx.flash(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
     let c = linear(color)
-    f.add(Mote { at, speed: math.Vec3.ZERO, life: 0.16, size, grow: size * 2.0, from: c.add(math.Vec3.splat(0.2)), to: c.scale(0.5), spark: true, seed: 0.5 })
+    f.add(Mote { at, speed: math.Vec3.ZERO, life: 0.16, size, grow: size * 2.0, from: c.add(math.Vec3.splat(0.2)), to: c.scale(0.5), shape: .Glow, seed: 0.5 })
 }
 /// One soft ember that hangs in the air behind something that flies.
 pub fn Fx.trail(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
     let c = linear(color)
-    f.add(Mote { at: at.add(f.stray(size * 0.3)), speed: f.stray(0.5), life: 0.28 + f.roll() * 0.14, size, grow: -size, from: c.scale(0.9), to: c.scale(0.4), spark: true, seed: f.roll() })
+    f.add(Mote { at: at.add(f.stray(size * 0.3)), speed: f.stray(0.5), life: 0.28 + f.roll() * 0.14, size, grow: -size, from: c.scale(0.9), to: c.scale(0.4), shape: .Glow, seed: f.roll() })
 }
-/// Join consecutive positions even on a fast shot. Cap teleports and keep a
-/// comet's head brighter than its tail without changing the game's random state.
+/// Join two positions with a single luminous line. Give consecutive
+/// segments a shared endpoint. Their soft caps add to one at the join.
 pub fn Fx.streak(mut f: Fx, from: math.Vec3, to: math.Vec3, color: u32, size: f32) {
-    if !(size > 0.0) { return }
-    let n = (from.distance(to) / (size * 0.8)).ceil().max(1.0).min(12.0).to_u64()
+    if !(size > 0.0) || from == to { return }
     let c = linear(color)
-    for i in 1..=n {
-        let t = i.to_f32() / n.to_f32()
-        f.add(Mote { at: from.lerp(to, t), speed: math.Vec3.ZERO, life: 0.18, size, grow: -size / 0.20, from: c.scale(0.56 + 0.34 * t), to: c.scale(0.06), spark: true, seed: 0.0 })
-    }
+    f.add(Mote { at: from.lerp(to, 0.5), speed: to.sub(from), life: 0.18, size,
+        grow: -size * (0.71 / 0.18), from: c.scale(1.6), to: c.scale(0.16), shape: .Streak, seed: 0.0 })
 }
 /// Everything at once: flash, fire, smoke and sparks. `size` is how far the fire reaches.
 pub fn Fx.blast(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
@@ -88,7 +223,7 @@ pub fn Fx.blast(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
     for _ in 0u64..12 {
         let out = f.stray(1.0)
         let c = linear(color)
-        f.add(Mote { at: at.add(out.scale(size * 0.25)), speed: math.Vec3.new(out.x, out.y.abs() * 0.7 + 0.1, out.z).scale(size * 4.0), life: 0.3 + f.roll() * 0.3, size: size * (0.28 + f.roll() * 0.2), grow: size * 0.5, from: c.scale(1.3).add(math.Vec3.new(0.1, 0.5, 0.03)), to: c.scale(0.35), cover: 0.85, drag: 5.0, seed: f.roll() })
+        f.add(Mote { at: at.add(out.scale(size * 0.25)), speed: math.Vec3.new(out.x, out.y.abs() * 0.7 + 0.1, out.z).scale(size * 4.0), life: 0.3 + f.roll() * 0.3, size: size * (0.28 + f.roll() * 0.2), grow: size * 0.5, from: c.scale(3.3), to: c.scale(0.32), cover: 0.64, drag: 5.0, seed: f.roll(), shape: .Burst })
     }
     f.smoke(at, 0xb5a898, 7, size * 0.9)
     f.sparks(at, color, 14, 3.0 + size * 1.6)
@@ -96,38 +231,96 @@ pub fn Fx.blast(mut f: Fx, at: math.Vec3, color: u32, size: f32) {
 
 /// One tick. What falls bounces at the height `floor`.
 pub fn Fx.step(mut f: Fx, floor: f32) {
+    f.plumes.clear()
     let dt: f32 = 1.0 / 60.0
+    for i in 0..f.ink.len() { f.ink[i].age += dt }
+    if f.ink.len() > 0 { f.ink = [d for d in f.ink if d.age < d.life] }
     for i in 0..f.motes.len() {
         let m = f.motes[i]
         m.age += dt
+        m.size = (m.size + m.grow * dt).max(0.0)
+        // Lines and plumes store an axis in the velocity slot.
+        if m.shape == .Jet || m.shape == .Streak { f.motes[i] = m; continue }
         m.speed.y -= m.fall * dt
         m.speed = m.speed.scale((1.0 - m.drag * dt).max(0.0))
         m.at = m.at.add(m.speed.scale(dt))
-        m.size = (m.size + m.grow * dt).max(0.0)
         if m.fall > 0.0 && m.at.y < floor + 0.04 { m.at.y = floor + 0.04; m.speed = math.Vec3.new(m.speed.x * 0.6, m.speed.y.abs() * 0.4, m.speed.z * 0.6) }
         f.motes[i] = m
     }
     f.motes = [m for m in f.motes if m.age < m.life]
 }
 
-/// Twelve numbers for each, the farthest first: place and size, light and cover, the way it flies and a seed that is negative for a spark.
+/// The luminous crest and its displacement travel together.
+priv fn front(age: f32) -> f32 {
+    let left = (1.0 - age*1.37).max(0.0)
+    1.09 - left*left
+}
+
+/// Twelve numbers for each, the farthest first: place and size, light and cover, flight and signed seed. Stationary effects use flight.x for age.
 pub fn Fx.rows(f: Fx, s: Scene) -> Vec<f32> {
     let (_, _, ahead) = axes(s.camera)
-    let sun = linear(s.sun.color).scale(s.sun.intensity * 0.2)
-    let light = linear(s.air.horizon).lerp(linear(s.air.zenith), 0.4).scale(s.air.ambient).add(sun)
     let order: Vec<(f32, u64)> = [(-f.motes[i].at.dot(ahead), i) for i in 0..f.motes.len()]
     order.sort_by(|a, b| if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) })
     let out = Vec.with_capacity<f32>(order.len() * 12)
     for (_, i) in order {
         let m = f.motes[i]
         let u = m.age / m.life
-        let fade = (u * 12.0).min(1.0) * (1.0 - u)
-        if m.spark { fade = 1.0 - u * u }
+        let fade = match m.shape {
+            .Cloud | .Flame | .Burst | .Ripple => (u * 12.0).min(1.0) * (1.0 - u)
+            _ => 1.0 - u * u
+        }
         let c = m.from.lerp(m.to, u)
-        if m.lit { c = c.mul(light).scale(m.cover) }
+        if m.lit { c = c.scale(m.cover) }
         put3(mut out, m.at, m.size)
         put3(mut out, c.scale(fade), m.cover * fade)
-        put3(mut out, m.speed, if m.spark { -1.0 - m.seed } else { 1.0 + m.seed })
+        match m.shape {
+            .Glow => put3(mut out, m.speed, -1.0 - m.seed)
+            .Spark => put3(mut out, m.speed, -4.0 - m.seed)
+            // Smoke carries its age. A negative age marks self-lit wisps.
+            .Cloud => put3(mut out, math.Vec3.new(if m.lit { u } else { -1.0 }, 0.0, 0.0), 1.0 + m.seed)
+            .Burst => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 2.25 + 0.5*m.seed)
+            .Flame => put3(mut out, math.Vec3.new(u, 0.0, 0.0), 3.0 + m.seed)
+            .Streak => put3(mut out, m.speed, -3.0)
+            .Jet => put3(mut out, m.speed.scale(1.0-u*u), 11.0 + m.seed + m.age)
+            .Torch => put3(mut out, math.Vec3.new(m.seed, 0.0, 0.0), 4.5)
+            .Ripple => put3(mut out, math.Vec3.new(u, front(u), 0.0), 5.0 + m.seed)
+            .Glint => put3(mut out, math.Vec3.ZERO, 7.0)
+            .Shell => put3(mut out, math.Vec3.new(m.seed+m.age,0.0,0.0), 9.0+u)
+        }
+    }
+    out
+}
+
+/// A column of hot air. Renew it each tick like a range marker. Width and
+/// height are half-extents in metres. Strength is the maximum shift in
+/// thousandths of the picture height, independent of the render scale.
+@derive(Copy) struct Heat { at: math.Vec3, width: f32, height: f32, strength: f32 }
+pub fn Fx.heat(mut f: Fx, at: math.Vec3, width: f32, height: f32, strength: f32) {
+    if width > 0.0 && height > 0.0 && strength > 0.0 && f.plumes.len() < MOTES {
+        f.plumes.push(Heat { at, width, height, strength: strength.min(10.0) })
+    }
+}
+
+/// Each quad carries an origin, displacement, two world axes, phase and kind.
+/// Heat faces the eye. A shock front follows the ground ring it belongs to.
+pub fn Fx.refraction(f: Fx, s: Scene) -> Vec<f32> {
+    let out: Vec<f32> = []
+    if f.plumes.len() > 0 {
+        let (right, up, _) = axes(s.camera)
+        let phase = (s.tick % 3600).to_f32() * (2.0*PI / 3600.0)
+        for h in f.plumes {
+            put3(mut out, h.at, h.strength)
+            put3(mut out, right.scale(h.width), phase)
+            put3(mut out, up.scale(h.height), 0.0)
+        }
+    }
+    for m in f.motes {
+        if m.shape != .Ripple || m.size < 0.9 { continue }
+        let u = m.age/m.life
+        let r = m.size * front(u)
+        put3(mut out, m.at, (u*12.0).min(1.0) * (1.0-u) * (1.2*m.size).min(4.0))
+        put3(mut out, math.Vec3.X.scale(r), u)
+        put3(mut out, math.Vec3.NEG_Z.scale(r), 1.0)
     }
     out
 }

@@ -5,18 +5,21 @@ namespace b3d
 pub service Gpu {
     /// Starts the graphics card if needed, and returns its name.
     fn open(shader: str) -> str fails { Fault }
+    /// Native vertices are interleaved. Web vertices put the five depth
+    /// words of all vertices first, then the nine surface words of each.
     fn geometry(verts: [u32], index: [u32]) fails { Fault }
     /// Lets go of the geometry and of every texture but slot 0.
     fn forget() fails { Fault }
-    /// Textures arrive with all their smaller versions, one after the other. Slot 0 is plain white. `data` is 1 for numbers and 0 for colours.
+    /// Textures arrive with all their smaller versions, one after the other. Slot 0 is plain white. `data` is 1 for numbers, 0 for colours and 2 for colour cutouts.
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault }
     /// The trees and triangles that rays meet, and square pictures of `size` pixels, one after the other. They stay until the next `forget`.
     fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault }
-    /// Starts a picture. A part is 44 numbers, a joint 12, and a draw is (first index, count, first vertex, the slots for colour, normals, roughness, glow and occlusion, and 1 if it mirrors the scene).
+    /// Starts a picture. A part is PART_WORDS numbers, a joint 12. Draws are described at DRAW_WORDS.
     /// `tree` holds what rays meet in this pose. It is empty when nothing mirrors. `floor` is 1 when the floor mirrors.
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault }
-    /// Adds a pass. `rays` is 1 when smooth surfaces send out rays in it. `casts` lists the sides of the lamps' shadow cubes to draw again: (side, how many, the parts it sees).
-    fn shade(rays: u32, globals: [f32], casts: [u32]) fails { Fault }
+    /// Add a pass with independent camera and directional shadow draw lists.
+    /// `rays` enables mirror rays. `casts` lists each changed lamp face, count and part indices.
+    fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { Fault }
     /// Copies the finished picture into `pixels`, four bytes each. An empty `pixels` shows it in the window. `bloom` is 1 when bright spots glow into their surroundings.
     fn finish(bloom: u32, mut pixels: [u8]) fails { Fault }
 }
@@ -28,7 +31,7 @@ pub layer NoGpu: Gpu {
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { Fault } { let _ = (slot, data, w, h, levels, pixels.len()) }
     fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault } { let _ = (words.len(), size, pixels.len()) }
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault } { let _ = (w, h, lamps, floor, parts.len(), joints.len(), draws.len(), tree.len()) }
-    fn shade(rays: u32, globals: [f32], casts: [u32]) fails { Fault } { let _ = (rays, globals.len(), casts.len()) }
+    fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { Fault } { let _ = (rays, globals.len(), camera.len(), sun.len(), casts.len()) }
     fn finish(bloom: u32, mut pixels: [u8]) fails { Fault } { let _ = (bloom, pixels.len()) }
 }
 
@@ -36,79 +39,288 @@ pub const SHADOW_SIZE: f32 = 2048.0
 
 /// What was sent to the card last, so that an unchanged model is not sent again.
 pub struct Sent {
-    key: str, first: Vec<(u32, u32)>, slots: Vec<(u32, u32)>, starts: Vec<u64>, images: Vec<u64>
-    /// The smallest roughness in each image that is used as a roughness map.
-    least: Vec<f32>
+    key: str, first: Vec<(u32, u32)>, starts: Vec<u64>, images: Vec<u64>
+    /// A single atlas may need several alpha coverage rules.
+    materials: Vec<u64>, slots: Vec<[u32; 8]>
+    /// The smoothest and most metallic texels of a packed ORM map.
+    extrema: Vec<math.Vec2>
+    /// One entry per uploaded mesh part. Derive a solid only on first use.
+    facets: Vec<Option<Facets>>
+    /// One spatial index order per large live mesh, for local shadows.
+    clusters: Vec<Vec<SkinRun>> = []
     /// For reflections: the key they were made for, the tree of each part and the swatch of each image.
-    woven: str, roots: Vec<u32>, layers: Vec<u32>
+    woven: str, roots: Vec<u32>, layers: Vec<(u32,u32)>
     /// What the shadow cube of each lamp on the card was drawn from, 0 when that is not known.
     lit: Vec<u64>
     seen: Seen
 }
-pub fn Sent.new() -> Sent { Sent { key: "", first: [], slots: [], starts: [], images: [], least: [], woven: "", roots: [], layers: [], lit: [], seen: Seen {} } }
+pub fn Sent.new() -> Sent { Sent { key: "", first: [], materials: [], slots: [], starts: [], images: [], extrema: [], facets: [], woven: "", roots: [], layers: [], lit: [], seen: Seen {} } }
 
-/// Sends the models the scene uses. `first` has one entry for each part of each used model.
-/// `every` sends the ones that are out of sight too, so that nothing stops when they come into play.
-priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, every: bool) needs { Gpu } fails { Fault } {
-    let used: Vec<bool> = [every for _ in lib.models]
-    for d in posed.draws { used[d.model] = true }
+/// Models exported separately often embed the same atlas. Sample a few
+/// bytes to find a candidate, then check every byte before sharing its slot.
+/// Different encodings and alpha coverage rules require different mip chains.
+priv struct Uploads { next: u32 = 1, shared: Map<str, (u64, u64, u32)> }
+priv fn Uploads.texture(mut u: Uploads, lib: Library, model: u64, k: u64, kind: u32, cut: u32, single: bool, table: Transfers) -> u32 needs { Gpu } fails { Fault } {
+    let img = lib.models[model].images[k]
+    let d = Digest {}
+    for i in 0..16u64 { d.word(img.pixels[(img.pixels.len() - 1) * i / 15].to_u64()) }
+    let key = "${img.w} ${img.h} $kind $cut $single ${d.h}"
+    if u.shared.lookup(key) is .Some(hit) {
+        if (model == hit.0 && k == hit.1) || lib.models[hit.0].images[hit.1].pixels == img.pixels { return hit.2 }
+    }
+    let slot = u.next
+    if single {
+        Gpu.texture(slot, kind, img.w, img.h, 1, img.pixels)?
+    } else {
+        let (levels, pixels) = shrunk(img, kind != 1, cut, table)
+        Gpu.texture(slot, kind, img.w, img.h, levels, pixels)?
+    }
+    u.shared.insert(key, (model, k, slot))
+    u.next += 1
+    slot
+}
+
+/// A game keeps hidden models ready for their first spawn. WebGL also
+/// needs the extra index ranges for culling local shadow casters.
+@derive(Copy, Eq) priv enum Residency { Visible, Game, Web }
+
+priv fn Sent.upload(mut u: Sent, lib: Library, posed: Posed, mode: Residency) needs { Gpu } fails { Fault } {
     let key = "${lib.loads}"
-    for i in 0..used.len() { if used[i] { key.push(" $i") } }
+    let used: Vec<bool> = []
+    if mode == .Visible {
+        used = [false for _ in lib.models]
+        for d in posed.draws { used[d.model] = true }
+        for i in 0..used.len() { if used[i] { key.push(" $i") } }
+    } else {
+        key.push(if mode == .Web { " web " } else { " game " })
+        key.push("${lib.models.len()}")
+    }
     if key == u.key { return }
     u.key = ""
     u.woven = ""
     u.lit = [0u64 for _ in u.lit]
     Gpu.forget()?
-    u.least.clear(); u.first.clear(); u.slots.clear(); u.starts.clear(); u.images.clear()
-    let verts: Vec<u32> = []
-    let index: Vec<u32> = []
-    let slot: u32 = 1
-    for i in 0..used.len() {
-        u.starts.push(u.first.len())
-        u.images.push(u.slots.len())
-        if !used[i] { continue }
+    u.clusters.clear()
+    u.extrema.clear(); u.facets.clear(); u.first.clear(); u.slots.clear(); u.materials.clear(); u.starts.clear(); u.images.clear()
+    // Size both buffers once. In a browser a temporary copy during
+    // reallocation raises the Wasm memory high-water mark permanently.
+    let (words, indices): (u64,u64) = (0,0)
+    for i in 0..lib.models.len() {
+        if mode == .Visible && !used[i] { continue }
         for m in lib.models[i].meshes { for p in m.parts {
-            u.first.push((index.len().to_u32(), (verts.len() / STRIDE).to_u32()))
-            std.Vec.append_copy(mut verts, p.verts)
-            std.Vec.append_copy(mut index, p.index)
+            words += p.verts.len()
+            indices += p.index.len()
+            if mode == .Web && grouped(p) { indices += p.index.len() }
         } }
-        for k in 0..lib.models[i].images.len() {
-            // An image can hold colours for one material and numbers for another. Each use gets its own slot.
-            let (colors, data) = (0u32, 0u32)
-            for m in lib.models[i].materials {
-                if colors == 0 && (m.image == .Some(k) || m.glow_map == .Some(k)) { colors = slot; slot += 1 }
-                if data == 0 && (m.normal_map == .Some(k) || m.rough_map == .Some(k) || m.shade_map == .Some(k)) { data = slot; slot += 1 }
+    }
+    let verts = Vec.with_capacity<u32>(words)
+    let index = Vec.with_capacity<u32>(indices)
+    let stride = if mode == .Web { 5u64 } else { STRIDE }
+    let uploads = Uploads { shared: Map.new<str, (u64, u64, u32)>() }
+    let table = srgb_table()
+    for i in 0..lib.models.len() {
+        u.starts.push(u.first.len())
+        u.images.push(u.extrema.len())
+        u.materials.push(u.slots.len())
+        if mode == .Visible && !used[i] { continue }
+        for m in lib.models[i].meshes { for p in m.parts {
+            u.facets.push(.None)
+            u.first.push((index.len().to_u32(), (verts.len() / stride).to_u32()))
+            std.Vec.append_copy(mut index, p.index)
+            if mode == .Web {
+                for v in 0..p.count() {
+                    for j in [0u64,1,2,9,10] { verts.push(p.verts[v*STRIDE+j]) }
+                }
+                u.clusters.push(groups(p,mut index))
+            } else { std.Vec.append_copy(mut verts, p.verts) }
+        } }
+        for m in lib.models[i].materials {
+            let slots: [u32; 8] = [0; 8]
+            let maps = [m.image, m.normal_map, m.rough_map, m.glow_map, m.shade_map, m.coat_map, m.coat_rough_map, m.coat_normal]
+            for role in 0..maps.len() {
+                if maps[role] is .Some(k) {
+                    let cut = if role == 0 && m.cutoff > 0.0 && m.color.w > 0.0 {
+                        (255.0 * m.cutoff / m.color.w).ceil().min(255.0).to_u32()
+                    } else { 0 }
+                    let kind: u32 = if cut > 0 { 2 } else if role == 0 || role == 3 { 0 } else { 1 }
+                    slots[role] = uploads.texture(lib, i, k, kind, cut, m.single_level[role], table)?
+                }
             }
-            let img = lib.models[i].images[k]
-            let (levels, pixels) = shrunk(img)
-            for (s, kind) in [(colors, 0u32), (data, 1)] { if s > 0 { Gpu.texture(s, kind, img.w, img.h, levels, pixels)? } }
-            u.slots.push((colors, data))
-            let least: u8 = 255
-            if (for m in lib.models[i].materials { if m.rough_map == .Some(k) { break true } } else { false }) { for x in 0..img.pixels.len() / 4 { least = std.num.min(least, img.pixels[x * 4 + 1]) } }
-            u.least.push(least.to_f32() / 255.0)
+            u.slots.push(slots)
         }
+        for k in 0..lib.models[i].images.len() {
+            let img = lib.models[i].images[k]
+            let (least,most) = (255u8,0u8)
+            if (for m in lib.models[i].materials { if m.rough_map == .Some(k) { break true } } else { false }) {
+                for x in 0..img.pixels.len()/4 {
+                    least = std.num.min(least,img.pixels[x*4+1])
+                    most = std.num.max(most,img.pixels[x*4+2])
+                }
+            }
+            u.extrema.push(math.Vec2.new(least.to_f32()/255.0, most.to_f32()/255.0))
+        }
+    }
+    // Keep material attributes together after positions, joints and
+    // weights. Append directly from the original parts, in the same order.
+    if mode == .Web {
+        for model in lib.models { for m in model.meshes { for p in m.parts {
+            for v in 0..p.count() {
+                for j in [3u64,4,5,6,7,8,11,12,13] { verts.push(p.verts[v*STRIDE+j]) }
+            }
+        } } }
     }
     if index.len() > 0 { Gpu.geometry(verts, index)? }
     u.key = key
 }
 
+/// Colour textures are stored in sRGB. Average their light, not their encoded bytes.
+/// A 12-bit linear index keeps the table small and the expensive powers out of the pixel loop.
+priv struct Transfers { light: Vec<u32>, code: Vec<u8> }
+
+priv fn srgb_table() -> Transfers {
+    let light = [(linear(i).z * 4095.0).round().to_u32() for i in 0u32..256]
+    let code: Vec<u8> = []
+    let at = 0u64
+    for n in 0u32..4096 {
+        while at < 255 && light[at] + light[at + 1] < n * 2 { at += 1 }
+        code.push(at.to_u8())
+    }
+    Transfers { light, code }
+}
+
 /// The image followed by its half-size versions down to a single pixel.
-priv fn shrunk(img: image.Image) -> (u32, Vec<u8>) {
+priv fn shrunk(img: image.Image, colour: bool, cut: u32, table: Transfers) -> (u32, Vec<u8>) {
     let out = img.pixels.clone()
     let (w, h, from, levels) = (img.w.to_u64(), img.h.to_u64(), 0u64, 1u32)
+    let total = w * h
+    let covered = 0u64
+    if cut > 0 { for i in 0..total { if out[4*i+3].to_u32() >= cut { covered += 1 } } }
     while w > 1 || h > 1 {
         let (nw, nh) = (std.num.max(w / 2, 1), std.num.max(h / 2, 1))
-        for y in 0..nh { for x in 0..nw { for c in 0u64..4 {
-            let (x1, y1) = (std.num.min(x * 2 + 1, w - 1), std.num.min(y * 2 + 1, h - 1))
-            let sum = out[from + (y * 2 * w + x * 2) * 4 + c].to_u32() + out[from + (y * 2 * w + x1) * 4 + c].to_u32() + out[from + (y1 * w + x * 2) * 4 + c].to_u32() + out[from + (y1 * w + x1) * 4 + c].to_u32()
-            out.push(((sum + 2) / 4).to_u8())
-        } } }
+        let odd = (w > 1 && w % 2 != 0) || (h > 1 && h % 2 != 0)
+        for y in 0..nh { for x in 0..nw {
+            if odd {
+                // Exact box integral. In units of 1/nw and 1/nh each footprint
+                // spans at most three source texels per axis. Keep the common
+                // power-of-two case below free of extra work.
+                let sum: [u64; 4] = [0; 4]
+                let padding: [u64; 3] = [0; 3]
+                let weight = 0u64
+                for j in y*2..std.num.min(h,y*2+3) {
+                    let dy = std.num.min((j+1)*nh,(y+1)*h) - std.num.max(j*nh,y*h)
+                    for i in x*2..std.num.min(w,x*2+3) {
+                        let dx = std.num.min((i+1)*nw,(x+1)*w) - std.num.max(i*nw,x*w)
+                        let at = from + 4*(j*w+i)
+                        let alpha = out[at+3].to_u64()
+                        let area = dx * dy
+                        let blend = if cut > 0 { area * alpha } else { area }
+                        sum[3] += area * alpha
+                        weight += blend
+                        for c in 0u64..3 {
+                            let code = out[at+c].to_u64()
+                            let sample = if colour { table.light[code].to_u64() } else { code }
+                            sum[c] += blend * sample
+                            if cut > 0 { padding[c] += area * sample }
+                        }
+                    }
+                }
+                for c in 0u64..3 {
+                    // Keep the artist's RGB padding for bilinear footprints
+                    // straddling a completely transparent mip texel.
+                    let v = if weight == 0 { (padding[c] + w*h/2) / (w*h) } else { (sum[c] + weight/2) / weight }
+                    out.push(if colour { table.code[v] } else { v.to_u8() })
+                }
+                out.push(((sum[3] + w*h/2) / (w*h)).to_u8())
+                continue
+            }
+            for c in 0u64..4 {
+                let (x1, y1) = (std.num.min(x * 2 + 1, w - 1), std.num.min(y * 2 + 1, h - 1))
+                let a = out[from + (y * 2 * w + x * 2) * 4 + c]
+                let b = out[from + (y * 2 * w + x1) * 4 + c]
+                let d = out[from + (y1 * w + x * 2) * 4 + c]
+                let e = out[from + (y1 * w + x1) * 4 + c]
+                if colour && c < 3 {
+                    let light = table.light[a.to_u64()] + table.light[b.to_u64()] + table.light[d.to_u64()] + table.light[e.to_u64()]
+                    if cut == 0 { out.push(table.code[((light + 2) / 4).to_u64()]); continue }
+                    // Transparent padding must not leak black into a visible leaf.
+                    let (sum, weight) = (0u32, 0u32)
+                    for off in [y * 2 * w + x * 2, y * 2 * w + x1, y1 * w + x * 2, y1 * w + x1] {
+                        let alpha = out[from + off * 4 + 3].to_u32()
+                        weight += alpha
+                        sum += alpha * table.light[out[from + off * 4 + c].to_u64()]
+                    }
+                    out.push(table.code[(if weight == 0 { (light + 2) / 4 } else { (sum + weight / 2) / weight }).to_u64()])
+                } else {
+                    out.push(((a.to_u32() + b.to_u32() + d.to_u32() + e.to_u32() + 2) / 4).to_u8())
+                }
+            }
+        } }
         from += w * h * 4
+        if cut > 0 && covered > 0 && covered < total {
+            // Match the base level's coverage as closely as the smaller grid allows.
+            // Choose the smallest adjustment on a tie. Never turn a zero into a leaf.
+            let hist: [u64; 256] = [0; 256]
+            for i in 0..nw*nh { hist[out[from + 4*i + 3].to_u64()] += 1 }
+            let want = (covered * nw * nh + total / 2) / total
+            let (n, error, best) = (0u64, nw * nh + 1, cut.to_u64())
+            for k in 0u64..255 {
+                let threshold = 255 - k
+                n += hist[threshold]
+                let err = std.num.max(n,want) - std.num.min(n,want)
+                if err < error || err == error && (threshold.to_i32() - cut.to_i32()).abs() < (best.to_i32() - cut.to_i32()).abs() {
+                    error = err
+                    best = threshold
+                }
+            }
+            if best != cut.to_u64() {
+                for i in 0..nw * nh {
+                    let at = from + 4*i + 3
+                    out[at] = std.num.min(out[at].to_u64() * cut.to_u64() / best, 255).to_u8()
+                }
+            }
+        }
         w = nw
         h = nh
         levels += 1
     }
     (levels, out)
+}
+
+test "colour mips average linear light while data and alpha stay linear" {
+    let img = image.Image { w: 2, h: 1, pixels: [0, 0, 0, 0, 255, 255, 255, 255] }
+    let table = srgb_table()
+    let (levels, colour) = shrunk(img, true, 0, table)
+    let (_, data) = shrunk(img, false, 0, table)
+    assert levels == 2 && colour[8] == 188 && colour[11] == 128
+    assert data[8] == 128 && data[11] == 128
+    for n in 0u64..256 { assert table.code[table.light[n].to_u64()] == n.to_u8() }
+}
+
+test "odd mips include both borders and split the centre texel by area" {
+    let table = srgb_table()
+    let pixels = [0u8 for i in 0u64..60]
+    pixels[4*7] = 150
+    pixels[4*14+1] = 255
+    let (_, data) = shrunk(image.Image { w: 5, h: 3, pixels }, false, 0, table)
+    assert data[60] == 10 && data[64] == 10 && data[68] == 10
+    assert data[61] == 0 && data[65] == 34 && data[69] == 17
+    let leaf = image.Image { w: 1, h: 3, pixels: [0,0,0,0, 0,0,0,0, 255,0,0,255] }
+    let (_, glass) = shrunk(leaf, true, 0, table)
+    let (_, masked) = shrunk(leaf, true, 128, table)
+    assert glass[12] == 156 && glass[15] == 85 && masked[12] == 255
+    let pad = image.Image { w: 5, h: 1, pixels: [255,0,0,0, 255,0,0,0, 255,0,0,0, 255,0,0,255, 255,0,0,255] }
+    let (_, padded) = shrunk(pad, true, 128, table)
+    assert padded[20] == 255 && padded[23] == 0
+}
+
+test "a cutout keeps its tint and coverage as it recedes" {
+    let img = image.Image { w: 4, h: 2, pixels: [
+        255, 0, 0, 191, 255, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 0
+        0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0
+    ] }
+    let (_, pixels) = shrunk(img, true, 128, srgb_table())
+    assert pixels[32] == 255 && pixels[36] == 255
+    assert pixels[35] >= 128 && pixels[39] < 128
 }
 
 fn put3(mut out: Vec<f32>, v: math.Vec3, w: f32) { out.push(v.x); out.push(v.y); out.push(v.z); out.push(w) }
@@ -123,16 +335,35 @@ priv fn put_mat(mut out: Vec<f32>, m: math.Mat4) { for c in [m.x_axis, m.y_axis,
 pub fn painted(m: Material, p: Paint) -> Material {
     let out = m.clone()
     if p.color is .Some(c) { out.color = linear(c).extend(out.color.w) }
+    if p.tint is .Some(c) { out.color = out.color.truncate().mul(linear(c)).extend(out.color.w) }
     if p.metallic is .Some(x) { out.metallic = x }
+    if p.scroll is .Some(speed) { out.scroll = speed }
+    if p.mirror_y.is_some() { out.mirror_y = p.mirror_y }
     if p.roughness is .Some(x) { out.roughness = x }
+    if p.clearcoat is .Some(x) { out.clearcoat = x }
+    if p.coat_roughness is .Some(x) { out.coat_roughness = x }
     if p.glow is .Some(c) { out.glow = linear(c) }
+    if p.translucency is .Some(t) { out.translucency = t }
+    if p.transmission_color is .Some(c) { out.transmission_color = .Some(linear(c)) }
+    if p.water.is_some() { out.water = p.water }
+    if p.prism.is_some() { out.prism = p.prism }
+    if p.glow_depth is .Some(d) { out.glow_depth = d }
     out.glow = out.glow.scale(p.strength)
     if p.opacity is .Some(x) { out.color.w = out.color.w * x; out.blend = out.blend || x < 1.0 }
     out
 }
 
+/// A circular area projected on upward-facing surfaces near its height. A zero
+/// radius hides the mark. The two slots allow a preview and a pending impact.
+@derive(Copy) pub struct GroundRing {
+    pub center: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 0.0
+    pub color: u32 = 0xffffff
+    pub height: f32 = 0.42
+}
+
 /// One view of the scene. A quick one leaves out the rays, so that smooth surfaces mirror only the sky, for a window in motion.
-@derive(Copy) pub struct Shot { pub w: u32, pub h: u32, pub passes: u32, pub camera: Camera, pub quick: bool = false }
+@derive(Copy) pub struct Shot { pub w: u32, pub h: u32, pub passes: u32, pub camera: Camera, pub quick: bool = false, pub resident: bool = false, pub marks: [GroundRing; 2] = [GroundRing {}; 2] }
 
 /// The camera directions right, up and forward.
 pub fn axes(c: Camera) -> (math.Vec3, math.Vec3, math.Vec3) {
@@ -142,8 +373,9 @@ pub fn axes(c: Camera) -> (math.Vec3, math.Vec3, math.Vec3) {
     (right, right.cross(ahead), ahead)
 }
 pub fn sun_dir(s: Sun) -> math.Vec3 {
-    let (a, e) = (s.azimuth * PI / 180.0, s.elevation * PI / 180.0)
-    math.Vec3.new(std.f32.sin(a) * std.f32.cos(e), std.f32.sin(e), std.f32.cos(a) * std.f32.cos(e))
+    let (x,z) = std.f32.sin_cos(s.azimuth * PI / 180.0)
+    let (y,r) = std.f32.sin_cos(s.elevation * PI / 180.0)
+    math.Vec3.new(x*r, y, z*r)
 }
 /// A parallel light that sees the whole ball around the scene.
 priv fn light_view(dir: math.Vec3, center: math.Vec3, r: f32) -> math.Mat4 {
@@ -151,58 +383,69 @@ priv fn light_view(dir: math.Vec3, center: math.Vec3, r: f32) -> math.Mat4 {
     math.Mat4.orthographic_rh_zo(-r, r, -r, r, 0.0, r * 4.0).mul(math.Mat4.look_at_rh(center.add(dir.scale(r * 2.0)), center, up))
 }
 
+/// The same tick drives texture motion in both renderers, their shadows and ray hits.
+priv fn offsets(material: Material, tick: u64) -> math.Vec3 {
+    // Bit 0 selects the second UV set for occlusion. Values >= 2
+    // select it for emission, >= 4 for diffuse irradiance instead.
+    let atlas: f32 = (if material.shade_uv1 { 1.0 } else { 0.0 })
+        + (if material.irradiance { 4.0 } else if material.glow_uv1 { 2.0 } else { 0.0 })
+    if material.scroll == math.Vec2.ZERO { return math.Vec3.new(0.0, 0.0, atlas) }
+    let t = tick.to_f64() / 60.0
+    math.Vec3.new((material.scroll.x.to_f64() * t % 1.0).to_f32(), (material.scroll.y.to_f64() * t % 1.0).to_f32(), atlas)
+}
+
+/// Sixteen vec4s, shared with ROWS in shader.blood.
+pub const PART_WORDS: u64 = 64
+/// First index, count, first vertex, 8 texture slots (see Material.single_level)
+/// and the reflection flag and depth class. Matches DRAW in the native bridge.
+pub const DRAW_WORDS: u64 = 13
+pub const MIRROR_FLAG: u64 = DRAW_WORDS - 2
+pub const DEPTH_CLASS: u64 = DRAW_WORDS - 1
+/// Class 0 writes unmarked depth. A blended draw comes after silhouettes.
+pub const MARKED: u32 = 1
+pub const BLENDED: u32 = 2
+
 /// Packed live-frame draw data ready for any single-pass renderer (such as b3d_web WebGL2).
 pub struct Packed {
+    pub bounds: Vec<math.Aabb>
     pub w: u32, pub h: u32, pub lamps: u32, pub bloom: bool
     pub parts: Vec<f32>, pub joints: Vec<f32>, pub draws: Vec<u32>, pub globals: Vec<f32>
 }
 
-/// Uploads scene geometry/textures through `Gpu` and packs a single live frame without raytracing.
-pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
-    sent.upload(lib, posed, true)?
-    let parts: Vec<f32> = []
-    let draws: Vec<u32> = []
-    for n in 0..posed.draws.len() {
-        let d = posed.draws[n]
-        let m = lib.models[d.model]
-        let p = m.meshes[d.mesh].parts[d.part]
-        let k = painted(m.materials[p.material], s.nodes[d.node].paint)
-        put_rows(mut parts, d.world)
-        put3(mut parts, k.color.truncate(), k.color.w)
-        put3(mut parts, k.glow, k.roughness)
-        let kind: f32 = (if k.double_sided { 1.0 } else { 2.0 }) + (if k.blend { 2.0 } else { 0.0 })
-        let mirrored = d.world.matrix3().determinant() < 0.0
-        for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }, if k.normal_map.is_some() { k.relief } else { 0.0 }, if k.shade_map.is_some() { k.shade } else { 0.0 }, 0.0, 0.0] { parts.push(x) }
-        put_rows(mut parts, math.Transform.IDENTITY)
-        put3(mut parts, math.Vec3.ZERO, 0.0)
-        let first = sent.images[d.model]
-        let (index, vertex) = sent.first[place_of(lib, d, sent)]
-        draws.push(index)
-        draws.push(p.index.len().to_u32())
-        draws.push(vertex)
-        draws.push(if k.image is .Some(i) { sent.slots[first + i].0 } else { 0 })
-        for map in [k.normal_map, k.rough_map] { draws.push(if map is .Some(i) { sent.slots[first + i].1 } else { 0 }) }
-        draws.push(if k.glow_map is .Some(i) { sent.slots[first + i].0 } else { 0 })
-        draws.push(if k.shade_map is .Some(i) { sent.slots[first + i].1 } else { 0 })
-        draws.push(0)
+/// Draw indices inside or crossing the view, in scene order. Re-evaluate
+/// for each camera. A caster outside the picture can still shadow it.
+/// The packed matrix is column major with zero-to-one clip Z.
+pub fn visible(bounds: [math.Aabb], matrix: [f32]) -> Vec<u64> {
+    let rows = [math.Vec4.new(matrix[j], matrix[j+4], matrix[j+8], matrix[j+12]) for j in 0u64..4]
+    let w = rows[3]
+    let planes = [w.add(rows[0]),w.sub(rows[0]),w.add(rows[1]),w.sub(rows[1]),rows[2],w.sub(rows[2])]
+    let magnitude = rows[0].abs().max(rows[1].abs()).max(rows[2].abs()).max(w.abs())
+    let out = Vec.with_capacity<u64>(bounds.len())
+    for n in 0..bounds.len() {
+        let b = bounds[n]
+        // Allow for cancellation in the transform and at clipping planes.
+        let scale = b.min.abs().max(b.max.abs())
+        let slack = (scale.dot(magnitude.truncate()) + magnitude.w + 1.0) * 0.00002
+        let outside = for plane in planes {
+            let axis = plane.truncate()
+            let highest = b.min.mul(axis).max(b.max.mul(axis)).dot(math.Vec3.ONE)
+            if highest + plane.w < -slack { break true }
+        } else { false }
+        if !outside { out.push(n) }
     }
-    let joints: Vec<f32> = []
-    for j in posed.joints { put_rows(mut joints, j) }
-    let whole = sent.seen.around(posed, lib)
-    let live = Shot { passes: 1, quick: true, ..shot }
-    Packed { w: live.w, h: live.h, lamps: s.lamps.len().to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: globals(s, posed, whole, live, 0, 1.0) }
+    out
 }
 
-/// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
-pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
-    let card = Gpu.open(SHADER)?
-    sent.upload(lib, posed, false)?
-    let smooth: Vec<bool> = if shot.quick { [] } else { mirrors(s, lib, posed, sent) }
-    let roots: Vec<f32> = []
-    let tree: Vec<u32> = []
-    if smooth.len() > 0 { sent.weave(lib)?; if sent.roots.len() > 0 { tree = canopy(lib, posed, all, sent, mut roots) } }
-    let parts: Vec<f32> = []
-    let draws: Vec<u32> = []
+@derive(Copy, Eq) enum Reflection { Sky, Plane, Rays }
+
+/// A single material layout for Vulkan and WebGL. A live frame does not need
+/// inverse transforms, reflection swatches or trees of triangles.
+priv fn batches(s: Scene, lib: Library, posed: Posed, mut sent: Sent, reflection: Reflection, roots: [f32], smooth: [bool]) -> (Vec<f32>, Vec<f32>, Vec<u32>) {
+    let rays = reflection == .Rays
+    let tail: Vec<f32> = []
+    let words = posed.draws.len() * PART_WORDS
+    let parts = Vec.with_capacity<f32>(words)
+    let draws = Vec.with_capacity<u32>(posed.draws.len() * DRAW_WORDS)
     for n in 0..posed.draws.len() {
         let d = posed.draws[n]
         let m = lib.models[d.model]
@@ -216,33 +459,152 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
         let mirrored = d.world.matrix3().determinant() < 0.0
         for x in [k.metallic, k.cutoff, if d.joints is .Some(j) { (j + 1).to_f32() } else { 0.0 }, if mirrored { -kind } else { kind }, if k.normal_map.is_some() { k.relief } else { 0.0 }, if k.shade_map.is_some() { k.shade } else { 0.0 }] { parts.push(x) }
         let first = sent.images[d.model]
-        for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) && tree.len() > 0 { sent.layers[first + i].to_f32() } else { 0.0 }) }
+        if rays {
+            for map in [k.image, k.glow_map] { parts.push(if map is .Some(i) { sent.layers[first + i].0.to_f32() } else { 0.0 }) }
+        } else {
+            // A factor of 1 can mean a matte stone atlas or polished
+            // bronze. Use the texture range to select the live shader.
+            let span = if k.rough_map is .Some(i) { sent.extrema[first+i] } else { math.Vec2.ONE }
+            parts.push(span.x*k.roughness)
+            parts.push(span.y*k.metallic)
+        }
         // A skinned part lies in its tree as it stands in the scene.
-        put_rows(mut parts, if d.joints.is_some() { math.Transform.IDENTITY } else { d.world.try_inverse() ?? math.Transform.IDENTITY })
-        put3(mut parts, math.Vec3.ZERO, if tree.len() > 0 { roots[n] } else { 0.0 })
-        let (index, vertex) = sent.first[place_of(lib, d, sent)]
+        put_rows(mut parts, if !rays || d.joints.is_some() { math.Transform.IDENTITY } else { d.world.try_inverse() ?? math.Transform.IDENTITY })
+        // A live camera can reuse the native ray tree slots for a planar
+        // reflection. The water primitive has a horizontal rest plane
+        // even though its waves move on joints.
+        let horizontal = k.cutoff <= 0.0 && !k.blend
+            && (d.joints.is_none() || s.nodes[d.node].shape is .Water(_))
+            && d.world.x_axis.y.abs() < 0.0001 && d.world.z_axis.y.abs() < 0.0001
+        let wet = horizontal && k.water.is_some() && k.translucency == 0.0 && k.prism.is_none()
+        let plane = reflection == .Plane && horizontal && (k.mirror_y.is_some() || wet)
+        let height = if plane { d.world.translation.y + (k.mirror_y ?? 0.0)*d.world.y_axis.y } else { 0.0 }
+        put3(mut parts, offsets(k, s.tick), if rays { roots[n] } else { height })
+        let paint = s.nodes[d.node].paint
+        let rim = if paint.rim is .Some(c) { linear(c).scale(paint.rim_strength.max(0.0)) } else { math.Vec3.ZERO }
+        put3(mut parts, rim, if k.glow_map.is_some() && !k.glow_uv1 { k.glow_depth } else { 0.0 })
+        // Negative colour selects the pigment on the sampled surface.
+        put3(mut parts, k.transmission_color ?? math.Vec3.new(-1.0,-1.0,-1.0), k.translucency)
+        // Positive w identifies a refractive surface. Its colour
+        // describes transmission per world metre in linear light.
+        if wet && reflection != .Sky && k.water is .Some(w) {
+            put3(mut parts, linear(w.filter), 1.0+w.caustics)
+        } else { put3(mut parts,math.Vec3.ZERO,0.0) }
+        // The liquid and solid dielectric models describe their own interface.
+        let coat = if k.prism.is_some() || k.water.is_some() || k.mirror_y.is_some() { 0.0 } else { k.clearcoat }
+        let orm = if k.rough_map is .Some(i) && rays { sent.layers[first+i].1.to_f32() } else { 0.0 }
+        put3(mut parts, math.Vec3.new(coat, k.coat_roughness, if k.coat_normal.is_some() { k.coat_relief } else { 0.0 }), orm)
+        put3(mut parts, if paint.silhouette is .Some(c) { linear(c) } else { math.Vec3.ZERO }, 0.0)
+        let place = place_of(lib, d, sent)
+        if k.prism is .Some(prism) && !plane && d.joints.is_none() && !k.blend && k.cutoff <= 0.0 && k.translucency == 0.0 {
+            if sent.facets[place].is_none() { sent.facets[place] = .Some(p.facets() ?? Facets {}) }
+            let row = (words + tail.len()) / 4
+            if sent.facets[place] is .Some(cut) && cut.write(d.world, prism, mut tail) {
+                parts[n*PART_WORDS+22] = -row.to_f32()
+            }
+        }
+        let (index, vertex) = sent.first[place]
         draws.push(index)
         draws.push(p.index.len().to_u32())
         draws.push(vertex)
-        draws.push(if k.image is .Some(i) { sent.slots[first + i].0 } else { 0 })
-        for map in [k.normal_map, k.rough_map] { draws.push(if map is .Some(i) { sent.slots[first + i].1 } else { 0 }) }
-        draws.push(if k.glow_map is .Some(i) { sent.slots[first + i].0 } else { 0 })
-        draws.push(if k.shade_map is .Some(i) { sent.slots[first + i].1 } else { 0 })
-        draws.push(if tree.len() > 0 && smooth[n] { 1 } else { 0 })
+        for slot in sent.slots[sent.materials[d.model] + p.material] { draws.push(slot) }
+        draws.push(if plane || rays && smooth[n] { 1 } else { 0 })
+        draws.push(if k.blend { BLENDED } else if paint.silhouette.is_some() { MARKED } else { 0 })
     }
-    let joints: Vec<f32> = []
+    std.Vec.append_copy(mut parts, tail)
+    let joints = Vec.with_capacity<f32>(posed.joints.len() * 12)
     for j in posed.joints { put_rows(mut joints, j) }
+    (parts, joints, draws)
+}
+
+/// Uploads scene geometry/textures through `Gpu` and packs a single live frame without raytracing.
+pub fn pack_live(s: Scene, lib: Library, posed: Posed, mut sent: Sent, shot: Shot) -> Packed needs { Gpu } fails { Fault } {
+    s.light_limits(posed.shown)?
+    sent.upload(lib, posed, .Web)?
+    let (parts,joints,draws) = batches(s, lib, posed, mut sent, if s.air.reflections { .Plane } else { .Sky }, [], [])
+    let (whole,bounds) = sent.seen.measure(posed, lib)
+    let live = Shot { passes: 1, quick: true, ..shot }
+    let frame = globals(s, posed, whole, live, 0, 1.0, [])
+    Packed { bounds, w: live.w, h: live.h, lamps: frame[71].to_u32(), bloom: s.air.bloom > 0.0, parts, joints, draws, globals: frame }
+}
+
+/// A reflection set has static geometry. Relight it if the key light or
+/// sky palette changes, but not for a different view, exposure or tick.
+pub fn Scene.reflection_set(s: Scene) -> Option<(u64, ReflectionBox, u64)> {
+    if !s.air.reflections || s.air.probe == 0.0 { return .None }
+    for i in 0..s.nodes.len() {
+        let .Some(box) = s.nodes[i].reflection_box else { continue }
+        if s.nodes[i].hidden || box.strength <= 0.0 { continue }
+        let key = Digest {}
+        key.word(i)
+        key.vec(box.center)
+        key.vec(s.sun.shadow_center)
+        for x in [s.sun.azimuth, s.sun.elevation, s.sun.intensity, s.sun.shadow_radius, s.air.ambient] { key.float(x) }
+        for c in [s.sun.color, s.air.zenith, s.air.horizon, s.air.ground] { key.word(c.to_u64()) }
+        return .Some((i,box,key.h))
+    }
+    .None
+}
+
+/// Reconstruct the set even when a replay seeks directly to combat. Only
+/// this subtree casts shadows here. A tower or actor never leaves a ghost.
+pub fn Stage.scenery(mut stage: Stage, root: u64) -> Packed needs { Gpu } fails { Fault } {
+    let nodes = if root < stage.scenery_nodes.len() { stage.scenery_nodes.clone() } else { stage.scene.nodes.clone() }
+    let s = Scene { name: "", sun: stage.scene.sun, nodes
+        air: Air { fog: math.Vec2.ZERO, reflections: false, ..stage.scene.air } }
+    for i in 0..s.nodes.len() {
+        if s.nodes[i].parent == "" { s.nodes[i].hidden = i != root }
+    }
+    let posed = pose(s,stage.set.lib,stage.cast)
+    posed.draws = [d for d in posed.draws if d.joints.is_none()]
+    posed.joints.clear()
+    pack_live(s,stage.set.lib,posed,mut stage.set.sent,Shot { w: 1, h: 1, passes: 1, camera: s.camera })?
+}
+
+/// During playback, keep exact scene limits and conservative per-draw
+/// bounds. A ray tree for a still picture wants every exact box.
+pub fn Sent.bounds(mut sent: Sent, posed: Posed, lib: Library, quick: bool) -> Vec<math.Aabb> {
+    if quick { sent.seen.measure(posed,lib).1 } else { boxes(posed,lib) }
+}
+
+/// Present a game tick in a native window. The same conservative bounds
+/// as WebGL keep the camera and shadow range exact round the whole stage.
+pub fn Stage.present(mut s: Stage, w: u32, h: u32) needs { Gpu } fails { Fault } {
+    let posed = pose_frame(s.scene,s.set.lib,s.cast,false)
+    let all = s.set.sent.bounds(posed,s.set.lib,true)
+    let shot = Shot { w, h, passes: 1, camera: s.scene.camera, quick: true, resident: true, marks: s.marks }
+    let pixels: [u8; 0] = []
+    let _ = draw(s.scene,s.set.lib,posed,all,mut s.set.sent,shot,mut pixels)?
+}
+
+/// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
+pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
+    s.light_limits(posed.shown)?
+    let card = Gpu.open(SHADER)?
+    sent.upload(lib, posed, if shot.resident { .Game } else { .Visible })?
+    let smooth: Vec<bool> = if shot.quick { [] } else { mirrors(s, lib, posed, sent) }
+    let roots: Vec<f32> = []
+    let tree: Vec<u32> = []
+    if smooth.len() > 0 { sent.weave(lib)?; if sent.roots.len() > 0 { tree = canopy(lib, posed, all, sent, mut roots) } }
+    let (parts,joints,draws) = batches(s, lib, posed, mut sent, if tree.len() > 0 { .Rays } else { .Sky }, roots, smooth)
     let whole = around(s, posed, all, .None)
-    Gpu.begin(shot.w, shot.h, s.lamps.len().to_u32(), if tree.len() > 0 && s.floor.show && s.floor.roughness < SMOOTH { 1 } else { 0 }, parts, joints, draws, tree)?
+    let cubes = [k for k in 0..s.lamps.len() if s.lamps[k].shadows]
+    Gpu.begin(shot.w, shot.h, cubes.len().to_u32(), if tree.len() > 0 && s.floor.show && s.floor.roughness < SMOOTH { 1 } else { 0 }, parts, joints, draws, tree)?
     // After a failure nobody knows what the cubes hold, so they count as unknown until the picture is done.
     let lit = sent.lit.clone()
     sent.lit = []
-    if lit.len() < s.lamps.len() { lit = [0u64 for _ in s.lamps] }
+    if lit.len() != cubes.len() { lit = [0u64 for _ in cubes] }
     let step = ray_step(shot.passes)
     for i in 0..shot.passes {
         // The passes with rays stand in for the others too.
         let weight: f32 = if tree.len() == 0 { 1.0 } else { (if i % step == 0 { 1.0 } else { -1.0 }) * shot.passes.to_f32() / ((shot.passes + step - 1) / step).to_f32() }
-        Gpu.shade(if tree.len() > 0 && i % step == 0 { 1 } else { 0 }, globals(s, posed, whole, shot, i, weight), casts(s, posed, all, i, parts, draws, mut lit))?
+        // The lens and sun can both move between samples. Keep every
+        // caster in the lamp lists and the ray tree even outside the lens.
+        let g = globals(s, posed, whole, shot, i, weight, cubes)
+        let camera = [n.to_u32() for n in visible(all,g[0..16])]
+        let sun = [n.to_u32() for n in visible(all,g[16..32])]
+        let sides = casts(s, posed, cubes, all, i, parts, draws, mut lit)
+        Gpu.shade(if tree.len() > 0 && i % step == 0 { 1 } else { 0 }, g, camera, sun, sides)?
     }
     sent.lit = lit
     Gpu.finish(if s.air.bloom > 0.0 { 1 } else { 0 }, mut pixels)?
@@ -252,33 +614,61 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
 /// The part of `offset + i * step` behind the point: an even spread at any count.
 priv fn spread(i: u32, step: f32) -> f32 { let x = 0.5 + i.to_f32() * step; x - x.floor() }
 
-/// Where lamp `k` shines from in pass `i`. The shadow cube of one lamp is drawn anew in each pass, from another point of its bulb.
-priv fn bulb(s: Scene, posed: Posed, k: u64, i: u32) -> math.Vec3 {
-    let (l, lamps) = (s.lamps[k].clone(), s.lamps.len().to_u32())
-    let at = if s.find(l.parent) is .Some(p) { posed.worlds[p].transform_point3(l.position) } else { l.position }
+fn Lamp.shown(l: Lamp, s: Scene, shown: [bool]) -> bool {
+    if l.parent != "" && s.find(l.parent) is .Some(i) { return shown[i] }
+    true
+}
+pub fn Lamp.active(l: Lamp, s: Scene, posed: Posed) -> bool {
+    l.intensity > 0.0 && l.color != 0 && l.shown(s,posed.shown)
+}
+priv fn centre(s: Scene, posed: Posed, l: Lamp) -> math.Vec3 {
+    if l.parent != "" && s.find(l.parent) is .Some(p) { posed.worlds[p].transform_point3(l.position) } else { l.position }
+}
+/// Multiply and offset a world-space cosine so the penumbra runs
+/// from zero at the outside to one on the inner cone. Ordinary bulbs
+/// return one in every direction with the same dot product.
+priv fn cone(s: Scene, posed: Posed, l: Lamp) -> math.Vec4 {
+    let .Some(b) = l.spot else { return math.Vec3.ZERO.extend(1.0) }
+    let axis = if l.parent != "" && s.find(l.parent) is .Some(p) {
+        posed.worlds[p].transform_vector3(b.direction)
+    } else { b.direction }
+    let outer = std.f32.cos(b.outer * PI / 180.0).max(0.0)
+    let scale = 1.0 / (std.f32.cos(b.inner * PI / 180.0) - outer).max(1.0e-6)
+    axis.normalize_or_zero().scale(scale).extend(-outer * scale)
+}
+/// One shadow cube takes its turn each pass, from another point of its bulb.
+priv fn bulb(s: Scene, posed: Posed, cubes: [u64], k: u64, i: u32) -> math.Vec3 {
+    let l = s.lamps[cubes[k]]
+    let lamps = cubes.len().to_u32()
+    let at = centre(s, posed, l)
     let last = if i < k.to_u32() { 0 } else { i - (i - k.to_u32()) % lamps }
+    // A single pass uses the light centre, as on the web.
+    if last == 0 { return at }
     let high = spread(last, 0.6457513) * 2.0 - 1.0
     let (a, b) = std.f32.sin_cos(spread(last, 0.3166248) * PI * 2.0)
     let flat = (1.0 - high * high).max(0.0).sqrt()
     at.add(math.Vec3.new(a * flat, high, b * flat).scale(l.size * 0.5 * std.f32.pow(spread(last, 0.6055513), 0.3333333)))
 }
 /// The sides of the shadow cubes to draw in pass `i`, each with the parts in its view. A cube that would come out the same is left as it is.
-priv fn casts(s: Scene, posed: Posed, all: [math.Aabb], i: u32, parts: [f32], draws: [u32], mut lit: [u64]) -> Vec<u32> {
+priv fn casts(s: Scene, posed: Posed, cubes: [u64], all: [math.Aabb], i: u32, parts: [f32], draws: [u32], mut lit: [u64]) -> Vec<u32> {
     let out: Vec<u32> = []
-    for k in 0..s.lamps.len() {
-        if i > 0 && i.to_u64() % s.lamps.len() != k { continue }
-        let at = bulb(s, posed, k, i)
-        let near = [n for n in 0..all.len() if some(all[n]) && at.max(all[n].min).min(all[n].max).distance(at) < s.lamps[k].range]
+    for k in 0..cubes.len() {
+        if i > 0 && i.to_u64() % cubes.len() != k { continue }
+        if !s.lamps[cubes[k]].active(s,posed) { lit[k] = 0; continue }
+        let at = bulb(s, posed, cubes, k, i)
+        let masks = [if some(b) { cube_mask(b, at, s.lamps[cubes[k]].range, 1.0) } else { 0u32 } for b in all]
+        let near = [n for n in 0..all.len() if masks[n] != 0]
         let d = Digest {}
         d.vec(at)
         d.word(i.to_u64())
-        d.float(s.lamps[k].range)
+        d.float(s.lamps[cubes[k]].range)
         let bends = false
         for n in near {
             d.word(n)
-            // All of a part but its tree, which is for rays, and all of a draw but whether it mirrors.
-            for x in parts[n * 44..n * 44 + 43] { d.float(x) }
-            for x in draws[n * 9..n * 9 + 8] { d.word(x.to_u64()) }
+            // The tree, rim light and mirror flag do not affect a shadow.
+            for x in parts[n * PART_WORDS..n * PART_WORDS + 43] { d.float(x) }
+            d.float(parts[n * PART_WORDS + 55])
+            for x in draws[n * DRAW_WORDS..n * DRAW_WORDS + 8] { d.word(x.to_u64()) }
             bends = bends || posed.draws[n].joints.is_some()
         }
         // Bones are not in the digest, so a skinned part is always drawn again.
@@ -290,26 +680,29 @@ priv fn casts(s: Scene, posed: Posed, all: [math.Aabb], i: u32, parts: [f32], dr
             out.push((k * 6 + side).to_u32())
             let count_at = out.len()
             out.push(0)
-            let ahead = math.Vec3.new(if side == 0 { 1.0 } else if side == 1 { -1.0 } else { 0.0 }, if side == 2 { 1.0 } else if side == 3 { -1.0 } else { 0.0 }, if side == 4 { 1.0 } else if side == 5 { -1.0 } else { 0.0 })
-            let (u, v) = (if side < 2 { math.Vec3.Y } else { math.Vec3.X }, if side < 4 { math.Vec3.Z } else { math.Vec3.Y })
             for n in near {
-                let (low, high) = (all[n].min.sub(at), all[n].max.sub(at))
-                let seen = for e in [ahead.add(u), ahead.sub(u), ahead.add(v), ahead.sub(v)] { if e.mul(low).max(e.mul(high)).dot(math.Vec3.ONE) < 0.0 { break false } } else { true }
-                if seen { out.push(n.to_u32()); out[count_at] += 1 }
+                if masks[n] & (1u32 << side.to_u32()) != 0 { out.push(n.to_u32()); out[count_at] += 1 }
             }
         }
     }
     out
 }
 
+/// The colour grade and ground marks follow MAX_LIGHTS pairs of vec4.
+pub const GRADE: u64 = 104 + 8 * MAX_LIGHTS
+pub const SHOWER: u64 = GRADE + 20
+pub const CONES: u64 = SHOWER + (2 + 3 + 64)*4
+pub const GLOBAL_WORDS: u64 = CONES + 4*MAX_LIGHTS
+
 /// Everything the shader reads for pass `i`, in the order of its `Globals`. `rays` is how many passes one with rays stands for, below zero in the others.
-priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, rays: f32) -> Vec<f32> {
+priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, rays: f32, cubes: [u64]) -> Vec<f32> {
     let center = if some(whole) { whole.min.add(whole.max).scale(0.5) } else { math.Vec3.ZERO }
     let r = if some(whole) { (size(whole).length() * 0.51).max(0.01) } else { 1.0 }
     let many = shot.passes > 1
     let c = shot.camera
     let (right, up, ahead) = axes(c)
     let gap = c.eye.distance(center)
+    let eye = c.eye
     // Close to the eye, since the floor reaches further forward than the scene.
     let near = (c.eye.distance(c.target) * 0.02).max(0.001)
     let wide = shot.w.to_f32() / shot.h.to_f32()
@@ -328,6 +721,17 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
         } else {
             lens.z_axis.x += (spread(i, 0.7548777) - 0.5) * 2.0 / shot.w.to_f32()
             lens.z_axis.y += (spread(i, 0.5698403) - 0.5) * 2.0 / shot.h.to_f32()
+            if c.aperture > 0.0 && i/2 < shot.passes/2 {
+                // Opposite points on the lens keep even short exposures centred.
+                // Offset the frustum to bring them back together at the focus plane.
+                let radius = 0.5 * c.aperture * spread(i/2, 0.41421356).sqrt()
+                let (a,b) = std.f32.sin_cos(spread(i/2, 0.618034) * PI)
+                let scale = if i%2 == 0 { radius } else { -radius }
+                let (dx, dy) = (scale*a, scale*b)
+                eye = eye.add(right.scale(dx)).add(up.scale(dy))
+                lens.z_axis.x -= dx / (c.focus_distance()*tall*wide)
+                lens.z_axis.y -= dy / (c.focus_distance()*tall)
+            }
         }
     }
     // The sun is a disc, so every pass takes another point of it.
@@ -344,30 +748,76 @@ priv fn globals(s: Scene, posed: Posed, whole: math.Aabb, shot: Shot, i: u32, ra
     let overhead = math.Vec3.new(a * flat, high, b * flat)
     let (zenith, horizon) = (linear(s.air.zenith).scale(s.air.ambient), linear(s.air.horizon).scale(s.air.ambient))
     let t = (high / 0.7).min(1.0)
-    let out = Vec.with_capacity<f32>(168)
-    put_mat(mut out, lens.mul(math.Mat4.look_to_rh(c.eye, ahead, up)))
-    put_mat(mut out, light_view(sun, center, r))
+    let fixed = s.sun.shadow_radius > 0.0
+    let span = if fixed { s.sun.shadow_radius } else { r }
+    let out = Vec.with_capacity<f32>(GLOBAL_WORDS)
+    put_mat(mut out, lens.mul(math.Mat4.look_to_rh(eye, ahead, up)))
+    put_mat(mut out, light_view(sun, if fixed { s.sun.shadow_center } else { center }, span))
     put_mat(mut out, light_view(overhead, center, r))
-    put3(mut out, c.eye, i.to_f32())
-    put3(mut out, sun, r * 2.0 / SHADOW_SIZE)
-    put3(mut out, linear(s.sun.color).scale(s.sun.intensity), if many { 0.0 } else { 1.0 })
+    put3(mut out, eye, i.to_f32())
+    put3(mut out, sun, span * 2.0 / SHADOW_SIZE)
+    // A single pass integrates the solar disc in the BRDF. In a long
+    // exposure each pass already points at a different part of the disc.
+    let sine = if many { 0.0 } else { std.f32.sin(s.sun.size * PI / 360.0) }
+    put3(mut out, linear(s.sun.color).scale(s.sun.intensity), sine*sine)
     put3(mut out, overhead, if many { 1.0 } else { 0.0 })
     put3(mut out, horizon.lerp(zenith, t * t * (3.0 - 2.0 * t)), s.air.bloom)
-    put3(mut out, zenith, s.lamps.len().to_f32())
+    put3(mut out, zenith, 0.0)
     put3(mut out, horizon, s.floor.height)
     put3(mut out, linear(s.air.ground).scale(s.air.ambient), s.air.exposure)
     put3(mut out, linear(s.floor.color), if s.floor.show { s.floor.roughness } else { -1.0 })
     put3(mut out, center, r)
     for x in [s.air.fog.x, s.air.fog.y, shot.passes.to_f32(), if s.air.look == .Filmic { 1.0 } else { 0.0 }] { out.push(x) }
     put3(mut out, right.scale(tall * wide), rays)
-    put3(mut out, up.scale(tall), 0.0)
-    put3(mut out, ahead, 0.0)
-    for k in 0..s.lamps.len() {
-        let l = s.lamps[k]
-        put3(mut out, bulb(s, posed, k, i), l.range)
-        put3(mut out, linear(l.color).scale(l.intensity), 0.0)
+    put3(mut out, up.scale(tall), if c.ortho > 0.0 { -c.ortho } else { near })
+    // A sky ray starts at the same off-axis pupil sample as the frustum.
+    let axis = if many && c.ortho <= 0.0 {
+        ahead.add(right.scale(lens.z_axis.x * tall * wide)).add(up.scale(lens.z_axis.y * tall))
+    } else { ahead }
+    put3(mut out, axis, far)
+    let cones = Vec.with_capacity<math.Vec4>(s.lamps.len())
+    // Cube indices must stay stable, even for lamps which are currently dark.
+    for k in 0..cubes.len() {
+        let l = s.lamps[cubes[k]]
+        cones.push(cone(s,posed,l))
+        put3(mut out, bulb(s, posed, cubes, k, i), l.range)
+        // Preserve the sign for shadowed points too. The separate 10 cm
+        // attenuation floor in the shader must not broaden the highlight.
+        put3(mut out, if l.active(s,posed) { linear(l.color).scale(l.intensity) } else { math.Vec3.ZERO }, -(0.25 * l.size * l.size).max(1.0e-12))
     }
-    while out.len() < 168 { out.push(0.0) }
+    for l in s.lamps {
+        if (cubes.len() > 0 && l.shadows) || !l.active(s,posed) { continue }
+        cones.push(cone(s,posed,l))
+        put3(mut out, centre(s, posed, l), l.range)
+        put3(mut out, linear(l.color).scale(l.intensity), 0.25 * l.size * l.size)
+    }
+    out[71] = ((out.len() - 104) / 8).to_f32()
+    while out.len() < GRADE { out.push(0.0) }
+    for x in [s.air.contrast, s.air.saturation, s.air.warmth, s.air.bloom_threshold] { out.push(x) }
+    for mark in shot.marks {
+        put3(mut out, mark.center, mark.radius)
+        put3(mut out, linear(mark.color), mark.height.max(0.001))
+    }
+    // One inverse transform and one record per streak group. Each
+    // surface recovers its own impact time from the height of a fragment.
+    if posed.shower is .Some(n) {
+        let node = s.nodes[n]
+        if node.shape is .Rain(r) && posed.worlds[n].try_inverse() is .Some(inv) {
+            let (nx,nz) = r.grid()
+            let cell = (r.size.x/nx.to_f32()).min(r.size.z/nz.to_f32())
+            put3(mut out, r.size, r.splash.min(cell*0.255))
+            for x in [nx.to_f32(),nz.to_f32(),r.drops.to_f32(),((node.paint.opacity ?? 1.0)*6.0).min(1.0)] { out.push(x) }
+            put_rows(mut out, inv)
+            for k in 0u64..64 {
+                let p = r.offset(k)
+                let (phase, period) = r.phase(k,s.tick)
+                for x in [p.x,p.y,phase,period] { out.push(x) }
+            }
+        }
+    }
+    while out.len() < CONES { out.push(0.0) }
+    for c in cones { put3(mut out,c.truncate(),c.w) }
+    while out.len() < GLOBAL_WORDS { out.push(0.0) }
     out
 }
 
@@ -393,6 +843,6 @@ pub fn fitted(points: [math.Vec3], azimuth: f32, elevation: f32, like: Camera, w
     }
     let far = ((left + east) / (2.0 * tall * wide)).max((low + high) / (2.0 * tall)).max(0.01)
     let target = center.add(right.scale((east - left) * 0.5)).add(up.scale((high - low) * 0.5))
-    if flat { return Camera { eye: target.add(dir.scale(size(b).length().max(0.01))), target, fov: like.fov, ortho: far } }
-    Camera { eye: target.add(dir.scale(far)), target, fov: like.fov }
+    if flat { return Camera { eye: target.add(dir.scale(size(b).length().max(0.01))), target, ortho: far, ..like } }
+    Camera { eye: target.add(dir.scale(far)), target, ..like }
 }

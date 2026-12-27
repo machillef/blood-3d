@@ -1,0 +1,118 @@
+/// Project short-lived artwork into opaque depth. Only pixels inside
+/// the projected slab read its texture. No copy of the colour buffer.
+namespace b3d_web
+
+priv const DECAL_VS: str = r#"#version 300 es
+precision highp float;
+layout(location=0) in vec4 a_at;   // centre and half-width
+layout(location=1) in vec4 a_n;    // outward normal and half-depth
+layout(location=2) in vec4 a_ink;  // oriented reveal radius, cover and light
+uniform mat4 u_view_proj;
+flat out vec3 v_at, v_u, v_v, v_n;
+flat out vec3 v_ink;
+
+void main() {
+    vec3 n = a_n.xyz;
+    vec3 right = normalize(abs(n.y)>0.99 ? cross(n,vec3(0,0,1)) : cross(vec3(0,1,0),n));
+    float reveal = length(a_ink.xy);
+    vec3 u = (right*a_ink.y + cross(right,n)*a_ink.x)/reveal;
+    vec3 v = cross(u,n);
+    v_at = a_at.xyz;
+    v_u = u*(0.5/a_at.w);
+    v_v = v*(0.5/a_at.w);
+    v_n = n/a_n.w;
+    v_ink = vec3(a_ink.zw,reveal);
+
+    // Project the support intervals in homogeneous coordinates. At the
+    // near plane divide by a positive w, including for an eye in the box.
+    vec4 p = u_view_proj * vec4(v_at,1.0);
+    vec4 r = (abs(u_view_proj*vec4(u,0)) + abs(u_view_proj*vec4(v,0))) * a_at.w
+           + abs(u_view_proj*vec4(n,0)) * a_n.w;
+    // Blood's projection maps near to 0 and far to w. Reject a
+    // slab behind the eye before clamping its screen rectangle.
+    if (p.z+r.z < 0.0 || p.z-r.z > p.w+r.w) {
+        gl_Position = vec4(2,2,2,1);
+        return;
+    }
+    vec2 corner = vec2(gl_VertexID==1 || gl_VertexID==2 || gl_VertexID==4 ? 1.0 : -1.0,
+                       gl_VertexID==2 || gl_VertexID==4 || gl_VertexID==5 ? 1.0 : -1.0);
+    vec2 edge = p.xy + r.xy*corner;
+    vec2 w = max(vec2(p.w)-sign(edge*corner)*r.w,vec2(0.00001));
+    gl_Position = vec4(clamp(edge/w,-1.0,1.0),0.0,1.0);
+}
+"#
+
+priv const DECAL_FS: str = r#"#version 300 es
+precision highp float;
+precision highp sampler2D;
+#include_lens
+#include_atmosphere
+uniform vec4 u_ray_x,u_ray_y,u_ray_z,u_write;
+uniform sampler2D u_depth,u_ink;
+flat in vec3 v_at,v_u,v_v,v_n;
+flat in vec3 v_ink;
+out vec4 out_col;
+
+vec2 coords(vec3 p) { return vec2(dot(p,v_u),dot(p,v_v)); }
+
+void main() {
+    ivec2 pixel = ivec2(gl_FragCoord.xy);
+    float z = texelFetch(u_depth,pixel,0).r;
+    if (z>=1.0) discard;
+    bool ortho = u_lens.z < 0.0;
+    float distance = eye_depth(z);
+    vec2 step_ndc = 2.0/vec2(textureSize(u_depth,0));
+    vec2 screen = gl_FragCoord.xy*step_ndc-1.0;
+    vec3 x = normalize(u_ray_x.xyz)*u_lens.x;
+    vec3 y = normalize(u_ray_y.xyz)*u_lens.y;
+    vec3 span = x*screen.x + y*screen.y;
+    vec3 ray = ortho ? u_ray_z.xyz : u_ray_z.xyz+span;
+    vec3 p = (u_eye.xyz-v_at) + ray*distance + (ortho ? span : vec3(0));
+    vec2 uv = coords(p)+0.5;
+    float height = abs(dot(v_n,p));
+    float den = dot(v_n,ray);
+    if (den>=-0.0001 || height>=1.0 || any(greaterThan(abs(uv-0.5),vec2(0.5)))) discard;
+
+    // Intersect the neighbouring rays with this plane. Implicit LOD at
+    // the edge of a creature would mix unrelated depths and blur the ink.
+    vec2 delta = step_ndc * (ortho ? 1.0 : distance);
+    vec2 dx = coords(x-ray*(dot(v_n,x)/den))*delta.x;
+    vec2 dy = coords(y-ray*(dot(v_n,y)/den))*delta.y;
+    vec4 sampleInk = textureGrad(u_ink,uv,dx,dy);
+    float mask = sampleInk.a * (1.0-smoothstep(0.55,1.0,height));
+    // Cover all four corners at full reveal, including the soft edge.
+    float edge = v_ink.z*0.83;
+    mask *= 1.0-smoothstep(edge-0.11,edge,length(uv-0.5));
+    float cover = v_ink.x*mask;
+    vec3 ink = through_air(sampleInk.rgb*(v_ink.y*mask),cover,p+v_at,distance,-normalize(ray),0);
+    out_col = vec4(ink,cover)*u_write;
+}
+"#
+
+priv fn draw_decals(program: u32, groups: [b3d.DecalBatch], g: [f32], v: View) needs { Gl } {
+    if groups.len() == 0 { return }
+    target(OVERLAY,v.w,v.h)
+    Gl.disable(DEPTH_TEST)
+    Gl.enable(BLEND)
+    Gl.blend_func(ONE,ONE_MINUS_SRC_ALPHA)
+    Gl.use_program(program)
+    lens(g)
+    output_gain(v)
+    atmosphere(g,v)
+    u4("u_ray_x",g,92)
+    u4("u_ray_y",g,96)
+    u4("u_ray_z",g,100)
+    Gl.uniform_mat4("u_view_proj",g[0..16])
+    Gl.uniform_int("u_ink",0)
+    Gl.uniform_int("u_depth",1)
+    Gl.bind_fbo_tex(1,DEPTH)
+    for group in groups {
+        Gl.bind_texture(0,group.slot)
+        Gl.motes(group.rows,(group.rows.len()/12).to_i32())
+    }
+    Gl.bind_texture(1,0)
+    Gl.blend_func(SRC_ALPHA,ONE_MINUS_SRC_ALPHA)
+    Gl.disable(BLEND)
+    Gl.enable(DEPTH_TEST)
+    target(SCENE,v.w,v.h)
+}

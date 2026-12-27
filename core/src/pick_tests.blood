@@ -65,6 +65,21 @@ test "cinematic paths seek, skip and shake without drifting the lens" {
     assert read_scene(scene_json(mixed))?.camera.ortho == 0.0
 }
 
+test "a moving focus can follow the target or pull to an explicit distance" {
+    let a = read_camera(js(r#"{"eye":[0,0,6],"target":[0,0,0],"aperture":0.25}"#))?
+    let b = read_camera(js(r#"{"focus":10}"#))?
+    let mid = a.transition(b, 0.5, .Linear)
+    assert mid.focus_distance() == 8.0 && mid.aperture == 0.125
+    let lens = fitted([math.Vec3.ZERO,math.Vec3.ONE], 0.0, 30.0, mid, WIDE)
+    let round = read_camera(camera_json(lens))?
+    assert round.aperture == 0.125 && round.focus == 8.0
+    let intro = read_scene(js(r#"{"blood3d":1,"camera":{"aperture":0.8,"focus":5},"intro":{"from":{"focus":0,"aperture":0},"ticks":24}}"#))?
+    let start = read_scene(scene_json(intro))?.camera
+    assert start.aperture == 0.0 && start.focus == 0.0
+    assert (try read_camera(js(r#"{"aperture":-1}"#))).is_err()
+    assert (try read_camera(js(r#"{"focus":0.00001}"#))).is_err()
+}
+
 test "a saved camera intro keeps its destination across edits and split steps" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
         let s = Session.new()
