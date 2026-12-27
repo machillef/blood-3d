@@ -1,0 +1,631 @@
+/// Runtime animation blending: local poses, one-shot/looping clip sampling,
+/// wrap-aware phase events, Holden Dead Blending, per-bone masks, ozz-order
+/// additive layers, and exact critically damped spring-dampers.
+namespace b3d
+
+priv const AB_LN2: f32 = 0.6931472
+priv const AB_MAX_POS_VEL: f32 = 5.0
+priv const AB_MAX_ROT_VEL: f32 = 6.28
+priv const AB_MAX_SCL_VEL: f32 = 4.0
+priv const AB_MIN_HALFLIFE: f32 = 1.0e-5
+priv const AB_MIN_SCALE: f32 = 1.0e-5
+
+/// Local-space TRS pose for every bone in a `Model`.
+pub struct LocalPose {
+    pub moves: Vec<math.Vec3>
+    pub turns: Vec<math.Quat>
+    pub scales: Vec<math.Vec3>
+}
+
+/// A named event at normalized phase `time` in `[0, 1)`.
+pub struct AnimEvent {
+    pub time: f32
+    pub name: str
+}
+
+/// Daniel Holden's Dead Blending state for smooth C1 transitions and rapid interrupts.
+pub struct DeadBlendState {
+    pub skip_root: bool = true
+    is_active: bool = false
+    has_last: bool = false
+    elapsed: f32 = 0.0
+    duration: f32 = 0.0
+    half_life: f32 = 0.08
+    last_dt: f32 = 0.016666668
+    src_moves: Vec<math.Vec3> = []
+    src_turns: Vec<math.Quat> = []
+    src_scales: Vec<math.Vec3> = []
+    vel_moves: Vec<math.Vec3> = []
+    vel_turns: Vec<math.Vec3> = []
+    vel_scales: Vec<math.Vec3> = []
+    prev_ghost_turns: Vec<math.Quat> = []
+    last_moves: Vec<math.Vec3> = []
+    last_turns: Vec<math.Quat> = []
+    last_scales: Vec<math.Vec3> = []
+    last_vel_moves: Vec<math.Vec3> = []
+    last_vel_turns: Vec<math.Vec3> = []
+    last_vel_scales: Vec<math.Vec3> = []
+}
+
+/// Exact critically damped 1D spring-damper state.
+@derive(Copy)
+pub struct Spring1 {
+    pub x: f32 = 0.0
+    pub v: f32 = 0.0
+}
+
+/// Exact critically damped 3D vector spring-damper state.
+@derive(Copy)
+pub struct Spring3 {
+    pub x: math.Vec3 = math.Vec3.ZERO
+    pub v: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Exact critically damped unit-quaternion spring-damper state (`w` in rad/s).
+@derive(Copy)
+pub struct SpringQuat {
+    pub q: math.Quat = math.Quat.IDENTITY
+    pub w: math.Vec3 = math.Vec3.ZERO
+}
+
+priv fn ab_clamp01(x: f32) -> f32 { x.max(0.0).min(1.0) }
+
+priv fn ab_smoothstep(t: f32) -> f32 {
+    let u = ab_clamp01(t)
+    u * u * (3.0 - 2.0 * u)
+}
+
+priv fn ab_clamp_vec_len(v: math.Vec3, max_len: f32) -> math.Vec3 {
+    if !v.is_finite() { return math.Vec3.ZERO }
+    let len = v.length()
+    if len > max_len && len > 0.0 { v.scale(max_len / len) } else { v }
+}
+
+priv fn ab_clamp_scale_vel(v: math.Vec3, max_abs: f32) -> math.Vec3 {
+    if !v.is_finite() { return math.Vec3.ZERO }
+    math.Vec3.new(
+        v.x.max(-max_abs).min(max_abs),
+        v.y.max(-max_abs).min(max_abs),
+        v.z.max(-max_abs).min(max_abs),
+    )
+}
+
+priv fn ab_align_quat(reference: math.Quat, q: math.Quat) -> math.Quat {
+    if reference.dot(q) < 0.0 { q.neg() } else { q }
+}
+
+priv fn ab_slerp_shortest(a: math.Quat, b: math.Quat, t: f32) -> math.Quat {
+    let qa = a.normalize_or_identity()
+    let qb = ab_align_quat(qa, b.normalize_or_identity())
+    qa.slerp(qb, t).normalize_or_identity()
+}
+
+/// Logarithm of a unit quaternion as full rotation vector `theta * axis` in radians (shortest arc).
+priv fn ab_quat_log(q: math.Quat) -> math.Vec3 {
+    let u0 = q.normalize_or_identity()
+    let u = if u0.w < 0.0 { u0.neg() } else { u0 }
+    let v = math.Vec3.new(u.x, u.y, u.z)
+    let sin_half = v.length()
+    if sin_half < 1.0e-6 { return v.scale(2.0) }
+    let half_angle = std.f32.atan2(sin_half, u.w)
+    v.scale((2.0 * half_angle) / sin_half)
+}
+
+/// Exponential map from full rotation vector `theta * axis` in radians to a unit quaternion.
+priv fn ab_quat_exp(rot_vec: math.Vec3) -> math.Quat {
+    if !rot_vec.is_finite() { return math.Quat.IDENTITY }
+    let angle = rot_vec.length()
+    if angle < 1.0e-6 {
+        return math.Quat.from_xyzw(rot_vec.x * 0.5, rot_vec.y * 0.5, rot_vec.z * 0.5, 1.0).normalize_or_identity()
+    }
+    let (s, c) = std.f32.sin_cos(0.5 * angle)
+    let k = s / angle
+    math.Quat.from_xyzw(rot_vec.x * k, rot_vec.y * k, rot_vec.z * k, c).normalize_or_identity()
+}
+
+priv fn ab_cubic(a: f32, out_tan: f32, in_tan: f32, b: f32, s: f32, gap: f32) -> f32 {
+    let (s2, s3) = (s * s, s * s * s)
+    (2.0 * s3 - 3.0 * s2 + 1.0) * a + (s3 - 2.0 * s2 + s) * gap * out_tan + (3.0 * s2 - 2.0 * s3) * b + (s3 - s2) * gap * in_tan
+}
+
+priv fn ab_quat_at(v: [f32], i: u64) -> math.Quat {
+    math.Quat.from_xyzw(v[i], v[i + 1], v[i + 2], v[i + 3]).normalize_or_identity()
+}
+
+priv fn ab_track_sample(t: Track, time: f32) -> [f32; 4] {
+    let out: [f32; 4] = [0.0; 4]
+    if t.times.len() == 0 { return out }
+    let w: u64 = if t.channel == .Turn { 4 } else { 3 }
+    let last = t.times.len() - 1
+    let step: u64 = if t.blend == .Cubic { 3 } else { 1 }
+    let mid: u64 = if t.blend == .Cubic { w } else { 0 }
+    let k: u64 = 0
+    let high = last
+    while k < high {
+        let mid_i = (k + high + 1) / 2
+        if t.times[mid_i] <= time { k = mid_i } else { high = mid_i - 1 }
+    }
+    let a = k * step * w + mid
+    if time <= t.times[0] || k == last || t.blend == .Step {
+        for h in 0..w { out[h] = t.values[a + h] }
+        return out
+    }
+    let b = (k + 1) * step * w + mid
+    let gap = t.times[k + 1] - t.times[k]
+    if !(gap > 0.0) {
+        for h in 0..w { out[h] = t.values[a + h] }
+        return out
+    }
+    let s = (time - t.times[k]) / gap
+    if t.blend == .Cubic {
+        for h in 0..w { out[h] = ab_cubic(t.values[a + h], t.values[a + w + h], t.values[b - w + h], t.values[b + h], s, gap) }
+        return out
+    }
+    if t.channel == .Turn {
+        let q = ab_slerp_shortest(ab_quat_at(t.values, a), ab_quat_at(t.values, b), s)
+        return [q.x, q.y, q.z, q.w]
+    }
+    for h in 0..w { out[h] = t.values[a + h] + (t.values[b + h] - t.values[a + h]) * s }
+    out
+}
+
+priv fn ab_clone_pose(p: LocalPose) -> LocalPose {
+    LocalPose { moves: p.moves.clone(), turns: p.turns.clone(), scales: p.scales.clone() }
+}
+
+/// Bind pose of every bone in `m` in local space.
+pub fn bind_local_pose(m: Model) -> LocalPose {
+    LocalPose {
+        moves: [b.move_by for b in m.bones]
+        turns: [b.turn for b in m.bones]
+        scales: [b.scale for b in m.bones]
+    }
+}
+
+/// Index of the clip with exact name `name`, or `.None`.
+pub fn find_clip(m: Model, name: str) -> Option<u64> {
+    if name == "" { return .None }
+    for i in 0..m.clips.len() {
+        if m.clips[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Duration in seconds of `clip` (0.0 if missing or invalid).
+pub fn clip_duration(m: Model, clip: Option<u64>) -> f32 {
+    if clip is .Some(c) && c < m.clips.len() { m.clips[c].length.max(0.0) } else { 0.0 }
+}
+
+/// Samples `clip` into a local TRS pose. Looping wraps into `[0, length)`;
+/// one-shot clamps into `[0, length]` without wrapping back to frame 0.
+pub fn sample_clip_local(m: Model, clip: Option<u64>, time: f32, looping: bool) -> LocalPose {
+    let pose = bind_local_pose(m)
+    let .Some(c) = clip else { return pose }
+    if c >= m.clips.len() { return pose }
+    let len = m.clips[c].length.to_f64()
+    let t_f32: f32 = if !time.is_finite() || len <= 0.0 {
+        0.0
+    } else if looping {
+        let raw = time.to_f64() % len
+        let wrapped = if raw < 0.0 { raw + len } else { raw }
+        if wrapped >= len { 0.0 } else { wrapped.to_f32() }
+    } else {
+        time.to_f64().max(0.0).min(len).to_f32()
+    }
+    for tr in m.clips[c].tracks {
+        if tr.bone >= m.bones.len() || tr.times.len() == 0 { continue }
+        let v = ab_track_sample(tr, t_f32)
+        match tr.channel {
+            .Move => { pose.moves[tr.bone] = math.Vec3.new(v[0], v[1], v[2]) }
+            .Scale => { pose.scales[tr.bone] = math.Vec3.new(v[0], v[1], v[2]) }
+            .Turn => { pose.turns[tr.bone] = math.Quat.from_xyzw(v[0], v[1], v[2], v[3]).normalize_or_identity() }
+        }
+    }
+    pose
+}
+
+/// Converts a local TRS pose into model-space transforms, mirroring `Model.placed`
+/// (respecting `Bone.fixed` and applying instance `offsets` before parenting).
+pub fn local_to_model(m: Model, pose: LocalPose, offsets: [BoneOffset]) -> Vec<math.Transform> {
+    let out: Vec<math.Transform> = []
+    for i in 0..m.bones.len() {
+        let mv = if i < pose.moves.len() { pose.moves[i] } else { m.bones[i].move_by }
+        let tr = if i < pose.turns.len() { pose.turns[i] } else { m.bones[i].turn }
+        let sc = if i < pose.scales.len() { pose.scales[i] } else { m.bones[i].scale }
+        let own = m.bones[i].fixed ?? math.Transform.from_scale_rotation_translation(sc, tr, mv)
+        if m.bones[i].offset(offsets) is .Some(delta) { own = own.mul(delta) }
+        out.push(if m.bones[i].parent is .Some(p) { out[p].mul(own) } else { own })
+    }
+    out
+}
+
+/// Returns names of events with normalized `time` in `[0, 1)` crossed in `(prev_phase, cur_phase]`,
+/// wrapping across `1.0 -> 0.0` when `looping == true` without double-firing or missing `0.0`.
+pub fn fire_phase_events(prev_phase: f32, cur_phase: f32, looping: bool, events: [AnimEvent]) -> Vec<str> {
+    let fired: Vec<str> = []
+    if !prev_phase.is_finite() || !cur_phase.is_finite() { return fired }
+    for ev in events {
+        let t = ev.time
+        if !t.is_finite() || t < 0.0 || t >= 1.0 { continue }
+        let hit = if looping {
+            if cur_phase >= prev_phase {
+                if cur_phase - prev_phase >= 1.0 {
+                    true
+                } else if prev_phase >= 0.0 && cur_phase > 1.0 {
+                    let c = cur_phase - cur_phase.floor()
+                    t > prev_phase || t <= c
+                } else {
+                    t > prev_phase && t <= cur_phase
+                }
+            } else {
+                t > prev_phase || t <= cur_phase
+            }
+        } else {
+            cur_phase > prev_phase && t > prev_phase && t <= cur_phase
+        }
+        if hit { fired.push(ev.name.clone()) }
+    }
+    fired
+}
+
+/// Extrapolates a single scalar component with decaying velocity and adaptive per-axis half-life.
+priv fn ab_dead_extrap_axis(x0: f32, v0: f32, max_v: f32, base_hl: f32, t: f32) -> f32 {
+    if !(base_hl > AB_MIN_HALFLIFE) { return x0 }
+    let ratio = ab_clamp01(v0.abs() / max_v)
+    let hl = (base_hl * (1.0 - 0.5 * ratio)).max(AB_MIN_HALFLIFE)
+    let alpha = AB_LN2 / hl
+    x0 + (v0 / alpha) * (1.0 - std.f32.exp(-alpha * t))
+}
+
+priv fn ab_dead_extrap_vec(x0: math.Vec3, v0: math.Vec3, max_v: f32, base_hl: f32, t: f32) -> math.Vec3 {
+    math.Vec3.new(
+        ab_dead_extrap_axis(x0.x, v0.x, max_v, base_hl, t),
+        ab_dead_extrap_axis(x0.y, v0.y, max_v, base_hl, t),
+        ab_dead_extrap_axis(x0.z, v0.z, max_v, base_hl, t),
+    )
+}
+
+priv fn ab_db_ensure(mut db: DeadBlendState, n: u64) {
+    while db.src_moves.len() < n {
+        db.src_moves.push(math.Vec3.ZERO)
+        db.src_turns.push(math.Quat.IDENTITY)
+        db.src_scales.push(math.Vec3.ONE)
+        db.vel_moves.push(math.Vec3.ZERO)
+        db.vel_turns.push(math.Vec3.ZERO)
+        db.vel_scales.push(math.Vec3.ZERO)
+        db.prev_ghost_turns.push(math.Quat.IDENTITY)
+        db.last_moves.push(math.Vec3.ZERO)
+        db.last_turns.push(math.Quat.IDENTITY)
+        db.last_scales.push(math.Vec3.ONE)
+        db.last_vel_moves.push(math.Vec3.ZERO)
+        db.last_vel_turns.push(math.Vec3.ZERO)
+        db.last_vel_scales.push(math.Vec3.ZERO)
+    }
+}
+
+/// Creates a new inactive `DeadBlendState` pre-sized for `bone_count` bones (`skip_root = true`).
+pub fn DeadBlendState.new(bone_count: u64) -> DeadBlendState {
+    DeadBlendState {
+        skip_root: true
+        is_active: false
+        has_last: false
+        elapsed: 0.0
+        duration: 0.0
+        half_life: 0.08
+        last_dt: 1.0 / 60.0
+        src_moves: Vec.filled(bone_count, math.Vec3.ZERO)
+        src_turns: Vec.filled(bone_count, math.Quat.IDENTITY)
+        src_scales: Vec.filled(bone_count, math.Vec3.ONE)
+        vel_moves: Vec.filled(bone_count, math.Vec3.ZERO)
+        vel_turns: Vec.filled(bone_count, math.Vec3.ZERO)
+        vel_scales: Vec.filled(bone_count, math.Vec3.ZERO)
+        prev_ghost_turns: Vec.filled(bone_count, math.Quat.IDENTITY)
+        last_moves: Vec.filled(bone_count, math.Vec3.ZERO)
+        last_turns: Vec.filled(bone_count, math.Quat.IDENTITY)
+        last_scales: Vec.filled(bone_count, math.Vec3.ONE)
+        last_vel_moves: Vec.filled(bone_count, math.Vec3.ZERO)
+        last_vel_turns: Vec.filled(bone_count, math.Vec3.ZERO)
+        last_vel_scales: Vec.filled(bone_count, math.Vec3.ZERO)
+    }
+}
+
+/// Whether the dead blend is still transitioning toward the destination pose.
+pub fn DeadBlendState.active(db: DeadBlendState) -> bool { db.is_active && db.elapsed < db.duration }
+
+/// Starts or interrupts a Dead Blend transition. When interrupted mid-blend, the ghost
+/// resets cleanly from the last evaluated output and velocity with no additive pulse accumulation.
+pub fn DeadBlendState.trigger(mut db: DeadBlendState, prev_pose: LocalPose, prev_prev_pose: LocalPose, dt: f32, blend_duration: f32, half_life: f32) {
+    let n = prev_pose.moves.len()
+    if !blend_duration.is_finite() || blend_duration <= 0.0 || n == 0 {
+        db.is_active = false
+        db.elapsed = 0.0
+        db.duration = 0.0
+        return
+    }
+    ab_db_ensure(mut db, n)
+    let interrupt = db.is_active && db.elapsed < db.duration && db.has_last
+    let valid_dt = dt.is_finite() && dt > 1.0e-6
+    let inv_dt = if valid_dt { 1.0 / dt } else { 0.0 }
+    for i in 0..n {
+        if interrupt {
+            db.src_moves[i] = db.last_moves[i]
+            db.src_turns[i] = db.last_turns[i].normalize_or_identity()
+            db.src_scales[i] = db.last_scales[i]
+            db.vel_moves[i] = ab_clamp_vec_len(db.last_vel_moves[i], AB_MAX_POS_VEL)
+            db.vel_turns[i] = ab_clamp_vec_len(db.last_vel_turns[i], AB_MAX_ROT_VEL)
+            db.vel_scales[i] = ab_clamp_scale_vel(db.last_vel_scales[i], AB_MAX_SCL_VEL)
+        } else {
+            let pm = prev_pose.moves[i]
+            let pq = prev_pose.turns[i].normalize_or_identity()
+            let ps = prev_pose.scales[i]
+            db.src_moves[i] = if pm.is_finite() { pm } else { math.Vec3.ZERO }
+            db.src_turns[i] = pq
+            db.src_scales[i] = if ps.is_finite() { ps } else { math.Vec3.ONE }
+            if valid_dt && i < prev_prev_pose.moves.len() {
+                let ppm = prev_prev_pose.moves[i]
+                let ppq = prev_prev_pose.turns[i].normalize_or_identity()
+                let pps = prev_prev_pose.scales[i]
+                let vm = pm.sub(ppm).scale(inv_dt)
+                let dq = pq.mul(ppq.inverse())
+                let vw = ab_quat_log(dq).scale(inv_dt)
+                let vs = ps.sub(pps).scale(inv_dt)
+                db.vel_moves[i] = ab_clamp_vec_len(vm, AB_MAX_POS_VEL)
+                db.vel_turns[i] = ab_clamp_vec_len(vw, AB_MAX_ROT_VEL)
+                db.vel_scales[i] = ab_clamp_scale_vel(vs, AB_MAX_SCL_VEL)
+            } else {
+                db.vel_moves[i] = math.Vec3.ZERO
+                db.vel_turns[i] = math.Vec3.ZERO
+                db.vel_scales[i] = math.Vec3.ZERO
+            }
+        }
+        db.prev_ghost_turns[i] = db.src_turns[i]
+        db.last_moves[i] = db.src_moves[i]
+        db.last_turns[i] = db.src_turns[i]
+        db.last_scales[i] = db.src_scales[i]
+        db.last_vel_moves[i] = db.vel_moves[i]
+        db.last_vel_turns[i] = db.vel_turns[i]
+        db.last_vel_scales[i] = db.vel_scales[i]
+    }
+    db.elapsed = 0.0
+    db.duration = blend_duration
+    db.half_life = if half_life.is_finite() && half_life > 0.0 { half_life } else { 0.0 }
+    db.last_dt = if valid_dt { dt } else { 1.0 / 60.0 }
+    db.is_active = true
+    db.has_last = true
+}
+
+/// Evaluates the blended pose at the next step `dt` toward destination `dst`.
+pub fn DeadBlendState.evaluate(mut db: DeadBlendState, dst: LocalPose, dt: f32) -> LocalPose {
+    let n = dst.moves.len()
+    if !db.is_active || db.elapsed >= db.duration {
+        db.is_active = false
+        return ab_clone_pose(dst)
+    }
+    ab_db_ensure(mut db, n)
+    let step_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 }
+    db.elapsed += step_dt
+    let t = db.elapsed.min(db.duration)
+    let s = ab_smoothstep(t / db.duration)
+    let valid_dt = step_dt > 1.0e-6
+    let inv_dt = if valid_dt { 1.0 / step_dt } else { 0.0 }
+    let out = LocalPose {
+        moves: Vec.filled(n, math.Vec3.ZERO)
+        turns: Vec.filled(n, math.Quat.IDENTITY)
+        scales: Vec.filled(n, math.Vec3.ONE)
+    }
+    for i in 0..n {
+        let dm = if dst.moves[i].is_finite() { dst.moves[i] } else { math.Vec3.ZERO }
+        let dq = dst.turns[i].normalize_or_identity()
+        let ds = if dst.scales[i].is_finite() { dst.scales[i] } else { math.Vec3.ONE }
+        let om = dm
+        let oq = dq
+        let os = ds
+        if !(db.skip_root && i == 0) && s < 1.0 {
+            let gm = ab_dead_extrap_vec(db.src_moves[i], db.vel_moves[i], AB_MAX_POS_VEL, db.half_life, t)
+            let ang_disp = ab_dead_extrap_vec(math.Vec3.ZERO, db.vel_turns[i], AB_MAX_ROT_VEL, db.half_life, t)
+            let gq0 = ab_quat_exp(ang_disp).mul(db.src_turns[i]).normalize_or_identity()
+            let gq = ab_align_quat(db.prev_ghost_turns[i], gq0)
+            db.prev_ghost_turns[i] = gq
+            let gs = ab_dead_extrap_vec(db.src_scales[i], db.vel_scales[i], AB_MAX_SCL_VEL, db.half_life, t)
+            om = gm.lerp(dm, s)
+            oq = gq.slerp(ab_align_quat(gq, dq), s).normalize_or_identity()
+            os = gs.lerp(ds, s)
+        }
+        if valid_dt {
+            db.last_vel_moves[i] = ab_clamp_vec_len(om.sub(db.last_moves[i]).scale(inv_dt), AB_MAX_POS_VEL)
+            let step_q = oq.mul(db.last_turns[i].inverse())
+            db.last_vel_turns[i] = ab_clamp_vec_len(ab_quat_log(step_q).scale(inv_dt), AB_MAX_ROT_VEL)
+            db.last_vel_scales[i] = ab_clamp_scale_vel(os.sub(db.last_scales[i]).scale(inv_dt), AB_MAX_SCL_VEL)
+        }
+        db.last_moves[i] = om
+        db.last_turns[i] = oq
+        db.last_scales[i] = os
+        out.moves[i] = om
+        out.turns[i] = oq
+        out.scales[i] = os
+    }
+    db.has_last = true
+    if valid_dt { db.last_dt = step_dt }
+    if db.elapsed >= db.duration { db.is_active = false }
+    out
+}
+
+/// Per-bone mask assigning `weight` to `root_bone` and all of its descendants, `0.0` elsewhere.
+pub fn subtree_mask(m: Model, root_bone: str, weight: f32) -> Vec<f32> {
+    let n = m.bones.len()
+    let mask: Vec<f32> = Vec.filled(n, 0.0f32)
+    let root: Option<u64> = .None
+    for i in 0..n {
+        if m.bones[i].name == root_bone {
+            root = .Some(i)
+            break
+        }
+    }
+    let .Some(r) = root else { return mask }
+    for i in 0..n {
+        let cur: Option<u64> = .Some(i)
+        for _ in 0..=n {
+            let .Some(idx) = cur else { break }
+            if idx == r {
+                mask[i] = weight
+                break
+            }
+            cur = m.bones[idx].parent
+        }
+    }
+    mask
+}
+
+/// Blends `overlay` over `base` per bone using `w_i = clamp(mask[i] * weight, 0, 1)`.
+pub fn blend_masked(base: LocalPose, overlay: LocalPose, mask: [f32], weight: f32) -> LocalPose {
+    let n = base.moves.len()
+    let out = ab_clone_pose(base)
+    for i in 0..n {
+        if i >= overlay.moves.len() || i >= mask.len() { continue }
+        let w = ab_clamp01(mask[i] * weight)
+        if w == 0.0 { continue }
+        if w == 1.0 {
+            out.moves[i] = overlay.moves[i]
+            out.turns[i] = overlay.turns[i].normalize_or_identity()
+            out.scales[i] = overlay.scales[i]
+        } else {
+            out.moves[i] = base.moves[i].lerp(overlay.moves[i], w)
+            out.turns[i] = ab_slerp_shortest(base.turns[i], overlay.turns[i], w)
+            out.scales[i] = base.scales[i].lerp(overlay.scales[i], w)
+        }
+    }
+    out
+}
+
+/// Computes an additive delta pose relative to `ref_pose`:
+/// `dT = pose.T - ref.T`, `dR = conj(ref.R) * pose.R`, `dS = pose.S / max(ref.S, 1e-5)`.
+pub fn make_additive_delta(pose: LocalPose, ref_pose: LocalPose) -> LocalPose {
+    let n = pose.moves.len()
+    let out = LocalPose {
+        moves: Vec.filled(n, math.Vec3.ZERO)
+        turns: Vec.filled(n, math.Quat.IDENTITY)
+        scales: Vec.filled(n, math.Vec3.ONE)
+    }
+    for i in 0..n {
+        let rt = if i < ref_pose.moves.len() { ref_pose.moves[i] } else { math.Vec3.ZERO }
+        let rr = if i < ref_pose.turns.len() { ref_pose.turns[i].normalize_or_identity() } else { math.Quat.IDENTITY }
+        let rs = if i < ref_pose.scales.len() { ref_pose.scales[i] } else { math.Vec3.ONE }
+        out.moves[i] = pose.moves[i].sub(rt)
+        out.turns[i] = rr.conjugate().mul(pose.turns[i].normalize_or_identity()).normalize_or_identity()
+        out.scales[i] = math.Vec3.new(
+            pose.scales[i].x / rs.x.max(AB_MIN_SCALE),
+            pose.scales[i].y / rs.y.max(AB_MIN_SCALE),
+            pose.scales[i].z / rs.z.max(AB_MIN_SCALE),
+        )
+    }
+    out
+}
+
+/// Applies an additive delta in exact ozz-animation post-multiply order:
+/// `T' = base.T + w * delta.T`,
+/// `R' = base.R * normalize(lerp_shortest(IDENTITY, delta.R, w))`,
+/// `S' = base.S * lerp(ONE, delta.S, w)`.
+/// Negative weights invert `delta.R` via conjugate; `mask[i] == 0` leaves bone `i` untouched.
+pub fn apply_additive(base: LocalPose, delta: LocalPose, mask: [f32], weight: f32) -> LocalPose {
+    let n = base.moves.len()
+    let out = ab_clone_pose(base)
+    for i in 0..n {
+        if i >= delta.moves.len() || i >= mask.len() { continue }
+        let m_i = mask[i]
+        if m_i == 0.0 { continue }
+        let w = m_i * weight
+        if w == 0.0 || !w.is_finite() { continue }
+        out.moves[i] = base.moves[i].add(delta.moves[i].scale(w))
+        let abs_w = w.abs()
+        let dr0 = delta.turns[i].normalize_or_identity()
+        let dr1 = if w < 0.0 { dr0.conjugate() } else { dr0 }
+        let dr = if dr1.w < 0.0 { dr1.neg() } else { dr1 }
+        let dq = math.Quat.from_xyzw(
+            dr.x * abs_w,
+            dr.y * abs_w,
+            dr.z * abs_w,
+            1.0 + (dr.w - 1.0) * abs_w,
+        ).normalize_or_identity()
+        out.turns[i] = base.turns[i].normalize_or_identity().mul(dq).normalize_or_identity()
+        let ds = delta.scales[i]
+        out.scales[i] = base.scales[i].mul(math.Vec3.new(
+            1.0 + (ds.x - 1.0) * w,
+            1.0 + (ds.y - 1.0) * w,
+            1.0 + (ds.z - 1.0) * w,
+        ))
+    }
+    out
+}
+
+/// Exact analytical critically damped step for a 1D spring.
+pub fn Spring1.step(mut s: Spring1, goal: f32, halflife: f32, dt: f32) -> f32 {
+    if !dt.is_finite() || dt <= 0.0 || !goal.is_finite() { return s.x }
+    if !halflife.is_finite() { return s.x }
+    if halflife <= AB_MIN_HALFLIFE {
+        s.x = goal
+        s.v = 0.0
+        return s.x
+    }
+    let y = (4.0 * AB_LN2) / halflife
+    let e = std.f32.exp(-y * dt)
+    let j0 = s.x - goal
+    let j1 = s.v + j0 * y
+    s.x = e * (j0 + j1 * dt) + goal
+    s.v = e * (s.v - j1 * y * dt)
+    s.x
+}
+
+/// Adds an instantaneous velocity impulse to a 1D spring.
+pub fn Spring1.impulse(mut s: Spring1, dv: f32) {
+    if dv.is_finite() { s.v += dv }
+}
+
+/// Exact analytical critically damped step for a 3D vector spring.
+pub fn Spring3.step(mut s: Spring3, goal: math.Vec3, halflife: f32, dt: f32) -> math.Vec3 {
+    if !dt.is_finite() || dt <= 0.0 || !goal.is_finite() { return s.x }
+    if !halflife.is_finite() { return s.x }
+    if halflife <= AB_MIN_HALFLIFE {
+        s.x = goal
+        s.v = math.Vec3.ZERO
+        return s.x
+    }
+    let y = (4.0 * AB_LN2) / halflife
+    let e = std.f32.exp(-y * dt)
+    let j0 = s.x.sub(goal)
+    let j1 = s.v.add(j0.scale(y))
+    s.x = j0.add(j1.scale(dt)).scale(e).add(goal)
+    s.v = s.v.sub(j1.scale(y * dt)).scale(e)
+    s.x
+}
+
+/// Adds an instantaneous velocity impulse to a 3D vector spring.
+pub fn Spring3.impulse(mut s: Spring3, dv: math.Vec3) {
+    if dv.is_finite() { s.v = s.v.add(dv) }
+}
+
+/// Exact analytical critically damped step for a unit-quaternion spring using log/exp maps.
+pub fn SpringQuat.step(mut s: SpringQuat, goal: math.Quat, halflife: f32, dt: f32) -> math.Quat {
+    let g = goal.normalize_or_identity()
+    if !dt.is_finite() || dt <= 0.0 { return s.q }
+    if !halflife.is_finite() { return s.q }
+    if halflife <= AB_MIN_HALFLIFE {
+        s.q = g
+        s.w = math.Vec3.ZERO
+        return s.q
+    }
+    let q = s.q.normalize_or_identity()
+    let err_q = q.mul(g.inverse())
+    let j0 = ab_quat_log(err_q)
+    let y = (4.0 * AB_LN2) / halflife
+    let e = std.f32.exp(-y * dt)
+    let j1 = s.w.add(j0.scale(y))
+    let next_err = j0.add(j1.scale(dt)).scale(e)
+    s.q = ab_quat_exp(next_err).mul(g).normalize_or_identity()
+    s.w = s.w.sub(j1.scale(y * dt)).scale(e)
+    s.q
+}
+
+/// Adds an instantaneous angular velocity impulse (rad/s) to a quaternion spring.
+pub fn SpringQuat.impulse(mut s: SpringQuat, dw: math.Vec3) {
+    if dw.is_finite() { s.w = s.w.add(dw) }
+}

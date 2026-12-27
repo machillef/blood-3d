@@ -1,0 +1,373 @@
+/// Deterministic tests for runtime animation blending, Dead Blending, masks,
+/// additive layers, phase events, critically damped springs, and shortest-arc slerp.
+namespace b3d
+
+priv fn ab_deg(d: f32) -> f32 { d * PI / 180.0 }
+
+priv fn ab_quat_angle(a: math.Quat, b: math.Quat) -> f32 {
+    let q = a.normalize_or_identity().mul(b.normalize_or_identity().conjugate())
+    let v = math.Vec3.new(q.x, q.y, q.z)
+    2.0 * std.f32.atan2(v.length(), q.w.abs())
+}
+
+priv fn ab_test_rig() -> Model {
+    let bones: Vec<Bone> = [
+        Bone { name: "pelvis", parent: .None, move_by: math.Vec3.new(0.0, 1.0, 0.0) }
+        Bone { name: "leg_l", parent: .Some(0), move_by: math.Vec3.new(-0.2, -0.5, 0.0) }
+        Bone { name: "leg_r", parent: .Some(0), move_by: math.Vec3.new(0.2, -0.5, 0.0) }
+        Bone { name: "spine", parent: .Some(0), move_by: math.Vec3.new(0.0, 0.3, 0.0) }
+        Bone { name: "chest", parent: .Some(3), move_by: math.Vec3.new(0.0, 0.4, 0.0) }
+        Bone { name: "head", parent: .Some(4), move_by: math.Vec3.new(0.0, 0.25, 0.0) }
+    ]
+    let q0 = math.Quat.IDENTITY
+    let q1 = math.Quat.from_rotation_z(ab_deg(90.0))
+    let q_neg = math.Quat.from_xyzw(0.0, 0.0, -std.f32.sin(ab_deg(7.5)), -std.f32.cos(ab_deg(7.5)))
+    let clips: Vec<Clip> = [
+        Clip {
+            name: "oneshot"
+            length: 1.0
+            tracks: [
+                Track {
+                    bone: 3
+                    channel: .Move
+                    blend: .Linear
+                    times: [0.0, 1.0]
+                    values: [0.0, 0.3, 0.0, 0.0, 1.3, 0.0]
+                }
+                Track {
+                    bone: 4
+                    channel: .Turn
+                    blend: .Linear
+                    times: [0.0, 1.0]
+                    values: [q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w]
+                }
+            ]
+        }
+        Clip {
+            name: "opp_hemi"
+            length: 1.0
+            tracks: [
+                Track {
+                    bone: 4
+                    channel: .Turn
+                    blend: .Linear
+                    times: [0.0, 1.0]
+                    values: [0.0, 0.0, 0.0, 1.0, q_neg.x, q_neg.y, q_neg.z, q_neg.w]
+                }
+            ]
+        }
+        Clip {
+            name: "hit"
+            length: 0.4
+            tracks: [
+                Track {
+                    bone: 3
+                    channel: .Turn
+                    blend: .Linear
+                    times: [0.0, 0.4]
+                    values: [0.0, 0.0, 0.0, 1.0, math.Quat.from_rotation_x(ab_deg(30.0)).x, math.Quat.from_rotation_x(ab_deg(30.0)).y, math.Quat.from_rotation_x(ab_deg(30.0)).z, math.Quat.from_rotation_x(ab_deg(30.0)).w]
+                }
+                Track {
+                    bone: 4
+                    channel: .Turn
+                    blend: .Linear
+                    times: [0.0, 0.4]
+                    values: [0.0, 0.0, 0.0, 1.0, math.Quat.from_rotation_y(ab_deg(20.0)).x, math.Quat.from_rotation_y(ab_deg(20.0)).y, math.Quat.from_rotation_y(ab_deg(20.0)).z, math.Quat.from_rotation_y(ab_deg(20.0)).w]
+                }
+                Track {
+                    bone: 5
+                    channel: .Turn
+                    blend: .Linear
+                    times: [0.0, 0.4]
+                    values: [0.0, 0.0, 0.0, 1.0, math.Quat.from_rotation_z(ab_deg(15.0)).x, math.Quat.from_rotation_z(ab_deg(15.0)).y, math.Quat.from_rotation_z(ab_deg(15.0)).z, math.Quat.from_rotation_z(ab_deg(15.0)).w]
+                }
+            ]
+        }
+    ]
+    Model { bones, clips }
+}
+
+priv fn ab_pose_with_yaw(n: u64, yaw: f32, pos_y: f32) -> LocalPose {
+    LocalPose {
+        moves: Vec.filled(n, math.Vec3.new(0.0, pos_y, 0.0))
+        turns: Vec.filled(n, math.Quat.from_rotation_y(yaw))
+        scales: Vec.filled(n, math.Vec3.ONE)
+    }
+}
+
+test "Track.sample and math.Quat.slerp take shortest arc on opposite-hemisphere quaternions" {
+    let q0 = math.Quat.from_xyzw(0.0, 0.0, 0.0, 1.0)
+    let q1 = math.Quat.from_xyzw(0.0, 0.0, -std.f32.sin(ab_deg(7.5)), -std.f32.cos(ab_deg(7.5)))
+    assert q0.dot(q1) < 0.0
+    let mid_direct = q0.slerp(q1, 0.5)
+    let ang_from_q0 = ab_quat_angle(q0, mid_direct)
+    let ang_full = ab_quat_angle(q0, q1)
+    assert (ang_full - ab_deg(15.0)).abs() < 0.001
+    // Shortest arc midpoint is 7.5 deg from q0 (long arc would be 82.5 deg).
+    assert (ang_from_q0 - ab_deg(7.5)).abs() < 0.001
+
+    // Same check through Model.pose (which exercises Track.sample in core/src/model.blood directly).
+    let m = ab_test_rig()
+    let c = find_clip(m, "opp_hemi")
+    assert c.is_some()
+    let model_xforms = m.pose(c, 0.5)
+    let expected_z = math.Quat.from_rotation_z(ab_deg(15.0) * 0.5)
+    let dir_model = model_xforms[4].transform_vector3(math.Vec3.X)
+    let dir_expect = expected_z.mul_vec3(math.Vec3.X)
+    assert dir_model.distance(dir_expect) < 0.001
+    let local_mid = sample_clip_local(m, c, 0.5, false)
+    assert (ab_quat_angle(q0, local_mid.turns[4]) - ab_deg(7.5)).abs() < 0.001
+}
+
+test "one-shot sampling clamps at duration while looping wraps cleanly into [0, length)" {
+    let m = ab_test_rig()
+    let c = find_clip(m, "oneshot")
+    assert c == .Some(0)
+    assert (clip_duration(m, c) - 1.0).abs() < 0.0001
+    assert find_clip(m, "missing").is_none()
+    assert clip_duration(m, .None) == 0.0
+
+    // One-shot clamps past end and before start.
+    let past_end = sample_clip_local(m, c, 2.3, false)
+    assert (past_end.moves[3].y - 1.3).abs() < 0.0001
+    assert ab_quat_angle(past_end.turns[4], math.Quat.from_rotation_z(ab_deg(90.0))) < 0.001
+    let before_start = sample_clip_local(m, c, -0.5, false)
+    assert (before_start.moves[3].y - 0.3).abs() < 0.0001
+
+    // Looping wraps cleanly into [0, length).
+    let wrapped = sample_clip_local(m, c, 2.25, true)
+    assert (wrapped.moves[3].y - 0.55).abs() < 0.001
+    let neg_wrap = sample_clip_local(m, c, -0.25, true)
+    assert (neg_wrap.moves[3].y - 1.05).abs() < 0.001
+
+    // local_to_model matches Model.pose exactly.
+    let sampled = sample_clip_local(m, c, 0.5, false)
+    let from_local = local_to_model(m, sampled, [])
+    let from_model = m.pose(c, 0.5)
+    for i in 0..m.bones.len() {
+        assert from_local[i].translation.distance(from_model[i].translation) < 0.0001
+        assert from_local[i].x_axis.distance(from_model[i].x_axis) < 0.0001
+    }
+    // Fixed bone matrix overrides local pose.
+    let mf = Model {
+        bones: [
+            Bone { name: "root", fixed: .Some(math.Transform.from_translation(math.Vec3.new(9.0, 0.0, 0.0))) }
+            Bone { name: "child", parent: .Some(0), move_by: math.Vec3.new(0.0, 1.0, 0.0) }
+        ]
+        clips: []
+    }
+    let posed_fixed = local_to_model(mf, bind_local_pose(mf), [])
+    assert (posed_fixed[1].translation.x - 9.0).abs() < 0.0001
+    assert (posed_fixed[1].translation.y - 1.0).abs() < 0.0001
+}
+
+test "fire_phase_events handles normal steps, loop wraps, exact boundaries and zero double-fires" {
+    let events: Vec<AnimEvent> = [
+        AnimEvent { time: 0.0, name: "start" }
+        AnimEvent { time: 0.25, name: "step_l" }
+        AnimEvent { time: 0.5, name: "mid" }
+        AnimEvent { time: 0.75, name: "step_r" }
+        AnimEvent { time: 0.98, name: "end_tick" }
+    ]
+    // Normal step hitting exact boundary 0.25.
+    let a = fire_phase_events(0.1, 0.25, true, events)
+    assert a.len() == 1 && a[0] == "step_l"
+    // Subsequent step must not double-fire 0.25.
+    let b = fire_phase_events(0.25, 0.45, true, events)
+    assert b.len() == 0
+    // Wrap across 0.95 -> 0.05 fires end_tick and start (boundary 0.0) exactly once.
+    let w = fire_phase_events(0.95, 0.05, true, events)
+    assert w.len() == 2 && w[0] == "start" && w[1] == "end_tick"
+    // Next step after wrap must not double-fire start.
+    let after_w = fire_phase_events(0.05, 0.2, true, events)
+    assert after_w.len() == 0
+    // Non-looping must not fire on backward rewind.
+    let rew = fire_phase_events(0.95, 0.05, false, events)
+    assert rew.len() == 0
+    // Exact landing on 0.0 across wrap fires start once.
+    let land0 = fire_phase_events(0.99, 0.0, true, events)
+    assert land0.len() == 1 && land0[0] == "start"
+}
+
+test "DeadBlendState survives rapid consecutive interrupts smoothly with bounded angular acceleration" {
+    let dt: f32 = 1.0 / 60.0
+    let db = DeadBlendState.new(4)
+    assert !db.active()
+
+    let targets: [f32; 6] = [ab_deg(60.0), ab_deg(-70.0), ab_deg(95.0), ab_deg(-50.0), ab_deg(110.0), ab_deg(10.0)]
+    let gaps: [u64; 6] = [4, 5, 4, 6, 4, 5] // 67..100 ms apart at 60 Hz
+    let prev_pose = ab_pose_with_yaw(4, 0.0, 0.0)
+    let prev_prev = ab_pose_with_yaw(4, -0.02, -0.01)
+    let prev_out = prev_pose.turns[1]
+    let prev_omega: f32 = 0.0
+    let peak_accel_db: f32 = 0.0
+    let peak_accel_lin: f32 = 0.0
+    let peak_accel_jump: f32 = 0.0
+    let cur_jump = ab_pose_with_yaw(4, 0.0, 0.0).turns[1]
+    let prev_jump_omega: f32 = 0.0
+    let cur_lin = ab_pose_with_yaw(4, 0.0, 0.0).turns[1]
+    let lin_src = cur_lin
+    let prev_lin_omega: f32 = 0.0
+
+    for sw in 0u64..6 {
+        let dst = ab_pose_with_yaw(4, targets[sw], sw.to_f32() * 0.1)
+        db.trigger(prev_pose, prev_prev, dt, 0.25, 0.08)
+        lin_src = cur_lin
+        assert db.active()
+        for f in 0..gaps[sw] {
+            let out = db.evaluate(dst, dt)
+            for b in 0u64..4 {
+                assert out.moves[b].is_finite()
+                assert out.turns[b].is_finite()
+                assert out.scales[b].is_finite()
+                assert (out.turns[b].length() - 1.0).abs() < 0.001
+            }
+            // Skip_root passes bone 0 straight from dst.
+            assert ab_quat_angle(out.turns[0], dst.turns[0]) < 0.0001
+            let omega = ab_quat_angle(prev_out, out.turns[1]) / dt
+            if sw > 0 || f > 0 {
+                let accel = (omega - prev_omega).abs() / dt
+                if accel > peak_accel_db { peak_accel_db = accel }
+            }
+            prev_omega = omega
+            prev_out = out.turns[1]
+            prev_prev = LocalPose { moves: prev_pose.moves.clone(), turns: prev_pose.turns.clone(), scales: prev_pose.scales.clone() }
+            prev_pose = out
+
+            // Linear crossfade reference (same 0.25s duration, no velocity continuity).
+            let lt = ((f + 1).to_f32() * dt / 0.25).min(1.0)
+            let l_next = lin_src.slerp(dst.turns[1], lt)
+            let l_omega = ab_quat_angle(cur_lin, l_next) / dt
+            if sw > 0 || f > 0 {
+                let l_accel = (l_omega - prev_lin_omega).abs() / dt
+                if l_accel > peak_accel_lin { peak_accel_lin = l_accel }
+            }
+            prev_lin_omega = l_omega
+            cur_lin = l_next
+
+            // Naive jump reference for comparison.
+            let j_omega = ab_quat_angle(cur_jump, dst.turns[1]) / dt
+            let j_accel = (j_omega - prev_jump_omega).abs() / dt
+            if j_accel > peak_accel_jump { peak_accel_jump = j_accel }
+            prev_jump_omega = j_omega
+            cur_jump = dst.turns[1]
+        }
+    }
+    // Verify dead blending produces dramatically lower peak angular acceleration than both linear crossfade and instant jump.
+    assert peak_accel_db.is_finite()
+    assert peak_accel_db < peak_accel_lin * 0.75
+    assert peak_accel_db < peak_accel_jump * 0.25
+    // Finish blending out cleanly.
+    let final_dst = ab_pose_with_yaw(4, ab_deg(10.0), 0.5)
+    for _ in 0u64..30 { let _ = db.evaluate(final_dst, dt) }
+    assert !db.active()
+    let settled = db.evaluate(final_dst, dt)
+    assert ab_quat_angle(settled.turns[1], final_dst.turns[1]) < 0.0001
+
+    // Hemisphere memory test: ghost spins >180 deg into the opposite hemisphere of start without flipping sign mid-blend.
+    let db_h = DeadBlendState.new(2)
+    db_h.skip_root = false
+    let start_h = ab_pose_with_yaw(2, 0.0, 0.0)
+    // Large velocity input gets capped at 6.28 rad/s; with long duration/half-life the ghost sweeps >180 deg.
+    let prev_h = ab_pose_with_yaw(2, -0.25, 0.0)
+    db_h.trigger(start_h, prev_h, dt, 10.0, 20.0)
+    let last_q = start_h.turns[1]
+    let total_ghost_ang: f32 = 0.0
+    let crossed_180 = false
+    for _ in 0u64..42 {
+        let o = db_h.evaluate(start_h, dt)
+        assert o.turns[1].dot(last_q) >= 0.0
+        total_ghost_ang += ab_quat_angle(last_q, o.turns[1])
+        if o.turns[1].dot(start_h.turns[1]) < 0.0 { crossed_180 = true }
+        last_q = o.turns[1]
+    }
+    assert total_ghost_ang > ab_deg(180.0) && crossed_180
+}
+
+test "subtree_mask and ozz additive layer isolate upper body without perturbing pelvis or legs" {
+    let m = ab_test_rig()
+    let ref_pose = bind_local_pose(m)
+    let base = sample_clip_local(m, find_clip(m, "oneshot"), 0.5, false)
+    let hit_pose = sample_clip_local(m, find_clip(m, "hit"), 0.4, false)
+    let delta = make_additive_delta(hit_pose, ref_pose)
+    let mask = subtree_mask(m, "spine", 1.0)
+    assert mask[0] == 0.0 && mask[1] == 0.0 && mask[2] == 0.0
+    assert mask[3] == 1.0 && mask[4] == 1.0 && mask[5] == 1.0
+
+    let applied = apply_additive(base, delta, mask, 0.75)
+    // Pelvis and legs must remain byte-for-byte untouched.
+    for b in 0u64..3 {
+        assert applied.moves[b].x.to_bits() == base.moves[b].x.to_bits()
+        assert applied.moves[b].y.to_bits() == base.moves[b].y.to_bits()
+        assert applied.moves[b].z.to_bits() == base.moves[b].z.to_bits()
+        assert applied.turns[b].x.to_bits() == base.turns[b].x.to_bits()
+        assert applied.turns[b].y.to_bits() == base.turns[b].y.to_bits()
+        assert applied.turns[b].z.to_bits() == base.turns[b].z.to_bits()
+        assert applied.turns[b].w.to_bits() == base.turns[b].w.to_bits()
+        assert applied.scales[b].x.to_bits() == base.scales[b].x.to_bits()
+        assert applied.scales[b].y.to_bits() == base.scales[b].y.to_bits()
+        assert applied.scales[b].z.to_bits() == base.scales[b].z.to_bits()
+    }
+    // Spine, chest and head must rotate cleanly.
+    for b in 3u64..6 {
+        assert ab_quat_angle(applied.turns[b], base.turns[b]) > ab_deg(5.0)
+    }
+    // Negative weight applies inverse additive rotation (canceling positive weight).
+    let neg_applied = apply_additive(applied, delta, mask, -0.75)
+    assert ab_quat_angle(neg_applied.turns[3], base.turns[3]) < 0.01
+
+    // blend_masked leaves unmasked bones byte-for-byte untouched.
+    let blended = blend_masked(base, hit_pose, mask, 0.5)
+    for b in 0u64..3 {
+        assert blended.turns[b].x.to_bits() == base.turns[b].x.to_bits()
+        assert blended.turns[b].w.to_bits() == base.turns[b].w.to_bits()
+    }
+    assert ab_quat_angle(blended.turns[3], base.turns[3]) > ab_deg(10.0)
+}
+
+test "critically damped springs converge monotonically without overshoot at 60 Hz and large dt spikes" {
+    let steps_dt: [f32; 3] = [1.0 / 60.0, 0.1, 0.5]
+    for dt in steps_dt {
+        let s1 = Spring1 { x: 0.0, v: 0.0 }
+        let prev1: f32 = 0.0
+        for _ in 0u64..20 {
+            let x = s1.step(1.0, 0.15, dt)
+            assert x.is_finite() && s1.v.is_finite()
+            assert x >= prev1 - 1.0e-6 && x <= 1.0 + 1.0e-5
+            prev1 = x
+        }
+        let s3 = Spring3 { x: math.Vec3.ZERO, v: math.Vec3.ZERO }
+        let goal3 = math.Vec3.new(2.0, -3.0, 1.0)
+        let prev_d: f32 = goal3.length()
+        for _ in 0u64..20 {
+            let x3 = s3.step(goal3, 0.15, dt)
+            assert x3.is_finite() && s3.v.is_finite()
+            let d = x3.distance(goal3)
+            assert d <= prev_d + 1.0e-5
+            prev_d = d
+        }
+        let sq = SpringQuat { q: math.Quat.IDENTITY, w: math.Vec3.ZERO }
+        let goal_q = math.Quat.from_rotation_y(ab_deg(120.0))
+        let prev_a = ab_quat_angle(sq.q, goal_q)
+        for _ in 0u64..20 {
+            let q = sq.step(goal_q, 0.15, dt)
+            assert q.is_finite() && sq.w.is_finite()
+            assert (q.length() - 1.0).abs() < 0.001
+            let a = ab_quat_angle(q, goal_q)
+            assert a <= prev_a + 1.0e-4
+            prev_a = a
+        }
+    }
+    // Impulse kicks velocity without NaN and still settles back to goal.
+    let s1i = Spring1 { x: 0.0, v: 0.0 }
+    s1i.impulse(3.0)
+    assert s1i.step(0.0, 0.1, 1.0 / 60.0) > 0.0
+    for _ in 0u64..120 { let _ = s1i.step(0.0, 0.1, 1.0 / 60.0) }
+    assert s1i.x.abs() < 0.001
+    let s3i = Spring3 {}
+    s3i.impulse(math.Vec3.Y.scale(2.0))
+    assert s3i.step(math.Vec3.ZERO, 0.1, 1.0 / 60.0).y > 0.0
+    let sqi = SpringQuat {}
+    sqi.impulse(math.Vec3.Z.scale(2.0))
+    assert ab_quat_angle(sqi.step(math.Quat.IDENTITY, 0.1, 1.0 / 60.0), math.Quat.IDENTITY) > 0.01
+}
