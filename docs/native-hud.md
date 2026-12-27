@@ -1,6 +1,7 @@
 # Native game HUD
 
-An interactive Linux game opened with `b3d_app.play` draws `Stage.hud`
+An interactive Linux game opened with `b3d_app.play` or
+[`b3d_app.play_with_sound`](native-sound.md) draws `Stage.hud`
 over its X11/Vulkan window. Set the HUD in `Game.start` or `Game.tick`.
 No game entry point, package or asset changes are needed.
 
