@@ -30,18 +30,6 @@ class Renderer(unittest.TestCase):
                       ("hero", "hunter", "gem-0", "gem-1", "gem-2", "gem-3")]
         (self.dir / "hud.css").write_text("#hud {display:none}")
 
-    def test_software_cannot_satisfy_a_hardware_request(self):
-        env = dict(os.environ, B3D_SOFTWARE="1", B3D_GPU="ffff:ffff")
-        env.pop("B3D_HEADED", None)
-        run = subprocess.run(["node", "tools/web-frame.mjs", "dist/starter.html", self.dir, "--states"],
-                             cwd=ROOT, env=env, text=True, capture_output=True, timeout=120)
-        self.assertNotEqual(run.returncode, 0)
-        self.assertIn("Hardware WebGL2 unconfirmed", run.stderr)
-        report = json.loads((self.dir / "report.json").read_text())
-        self.assertTrue(report["incomplete"])
-        self.assertIn("SwiftShader", report["renderer"])
-        self.assertFalse(report["gpu"]["hardware"])
-
     def picture(self, size, clip, *, camera, sun, quality="high", view="lit", floor=False, haze=0, **more):
         scene = dict(blood3d=1, name="Light study", nodes=self.nodes, camera=camera, sun=sun,
                      floor=dict(show=floor, height=0), environment=dict(zenith="#000000", horizon="#000000",
@@ -84,6 +72,18 @@ class Renderer(unittest.TestCase):
                     coverage += actual
             self.assertAlmostEqual(coverage / len(rows), 2*half, delta=.16)
             self.assertLess(math.sqrt(error / len(rows)), .27 if i == 0 else .19)
+
+    def test_software_cannot_satisfy_a_hardware_request(self):
+        env = dict(os.environ, B3D_SOFTWARE="1", B3D_GPU="ffff:ffff")
+        env.pop("B3D_HEADED", None)
+        run = subprocess.run(["node", "tools/web-frame.mjs", "dist/starter.html", self.dir, "--states"],
+                             cwd=ROOT, env=env, text=True, capture_output=True, timeout=120)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Hardware WebGL2 unconfirmed", run.stderr)
+        report = json.loads((self.dir / "report.json").read_text())
+        self.assertTrue(report["incomplete"])
+        self.assertIn("SwiftShader", report["renderer"])
+        self.assertFalse(report["gpu"]["hardware"])
 
     def test_shallow_steps_have_consistent_coverage_across_brightness(self):
         # The right edge crosses an integer column every four rows. On
