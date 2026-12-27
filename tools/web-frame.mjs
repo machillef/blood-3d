@@ -166,8 +166,9 @@ try {
   });
   await page.goto(pathToFileURL(resolve(file)).href + (values.load || values.save ? "#manual&save" : "#manual"));
   const hud = !values["no-hud"];
+  // A game can set visibility:visible on children of a hidden panel.
   await page.addStyleTag({ content: "body * { pointer-events: none !important }" +
-    (hud ? "" : "#hud, #world-bars, #world-pops { visibility: hidden !important }") });
+    (hud ? "" : "#hud, #world-bars, #world-pops { opacity: 0 !important }") });
   await page.waitForFunction(() => window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error"), null, { timeout: 45000 });
   assert.deepEqual(errors, []);
   const info = await page.evaluate(quality => {

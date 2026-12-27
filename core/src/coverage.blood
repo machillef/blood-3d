@@ -20,19 +20,45 @@ priv fn Region.rect(r: Region) -> std.json.Value {
     list([count(r.x), count(r.y), count(r.right-r.x), count(r.bottom-r.y)])
 }
 
+/// Conservative readback rectangle in bottom-left framebuffer coordinates.
+/// Project the posed box with the actual camera matrix. When a corner crosses
+/// the eye, the projected corners no longer bound the clipped surface.
+pub fn readback_box(box: math.Aabb, matrix: [f32], w: u64, h: u64) -> [u64; 4] {
+    if !some(box) { return [0; 4] }
+    let rows = [math.Vec4.new(matrix[j],matrix[j+4],matrix[j+8],matrix[j+12]) for j in 0u64..4]
+    let (width,height) = (w.to_f32(),h.to_f32())
+    let lo = math.Vec2.new(width,height)
+    let hi = math.Vec2.ZERO
+    for x in [box.min.x,box.max.x] { for y in [box.min.y,box.max.y] { for z in [box.min.z,box.max.z] {
+        let p = math.Vec4.new(x,y,z,1.0)
+        let depth = rows[3].dot(p)
+        if depth <= 0.01 { return [0,0,w,h] }
+        let u = (0.5 + 0.5 * rows[0].dot(p) / depth) * width
+        let v = (0.5 + 0.5 * rows[1].dot(p) / depth) * height
+        if !u.is_finite() || !v.is_finite() { return [0,0,w,h] }
+        lo.x = lo.x.min(u); lo.y = lo.y.min(v)
+        hi.x = hi.x.max(u); hi.y = hi.y.max(v)
+    } } }
+    let x = (lo.x.floor()-2.0).max(0.0).to_u64()
+    let y = (lo.y.floor()-2.0).max(0.0).to_u64()
+    [x,y,(hi.x.ceil()+2.0).min(width).to_u64()-x,(hi.y.ceil()+2.0).min(height).to_u64()-y]
+}
+
 /// Pixels won at camera depth over the same actor drawn alone. A fully
 /// blocked actor has a positive denominator; a hidden or off-screen one
 /// doesn't. Never extrapolate coverage outside the camera or through glass.
 pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
-                      owners: [u32], alone: [u32], parts: u64, submitted: u64) -> std.json.Value {
+                      owners: [u32], alone: [u32], area: [u64; 4], bounds: math.Aabb,
+                      parts: u64, submitted: u64) -> std.json.Value {
     let counts = Vec.filled(s.scene.nodes.len()+1, 0u64)
     let full = Region { x: w, y: h }
     let seen = Region { x: w, y: h }
     for i in 0..alone.len() {
         if alone[i] == 0 { continue }
-        let (x,y) = (i%w,h-1-i/w)
+        let (x,row) = (area[0]+i%area[2],area[1]+i/area[2])
+        let y = h-1-row
         full.add(x,y)
-        let id = (owners[i] & 0xffffff).to_u64()
+        let id = (owners[row*w+x] & 0xffffff).to_u64()
         if id == k+1 { seen.add(x,y) }
         else if id < counts.len() { counts[id] += 1 }
     }
@@ -45,7 +71,12 @@ pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
     let n = s.scene.nodes[k]
     let world = posed.worlds[k].translation
     let anchor = project(s.scene.camera,w.to_f32()/h.to_f32(),world)
+    let state = if !posed.shown[k] { "hidden" } else if parts == 0 { "no_opaque_parts" }
+        else if full.pixels == 0 { "outside_or_empty" } else if submitted == 0 { "not_submitted" }
+        else if seen.pixels == 0 { "occluded" } else { "visible" }
     obj().put("node",text(n.id)).put("track",count(n.track.to_u64())).put("shown",flag(posed.shown[k]))
+        .put("status",text(state)).put("readPixels",count(alone.len()))
+        .put("bounds",if some(bounds) { obj().put("min",exact3(bounds.min)).put("max",exact3(bounds.max)).done() } else { .Null })
         .put("opaqueParts",count(parts)).put("submitted",count(submitted))
         .put("world",about3(world)).put("rotation",about3(n.rotation)).put("scale",about3(n.scale))
         .put("anchor",if anchor is .Some(p) { about3(p) } else { .Null })

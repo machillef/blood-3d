@@ -458,8 +458,8 @@ const calls = {
     if (n) u8v(dest, n).set(inspection);
     return inspection?.length ?? 0;
   },
-  gl_pixels(w, h, p, n) {
-    gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, u8v(p, n*4));
+  gl_pixels(x, y, w, h, p, n) {
+    gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, u8v(p, n*4));
   },
   gl_measured(p, n, pixels, count) {
     measurement = { ...JSON.parse(str(p, n)), rgba: u8v(pixels, count*4).slice() };

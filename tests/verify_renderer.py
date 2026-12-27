@@ -128,9 +128,33 @@ class Renderer(unittest.TestCase):
             self.assertEqual(behind["fraction"], 1 if glass else 0)
             self.assertEqual(behind["blockedBy"], [] if glass else [{"node": "wall", "pixels": 32*40}])
             self.assertEqual(wall["opaqueParts"], 0 if glass else 1)
+            self.assertEqual(wall["status"], "no_opaque_parts" if glass else "visible")
+            self.assertEqual(behind["status"], "visible" if glass else "occluded")
+            self.assertLess(front["readPixels"], 200*120//4)
+            self.assertAlmostEqual(front["bounds"]["min"][1], 0, places=4)
             mask = pixels(self.dir / frame["coverage"]["mask"])
             rgb = bytes.fromhex(front["maskColor"][1:])
             self.assertEqual(sum(bytes(px[:3]) == rgb for row in mask for px in row), front["visible"])
+
+    def test_owner_matches_lit_winner_at_a_depth_tie_and_when_separated(self):
+        # Both actors write camera depth. At an exact tie the last opaque
+        # colour draw wins. Read the lit interior independently of the mask.
+        actors, scene = behind_wall()
+        shape = actors[0]["shape"]
+        red = dict(id="red", shape=shape, position=[0, 0, 0], material=dict(glow="#bb0000"))
+        green = dict(id="green", shape=shape, position=[0, 0, 0], material=dict(glow="#00bb00"))
+        for order, closer, winner in [([red, green], False, 1), ([green, red], False, 0),
+                                       ([red, green], True, 0)]:
+            self.nodes[6:] = order
+            red["position"][2] = .01 if closer else 0
+            image = self.picture("200x120", None, inspect="red,green", **scene)
+            self.assertGreater(image[60][100][winner], 120)
+            self.assertLess(image[60][100][1-winner], 6)
+            subjects = json.loads((self.dir / "report.json").read_text())["frames"][0]["coverage"]["subjects"]
+            self.assertEqual(subjects[winner]["visible"], 32*40)
+            loser = subjects[1-winner]
+            self.assertEqual((loser["submitted"], loser["status"], loser["visible"]), (1, "occluded", 0))
+            self.assertEqual(loser["blockedBy"], [dict(node=subjects[winner]["node"], pixels=32*40)])
 
     def test_one_tick_omission_changes_pixels_with_same_game_and_pose(self):
         def play(*args):

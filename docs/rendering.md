@@ -93,6 +93,10 @@ including its children. Inspect a child separately to see its own mask.
 - `world` is the root's position. Rotation and scale are local. For animated
   models `rig` fingerprints the sampled bones before root placement. A
   changing rig alone cannot establish that the right pixels moved.
+  `bounds` contains world-space minima and maxima of the posed opaque
+  vertices, including children. Transparent texels in a cutout still have
+  geometry. `status` separates hidden nodes, nodes without opaque parts,
+  empty camera coverage, skipped draws, full occlusion and visible pixels.
   Games that reuse meshes can assign a stable nonzero `Node.track` per actor,
   clear it on retirement and use `--inspect @tracked`. Spawned copies start
   untracked. These labels stay out of scene files and pose hashes.
@@ -102,8 +106,10 @@ an isolated mask but zero submitted parts. Check the changed picture and
 the unchanged game, camera and pose. This trial omits the camera draws;
 shadows and reflections can remain. An unknown node, empty run, or failed
 readback is not a passing check. Inspect up to 64 subjects and 8 Mi scene
-pixels per frame. Each subject costs an isolated draw and readback. The
-inspection pass runs only on request in a manual browser replay.
+pixels per frame. Each subject costs an isolated draw and a readback of
+the projected box (`readPixels`), falling back to the whole target when
+the box crosses the eye. The inspection pass runs only on request in a
+manual browser replay. Use [sequence](sequence.md) for automated checks.
 
 ## Time a moving game
 
