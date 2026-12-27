@@ -21,6 +21,7 @@ priv const ONE_MINUS_SRC_ALPHA: u32 = 0x0303
 priv const COLOR_BIT: u32 = 0x4000
 priv const DEPTH_BIT: u32 = 0x0100
 priv const TRIANGLES: u32 = 4
+priv const FLOOR_VERTICES: i32 = 3 * 3 * 6 // FLOOR_VS, same grid in both passes
 priv const SHADOW: i32 = 1
 priv const SCENE: i32 = 2
 priv const DEPTH: i32 = 6
@@ -421,6 +422,14 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     } else { Gl.release(LOCAL) }
     let g = p.globals
     let seen = b3d.visible(p.bounds,g[0..16])
+    // A very thin buried face can leak single pixels at grazing angles.
+    // Cull only in the main perspective view, with the eye over the finite
+    // plane and the entire near rectangle above it. Keep x-ray silhouettes.
+    let span = g[87].max(1.0) * 24.0
+    if g[83] >= 0.0 && g[99] > 0.0 && g[49] - g[75] > g[99] * (1.0 + g[93].abs() + g[97].abs())
+        && (g[48]-g[84]).abs() < span && (g[50]-g[86]).abs() < span {
+        seen = [n for n in seen if p.bounds[n].max.y >= g[75] || p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.MARKED]
+    }
 
     if p.joints.len() > 0 { Gl.upload_joints(p.joints) }
 
@@ -494,7 +503,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         Gl.uniform_mat4("u_view_proj", g[0..16])
         u4("u_center", g, 84)
         u4("u_horizon", g, 72)
-        Gl.draw_arrays(TRIANGLES, 0, 6)
+        Gl.draw_arrays(TRIANGLES, 0, FLOOR_VERTICES)
     }
     // Mark visible actors last. Enabling stencil writes over the whole
     // battlefield would also slow down terrain and foliage depth tests.
@@ -527,7 +536,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         u4("u_floor", g, 80)
         Gl.uniform_vec4("u_maps",0.0,0.0,0.0,if g[83] < 0.34 { 1.0 } else { 0.0 })
         u4("u_center", g, 84)
-        Gl.draw_arrays(TRIANGLES, 0, 6)
+        Gl.draw_arrays(TRIANGLES, 0, FLOOR_VERTICES)
     }
 
     // On a perspective view with only bulbs the compiler can remove

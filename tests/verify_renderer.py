@@ -175,6 +175,33 @@ class Renderer(unittest.TestCase):
         self.assertGreater(min(top, bottom), 45, (top, bottom))
         self.assertAlmostEqual(top, bottom, delta=9)
 
+    def test_floor_depth_across_a_long_scene(self):
+        # Distant scenery grows the procedural plane. Its depth still has to
+        # separate thin markings just above the floor from buried geometry.
+        self.nodes.append(dict(id="ridge", position=[78, 0, -280], shape=dict(kind="box", size=[30, 42, 98])))
+        fixed = self.nodes.copy()
+        for buried, side in ((False, 1), (True, 1), (True, -1)):
+            with self.subTest(buried=buried, side=side):
+                self.nodes = fixed.copy()
+                for i, height in enumerate((0, .035, .08, .1, .12, .16, .2, .24, .3)):
+                    y = -height - .02 if buried else height
+                    self.nodes.append(dict(id=f"strip{i}", position=[2*i - 8, y, -145],
+                                           shape=dict(kind="box", size=[.35, .01, 310]),
+                                           material=dict(glow="#15ded9", strength=2)))
+                crop = "0,250,800,170" if side > 0 else "0,30,800,170"
+                rows = self.picture("800x450", crop, floor=True, sun=dict(intensity=0),
+                                    camera=dict(eye=[0, 9.5*side, 6.2], target=[0, 7*side, -11], fov=54))
+                if buried and side > 0:
+                    self.assertLessEqual(max(min(g, b) for row in rows for r, g, b in row), 145)
+                    continue
+                # Count contiguous cyan spans. A single bright pixel cannot
+                # stand in for a whole strip, or a whole strip for two.
+                for y in (10, 60, 120, 160):
+                    lit = [min(g, b) > 145 for r, g, b in rows[y]]
+                    starts = [x for x in range(1, len(lit)) if lit[x] and not lit[x - 1]]
+                    self.assertEqual(len(starts), 9, (y, starts))
+                    self.assertTrue(all(lit[x + 1] for x in starts))
+
     def test_procedural_floor_after_haze_without_local_reflections(self):
         # The haze pass leaves the camera depth texture on unit zero.
         # The floor has no albedo texture that would replace it.
