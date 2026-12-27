@@ -110,8 +110,11 @@ const relight = values.relight === undefined ? undefined : JSON.parse(readFileSy
 if (relight !== undefined) assert.ok(!values.states && Array.isArray(relight) && relight.length,
   "--relight takes a file with an array of render trials and requires screenshots");
 const { chromium } = createRequire(import.meta.url)("playwright");
-const software = !!process.env.B3D_SOFTWARE || !process.env.B3D_HEADED;
+const expectedGPU = process.env.B3D_GPU?.toLowerCase();
+if (expectedGPU !== undefined) assert.match(expectedGPU, /^[0-9a-f]{4}:[0-9a-f]{4}$/, "Expected B3D_GPU=vendor:device in PCI hex");
+const software = !!process.env.B3D_SOFTWARE || (!expectedGPU && !process.env.B3D_HEADED);
 const flags = software ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [];
+if (expectedGPU && !software && !process.env.B3D_HEADED) flags.push("--enable-gpu", "--use-angle=gl-egl");
 if (process.env.B3D_NO_VSYNC) flags.push("--disable-gpu-vsync");
 // A saved build can predate the checkout by many commits. Fingerprint
 // the actual input separately from the revision running this probe.
@@ -131,6 +134,7 @@ mkdirSync(dir, { recursive: true });
 const output = resolve(dir, "report.json");
 writeFileSync(output, JSON.stringify({ incomplete: true, htmlSha256 }) + "\n");
 const browser = await chromium.launch({
+  channel: expectedGPU && !process.env.B3D_CHROME ? "chromium" : undefined,
   headless: !process.env.B3D_HEADED, executablePath: process.env.B3D_CHROME,
   chromiumSandbox: true, args: flags,
 });
@@ -207,6 +211,26 @@ try {
     const png = await page.screenshot({ clip, path: resolve(dir, name) });
     report.imageSha256[name] = createHash("sha256").update(png).digest("hex");
   };
+  if (expectedGPU) {
+    // WebGL and timer queries can both succeed on a software renderer.
+    const cdp = await browser.newBrowserCDPSession();
+    const { gpu } = await cdp.send("SystemInfo.getInfo");
+    const { glRenderer, sandboxed } = gpu.auxAttributes;
+    const device = gpu.devices[0], webgl = gpu.featureStatus.webgl;
+    const vendor = new Map([[0x8086,"Intel"],[0x1002,"AMD"],[0x10de,"NVIDIA"]]).get(device.vendorId);
+    const pci = [device.vendorId, device.deviceId].map(id => id.toString(16).padStart(4,"0")).join(":");
+    const hardware = !!vendor && device.deviceId > 0 && pci === expectedGPU && webgl === "enabled"
+      && glRenderer?.startsWith(info.renderer.slice(0,-1))
+      && [info.renderer, glRenderer].every(s => s.startsWith(`ANGLE (${vendor}, `)
+        && /OpenGL (ES )?\d|Vulkan \d/.test(s) && !/swiftshader|llvmpipe|lavapipe|softpipe|software|swrast|warp|virgl|virtual|unknown/i.test(s));
+    report.gpu = { device, pci, webgl, glRenderer, sandboxed, hardware };
+    writeFileSync(output, JSON.stringify({ ...report, incomplete:true }, null, 2) + "\n");
+    assert.ok(hardware, `Hardware WebGL2 unconfirmed: ${info.renderer} (${pci}, expected ${expectedGPU})`);
+    if (!sandboxed) console.warn("GPU process sandbox unconfirmed; check Chromium diagnostics");
+    await page.evaluate(() => document.querySelector("#gl").addEventListener("webglcontextlost", () => {
+      console.error("WebGL context lost during hardware capture");
+    }));
+  }
   let cursor = 0, elapsed = 0, held = [];
   for (const [i, stop] of offsets.entries()) {
     // Split holds at sample boundaries without turning them into repeated presses.
