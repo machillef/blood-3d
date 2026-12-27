@@ -1,6 +1,6 @@
 # blood-3d
 
-A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 21 commands edit, check, audit, export and draw it from the **command line** and over **MCP**, without a window.
+A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 22 commands edit, check, audit, export and draw it from the **command line** and over **MCP**, without a window. Use [sequence](docs/sequence.md) to check the frames of a rendered replay.
 
 > Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
 

@@ -1,0 +1,319 @@
+/// Measurements on the displayed RGB from a web-frame replay. Tick labels come
+/// from the captured states; filenames always come from the sample index.
+namespace b3d
+
+@derive(Copy)
+priv struct PixelBox { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
+priv fn PixelBox.inside(b: PixelBox, w: u64, h: u64) -> bool {
+    b.x < w && b.y < h && b.w > 0 && b.h > 0 && b.w <= w - b.x && b.h <= h - b.y
+}
+priv fn PixelBox.json(b: PixelBox) -> std.json.Value { list([count(b.x), count(b.y), count(b.w), count(b.h)]) }
+
+priv fn lit_png(i: u64) -> str {
+    let digits = "$i"
+    "lit-${std.text.repeat("0", 4 - digits.len())}$digits.png"
+}
+priv fn capture_error(says: str) -> Fault {
+    Fault { code: "bad_capture", says: says.clone(), hint: "Run web-frame.mjs with lit screenshots in a fresh directory; pass its report.json to sequence." }
+}
+/// Do not let a second field override an incomplete marker or tick label.
+priv fn capture_object(v: std.json.DocNode, label: str) fails { Fault } {
+    if !v.is_object() { fail capture_error("$label must be an object") }
+    let keys = Set.new<str>()
+    let fields = v.fields()
+    while fields.next(v) is .Some(field) {
+        if !keys.insert(field.key_str()) { fail capture_error("$label: duplicate field ${field.key_str()}") }
+    }
+}
+priv fn capture_bytes(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.Fs } fails { Fault } {
+    try {
+        let info = std.sys.Fs.stat(path)?
+        if info.kind != .File || info.len == 0 || info.len > limit { fail capture_error("$path must be a regular file of 1 to $limit bytes") }
+        let fd = std.sys.Fs.open(path, .Read)?
+        let bytes = std.bytes.Bytes.new()
+        let got = try std.sys.Fs.read_at(fd, 0, info.len + 1, mut bytes)
+        std.sys.Fs.close(move fd)?
+        if got? != info.len { fail capture_error("$path changed while reading") }
+        bytes
+    } catch { std.sys.IoError { .. } => fail Fault { code: "no_file", says: "cannot read $path" }, _ => ? }
+}
+
+priv struct Capture { ticks: Vec<u64>, digests: Map<str, str>, clip: PixelBox, html: str }
+priv fn capture(path: str) -> Capture needs { std.sys.Fs } fails { Fault } {
+    let doc = try { std.json.Doc.parse_bytes(capture_bytes(path, 16777216)?)? } catch {
+        std.json.Bad { at, .. } => fail capture_error("$path is not valid JSON near byte $at")
+        _ => ?
+    }
+    let root = doc.root()
+    capture_object(root, "report")?
+    for key in ["incomplete", "states"] {
+        if root.get(key) is .Some(v) && v.as_bool() != .Some(false) { fail capture_error("no completed pictures: $key in $path") }
+    }
+    let .Some(frames) = root.get("frames") else { fail capture_error("missing frames in $path") }
+    if !frames.is_array() || frames.len() < 2 || frames.len() > 4096 { fail capture_error("sequence needs 2 to 4096 frames") }
+    let ticks: Vec<u64> = []
+    for i in 0..frames.len() {
+        let .Some(frame) = frames.at(i) else { fail capture_error("missing frame $i") }
+        capture_object(frame, "frame $i")?
+        let tick = if frame.get("tick") is .Some(t) { t.as_u64() ?? std.u64.MAX } else { std.u64.MAX }
+        if tick > 9007199254740991 || i > 0 && tick <= ticks[i - 1] { fail capture_error("frame $i: expected an increasing, non-negative safe integer tick") }
+        ticks.push(tick)
+    }
+    let .Some(view) = root.get("viewport") else { fail capture_error("missing viewport") }
+    let width = if view.at(0) is .Some(w) { w.as_u64() ?? 0 } else { 0 }
+    let height = if view.at(1) is .Some(h) { h.as_u64() ?? 0 } else { 0 }
+    if !view.is_array() || view.len() != 2 || width == 0 || height == 0 || width > 8192 || height > 8192 {
+        fail capture_error("viewport must be [width,height] in pixels, 1 to 8192 per side")
+    }
+    let clip = PixelBox { w: width, h: height }
+    if root.get("clip") is .Some(c) {
+        capture_object(c, "clip")?
+        let box = c.to_value()
+        clip = PixelBox { x: whole(box, "x", width), y: whole(box, "y", height), w: whole(box, "width", 0), h: whole(box, "height", 0) }
+    }
+    if !clip.inside(width, height) || clip.w * clip.h > 8388608 { fail capture_error("capture must lie inside the viewport and have at most 8388608 pixels") }
+
+    let html = if root.get("htmlSha256") is .Some(d) { d.as_str() ?? "" } else { "" }
+    if html.len() != 64 || (for c in html.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { break true } } else { false }) {
+        fail capture_error("missing or invalid htmlSha256")
+    }
+    let .Some(images) = root.get("imageSha256") else { fail capture_error("missing imageSha256") }
+    if !images.is_object() || images.len() == 0 { fail capture_error("no captured images in imageSha256") }
+    let digests = Map.new<str, str>()
+    let fields = images.fields()
+    while fields.next(images) is .Some(field) {
+        let name = field.key_str()
+        if !name.starts_with("lit-") || !name.ends_with(".png") || name.contains("-light-") { continue }
+        if digests.contains(name) { fail capture_error("duplicate imageSha256 for $name") }
+        digests.insert(name, field.value.as_str() ?? "")
+    }
+    for i in 0..ticks.len() {
+        if !digests.contains(lit_png(i)) { fail capture_error("missing imageSha256 for ${lit_png(i)} at tick ${ticks[i]}") }
+    }
+    if digests.len() != ticks.len() { fail capture_error("more lit pictures than frames") }
+    Capture { ticks, digests, clip, html }
+}
+priv fn Capture.pixels(c: Capture, dir: str, i: u64) -> Vec<u8> needs { std.sys.Fs } fails { Fault } {
+    let name = lit_png(i)
+    let label = "$name at tick ${c.ticks[i]}"
+    let bytes = try { capture_bytes(beside(dir, name), 67108864)? } catch {
+        Fault { says, .. } => fail capture_error("$label: $says")
+    }
+    if std.enc.hex_str(std.crypto.sha256(bytes)) != (c.digests.get(name) ?? "") { fail capture_error("$label: SHA-256 differs from imageSha256") }
+    let png = try { image.png_decode(bytes, image.Caps { max_pixels: 8388608 }, .Libpng)? } catch {
+        image.Error.Malformed | image.Error.Unsupported => fail capture_error("$label: cannot decode PNG")
+        image.Error.PixelLimit { .. } => fail capture_error("$label: PNG exceeds 8388608 pixels")
+    }
+    if png.w.to_u64() != c.clip.w || png.h.to_u64() != c.clip.h {
+        fail capture_error("$label: expected ${c.clip.w}x${c.clip.h}, got ${png.w}x${png.h}")
+    }
+    png.pixels
+}
+
+/// Keep sums integral until after the temporal subtraction. A difference of
+/// one channel at one pixel must still fail an exact phase check.
+priv fn PixelBox.distance(b: PixelBox, width: u64, a: [u8], z: [u8]) -> u64 {
+    let sum: u64 = 0
+    for y in b.y..b.y + b.h {
+        for x in b.x..b.x + b.w {
+            let p = (y * width + x) * 4
+            for k in 0..3 { sum += (a[p + k].to_i32() - z[p + k].to_i32()).abs().to_u64() }
+        }
+    }
+    sum
+}
+priv fn PixelBox.levels(b: PixelBox, width: u64, pixels: [u8]) -> (f64, f64) {
+    let (sum, squares) = (0u64, 0u64)
+    for y in b.y..b.y + b.h {
+        for x in b.x..b.x + b.w {
+            let p = (y * width + x) * 4
+            // Scale by 5000 so even 8388608 white pixels fit in the sum of squares.
+            let luma = 1063 * pixels[p].to_u64() + 3576 * pixels[p + 1].to_u64() + 361 * pixels[p + 2].to_u64()
+            sum += luma
+            squares += luma * luma
+        }
+    }
+    let n = (b.w * b.h).to_f64()
+    let mean = sum.to_f64() / n
+    (mean / 5000.0, (squares.to_f64() / n - mean * mean).max(0.0).sqrt() / 5000.0)
+}
+
+priv struct Reading {
+    value: f64 = -1.0, i: u64 = 0, box: PixelBox = PixelBox {}
+    before: f64 = 0.0, after: f64 = 0.0, across: f64 = 0.0
+}
+@derive(Copy)
+priv struct Tile { box: PixelBox, first: u64 = 0, previous: u64 = 0 }
+priv struct Measurements {
+    pop: Reading = Reading {}, freeze: Reading = Reading {}, join: Reading = Reading {}, phase: Reading = Reading {}
+    dark: Reading = Reading {}, bright: Reading = Reading {}, contrast: Reading = Reading {}
+    pairs: u64 = 0, triplets: u64 = 0
+}
+
+priv fn measure(c: Capture, dir: str, box: PixelBox, side: u64, cut: [bool]) -> Measurements needs { std.sys.Fs } fails { Fault } {
+    let tiles: Vec<Tile> = []
+    for row in 0..(box.h + side - 1) / side {
+        for col in 0..(box.w + side - 1) / side {
+            let (x, y) = (col * side, row * side)
+            tiles.push(Tile { box: PixelBox { x: box.x + x, y: box.y + y, w: std.num.min(side, box.w - x), h: std.num.min(side, box.h - y) } })
+        }
+    }
+    let (last, width) = (c.ticks.len() - 1, c.clip.w)
+    let join = last >= 2 && !cut[1] && !cut[last] && c.ticks[1] - c.ticks[0] == c.ticks[last] - c.ticks[last - 1]
+    let m = Measurements {}
+    // Rolling triplet plus the first frame for the two endpoint comparisons.
+    let first: Vec<u8> = []
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    let repeated: u64 = 0
+    for i in 0..=last {
+        let now = c.pixels(dir, i)?
+        let (mean, contrast) = box.levels(width, now)
+        if i == 0 || mean < m.dark.value { m.dark = Reading { i, box, value: mean } }
+        if mean > m.bright.value { m.bright = Reading { i, box, value: mean } }
+        if i == 0 || contrast < m.contrast.value { m.contrast = Reading { i, box, value: contrast } }
+        if i == 0 { first = now.clone(); b = now; continue }
+        let triple = i >= 2 && !cut[i] && !cut[i - 1]
+        if triple { m.triplets += 1 }
+        let still = true
+        for j in 0..tiles.len() {
+            let t = tiles[j]
+            let n = (t.box.w * t.box.h * 3).to_f64()
+            let step = t.box.distance(width, b, now)
+            if step != 0 { still = false }
+            if triple {
+                let drift = t.box.distance(width, a, now)
+                let pop = (t.previous + step - drift).to_f64() / (2.0 * n)
+                if pop > m.pop.value {
+                    m.pop = Reading { i: i - 1, box: t.box, value: pop, before: t.previous.to_f64() / n, after: step.to_f64() / n, across: drift.to_f64() / n }
+                }
+            }
+            if i == last {
+                let gap = t.box.distance(width, now, first)
+                let phase = gap.to_f64() / n
+                if phase > m.phase.value { m.phase = Reading { i, box: t.box, value: phase } }
+                let excess = (gap.to_f64() - (step + t.first).to_f64() * 0.5).max(0.0) / n
+                if join && (excess > m.join.value || excess == m.join.value && phase > m.join.across) {
+                    m.join = Reading { i: 0, box: t.box, value: excess, before: step.to_f64() / n, after: t.first.to_f64() / n, across: phase }
+                }
+            }
+            if i == 1 { tiles[j].first = step }
+            tiles[j].previous = step
+        }
+        repeated = if still && !cut[i] { repeated + 1 } else { 0 }
+        if !cut[i] {
+            m.pairs += 1
+            if repeated.to_f64() > m.freeze.value { m.freeze = Reading { i, box, value: repeated.to_f64() } }
+        }
+        a = b
+        b = now
+    }
+    m
+}
+
+const SEQUENCE_LIMITS: [str; 7] = ["max_pop", "max_freeze", "min_luma", "max_luma", "min_contrast", "max_join", "max_phase"]
+priv fn limits(args: std.json.Value) -> std.json.Value fails { Fault } {
+    let expect = at(args, "expect")
+    if expect is .Object { keys, values } {
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            let key = keys.get(i)
+            let known = for name in SEQUENCE_LIMITS { if key == name { break true } } else { false }
+            if !known || !seen.insert(key.clone()) { fail bad("sequence: unknown or repeated limit \"$key\"") }
+            let v = values.get(i)
+            if key == "max_freeze" {
+                if (v.as_u64() ?? 4096) > 4095 { fail bad("max_freeze must be a whole number from 0 to 4095") }
+            } else {
+                let high = if key == "min_contrast" { 127.5f64 } else { 255.0 }
+                let x = v.as_f64() ?? -1.0
+                if !(x >= 0.0 && x <= high) { fail bad("$key must be a number from 0 to $high") }
+            }
+        }
+        if (at(expect, "min_luma").as_f64() ?? 0.0) > (at(expect, "max_luma").as_f64() ?? 255.0) { fail bad("min_luma exceeds max_luma") }
+    }
+    expect
+}
+
+priv fn Measurements.report(move m: Measurements, ticks: [u64], expect: std.json.Value, move out: Obj) -> std.json.Value fails { Fault } {
+    let metrics = obj()
+    let errors: u64 = 0
+    let last = ticks.len() - 1
+    let readings = [m.pop, m.freeze, m.dark, m.bright, m.contrast, m.join, m.phase]
+    for k in 0..SEQUENCE_LIMITS.len() {
+        let key = SEQUENCE_LIMITS[k]
+        let r = readings[k]
+        let limit = at(expect, key)
+        if r.value < 0.0 {
+            if !limit.is_null() { fail bad("sequence: no eligible samples for $key; check cuts, frame count and tick spacing") }
+            continue
+        }
+        let severity = "info"
+        if limit.as_f64() is .Some(x) {
+            let failed = if key.starts_with("min_") { r.value < x } else { r.value > x }
+            if failed { errors += 1 }
+            severity = if failed { "error" } else { "ok" }
+        }
+        let indexes: Vec<u64> = match key {
+            s if s == "max_pop" => [r.i - 1, r.i, r.i + 1]
+            s if s == "max_freeze" => [r.i - std.num.max(r.value.to_u64(), 1), r.i]
+            s if s == "max_join" => [last - 1, last, 0, 1]
+            s if s == "max_phase" => [0, last]
+            _ => [r.i]
+        }
+        let row = obj().put("value", std.json.Value.from_f64(r.value)).put("limit", limit).put("severity", text(severity))
+            .put("tick", count(ticks[r.i])).put("box", r.box.json())
+            .put("ticks", list([count(ticks[i]) for i in indexes])).put("files", list([text(lit_png(i)) for i in indexes]))
+        if key == "max_pop" || key == "max_join" {
+            row = (move row).put("before", std.json.Value.from_f64(r.before)).put("after", std.json.Value.from_f64(r.after))
+                .put(if key == "max_pop" { "drift" } else { "distance" }, std.json.Value.from_f64(r.across))
+        }
+        metrics = (move metrics).put(key, (move row).done())
+    }
+    (move out).put("pairs", count(m.pairs)).put("triplets", count(m.triplets)).put("errors", count(errors)).put("metrics", (move metrics).done()).done()
+}
+
+fn sequence(args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    if args is .Object { keys, values } {
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("sequence: null or repeated argument \"${keys.get(i)}\"") }
+        }
+    }
+    let path = word(args, "report")
+    let stamp = stamp_of(path)
+    let c = capture(path)?
+    let expect = limits(args)?
+    let html_pinned = args.get_view("html_sha256").is_some()
+    if html_pinned && word(args, "html_sha256") != c.html { fail capture_error("htmlSha256 differs from the expected build") }
+    let ticks_pinned = args.get_view("ticks").is_some()
+    if ticks_pinned {
+        let wanted = at(args, "ticks")
+        if wanted.len() != c.ticks.len() { fail capture_error("expected ${wanted.len()} ticks, got ${c.ticks.len()}") }
+        for i in 0..c.ticks.len() {
+            if (wanted.at(i) ?? .Null).as_u64() != .Some(c.ticks[i]) { fail capture_error("unexpected tick ${c.ticks[i]} at frame $i") }
+        }
+    }
+    let name = if args.get_view("region").is_some() { word(args, "region") } else { "frame" }
+    if name.trim().len() == 0 { fail bad("sequence: region must have a name") }
+    let box = PixelBox { w: c.clip.w, h: c.clip.h }
+    if args.get_view("box").is_some() {
+        let b = [v.as_u64() ?? std.u64.MAX for v in items(at(args, "box"))]
+        if b.len() != 4 { fail bad("sequence: box must be [x,y,width,height]") }
+        box = PixelBox { x: b[0], y: b[1], w: b[2], h: b[3] }
+        if !box.inside(c.clip.w, c.clip.h) { fail bad("sequence: box must be in whole pixels inside the ${c.clip.w}x${c.clip.h} picture") }
+    }
+    let side = sized(args, "tile", 32, 4, 8192)?.to_u64()
+    let cuts = items(at(args, "cuts"))
+    let start = Set.new<u64>()
+    for v in cuts {
+        let tick = v.as_u64() ?? std.u64.MAX
+        if tick == c.ticks[0] || !c.ticks.contains(tick) || !start.insert(tick) { fail bad("sequence: each cut must be a distinct captured tick after the first") }
+    }
+    let cut = [start.contains(t) for t in c.ticks]
+    let m = measure(c, folder(path), box, side, cut)?
+    if stamp_of(path) != stamp { fail capture_error("report changed during review") }
+    let out = obj().put("report", text(path)).put("images_checked", flag(true)).put("htmlSha256", text(c.html))
+        .put("html_pinned", flag(html_pinned)).put("ticks_pinned", flag(ticks_pinned)).put("ticks", list([count(t) for t in c.ticks]))
+        .put("clip", c.clip.json()).put("region", text(name)).put("box", box.json()).put("tile", count(side)).put("cuts", list(cuts))
+    (move m).report(c.ticks, expect, move out)?
+}

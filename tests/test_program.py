@@ -5,6 +5,7 @@
 B3D names another binary. Tests that need a graphics card, Xvfb or Blender say so when they skip.
 """
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -1008,13 +1009,150 @@ class Doors(Program):
         listed = json.loads(subprocess.run([PROGRAM, "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True).stdout)["result"]["tools"]
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
-        self.assertEqual(len(listed), 21)
+        self.assertEqual(len(listed), 22)
+        sequence = next(t for t in listed if t["name"] == "sequence")["inputSchema"]
+        self.assertEqual(sequence["required"], ["report"])
+        self.assertEqual(sequence["properties"]["expect"]["type"], "object")
+        self.assertEqual(sequence["properties"]["box"]["type"], "array")
+        usage = subprocess.check_output([PROGRAM, "sequence", "--help"], text=True)
+        self.assertTrue(usage.startswith("blood-3d sequence REPORT"))
+        for key in sequence["properties"]:
+            self.assertIn(f"\n  {key} ", usage)
         for name, words in (("watch", ["times number", "passes number"]), ("view", ["frames number", "Drag to turn"]), ("pace", ["frames number", "rays flag"])):
             for flag in ("--help", "-h"):
                 r = subprocess.run([PROGRAM, name, flag], capture_output=True, text=True, timeout=10)
                 self.assertEqual((r.returncode, r.stdout.startswith(f"blood-3d {name} SCENE")), (0, True), r.stdout)
                 for w in words:
                     self.assertIn(w, r.stdout)
+
+
+class Sequence(Program):
+    def capture(self, ticks, pixel, size=(12, 8), **extra):
+        self.report = self.dir / "report.json"
+        report = dict(viewport=size, htmlSha256="a" * 64, frames=[], imageSha256={}) | extra
+        for i, tick in enumerate(ticks):
+            picture = self.dir / f"lit-{i:04}.png"
+            data = png(*size, lambda x, y: pixel(i, x, y))
+            picture.write_bytes(data)
+            report["imageSha256"][picture.name] = hashlib.sha256(data).hexdigest()
+            # A pose hash cannot reveal a pixel glitch.
+            report["frames"].append(dict(tick=tick, hash="same", game={}))
+        self.report.write_text(json.dumps(report))
+        return report
+
+    def both(self, ok=True, **args):
+        words = [w for k, v in args.items() for w in (f"--{k}", v if isinstance(v, str) else json.dumps(v))]
+        got = cli("sequence", self.report, *words, ok=ok)
+        answer, = mcp([("sequence", dict(report=str(self.report), **args))])
+        self.assertEqual(answer.get("isError", False), not ok)
+        self.assertEqual(json.loads(answer["content"][0]["text"]), got)
+        return got
+
+    def test_local_flash_over_a_fade_and_a_cut(self):
+        ticks = [53, 55, 58, 63, 65]
+        area = dict(region="panel", box=[2, 1, 17, 12], tile=4, ticks=ticks, html_sha256="a" * 64)
+        for flash in (False, True):
+            def pixel(i, x, y):
+                if x < 2:
+                    return (255 if i == 1 else 0,) * 3
+                if flash and i == 2 and x == 18 and 9 <= y < 13:
+                    return (150,) * 3
+                return ([30, 36, 45, 60, 66][i],) * 3
+
+            self.capture(ticks, pixel, size=(23, 15), viewport=[40, 24], clip=dict(x=8, y=3, width=23, height=15), width=4, height=4)
+            result = self.both(**area, expect=dict(max_pop=0, max_freeze=0))
+            self.assertEqual((result["region"], result["clip"], result["ticks"]), ("panel", [8, 3, 23, 15], ticks))
+            self.assertTrue(result["images_checked"] and result["html_pinned"] and result["ticks_pinned"])
+            self.assertEqual((result["pairs"], result["triplets"], result["errors"]), (4, 3, int(flash)))
+            pop = result["metrics"]["max_pop"]
+            self.assertEqual(pop["value"], 90 if flash else 0)
+        self.assertEqual((pop["severity"], pop["tick"], pop["box"]), ("error", 58, [18, 9, 1, 4]))
+        self.assertEqual((pop["before"], pop["after"], pop["drift"]), (114, 90, 24))
+        self.assertEqual(pop["ticks"], [55, 58, 63])
+        self.assertEqual(pop["files"], ["lit-0001.png", "lit-0002.png", "lit-0003.png"])
+        # Starting a new shot on the high sample still leaves 150 -> 60 -> 66.
+        rebound = self.both(**area, cuts=[58], expect=dict(max_pop=0))
+        self.assertEqual((rebound["errors"], rebound["metrics"]["max_pop"]["value"]), (1, 6))
+        self.assertEqual(rebound["metrics"]["max_pop"]["tick"], 63)
+        cut = self.both(**area, cuts=[63], expect=dict(max_pop=0))
+        self.assertEqual((cut["pairs"], cut["triplets"], cut["errors"]), (3, 1, 0))
+        self.assertEqual(cut["metrics"]["max_pop"]["tick"], 55)
+
+    def test_repeated_samples_and_blank_exposures_are_opt_in(self):
+        self.capture([0, 1, 7, 9, 14, 15], lambda i, x, y: ([0, 90, 90, 90, 255, 127][i] if x else 8 * i,) * 3)
+        info = self.both()
+        self.assertFalse(info["ticks_pinned"] or info["html_pinned"])
+        self.assertEqual(info["errors"], 0)
+        self.assertTrue(all(r["severity"] == "info" for r in info["metrics"].values()))
+        self.assertEqual(info["metrics"]["max_freeze"]["value"], 0)
+        area = dict(box=[1, 0, 11, 8])
+        result = self.both(**area, expect=dict(max_freeze=1, min_luma=1, max_luma=254, min_contrast=1))
+        self.assertEqual(result["errors"], 4)
+        rows = result["metrics"]
+        self.assertEqual((rows["max_freeze"]["value"], rows["max_freeze"]["ticks"]), (2, [1, 9]))
+        self.assertEqual((rows["min_luma"]["value"], rows["max_luma"]["value"], rows["max_luma"]["tick"]), (0, 255, 14))
+        self.assertEqual(rows["min_contrast"]["value"], 0)
+        self.assertEqual(self.both(**area, expect=dict(max_freeze=2))["errors"], 0)
+        self.assertEqual(self.both(**area, cuts=[7], expect=dict(max_freeze=1))["errors"], 0)
+        self.capture([3, 4], lambda i, x, y: ((50 if x < 6 else 150) if not i else 100,) * 3)
+        flat = self.both(expect=dict(min_contrast=50, min_luma=100, max_luma=100))
+        self.assertEqual((flat["errors"], flat["metrics"]["min_contrast"]["tick"]), (1, 4))
+
+    def test_join_and_repeated_phase_have_independent_limits_and_tiles(self):
+        for end in (40, 50, 90):
+            self.capture([100, 102, 104, 106], lambda i, x, y: ([40, 50, 60, end][i],) * 3)
+            rows = self.both(expect=dict(max_join=0, max_phase=0))["metrics"]
+            self.assertEqual(rows["max_phase"]["severity"], "ok" if end == 40 else "error")
+            self.assertEqual(rows["max_join"]["severity"], "error" if end == 90 else "ok")
+        # The left tile has a larger gap but moves just as fast on either side.
+        self.capture([20, 21, 22, 23], lambda i, x, y: (([10, 110, 10, 110] if x < 8 else [40, 50, 60, 90])[i],) * 3)
+        rows = self.both(tile=8, expect=dict(max_join=29, max_phase=100))["metrics"]
+        seam = rows["max_join"]
+        self.assertEqual((seam["value"], seam["distance"], seam["before"], seam["after"]), (30, 50, 30, 10))
+        self.assertEqual((seam["box"], seam["ticks"]), ([8, 0, 4, 8], [22, 23, 20, 21]))
+        self.assertEqual(rows["max_phase"]["box"], [0, 0, 8, 8])
+        self.capture([0, 15], lambda i, x, y: (i if x == y == 0 else 0, 0, 0), size=(64, 64))
+        exact = self.both(tile=64, expect=dict(max_phase=0))
+        self.assertEqual(exact["errors"], 1)
+        self.assertAlmostEqual(exact["metrics"]["max_phase"]["value"], 1 / (3 * 4096))
+
+    def test_unusable_reports_and_leftover_images(self):
+        report = self.capture([2, 4, 6], lambda i, x, y: (i, i, i))
+        for text in ('{"incomplete":true}', '{"frames":', json.dumps(report).replace('"tick": 2', '"tick": 1, "tick": 2'),
+                     json.dumps(report).replace('"imageSha256":', '"imageSha256": {}, "imageSha256":')):
+            self.report.write_text(text)
+            self.assertEqual(self.both(ok=False)["error"]["code"], "bad_capture")
+        for patch in [dict(incomplete=True), dict(frames=[]), dict(frames=[{}, {}]), dict(imageSha256={}),
+                      dict(frames=[dict(tick=1), dict(tick=1), dict(tick=2)]), dict(frames=report["frames"][:2]),
+                      dict(viewport=[4096, 4096]), dict(viewport=[12, 0]), dict(imageSha256={"lit-0000.png": "0" * 64}),
+                      dict(clip=dict(x=1, y=0, width=12, height=8))]:
+            with self.subTest(patch=patch):
+                self.report.write_text(json.dumps(report | patch))
+                self.assertEqual(self.both(ok=False)["error"]["code"], "bad_capture")
+        self.report.write_text(json.dumps(report))
+        frame = self.dir / "lit-0001.png"
+        for data, reason in [(png(12, 8, lambda x, y: (2, 3, 4)), "SHA-256"), (b"broken", "decode"),
+                             (png(11, 8, lambda x, y: (0, 0, 0)), "12x8")]:
+            frame.write_bytes(data)
+            if reason != "SHA-256":
+                report["imageSha256"][frame.name] = hashlib.sha256(data).hexdigest()
+                self.report.write_text(json.dumps(report))
+            error = self.both(ok=False)["error"]["says"]
+            self.assertIn(reason, error)
+            self.assertIn("lit-0001.png at tick 4", error)
+        frame.unlink()
+        self.assertIn("lit-0001.png at tick 4", self.both(ok=False)["error"]["says"])
+
+    def test_refuse_mismatched_pins_and_empty_checks(self):
+        self.capture([8, 10, 11], lambda i, x, y: (i, i, i))
+        for args in [dict(html_sha256="b" * 64), dict(ticks=[8, 9, 11]), dict(ticks=[8, 10])]:
+            self.assertEqual(self.both(ok=False, **args)["error"]["code"], "bad_capture")
+        for args in [dict(expect=dict(max_join=1)), dict(cuts=[10], expect=dict(max_pop=1)),
+                     dict(cuts=[10, 11], expect=dict(max_freeze=1)), dict(cuts=[10, 10]), dict(cuts=[9]),
+                     dict(expect=None), dict(expect=dict(max_popup=1)), dict(expect=dict(max_freeze=1.2)), dict(expect=dict(max_phase=-1)),
+                     dict(box=[0, 0, 13, 8]), dict(box=[0, 1, 0, 1]), dict(box=[1.5, 0, 1, 1]), dict(tile=0)]:
+            with self.subTest(args=args):
+                self.assertEqual(self.both(ok=False, **args)["error"]["code"], "bad_argument")
 
 
 class Usage(Program):
