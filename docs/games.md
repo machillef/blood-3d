@@ -144,6 +144,9 @@ Run one web build at a time per workspace. All games share `build/b3d-pack`.
 Read the JSON on stdout and check the exit status. Success reports
 `mode` (`build` or `repack`), `directory`, `html` and `htmlSha256`.
 With `B3D_DIR_ONLY=1` the last two are `null` and any old HTML is untouched.
+If a rename fails or the script catches `HUP`, `INT` or `TERM` during
+publication, it restores the previous outputs. An interrupted first
+publication leaves neither a directory nor an offline page.
 On failure, `error.code` describes the problem. Fix a missing asset and
 retry. For `stale_build`, run the normal web build. It always compiles
 and records the package, workspace sources (including new files), lock,
