@@ -1,0 +1,280 @@
+/// Pure synthetic unit tests for `core/src/retarget.blood`.
+namespace b3d
+
+priv fn rt_near(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+priv fn rt_quat_diff_angle(a: math.Quat, b: math.Quat) -> f32 {
+    let q = a.normalize_or_identity().mul(b.normalize_or_identity().inverse()).normalize_or_identity()
+    let sin_half = math.Vec3.new(q.x, q.y, q.z).length()
+    2.0 * std.f32.atan2(sin_half, q.w.abs())
+}
+
+/// Builds a synthetic UE5 Manny / Tripo v3.5 style rig facing `+X` with an `Armature` parent,
+/// rotated `root` (`+90°` Y), 5 spine bones, twist children, and arbitrary local bone rolls.
+priv fn rt_make_ue5_x_rig(height_scale: f32) -> Model {
+    let s = height_scale
+    let r_y90 = math.Quat.from_rotation_y(PI * 0.5)
+    let roll_pel = math.Quat.from_euler(.Yxz, 0.35, -0.22, 1.57)
+    let roll_th_l = math.Quat.from_euler(.Yxz, -0.45, 0.18, 0.31)
+    let roll_th_r = math.Quat.from_euler(.Yxz, 0.62, -0.27, -0.41)
+    let roll_ca = math.Quat.from_euler(.Yxz, 0.15, 0.40, -0.12)
+    let roll_ft = math.Quat.from_euler(.Yxz, -0.25, 0.10, 0.55)
+    let roll_ua = math.Quat.from_euler(.Yxz, 0.5, -0.3, -0.65)
+    let roll_fa = math.Quat.from_euler(.Yxz, -0.4, 0.2, 0.15)
+    let bones: Vec<Bone> = [
+        Bone { name: "Armature", parent: .None, move_by: math.Vec3.ZERO },
+        Bone { name: "root", parent: .Some(0), move_by: math.Vec3.new(0.02, 0.0, -0.01), turn: r_y90 },
+        Bone { name: "pelvis", parent: .Some(1), move_by: math.Vec3.new(0.0, 0.50 * s, 0.0), turn: roll_pel },
+        Bone { name: "spine_01", parent: .Some(2), move_by: math.Vec3.new(0.0, 0.08 * s, 0.0), turn: math.Quat.from_rotation_y(0.1) },
+        Bone { name: "spine_02", parent: .Some(3), move_by: math.Vec3.new(0.0, 0.07 * s, 0.0), turn: math.Quat.from_rotation_x(0.05) },
+        Bone { name: "spine_03", parent: .Some(4), move_by: math.Vec3.new(0.0, 0.08 * s, 0.0), turn: math.Quat.from_rotation_z(-0.08) },
+        Bone { name: "neck_01", parent: .Some(5), move_by: math.Vec3.new(0.0, 0.10 * s, 0.0) },
+        Bone { name: "head", parent: .Some(6), move_by: math.Vec3.new(0.0, 0.08 * s, 0.0) },
+        // In root's rotated frame (+90° Y), local +X is world -Z (anatomical left for +X facing) and local -X is world +Z (right).
+        Bone { name: "thigh_l", parent: .Some(2), move_by: roll_pel.inverse().mul_vec3(math.Vec3.new(0.10 * s, -0.02 * s, 0.0)), turn: roll_th_l },
+        Bone { name: "calf_l", parent: .Some(8), move_by: r_y90.mul(roll_pel).mul(roll_th_l).inverse().mul_vec3(math.Vec3.new(0.0, -0.22 * s, 0.0)), turn: roll_ca },
+        Bone { name: "foot_l", parent: .Some(9), move_by: r_y90.mul(roll_pel).mul(roll_th_l).mul(roll_ca).inverse().mul_vec3(math.Vec3.new(0.0, -0.20 * s, 0.0)), turn: roll_ft },
+        Bone { name: "ball_l", parent: .Some(10), move_by: r_y90.mul(roll_pel).mul(roll_th_l).mul(roll_ca).mul(roll_ft).inverse().mul_vec3(math.Vec3.new(0.08 * s, -0.06 * s, 0.0)) },
+        Bone { name: "thigh_r", parent: .Some(2), move_by: roll_pel.inverse().mul_vec3(math.Vec3.new(-0.10 * s, -0.02 * s, 0.0)), turn: roll_th_r },
+        Bone { name: "calf_r", parent: .Some(12), move_by: r_y90.mul(roll_pel).mul(roll_th_r).inverse().mul_vec3(math.Vec3.new(0.0, -0.22 * s, 0.0)), turn: roll_ca },
+        Bone { name: "foot_r", parent: .Some(13), move_by: r_y90.mul(roll_pel).mul(roll_th_r).mul(roll_ca).inverse().mul_vec3(math.Vec3.new(0.0, -0.20 * s, 0.0)), turn: roll_ft },
+        Bone { name: "ball_r", parent: .Some(14), move_by: r_y90.mul(roll_pel).mul(roll_th_r).mul(roll_ca).mul(roll_ft).inverse().mul_vec3(math.Vec3.new(0.08 * s, -0.06 * s, 0.0)) },
+        Bone { name: "upperarm_l", parent: .Some(5), move_by: math.Vec3.new(0.14 * s, 0.05 * s, 0.0), turn: roll_ua },
+        Bone { name: "lowerarm_l", parent: .Some(16), move_by: math.Vec3.new(0.0, -0.16 * s, 0.0), turn: roll_fa },
+        Bone { name: "upperarm_r", parent: .Some(5), move_by: math.Vec3.new(-0.14 * s, 0.05 * s, 0.0), turn: roll_ua },
+        Bone { name: "lowerarm_r", parent: .Some(18), move_by: math.Vec3.new(0.0, -0.16 * s, 0.0), turn: roll_fa },
+        Bone { name: "ik_foot_l", parent: .Some(1), move_by: math.Vec3.new(0.10 * s, 0.06 * s, 0.0) },
+        Bone { name: "thigh_twist_01_l", parent: .Some(8), move_by: math.Vec3.new(0.0, -0.10 * s, 0.0) },
+    ]
+    Model { bones }
+}
+
+/// Builds a synthetic Tripo v3.1 / Character Creator rig (`BoneRoot -> Hip -> {Pelvis, Waist}`) facing `+X`.
+priv fn rt_make_tripo_v31_rig() -> Model {
+    let r_br = math.Quat.from_euler(.Yxz, 1.2, -0.8, 0.9)
+    let r_hip = math.Quat.from_euler(.Yxz, -0.5, 0.4, -0.3)
+    let w_hip = r_br.mul(r_hip).normalize_or_identity()
+    let r_pel = math.Quat.from_euler(.Yxz, 0.3, 0.7, -0.5)
+    let w_pel = w_hip.mul(r_pel).normalize_or_identity()
+    let bones: Vec<Bone> = [
+        Bone { name: "Armature", parent: .None },
+        Bone { name: "BoneRoot", parent: .Some(0), move_by: math.Vec3.new(0.0, 0.30, 0.0), turn: r_br },
+        Bone { name: "Hip", parent: .Some(1), move_by: math.Vec3.new(0.0, 0.01, 0.0), turn: r_hip },
+        Bone { name: "Pelvis", parent: .Some(2), move_by: math.Vec3.new(0.0, 0.02, 0.0), turn: r_pel },
+        // For +X facing, anatomical left is -Z, right is +Z.
+        Bone { name: "L_Thigh", parent: .Some(3), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.05, -0.10)) },
+        Bone { name: "L_Calf", parent: .Some(4), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.12, 0.0)) },
+        Bone { name: "L_Foot", parent: .Some(5), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.10, 0.0)) },
+        Bone { name: "L_ToeBase", parent: .Some(6), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.07, -0.04, 0.0)) },
+        Bone { name: "R_Thigh", parent: .Some(3), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.05, 0.10)) },
+        Bone { name: "R_Calf", parent: .Some(8), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.12, 0.0)) },
+        Bone { name: "R_Foot", parent: .Some(9), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.10, 0.0)) },
+        Bone { name: "R_ToeBase", parent: .Some(10), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.07, -0.04, 0.0)) },
+        Bone { name: "Waist", parent: .Some(2), move_by: w_hip.inverse().mul_vec3(math.Vec3.new(0.0, 0.06, 0.0)) },
+        Bone { name: "Spine01", parent: .Some(12), move_by: w_hip.inverse().mul_vec3(math.Vec3.new(0.0, 0.08, 0.0)) },
+        Bone { name: "Spine02", parent: .Some(13), move_by: w_hip.inverse().mul_vec3(math.Vec3.new(0.0, 0.09, 0.0)) },
+        Bone { name: "NeckTwist01", parent: .Some(14), move_by: w_hip.inverse().mul_vec3(math.Vec3.new(0.0, 0.08, 0.0)) },
+        Bone { name: "Head", parent: .Some(15), move_by: w_hip.inverse().mul_vec3(math.Vec3.new(0.0, 0.07, 0.0)) },
+        Bone { name: "L_Upperarm", parent: .Some(14), move_by: w_hip.inverse().mul_vec3(math.Vec3.new(0.0, 0.04, -0.15)) },
+        Bone { name: "L_Forearm", parent: .Some(17), move_by: w_hip.inverse().mul_vec3(math.Vec3.new(0.0, -0.16, 0.0)) },
+        Bone { name: "R_Upperarm", parent: .Some(14), move_by: w_hip.inverse().mul_vec3(math.Vec3.new(0.0, 0.04, 0.15)) },
+        Bone { name: "R_Forearm", parent: .Some(19), move_by: w_hip.inverse().mul_vec3(math.Vec3.new(0.0, -0.16, 0.0)) },
+    ]
+    Model { bones }
+}
+
+/// Builds a synthetic Mixamo rig (`mixamorig:` prefix) facing `-Z`.
+priv fn rt_make_mixamo_negz_rig() -> Model {
+    let bones: Vec<Bone> = [
+        Bone { name: "mixamorig:Hips", parent: .None, move_by: math.Vec3.new(0.0, 0.95, 0.0) },
+        Bone { name: "mixamorig:Spine", parent: .Some(0), move_by: math.Vec3.new(0.0, 0.12, 0.0) },
+        Bone { name: "mixamorig:Spine1", parent: .Some(1), move_by: math.Vec3.new(0.0, 0.12, 0.0) },
+        Bone { name: "mixamorig:Spine2", parent: .Some(2), move_by: math.Vec3.new(0.0, 0.14, 0.0) },
+        Bone { name: "mixamorig:Neck", parent: .Some(3), move_by: math.Vec3.new(0.0, 0.15, 0.0) },
+        Bone { name: "mixamorig:Head", parent: .Some(4), move_by: math.Vec3.new(0.0, 0.10, 0.0) },
+        // Facing -Z: anatomical left is -X, anatomical right is +X.
+        Bone { name: "mixamorig:LeftUpLeg", parent: .Some(0), move_by: math.Vec3.new(-0.10, -0.04, 0.0) },
+        Bone { name: "mixamorig:LeftLeg", parent: .Some(6), move_by: math.Vec3.new(0.0, -0.42, 0.0) },
+        Bone { name: "mixamorig:LeftFoot", parent: .Some(7), move_by: math.Vec3.new(0.0, -0.41, 0.0) },
+        Bone { name: "mixamorig:LeftToeBase", parent: .Some(8), move_by: math.Vec3.new(0.0, -0.08, -0.14) },
+        Bone { name: "mixamorig:RightUpLeg", parent: .Some(0), move_by: math.Vec3.new(0.10, -0.04, 0.0) },
+        Bone { name: "mixamorig:RightLeg", parent: .Some(10), move_by: math.Vec3.new(0.0, -0.42, 0.0) },
+        Bone { name: "mixamorig:RightFoot", parent: .Some(11), move_by: math.Vec3.new(0.0, -0.41, 0.0) },
+        Bone { name: "mixamorig:RightToeBase", parent: .Some(12), move_by: math.Vec3.new(0.0, -0.08, -0.14) },
+        Bone { name: "mixamorig:LeftArm", parent: .Some(3), move_by: math.Vec3.new(-0.20, 0.10, 0.0) },
+        Bone { name: "mixamorig:LeftForeArm", parent: .Some(14), move_by: math.Vec3.new(0.0, -0.26, 0.0) },
+        Bone { name: "mixamorig:RightArm", parent: .Some(3), move_by: math.Vec3.new(0.20, 0.10, 0.0) },
+        Bone { name: "mixamorig:RightForeArm", parent: .Some(16), move_by: math.Vec3.new(0.0, -0.26, 0.0) },
+    ]
+    Model { bones }
+}
+
+test "detect_humanoid_map supports biped, UE5 Manny, Tripo v3.1, and Mixamo conventions" {
+    // 1. blood-3d Biped (+Z forward)
+    let bip = build_biped(BipedStyle {})
+    let .Some(bm) = detect_humanoid_map(bip) else { assert false; return }
+    assert bm.root == .Some(BP_ROOT)
+    assert bm.pelvis == BP_PELVIS
+    assert bm.spine == .Some(BP_SPINE)
+    assert bm.chest == .Some(BP_CHEST)
+    assert bm.neck == .Some(BP_NECK)
+    assert bm.head == .Some(BP_HEAD)
+    assert bm.l_thigh == BP_L_THIGH && bm.l_shin == BP_L_SHIN && bm.l_foot == BP_L_FOOT && bm.l_toe == .Some(BP_L_TOE)
+    assert bm.r_thigh == BP_R_THIGH && bm.r_shin == BP_R_SHIN && bm.r_foot == BP_R_FOOT && bm.r_toe == .Some(BP_R_TOE)
+    assert bm.l_upperarm == .Some(BP_L_UPPER) && bm.l_forearm == .Some(BP_L_FORE)
+    assert bm.r_upperarm == .Some(BP_R_UPPER) && bm.r_forearm == .Some(BP_R_FORE)
+    assert rt_near(bm.forward.x, 0.0, 1.0e-3) && rt_near(bm.forward.z, 1.0, 1.0e-3)
+    assert rt_near(humanoid_yaw_offset_rad(bm), 0.0, 1.0e-3)
+    assert rt_near(bm.sole_y, 0.0, 0.01)
+    assert bm.hip_height > 0.85 && bm.hip_height < 1.0
+
+    // 2. UE5 Manny / Tripo v3.5 (+X forward, rotated root, Armature parent, IK/twist siblings ignored)
+    let ue = rt_make_ue5_x_rig(1.0)
+    let .Some(um) = detect_humanoid_map(ue) else { assert false; return }
+    assert um.root == .Some(1)
+    assert um.pelvis == 2
+    assert um.spine == .Some(3)
+    assert um.chest == .Some(5)
+    assert um.neck == .Some(6)
+    assert um.head == .Some(7)
+    assert um.l_thigh == 8 && um.l_shin == 9 && um.l_foot == 10 && um.l_toe == .Some(11)
+    assert um.r_thigh == 12 && um.r_shin == 13 && um.r_foot == 14 && um.r_toe == .Some(15)
+    assert um.l_upperarm == .Some(16) && um.l_forearm == .Some(17)
+    assert um.r_upperarm == .Some(18) && um.r_forearm == .Some(19)
+    assert rt_near(um.forward.x, 1.0, 1.0e-3) && rt_near(um.forward.z, 0.0, 1.0e-3)
+    let turned = math.Quat.from_rotation_y(humanoid_yaw_offset_rad(um)).mul_vec3(um.forward)
+    assert rt_near(turned.x, 0.0, 1.0e-3) && rt_near(turned.z, 1.0, 1.0e-3)
+    assert rt_near(um.hip_height, 0.50, 1.0e-3)
+
+    // 3. Tripo v3.1 / Character Creator (Hip parents both Pelvis and Waist -> pelvis == Hip!)
+    let v31 = rt_make_tripo_v31_rig()
+    let .Some(vm) = detect_humanoid_map(v31) else { assert false; return }
+    assert vm.root == .Some(1)
+    assert vm.pelvis == 2 // Hip, NOT Pelvis(3)!
+    assert vm.spine == .Some(13) // Spine01
+    assert vm.chest == .Some(14) // Spine02
+    assert vm.neck == .Some(15) // NeckTwist01
+    assert vm.head == .Some(16)
+    assert vm.l_thigh == 4 && vm.r_thigh == 8
+    assert rt_near(vm.forward.x, 1.0, 1.0e-3) && rt_near(vm.forward.z, 0.0, 1.0e-3)
+
+    // 4. Mixamo with `mixamorig:` prefix facing -Z
+    let mix = rt_make_mixamo_negz_rig()
+    let .Some(mm) = detect_humanoid_map(mix) else { assert false; return }
+    assert mm.root.is_none()
+    assert mm.pelvis == 0
+    assert mm.spine == .Some(1)
+    assert mm.chest == .Some(3) // Spine2 preferred over Spine1
+    assert mm.l_thigh == 6 && mm.r_thigh == 10
+    assert rt_near(mm.forward.x, 0.0, 1.0e-3) && rt_near(mm.forward.z, -1.0, 1.0e-3)
+    let mix_turned = math.Quat.from_rotation_y(humanoid_yaw_offset_rad(mm)).mul_vec3(mm.forward)
+    assert rt_near(mix_turned.x, 0.0, 1.0e-3) && rt_near(mix_turned.z, 1.0, 1.0e-3)
+
+    // 5. Prefix `DEF-` stripping & non-humanoid rejection
+    let empty_m = Model { bones: [Bone { name: "prop", parent: .None }] }
+    assert detect_humanoid_map(empty_m).is_none()
+    let def_m = rt_make_mixamo_negz_rig()
+    def_m.bones[0].name = "DEF-pelvis"
+    def_m.bones[6].name = "def-l_thigh"
+    assert detect_humanoid_map(def_m).is_some()
+}
+
+test "retarget_pose preserves bind pose on rotated bone-roll rig within 1e-4" {
+    let src = build_biped(BipedStyle {})
+    let .Some(sm) = detect_humanoid_map(src) else { assert false; return }
+    let dst = rt_make_ue5_x_rig(1.0)
+    let .Some(dm) = detect_humanoid_map(dst) else { assert false; return }
+
+    let src_bind = bind_local_pose(src)
+    let dst_bind = bind_local_pose(dst)
+    let ret = retarget_pose(src, src_bind, sm, dst, dm)
+
+    for i in 0..dst.bones.len() {
+        assert ret.moves[i].distance(dst_bind.moves[i]) < 1.0e-4
+        assert rt_quat_diff_angle(ret.turns[i], dst_bind.turns[i]) < 1.0e-4
+        assert ret.scales[i].distance(dst_bind.scales[i]) < 1.0e-4
+    }
+}
+
+test "retarget_pose transfers forward leg swing from +Z source to +X target forward" {
+    let src = build_biped(BipedStyle {})
+    let .Some(sm) = detect_humanoid_map(src) else { assert false; return }
+    let dst = rt_make_ue5_x_rig(1.0)
+    let .Some(dm) = detect_humanoid_map(dst) else { assert false; return }
+
+    // Negative X rotation swings a downward (0, -L, 0) leg forward toward +Z on the source biped.
+    let src_pose = bind_local_pose(src)
+    let swing = math.Quat.from_rotation_x(-30.0 * PI / 180.0)
+    src_pose.turns[sm.l_thigh] = swing.mul(src_pose.turns[sm.l_thigh]).normalize_or_identity()
+    let src_bind_w = local_to_model(src, bind_local_pose(src), [])
+    let src_anim_w = local_to_model(src, src_pose, [])
+    let src_foot_delta = src_anim_w[sm.l_foot].translation.sub(src_bind_w[sm.l_foot].translation)
+    assert src_foot_delta.z > 0.25 && src_foot_delta.x.abs() < 0.02
+
+    let dst_bind_w = local_to_model(dst, bind_local_pose(dst), [])
+    let dst_pose = retarget_pose(src, src_pose, sm, dst, dm)
+    let dst_anim_w = local_to_model(dst, dst_pose, [])
+    let dst_foot_delta = dst_anim_w[dm.l_foot].translation.sub(dst_bind_w[dm.l_foot].translation)
+    // On the +X-facing target, the left foot MUST swing cleanly toward +X, NOT sideways along Z!
+    assert dst_foot_delta.x > 0.15
+    assert dst_foot_delta.z.abs() < 0.01
+    assert dst_foot_delta.y > 0.02
+
+    // Pelvis forward/vertical delta must also rotate from +Z to +X on the Tripo v3.1 Hip rig.
+    let v31 = rt_make_tripo_v31_rig()
+    let .Some(vm) = detect_humanoid_map(v31) else { assert false; return }
+    let src_pel = bind_local_pose(src)
+    src_pel.moves[sm.pelvis] = src_pel.moves[sm.pelvis].add(math.Vec3.new(0.0, -0.092, 0.184))
+    let v31_bind_w = local_to_model(v31, bind_local_pose(v31), [])
+    let v31_anim_w = local_to_model(v31, retarget_pose(src, src_pel, sm, v31, vm), [])
+    let v31_pel_delta = v31_anim_w[vm.pelvis].translation.sub(v31_bind_w[vm.pelvis].translation)
+    let ratio = vm.hip_height / sm.hip_height
+    assert rt_near(v31_pel_delta.x, 0.184 * ratio, 1.0e-3)
+    assert rt_near(v31_pel_delta.y, -0.092 * ratio, 1.0e-3)
+    assert rt_near(v31_pel_delta.z, 0.0, 1.0e-3)
+}
+
+test "retarget_biped_clips scales pelvis bounce by hip height and calibrates humanoid gait" {
+    let dst = rt_make_ue5_x_rig(1.0)
+    // Preserve an existing built-in clip on the target model.
+    dst.clips.push(Clip { name: "custom_idle", length: 0.5, tracks: [] })
+
+    let .Some(dm) = retarget_biped_clips(mut dst) else { assert false; return }
+    assert find_clip(dst, "custom_idle").is_some()
+    for name in ["walk_naive", "walk_bio", "walk_iso", "walk_iso_heavy", "walk_iso_stalk", "hit", "limp"] {
+        assert find_clip(dst, name).is_some()
+    }
+
+    let src = build_biped(BipedStyle {})
+    let .Some(sm) = detect_humanoid_map(src) else { assert false; return }
+    let .Some(src_bio) = find_clip(src, "walk_bio") else { assert false; return }
+    let .Some(dst_bio) = find_clip(dst, "walk_bio") else { assert false; return }
+
+    // Compare peak-to-trough pelvis Y bounce ratio against hip_height ratio.
+    let src_min_y: f32 = 1.0e9
+    let src_max_y: f32 = -1.0e9
+    let dst_min_y: f32 = 1.0e9
+    let dst_max_y: f32 = -1.0e9
+    let dur = src.clips[src_bio].length
+    for i in 0..41u64 {
+        let t = dur * i.to_f32() / 40.0
+        let sy = src.pose(.Some(src_bio), t)[sm.pelvis].translation.y
+        let dy = dst.pose(.Some(dst_bio), t)[dm.pelvis].translation.y
+        if sy < src_min_y { src_min_y = sy }
+        if sy > src_max_y { src_max_y = sy }
+        if dy < dst_min_y { dst_min_y = dy }
+        if dy > dst_max_y { dst_max_y = dy }
+    }
+    let src_amp = src_max_y - src_min_y
+    let dst_amp = dst_max_y - dst_min_y
+    let expected_ratio = dm.hip_height / sm.hip_height
+    assert src_amp > 0.02
+    assert rt_near(dst_amp / src_amp, expected_ratio, 0.02)
+
+    let metrics = calibrate_humanoid_gait(dst, dm, "walk_bio", 61)
+    let src_metrics = calibrate_gait(src, "walk_bio", 61)
+    assert metrics.stride_speed > 0.1
+    assert metrics.stride_speed < src_metrics.stride_speed
+    assert metrics.loop_seam_mm < 1.0
+    assert metrics.com_mid_minus_contact_mm > 0.0
+}

@@ -1,0 +1,682 @@
+/// Pure-Blood generic humanoid bone-mapper, world-space rest-delta pose/clip retargeter,
+/// and generic planted-foot gait QA calibrator.
+///
+/// Auto-detects `blood-3d` Biped, UE5 Manny / Tripo v3.5, Tripo v3.1 / Character Creator,
+/// and Mixamo humanoid rigs, detects bind-pose horizontal forward direction from hip layout,
+/// and transfers world-space rotation deltas plus hip-height-scaled pelvis translation.
+namespace b3d
+
+/// Canonical humanoid bone index map and bind-pose frame metrics for a `Model`.
+pub struct HumanoidMap {
+    pub root: Option<u64> = .None
+    pub pelvis: u64
+    pub spine: Option<u64> = .None
+    pub chest: Option<u64> = .None
+    pub neck: Option<u64> = .None
+    pub head: Option<u64> = .None
+    pub l_thigh: u64
+    pub l_shin: u64
+    pub l_foot: u64
+    pub l_toe: Option<u64> = .None
+    pub r_thigh: u64
+    pub r_shin: u64
+    pub r_foot: u64
+    pub r_toe: Option<u64> = .None
+    pub l_upperarm: Option<u64> = .None
+    pub l_forearm: Option<u64> = .None
+    pub r_upperarm: Option<u64> = .None
+    pub r_forearm: Option<u64> = .None
+    /// Unit forward direction in model space (horizontal XZ, Y=0) detected from bind pose.
+    pub forward: math.Vec3
+    /// Rotation mapping canonical +Z forward to this model's `forward` (around Y).
+    pub align_from_z: math.Quat
+    /// Pelvis bind-pose height above sole minimum Y (metres).
+    pub hip_height: f32
+    /// Lowest skinned vertex / sole Y in bind pose (metres).
+    pub sole_y: f32
+    /// Bind-pose ankle height above sole_y (metres).
+    pub ankle_height: f32
+}
+
+priv struct RtWorldState {
+    world: Vec<math.Transform>
+    rots: Vec<math.Quat>
+    pos: Vec<math.Vec3>
+    scl: Vec<math.Vec3>
+}
+
+@derive(Copy)
+priv struct RtSoleRef {
+    skin: u64
+    mesh: u64
+    part: u64
+    vert: u64
+}
+
+priv const RT_BIPED_CLIPS: [str; 7] = [
+    "walk_naive",
+    "walk_bio",
+    "walk_iso",
+    "walk_iso_heavy",
+    "walk_iso_stalk",
+    "hit",
+    "limp",
+]
+
+// ---------------------------------------------------------------------------
+// Name normalization & bone lookup helpers
+// ---------------------------------------------------------------------------
+
+priv fn rt_normalize_name(name: str) -> str {
+    let n = name.len()
+    let lower: Vec<u8> = []
+    let start: u64 = 0
+    for i in 0..n {
+        let b = name.byte(i)
+        let lb = if b >= 65 && b <= 90 { b + 32 } else { b }
+        lower.push(lb)
+        if lb == 58 { // ':'
+            start = i + 1
+        }
+    }
+    // Strip optional Rigify/Blender deformation prefix `def-` or `def_`.
+    if lower.len() - start >= 4 {
+        let c0 = lower[start]
+        let c1 = lower[start + 1]
+        let c2 = lower[start + 2]
+        let c3 = lower[start + 3]
+        if c0 == 100 && c1 == 101 && c2 == 102 && (c3 == 45 || c3 == 95) {
+            start += 4
+        }
+    }
+    let out: Vec<u8> = []
+    for i in start..lower.len() {
+        out.push(lower[i])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn rt_find_exact(names: [str], candidates: [str]) -> Option<u64> {
+    for cand in candidates {
+        for i in 0..names.len() {
+            if names[i] == cand { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn rt_is_ancestor(m: Model, anc: u64, node: u64) -> bool {
+    let cur = m.bones[node].parent
+    for _ in 0..m.bones.len() {
+        let .Some(p) = cur else { return false }
+        if p == anc { return true }
+        cur = m.bones[p].parent
+    }
+    false
+}
+
+priv fn rt_world_state(m: Model, pose: LocalPose) -> RtWorldState {
+    let n = m.bones.len()
+    let world: Vec<math.Transform> = []
+    let rots: Vec<math.Quat> = []
+    let pos: Vec<math.Vec3> = []
+    let scl: Vec<math.Vec3> = []
+    for i in 0..n {
+        let b = m.bones[i]
+        let mv = if i < pose.moves.len() { pose.moves[i] } else { b.move_by }
+        let tr = (if i < pose.turns.len() { pose.turns[i] } else { b.turn }).normalize_or_identity()
+        let sc = if i < pose.scales.len() { pose.scales[i] } else { b.scale }
+        let own = b.fixed ?? math.Transform.from_scale_rotation_translation(sc, tr, mv)
+        let w = if b.parent is .Some(p) && p < i { world[p].mul(own) } else { own }
+        let r = if b.parent is .Some(p) && p < i { rots[p].mul(tr).normalize_or_identity() } else { tr }
+        let s = if b.parent is .Some(p) && p < i { scl[p].mul(sc) } else { sc }
+        world.push(w)
+        rots.push(r)
+        pos.push(w.translation)
+        scl.push(s)
+    }
+    RtWorldState { world, rots, pos, scl }
+}
+
+priv fn rt_compute_joints_by_skin(m: Model, bones: [math.Transform]) -> Vec<Vec<math.Transform>> {
+    let out: Vec<Vec<math.Transform>> = []
+    for sk in m.skins {
+        let js: Vec<math.Transform> = []
+        for j in 0..sk.joints.len() {
+            let bi = sk.joints[j]
+            let bt = if bi < bones.len() { bones[bi] } else { math.Transform.IDENTITY }
+            js.push(bt.mul(sk.inverse[j]))
+        }
+        out.push(js)
+    }
+    out
+}
+
+priv fn rt_compute_sole_y(m: Model, bind_world: [math.Transform]) -> f32 {
+    let joints_by_skin = rt_compute_joints_by_skin(m, bind_world)
+    let min_y: f32 = 1.0e30
+    let found = false
+    for bi in 0..m.bones.len() {
+        let .Some(mi) = m.bones[bi].mesh else { continue }
+        if mi >= m.meshes.len() { continue }
+        let sk_opt = m.bones[bi].skin
+        for pi in 0..m.meshes[mi].parts.len() {
+            let p = m.meshes[mi].parts[pi]
+            if p.skinned {
+                if sk_opt is .Some(si) && si < joints_by_skin.len() {
+                    let draw = Draw { node: bi, model: 0, mesh: mi, part: pi, world: bind_world[bi], joints: .Some(0) }
+                    for v in 0..p.count() {
+                        let y = spot(draw, p, joints_by_skin[si], v).y
+                        if y < min_y { min_y = y }
+                        found = true
+                    }
+                    continue
+                }
+            }
+            for v in 0..p.count() {
+                let y = bind_world[bi].transform_point3(p.point(v)).y
+                if y < min_y { min_y = y }
+                found = true
+            }
+        }
+    }
+    if found { min_y } else { 0.0 }
+}
+
+priv fn rt_role_pairs(src: HumanoidMap, dst: HumanoidMap) -> Vec<(u64, u64)> {
+    let pairs: Vec<(u64, u64)> = [
+        (dst.pelvis, src.pelvis),
+        (dst.l_thigh, src.l_thigh),
+        (dst.l_shin, src.l_shin),
+        (dst.l_foot, src.l_foot),
+        (dst.r_thigh, src.r_thigh),
+        (dst.r_shin, src.r_shin),
+        (dst.r_foot, src.r_foot),
+    ]
+    if dst.spine is .Some(d) && src.spine is .Some(s) { pairs.push((d, s)) }
+    if dst.chest is .Some(d) && src.chest is .Some(s) { pairs.push((d, s)) }
+    if dst.neck is .Some(d) && src.neck is .Some(s) { pairs.push((d, s)) }
+    if dst.head is .Some(d) && src.head is .Some(s) { pairs.push((d, s)) }
+    if dst.l_toe is .Some(d) && src.l_toe is .Some(s) { pairs.push((d, s)) }
+    if dst.r_toe is .Some(d) && src.r_toe is .Some(s) { pairs.push((d, s)) }
+    if dst.l_upperarm is .Some(d) && src.l_upperarm is .Some(s) { pairs.push((d, s)) }
+    if dst.l_forearm is .Some(d) && src.l_forearm is .Some(s) { pairs.push((d, s)) }
+    if dst.r_upperarm is .Some(d) && src.r_upperarm is .Some(s) { pairs.push((d, s)) }
+    if dst.r_forearm is .Some(d) && src.r_forearm is .Some(s) { pairs.push((d, s)) }
+    pairs
+}
+
+priv fn rt_add_turn_track(mut tracks: Vec<Track>, bone: u64, times: [f32], quats: [math.Quat]) {
+    let vals: Vec<f32> = []
+    let prev = math.Quat.IDENTITY
+    for i in 0..quats.len() {
+        let q = quats[i].normalize_or_identity()
+        if i > 0 && prev.dot(q) < 0.0 { q = q.neg() }
+        prev = q
+        vals.push(q.x); vals.push(q.y); vals.push(q.z); vals.push(q.w)
+    }
+    tracks.push(Track { bone, channel: .Turn, blend: .Linear, times: times.to_vec(), values: vals })
+}
+
+priv fn rt_add_move_track(mut tracks: Vec<Track>, bone: u64, times: [f32], pts: [math.Vec3]) {
+    let vals: Vec<f32> = []
+    for p in pts { vals.push(p.x); vals.push(p.y); vals.push(p.z) }
+    tracks.push(Track { bone, channel: .Move, blend: .Linear, times: times.to_vec(), values: vals })
+}
+
+priv fn rt_sole_refs(m: Model, bind_world: [math.Transform], foot_b: u64, toe_b: Option<u64>, sole_y: f32, ankle_h: f32) -> Vec<RtSoleRef> {
+    let refs: Vec<RtSoleRef> = []
+    let joints_by_skin = rt_compute_joints_by_skin(m, bind_world)
+    let band = (ankle_h * 0.45).max(0.025).min(0.055)
+    let y_cap = sole_y + band
+    for bi in 0..m.bones.len() {
+        let .Some(mi) = m.bones[bi].mesh else { continue }
+        let .Some(si) = m.bones[bi].skin else { continue }
+        if mi >= m.meshes.len() || si >= m.skins.len() { continue }
+        let sk = m.skins[si]
+        let is_foot_joint: Vec<bool> = Vec.filled(sk.joints.len(), false)
+        for j in 0..sk.joints.len() {
+            let jb = sk.joints[j]
+            if jb == foot_b {
+                is_foot_joint[j] = true
+            } else if toe_b is .Some(tb) && jb == tb {
+                is_foot_joint[j] = true
+            }
+        }
+        for pi in 0..m.meshes[mi].parts.len() {
+            let p = m.meshes[mi].parts[pi]
+            if !p.skinned { continue }
+            let draw = Draw { node: bi, model: 0, mesh: mi, part: pi, world: bind_world[bi], joints: .Some(0) }
+            for v in 0..p.count() {
+                let y = spot(draw, p, joints_by_skin[si], v).y
+                if y > y_cap { continue }
+                let jw = p.verts[v * STRIDE + 9]
+                let ww = p.verts[v * STRIDE + 10]
+                let hit = false
+                for h in 0u32..4 {
+                    if ((ww >> (h * 8)) & 255) > 0 {
+                        let ji = ((jw >> (h * 8)) & 255).to_u64()
+                        if ji < is_foot_joint.len() && is_foot_joint[ji] {
+                            hit = true
+                        }
+                    }
+                }
+                if hit {
+                    refs.push(RtSoleRef { skin: si, mesh: mi, part: pi, vert: v })
+                }
+            }
+        }
+    }
+    refs
+}
+
+priv fn rt_eval_sole_min_y(m: Model, joints_by_skin: [Vec<math.Transform>], refs: [RtSoleRef]) -> f32 {
+    let min_y: f32 = 1.0e30
+    for r in refs {
+        let p = m.meshes[r.mesh].parts[r.part]
+        let draw = Draw { node: 0, model: 0, mesh: r.mesh, part: r.part, world: math.Transform.IDENTITY, joints: .Some(0) }
+        let y = spot(draw, p, joints_by_skin[r.skin], r.vert).y
+        if y < min_y { min_y = y }
+    }
+    min_y
+}
+
+// ---------------------------------------------------------------------------
+// Public API
+// ---------------------------------------------------------------------------
+
+/// Auto-detects a canonical `HumanoidMap` across `blood-3d` Biped, UE5 Manny / Tripo v3.5,
+/// Tripo v3.1 / Character Creator, and Mixamo bone naming conventions (case-insensitive,
+/// stripping optional namespace prefixes like `mixamorig:` and `def-` / `def_`).
+pub fn detect_humanoid_map(m: Model) -> Option<HumanoidMap> {
+    if m.bones.len() == 0 { return .None }
+    let names: Vec<str> = [rt_normalize_name(b.name) for b in m.bones]
+
+    // In Tripo v3.1 / CC rigs `Hip` parents both `Pelvis` (legs) and `Waist` (upper body).
+    // Picking `Hip` guarantees moving/rotating pelvis carries both legs and torso together.
+    let pel_exact = rt_find_exact(names, ["pelvis"])
+    let hips_exact = rt_find_exact(names, ["hips"])
+    let hip_exact = rt_find_exact(names, ["hip"])
+    let pelvis_opt: Option<u64> = match (hip_exact, pel_exact) {
+        (.Some(hi), .Some(pi)) => if rt_is_ancestor(m, hi, pi) { .Some(hi) } else { .Some(pi) }
+        (.None, .Some(pi)) => .Some(pi)
+        (.Some(hi), .None) => .Some(hi)
+        (.None, .None) => hips_exact
+    }
+    let .Some(pelvis) = pelvis_opt else { return .None }
+
+    let .Some(l_thigh) = rt_find_exact(names, ["l_thigh", "thigh_l", "leftupleg"]) else { return .None }
+    let .Some(l_shin) = rt_find_exact(names, ["l_shin", "calf_l", "l_calf", "leftleg", "shin_l"]) else { return .None }
+    let .Some(l_foot) = rt_find_exact(names, ["l_foot", "foot_l", "leftfoot"]) else { return .None }
+    let .Some(r_thigh) = rt_find_exact(names, ["r_thigh", "thigh_r", "rightupleg"]) else { return .None }
+    let .Some(r_shin) = rt_find_exact(names, ["r_shin", "calf_r", "r_calf", "rightleg", "shin_r"]) else { return .None }
+    let .Some(r_foot) = rt_find_exact(names, ["r_foot", "foot_r", "rightfoot"]) else { return .None }
+
+    let root = rt_find_exact(names, ["root", "boneroot"])
+    let spine = rt_find_exact(names, ["spine", "spine_01", "spine01", "waist"])
+    let chest = rt_find_exact(names, ["chest", "spine_03", "spine03", "spine2", "spine_02", "spine02", "spine1"])
+    let neck = rt_find_exact(names, ["neck", "neck_01", "neck01", "necktwist01"])
+    let head = rt_find_exact(names, ["head"])
+    let l_toe = rt_find_exact(names, ["l_toe", "ball_l", "l_toebase", "lefttoebase", "toe_l"])
+    let r_toe = rt_find_exact(names, ["r_toe", "ball_r", "r_toebase", "righttoebase", "toe_r"])
+    let l_upperarm = rt_find_exact(names, ["l_upperarm", "upperarm_l", "leftarm"])
+    let l_forearm = rt_find_exact(names, ["l_forearm", "lowerarm_l", "leftforearm"])
+    let r_upperarm = rt_find_exact(names, ["r_upperarm", "upperarm_r", "rightarm"])
+    let r_forearm = rt_find_exact(names, ["r_forearm", "lowerarm_r", "rightforearm"])
+
+    let bind = rt_world_state(m, bind_local_pose(m))
+    // Right-handed Y-up: anatomical right is (forward x up), so forward = up x (r_thigh - l_thigh).
+    let l_to_r = bind.pos[r_thigh].sub(bind.pos[l_thigh])
+    let l_to_r_flat = math.Vec3.new(l_to_r.x, 0.0, l_to_r.z)
+    let fwd_raw = math.Vec3.Y.cross(l_to_r_flat)
+    let forward = fwd_raw.try_normalize() ?? math.Vec3.Z
+    let yaw = std.f32.atan2(forward.x, forward.z)
+    let align_from_z = math.Quat.from_rotation_y(yaw).normalize_or_identity()
+
+    let sole_y = rt_compute_sole_y(m, bind.world)
+    let hip_height = (bind.pos[pelvis].y - sole_y).max(0.0)
+    let ankle_avg_y = (bind.pos[l_foot].y + bind.pos[r_foot].y) * 0.5
+    let ankle_height = (ankle_avg_y - sole_y).max(0.0)
+
+    .Some(HumanoidMap {
+        root,
+        pelvis,
+        spine,
+        chest,
+        neck,
+        head,
+        l_thigh,
+        l_shin,
+        l_foot,
+        l_toe,
+        r_thigh,
+        r_shin,
+        r_foot,
+        r_toe,
+        l_upperarm,
+        l_forearm,
+        r_upperarm,
+        r_forearm,
+        forward,
+        align_from_z,
+        hip_height,
+        sole_y,
+        ankle_height,
+    })
+}
+
+/// Y-axis rotation (radians) needed to turn a model's bind-pose `forward` onto canonical `+Z`.
+pub fn humanoid_yaw_offset_rad(map: HumanoidMap) -> f32 {
+    -std.f32.atan2(map.forward.x, map.forward.z)
+}
+
+/// Retargets a single `LocalPose` from `src_model` onto `dst_model` using world-space
+/// rest-pose rotation deltas aligned between `src_map.forward` and `dst_map.forward`,
+/// plus hip-height-scaled pelvis translation converted into the target pelvis parent frame.
+pub fn retarget_pose(
+    src_model: Model,
+    src_pose: LocalPose,
+    src_map: HumanoidMap,
+    dst_model: Model,
+    dst_map: HumanoidMap,
+) -> LocalPose {
+    let n = dst_model.bones.len()
+    let out = bind_local_pose(dst_model)
+    if n == 0 || src_model.bones.len() == 0 { return out }
+
+    let src_bind = rt_world_state(src_model, bind_local_pose(src_model))
+    let src_anim = rt_world_state(src_model, src_pose)
+    let dst_bind = rt_world_state(dst_model, out)
+    let r_align = dst_map.align_from_z.mul(src_map.align_from_z.inverse()).normalize_or_identity()
+    let r_align_inv = r_align.inverse()
+
+    let mapped_src: Vec<Option<u64>> = Vec.filled(n, .None)
+    for (d_idx, s_idx) in rt_role_pairs(src_map, dst_map) {
+        if d_idx < n && s_idx < src_model.bones.len() {
+            mapped_src[d_idx] = .Some(s_idx)
+        }
+    }
+
+    let scale_r = if src_map.hip_height > 1.0e-5 { dst_map.hip_height / src_map.hip_height } else { 1.0 }
+    let dst_world_rot: Vec<math.Quat> = Vec.filled(n, math.Quat.IDENTITY)
+    let dst_world_scl: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ONE)
+
+    for i in 0..n {
+        let b = dst_model.bones[i]
+        let p_rot = if b.parent is .Some(p) && p < i { dst_world_rot[p] } else { math.Quat.IDENTITY }
+        let p_scl = if b.parent is .Some(p) && p < i { dst_world_scl[p] } else { math.Vec3.ONE }
+        if mapped_src[i] is .Some(s_idx) {
+            let delta_src = src_anim.rots[s_idx].mul(src_bind.rots[s_idx].inverse()).normalize_or_identity()
+            let delta_dst = r_align.mul(delta_src).mul(r_align_inv).normalize_or_identity()
+            let desired_w = delta_dst.mul(dst_bind.rots[i]).normalize_or_identity()
+            out.turns[i] = p_rot.inverse().mul(desired_w).normalize_or_identity()
+        }
+        if i == dst_map.pelvis && src_map.pelvis < src_model.bones.len() {
+            let d_src = src_anim.pos[src_map.pelvis].sub(src_bind.pos[src_map.pelvis])
+            let d_dst_w = r_align.mul_vec3(d_src.scale(scale_r))
+            let unrot = p_rot.inverse().mul_vec3(d_dst_w)
+            let sx = if p_scl.x.abs() > 1.0e-5 { p_scl.x } else { 1.0 }
+            let sy = if p_scl.y.abs() > 1.0e-5 { p_scl.y } else { 1.0 }
+            let sz = if p_scl.z.abs() > 1.0e-5 { p_scl.z } else { 1.0 }
+            out.moves[i] = out.moves[i].add(math.Vec3.new(unrot.x / sx, unrot.y / sy, unrot.z / sz))
+        }
+        dst_world_rot[i] = p_rot.mul(out.turns[i]).normalize_or_identity()
+        dst_world_scl[i] = p_scl.mul(out.scales[i])
+    }
+    out
+}
+
+/// Samples `clip_name` from `src_model` across `samples` frames and returns a retargeted `Clip`
+/// containing pelvis translation and rotation tracks for every mapped bone in `dst_model`.
+pub fn retarget_clip(
+    src_model: Model,
+    clip_name: str,
+    src_map: HumanoidMap,
+    dst_model: Model,
+    dst_map: HumanoidMap,
+    samples: u64,
+) -> Option<Clip> {
+    let .Some(ci) = find_clip(src_model, clip_name) else { return .None }
+    let dur = src_model.clips[ci].length.max(0.0)
+    let n = std.num.max(samples, 2)
+    let pairs = rt_role_pairs(src_map, dst_map)
+    let n_bones = pairs.len()
+    let times: Vec<f32> = []
+    let pel_moves: Vec<math.Vec3> = []
+    let bone_turns: Vec<Vec<math.Quat>> = [[] for _ in 0..n_bones]
+
+    for i in 0..n {
+        let t = if i == n - 1 { dur } else { dur * i.to_f32() / (n - 1).to_f32() }
+        times.push(t)
+        let src_pose = sample_clip_local(src_model, .Some(ci), t, false)
+        let dst_pose = retarget_pose(src_model, src_pose, src_map, dst_model, dst_map)
+        pel_moves.push(dst_pose.moves[dst_map.pelvis])
+        for k in 0..n_bones {
+            let d_idx = pairs[k].0
+            bone_turns[k].push(dst_pose.turns[d_idx])
+        }
+    }
+
+    let tracks: Vec<Track> = []
+    rt_add_move_track(mut tracks, dst_map.pelvis, times, pel_moves)
+    for k in 0..n_bones {
+        rt_add_turn_track(mut tracks, pairs[k].0, times, bone_turns[k])
+    }
+    .Some(Clip { name: clip_name.clone(), length: dur, tracks })
+}
+
+/// Detects `dst_model`'s `HumanoidMap`, builds the canonical procedural biped source rig,
+/// and appends retargeted gait/hit clips onto `dst_model.clips` without overwriting any
+/// clips already present on `dst_model`.
+pub fn retarget_biped_clips(mut dst_model: Model) -> Option<HumanoidMap> {
+    let .Some(dst_map) = detect_humanoid_map(dst_model) else { return .None }
+    let src_model = build_biped(BipedStyle {})
+    let .Some(src_map) = detect_humanoid_map(src_model) else { return .None }
+    for clip_name in RT_BIPED_CLIPS {
+        if find_clip(dst_model, clip_name).is_some() { continue }
+        if retarget_clip(src_model, clip_name, src_map, dst_model, dst_map, 61) is .Some(clip) {
+            dst_model.clips.push(clip)
+        }
+    }
+    .Some(dst_map)
+}
+
+/// Generic planted-foot gait QA calibrator operating on any `HumanoidMap` (using `map.pelvis`,
+/// `map.l_foot`/`map.r_foot`, `map.sole_y`, and `map.forward` instead of hardcoded biped indices).
+pub fn calibrate_humanoid_gait(m: Model, map: HumanoidMap, clip_name: str, samples: u64) -> GaitMetrics {
+    let .Some(clip_idx) = find_clip(m, clip_name) else {
+        return GaitMetrics {
+            clip: clip_name.clone(), duration: 0.0, stride_speed: 0.0, fsr: 0.0,
+            slide_mm_per_m: 0.0, max_penetration_mm: 0.0, max_float_mm: 0.0,
+            loop_seam_mm: 0.0, com_mid_minus_contact_mm: 0.0,
+        }
+    }
+    let dur = m.clips[clip_idx].length
+    let n = std.num.max(samples, 16)
+    let fwd = math.Vec3.new(map.forward.x, 0.0, map.forward.z).try_normalize() ?? math.Vec3.Z
+    let right = fwd.cross(math.Vec3.Y).try_normalize() ?? math.Vec3.X
+
+    let bind = m.pose(.None, 0.0)
+    let l_sole = rt_sole_refs(m, bind, map.l_foot, map.l_toe, map.sole_y, map.ankle_height)
+    let r_sole = rt_sole_refs(m, bind, map.r_foot, map.r_toe, map.sole_y, map.ankle_height)
+
+    let ts: Vec<f32> = []
+    let ly: Vec<f32> = []
+    let ry: Vec<f32> = []
+    let lf: Vec<f32> = []
+    let lr: Vec<f32> = []
+    let rf: Vec<f32> = []
+    let rr: Vec<f32> = []
+    let py: Vec<f32> = []
+    let max_pen: f32 = 0.0
+    let max_flt: f32 = 0.0
+    let bones_0: Vec<math.Transform> = []
+    let bones_end: Vec<math.Transform> = []
+
+    for i in 0..n {
+        let t = if n > 1 { dur * i.to_f32() / (n - 1).to_f32() } else { 0.0 }
+        let bones = m.pose(.Some(clip_idx), t)
+        if i == 0 { bones_0 = bones.clone() }
+        if i == n - 1 { bones_end = bones.clone() }
+        let joints_by_skin = rt_compute_joints_by_skin(m, bones)
+        let l_rel_y = if l_sole.len() > 0 {
+            rt_eval_sole_min_y(m, joints_by_skin, l_sole) - map.sole_y
+        } else {
+            bones[map.l_foot].translation.y - map.sole_y - map.ankle_height
+        }
+        let r_rel_y = if r_sole.len() > 0 {
+            rt_eval_sole_min_y(m, joints_by_skin, r_sole) - map.sole_y
+        } else {
+            bones[map.r_foot].translation.y - map.sole_y - map.ankle_height
+        }
+        let lp = bones[map.l_foot].translation
+        let rp = bones[map.r_foot].translation
+        ts.push(t)
+        ly.push(l_rel_y)
+        ry.push(r_rel_y)
+        lf.push(lp.dot(fwd))
+        lr.push(lp.dot(right))
+        rf.push(rp.dot(fwd))
+        rr.push(rp.dot(right))
+        py.push(bones[map.pelvis].translation.y - map.sole_y)
+        let low = l_rel_y.min(r_rel_y)
+        if low < 0.0 { max_pen = max_pen.max(-low) }
+        if low > 0.0 { max_flt = max_flt.max(low) }
+    }
+
+    let seam: f32 = 0.0
+    for j in 0..bones_0.len() {
+        let d = bones_0[j].translation.distance(bones_end[j].translation)
+        if d > seam { seam = d }
+    }
+
+    // Panacea least-squares stride speed over contiguous stance segments along `map.forward`.
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for side in 0u64..2 {
+        let ys = if side == 0 { ly } else { ry }
+        let fs = if side == 0 { lf } else { rf }
+        let seg_t: Vec<f64> = []
+        let seg_f: Vec<f64> = []
+        for i in 0..n {
+            let grounded = ys[i] < 0.032
+            let moving_back = if i > 0 { fs[i] <= fs[i - 1] + 0.002 } else { true }
+            if grounded && moving_back {
+                seg_t.push(ts[i].to_f64())
+                seg_f.push(fs[i].to_f64())
+            } else {
+                if seg_t.len() >= 3 {
+                    let mt: f64 = 0.0
+                    let mf: f64 = 0.0
+                    for k in 0..seg_t.len() { mt += seg_t[k]; mf += seg_f[k] }
+                    mt /= seg_t.len().to_f64()
+                    mf /= seg_f.len().to_f64()
+                    for k in 0..seg_t.len() {
+                        let dt = seg_t[k] - mt
+                        num -= dt * (seg_f[k] - mf)
+                        den += dt * dt
+                    }
+                }
+                seg_t = []
+                seg_f = []
+            }
+        }
+        if seg_t.len() >= 3 {
+            let mt: f64 = 0.0
+            let mf: f64 = 0.0
+            for k in 0..seg_t.len() { mt += seg_t[k]; mf += seg_f[k] }
+            mt /= seg_t.len().to_f64()
+            mf /= seg_f.len().to_f64()
+            for k in 0..seg_t.len() {
+                let dt = seg_t[k] - mt
+                num -= dt * (seg_f[k] - mf)
+                den += dt * dt
+            }
+        }
+    }
+    let speed = if den > 1.0e-8 { (num / den).max(0.0).to_f32() } else { 0.0 }
+
+    let skate_frames: u64 = 0
+    let stance_frames: u64 = 0
+    let total_slide_m: f64 = 0.0
+    for side in 0u64..2 {
+        let ys = if side == 0 { ly } else { ry }
+        let fs = if side == 0 { lf } else { rf }
+        let rs = if side == 0 { lr } else { rr }
+        let anchored = false
+        let anc_t: f32 = 0.0
+        let anc_f: f32 = 0.0
+        let anc_r: f32 = 0.0
+        for i in 0..n {
+            let moving_back = if i > 0 { fs[i] <= fs[i - 1] + 0.004 } else { true }
+            if ys[i] < 0.050 && moving_back {
+                if !anchored {
+                    anchored = true
+                    anc_t = ts[i]
+                    anc_f = fs[i]
+                    anc_r = rs[i]
+                } else {
+                    let dt_anc = ts[i] - anc_t
+                    let exp_f = anc_f - speed * dt_anc
+                    let dr_a = rs[i] - anc_r
+                    let df_a = fs[i] - exp_f
+                    let drift = (dr_a * dr_a + df_a * df_a).sqrt()
+                    stance_frames += 1
+                    if drift > 0.025 { skate_frames += 1 }
+                    if i > 0 && ys[i - 1] < 0.050 {
+                        let dt = ts[i] - ts[i - 1]
+                        let dr = rs[i] - rs[i - 1]
+                        let df = (fs[i] - fs[i - 1]) + speed * dt
+                        total_slide_m += (dr * dr + df * df).sqrt().to_f64()
+                    }
+                }
+            } else {
+                anchored = false
+            }
+        }
+    }
+    let fsr = if stance_frames > 0 { skate_frames.to_f32() / stance_frames.to_f32() } else { 0.0 }
+    let fwd_dist = (speed * dur).max(0.001).to_f64()
+    let slide_mm_per_m = (total_slide_m * 1000.0 / fwd_dist).to_f32()
+
+    let max_sep: f32 = 0.0
+    let min_sep: f32 = 1.0e30
+    for i in 0..n {
+        let sep = (lf[i] - rf[i]).abs()
+        if sep > max_sep { max_sep = sep }
+        if sep < min_sep { min_sep = sep }
+    }
+    let span_sep = (max_sep - min_sep).max(0.001)
+    let mid_sum: f32 = 0.0
+    let mid_cnt: u64 = 0
+    let con_sum: f32 = 0.0
+    let con_cnt: u64 = 0
+    for i in 0..n {
+        let sep = (lf[i] - rf[i]).abs()
+        let frac = (sep - min_sep) / span_sep
+        if frac <= 0.22 {
+            mid_sum += py[i]
+            mid_cnt += 1
+        } else if frac >= 0.78 {
+            con_sum += py[i]
+            con_cnt += 1
+        }
+    }
+    let com_diff = if mid_cnt > 0 && con_cnt > 0 {
+        (mid_sum / mid_cnt.to_f32() - con_sum / con_cnt.to_f32()) * 1000.0
+    } else {
+        0.0
+    }
+
+    GaitMetrics {
+        clip: clip_name.clone(),
+        duration: dur,
+        stride_speed: speed,
+        fsr,
+        slide_mm_per_m,
+        max_penetration_mm: max_pen * 1000.0,
+        max_float_mm: max_flt * 1000.0,
+        loop_seam_mm: seam * 1000.0,
+        com_mid_minus_contact_mm: com_diff,
+    }
+}
