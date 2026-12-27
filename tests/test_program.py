@@ -150,10 +150,14 @@ def check_reflected_chart(case, row, stride):
 def atlas_pair(folder):
     """At 32 px/m each horizontal pixel spans eight texels. Only the centre four belong to the red patch."""
     stripes = png(512, 64, lambda x, y: (255, 0, 0) if 2 <= x % 8 < 6 else (0, 255, 0))
+    # Repeat the identical rows to give the mipmapped control an 8x8
+    # footprint. An 8x1 footprint lets anisotropic samplers choose different
+    # tap locations and weight the same red and green stripes unequally.
+    uv = (1, 8, 0, 8, 0, 0, 1, 0)
     nodes = []
     for x, kind in [(-1.5, 9729), (1.5, 9987)]:
         file = f"strip{kind}.glb"
-        board(folder / file, [stripes], atlas=True, min_filter=kind,
+        board(folder / file, [stripes], atlas=uv, min_filter=kind,
               emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0, "texCoord": 1})
         nodes.append(dict(id=f"strip{kind}", position=[x, 0, 0], shape=dict(kind="model", file=file)))
     return nodes
@@ -626,6 +630,7 @@ class Pictures(Program):
                    dict(do="environment", ambient=0, bloom=0, floor=dict(show=False)))
         row = pixels(self.draw(passes=1))[48]
         self.assertGreater(row[32][0] - row[32][1], 155)
+        self.assertGreater(min(row[128][:2]), 160)
         self.assertLess(abs(row[128][0] - row[128][1]), 8)
 
     def test_partial_msaa_coverage_stays_inside_the_light_chart(self):

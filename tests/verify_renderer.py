@@ -333,6 +333,7 @@ class Renderer(unittest.TestCase):
         row = self.picture("800x480", "340,237,120,6", camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=7.5),
                            sun=dict(intensity=0))[3]
         self.assertGreater(row[12][0] - row[12][1], 155)
+        self.assertGreater(min(row[108][:2]), 160)
         self.assertLess(abs(row[108][0] - row[108][1]), 8)
 
     def test_low_draws_sorted_glass_after_the_sky(self):
