@@ -1477,7 +1477,8 @@ class Live(Program):
         self.assertIn("--help", cli("open", self.scene)["nodes"])
         # view and game binaries reject invalid --frames and empty --keys.
         self.assertEqual(cli("view", self.scene, "--frames", "abc", ok=False)["error"]["code"], "bad_argument")
-        for bad_args in (("--keys", ""), ("--frames", "abc")):
+        for bad_args in (("--keys", ""), ("--frames", "abc"), ("--motion", "slow"),
+                         ("--motion", "normal", "--motion", "reduced")):
             g = subprocess.run(self.game(*bad_args), capture_output=True, text=True, timeout=10)
             self.assertEqual(g.returncode, 1)
             self.assertEqual(json.loads(g.stdout)["error"]["code"], "bad_argument")

@@ -556,6 +556,7 @@ const calls = {
   page_cursor(pointer) { canvas.style.cursor = pointer ? "pointer" : "default"; },
   page_now: () => performance.now(),
   page_debug: () => debug,
+  page_reduced_motion: () => matchMedia("(prefers-reduced-motion: reduce)").matches,
   page_bars(dp, dn, count) {
     const wrap = $("#world-bars");
     const arr = f32v(dp, dn);

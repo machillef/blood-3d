@@ -80,6 +80,13 @@ s.scene.camera.eye = g.walker.at.add(math.Vec3.new(0.0, 6.0, 7.0))
 - For walking, build walls once with stationary scenery visible and
   call `Walker.walk` as in the starter. For fast movement, test the
   entire segment traversed in a tick.
+- `s.reduced_motion` is the player's motion preference at startup.
+  Browsers read `prefers-reduced-motion` on load. Native games and
+  `web-frame.mjs` take `--motion normal|reduced` (default `normal`).
+  Use it to cut a long camera move or suppress impact shake. Preserve
+  aiming, telegraphs, combat timing and input. The engine leaves the
+  choice of effects to the game. Compare both modes at the same ticks;
+  reduced-mode snapshots include `reducedMotion: true`.
 - A `b3d.HudButton` produces the same key used by scripts. Give every
   essential action a keyboard binding. The native window lacks browser
   HUD and Web Audio. Try `s.tone(1, 440.0, 660.0, 0.2, 0.2, 0.0)` after

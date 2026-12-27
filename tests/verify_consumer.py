@@ -160,7 +160,11 @@ with tempfile.TemporaryDirectory() as folder:
         compare = [sys.executable, "engine/tools/compare-frames.py", "build/before", "build/run", "--limit", "0"]
         run(*compare)
         run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
-            "--keys", keys, "--states", "--at", "0,60,185,310,435")
+            "--keys", keys, "--states", "--at", "0,60,185,310,435", "--motion", "reduced", "--native", "build/probe")
+        reduced = json.loads(Path("build/run/report.json").read_text())
+        assert reduced["motion"] == "reduced" and reduced["nativeMatch"] and reduced["cameraMatch"]
+        assert all(f["reducedMotion"] for f in reduced["frames"])
+        assert [f["game"] for f in reduced["frames"]] == [f["game"] for f in report["frames"]]
         failed = subprocess.run(compare, capture_output=True, text=True)
         assert failed.returncode and "was not captured in this run" in failed.stderr, failed
         # Only consumer files change. Keep the ordinary hosts and the engine pin.

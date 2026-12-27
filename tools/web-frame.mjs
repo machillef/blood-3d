@@ -12,7 +12,7 @@ import { parseArgs } from "node:util";
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   help: { type: "boolean", short: "h" }, note: string, keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
-  states: { type: "boolean" }, "no-hud": { type: "boolean" },
+  states: { type: "boolean" }, "no-hud": { type: "boolean" }, motion: string,
   inspect: string, "without-fx": { type: "boolean" }, "without-actors": { type: "boolean" }, omit: string,
   frames: string, step: string, profile: string, pace: string, native: string, scene: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
@@ -25,6 +25,7 @@ Replay an offline game in Chromium and write report.json plus numbered PNGs.
   --states                                 Skip PNGs. With --inspect, keep just the measurements.
   --size 1280x720 --clip x,y,width,height  Set the viewport and optional crop.
   --quality auto|low|medium|high|ultra     Choose a rendering preset.
+  --motion normal|reduced                  Set the motion preference on both hosts (default normal).
   --views lit,normal,depth,ao              Comma-separated views. Default is lit.
   --inspect hero,door | --inspect @tracked Measure opaque pixel ownership in lit view.
   --omit hero@12                           Drop one node at a sampled tick for a control.
@@ -40,6 +41,8 @@ Example: node tools/web-frame.mjs dist/starter.html build/replay --size 640x360 
   process.exit(0);
 }
 const [file, dir] = positionals;
+const motion = values.motion ?? "normal";
+assert.ok(["normal","reduced"].includes(motion), "--motion must be normal or reduced");
 assert.ok(positionals.length === 2 && file && dir, "Use web-frame.mjs <game.html> <out-dir> [--keys '1 n, 60'] [--profile 90]");
 const [width, height] = (values.size ?? "1280x720").split("x").map(Number);
 let clip;
@@ -133,7 +136,8 @@ const browser = await chromium.launch({
 });
 
 try {
-  const page = await browser.newPage({ viewport: { width, height }, offline: true });
+  const page = await browser.newPage({ viewport: { width, height }, offline: true,
+    reducedMotion: motion === "reduced" ? "reduce" : "no-preference" });
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
@@ -193,7 +197,7 @@ try {
   }, values.quality);
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
   const report = { browser: browser.version(), flags, bytes, htmlSha256, captureRevision, note: values.note,
-    ...info, hud, clip, relight, subjects, states: values.states, omit: values.omit,
+    ...info, hud, clip, motion, relight, subjects, states: values.states, omit: values.omit,
     replaySha256: createHash("sha256").update(keys).digest("hex"), frames: [], imageSha256: {} };
   const capture = async name => {
     const png = await page.screenshot({ clip, path: resolve(dir, name) });
@@ -232,6 +236,7 @@ try {
       }
       return b.tell();
     }, { steps, release: i === offsets.length - 1 ? held : [], first: views[0] });
+    assert.equal(state.reducedMotion ?? false, motion === "reduced", "Rebuild the game with motion preferences");
     report.frames.push(state);
     const suffix = String(i).padStart(4, "0");
     const drop = omit && +omit[2] === stop ? omit[1] : "";
@@ -296,7 +301,9 @@ try {
     const args = ["--keys", script.join(", ") || "1", "--at", offsets.join(",")];
     if (values.scene) args.push("--scene", values.scene);
     if (values.load) args.push("--load", values.load);
+    if (motion === "reduced") args.push("--motion", motion);
     const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8", maxBuffer: 16 << 20 }));
+    assert.ok(native.every(f => (f.reducedMotion ?? false) === (motion === "reduced")), "Native motion preference differs");
     const state = ({ tick, sceneTick, hash, game }) => {
       assert.ok(Number.isSafeInteger(tick) && hash && game !== undefined, "Incomplete replay state");
       return { tick, sceneTick, hash, game };
