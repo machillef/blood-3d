@@ -2,7 +2,7 @@
 ///   Exp 1 ('1'): walk_naive vs walk_bio vs walk_iso along identical curved S-bend lanes.
 ///   Exp 2 ('2' A/B, '3'..'6' focus L0..L3): S-bend + Frost (0.5x) + Haste (1.6x) + Hit + Limp.
 ///   Crowd ('7'): 9 phase-desynchronized enemies (3 variants) with TubeAgent separation.
-///   Controls: 'h' hit flinch, 'l' toggle limp, 'r' reset run.
+///   Controls: 'g' toggle Exp 2 gait (walk_iso/walk_bio), 'h' hit flinch, 'l' toggle limp, 'r' reset run.
 namespace anim_sandbox_rules
 
 const DT: f32 = 1.0 / 60.0
@@ -37,14 +37,15 @@ priv fn mode_name(m: Mode) -> str {
     }
 }
 
-priv fn mode_label(m: Mode) -> str {
+priv fn mode_label(m: Mode, exp2_gait: str) -> str {
+    let g_tag = if exp2_gait == "walk_bio" { "bio" } else { "iso" }
     match m {
         .Exp1 => "Exp 1: Naive / Bio / Iso"
-        .Exp2 => "Exp 2: L0 / L1 / L2 / L3"
-        .FocusL0 => "L0 Baseline"
-        .FocusL1 => "L1 Tube + Cal"
-        .FocusL2 => "L2 Warp + IK + Lock"
-        .FocusL3 => "L3 Full Polish"
+        .Exp2 => "Exp 2 ($g_tag): L0 / L1 / L2 / L3"
+        .FocusL0 => "L0 Baseline ($g_tag)"
+        .FocusL1 => "L1 Tube + Cal ($g_tag)"
+        .FocusL2 => "L2 Warp + IK + Lock ($g_tag)"
+        .FocusL3 => "L3 Full Polish ($g_tag)"
         .Crowd => "Crowd (9x 3-Variant)"
     }
 }
@@ -100,21 +101,82 @@ priv fn events_for_clip(clip_name: str) -> Vec<b3d.AnimEvent> {
     [b3d.AnimEvent { time: t, name: nm.clone() } for (t, nm) in b3d.biped_foot_events(clip_name)]
 }
 
-priv fn bone_idx(m: b3d.Model, name: str) -> u64 {
-    b3d.biped_bone_index(m, name) ?? 0
-}
-
 priv fn make_route_from_points(pts: [math.Vec3], steps: u64) -> b3d.Route {
     b3d.Route.through(pts, steps)
 }
 
-priv fn unit_model_world(pos: math.Vec3, yaw: f32, bank: f32, scale_mul: f32) -> math.Transform {
-    let rot = math.Quat.from_euler(.Yxz, yaw, 0.0, -bank)
-    math.Transform.from_scale_rotation_translation(math.Vec3.splat(scale_mul), rot, pos)
+priv fn unit_model_rot(yaw: f32, bank: f32, yaw_offset: f32) -> math.Quat {
+    math.Quat.from_rotation_y(yaw)
+        .mul(math.Quat.from_rotation_z(-bank))
+        .mul(math.Quat.from_rotation_y(yaw_offset))
+        .normalize_or_identity()
 }
 
-priv fn apply_local_yaw(q: math.Quat, yaw: f32) -> math.Quat {
-    math.Quat.from_rotation_y(yaw).mul(q).normalize_or_identity()
+priv fn quat_to_euler_yxz_deg(q: math.Quat) -> math.Vec3 {
+    let u = q.normalize_or_identity()
+    let c0 = u.mul_vec3(math.Vec3.X)
+    let c1 = u.mul_vec3(math.Vec3.Y)
+    let c2 = u.mul_vec3(math.Vec3.Z)
+    let x = std.f32.asin(clamp(-c2.y, -1.0, 1.0))
+    let y = std.f32.atan2(c2.x, c2.z)
+    let z = std.f32.atan2(c0.y, c1.y)
+    math.Vec3.new(x * RAD2DEG, y * RAD2DEG, z * RAD2DEG)
+}
+
+priv fn bone_model_rot(m: b3d.Model, turns: [math.Quat], idx: u64) -> math.Quat {
+    let q = turns[idx].normalize_or_identity()
+    let cur = m.bones[idx].parent
+    for _ in 0..m.bones.len() {
+        let .Some(p) = cur else { break }
+        q = turns[p].normalize_or_identity().mul(q).normalize_or_identity()
+        cur = m.bones[p].parent
+    }
+    q
+}
+
+priv fn apply_model_yaw(m: b3d.Model, mut turns: Vec<math.Quat>, bone: u64, delta_yaw: f32) {
+    if delta_yaw.abs() < 1.0e-5 || bone >= m.bones.len() { return }
+    let cur_w = bone_model_rot(m, turns, bone)
+    let parent_w = match m.bones[bone].parent {
+        .Some(p) => bone_model_rot(m, turns, p)
+        .None => math.Quat.IDENTITY
+    }
+    let new_w = math.Quat.from_rotation_y(delta_yaw).mul(cur_w).normalize_or_identity()
+    turns[bone] = parent_w.inverse().mul(new_w).normalize_or_identity()
+}
+
+priv fn rig_stride_for_clip(rig: RigInfo, clip: str) -> f32 {
+    if clip == "walk_naive" { return rig.stride_naive }
+    if clip == "walk_bio" { return rig.stride_bio }
+    if clip == "walk_iso" { return rig.stride_iso }
+    if clip == "walk_iso_heavy" { return rig.stride_heavy }
+    if clip == "walk_iso_stalk" { return rig.stride_stalk }
+    if clip == "limp" { return rig.stride_limp }
+    rig.stride_iso
+}
+
+priv fn calibrated_speed_for(m: b3d.Model, map: b3d.HumanoidMap, is_biped: bool, clip: str) -> f32 {
+    let g = if is_biped { b3d.calibrate_gait(m, clip, 120) } else { b3d.calibrate_humanoid_gait(m, map, clip, 61) }
+    if g.stride_speed > 0.1 { g.stride_speed } else { 1.4 }
+}
+
+priv struct RigInfo {
+    src_model_idx: u64
+    is_biped: bool
+    map: b3d.HumanoidMap
+    yaw_offset: f32
+    ankle_h: f32
+    toe_h: f32
+    cape_0: Option<u64> = .None
+    cape_1: Option<u64> = .None
+    cape_2: Option<u64> = .None
+    weapon: Option<u64> = .None
+    stride_naive: f32 = 1.4
+    stride_bio: f32 = 1.4
+    stride_iso: f32 = 1.4
+    stride_heavy: f32 = 1.4
+    stride_stalk: f32 = 1.4
+    stride_limp: f32 = 0.88
 }
 
 pub struct Unit {
@@ -122,6 +184,7 @@ pub struct Unit {
     pub shadow: u64
     pub model_idx: u64
     pub route_idx: u64
+    pub base_scale: f32 = 1.0
     pub active: bool = false
     pub tier: u64 = 0
     pub gait: str = "walk_iso"
@@ -135,6 +198,7 @@ pub struct Unit {
     pub limp_stride_speed: f32 = 0.88
     pub stance_frac: f32 = 0.58
     pub ankle_h: f32 = 0.065
+    pub toe_h: f32 = 0.0
     pub phase: f32 = 0.0
     pub prev_phase: f32 = 0.0
     pub dist: f32 = 0.0
@@ -160,27 +224,9 @@ pub struct Unit {
     pub dust_events: u64 = 0
 }
 
-priv struct BoneIds {
-    pelvis: u64 = 1
-    spine: u64 = 2
-    chest: u64 = 3
-    neck: u64 = 4
-    cape_0: u64 = 6
-    cape_1: u64 = 7
-    cape_2: u64 = 8
-    l_thigh: u64 = 9
-    l_shin: u64 = 10
-    l_foot: u64 = 11
-    l_toe: u64 = 12
-    r_thigh: u64 = 13
-    r_shin: u64 = 14
-    r_foot: u64 = 15
-    r_toe: u64 = 16
-    weapon: u64 = 21
-}
-
 pub struct Play {
     pub mode: Mode = Mode.Exp1
+    pub exp2_gait: str = "walk_iso"
     pub run_ticks: u64 = 0
     pub manual_limp: bool = false
     pub hit_count: u64 = 0
@@ -189,16 +235,11 @@ pub struct Play {
     zone_markers: Vec<u64>
     routes: Vec<b3d.Route>
     models: Vec<b3d.Model>
+    rigs: Vec<RigInfo>
     upper_masks: Vec<Vec<f32>>
     bind_poses: Vec<b3d.LocalPose>
-    ids: BoneIds = BoneIds {}
     pub units: Vec<Unit>
     crowd_route: b3d.Route
-}
-
-priv fn calibrated_speed(m: b3d.Model, clip: str) -> f32 {
-    let g = b3d.calibrate_gait(m, clip, 120)
-    if g.stride_speed > 0.1 { g.stride_speed } else { 1.4 }
 }
 
 priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
@@ -244,8 +285,8 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
         }
         let gait = match m {
             .Exp1 => if i == 0 { "walk_naive" } else if i == 1 { "walk_bio" } else { "walk_iso" }
-            .Exp2 => "walk_iso"
-            .FocusL0 | .FocusL1 | .FocusL2 | .FocusL3 => "walk_iso"
+            .Exp2 => g.exp2_gait.clone()
+            .FocusL0 | .FocusL1 | .FocusL2 | .FocusL3 => g.exp2_gait.clone()
             .Crowd => if i < 3 { "walk_iso" } else if i < 6 { "walk_iso_heavy" } else { "walk_iso_stalk" }
         }
         let r_idx: u64 = if m == .Crowd { 1 } else if i < LANE_COUNT { i } else { 1 }
@@ -253,17 +294,19 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
         let (p0, f0) = route.sample(0.0)
         let yaw0 = std.f32.atan2(f0.x, f0.z)
         let m_idx = g.units[i].model_idx
+        let base_scale = g.units[i].base_scale
         let model = g.models[m_idx]
+        let rig = g.rigs[m_idx]
         let c_idx = b3d.find_clip(model, gait)
         let dur = b3d.clip_duration(model, c_idx).max(0.1)
         let limp_idx = b3d.find_clip(model, "limp")
         let limp_dur = b3d.clip_duration(model, limp_idx).max(0.1)
         let hit_idx = b3d.find_clip(model, "hit")
         let hit_dur = b3d.clip_duration(model, hit_idx).max(0.1)
-        let stride_speed = calibrated_speed(model, gait)
-        let limp_stride = calibrated_speed(model, "limp")
-        let lt = g.ids.l_toe
-        let ankle_h = if lt < model.bones.len() { (-model.bones[lt].move_by.y).max(0.04) } else { 0.065 }
+        let stride_speed = rig_stride_for_clip(rig, gait) * base_scale
+        let limp_stride = rig.stride_limp * base_scale
+        let ankle_h = rig.ankle_h
+        let toe_h = rig.toe_h
 
         let ag = b3d.TubeAgent.spawn(100 + i * 37, route, tube_cfg)
         if m != .Crowd {
@@ -291,11 +334,17 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
 
         let node_i = g.units[i].node
         let shadow_i = g.units[i].shadow
+        let c0_q = if rig.cape_0 is .Some(b) { bind_p.turns[b] } else { math.Quat.IDENTITY }
+        let c1_q = if rig.cape_1 is .Some(b) { bind_p.turns[b] } else { math.Quat.IDENTITY }
+        let c2_q = if rig.cape_2 is .Some(b) { bind_p.turns[b] } else { math.Quat.IDENTITY }
+        let wp_q = if rig.weapon is .Some(b) { bind_p.turns[b] } else { math.Quat.IDENTITY }
+
         g.units[i] = Unit {
             node: node_i,
             shadow: shadow_i,
             model_idx: m_idx,
             route_idx: r_idx,
+            base_scale,
             active,
             tier,
             gait: gait.clone(),
@@ -309,6 +358,7 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
             limp_stride_speed: limp_stride,
             stance_frac: clip_stance_frac(gait),
             ankle_h,
+            toe_h,
             phase: start_phase,
             prev_phase: start_phase,
             dist: ag.dist,
@@ -326,18 +376,20 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
             limp_weight: 0.0,
             was_limp: false,
             hit_timer: 0.0,
-            cape_s0: b3d.SpringQuat { q: bind_p.turns[g.ids.cape_0], w: math.Vec3.ZERO },
-            cape_s1: b3d.SpringQuat { q: bind_p.turns[g.ids.cape_1], w: math.Vec3.ZERO },
-            cape_s2: b3d.SpringQuat { q: bind_p.turns[g.ids.cape_2], w: math.Vec3.ZERO },
-            weapon_s: b3d.SpringQuat { q: bind_p.turns[g.ids.weapon], w: math.Vec3.ZERO },
+            cape_s0: b3d.SpringQuat { q: c0_q, w: math.Vec3.ZERO },
+            cape_s1: b3d.SpringQuat { q: c1_q, w: math.Vec3.ZERO },
+            cape_s2: b3d.SpringQuat { q: c2_q, w: math.Vec3.ZERO },
+            weapon_s: b3d.SpringQuat { q: wp_q, w: math.Vec3.ZERO },
             meter: b3d.LocomotionMeter.new(),
             dust_events: 0,
         }
 
+        let total_scale0 = base_scale * ag.scale_mul
+        let rot0 = unit_model_rot(ag.yaw, 0.0, rig.yaw_offset)
         s.scene.nodes[node_i].hidden = !active
-        s.scene.nodes[node_i].position = ag.pos
-        s.scene.nodes[node_i].rotation = math.Vec3.new(0.0, ag.yaw * RAD2DEG, 0.0)
-        s.scene.nodes[node_i].scale = math.Vec3.splat(ag.scale_mul)
+        s.scene.nodes[node_i].position = math.Vec3.new(ag.pos.x, FLOOR_Y - rig.map.sole_y * total_scale0, ag.pos.z)
+        s.scene.nodes[node_i].rotation = quat_to_euler_yxz_deg(rot0)
+        s.scene.nodes[node_i].scale = math.Vec3.splat(total_scale0)
         s.scene.nodes[node_i].bone_poses = []
         s.scene.nodes[shadow_i].hidden = !active || tier == 0
         s.scene.nodes[shadow_i].position = math.Vec3.new(ag.pos.x, FLOOR_Y + 0.015, ag.pos.z)
@@ -383,10 +435,10 @@ pub impl b3d.Game for Play {
         ], 16)
 
         let models: Vec<b3d.Model> = []
+        let rigs: Vec<RigInfo> = []
         let upper_masks: Vec<Vec<f32>> = []
         let bind_poses: Vec<b3d.LocalPose> = []
         let units: Vec<Unit> = []
-        let ids = BoneIds {}
 
         for i in 0..UNIT_COUNT {
             let n_idx = s.node("u$i")?
@@ -394,46 +446,92 @@ pub impl b3d.Game for Play {
             let .Some(mi) = s.cast.models[n_idx] else {
                 fail b3d.Fault { code: "no_model", says: "node u$i has no model" }
             }
-            let model = s.set.lib.models[mi]
-            if i == 0 {
-                ids = BoneIds {
-                    pelvis: bone_idx(model, "pelvis"),
-                    spine: bone_idx(model, "spine"),
-                    chest: bone_idx(model, "chest"),
-                    neck: bone_idx(model, "neck"),
-                    cape_0: bone_idx(model, "cape_0"),
-                    cape_1: bone_idx(model, "cape_1"),
-                    cape_2: bone_idx(model, "cape_2"),
-                    l_thigh: bone_idx(model, "l_thigh"),
-                    l_shin: bone_idx(model, "l_shin"),
-                    l_foot: bone_idx(model, "l_foot"),
-                    l_toe: bone_idx(model, "l_toe"),
-                    r_thigh: bone_idx(model, "r_thigh"),
-                    r_shin: bone_idx(model, "r_shin"),
-                    r_foot: bone_idx(model, "r_foot"),
-                    r_toe: bone_idx(model, "r_toe"),
-                    weapon: bone_idx(model, "weapon"),
+            let base_scale = s.scene.nodes[n_idx].scale.y.max(0.01)
+            let is_biped = s.scene.nodes[n_idx].shape is .Biped { .. }
+            let cached: Option<u64> = .None
+            for r in 0..rigs.len() {
+                if rigs[r].src_model_idx == mi && rigs[r].is_biped == is_biped {
+                    cached = .Some(r)
+                    break
                 }
             }
-            let m_slot = models.len()
-            models.push(model.clone())
-            upper_masks.push(b3d.subtree_mask(model, "spine", 1.0))
-            let bp = b3d.bind_local_pose(model)
-            bind_poses.push(b3d.LocalPose { moves: bp.moves.clone(), turns: bp.turns.clone(), scales: bp.scales.clone() })
+            let m_slot = if cached is .Some(slot) {
+                slot
+            } else {
+                let model = s.set.lib.models[mi].clone()
+                let map = if is_biped {
+                    let .Some(bm) = b3d.detect_humanoid_map(model) else {
+                        fail b3d.Fault { code: "not_humanoid", says: "node u$i biped has no humanoid map" }
+                    }
+                    bm
+                } else {
+                    let .Some(rm) = b3d.retarget_biped_clips(mut model) else {
+                        fail b3d.Fault { code: "not_humanoid", says: "node u$i model is not a supported humanoid rig" }
+                    }
+                    rm
+                }
+                let yaw_offset = b3d.humanoid_yaw_offset_rad(map)
+                let bp = b3d.bind_local_pose(model)
+                let bind_world = b3d.local_to_model(model, bp, [])
+                let ankle_h = if is_biped {
+                    if map.l_toe is .Some(lt) { (-model.bones[lt].move_by.y).max(0.04) } else { 0.065 }
+                } else {
+                    if map.ankle_height > 0.01 { map.ankle_height } else { 0.065 }
+                }
+                let toe_h = if is_biped {
+                    0.0
+                } else {
+                    let lt_h = if map.l_toe is .Some(lt) { (bind_world[lt].translation.y - map.sole_y).max(0.0) } else { map.ankle_height }
+                    let rt_h = if map.r_toe is .Some(rt) { (bind_world[rt].translation.y - map.sole_y).max(0.0) } else { map.ankle_height }
+                    (lt_h + rt_h) * 0.5
+                }
+                let spine_mask = if map.spine is .Some(sp) {
+                    b3d.subtree_mask(model, model.bones[sp].name, 1.0)
+                } else {
+                    Vec.filled(model.bones.len(), 0.0f32)
+                }
+                let rig = RigInfo {
+                    src_model_idx: mi,
+                    is_biped,
+                    map,
+                    yaw_offset,
+                    ankle_h,
+                    toe_h,
+                    cape_0: b3d.biped_bone_index(model, "cape_0"),
+                    cape_1: b3d.biped_bone_index(model, "cape_1"),
+                    cape_2: b3d.biped_bone_index(model, "cape_2"),
+                    weapon: b3d.biped_bone_index(model, "weapon"),
+                    stride_naive: calibrated_speed_for(model, map, is_biped, "walk_naive"),
+                    stride_bio: calibrated_speed_for(model, map, is_biped, "walk_bio"),
+                    stride_iso: calibrated_speed_for(model, map, is_biped, "walk_iso"),
+                    stride_heavy: calibrated_speed_for(model, map, is_biped, "walk_iso_heavy"),
+                    stride_stalk: calibrated_speed_for(model, map, is_biped, "walk_iso_stalk"),
+                    stride_limp: calibrated_speed_for(model, map, is_biped, "limp"),
+                }
+                let slot = models.len()
+                models.push(model.clone())
+                rigs.push(rig)
+                upper_masks.push(spine_mask)
+                bind_poses.push(b3d.LocalPose { moves: bp.moves.clone(), turns: bp.turns.clone(), scales: bp.scales.clone() })
+                slot
+            }
+            let bp = bind_poses[m_slot]
+            let bone_len = models[m_slot].bones.len()
             units.push(Unit {
                 node: n_idx,
                 shadow: sh_idx,
                 model_idx: m_slot,
                 route_idx: if i < LANE_COUNT { i } else { 1 },
+                base_scale,
                 agent: b3d.TubeAgent { id: 100 + i * 37 },
-                db: b3d.DeadBlendState.new(model.bones.len()),
+                db: b3d.DeadBlendState.new(bone_len),
                 prev_pose: b3d.LocalPose { moves: bp.moves.clone(), turns: bp.turns.clone(), scales: bp.scales.clone() },
                 prev_prev_pose: b3d.LocalPose { moves: bp.moves.clone(), turns: bp.turns.clone(), scales: bp.scales.clone() },
                 meter: b3d.LocomotionMeter.new(),
             })
         }
 
-        let g = Play { frost_zone, haste_zone, zone_markers, routes, models, upper_masks, bind_poses, ids, units, crowd_route }
+        let g = Play { frost_zone, haste_zone, zone_markers, routes, models, rigs, upper_masks, bind_poses, units, crowd_route }
         g.configure_mode(mut s, .Exp1)
         g
     }
@@ -448,6 +546,13 @@ pub impl b3d.Game for Play {
         else if input.hit('7') { g.configure_mode(mut s, .Crowd) }
         else if input.hit('r') { let cur = g.mode; g.configure_mode(mut s, cur) }
 
+        if input.hit('g') {
+            g.exp2_gait = if g.exp2_gait == "walk_iso" { "walk_bio" } else { "walk_iso" }
+            if g.mode == .Exp2 || g.mode == .FocusL0 || g.mode == .FocusL1 || g.mode == .FocusL2 || g.mode == .FocusL3 {
+                let cur = g.mode
+                g.configure_mode(mut s, cur)
+            }
+        }
         if input.hit('l') { g.manual_limp = !g.manual_limp }
         if input.hit('h') { g.trigger_hit_all() }
 
@@ -496,9 +601,9 @@ pub impl b3d.Game for Play {
                 is_exp2_course,
                 g.manual_limp,
                 model,
+                g.rigs[m_idx],
                 g.bind_poses[m_idx],
                 g.upper_masks[m_idx],
-                g.ids,
                 route,
                 neighbors,
                 tube_cfg,
@@ -508,7 +613,7 @@ pub impl b3d.Game for Play {
         }
 
         // Concise, scannable HUD.
-        let stats: Vec<b3d.HudStat> = [b3d.HudStat { text: mode_label(g.mode) }]
+        let stats: Vec<b3d.HudStat> = [b3d.HudStat { text: mode_label(g.mode, g.exp2_gait) }]
         for i in 0..UNIT_COUNT {
             if !g.units[i].active { continue }
             if g.mode == .Crowd && i >= 3 { continue }
@@ -526,7 +631,7 @@ pub impl b3d.Game for Play {
         }
         s.hud = b3d.Hud {
             stats,
-            hint: "1 Exp1 | 2 Exp2 | 3-6 L0-L3 | 7 Crowd | H Hit | L Limp | R Reset",
+            hint: "1 Exp1 | 2 Exp2 | 3-6 L0-L3 | 7 Crowd | G Gait | H Hit | L Limp | R Reset",
             buttons: [
                 b3d.HudButton { key: '1', label: "Exp1" },
                 b3d.HudButton { key: '2', label: "Exp2" },
@@ -535,6 +640,7 @@ pub impl b3d.Game for Play {
                 b3d.HudButton { key: '5', label: "L2" },
                 b3d.HudButton { key: '6', label: "L3" },
                 b3d.HudButton { key: '7', label: "Crowd" },
+                b3d.HudButton { key: 'g', label: "Gait" },
                 b3d.HudButton { key: 'h', label: "Hit" },
                 b3d.HudButton { key: 'l', label: "Limp" },
                 b3d.HudButton { key: 'r', label: "Reset" },
@@ -564,6 +670,7 @@ pub impl b3d.Game for Play {
         }
         b3d.obj()
             .put("mode", b3d.text(mode_name(g.mode)))
+            .put("exp2_gait", b3d.text(g.exp2_gait))
             .put("ticks", b3d.count(g.run_ticks))
             .put("hits", b3d.count(g.hit_count))
             .put("limp", b3d.flag(g.manual_limp))
@@ -579,9 +686,9 @@ priv fn step_unit(
     is_exp2_course: bool,
     manual_limp: bool,
     model: b3d.Model,
+    rig: RigInfo,
     bind_pose: b3d.LocalPose,
     upper_mask: [f32],
-    ids: BoneIds,
     route: b3d.Route,
     neighbors: [math.Vec3],
     tube_cfg: b3d.TubeConfig,
@@ -719,126 +826,157 @@ priv fn step_unit(
     }
     u.has_prev_pose = true
 
-    // L2/L3 Orientation warping: align lower body toward travel direction, counter-twist spine.
+    // L2/L3 Orientation warping: align lower body toward travel direction, counter-twist spine
+    // around model-space world up (+Y) so rotated UE5/CC bone axes twist cleanly.
+    let map = rig.map
     if u.tier >= 2 {
         let travel_yaw = if speed_xz > 0.05 { std.f32.atan2(u.vel.x, u.vel.z) } else { u.yaw }
         let ow = b3d.compute_orientation_warp(travel_yaw, u.yaw, speed_xz, 0.45)
-        lp.turns[ids.pelvis] = apply_local_yaw(lp.turns[ids.pelvis], ow.lower_yaw)
-        lp.turns[ids.spine] = apply_local_yaw(lp.turns[ids.spine], ow.spine_yaws[0])
-        lp.turns[ids.chest] = apply_local_yaw(lp.turns[ids.chest], ow.spine_yaws[1])
-        lp.turns[ids.neck] = apply_local_yaw(lp.turns[ids.neck], ow.spine_yaws[2])
+        apply_model_yaw(model, mut lp.turns, map.pelvis, ow.lower_yaw)
+        if map.spine is .Some(b) { apply_model_yaw(model, mut lp.turns, b, ow.spine_yaws[0]) }
+        if map.chest is .Some(b) { apply_model_yaw(model, mut lp.turns, b, ow.spine_yaws[1]) }
+        if map.neck is .Some(b) { apply_model_yaw(model, mut lp.turns, b, ow.spine_yaws[2]) }
     }
 
-    // L3 SpringQuat secondary lag on cape chain & weapon.
+    // L3 SpringQuat secondary lag on optional cape chain & weapon.
     if u.tier >= 3 {
         let yaw_sway = clamp(u.agent.yaw_rate * 0.04, -0.25, 0.25)
         let speed_drag = clamp(speed_xz * 0.08, 0.0, 0.24)
-        let g0 = lp.turns[ids.cape_0].mul(math.Quat.from_euler(.Yxz, yaw_sway, speed_drag, -u.bank * 0.5))
-        let g1 = lp.turns[ids.cape_1].mul(math.Quat.from_euler(.Yxz, yaw_sway * 1.2, speed_drag * 0.6, 0.0))
-        let g2 = lp.turns[ids.cape_2].mul(math.Quat.from_euler(.Yxz, yaw_sway * 1.4, speed_drag * 0.4, 0.0))
-        let gw = lp.turns[ids.weapon].mul(math.Quat.from_euler(.Yxz, 0.0, -speed_drag * 0.25, -yaw_sway * 0.4))
-        lp.turns[ids.cape_0] = u.cape_s0.step(g0, 0.11, DT)
-        lp.turns[ids.cape_1] = u.cape_s1.step(g1, 0.14, DT)
-        lp.turns[ids.cape_2] = u.cape_s2.step(g2, 0.17, DT)
-        lp.turns[ids.weapon] = u.weapon_s.step(gw, 0.09, DT)
+        if rig.cape_0 is .Some(b) {
+            let g0 = lp.turns[b].mul(math.Quat.from_euler(.Yxz, yaw_sway, speed_drag, -u.bank * 0.5))
+            lp.turns[b] = u.cape_s0.step(g0, 0.11, DT)
+        }
+        if rig.cape_1 is .Some(b) {
+            let g1 = lp.turns[b].mul(math.Quat.from_euler(.Yxz, yaw_sway * 1.2, speed_drag * 0.6, 0.0))
+            lp.turns[b] = u.cape_s1.step(g1, 0.14, DT)
+        }
+        if rig.cape_2 is .Some(b) {
+            let g2 = lp.turns[b].mul(math.Quat.from_euler(.Yxz, yaw_sway * 1.4, speed_drag * 0.4, 0.0))
+            lp.turns[b] = u.cape_s2.step(g2, 0.17, DT)
+        }
+        if rig.weapon is .Some(b) {
+            let gw = lp.turns[b].mul(math.Quat.from_euler(.Yxz, 0.0, -speed_drag * 0.25, -yaw_sway * 0.4))
+            lp.turns[b] = u.weapon_s.step(gw, 0.09, DT)
+        }
     }
 
     // Contact phase truth from clip spec.
     let l_contact = speed_xz > 0.02 && in_contact(u.phase, 0.0, stance_frac)
     let r_contact = speed_xz > 0.02 && in_contact(u.phase, r_strike, stance_frac)
-    let node_world = unit_model_world(u.pos, u.yaw, u.bank, u.agent.scale_mul)
+    let total_scale = u.base_scale * u.agent.scale_mul
+    let render_pos = math.Vec3.new(u.pos.x, FLOOR_Y - map.sole_y * total_scale, u.pos.z)
+    let node_rot = unit_model_rot(u.yaw, u.bank, rig.yaw_offset)
+    let node_world = math.Transform.from_scale_rotation_translation(math.Vec3.splat(total_scale), node_rot, render_pos)
     let node_inv = node_world.inverse()
+    let l_toe_b = map.l_toe ?? map.l_foot
+    let r_toe_b = map.r_toe ?? map.r_foot
+    let scale_ankle = u.ankle_h * total_scale
+    let scale_toe = u.toe_h * total_scale
 
     // L2/L3 Stride warping + Holden toe-pin foot lock + Johansen balance + Soft 2-bone IK.
     if u.tier >= 2 {
         let mp0 = b3d.local_to_model(model, lp, [])
-        let pel_w = node_world.transform_point3(mp0[ids.pelvis].translation)
+        let pel_w = node_world.transform_point3(mp0[map.pelvis].translation)
         let travel_dir = if speed_xz > 0.05 {
             math.Vec3.new(u.vel.x, 0.0, u.vel.z).normalize_or_zero()
         } else {
             math.Vec3.new(std.f32.sin(u.yaw), 0.0, std.f32.cos(u.yaw))
         }
-        let pole_m = math.Vec3.Z
+        let pole_m = map.forward
 
-        // Real world heel/toe balance via Johansen footbase_roll_pitch before flattening.
-        let lf0_w = node_world.transform_point3(mp0[ids.l_foot].translation)
-        let lt0_w = node_world.transform_point3(mp0[ids.l_toe].translation)
-        let rf0_w = node_world.transform_point3(mp0[ids.r_foot].translation)
-        let rt0_w = node_world.transform_point3(mp0[ids.r_toe].translation)
-        let scale_ankle = u.ankle_h * u.agent.scale_mul
+        // Real world heel/toe balance via Johansen footbase_roll_pitch before flattening to bind orientation.
+        let lf0_w = node_world.transform_point3(mp0[map.l_foot].translation)
+        let lt0_w = node_world.transform_point3(mp0[l_toe_b].translation)
+        let rf0_w = node_world.transform_point3(mp0[map.r_foot].translation)
+        let rt0_w = node_world.transform_point3(mp0[r_toe_b].translation)
 
         let unit_lock_cfg = b3d.FootLockConfig {
             unlock_dist: lock_cfg.unlock_dist * stride_scale.max(1.0),
+            sole_height: scale_toe,
             ..lock_cfg
+        }
+        let unit_ik_cfg = b3d.TwoBoneConfig {
+            soft_zone: soft_ik_cfg.soft_zone / u.base_scale,
+            max_stretch: soft_ik_cfg.max_stretch,
+            eps: soft_ik_cfg.eps / u.base_scale,
         }
 
         if l_contact {
-            let l_bal = b3d.footbase_roll_pitch(lf0_w.y - scale_ankle, lt0_w.y, 0.14 * u.agent.scale_mul, FLOOR_Y)
+            let l_bal = b3d.footbase_roll_pitch(lf0_w.y - scale_ankle, lt0_w.y - scale_toe, 0.14 * u.agent.scale_mul, FLOOR_Y)
             let l_align = clamp(1.0 - (l_bal - 0.5).abs() * 1.4, 0.25, 0.85)
-            lp.turns[ids.l_foot] = lp.turns[ids.l_foot].slerp(math.Quat.IDENTITY, l_align).normalize_or_identity()
+            lp.turns[map.l_foot] = lp.turns[map.l_foot].slerp(bind_pose.turns[map.l_foot], l_align).normalize_or_identity()
         }
         if r_contact {
-            let r_bal = b3d.footbase_roll_pitch(rf0_w.y - scale_ankle, rt0_w.y, 0.14 * u.agent.scale_mul, FLOOR_Y)
+            let r_bal = b3d.footbase_roll_pitch(rf0_w.y - scale_ankle, rt0_w.y - scale_toe, 0.14 * u.agent.scale_mul, FLOOR_Y)
             let r_align = clamp(1.0 - (r_bal - 0.5).abs() * 1.4, 0.25, 0.85)
-            lp.turns[ids.r_foot] = lp.turns[ids.r_foot].slerp(math.Quat.IDENTITY, r_align).normalize_or_identity()
+            lp.turns[map.r_foot] = lp.turns[map.r_foot].slerp(bind_pose.turns[map.r_foot], r_align).normalize_or_identity()
         }
 
         let mp_pre = b3d.local_to_model(model, lp, [])
-        let lf_w = node_world.transform_point3(mp_pre[ids.l_foot].translation)
-        let lt_w = node_world.transform_point3(mp_pre[ids.l_toe].translation)
+        let lf_w = node_world.transform_point3(mp_pre[map.l_foot].translation)
+        let lt_w = node_world.transform_point3(mp_pre[l_toe_b].translation)
         let l_foot_offset = lf_w.sub(lt_w)
         let lt_warped = b3d.warp_foot_target(pel_w, lt_w, travel_dir, stride_scale)
         let lt_locked = b3d.update_foot_lock(mut u.l_lock, lt_warped, l_contact, FLOOR_Y, DT, unit_lock_cfg)
         let l_ank_w = lt_locked.add(l_foot_offset)
-        let l_min_y = FLOOR_Y + scale_ankle + (0.012 * u.agent.scale_mul)
+        let foot_pad = if rig.is_biped { 0.012 * u.agent.scale_mul } else { 0.0 }
+        let l_min_y = FLOOR_Y + scale_ankle + foot_pad
         if l_ank_w.y < l_min_y { l_ank_w = math.Vec3.new(l_ank_w.x, l_min_y, l_ank_w.z) }
 
-        let rf_w = node_world.transform_point3(mp_pre[ids.r_foot].translation)
-        let rt_w = node_world.transform_point3(mp_pre[ids.r_toe].translation)
+        let rf_w = node_world.transform_point3(mp_pre[map.r_foot].translation)
+        let rt_w = node_world.transform_point3(mp_pre[r_toe_b].translation)
         let r_foot_offset = rf_w.sub(rt_w)
         let rt_warped = b3d.warp_foot_target(pel_w, rt_w, travel_dir, stride_scale)
         let rt_locked = b3d.update_foot_lock(mut u.r_lock, rt_warped, r_contact, FLOOR_Y, DT, unit_lock_cfg)
         let r_ank_w = rt_locked.add(r_foot_offset)
         if r_ank_w.y < l_min_y { r_ank_w = math.Vec3.new(r_ank_w.x, l_min_y, r_ank_w.z) }
 
-        // Smooth bounded pelvis drop (up to 0.06 m) when locked foot nears full leg reach.
-        let leg_reach = model.bones[ids.l_shin].move_by.length() + model.bones[ids.l_foot].move_by.length()
-        let l_hip_m = mp_pre[ids.l_thigh].translation
-        let r_hip_m = mp_pre[ids.r_thigh].translation
+        // Smooth bounded pelvis drop (up to 0.06 m world) in pelvis parent local frame.
+        let l_hip_m = mp_pre[map.l_thigh].translation
+        let l_knee_m = mp_pre[map.l_shin].translation
+        let l_ank_m = mp_pre[map.l_foot].translation
+        let r_hip_m = mp_pre[map.r_thigh].translation
+        let leg_reach = l_hip_m.distance(l_knee_m) + l_knee_m.distance(l_ank_m)
         let l_target_m = node_inv.transform_point3(l_ank_w)
         let r_target_m = node_inv.transform_point3(r_ank_w)
         let max_d = l_hip_m.distance(l_target_m).max(r_hip_m.distance(r_target_m))
         let safe_reach = leg_reach * 0.94
         if max_d > safe_reach {
-            let pel_drop = clamp(max_d - safe_reach, 0.0, 0.06)
-            lp.moves[ids.pelvis] = math.Vec3.new(lp.moves[ids.pelvis].x, lp.moves[ids.pelvis].y - pel_drop, lp.moves[ids.pelvis].z)
+            let max_drop_m = 0.06 / u.base_scale
+            let pel_drop = clamp(max_d - safe_reach, 0.0, max_drop_m)
+            let parent_rot = match model.bones[map.pelvis].parent {
+                .Some(p) => bone_model_rot(model, lp.turns, p)
+                .None => math.Quat.IDENTITY
+            }
+            let drop_local = parent_rot.inverse().mul_vec3(math.Vec3.new(0.0, -pel_drop, 0.0))
+            lp.moves[map.pelvis] = lp.moves[map.pelvis].add(drop_local)
         }
 
-        b3d.apply_leg_ik(model, mut lp.moves, mut lp.turns, lp.scales, ids.l_thigh, ids.l_shin, ids.l_foot, l_target_m, pole_m, soft_ik_cfg)
-        b3d.apply_leg_ik(model, mut lp.moves, mut lp.turns, lp.scales, ids.r_thigh, ids.r_shin, ids.r_foot, r_target_m, pole_m, soft_ik_cfg)
+        b3d.apply_leg_ik(model, mut lp.moves, mut lp.turns, lp.scales, map.l_thigh, map.l_shin, map.l_foot, l_target_m, pole_m, unit_ik_cfg)
+        b3d.apply_leg_ik(model, mut lp.moves, mut lp.turns, lp.scales, map.r_thigh, map.r_shin, map.r_foot, r_target_m, pole_m, unit_ik_cfg)
     }
 
     // Compute final model-space bone transforms and commit to runtime Node.bone_poses!
     let final_bones = b3d.local_to_model(model, lp, [])
-    s.scene.nodes[u.node].position = u.pos
-    s.scene.nodes[u.node].rotation = math.Vec3.new(0.0, u.yaw * RAD2DEG, -u.bank * RAD2DEG)
-    s.scene.nodes[u.node].scale = math.Vec3.splat(u.agent.scale_mul)
+    s.scene.nodes[u.node].position = render_pos
+    s.scene.nodes[u.node].rotation = quat_to_euler_yxz_deg(node_rot)
+    s.scene.nodes[u.node].scale = math.Vec3.splat(total_scale)
     s.scene.nodes[u.node].bone_poses = final_bones.clone()
     s.scene.nodes[u.shadow].position = math.Vec3.new(u.pos.x, FLOOR_Y + 0.015, u.pos.z)
     s.scene.nodes[u.shadow].hidden = u.tier == 0
 
     // Measure live telemetry in world space.
-    let pel_world = node_world.transform_point3(final_bones[ids.pelvis].translation)
-    let lh_w = node_world.transform_point3(final_bones[ids.l_thigh].translation)
-    let lk_w = node_world.transform_point3(final_bones[ids.l_shin].translation)
-    let lf_world = node_world.transform_point3(final_bones[ids.l_foot].translation)
-    let lt_world = node_world.transform_point3(final_bones[ids.l_toe].translation)
-    let rh_w = node_world.transform_point3(final_bones[ids.r_thigh].translation)
-    let rk_w = node_world.transform_point3(final_bones[ids.r_shin].translation)
-    let rf_world = node_world.transform_point3(final_bones[ids.r_foot].translation)
-    let rt_world = node_world.transform_point3(final_bones[ids.r_toe].translation)
-    let l_sole_y = (lf_world.y - u.ankle_h * u.agent.scale_mul).min(lt_world.y)
-    let r_sole_y = (rf_world.y - u.ankle_h * u.agent.scale_mul).min(rt_world.y)
+    let pel_world = node_world.transform_point3(final_bones[map.pelvis].translation)
+    let lh_w = node_world.transform_point3(final_bones[map.l_thigh].translation)
+    let lk_w = node_world.transform_point3(final_bones[map.l_shin].translation)
+    let lf_world = node_world.transform_point3(final_bones[map.l_foot].translation)
+    let lt_world = node_world.transform_point3(final_bones[l_toe_b].translation)
+    let rh_w = node_world.transform_point3(final_bones[map.r_thigh].translation)
+    let rk_w = node_world.transform_point3(final_bones[map.r_shin].translation)
+    let rf_world = node_world.transform_point3(final_bones[map.r_foot].translation)
+    let rt_world = node_world.transform_point3(final_bones[r_toe_b].translation)
+    let l_sole_y = (lf_world.y - scale_ankle).min(lt_world.y - scale_toe)
+    let r_sole_y = (rf_world.y - scale_ankle).min(rt_world.y - scale_toe)
     let l_meas = math.Vec3.new(lt_world.x, l_sole_y, lt_world.z)
     let r_meas = math.Vec3.new(rt_world.x, r_sole_y, rt_world.z)
 
