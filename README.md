@@ -165,10 +165,11 @@ Run the default build again before sharing or verifying the offline file.
 
 Use `--save FILE` and `--load FILE` to carry a checkpoint between scripted runs. Browser scripts use a dedicated test slot and start from an empty journal by default.
 
-- **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. Assign `HudStat.key` to make a counter clickable. List illustrated hints with `Hud.guide` rows (`HudLine`). Their pictures come from `icons.png` beside the scene, a row of squares picked by number, and a button's note shows on hover or keyboard focus. An optional `hud.css` beside the scene styles both packages. Use `Hud.menu_style` to give a menu a CSS class, `Hud.menu_caption` and `HudStat.caption` for short labels, and `Input.hover_key` for previews. The native window does not show the HUD yet.
+- **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) work in the browser and the [native game window](docs/native-hud.md). A button presses a key, so a script can do all that the mouse does. Assign `HudStat.key` to make a counter clickable. List hints with `Hud.guide` rows (`HudLine`). The browser adds illustrations from `icons.png` beside the scene, a row of squares picked by number. An optional `hud.css` styles both web packages. Use `Hud.menu_style` to give a menu a CSS class, `Hud.menu_caption` and `HudStat.caption` for short labels, and `Input.hover_key` for previews. The native layout uses text and colours.
 - **[`Stage.fx`](docs/rendering.md#effects-in-webgl)** draws browser particles, shields, fire and shock waves. For example, `s.fx.blast(at, 0xff7a20, 2.0)` throws hot fragments, sparks and smoke. They have their own random stream and stay out of the pose hash.
 
 - **`Stage.sound`** plays a sound by name, and `Stage.music` selects a piece. Use [blood-audio](https://github.com/machillef/blood-audio) `export` to write `sounds` beside the scene. WAV is the default; `--codec opus` reduces download size for browsers with Ogg Opus decoding. Both pack modes use the manifest. The browser respects `bus`, `cooldown` (ms, 40 if absent), `polyphony`, `priority` and `duck` (music attenuation in dB). Up to 32 effects play concurrently. After unlocking audio, `__B3D.volume("music", 0.5)` adjusts a bus from 0 to 1; custom effect buses feed `sfx`. `Stage.tone` and `Stage.noise` need no files.
+- **[Native sound effects](docs/native-sound.md)** are opt-in with `play_with_sound`. The Linux window mixes procedural cues and WAV samples through ALSA when available. Scripts stay silent.
 - **`Stage.spawn`** puts one more of a node in the scene while the game runs.
 - Not there yet: moving obstacles and ray-traced reflections in the WebGL2 backend.
 - `blood-3d pace SCENE` measures how fast a scene plays. The same `pace` call is available over MCP. It samples the live pose, bounds and draw work after ten warm-up frames. Run one measurement at a time. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
@@ -179,7 +180,7 @@ In [Tempest Ridge](games/tempest), drive a salvage crane through a storm. Recove
 
 - Click a crystal to drive around the rocks and lift it. You can queue the next trip while the arm is busy. Click the lighthouse to deliver the cargo.
 - Or steer with WASD or the arrows and hold Space near a case. Space also skips the opening. R restarts the run.
-- The three lights on the cab show remaining health. The lights over the lighthouse door count the crystals. The browser adds a HUD, sound effects and particles.
+- The three lights on the cab show remaining health. The lights over the lighthouse door count the crystals. Both windows show the HUD. The browser adds sound effects and particles.
 
 The [island](games/tempest/scene.json) uses only built-in geometry. The [rules](games/tempest/rules) run on both platforms. From the repository root, after building the native programs and the web game above, try these commands.
 
