@@ -20,6 +20,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - name: Install Blood
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
@@ -39,4 +40,16 @@ jobs:
           python3 tests/verify_consumer.py
       - name: Report Blood lint findings (advisory)
         continue-on-error: true
-        run: tools/verify --lint
+        run: |
+          # For a PR the first parent of the test merge is the base branch.
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            base="$RUNNER_TEMP/lint-base"
+            git worktree add --detach "$base" HEAD^1
+            if cmp -s <(grep toolchain: workspace.blood) <(grep toolchain: "$base/workspace.blood"); then
+              report="$RUNNER_TEMP/base-lint.json"
+              "$base/tools/build.sh" lint --json core/ app/ web/ pack/ games/ > "$report" || test "$?" = 1
+              exec tools/verify --lint "$report"
+            fi
+            echo "Toolchain changed; reporting candidate findings only."
+          fi
+          tools/verify --lint

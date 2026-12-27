@@ -44,8 +44,9 @@ tools/verify --lint ../base-lint.json
 
 Comparison counts occurrences by rule, file, definition, snippet and
 message. Moving a line alone does not mark it new. Use the same toolchain
-and directories for both reports. CI reports the candidate's findings
-in an advisory step. It does not compare baselines or block on warnings.
+and directories for both reports. The advisory CI step compares a PR's
+test merge with its first parent. On main and across toolchain changes
+it reports only the current findings. Warnings do not block a merge.
 
 For audio and WebGL event ordering, see the optional
 [TLA+ model and Tear reproducer](../tests/lifecycle/README.md).
