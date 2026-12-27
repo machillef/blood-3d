@@ -1,0 +1,152 @@
+/// One block of interleaved stereo per simulation tick. All mixing is offline.
+namespace b3d_app
+
+pub extern service SoundOutput {
+    fn open() -> u32 = "b3d_sound_open"
+    fn write(pcm: [i16]) -> i32 = "b3d_sound_write"
+    fn close() = "b3d_sound_close"
+}
+
+priv service Speaker {
+    fn open() -> bool
+    fn write(pcm: [i16]) -> i32
+    fn close()
+}
+
+priv layer Alsa: Speaker needs { SoundOutput } {
+    fn open() -> bool { SoundOutput.open() != 0 }
+    fn write(pcm: [i16]) -> i32 { SoundOutput.write(pcm) }
+    fn close() { SoundOutput.close() }
+}
+
+priv layer Muted: Speaker {
+    fn open() -> bool { false }
+    fn write(pcm: [i16]) -> i32 { 0 }
+    fn close() {}
+}
+
+priv const SOUND_RATE: f32 = 48000.0
+priv const SOUND_VOICES: u64 = 32
+
+priv struct Voice {
+    left: f32, right: f32
+    age: u64 = 0, length: u64 = 0
+    clip: Option<u64> = .None, step: f64 = 0.0
+    wave: u8 = 0, phase: f32 = 0.0, frequency: f32 = 0.0, sweep: f32 = 1.0
+    level: f32 = 0.35, decay: f32 = 1.0
+    filter: f32 = 0.0, low: f32 = 0.0
+}
+
+priv struct Sound {
+    active: bool = false
+    clips: Vec<Wave> = []
+    voices: Vec<Voice> = []
+    noise: std.rand.Rng = std.rand.seeded(12345)
+    pending: Vec<i16> = []
+}
+
+priv fn start_sound(scene: str) -> Sound needs { std.sys.Fs, Speaker } {
+    if !Speaker.open() { return Sound {} }
+    Sound { active: true, clips: sound_bank(scene), pending: Vec.with_capacity(3200) }
+}
+
+priv fn voice(gain: f32, pan: f32) -> Voice {
+    let g = gain.min(4.0)
+    let p = pan.max(-1.0).min(1.0)
+    Voice { left: g * (1.0 - p.max(0.0)), right: g * (1.0 + p.min(0.0)) }
+}
+
+priv fn trigger(mut s: Sound, cues: [b3d.Cue], samples: [b3d.Sample]) {
+    for c in cues {
+        if s.voices.len() >= SOUND_VOICES { return }
+        if !c.gain.is_finite() || c.gain <= 0.0 || !c.pan.is_finite() || !c.dur.is_finite() || c.dur <= 0.0 { continue }
+        if !c.freq0.is_finite() || !c.freq1.is_finite() { continue }
+        let v = voice(c.gain, c.pan)
+        v.length = (c.dur.min(5.0) * SOUND_RATE).round().max(1.0).to_u64()
+        v.decay = (-6.0 / v.length.to_f32()).exp()
+        let hz = c.freq0.max(20.0).min(20000.0)
+        if c.kind == .Noise {
+            v.filter = 1.0 - (-6.2831853 * hz / SOUND_RATE).exp()
+        } else {
+            v.wave = c.wave
+            v.frequency = hz / SOUND_RATE
+            v.sweep = (c.freq1.max(20.0).min(20000.0) / hz).pow(1.0 / v.length.to_f32())
+        }
+        s.voices.push(v)
+    }
+    for p in samples {
+        if s.voices.len() >= SOUND_VOICES { return }
+        if !p.gain.is_finite() || p.gain <= 0.0 || !p.pan.is_finite() || !p.rate.is_finite() || p.rate <= 0.0 { continue }
+        for i in 0..s.clips.len() {
+            if s.clips[i].id != p.id { continue }
+            let v = voice(p.gain, p.pan)
+            v.clip = .Some(i)
+            v.step = p.rate.max(0.25).min(4.0).to_f64() * s.clips[i].rate.to_f64() / SOUND_RATE.to_f64()
+            v.length = (s.clips[i].frames.to_f64() / v.step).ceil().to_u64()
+            s.voices.push(v)
+            break
+        }
+    }
+}
+
+priv fn synth(mut v: Voice, mut noise: std.rand.Rng) -> f32 {
+    let x = if v.filter > 0.0 {
+        v.low += v.filter * (noise.range_f32(-1.0, 1.0) - v.low)
+        v.low
+    } else {
+        let t = v.phase
+        v.phase += v.frequency
+        v.phase -= v.phase.floor()
+        v.frequency *= v.sweep
+        match v.wave {
+            1 => 1.0 - 4.0 * (t - 0.5).abs()
+            2 => 2.0 * t - 1.0
+            3 => if t < 0.5 { 1.0 } else { -1.0 }
+            _ => (6.2831853 * t).sin()
+        }
+    }
+    let level = v.level * (v.age.to_f32() / 48.0).min(1.0)
+    v.level *= v.decay
+    x * level
+}
+
+priv fn mix_voice(mut v: Voice, clips: [Wave], mut noise: std.rand.Rng, mut out: [f32]) {
+    for j in 0..std.num.min(out.len() / 2, v.length - v.age) {
+        let (l, r) = if v.clip is .Some(k) {
+            wave_frame(clips[k], v.age.to_f64() * v.step)
+        } else {
+            let x = synth(mut v, mut noise)
+            (x, x)
+        }
+        out[j * 2] += l * v.left
+        out[j * 2 + 1] += r * v.right
+        v.age += 1
+    }
+}
+
+/// Accumulate before clipping. Keep phase, envelope and resampling position across ticks.
+priv fn mix(mut s: Sound, frames: u64) requires frames <= 800 {
+    let out: [f32; 1600] = [0.0; 1600]
+    for i in 0..s.voices.len() {
+        mix_voice(mut s.voices[i], s.clips, mut s.noise, mut out[0..frames * 2])
+    }
+    s.voices.retain { v => v.age < v.length }
+    for i in 0..frames * 2 {
+        s.pending.push((out[i] * 32768.0).round().max(-32768.0).min(32767.0).to_i16())
+    }
+}
+
+priv fn sound_tick(mut s: Sound, cues: [b3d.Cue], samples: [b3d.Sample]) needs { Speaker } {
+    if !s.active { return }
+    trigger(mut s, cues, samples)
+    mix(mut s, 800)
+    let n = Speaker.write(s.pending)
+    if n < 0 || n.to_u64() * 2 > s.pending.len() { s.active = false; return }
+    // Retain at most one tick on a short write. Drop older audio on prolonged stalls.
+    let keep = std.num.min(1600u64, s.pending.len() - n.to_u64() * 2)
+    if keep > 0 {
+        let from = s.pending.len() - keep
+        s.pending.copy_within(0, from, keep)
+    }
+    s.pending.truncate(keep)
+}

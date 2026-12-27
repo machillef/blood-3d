@@ -1,0 +1,72 @@
+/// Load short RIFF/WAVE effects once, before the first tick.
+namespace b3d_app
+
+priv struct Wave {
+    id: str, rate: u32, channels: u64, frames: u64, pcm: Vec<f32>
+}
+
+priv fn read_wave(id: str, b: [u8]) -> Option<Wave> {
+    if b.len() < 12 || !std.bytes.eq(b[0..4], "RIFF") || !std.bytes.eq(b[8..12], "WAVE") { return .None }
+    if std.bytes.load_u32_le(b, 4).to_u64() + 8 != b.len() { return .None }
+    let (at, channels, width, rate, float) = (12u64, 0u64, 0u64, 0u32, false)
+    while at + 8 <= b.len() {
+        let tag = b[at..at + 4]
+        let n = std.bytes.load_u32_le(b, at + 4).to_u64()
+        at += 8
+        if at + n + n % 2 > b.len() { return .None }
+        if std.bytes.eq(tag, "fmt ") {
+            if n < 16 || channels != 0 { return .None }
+            let format = std.bytes.load_u16_le(b, at)
+            channels = std.bytes.load_u16_le(b, at + 2).to_u64()
+            rate = std.bytes.load_u32_le(b, at + 4)
+            let bits = std.bytes.load_u16_le(b, at + 14)
+            float = format == 3 && bits == 32
+            if !float && !(format == 1 && (bits == 16 || bits == 24 || bits == 32)) { return .None }
+            if channels < 1 || channels > 2 || rate < 8000 || rate > 192000 { return .None }
+            width = bits.to_u64() / 8
+            if std.bytes.load_u16_le(b, at + 12).to_u64() != width * channels { return .None }
+        } else if std.bytes.eq(tag, "data") {
+            if channels == 0 || n == 0 || n % (width * channels) != 0 { return .None }
+            let pcm: Vec<f32> = Vec.with_capacity(n / width)
+            for j in 0..n / width {
+                let i = at + j * width
+                let x = if float { std.f32.from_bits(std.bytes.load_u32_le(b, i)) }
+                    else if width == 2 { std.bytes.load_i16_le(b, i).to_f32() / 32768.0 }
+                    else if width == 3 { std.bytes.load_i24_le(b, i).to_f32() / 8388608.0 }
+                    else { std.bytes.load_i32_le(b, i).to_f32() / 2147483648.0 }
+                if !x.is_finite() { return .None }
+                pcm.push(x.max(-1.0).min(1.0))
+            }
+            return .Some(Wave { id: id.clone(), channels, rate, frames: n / (width * channels), pcm })
+        }
+        at += n + n % 2
+    }
+    .None
+}
+
+priv fn wave_frame(w: Wave, at: f64) -> (f32, f32) {
+    let i = std.num.min(at.to_u64(), w.frames - 1)
+    let t = (at - i.to_f64()).to_f32()
+    let a = i * w.channels
+    let b = std.num.min(i + 1, w.frames - 1) * w.channels
+    let l = w.pcm[a] + t * (w.pcm[b] - w.pcm[a])
+    if w.channels == 1 { return (l, l) }
+    (l, w.pcm[a + 1] + t * (w.pcm[b + 1] - w.pcm[a + 1]))
+}
+
+priv fn sound_bank(scene: str) -> Vec<Wave> needs { std.sys.Fs } {
+    let dir = std.path.join(b3d.folder(scene), "sounds")
+    let .Ok(raw) = try std.sys.Fs.read_regular_bounded_nofollow("$dir/manifest.json", 131072) else { return [] }
+    let .Ok(doc) = try std.json.decode_value_bytes(raw.view_of(), 16) else { return [] }
+    let .Object { keys, values } = b3d.at(doc, "sounds") else { return [] }
+    let bank: Vec<Wave> = []
+    let budget = 8388608u64
+    for i in 0..std.num.min(keys.len(), 64) {
+        let file = b3d.word(b3d.at(values[i], "files").at(0) ?? .Null, "file")
+        if !file.ends_with(".wav") || file.contains("/") || file.contains("\\") || file.contains("\0") { continue }
+        let .Ok(bytes) = try std.sys.Fs.read_regular_bounded_nofollow("$dir/$file", std.num.min(budget, 2097152)) else { continue }
+        budget -= bytes.len()
+        if read_wave(keys[i], bytes.view_of()) is .Some(wave) { bank.push(wave) }
+    }
+    bank
+}

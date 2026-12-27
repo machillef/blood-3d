@@ -1,0 +1,118 @@
+/// Tape cases run in the VM, including on machines without the window/GPU SDK.
+namespace b3d_app
+
+/// A padded metadata chunk precedes the data. All samples are synthetic.
+priv fn test_wave(format: u16, channels: u16, bits: u16, pcm: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes("RIFF"); b.push_u32_le(46 + pcm.len().to_u32())
+    b.push_bytes("WAVEfmt "); b.push_u32_le(16)
+    b.push_u16_le(format); b.push_u16_le(channels); b.push_u32_le(24000)
+    let stride = channels * (bits / 8)
+    b.push_u32_le(24000 * stride.to_u32()); b.push_u16_le(stride); b.push_u16_le(bits)
+    b.push_bytes("JUNK"); b.push_u32_le(1); b.push_u16_le(7)
+    b.push_bytes("data"); b.push_u32_le(pcm.len().to_u32()); b.push_bytes(pcm)
+    (move b).into_vec()
+}
+
+test "native sound reads the named effect beside the scene and pans resampled PCM" (seed: u64, mut t: std.Tape) {
+    provide { std.sys.MemFs } {
+        let wav = test_wave(1, 1, 16, [0,64, 0,192, 0,32, 0,0])
+        b3d.write_file("demo/sounds/one.wav", wav)?
+        b3d.write_file("demo/other.wav", wav)?
+        b3d.write_file("demo/sounds/manifest.json", r#"{"sounds":{
+            "bad":{"files":[{"file":"../other.wav"}]},
+            "absent":{"files":[{"file":"none.wav"}]},
+            "hit":{"files":[{"file":"one.wav"}]}},
+            "music":{"loop":{"files":[{"file":"one.wav"}]}}}"#)?
+        let s = Sound { clips: sound_bank("demo/scene.json") }
+        assert s.clips.len() == 1 && s.clips[0].id == "hit"
+        let side = seed % 2
+        let gain = if t.pick(2) == 0 { 1.0f32 } else { 0.5f32 }
+        b3d.write_file("demo/scene.json", r#"{"blood3d":1,"nodes":[]}"#)?
+        let stage = b3d.Stage.open("demo/scene.json")?
+        stage.sound("hit", 0.1, 0.0)
+        stage.sound("hit", gain, side.to_f32() * 2.0 - 1.0)
+        trigger(mut s, stage.cues, stage.samples)
+        mix(mut s, 10)
+        let expected: [i16; 10] = [16384,0,-16384,-4096,8192,4096,0,0,0,0]
+        for i in 0..10u64 {
+            assert s.pending[i * 2 + side] == (expected[i].to_f32() * gain).to_i16()
+            assert s.pending[i * 2 + 1 - side] == 0
+        }
+        assert s.voices.len() == 0
+    }
+}
+
+test "native sound stereo WAV formats, overlap, clipping and malformed input" (seed: u64, mut t: std.Tape) {
+    let wav = match seed % 3 {
+        0 => test_wave(1, 2, 24, [0,0,64, 0,0,224])
+        1 => test_wave(1, 2, 32, [0,0,0,64, 0,0,0,224])
+        _ => test_wave(3, 2, 32, [0,0,0,63, 0,0,128,190])
+    }
+    let .Some(w) = read_wave("a", wav) else { assert false; return }
+    let s = Sound { clips: [w] }
+    let a = [b3d.Sample { id: "a", rate: 2.0 }]
+    trigger(mut s, [], a)
+    mix(mut s, 1)
+    assert s.pending == [16384i16, -8192]
+    for _ in 0..5u64 { trigger(mut s, [], a) }
+    mix(mut s, 2)
+    assert s.pending == [16384i16, -8192, 32767, -32768, 0, 0]
+    // The negative voice must still cancel the full sum after the first three cross +1.
+    let .Some(inverse) = read_wave("b", test_wave(1, 2, 16, [0,192, 0,32])) else { assert false; return }
+    s.clips.push(inverse)
+    for _ in 0..3u64 { trigger(mut s, [], a) }
+    trigger(mut s, [], [b3d.Sample { id: "b", gain: 2.0, rate: 2.0 }])
+    mix(mut s, 1)
+    assert s.pending[6] == 16384 && s.pending[7] == -8192
+    assert read_wave("cut", wav[0..t.pick(wav.len())]).is_none()
+    assert read_wave("nan", test_wave(3, 1, 32, [0,0,192,127])).is_none()
+    assert read_wave("partial", test_wave(1, 2, 16, [0,1])).is_none()
+    assert read_wave("compressed", test_wave(7, 1, 16, [0,1])).is_none()
+}
+
+test "native sound waveforms and noise continue across blocks and end in silence" (seed: u64, mut t: std.Tape) {
+    let c = b3d.Cue { wave: (seed % 4).to_u8(), freq0: 6000.0, freq1: 6000.0, dur: 0.002, pan: -1.0, gain: 1.0 }
+    let n = b3d.Cue { kind: .Noise, freq0: 900.0, dur: 0.002, pan: 1.0 }
+    let (a, b) = (Sound {}, Sound {})
+    trigger(mut a, [c, n], [])
+    trigger(mut b, [c, n], [])
+    let cut = t.pick(95) + 1
+    mix(mut a, cut); mix(mut a, 100 - cut)
+    mix(mut b, 100)
+    assert a.pending == b.pending && a.voices.len() == 0
+    // At frame 10 the phase is 1/4 and the gain is 0.35 * 10/48 * exp(-6*10/96).
+    let expected: [i16; 4] = [1279, 0, -639, 1279]
+    assert (a.pending[20].to_i32() - expected[seed % 4].to_i32()).abs() <= 1
+    assert a.pending[0] == 0 && a.pending[1] == 0
+    assert a.pending[24] != 0 || a.pending[26] != 0
+    assert (for j in 0..96u64 { if a.pending[j * 2 + 1] != 0 { break true } } else { false })
+    for j in 192..200u64 { assert a.pending[j] == 0 }
+}
+
+priv layer ShortWrite(n: i32): Speaker {
+    fn open() -> bool { true }
+    fn write(pcm: [i16]) -> i32 { n }
+    fn close() {}
+}
+
+test "native sound bounds active voices and pending frames, and disables a failed device" (seed: u64, mut t: std.Tape) {
+    let s = Sound { active: true }
+    trigger(mut s, [b3d.Cue { gain: 0.0 }, b3d.Cue { dur: -1.0 }], [b3d.Sample { id: "missing" }])
+    assert s.voices.len() == 0
+    for _ in 0..33 + seed % 8 { trigger(mut s, [b3d.Cue { dur: 0.001 }], []) }
+    assert s.voices.len() == 32
+    let n = t.pick(800)
+    provide { ShortWrite(n.to_i32()) } { sound_tick(mut s, [], []) }
+    assert s.pending.len() == 2 * (800 - n) && s.voices.len() == 0
+    provide { ShortWrite(0) } { sound_tick(mut s, [], []) }
+    assert s.pending.len() == 1600
+    for x in s.pending { assert x == 0 }
+    provide { ShortWrite(-1) } { sound_tick(mut s, [], []) }
+    assert !s.active
+    provide { Muted, std.sys.Fs.Empty } {
+        let off = start_sound("scene.json")
+        sound_tick(mut off, [b3d.Cue {}], [])
+        assert !off.active && off.pending.len() == 0 && off.voices.len() == 0
+    }
+}
