@@ -54,6 +54,8 @@ if [[ -n $dest ]]; then
   git -C engine remote set-url origin "$repo"
   git -C engine remote set-branches origin '*'
   git submodule add -q "$repo" engine
+  git config -f .gitmodules submodule.engine.shallow true
+  git add .gitmodules
   git submodule absorbgitdirs engine
   game=game
   starter=engine/games/starter

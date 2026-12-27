@@ -1,6 +1,6 @@
 #!/bin/bash
 # Build blood-3d into build/. With arguments, pass them to blood: tools/build.sh test, tools/build.sh check, tools/build.sh lint.
-# From a consuming workspace: engine/tools/build.sh --game NAME [restore|web|check|test ...].
+# From a consuming workspace: engine/tools/build.sh --game NAME [restore|cli|web|check|test ...].
 # B3D_DEV=1 builds faster, for a slower program.
 # BLOOD_ENV may name a shell file that puts blood, BLOOD_CC and BLOOD_WASM_LD in the environment.
 set -euo pipefail
@@ -10,11 +10,12 @@ if [[ ${1:-} == --game ]]; then
   [[ $name =~ ^[a-z][a-z0-9_]*$ && -f game/package.blood && -f workspace.blood ]] ||
     { echo "Run --game NAME from the game workspace." >&2; exit 1; }
   shift 2
+  [[ engine -ef $engine ]] || { echo "Use the build script in this workspace's engine directory." >&2; exit 1; }
   targets=("$name:$name")
+  if (( $# > 1 )) && [[ $1 =~ ^(restore|cli|web)$ ]]; then echo "$1 takes no extra arguments" >&2; exit 1; fi
   case ${1:-} in
-    restore) [[ $# == 1 ]] || { echo "restore takes no extra arguments" >&2; exit 1; } ;;
-    web) [[ $# == 1 ]] || { echo "web takes no extra arguments" >&2; exit 1; }
-         exec "$engine/tools/build-web.sh" --project "${name}_web" game/scene.json "$name" ;;
+    cli) targets=(b3d_app:blood-3d); shift ;;
+    web) exec "$engine/tools/build-web.sh" --project "${name}_web" game/scene.json "$name" ;;
     test) shift; set -- test game/ "$@" ;;
   esac
 else
