@@ -1,0 +1,36 @@
+/// A lens control and a pressure wave on a board beside a pool.
+/// Built in a temporary consumer with the ordinary web entry point.
+namespace probe_rules
+
+pub struct Play {
+    ink: b3d.DecalSource, block: u64, restored: bool
+    focused: bool = true, hover: u8 = 0, clicks: u64 = 0
+    at: math.Vec3 = math.Vec3.ZERO
+}
+
+pub impl b3d.Game for Play {
+    fn start(mut s: b3d.Stage) -> Play fails { b3d.Fault } {
+        s.hud.buttons = [b3d.HudButton { key: 'f', label: "Focus" }]
+        Play { ink: s.decal_source("card")?, block: s.node("block")?, restored: s.progress == "clicked" }
+    }
+    fn tick(mut g: Play, mut s: b3d.Stage, i: b3d.Input) {
+        g.hover = i.hover_key
+        if i.hit('f') {
+            g.focused = !g.focused
+            s.scene.camera.aperture = if g.focused { 0.2 } else { 0.0 }
+            s.scene.nodes[g.block].hidden = !g.focused
+        }
+        if !i.left_hit() { return }
+        let .Some(at) = i.ground(s.scene.camera, 0.0) else { return }
+        g.clicks += 1
+        g.at = at
+        s.fx.decal(b3d.Decal { source: g.ink, at, radius: 1.0, life: 2.0 })
+        s.fx.blast(at.add(math.Vec3.Y.scale(0.32)), 0xed4f15, 1.2)
+        s.fx.ripple(at.add(math.Vec3.Y.scale(0.1)), 0xffaa33, 2.0, 0.5)
+        s.checkpoint("clicked")
+    }
+    fn tell(g: Play) -> std.json.Value {
+        b3d.obj().put("hover", b3d.count(g.hover.to_u64())).put("focused", b3d.flag(g.focused))
+            .put("clicks", b3d.count(g.clicks)).put("at", b3d.about3(g.at)).put("restored", b3d.flag(g.restored)).done()
+    }
+}

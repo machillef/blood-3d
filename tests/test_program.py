@@ -1201,31 +1201,6 @@ class Live(Program):
     def game(self, *args):
         return [str(Path(PROGRAM).with_name("lamplighter")), "--scene", str(ROOT / "games" / "lamplighter" / "scene.json"), *map(str, args)]
 
-    def test_arcane_campaign_survives_the_three_bosses(self):
-        game = ROOT / "games/arcane"
-        run = subprocess.run([Path(PROGRAM).with_name("arcane"), "--scene", game / "scene.json",
-                              "--keys", (game / "campaign.keys").read_text(), "--at", "23792,48148,72504"],
-                             capture_output=True, text=True, timeout=60, check=True)
-        wins = [s["game"] for s in json.loads(run.stdout)]
-        self.assertEqual([(g["chapter"], g["phase"], g["lives"], g["kills"]) for g in wins],
-                         [(1, "won", 20, 198), (2, "won", 20, 200), (3, "won", 17, 240)])
-
-    def test_arcane_can_rehearse_from_a_saved_wave(self):
-        save = self.dir / "save.json"
-
-        def run(keys, *options):
-            cmd = [Path(PROGRAM).with_name("arcane"), "--scene", ROOT / "games/arcane/scene.json", "--keys", keys, *options]
-            return json.loads(subprocess.run(cmd, capture_output=True, text=True, timeout=45, check=True).stdout)
-
-        run("1 n, 1 >, 1 1, 1 >, 1 u, 1 t, 1 n, 300", "--save", save)
-        first = run("1 n, 50", "--load", save)
-        self.assertEqual((first["game"]["towers"], first["game"]["gold"]), (1, 55))
-        self.assertFalse(first["game"]["fighting"])
-        samples = run("1 n, 200", "--load", save, "--at", "0,1,51")
-        self.assertEqual([s["tick"] for s in samples], [0, 1, 51])
-        self.assertEqual(first, samples[-1])
-        self.assertEqual(run("1 n, 50")["game"]["gold"], 170)
-
     def test_a_game_plays_the_same_from_a_script_every_time(self):
         run = lambda *more: json.loads(subprocess.run(self.game("--keys", "40 w, 1 e, 40 w, 1 e, 80 a, 20 w, 1 e, 200", *more), capture_output=True, text=True, timeout=120, check=True).stdout)
         first = run("--out", self.dir / "won.png")

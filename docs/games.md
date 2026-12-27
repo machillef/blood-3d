@@ -1,0 +1,155 @@
+# Build a game outside blood-3d
+
+## From an empty directory
+
+Use Linux, Git, Bash, Blood 0.0.24, clang, LLD (`wasm-ld`), curl,
+unzip and X11 development headers. A native window also needs X11
+and a Vulkan driver. Scripted play without pictures needs neither a
+display nor a GPU. The first dependency fetch needs network access.
+
+From a checkout of blood-3d, create a repository in an empty directory.
+A new `git init` with no commits or staged files also works.
+
+```sh
+tools/new-game.sh --external ../moonrunner moonrunner "Moon Runner"
+cd ../moonrunner
+./build.sh restore
+./build.sh check
+./build.sh test
+./build.sh
+./build.sh web
+./build.sh cli
+```
+
+The script uses the engine's committed HEAD, including when seeding the
+submodule from a local checkout. Use an engine revision others can fetch
+before sharing your game. Commit `game/`, `workspace.blood`, `package.lock`,
+`build.sh`, `.gitignore`, `.gitmodules` and the `engine` gitlink together.
+After a fresh game clone, start at `./build.sh restore`. The web build
+and pure checks can run without fetching the native SDK once the
+submodule is initialized.
+
+Open `dist/moonrunner.html` directly in desktop Chrome, or run
+`./build/moonrunner` in X11. Collect four gems with WASD or arrows.
+Press R to restart. Run from the game root. To check the game in a
+terminal, use the same keys the test uses.
+
+```sh
+./build/moonrunner --keys "60 a, 125 w, 125 d, 125 s" --at 0,60,185,310,435
+./build/moonrunner --keys "300, 1 r" --at 300,301
+```
+
+The first run ends at tick 435 with `gems: 4` and `phase: "won"`.
+The second shows `lost` then `play`. Each sample includes a pose hash,
+camera and the JSON returned by your game. Offsets are relative to the
+start of the script. A sample in the middle of a key hold does not
+generate another press.
+
+## Replace the rules
+
+Make changes in the generated project. Leave the native and WebAssembly
+entry points alone as long as the rules package and type keep their names.
+A stage holds the current scene. One unit is a metre and +Y is up.
+
+| Where | What to change |
+| --- | --- |
+| `game/scene.json` | Give each node a unique `id`. Use `position`, `rotation` in degrees, `scale`, `parent`, `material` and `shape`. Models are relative to this file. |
+| `game/rules/play.blood` | The generated `Play` implements `b3d.Game`. In `start`, look up actors once with `s.node("hero")?` and store indices in the game. |
+| `Play.tick` | One call per 1/60 second, after scene motion. Use `i.down('w')` for a hold, `i.hit('r')` for a press and `i.left_hit()` with `i.ground(s.scene.camera, 0.0)` to pick the ground. |
+| `Play.tell` | Return observable values such as score, position and phase. Use `b3d.obj().put("score", b3d.count(g.score)).done()` for a `u64` score. |
+| `game/rules/play_tests.blood` | Exercise your own inputs and outcomes through `b3d.rehearse<Play>` with `b3d.NoGpu`. Update the starter's test when you replace its rules. |
+| `game/main.blood` | The default scene path and native window title. The web title comes from the scene name. |
+
+For example, add these lines near the end of the generated tick after
+the hero moves. The camera will follow the player's position.
+
+```blood
+s.scene.camera.target = g.walker.at
+s.scene.camera.eye = g.walker.at.add(math.Vec3.new(0.0, 6.0, 7.0))
+```
+
+- Update `s.scene.nodes[index].position` directly for a flying actor.
+  `math.Vec3.new(x, y, z)`, `.add(v)`, `.sub(v)`, `.scale(k)`,
+  `.length()` and `.normalize_or_zero()` cover basic steering.
+- `s.spawn(index)` returns the index of a copy of one node. Children
+  stay with their original parent. Hide and reuse inactive instances
+  with `s.scene.nodes[index].hidden`. Spawning appends to the scene.
+- For walking, build walls once with stationary scenery visible and
+  call `Walker.walk` as in the starter. For fast movement, test the
+  segment traversed in a tick, rather than only its endpoint.
+- A `b3d.HudButton` produces the same key used by scripts. Give every
+  essential action a keyboard binding. The native window lacks browser
+  HUD and Web Audio. Try `s.tone(1, 440.0, 660.0, 0.2, 0.2, 0.0)` after
+  a click or key press. See [effects and sound banks](../README.md#browser-game-tools).
+- Use `s.checkpoint(value)` with a string. On the next start read
+  `s.progress` and handle empty or damaged records. Native replay takes
+  `--load` and `--save`. Browser saves share a key derived from the scene
+  name within an origin, so give the game its own name.
+
+## Add and inspect an asset
+
+These commands create an original GLB with the scene tools and add it
+beside the play area. You can substitute your own embedded GLB. Keep
+the path in the scene relative to `game/`. The packer copies referenced
+models and resolves duplicate basenames.
+
+```sh
+build/blood-3d guide
+build/blood-3d open build/marker.json --new
+build/blood-3d add build/marker.json --id marker --shape '{"kind":"cylinder","radius":0.24,"height":1.4}' --material '{"color":"#278eaf"}'
+build/blood-3d export build/marker.json --out game/marker.glb
+build/blood-3d audit game/marker.glb
+build/blood-3d add game/scene.json --id beacon --position '[-6,0,0]' --shape '{"kind":"model","file":"marker.glb"}'
+build/blood-3d validate game/scene.json
+build/blood-3d inspect game/scene.json
+./build.sh test
+./build.sh web
+```
+
+Inspect the returned findings as well as the exit status. Use
+`build/blood-3d mcp` for the same operations over stdio. See
+[the scene workflow](SKILL.md) for arguments and batching. Scene
+inspection reads the file. To inspect a running offline game in the
+browser console, open its URL with `#manual` and call `__B3D.tell()`.
+`__B3D.advance(60, true)` steps one second and draws the result.
+
+With [Playwright installed](verification.md#native-and-browser), compare
+the new build with native. Expect `nativeMatch` and `cameraMatch` to be
+true in `build/replay/report.json`. Use a fresh offline build for this
+check. A directory-only build leaves the previous HTML in place.
+
+```sh
+./build.sh
+node engine/tools/web-frame.mjs dist/moonrunner.html build/replay --native build/moonrunner \
+  --keys "60 a, 125 w, 125 d, 125 s" --at 0,60,185,310,435
+```
+
+## Try an engine change
+
+Blood 0.0.24 can fetch individual Git packages. The complete hosts also
+use the native SDK, the browser template and the packer. The game pins
+the whole repository once and lists just `engine/core`, `engine/app`,
+`engine/web` and `engine/pack` as workspace members alongside its own
+three packages. Blood's lock covers the remaining package dependencies.
+
+Use a clean submodule. Set `REV` to the full engine commit you want to
+test. To try an unpublished commit replace `origin` with the path to your
+engine checkout. Normal builds leave this selection alone.
+
+```sh
+git -C engine status --short
+git -C engine fetch origin "$REV"
+git -C engine switch --detach FETCH_HEAD
+./build.sh check
+./build.sh test
+./build.sh
+./build.sh web
+git add engine
+```
+
+If the engine changes Blood dependencies, align the workspace's Blood
+version, run `blood pkg lock` and review the lock diff as well. Run your
+game's integration tests before committing the pin. To abandon a trial
+before staging, `./build.sh restore` checks out the recorded gitlink.
+After staging, use `git restore --staged engine` first. Save any changes
+inside the submodule before switching.
