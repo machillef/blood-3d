@@ -134,6 +134,8 @@ try {
     await page.evaluate(() => { delete document.hidden; });
     assert.deepEqual(errors, []);
 
+    await checkStarterMotion(browser, htmlPath, outDir);
+
     // Exercise the host imports with a synthetic bank on a separate audio clock.
     const audio = await browser.newPage();
     await audio.setContent(readFileSync(new URL("../web/host/index.html", import.meta.url), "utf8"));
@@ -200,7 +202,6 @@ try {
     assert(Math.abs(mix.masterLevel - 0.5) < 0.001);
     assert(mix.muted === 0 && mix.audible > 0.001 && mix.sfx < 0.00001, JSON.stringify(mix));
     await audio.close();
-    await checkStarterMotion(browser, htmlPath, outDir);
     console.log(JSON.stringify({ mode, warm, mix, errors }));
   } else if (mode === "lamplighter") {
     // Walk to standing lantern, light it, walk to hanging, light it, walk to barrel lantern, light it -> dawn!
