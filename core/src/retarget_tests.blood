@@ -109,6 +109,92 @@ priv fn rt_make_mixamo_negz_rig() -> Model {
     Model { bones }
 }
 
+priv fn rt_arm_abduct_deg(u_pos: math.Vec3, f_pos: math.Vec3, out_dir: math.Vec3) -> f32 {
+    let d = f_pos.sub(u_pos)
+    std.f32.atan2(d.dot(out_dir), -d.y) * 180.0 / PI
+}
+
+priv fn rt_vec_angle_deg(a: math.Vec3, b: math.Vec3) -> f32 {
+    let ua = a.try_normalize() ?? math.Vec3.NEG_Y
+    let ub = b.try_normalize() ?? math.Vec3.NEG_Y
+    std.f32.acos(ua.dot(ub).max(-1.0).min(1.0)) * 180.0 / PI
+}
+
+priv fn rt_is_finite_unit_quat(q: math.Quat) -> bool {
+    let l = q.length()
+    q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && q.w.is_finite() && (l - 1.0).abs() < 1.0e-3
+}
+
+/// Builds a synthetic UE5 Manny / Tripo v3.5 rig facing `+X` with exact `abduct_deg`
+/// A-pose shoulder abduction, rotated `root` (`+90°` Y), arbitrary bone rolls, and `hand_l`/`hand_r` children.
+priv fn rt_make_ue5_apose_rig(height_scale: f32, abduct_deg: f32) -> Model {
+    let s = height_scale
+    let r_y90 = math.Quat.from_rotation_y(PI * 0.5)
+    let roll_pel = math.Quat.from_euler(.Yxz, 0.25, -0.18, 0.90)
+    let w_pel = r_y90.mul(roll_pel).normalize_or_identity()
+    let roll_ch = math.Quat.from_euler(.Yxz, 0.12, -0.05, -0.10)
+    let w_ch = w_pel.mul(roll_ch).normalize_or_identity()
+    let abd = abduct_deg * PI / 180.0
+    // In world space, +X facing has left = -Z and right = +Z.
+    // Rotating around +X by +abd moves (0, -1, 0) toward -Z (left); by -abd moves toward +Z (right).
+    let w_ua_l = math.Quat.from_rotation_x(abd).mul(math.Quat.from_euler(.Yxz, 0.4, -0.2, 0.3)).normalize_or_identity()
+    let w_ua_r = math.Quat.from_rotation_x(-abd).mul(math.Quat.from_euler(.Yxz, -0.5, 0.25, -0.35)).normalize_or_identity()
+    let l_ua_local = w_ch.inverse().mul(w_ua_l).normalize_or_identity()
+    let r_ua_local = w_ch.inverse().mul(w_ua_r).normalize_or_identity()
+    let l_down_world = math.Quat.from_rotation_x(abd).mul_vec3(math.Vec3.new(0.0, -0.24 * s, 0.0))
+    let r_down_world = math.Quat.from_rotation_x(-abd).mul_vec3(math.Vec3.new(0.0, -0.24 * s, 0.0))
+    let w_fa_l = w_ua_l.mul(math.Quat.from_euler(.Yxz, 0.15, 0.3, -0.2)).normalize_or_identity()
+    let w_fa_r = w_ua_r.mul(math.Quat.from_euler(.Yxz, -0.2, -0.25, 0.15)).normalize_or_identity()
+    let bones: Vec<Bone> = [
+        Bone { name: "Armature", parent: .None, move_by: math.Vec3.ZERO },
+        Bone { name: "root", parent: .Some(0), move_by: math.Vec3.ZERO, turn: r_y90 },
+        Bone { name: "pelvis", parent: .Some(1), move_by: math.Vec3.new(0.0, 0.85 * s, 0.0), turn: roll_pel },
+        Bone { name: "spine_01", parent: .Some(2), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, 0.16 * s, 0.0)) },
+        Bone { name: "spine_03", parent: .Some(3), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, 0.22 * s, 0.0)), turn: roll_ch },
+        Bone { name: "neck_01", parent: .Some(4), move_by: w_ch.inverse().mul_vec3(math.Vec3.new(0.0, 0.16 * s, 0.0)) },
+        Bone { name: "head", parent: .Some(5), move_by: w_ch.inverse().mul_vec3(math.Vec3.new(0.0, 0.10 * s, 0.0)) },
+        Bone { name: "thigh_l", parent: .Some(2), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.04 * s, -0.11 * s)) },
+        Bone { name: "calf_l", parent: .Some(7), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.38 * s, 0.0)) },
+        Bone { name: "foot_l", parent: .Some(8), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.36 * s, 0.0)) },
+        Bone { name: "ball_l", parent: .Some(9), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.10 * s, -0.07 * s, 0.0)) },
+        Bone { name: "thigh_r", parent: .Some(2), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.04 * s, 0.11 * s)) },
+        Bone { name: "calf_r", parent: .Some(11), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.38 * s, 0.0)) },
+        Bone { name: "foot_r", parent: .Some(12), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.0, -0.36 * s, 0.0)) },
+        Bone { name: "ball_r", parent: .Some(13), move_by: w_pel.inverse().mul_vec3(math.Vec3.new(0.10 * s, -0.07 * s, 0.0)) },
+        Bone { name: "upperarm_l", parent: .Some(4), move_by: w_ch.inverse().mul_vec3(math.Vec3.new(0.0, 0.10 * s, -0.22 * s)), turn: l_ua_local },
+        Bone { name: "lowerarm_l", parent: .Some(15), move_by: w_ua_l.inverse().mul_vec3(l_down_world), turn: w_ua_l.inverse().mul(w_fa_l).normalize_or_identity() },
+        Bone { name: "hand_l", parent: .Some(16), move_by: w_fa_l.inverse().mul_vec3(l_down_world) },
+        Bone { name: "upperarm_r", parent: .Some(4), move_by: w_ch.inverse().mul_vec3(math.Vec3.new(0.0, 0.10 * s, 0.22 * s)), turn: r_ua_local },
+        Bone { name: "lowerarm_r", parent: .Some(18), move_by: w_ua_r.inverse().mul_vec3(r_down_world), turn: w_ua_r.inverse().mul(w_fa_r).normalize_or_identity() },
+        Bone { name: "hand_r", parent: .Some(19), move_by: w_fa_r.inverse().mul_vec3(r_down_world) },
+    ]
+    Model { bones }
+}
+
+priv fn rt_arm_points(m: Model, bind_st: RtWorldState, anim_st: RtWorldState, map: HumanoidMap, is_left: bool) -> (math.Vec3, math.Vec3, math.Vec3, f32) {
+    let u = (if is_left { map.l_upperarm } else { map.r_upperarm }) ?? 0
+    let f = (if is_left { map.l_forearm } else { map.r_forearm }) ?? 0
+    let sh = anim_st.pos[u]
+    let el = anim_st.pos[f]
+    let upper_len = bind_st.pos[f].distance(bind_st.pos[u])
+    let hand_opt: Option<u64> = .None
+    for i in 0..m.bones.len() {
+        if m.bones[i].parent == .Some(f) && (m.bones[i].name == "hand_l" || m.bones[i].name == "hand_r") {
+            hand_opt = .Some(i)
+            break
+        }
+    }
+    let ha = if hand_opt is .Some(hi) {
+        anim_st.pos[hi]
+    } else {
+        let u_dir_bind = bind_st.pos[f].sub(bind_st.pos[u]).try_normalize() ?? math.Vec3.NEG_Y
+        let f_rot_delta = anim_st.rots[f].mul(bind_st.rots[f].inverse()).normalize_or_identity()
+        el.add(f_rot_delta.mul_vec3(u_dir_bind.scale(upper_len)))
+    }
+    let fore_len = ha.distance(el)
+    (sh, el, ha, upper_len + fore_len)
+}
+
 test "detect_humanoid_map supports biped, UE5 Manny, Tripo v3.1, and Mixamo conventions" {
     // 1. blood-3d Biped (+Z forward)
     let bip = build_biped(BipedStyle {})
@@ -182,7 +268,7 @@ test "detect_humanoid_map supports biped, UE5 Manny, Tripo v3.1, and Mixamo conv
 test "retarget_pose preserves bind pose on rotated bone-roll rig within 1e-4" {
     let src = build_biped(BipedStyle {})
     let .Some(sm) = detect_humanoid_map(src) else { assert false; return }
-    let dst = rt_make_ue5_x_rig(1.0)
+    let dst = rt_make_ue5_apose_rig(1.0, 0.0)
     let .Some(dm) = detect_humanoid_map(dst) else { assert false; return }
 
     let src_bind = bind_local_pose(src)
@@ -193,6 +279,163 @@ test "retarget_pose preserves bind pose on rotated bone-roll rig within 1e-4" {
         assert ret.moves[i].distance(dst_bind.moves[i]) < 1.0e-4
         assert rt_quat_diff_angle(ret.turns[i], dst_bind.turns[i]) < 1.0e-4
         assert ret.scales[i].distance(dst_bind.scales[i]) < 1.0e-4
+    }
+}
+
+test "detect_humanoid_map measures 40 deg A-pose abduction and retarget_pose relaxes arms inward" {
+    let src = build_biped(BipedStyle {})
+    let .Some(sm) = detect_humanoid_map(src) else { assert false; return }
+    let dst = rt_make_ue5_apose_rig(1.0, 40.0)
+    let .Some(dm) = detect_humanoid_map(dst) else { assert false; return }
+
+    // 1. Auto-measured bind abduction within ±3 deg of 40 deg.
+    let l_abd_deg = dm.l_arm_abduct_rad * 180.0 / PI
+    let r_abd_deg = dm.r_arm_abduct_rad * 180.0 / PI
+    assert (l_abd_deg - 40.0).abs() <= 3.0
+    assert (r_abd_deg - 40.0).abs() <= 3.0
+    // Biped itself has nearly vertical arms (~7 deg).
+    assert sm.l_arm_abduct_rad * 180.0 / PI < 12.0
+    assert sm.r_arm_abduct_rad * 180.0 / PI < 12.0
+
+    let out_l = math.Vec3.Y.cross(dm.forward).try_normalize() ?? math.Vec3.NEG_Z
+    let out_r = dm.forward.cross(math.Vec3.Y).try_normalize() ?? math.Vec3.Z
+    let .Some(lu) = dm.l_upperarm else { assert false; return }
+    let .Some(lf) = dm.l_forearm else { assert false; return }
+    let .Some(ru) = dm.r_upperarm else { assert false; return }
+    let .Some(rf) = dm.r_forearm else { assert false; return }
+
+    // 2. Retargeting bind pose relaxes BOTH arms strictly inward from 40 deg.
+    let ret_bind = retarget_pose(src, bind_local_pose(src), sm, dst, dm)
+    let w_bind_ret = local_to_model(dst, ret_bind, [])
+    let l_ret_deg = rt_arm_abduct_deg(w_bind_ret[lu].translation, w_bind_ret[lf].translation, out_l)
+    let r_ret_deg = rt_arm_abduct_deg(w_bind_ret[ru].translation, w_bind_ret[rf].translation, out_r)
+    assert l_ret_deg > 10.0 && l_ret_deg < 30.0
+    assert r_ret_deg > 10.0 && r_ret_deg < 30.0
+
+    // 3. Retargeting an animated walk_bio pose keeps arms well under 45 deg (no stiff T-pose).
+    let .Some(ci_bio) = find_clip(src, "walk_bio") else { assert false; return }
+    let src_walk = sample_clip_local(src, .Some(ci_bio), 0.22, false)
+    let ret_walk = retarget_pose(src, src_walk, sm, dst, dm)
+    let w_walk = local_to_model(dst, ret_walk, [])
+    let l_walk_deg = rt_arm_abduct_deg(w_walk[lu].translation, w_walk[lf].translation, out_l)
+    let r_walk_deg = rt_arm_abduct_deg(w_walk[ru].translation, w_walk[rf].translation, out_r)
+    assert l_walk_deg < 45.0 && r_walk_deg < 45.0
+
+    // 4. Negative control: retargeting biped onto itself produces zero arm relaxation.
+    let self_ret = retarget_pose(src, bind_local_pose(src), sm, src, sm)
+    let src_bind = bind_local_pose(src)
+    assert rt_quat_diff_angle(self_ret.turns[BP_L_UPPER], src_bind.turns[BP_L_UPPER]) < 1.0e-4
+    assert rt_quat_diff_angle(self_ret.turns[BP_R_UPPER], src_bind.turns[BP_R_UPPER]) < 1.0e-4
+}
+
+test "apply_arm_posture applies all 4 presets cleanly on +Z biped and +X UE5 A-pose rig" {
+    assert arm_posture_name(.Relaxed) == "A: Relaxed"
+    assert arm_posture_name(.Brute) == "B: Brute"
+    assert arm_posture_name(.Zombie) == "C: Zombie"
+    assert arm_posture_name(.Guard) == "D: Guard"
+    assert arm_posture_code(.Relaxed) == "a_relaxed"
+    assert arm_posture_code(.Brute) == "b_brute"
+    assert arm_posture_code(.Zombie) == "c_zombie"
+    assert arm_posture_code(.Guard) == "d_guard"
+
+    let rigs: [Model; 2] = [build_biped(BipedStyle {}), rt_make_ue5_apose_rig(1.0, 40.0)]
+    let postures: [ArmPosture; 4] = [.Relaxed, .Brute, .Zombie, .Guard]
+
+    for m in rigs {
+        let .Some(map) = detect_humanoid_map(m) else { assert false; return }
+        let bind = bind_local_pose(m)
+        let bind_st = rt_world_state(m, bind)
+        let fwd = map.forward
+        let out_l = math.Vec3.Y.cross(fwd).try_normalize() ?? math.Vec3.X
+        let out_r = fwd.cross(math.Vec3.Y).try_normalize() ?? math.Vec3.NEG_X
+        let .Some(lu) = map.l_upperarm else { assert false; return }
+        let .Some(lf) = map.l_forearm else { assert false; return }
+        let .Some(ru) = map.r_upperarm else { assert false; return }
+        let .Some(rf) = map.r_forearm else { assert false; return }
+
+        // Common invariants across all 4 postures, phases, and speeds:
+        // finite unit quaternions and zero disturbance on legs/pelvis/torso/head.
+        for posture in postures {
+            for phase in [0.0f32, 0.25, 0.5, 0.75] {
+                for speed_norm in [0.0f32, 1.0] {
+                    let p = bind.clone()
+                    apply_arm_posture(m, mut p, map, posture, phase, speed_norm)
+                    for i in 0..m.bones.len() {
+                        assert rt_is_finite_unit_quat(p.turns[i])
+                        let is_arm = i == lu || i == lf || i == ru || i == rf
+                        if !is_arm {
+                            assert rt_quat_diff_angle(p.turns[i], bind.turns[i]) < 1.0e-5
+                            assert p.moves[i].distance(bind.moves[i]) < 1.0e-5
+                        }
+                    }
+                }
+            }
+        }
+
+        // Relaxed (neutral quarter-phase): hangs down with small abduction (< 28 deg).
+        let p_rel = bind.clone()
+        apply_arm_posture(m, mut p_rel, map, .Relaxed, 0.25, 1.0)
+        let w_rel = rt_world_state(m, p_rel)
+        let (rl_sh, rl_el, rl_ha, _rl_len) = rt_arm_points(m, bind_st, w_rel, map, true)
+        let (rr_sh, rr_el, rr_ha, _rr_len) = rt_arm_points(m, bind_st, w_rel, map, false)
+        assert rl_el.y < rl_sh.y && rl_ha.y < rl_el.y
+        assert rr_el.y < rr_sh.y && rr_ha.y < rr_el.y
+        assert rt_arm_abduct_deg(rl_sh, rl_el, out_l) < 28.0
+        assert rt_arm_abduct_deg(rr_sh, rr_el, out_r) < 28.0
+        assert rt_arm_abduct_deg(rl_sh, rl_ha, out_l) < 28.0
+        assert rt_arm_abduct_deg(rr_sh, rr_ha, out_r) < 28.0
+
+        // Zombie: both hands reach strongly forward along map.forward (> 0.25 * arm_len).
+        let p_zom = bind.clone()
+        apply_arm_posture(m, mut p_zom, map, .Zombie, 0.25, 1.0)
+        let w_zom = rt_world_state(m, p_zom)
+        let (zl_sh, zl_el, zl_ha, zl_len) = rt_arm_points(m, bind_st, w_zom, map, true)
+        let (zr_sh, zr_el, zr_ha, zr_len) = rt_arm_points(m, bind_st, w_zom, map, false)
+        assert zl_ha.sub(zl_sh).dot(fwd) > 0.25 * zl_len
+        assert zr_ha.sub(zr_sh).dot(fwd) > 0.25 * zr_len
+        // Asymmetric undead sway: left and right heights/forward projections differ.
+        assert (zl_ha.y - zr_ha.y).abs() > 0.01 || (zl_el.sub(zl_sh).dot(fwd) - zr_el.sub(zr_sh).dot(fwd)).abs() > 0.01
+
+        // Brute: forearms lower than Zombie, wider than Relaxed, clearly bent elbows.
+        let p_bru = bind.clone()
+        apply_arm_posture(m, mut p_bru, map, .Brute, 0.25, 1.0)
+        let w_bru = rt_world_state(m, p_bru)
+        let (bl_sh, bl_el, bl_ha, _bl_len) = rt_arm_points(m, bind_st, w_bru, map, true)
+        let (br_sh, br_el, br_ha, _br_len) = rt_arm_points(m, bind_st, w_bru, map, false)
+        assert bl_ha.y < bl_el.y && bl_el.y < bl_sh.y
+        assert br_ha.y < br_el.y && br_el.y < br_sh.y
+        assert bl_ha.y < zl_ha.y && br_ha.y < zr_ha.y
+        assert bl_el.sub(bl_sh).dot(out_l) > rl_el.sub(rl_sh).dot(out_l) + 0.03
+        assert br_el.sub(br_sh).dot(out_r) > rr_el.sub(rr_sh).dot(out_r) + 0.03
+        assert bl_ha.sub(bl_sh).dot(out_l) > rl_ha.sub(rl_sh).dot(out_l) + 0.02
+        assert br_ha.sub(br_sh).dot(out_r) > rr_ha.sub(rr_sh).dot(out_r) + 0.02
+        assert rt_vec_angle_deg(bl_el.sub(bl_sh), bl_ha.sub(bl_el)) > 20.0
+        assert rt_vec_angle_deg(br_el.sub(br_sh), br_ha.sub(br_el)) > 20.0
+
+        // Guard: asymmetrical combat stance — left hand crosses closer to midline than right, bent elbows.
+        let p_grd = bind.clone()
+        apply_arm_posture(m, mut p_grd, map, .Guard, 0.25, 1.0)
+        let w_grd = rt_world_state(m, p_grd)
+        let (gl_sh, gl_el, gl_ha, _gl_len) = rt_arm_points(m, bind_st, w_grd, map, true)
+        let (gr_sh, gr_el, gr_ha, _gr_len) = rt_arm_points(m, bind_st, w_grd, map, false)
+        let gl_out = gl_ha.sub(gl_sh).dot(out_l)
+        let gr_out = gr_ha.sub(gr_sh).dot(out_r)
+        assert gl_out < 0.0
+        assert gr_out > 0.0
+        assert gl_out < gr_out - 0.15
+        let gl_bend = rt_vec_angle_deg(gl_el.sub(gl_sh), gl_ha.sub(gl_el))
+        let gr_bend = rt_vec_angle_deg(gr_el.sub(gr_sh), gr_ha.sub(gr_el))
+        assert gl_bend > 55.0 && gl_bend < 100.0
+        assert gr_bend > 35.0
+
+        // Counter-swing amplitude scales cleanly with speed_norm (0 = idle, 1 = walk).
+        let p_i0 = bind.clone(); apply_arm_posture(m, mut p_i0, map, .Relaxed, 0.0, 0.0)
+        let p_i1 = bind.clone(); apply_arm_posture(m, mut p_i1, map, .Relaxed, 0.5, 0.0)
+        let p_w0 = bind.clone(); apply_arm_posture(m, mut p_w0, map, .Relaxed, 0.0, 1.0)
+        let p_w1 = bind.clone(); apply_arm_posture(m, mut p_w1, map, .Relaxed, 0.5, 1.0)
+        let idle_sw = rt_quat_diff_angle(p_i0.turns[lu], p_i1.turns[lu])
+        let walk_sw = rt_quat_diff_angle(p_w0.turns[lu], p_w1.turns[lu])
+        assert walk_sw > idle_sw + 0.15
     }
 }
 
@@ -241,11 +484,12 @@ test "retarget_biped_clips scales pelvis bounce by hip height and calibrates hum
 
     let .Some(dm) = retarget_biped_clips(mut dst) else { assert false; return }
     assert find_clip(dst, "custom_idle").is_some()
-    for name in ["walk_naive", "walk_bio", "walk_iso", "walk_iso_heavy", "walk_iso_stalk", "hit", "limp"] {
-        assert find_clip(dst, name).is_some()
-    }
-
     let src = build_biped(BipedStyle {})
+    // Forward-compatible: every clip present on build_biped must be retargeted automatically.
+    assert src.clips.len() > 0
+    for sc in src.clips {
+        assert find_clip(dst, sc.name).is_some()
+    }
     let .Some(sm) = detect_humanoid_map(src) else { assert false; return }
     let .Some(src_bio) = find_clip(src, "walk_bio") else { assert false; return }
     let .Some(dst_bio) = find_clip(dst, "walk_bio") else { assert false; return }

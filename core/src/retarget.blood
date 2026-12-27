@@ -36,6 +36,19 @@ pub struct HumanoidMap {
     pub sole_y: f32
     /// Bind-pose ankle height above sole_y (metres).
     pub ankle_height: f32
+    /// Measured bind-pose abduction angle (radians) of left upper arm outward from -Y.
+    pub l_arm_abduct_rad: f32 = 0.0
+    /// Measured bind-pose abduction angle (radians) of right upper arm outward from -Y.
+    pub r_arm_abduct_rad: f32 = 0.0
+}
+
+/// Upper-body arm posture presets applied in model world space, independent of rig rolls.
+@derive(Copy, Eq)
+pub enum ArmPosture {
+    Relaxed,
+    Brute,
+    Zombie,
+    Guard,
 }
 
 priv struct RtWorldState {
@@ -53,15 +66,7 @@ priv struct RtSoleRef {
     vert: u64
 }
 
-priv const RT_BIPED_CLIPS: [str; 7] = [
-    "walk_naive",
-    "walk_bio",
-    "walk_iso",
-    "walk_iso_heavy",
-    "walk_iso_stalk",
-    "hit",
-    "limp",
-]
+priv const RT_TAU: f32 = 6.2831853
 
 // ---------------------------------------------------------------------------
 // Name normalization & bone lookup helpers
@@ -337,6 +342,10 @@ pub fn detect_humanoid_map(m: Model) -> Option<HumanoidMap> {
     let hip_height = (bind.pos[pelvis].y - sole_y).max(0.0)
     let ankle_avg_y = (bind.pos[l_foot].y + bind.pos[r_foot].y) * 0.5
     let ankle_height = (ankle_avg_y - sole_y).max(0.0)
+    let out_l = math.Vec3.Y.cross(forward).try_normalize() ?? math.Vec3.X
+    let out_r = forward.cross(math.Vec3.Y).try_normalize() ?? math.Vec3.NEG_X
+    let l_arm_abduct_rad = rt_measure_arm_abduct(bind.pos, l_upperarm, l_forearm, out_l)
+    let r_arm_abduct_rad = rt_measure_arm_abduct(bind.pos, r_upperarm, r_forearm, out_r)
 
     .Some(HumanoidMap {
         root,
@@ -362,7 +371,233 @@ pub fn detect_humanoid_map(m: Model) -> Option<HumanoidMap> {
         hip_height,
         sole_y,
         ankle_height,
+        l_arm_abduct_rad,
+        r_arm_abduct_rad,
     })
+}
+
+/// Measures bind-pose arm abduction angle (radians) outward from straight down (-Y)
+/// in the lateral/vertical plane spanned by `out_dir` and `-Y`.
+priv fn rt_measure_arm_abduct(
+    bind_pos: [math.Vec3],
+    upper_opt: Option<u64>,
+    fore_opt: Option<u64>,
+    out_dir: math.Vec3,
+) -> f32 {
+    let .Some(u) = upper_opt else { return 0.0 }
+    let .Some(f) = fore_opt else { return 0.0 }
+    if u >= bind_pos.len() || f >= bind_pos.len() { return 0.0 }
+    let d = bind_pos[f].sub(bind_pos[u])
+    let lat = d.dot(out_dir)
+    let down = -d.y
+    if lat * lat + down * down <= 1.0e-8 { return 0.0 }
+    std.f32.atan2(lat, down).max(0.0)
+}
+
+/// Display name for an `ArmPosture` preset.
+pub fn arm_posture_name(p: ArmPosture) -> str {
+    match p {
+        .Relaxed => "A: Relaxed"
+        .Brute => "B: Brute"
+        .Zombie => "C: Zombie"
+        .Guard => "D: Guard"
+    }
+}
+
+/// Stable short identifier code for an `ArmPosture` preset.
+pub fn arm_posture_code(p: ArmPosture) -> str {
+    match p {
+        .Relaxed => "a_relaxed"
+        .Brute => "b_brute"
+        .Zombie => "c_zombie"
+        .Guard => "d_guard"
+    }
+}
+
+priv fn rt_dir(fwd: math.Vec3, out: math.Vec3, c_fwd: f32, c_out: f32, c_down: f32) -> math.Vec3 {
+    fwd.scale(c_fwd).add(out.scale(c_out)).add(math.Vec3.new(0.0, -c_down, 0.0)).try_normalize() ?? math.Vec3.NEG_Y
+}
+
+priv fn rt_forearm_bind_dir(m: Model, bind: RtWorldState, u_idx: u64, f_idx: u64) -> math.Vec3 {
+    let f_pos = bind.pos[f_idx]
+    let u_dir = f_pos.sub(bind.pos[u_idx]).try_normalize() ?? math.Vec3.NEG_Y
+    for i in 0..m.bones.len() {
+        if m.bones[i].parent == .Some(f_idx) {
+            let nm = rt_normalize_name(m.bones[i].name)
+            if nm.contains("hand") || nm.contains("wrist") {
+                if bind.pos[i].sub(f_pos).try_normalize() is .Some(d) {
+                    return d
+                }
+            }
+        }
+    }
+    u_dir
+}
+
+priv fn rt_aim_arm(
+    m: Model,
+    mut pose: LocalPose,
+    bind: RtWorldState,
+    cur: RtWorldState,
+    u_idx: u64,
+    f_idx: u64,
+    target_u_dir: math.Vec3,
+    target_f_dir: math.Vec3,
+) {
+    if u_idx >= m.bones.len() || f_idx >= m.bones.len() { return }
+    if u_idx >= pose.turns.len() || f_idx >= pose.turns.len() { return }
+    let u_bind_dir = bind.pos[f_idx].sub(bind.pos[u_idx]).try_normalize() ?? math.Vec3.NEG_Y
+    let f_bind_dir = rt_forearm_bind_dir(m, bind, u_idx, f_idx)
+
+    let u_swing = math.Quat.from_rotation_arc(u_bind_dir, target_u_dir).normalize_or_identity()
+    let desired_u_w = u_swing.mul(bind.rots[u_idx]).normalize_or_identity()
+    let u_parent_rot = if m.bones[u_idx].parent is .Some(p) && p < cur.rots.len() {
+        cur.rots[p]
+    } else {
+        math.Quat.IDENTITY
+    }
+    pose.turns[u_idx] = u_parent_rot.inverse().mul(desired_u_w).normalize_or_identity()
+
+    let f_carried_dir = u_swing.mul_vec3(f_bind_dir).try_normalize() ?? target_u_dir
+    let f_carried_rot = u_swing.mul(bind.rots[f_idx]).normalize_or_identity()
+    let f_swing = math.Quat.from_rotation_arc(f_carried_dir, target_f_dir).normalize_or_identity()
+    let desired_f_w = f_swing.mul(f_carried_rot).normalize_or_identity()
+
+    let f_parent_rot = if m.bones[f_idx].parent == .Some(u_idx) {
+        desired_u_w
+    } else if m.bones[f_idx].parent is .Some(fp) && fp < cur.rots.len() {
+        if rt_is_ancestor(m, u_idx, fp) {
+            let u_delta = desired_u_w.mul(cur.rots[u_idx].inverse()).normalize_or_identity()
+            u_delta.mul(cur.rots[fp]).normalize_or_identity()
+        } else {
+            cur.rots[fp]
+        }
+    } else {
+        math.Quat.IDENTITY
+    }
+    pose.turns[f_idx] = f_parent_rot.inverse().mul(desired_f_w).normalize_or_identity()
+}
+
+priv fn rt_posture_targets(
+    posture: ArmPosture,
+    is_left: bool,
+    fwd: math.Vec3,
+    out: math.Vec3,
+    abduct_rad: f32,
+    phase: f32,
+    speed_norm: f32,
+) -> (math.Vec3, math.Vec3) {
+    let sp = speed_norm.max(0.0).min(1.0)
+    let ph = (phase - phase.floor()) * RT_TAU
+    let (sn, cs) = std.f32.sin_cos(ph)
+    // Anti-phase to legs: at phase = 0 left leg strikes forward, so left arm swings back (-cs).
+    let side_sw = if is_left { -cs } else { cs }
+    let breath = sn * (1.0 - sp)
+    // Keep slight shoulder/torso clearance on wide A-pose models without leaving arms splayed.
+    let clr = ((abduct_rad - 0.14).max(0.0) * 0.18).min(0.10)
+
+    match posture {
+        .Relaxed => {
+            let swing = 0.03 + 0.34 * sp
+            let u_fwd = side_sw * swing
+            let u_out = 0.14 + clr * 0.6 + 0.025 * breath
+            let u_down = 0.98
+            let f_fwd = u_fwd + 0.32 + 0.10 * side_sw.max(0.0) * sp
+            let f_out = u_out - 0.03
+            let f_down = 0.94
+            (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
+        }
+        .Brute => {
+            let swing = 0.04 + 0.26 * sp
+            let u_fwd = 0.16 + side_sw * swing
+            let u_out = 0.44 + clr * 0.8 + 0.035 * breath
+            let u_down = 0.88
+            let f_fwd = u_fwd + 0.56 + 0.08 * side_sw.max(0.0) * sp
+            let f_out = 0.22 + clr * 0.5
+            let f_down = 0.72
+            (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
+        }
+        .Zombie => {
+            let swing = 0.05 + 0.16 * sp
+            let sway_k = 0.4 + 0.6 * sp
+            if is_left {
+                let u_fwd = 0.86 + (-cs) * swing
+                let u_out = 0.08 + clr * 0.45 + 0.04 * sn * sway_k
+                let u_down = 0.46 + 0.08 * sn * sway_k
+                let f_fwd = 0.82 + 0.06 * sn * sway_k
+                let f_out = 0.02
+                let f_down = 0.58 + 0.08 * cs * sway_k
+                (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
+            } else {
+                let u_fwd = 0.82 + cs * swing * 0.85
+                let u_out = 0.12 + clr * 0.45 - 0.03 * cs * sway_k
+                let u_down = 0.54 + 0.07 * cs * sway_k
+                let f_fwd = 0.76 - 0.05 * cs * sway_k
+                let f_out = 0.04
+                let f_down = 0.66 - 0.06 * sn * sway_k
+                (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
+            }
+        }
+        .Guard => {
+            if is_left {
+                // Shield / cross-chest guard (~79 deg elbow bend, tucked across midline).
+                let u_fwd = 0.26 + (-cs) * (0.04 + 0.10 * sp)
+                let u_out = 0.14 + clr * 0.5
+                let u_down = 0.94
+                let f_fwd = 0.68 + (-cs) * (0.04 + 0.08 * sp)
+                let f_out = -0.72
+                let f_down = 0.12 + 0.05 * breath
+                (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
+            } else {
+                // Weapon-ready poised at side (~56 deg elbow bend, clear forward thrust line).
+                let u_fwd = -0.04 + cs * (0.04 + 0.16 * sp)
+                let u_out = 0.28 + clr * 0.6
+                let u_down = 0.95
+                let f_fwd = 0.80 + cs * (0.04 + 0.12 * sp)
+                let f_out = 0.20 + clr * 0.4
+                let f_down = 0.56
+                (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
+            }
+        }
+    }
+}
+
+/// Applies an upper-body `ArmPosture` preset in model world space, completely independent
+/// of rig local bone rolls or bind-pose A-pose abduction. Only `upperarm` and `forearm`
+/// rotations are modified; all other bones remain untouched.
+pub fn apply_arm_posture(
+    m: Model,
+    mut pose: LocalPose,
+    map: HumanoidMap,
+    posture: ArmPosture,
+    phase: f32,
+    speed_norm: f32,
+) {
+    if m.bones.len() == 0 { return }
+    let bind = rt_world_state(m, bind_local_pose(m))
+    let cur = rt_world_state(m, pose)
+
+    let base_fwd = math.Vec3.new(map.forward.x, 0.0, map.forward.z).try_normalize() ?? math.Vec3.Z
+    // Follow horizontal yaw of the chest/spine so arms ride naturally with torso counter-rotation.
+    let chest_idx = map.chest ?? map.spine ?? map.pelvis
+    let fwd = if chest_idx < cur.rots.len() && chest_idx < bind.rots.len() {
+        let ch_delta = cur.rots[chest_idx].mul(bind.rots[chest_idx].inverse()).normalize_or_identity()
+        let turned = ch_delta.mul_vec3(base_fwd)
+        math.Vec3.new(turned.x, 0.0, turned.z).try_normalize() ?? base_fwd
+    } else {
+        base_fwd
+    }
+    let out_l = math.Vec3.Y.cross(fwd).try_normalize() ?? math.Vec3.X
+    let out_r = fwd.cross(math.Vec3.Y).try_normalize() ?? math.Vec3.NEG_X
+
+    if map.l_upperarm is .Some(lu) && map.l_forearm is .Some(lf) {
+        let (tu, tf) = rt_posture_targets(posture, true, fwd, out_l, map.l_arm_abduct_rad, phase, speed_norm)
+        rt_aim_arm(m, mut pose, bind, cur, lu, lf, tu, tf)
+    }
+    if map.r_upperarm is .Some(ru) && map.r_forearm is .Some(rf) {
+        let (tu, tf) = rt_posture_targets(posture, false, fwd, out_r, map.r_arm_abduct_rad, phase, speed_norm)
+        rt_aim_arm(m, mut pose, bind, cur, ru, rf, tu, tf)
+    }
 }
 
 /// Y-axis rotation (radians) needed to turn a model's bind-pose `forward` onto canonical `+Z`.
@@ -398,6 +633,14 @@ pub fn retarget_pose(
     }
 
     let scale_r = if src_map.hip_height > 1.0e-5 { dst_map.hip_height / src_map.hip_height } else { 1.0 }
+    // Relax excessive target bind A-pose abduction relative to the source rig so Tripo/UE5
+    // arms (~35-42 deg) drop to a natural hanging/swinging angle instead of splaying wide.
+    let dst_fwd = math.Vec3.new(dst_map.forward.x, 0.0, dst_map.forward.z).try_normalize() ?? math.Vec3.Z
+    let relax_l = (dst_map.l_arm_abduct_rad - src_map.l_arm_abduct_rad - 0.14).max(0.0) * 0.65
+    let relax_r = (dst_map.r_arm_abduct_rad - src_map.r_arm_abduct_rad - 0.14).max(0.0) * 0.65
+    let q_adduct_l = math.Quat.from_axis_angle(dst_fwd, -relax_l).normalize_or_identity()
+    let q_adduct_r = math.Quat.from_axis_angle(dst_fwd, relax_r).normalize_or_identity()
+
     let dst_world_rot: Vec<math.Quat> = Vec.filled(n, math.Quat.IDENTITY)
     let dst_world_scl: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ONE)
 
@@ -408,7 +651,14 @@ pub fn retarget_pose(
         if mapped_src[i] is .Some(s_idx) {
             let delta_src = src_anim.rots[s_idx].mul(src_bind.rots[s_idx].inverse()).normalize_or_identity()
             let delta_dst = r_align.mul(delta_src).mul(r_align_inv).normalize_or_identity()
-            let desired_w = delta_dst.mul(dst_bind.rots[i]).normalize_or_identity()
+            let base_w = if (dst_map.l_upperarm == .Some(i) || dst_map.l_forearm == .Some(i)) && relax_l > 0.0 {
+                q_adduct_l.mul(dst_bind.rots[i]).normalize_or_identity()
+            } else if (dst_map.r_upperarm == .Some(i) || dst_map.r_forearm == .Some(i)) && relax_r > 0.0 {
+                q_adduct_r.mul(dst_bind.rots[i]).normalize_or_identity()
+            } else {
+                dst_bind.rots[i]
+            }
+            let desired_w = delta_dst.mul(base_w).normalize_or_identity()
             out.turns[i] = p_rot.inverse().mul(desired_w).normalize_or_identity()
         }
         if i == dst_map.pelvis && src_map.pelvis < src_model.bones.len() {
@@ -466,13 +716,14 @@ pub fn retarget_clip(
 }
 
 /// Detects `dst_model`'s `HumanoidMap`, builds the canonical procedural biped source rig,
-/// and appends retargeted gait/hit clips onto `dst_model.clips` without overwriting any
-/// clips already present on `dst_model`.
+/// and retargets all clips present on `build_biped` onto `dst_model.clips` without overwriting
+/// any clip names already present on `dst_model`.
 pub fn retarget_biped_clips(mut dst_model: Model) -> Option<HumanoidMap> {
     let .Some(dst_map) = detect_humanoid_map(dst_model) else { return .None }
     let src_model = build_biped(BipedStyle {})
     let .Some(src_map) = detect_humanoid_map(src_model) else { return .None }
-    for clip_name in RT_BIPED_CLIPS {
+    for src_clip in src_model.clips {
+        let clip_name = src_clip.name
         if find_clip(dst_model, clip_name).is_some() { continue }
         if retarget_clip(src_model, clip_name, src_map, dst_model, dst_map, 61) is .Some(clip) {
             dst_model.clips.push(clip)
