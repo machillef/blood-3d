@@ -32,7 +32,7 @@ class NewGame(unittest.TestCase):
         self.assertFalse(any("starter" in t.replace(title, "").lower() for t in texts))
         self.assertEqual(json.loads((game / "scene.json").read_text())["name"], title)
         self.assertIn('"games/moonrunner", "games/moonrunner/rules", "games/moonrunner/web"', (self.copy / "workspace.blood").read_text())
-        self.assertIn(" moonrunner:moonrunner;", (self.copy / "tools" / "build.sh").read_text())
+        self.assertEqual((self.copy / "tools/build.sh").read_bytes(), (ROOT / "tools/build.sh").read_bytes())
         self.assertEqual(self.make("moonrunner", "Again").returncode, 1)
 
     def test_refuses_and_changes_nothing(self):

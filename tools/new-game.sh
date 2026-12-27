@@ -26,6 +26,5 @@ while IFS= read -r -d '' f; do
   printf '%s\n' "${text//Starter/"$title"}" > "$f"
 done < <(find "games/$name" -type f -print0)
 sed -i "s|\"games/starter/web\"|&, \"games/$name\", \"games/$name/rules\", \"games/$name/web\"|" workspace.blood
-sed -i "s|starter:starter|& $name:$name|" tools/build.sh
 echo "games/$name is ready. The rules are in games/$name/rules/play.blood, the world in games/$name/scene.json."
 echo "In the browser: tools/build-web.sh ${name}_web games/$name/scene.json $name \"$title\" && open dist/$name.html"
