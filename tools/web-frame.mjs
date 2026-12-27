@@ -1,5 +1,5 @@
 // Replay the native --keys notation in a real browser. All probes live in this test process.
-// node tools/web-frame.mjs dist/arcane.html build/frame --keys "1 n, 60" --views lit,ao --profile 90
+// node tools/web-frame.mjs dist/starter.html build/frame --keys "45 a, 15 w" --views lit,ao --profile 90
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -14,10 +14,10 @@ const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   note: string, keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
   states: { type: "boolean" }, "no-hud": { type: "boolean" },
-  frames: string, step: string, profile: string, native: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
+  frames: string, step: string, profile: string, native: string, scene: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
 const [file, dir] = positionals;
-assert.ok(file && dir, "Use web-frame.mjs <game.html> <out-dir> [--keys '1 n, 60'] [--profile 90]");
+assert.ok(positionals.length === 2 && file && dir, "Use web-frame.mjs <game.html> <out-dir> [--keys '1 n, 60'] [--profile 90]");
 const [width, height] = (values.size ?? "1280x720").split("x").map(Number);
 let clip;
 if (values.clip !== undefined) {
@@ -30,6 +30,7 @@ if (values.clip !== undefined) {
 }
 const frames = Number(values.frames ?? 1), step = Number(values.step ?? 1), count = Number(values.profile ?? 0);
 assert.ok([width, height, frames, step, count + 1].every(n => Number.isSafeInteger(n) && n > 0));
+assert.ok(!values.scene || values.native, "--scene specifies the scene for --native");
 assert.ok(!values.live || count > 0, "--live needs --profile <frames>");
 assert.ok(!values.states || (!count && !values.views), "--states skips captures and profiling");
 assert.ok(!values.half || !values.ldr, "Choose --ldr or --half");
@@ -81,6 +82,9 @@ const repo = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
 });
 const captureRevision = repo.status === 0 ? repo.stdout.trim() : undefined;
 mkdirSync(dir, { recursive: true });
+// Once we start writing this run, a failure must not leave a previous verdict.
+const output = resolve(dir, "report.json");
+writeFileSync(output, JSON.stringify({ incomplete: true, htmlSha256 }) + "\n");
 const browser = await chromium.launch({
   headless: !process.env.B3D_HEADED, executablePath: process.env.B3D_CHROME,
   chromiumSandbox: true, args: flags,
@@ -136,7 +140,11 @@ try {
   }, values.quality);
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
   const report = { browser: browser.version(), flags, bytes, htmlSha256, captureRevision, note: values.note,
-    ...info, hud, clip, relight, frames: [] };
+    ...info, hud, clip, relight, frames: [], imageSha256: {} };
+  const capture = async name => {
+    const png = await page.screenshot({ clip, path: resolve(dir, name) });
+    report.imageSha256[name] = createHash("sha256").update(png).digest("hex");
+  };
   let cursor = 0, elapsed = 0, held = [];
   for (const [i, stop] of offsets.entries()) {
     // Split holds at sample boundaries without turning them into repeated presses.
@@ -178,10 +186,10 @@ try {
         b.advance(0, true);
       }, view);
       const name = view + "-" + String(i).padStart(4, "0");
-      await page.screenshot({ clip, path: resolve(dir, name + ".png") });
+      await capture(name + ".png");
       for (const [k, changes] of (relight ?? []).entries()) {
         await page.evaluate(patch => window.__B3D.relight(patch), changes);
-        await page.screenshot({ clip, path: resolve(dir, name + "-light-" + (k+1) + ".png") });
+        await capture(name + "-light-" + (k+1) + ".png");
       }
     }
   }
@@ -189,15 +197,22 @@ try {
     const script = keys ? [keys] : [];
     for (let n = tail; n > 0; n -= 100000) script.push(Math.min(n, 100000));
     const args = ["--keys", script.join(", ") || "1", "--at", offsets.join(",")];
+    if (values.scene) args.push("--scene", values.scene);
     if (values.load) args.push("--load", values.load);
     const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8", maxBuffer: 16 << 20 }));
-    const state = ({ tick, hash, game }) => ({ tick, hash, game });
+    const state = ({ tick, hash, game }) => {
+      assert.ok(Number.isSafeInteger(tick) && hash && game !== undefined, "Incomplete replay state");
+      return { tick, hash, game };
+    };
     assert.deepEqual(report.frames.map(state), native.map(state));
     report.nativeMatch = true;
     // Native rehearsals use 16:9. Other viewports can frame the same pose differently.
-    if (width*9 === height*16 && native[0].camera && report.frames[0].camera) {
+    if (width*9 === height*16 && [...native, ...report.frames].every(f => f.camera)) {
       assert.deepEqual(report.frames.map(f => f.camera), native.map(f => f.camera));
       report.cameraMatch = true;
+    } else {
+      report.cameraMatch = null;
+      console.warn("SKIP camera comparison (requires 16:9 and camera data on both builds)");
     }
   }
   if (values.save) {
@@ -208,7 +223,7 @@ try {
   if (count) report.profile = await page.evaluate(profile, { count, passes: values.passes, live: values.live });
   assert.equal(await page.evaluate(() => document.querySelector("#gl").getContext("webgl2").getError()), 0);
   assert.deepEqual(errors, []);
-  writeFileSync(resolve(dir,"report.json"), JSON.stringify(report, null, 2) + "\n");
+  writeFileSync(output, JSON.stringify(report, null, 2) + "\n");
   console.log(JSON.stringify({ ...report, frames: offsets.length > 1 ? [report.frames[0], report.frames.at(-1)] : report.frames }));
 } finally {
   await browser.close();

@@ -12,8 +12,8 @@ Capture the same script with two builds. For example, save the first
 game as `build/before.html`, build the next one and run this pair.
 
 ```sh
-node tools/web-frame.mjs build/before.html build/before --keys "1 n, 60" --frames 8 --step 1 --quality high --no-hud
-node tools/web-frame.mjs dist/arcane.html build/after --keys "1 n, 60" --frames 8 --step 1 --quality high --no-hud
+node tools/web-frame.mjs build/before.html build/before --keys "45 a, 15 w" --frames 8 --step 1 --quality high --no-hud
+node tools/web-frame.mjs dist/starter.html build/after --keys "45 a, 15 w" --frames 8 --step 1 --quality high --no-hud
 python3 tools/compare-frames.py build/before build/after --view lit
 ```
 
@@ -21,24 +21,33 @@ python3 tools/compare-frames.py build/before build/after --view lit
 Use the standalone HTML for comparisons so this includes the assets and
 WebAssembly. `captureRevision` identifies the checkout running the tool
 when Git is available. It may differ from the revision that built the game.
+Each capture records its PNG digests in `imageSha256`. A failed capture
+marks the report incomplete. A `--states` replay records no PNGs. Neither
+can endorse an image left by a previous run. Pass `--allow-legacy` only
+to compare historical reports without these digests. In that case
+`imagesChecked` is false and you must verify provenance separately.
 Use `--note "unmodified shadow filter"` to label a trial or local patch.
 
 The capture tool isolates the script from desktop input. In a headed
 browser even a stationary pointer can move the camera during a screenshot.
 `--no-hud` hides the overlay, including bars, damage numbers and gradients.
-Leave it out when evaluating gameplay. With `--native build/arcane`, the
+Leave it out when evaluating gameplay. With `--native build/starter`, the
 tool compares each tick, pose and game state against one native rehearsal.
-At 16:9 it also checks cameras if both builds report them.
+At 16:9 it also checks cameras if both builds report them. Check
+`cameraMatch` for an explicit match or a skipped comparison. Pass
+`--scene path/to/scene.json` with `--native` to override the executable's
+default scene. The browser always uses its packed scene.
 
-For example, move over a tower site, click it once and buy the first
-tower. The four-tick segment clicks on tick 64, including when sampled
-twice. Movement uses normalized viewport coordinates. A trailing
-`:right` sends a right click. The pointer stays put during later key
-presses. Use the real browser input tests for DOM buttons and tooltips.
+For a game with pointer controls, move over a target, then click once.
+This example skips the opening with Space, moves the pointer to the
+first crate, then clicks on tick 4, including when sampling that
+segment twice. Coordinates are normalized. A trailing `:right` sends
+a right click. The pointer stays put during later key presses. Use
+real browser input tests for DOM buttons and tooltips.
 
 ```sh
-node tools/web-frame.mjs dist/arcane.html build/site --native build/arcane \
-  --keys "1 n, 60, 2 @0.448:0.613, 4 @0.448:0.613:left, 1 1" --at 63,64,67,68
+node tools/web-frame.mjs dist/tempest.html build/pick --native build/tempest \
+  --keys "1 _, 2 @0.263:0.536, 4 @0.263:0.536:left, 100" --at 3,4,7,107
 ```
 
 The optional comparison script uses NumPy and Pillow. It checks the
@@ -71,7 +80,7 @@ For repeatable comparisons write a JSON array to `build/lights.json`.
 ```
 
 ```sh
-node tools/web-frame.mjs dist/arcane.html build/light-test --keys "1 n, 60" \
+node tools/web-frame.mjs dist/starter.html build/light-test --keys "45 a, 15 w" \
   --quality high --views lit,indirect --relight build/lights.json
 ```
 
