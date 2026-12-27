@@ -1,0 +1,194 @@
+/// Unit & quantitative bake-off tests for `core/src/biped.blood`.
+namespace b3d
+
+priv fn bp_test_model() -> Model {
+    build_biped(BipedStyle {})
+}
+
+priv fn bp_is_finite_v3(v: math.Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+test "biped skeleton contract, geometry budget, weights, sole ground and value gradient" {
+    let m = bp_test_model()
+    let expected: [(str, Option<u64>); 22] = [
+        ("root", .None),
+        ("pelvis", .Some(0)),
+        ("spine", .Some(1)),
+        ("chest", .Some(2)),
+        ("neck", .Some(3)),
+        ("head", .Some(4)),
+        ("cape_0", .Some(3)),
+        ("cape_1", .Some(6)),
+        ("cape_2", .Some(7)),
+        ("l_thigh", .Some(1)),
+        ("l_shin", .Some(9)),
+        ("l_foot", .Some(10)),
+        ("l_toe", .Some(11)),
+        ("r_thigh", .Some(1)),
+        ("r_shin", .Some(13)),
+        ("r_foot", .Some(14)),
+        ("r_toe", .Some(15)),
+        ("l_upperarm", .Some(3)),
+        ("l_forearm", .Some(17)),
+        ("r_upperarm", .Some(3)),
+        ("r_forearm", .Some(19)),
+        ("weapon", .Some(20)),
+    ]
+    assert m.bones.len() == 22
+    for i in 0..22u64 {
+        let (name, par) = expected[i]
+        assert m.bones[i].name == name
+        assert m.bones[i].parent == par
+        assert biped_bone_index(m, name) == .Some(i)
+    }
+    assert biped_bone_index(m, "nonexistent") == .None
+
+    // Verify bind-pose slight forward +Z knee bend (~4-6 deg total) for IK bend plane stability.
+    let bind = m.pose(.None, 0.0)
+    let l_hip = bind[9].translation
+    let l_knee = bind[10].translation
+    let l_ank = bind[11].translation
+    let t_ang = std.f32.atan2(l_knee.z - l_hip.z, l_hip.y - l_knee.y)
+    let s_ang = std.f32.atan2(l_ank.z - l_knee.z, l_knee.y - l_ank.y)
+    let bend_deg = (t_ang - s_ang) * 180.0 / BP_PI
+    assert bend_deg >= 3.5 && bend_deg <= 7.5
+
+    // Mesh triangle budget, finiteness, strict weight sum == 255, sole ground & value gradient.
+    let tris = m.triangles()
+    assert tris >= 1500 && tris <= 4500
+
+    let min_y: f32 = 1.0e30
+    let max_y: f32 = -1.0e30
+    let feet_sum: f64 = 0.0
+    let feet_cnt: u64 = 0
+    let mid_sum: f64 = 0.0
+    let mid_cnt: u64 = 0
+    let head_sum: f64 = 0.0
+    let head_cnt: u64 = 0
+
+    for mi in 0..m.meshes.len() {
+        for p in m.meshes[mi].parts {
+            assert p.skinned
+            for v in 0..p.count() {
+                let pt = p.point(v)
+                let nm = p.normal(v)
+                assert bp_is_finite_v3(pt)
+                assert bp_is_finite_v3(nm)
+                if pt.y < min_y { min_y = pt.y }
+                if pt.y > max_y { max_y = pt.y }
+
+                let jw = p.verts[v * STRIDE + 9]
+                let ww = p.verts[v * STRIDE + 10]
+                let wsum: u32 = (ww & 255) + ((ww >> 8) & 255) + ((ww >> 16) & 255) + ((ww >> 24) & 255)
+                assert wsum == 255
+                for h in 0u32..4 {
+                    if ((ww >> (h * 8)) & 255) > 0 {
+                        assert ((jw >> (h * 8)) & 255) < 22
+                    }
+                }
+
+                let c_byte = (p.verts[v * STRIDE + 8] & 255).to_f64()
+                if pt.y < 0.25 { feet_sum += c_byte; feet_cnt += 1 }
+                else if pt.y > 0.75 && pt.y < 1.25 { mid_sum += c_byte; mid_cnt += 1 }
+                else if pt.y > 1.55 { head_sum += c_byte; head_cnt += 1 }
+            }
+        }
+    }
+    assert min_y >= -0.005 && min_y <= 0.005
+    assert max_y >= 1.80 && max_y <= 2.60
+    assert feet_cnt > 0 && mid_cnt > 0 && head_cnt > 0
+    let avg_feet = feet_sum / feet_cnt.to_f64()
+    let avg_mid = mid_sum / mid_cnt.to_f64()
+    let avg_head = head_sum / head_cnt.to_f64()
+    assert avg_feet < avg_mid && avg_mid < avg_head
+
+    // Foot event contract check
+    let ev = biped_foot_events("walk_bio")
+    assert ev.len() == 2 && ev[0].1 == "foot_l" && ev[1].1 == "foot_r"
+    assert biped_foot_events("limp").len() == 2
+    assert biped_foot_events("attack").len() == 0
+}
+
+test "biped all 8 clips exist with closed loop seams and Exp 1 gait bake-off metrics beat baseline" {
+    let m = bp_test_model()
+    let required: [str; 8] = ["walk_naive", "walk_bio", "walk_iso", "walk_iso_heavy", "walk_iso_stalk", "limp", "hit", "attack"]
+    for name in required {
+        let found = for c in m.clips { if c.name == name { break true } } else { false }
+        assert found
+    }
+
+    let g_naive = calibrate_gait(m, "walk_naive", 61)
+    let g_bio = calibrate_gait(m, "walk_bio", 61)
+    let g_iso = calibrate_gait(m, "walk_iso", 61)
+    let g_heavy = calibrate_gait(m, "walk_iso_heavy", 61)
+    let g_stalk = calibrate_gait(m, "walk_iso_stalk", 61)
+    let g_limp = calibrate_gait(m, "limp", 61)
+
+    // Closed cyclic seams (< 10 mm) for all walk clips + limp
+    assert g_naive.loop_seam_mm < 10.0
+    assert g_bio.loop_seam_mm < 10.0
+    assert g_iso.loop_seam_mm < 10.0
+    assert g_heavy.loop_seam_mm < 10.0
+    assert g_stalk.loop_seam_mm < 10.0
+    assert g_limp.loop_seam_mm < 10.0
+
+    // Exp 1 quantitative proof:
+    // 1. Gait B & C have positive mid-stance COM vault (higher at passing than contact).
+    //    Gait A (flat constant-height pelvis) stays near zero.
+    assert g_naive.com_mid_minus_contact_mm.abs() < 5.0
+    assert g_bio.com_mid_minus_contact_mm > 20.0
+    assert g_iso.com_mid_minus_contact_mm > 25.0
+    assert g_heavy.com_mid_minus_contact_mm > 15.0
+    assert g_stalk.com_mid_minus_contact_mm > 15.0
+
+    // 2. Realistic positive stride speeds across gaits (1.0 - 2.8 m/s).
+    assert g_bio.stride_speed >= 1.0 && g_bio.stride_speed <= 2.8
+    assert g_iso.stride_speed >= 1.0 && g_iso.stride_speed <= 2.8
+    assert g_stalk.stride_speed > g_heavy.stride_speed
+
+    // 3. Lower slide & FSR than naive baseline (assert exact measurements hold!).
+    assert g_bio.slide_mm_per_m < g_naive.slide_mm_per_m
+    assert g_iso.slide_mm_per_m < g_naive.slide_mm_per_m
+    assert g_heavy.slide_mm_per_m < g_naive.slide_mm_per_m
+    assert g_stalk.slide_mm_per_m < g_naive.slide_mm_per_m
+    assert g_bio.fsr < g_naive.fsr
+    assert g_iso.fsr < g_naive.fsr
+    assert g_bio.max_penetration_mm < 15.0
+    assert g_iso.max_penetration_mm < 15.0
+    assert g_heavy.max_penetration_mm < 15.0
+    assert g_stalk.max_penetration_mm < 15.0
+    assert g_limp.max_penetration_mm < 15.0
+}
+
+test "biped round-trips cleanly through write_glb_ex (rig: true), read_glb and audit_glb" {
+    let m = bp_test_model()
+    let tris_before = m.triangles()
+
+    let lib = Library.new()
+    lib.models.push(m)
+    let scene = Scene {
+        name: "biped_roundtrip",
+        nodes: [Node { id: "hero", shape: .Model { file: "biped.glb", clip: "walk_bio" } }],
+    }
+    let cast = Cast { models: [.Some(0)], troubles: [] }
+    let posed = pose(scene, lib, cast)
+    let glb_bytes = write_glb_ex(scene, lib, cast, posed, ExportOptions { rig: true })?
+    assert glb_bytes.len() > 1000
+
+    let re = read_glb(glb_bytes)?
+    assert re.skins.len() == 1
+    assert re.clips.len() == 8
+    assert re.triangles() == tris_before
+    // All 22 bones survive intact in the re-parsed GLB (wrapped under scene node "hero").
+    for name in ["root", "pelvis", "spine", "chest", "neck", "head", "cape_0", "cape_1", "cape_2", "l_thigh", "l_shin", "l_foot", "l_toe", "r_thigh", "r_shin", "r_foot", "r_toe", "l_upperarm", "l_forearm", "r_upperarm", "r_forearm", "weapon"] {
+        assert biped_bone_index(re, name).is_some()
+    }
+
+    // audit_glb passes with zero errors across general, web and unreal presets.
+    for preset in ["general", "web", "unreal"] {
+        let rep = audit_glb("biped.glb", re, preset)?
+        assert at(rep, "pass").as_bool() == .Some(true)
+        assert at(rep, "errors").as_u64() == .Some(0)
+    }
+}

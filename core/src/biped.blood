@@ -1,0 +1,1560 @@
+/// Pure-Blood stylized isometric TD biped generator, 3-gait biomechanics bake-off,
+/// and offline planted-foot stride-speed / QA calibrator.
+/// Shares the 22-bone DFS parent-first contract (Y-up, +Z forward, metres, soles at y = 0).
+namespace b3d
+
+const BP_PI: f32 = 3.1415927
+const BP_TAU: f32 = 6.2831853
+const BP_BASE_H: f32 = 1.85
+const BP_FPS: f32 = 60.0
+
+/// Bone index contract shared with anim_blend / anim_ik / scene fixtures.
+const BP_ROOT: u64 = 0
+const BP_PELVIS: u64 = 1
+const BP_SPINE: u64 = 2
+const BP_CHEST: u64 = 3
+const BP_NECK: u64 = 4
+const BP_HEAD: u64 = 5
+const BP_CAPE0: u64 = 6
+const BP_CAPE1: u64 = 7
+const BP_CAPE2: u64 = 8
+const BP_L_THIGH: u64 = 9
+const BP_L_SHIN: u64 = 10
+const BP_L_FOOT: u64 = 11
+const BP_L_TOE: u64 = 12
+const BP_R_THIGH: u64 = 13
+const BP_R_SHIN: u64 = 14
+const BP_R_FOOT: u64 = 15
+const BP_R_TOE: u64 = 16
+const BP_L_UPPER: u64 = 17
+const BP_L_FORE: u64 = 18
+const BP_R_UPPER: u64 = 19
+const BP_R_FORE: u64 = 20
+const BP_WEAPON: u64 = 21
+
+const BP_MAT_ARMOR: u64 = 0
+const BP_MAT_CLOTH: u64 = 1
+const BP_MAT_TRIM: u64 = 2
+const BP_MAT_LEATHER: u64 = 3
+const BP_MAT_WEAPON: u64 = 4
+const BP_MAT_ACCENT: u64 = 5
+
+/// Style parameters for the procedural stylized biped.
+@derive(Copy)
+pub struct BipedStyle {
+    pub height: f32 = 1.85
+    pub armor_color: u32 = 0x5c6f82
+    pub trim_color: u32 = 0xd6a84f
+    pub cloth_color: u32 = 0x8f282b
+    pub metal_color: u32 = 0xb8c4cf
+    pub accent_color: u32 = 0x3fa7d6
+    pub bulk: f32 = 1.0
+    pub weapon_len: f32 = 1.05
+}
+
+/// Quantitative gait QA metrics measured directly from deformed sole vertices and bone poses.
+pub struct GaitMetrics {
+    pub clip: str
+    pub duration: f32
+    pub stride_speed: f32
+    pub fsr: f32
+    pub slide_mm_per_m: f32
+    pub max_penetration_mm: f32
+    pub max_float_mm: f32
+    pub loop_seam_mm: f32
+    pub com_mid_minus_contact_mm: f32
+}
+
+/// Private descriptor for a single baked cross-section ring along a limb/torso loft.
+@derive(Copy)
+priv struct BpRing {
+    center: math.Vec3
+    rx: f32
+    rz: f32
+    j0: u32
+    j1: u32
+    w1: f32
+    twist_z: f32
+}
+
+/// Private leg geometry used by the analytical 2-bone bake-off solver.
+@derive(Copy)
+priv struct BpLegGeom {
+    hip_local: math.Vec3
+    shin_local: math.Vec3
+    foot_local: math.Vec3
+    toe_local: math.Vec3
+    l_thigh: f32
+    l_shin: f32
+    rest_knee_z: f32
+    ankle_h: f32
+}
+
+/// Parameters controlling one cyclic gait generator.
+priv struct BpGaitSpec {
+    duration: f32
+    half_stride: f32
+    stance_frac: f32
+    stance_x: f32
+    y_mid: f32
+    com_drop: f32
+    shock_drop: f32
+    lat_shift: f32
+    pelvis_yaw: f32
+    pelvis_drop: f32
+    thorax_yaw: f32
+    torso_lean: f32
+    clearance: f32
+    heel_pitch: f32
+    toe_pitch: f32
+    arm_swing: f32
+    arm_out: f32
+    elbow_bend: f32
+    cape_base: f32
+    cape_wave: f32
+    iso_snap: f32
+    weapon_sway: f32
+    asymmetry: f32
+}
+
+// ---------------------------------------------------------------------------
+// Low-level packing & color helpers
+// ---------------------------------------------------------------------------
+
+priv fn bp_clamp01(x: f32) -> f32 { x.max(0.0).min(1.0) }
+
+priv fn bp_smoothstep(t: f32) -> f32 {
+    let x = bp_clamp01(t)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn bp_ease_out_cubic(t: f32) -> f32 {
+    let inv = 1.0 - bp_clamp01(t)
+    1.0 - inv * inv * inv
+}
+
+priv fn bp_lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn bp_pack_joints(j0: u32, j1: u32, j2: u32, j3: u32) -> u32 {
+    (j0 & 255) | ((j1 & 255) << 8) | ((j2 & 255) << 16) | ((j3 & 255) << 24)
+}
+
+/// Packs 4 normalized float weights into 4 bytes whose integer sum is ALWAYS exactly 255.
+priv fn bp_pack_w4(w0: f32, w1: f32, w2: f32, w3: f32) -> u32 {
+    let raw: [f32; 4] = [w0.max(0.0), w1.max(0.0), w2.max(0.0), w3.max(0.0)]
+    let sum = raw[0] + raw[1] + raw[2] + raw[3]
+    if sum <= 1.0e-8 { return 255u32 }
+    let bytes: [u32; 4] = [0u32; 4]
+    let total: u32 = 0
+    let best_i: u64 = 0
+    for k in 0u64..4 {
+        let scaled = raw[k] / sum * 255.0
+        bytes[k] = scaled.floor().to_u32()
+        total += bytes[k]
+        if raw[k] > raw[best_i] { best_i = k }
+    }
+    if total < 255 {
+        let rem = 255 - total
+        // Spread remainder starting from largest fractional errors for best fidelity.
+        for _ in 0..rem {
+            let pick = best_i
+            let best_frac = -1.0f32
+            for k in 0u64..4 {
+                let frac = raw[k] / sum * 255.0 - bytes[k].to_f32()
+                if frac > best_frac { best_frac = frac; pick = k }
+            }
+            bytes[pick] += 1
+        }
+    } else if total > 255 {
+        bytes[best_i] -= total - 255
+    }
+    bytes[0] | (bytes[1] << 8) | (bytes[2] << 16) | (bytes[3] << 24)
+}
+
+priv fn bp_w_rigid(j: u64) -> (u32, u32) {
+    (bp_pack_joints(j.to_u32(), 0, 0, 0), 255u32)
+}
+
+priv fn bp_w_blend2(j0: u32, j1: u32, w1: f32) -> (u32, u32) {
+    let f1 = bp_clamp01(w1)
+    let f0 = 1.0 - f1
+    (bp_pack_joints(j0, j1, 0, 0), bp_pack_w4(f0, f1, 0.0, 0.0))
+}
+
+/// Vertex color brightness gradient: darkest at feet (y = 0) -> brightest at head (y = height).
+/// Stored as sqrt-packed bytes matching `glb.blood`, `export.blood`, and `shader.blood`.
+priv fn bp_grad_color(y: f32, height: f32, ny: f32) -> u32 {
+    let t = bp_clamp01(y / height.max(0.001))
+    // Smooth dark-feet -> bright-head value ramp in linear light.
+    let base = 0.24 + 0.76 * (t * 0.82 + t * t * 0.18)
+    let ao = 0.94 + 0.06 * bp_clamp01(ny * 0.5 + 0.5)
+    let lin = bp_clamp01(base * ao)
+    let packed = std.num.min((lin.sqrt() * 255.0 + 0.5).to_u32(), 255u32)
+    packed | (packed << 8) | (packed << 16) | (255u32 << 24)
+}
+
+priv fn bp_emit_v(mut part: Part, pos: math.Vec3, norm: math.Vec3, u: f32, v: f32, height: f32, j: u32, w: u32) {
+    let n = norm.try_normalize() ?? math.Vec3.Y
+    part.vertex(pos, n, u, v, bp_grad_color(pos.y, height, n.y), j, w)
+}
+
+priv fn bp_quat_xyz(rx: f32, ry: f32, rz: f32) -> math.Quat {
+    // Yaw around Y, then pitch around X, then roll around Z.
+    math.Quat.from_rotation_y(ry).mul(math.Quat.from_rotation_x(rx)).mul(math.Quat.from_rotation_z(rz)).normalize_or_identity()
+}
+
+priv fn bp_quat_conj(q: math.Quat) -> math.Quat {
+    math.Quat.from_xyzw(-q.x, -q.y, -q.z, q.w)
+}
+
+priv fn bp_quat_neg(q: math.Quat) -> math.Quat {
+    math.Quat.from_xyzw(-q.x, -q.y, -q.z, -q.w)
+}
+
+priv fn bp_mat_from(hex: u32, name: str, metallic: f32, roughness: f32, double_sided: bool) -> Material {
+    let lin = linear(hex)
+    Material {
+        name: name.clone(),
+        color: math.Vec4.new(lin.x, lin.y, lin.z, 1.0),
+        metallic,
+        roughness,
+        double_sided,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Organic multi-ring loft / armor sculpting helpers
+// ---------------------------------------------------------------------------
+
+/// Emits a closed-loop multi-ring loft with smooth averaged normals and optional top/bottom caps.
+/// Each ring may blend smoothly across two bones (`j0`, `j1`, `w1`).
+priv fn bp_loft(mut part: Part, rings: [BpRing], segs: u64, height: f32, cap_bot: bool, cap_top: bool, bulge_front: f32, bulge_back: f32) {
+    if rings.len() < 2 || segs < 3 { return }
+    let n_rings = rings.len()
+    let stride = segs + 1
+    let pts: Vec<math.Vec3> = []
+    let norms: Vec<math.Vec3> = []
+    let base = part.count()
+
+    for r in 0..n_rings {
+        let rg = rings[r]
+        let t_v = r.to_f32() / (n_rings - 1).to_f32()
+        for k in 0..=segs {
+            let u = k.to_f32() / segs.to_f32()
+            let ang = if k == segs { 0.0f32 } else { u * BP_TAU }
+            let (sa, ca) = std.f32.sin_cos(ang)
+            let z_mul = if sa > 0.0 { 1.0 + bulge_front * sa } else { 1.0 + bulge_back * (-sa) }
+            // Subtle heroic oval squaring on front/back plates without looking boxy.
+            let lx = ca * rg.rx
+            let lz = sa * rg.rz * z_mul
+            let ly = rg.center.y + ca * rg.twist_z
+            pts.push(math.Vec3.new(rg.center.x + lx, ly, rg.center.z + lz))
+            norms.push(math.Vec3.ZERO)
+            let _ = t_v
+        }
+    }
+
+    // Build side triangles and accumulate area-weighted face normals.
+    let tris: Vec<u32> = []
+    for r in 0..n_rings - 1 {
+        for k in 0..segs {
+            let a = r * stride + k
+            let b = a + 1
+            let c = a + stride
+            let d = c + 1
+            for tri in [[a, b, c], [b, d, c]] {
+                let (p0, p1, p2) = (pts[tri[0]], pts[tri[1]], pts[tri[2]])
+                let fn_v = p1.sub(p0).cross(p2.sub(p0))
+                for idx in tri { norms[idx] = norms[idx].add(fn_v) }
+                tris.push((base + tri[0]).to_u32())
+                tris.push((base + tri[1]).to_u32())
+                tris.push((base + tri[2]).to_u32())
+            }
+        }
+    }
+
+    // Seam vertices (k == 0 and k == segs) share the same averaged normal.
+    for r in 0..n_rings {
+        let i0 = r * stride
+        let i1 = r * stride + segs
+        let shared = norms[i0].add(norms[i1])
+        norms[i0] = shared
+        norms[i1] = shared
+    }
+
+    for r in 0..n_rings {
+        let rg = rings[r]
+        let v_uv = r.to_f32() / (n_rings - 1).to_f32()
+        let (jw, ww) = bp_w_blend2(rg.j0, rg.j1, rg.w1)
+        for k in 0..=segs {
+            let idx = r * stride + k
+            bp_emit_v(mut part, pts[idx], norms[idx], k.to_f32() / segs.to_f32(), v_uv, height, jw, ww)
+        }
+    }
+    for x in tris { part.index.push(x) }
+
+    if cap_bot {
+        let rg = rings[0]
+        let (jw, ww) = bp_w_blend2(rg.j0, rg.j1, rg.w1)
+        let pole = part.count().to_u32()
+        bp_emit_v(mut part, rg.center, math.Vec3.NEG_Y, 0.5, 0.0, height, jw, ww)
+        for k in 0..segs {
+            let a = (base + k).to_u32()
+            let b = (base + k + 1).to_u32()
+            part.index.push(pole)
+            part.index.push(a)
+            part.index.push(b)
+        }
+    }
+    if cap_top {
+        let rg = rings[n_rings - 1]
+        let (jw, ww) = bp_w_blend2(rg.j0, rg.j1, rg.w1)
+        let pole = part.count().to_u32()
+        let top_base = base + (n_rings - 1) * stride
+        bp_emit_v(mut part, rg.center, math.Vec3.Y, 0.5, 1.0, height, jw, ww)
+        for k in 0..segs {
+            let a = (top_base + k).to_u32()
+            let b = (top_base + k + 1).to_u32()
+            part.index.push(pole)
+            part.index.push(b)
+            part.index.push(a)
+        }
+    }
+}
+
+/// Emits a curved dome / pauldron shell oriented around a local axis with outward radial thickness.
+priv fn bp_pauldron(mut part: Part, shoulder: math.Vec3, side: f32, s: f32, bulk: f32, height: f32, bone: u64) {
+    let (jw, ww) = bp_w_rigid(bone)
+    let stacks: u64 = 5
+    let slices: u64 = 10
+    let base = part.count()
+    let r_len = 0.145 * s * bulk
+    let r_wid = 0.155 * s * bulk
+    let r_h = 0.125 * s * bulk
+    let out_dir = math.Vec3.new(side * 0.90, 0.42, 0.0).normalize_or_zero()
+    let fwd_dir = math.Vec3.Z
+    let up_dir = fwd_dir.cross(out_dir).normalize_or_zero()
+    if side < 0.0 { up_dir = out_dir.cross(fwd_dir).normalize_or_zero() }
+    let pivot = shoulder.add(math.Vec3.new(side * 0.028 * s * bulk, 0.03 * s, 0.0))
+
+    // Outer shell + inner lip thickness via 2 extra rim stacks
+    for st in 0..=stacks {
+        let phi = st.to_f32() / stacks.to_f32() * (BP_PI * 0.60)
+        let (sp, cp) = std.f32.sin_cos(phi)
+        let thick = if st == stacks { 0.88f32 } else { 1.0f32 }
+        for sl in 0..=slices {
+            let theta = sl.to_f32() / slices.to_f32() * BP_TAU
+            let (st_h, ct_h) = std.f32.sin_cos(theta)
+            let local_p = out_dir.scale(cp * r_h * thick)
+                .add(fwd_dir.scale(sp * st_h * r_len * thick))
+                .add(up_dir.scale(sp * ct_h * r_wid * thick))
+            let n = out_dir.scale(cp).add(fwd_dir.scale(sp * st_h)).add(up_dir.scale(sp * ct_h)).normalize_or_zero()
+            bp_emit_v(mut part, pivot.add(local_p), n, sl.to_f32() / slices.to_f32(), st.to_f32() / stacks.to_f32(), height, jw, ww)
+        }
+    }
+    let stride = slices + 1
+    for st in 0..stacks {
+        for sl in 0..slices {
+            let a = (base + st * stride + sl).to_u32()
+            let b = a + 1
+            let c = a + stride.to_u32()
+            let d = c + 1
+            if side > 0.0 {
+                for x in [a, c, b, b, c, d] { part.index.push(x) }
+            } else {
+                for x in [a, b, c, b, d, c] { part.index.push(x) }
+            }
+        }
+    }
+}
+
+/// Emits a rigid beveled elliptical armor plate (tasset, knee cop, belt buckle, visor rim).
+priv fn bp_plate(mut part: Part, center: math.Vec3, right: math.Vec3, up: math.Vec3, fwd: math.Vec3, hw: f32, hh: f32, thick: f32, curve: f32, height: f32, bone: u64) {
+    let (jw, ww) = bp_w_rigid(bone)
+    let cols: u64 = 4
+    let rows: u64 = 4
+    let stride = cols + 1
+    let front_base = part.count()
+    let back_base = front_base + (rows + 1) * stride
+
+    for face in 0u64..2 {
+        let sign = if face == 0 { 1.0f32 } else { -1.0f32 }
+        for r in 0..=rows {
+            let v = r.to_f32() / rows.to_f32()
+            let y = (v * 2.0 - 1.0) * hh
+            let taper = 1.0 - 0.18 * (1.0 - v)
+            for c in 0..=cols {
+                let u = c.to_f32() / cols.to_f32()
+                let x = (u * 2.0 - 1.0) * hw * taper
+                let arch = -curve * (u * 2.0 - 1.0) * (u * 2.0 - 1.0)
+                let edge_bevel = 1.0 - 0.25 * ((u * 2.0 - 1.0).abs() * (v * 2.0 - 1.0).abs())
+                let p = center.add(right.scale(x)).add(up.scale(y)).add(fwd.scale(arch + sign * thick * 0.5 * edge_bevel))
+                let n = fwd.scale(sign).add(right.scale((u * 2.0 - 1.0) * curve * 2.2 * sign)).normalize_or_zero()
+                bp_emit_v(mut part, p, n, u, v, height, jw, ww)
+            }
+        }
+    }
+    for r in 0..rows {
+        for c in 0..cols {
+            let a = (front_base + r * stride + c).to_u32()
+            let b = a + 1
+            let cc = a + stride.to_u32()
+            let d = cc + 1
+            for x in [a, b, d, a, d, cc] { part.index.push(x) }
+            let ab = (back_base + r * stride + c).to_u32()
+            let bb = ab + 1
+            let cb = ab + stride.to_u32()
+            let db = cb + 1
+            for x in [ab, db, bb, ab, cb, db] { part.index.push(x) }
+        }
+    }
+    // Stitch perimeter skirt so plate is watertight.
+    for c in 0..cols {
+        let f0 = (front_base + c).to_u32()
+        let b0 = (back_base + c).to_u32()
+        for x in [f0, b0, b0 + 1, f0, b0 + 1, f0 + 1] { part.index.push(x) }
+        let f1 = (front_base + rows * stride + c).to_u32()
+        let b1 = (back_base + rows * stride + c).to_u32()
+        for x in [f1, f1 + 1, b1 + 1, f1, b1 + 1, b1] { part.index.push(x) }
+    }
+    for r in 0..rows {
+        let f0 = (front_base + r * stride).to_u32()
+        let b0 = (back_base + r * stride).to_u32()
+        let fs = stride.to_u32()
+        for x in [f0, f0 + fs, b0 + fs, f0, b0 + fs, b0] { part.index.push(x) }
+        let f1 = f0 + cols.to_u32()
+        let b1 = b0 + cols.to_u32()
+        for x in [f1, b1, b1 + fs, f1, b1 + fs, f1 + fs] { part.index.push(x) }
+    }
+}
+
+/// Emits a chunky stylized boot with flat sole strictly at y = 0.0, distinct heel, instep, ball & toe cap.
+priv fn bp_boot(mut part: Part, hip_x: f32, s: f32, bulk: f32, height: f32, foot_b: u64, toe_b: u64) {
+    let segs: u64 = 10
+    let stride = segs + 1
+    let base = part.count()
+    let bw = 0.068 * s * bulk
+    // 6 longitudinal slices from heel back (-0.095) to rounded toe front (+0.235)
+    let slices: [(f32, f32, f32, f32, f32); 6] = [
+        // (z, half_w, bottom_y, top_y, toe_weight)
+        (-0.095, 0.78, 0.000, 0.115, 0.0),
+        (-0.040, 0.96, 0.000, 0.135, 0.0),
+        ( 0.035, 0.88, 0.000, 0.125, 0.0),
+        ( 0.105, 1.04, 0.000, 0.098, 0.35),
+        ( 0.175, 0.98, 0.000, 0.082, 0.88),
+        ( 0.235, 0.56, 0.014, 0.060, 1.0),
+    ]
+    let pts: Vec<math.Vec3> = []
+    let norms: Vec<math.Vec3> = []
+    for i in 0..slices.len() {
+        let (sz, sw, y_lo, y_hi, _) = slices[i]
+        let z = sz * s
+        let hw = bw * sw
+        let cy = (y_lo + y_hi) * 0.5 * s
+        let hy = (y_hi - y_lo) * 0.5 * s
+        for k in 0..=segs {
+            let u = k.to_f32() / segs.to_f32()
+            let ang = if k == segs { 0.0f32 } else { u * BP_TAU }
+            let (sa, ca) = std.f32.sin_cos(ang)
+            // Flatten bottom cleanly at y_lo so the entire boot sole sits flush on y = 0.0!
+            let py = if sa < -0.15 { y_lo * s } else { cy + sa * hy }
+            let px = hip_x + ca * hw * (if sa < -0.15 { 1.05 } else { 0.95 })
+            pts.push(math.Vec3.new(px, py, z))
+            norms.push(math.Vec3.ZERO)
+        }
+    }
+    let tris: Vec<u32> = []
+    for i in 0..slices.len() - 1 {
+        for k in 0..segs {
+            let a = i * stride + k
+            let b = a + 1
+            let c = a + stride
+            let d = c + 1
+            for tri in [[a, c, b], [b, c, d]] {
+                let fn_v = pts[tri[1]].sub(pts[tri[0]]).cross(pts[tri[2]].sub(pts[tri[0]]))
+                for idx in tri { norms[idx] = norms[idx].add(fn_v) }
+                tris.push((base + tri[0]).to_u32())
+                tris.push((base + tri[1]).to_u32())
+                tris.push((base + tri[2]).to_u32())
+            }
+        }
+    }
+    for i in 0..slices.len() {
+        let i0 = i * stride
+        let i1 = i0 + segs
+        let sh = norms[i0].add(norms[i1])
+        norms[i0] = sh
+        norms[i1] = sh
+    }
+    for i in 0..slices.len() {
+        let (_, _, _, _, tw) = slices[i]
+        let (jw, ww) = bp_w_blend2(foot_b.to_u32(), toe_b.to_u32(), tw)
+        for k in 0..=segs {
+            let idx = i * stride + k
+            bp_emit_v(mut part, pts[idx], norms[idx], k.to_f32() / segs.to_f32(), i.to_f32() / 5.0, height, jw, ww)
+        }
+    }
+    for x in tris { part.index.push(x) }
+    // Back heel cap
+    let (hjw, hww) = bp_w_rigid(foot_b)
+    let heel_pole = part.count().to_u32()
+    bp_emit_v(mut part, math.Vec3.new(hip_x, 0.058 * s, -0.098 * s), math.Vec3.NEG_Z, 0.5, 0.0, height, hjw, hww)
+    for k in 0..segs {
+        let a = (base + k).to_u32()
+        part.index.push(heel_pole)
+        part.index.push(a)
+        part.index.push(a + 1)
+    }
+    // Front toe cap
+    let (tjw, tww) = bp_w_rigid(toe_b)
+    let toe_base = base + (slices.len() - 1) * stride
+    let toe_pole = part.count().to_u32()
+    bp_emit_v(mut part, math.Vec3.new(hip_x, 0.036 * s, 0.252 * s), math.Vec3.Z, 0.5, 1.0, height, tjw, tww)
+    for k in 0..segs {
+        let a = (toe_base + k).to_u32()
+        part.index.push(toe_pole)
+        part.index.push(a + 1)
+        part.index.push(a)
+    }
+}
+
+/// Emits a sculpted sweeping axe-head halberd blade + spear point + rear beak rigidly bound to `weapon`.
+priv fn bp_halberd_head(mut blade: Part, mut trim: Part, mut shaft: Part, grip: math.Vec3, wlen: f32, s: f32, height: f32) {
+    let (jw, ww) = bp_w_rigid(BP_WEAPON)
+    // Polearm shaft extending upward & slightly forward along hand orientation
+    let base_y = grip.y - 0.55 * wlen
+    let top_y = grip.y + 1.05 * wlen
+    let sz = grip.z
+    let sx = grip.x
+    let shaft_rings: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(sx, base_y, sz), rx: 0.022 * s, rz: 0.022 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(sx, grip.y - 0.12 * wlen, sz), rx: 0.020 * s, rz: 0.020 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(sx, grip.y + 0.15 * wlen, sz), rx: 0.021 * s, rz: 0.021 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(sx, top_y - 0.24 * wlen, sz), rx: 0.023 * s, rz: 0.023 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(sx, top_y, sz), rx: 0.026 * s, rz: 0.026 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+    ]
+    bp_loft(mut shaft, shaft_rings, 8, height, true, true, 0.0, 0.0)
+
+    // Pommel and collar trim rings
+    let pommel: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(sx, base_y - 0.045 * s, sz), rx: 0.012 * s, rz: 0.012 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(sx, base_y - 0.010 * s, sz), rx: 0.036 * s, rz: 0.036 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(sx, base_y + 0.030 * s, sz), rx: 0.025 * s, rz: 0.025 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+    ]
+    bp_loft(mut trim, pommel, 8, height, true, true, 0.0, 0.0)
+    let collar: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(sx, top_y - 0.08 * s, sz), rx: 0.036 * s, rz: 0.036 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(sx, top_y + 0.02 * s, sz), rx: 0.040 * s, rz: 0.040 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(sx, top_y + 0.07 * s, sz), rx: 0.028 * s, rz: 0.028 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+    ]
+    bp_loft(mut trim, collar, 8, height, true, true, 0.0, 0.0)
+
+    // Top diamond spear tip
+    let sp0 = top_y + 0.05 * s
+    let sp1 = top_y + 0.40 * wlen
+    let sp_rings: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(sx, sp0, sz), rx: 0.018 * s, rz: 0.048 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(sx, sp0 + 0.10 * wlen, sz), rx: 0.016 * s, rz: 0.058 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(sx, sp1, sz), rx: 0.002 * s, rz: 0.003 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+    ]
+    bp_loft(mut blade, sp_rings, 4, height, true, true, 0.0, 0.0)
+
+    // Sweeping curved axe blade extending along +Z (forward in weapon space) with crisp double bevel
+    let prof_back: [(f32, f32); 5] = [(-0.08, 0.025), (-0.01, 0.032), (0.07, 0.030), (0.14, 0.025), (0.20, 0.020)]
+    let prof_edge: [(f32, f32); 5] = [(-0.15, 0.165), (-0.03, 0.245), (0.08, 0.265), (0.19, 0.230), (0.27, 0.135)]
+    let bx = sx
+    let base_b = blade.count()
+    for i in 0..5u64 {
+        let (yb, zb) = prof_back[i]
+        let (ye, ze) = prof_edge[i]
+        let yc = (yb + ye) * 0.5
+        let zc = (zb + ze) * 0.5
+        let t_v = i.to_f32() / 4.0
+        // 4 points around cross-section: left spine, sharp edge, right spine, mid bevel
+        let pts_x: [math.Vec3; 4] = [
+            math.Vec3.new(bx + 0.020 * s, top_y + yb * wlen, sz + zb * wlen),
+            math.Vec3.new(bx + 0.014 * s, top_y + yc * wlen, sz + zc * wlen),
+            math.Vec3.new(bx, top_y + ye * wlen, sz + ze * wlen),
+            math.Vec3.new(bx - 0.020 * s, top_y + yb * wlen, sz + zb * wlen),
+        ]
+        let nrm_x: [math.Vec3; 4] = [
+            math.Vec3.new(0.95, 0.0, 0.25),
+            math.Vec3.new(0.90, 0.0, 0.42),
+            math.Vec3.new(0.0, 0.0, 1.0),
+            math.Vec3.new(-0.95, 0.0, 0.25),
+        ]
+        for c in 0u64..4 { bp_emit_v(mut blade, pts_x[c], nrm_x[c], c.to_f32() / 3.0, t_v, height, jw, ww) }
+    }
+    for i in 0..4u64 {
+        let a = (base_b + i * 4).to_u32()
+        let b = a + 4
+        for x in [a, a + 1, b + 1, a, b + 1, b, a + 1, a + 2, b + 2, a + 1, b + 2, b + 1, a + 2, a + 3, b + 3, a + 2, b + 3, b + 2, a + 3, a, b, a + 3, b, b + 3] {
+            blade.index.push(x)
+        }
+    }
+    // Rear armor-piercing fluke/hook along -Z
+    let hook_rings: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(bx, top_y + 0.02 * wlen, sz - 0.02 * wlen), rx: 0.016 * s, rz: 0.036 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(bx, top_y + 0.01 * wlen, sz - 0.11 * wlen), rx: 0.010 * s, rz: 0.022 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(bx, top_y - 0.03 * wlen, sz - 0.19 * wlen), rx: 0.002 * s, rz: 0.003 * s, j0: BP_WEAPON.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+    ]
+    bp_loft(mut blade, hook_rings, 4, height, true, true, 0.0, 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// Public API: Biped lookup & foot events
+// ---------------------------------------------------------------------------
+
+/// Looks up a bone index by name in a `Model`.
+pub fn biped_bone_index(m: Model, name: str) -> Option<u64> {
+    for i in 0..m.bones.len() {
+        if m.bones[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+/// Normalized [0, 1) foot contact event timestamps for a named gait clip.
+pub fn biped_foot_events(clip_name: str) -> Vec<(f32, str)> {
+    match clip_name {
+        n if n == "walk_naive" => [(0.0, "foot_l"), (0.5, "foot_r")]
+        n if n == "walk_bio" => [(0.0, "foot_l"), (0.5, "foot_r")]
+        n if n == "walk_iso" => [(0.0, "foot_l"), (0.5, "foot_r")]
+        n if n == "walk_iso_heavy" => [(0.0, "foot_l"), (0.5, "foot_r")]
+        n if n == "walk_iso_stalk" => [(0.0, "foot_l"), (0.5, "foot_r")]
+        n if n == "limp" => [(0.0, "foot_l"), (0.42, "foot_r")]
+        _ => []
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Public API: Build the 22-bone stylized isometric TD biped
+// ---------------------------------------------------------------------------
+
+priv fn bp_make_bones(s: f32) -> Vec<Bone> {
+    // DFS parent-first 22-bone contract. Bind knees bend slightly forward (+Z, ~5 deg total).
+    let hip_x = 0.115 * s
+    [
+        Bone { name: "root", parent: .None, move_by: math.Vec3.ZERO, mesh: .Some(0), skin: .Some(0) },
+        Bone { name: "pelvis", parent: .Some(BP_ROOT), move_by: math.Vec3.new(0.0, 0.92 * s, 0.0) },
+        Bone { name: "spine", parent: .Some(BP_PELVIS), move_by: math.Vec3.new(0.0, 0.14 * s, 0.0) },
+        Bone { name: "chest", parent: .Some(BP_SPINE), move_by: math.Vec3.new(0.0, 0.22 * s, 0.0) },
+        Bone { name: "neck", parent: .Some(BP_CHEST), move_by: math.Vec3.new(0.0, 0.20 * s, 0.0) },
+        Bone { name: "head", parent: .Some(BP_NECK), move_by: math.Vec3.new(0.0, 0.10 * s, 0.0) },
+        Bone { name: "cape_0", parent: .Some(BP_CHEST), move_by: math.Vec3.new(0.0, 0.14 * s, -0.15 * s) },
+        Bone { name: "cape_1", parent: .Some(BP_CAPE0), move_by: math.Vec3.new(0.0, -0.34 * s, -0.05 * s) },
+        Bone { name: "cape_2", parent: .Some(BP_CAPE1), move_by: math.Vec3.new(0.0, -0.34 * s, -0.05 * s) },
+        Bone { name: "l_thigh", parent: .Some(BP_PELVIS), move_by: math.Vec3.new(hip_x, -0.04 * s, 0.0) },
+        Bone { name: "l_shin", parent: .Some(BP_L_THIGH), move_by: math.Vec3.new(0.0, -0.40 * s, 0.018 * s) },
+        Bone { name: "l_foot", parent: .Some(BP_L_SHIN), move_by: math.Vec3.new(0.0, -0.39 * s, -0.018 * s) },
+        Bone { name: "l_toe", parent: .Some(BP_L_FOOT), move_by: math.Vec3.new(0.0, -0.065 * s, 0.13 * s) },
+        Bone { name: "r_thigh", parent: .Some(BP_PELVIS), move_by: math.Vec3.new(-hip_x, -0.04 * s, 0.0) },
+        Bone { name: "r_shin", parent: .Some(BP_R_THIGH), move_by: math.Vec3.new(0.0, -0.40 * s, 0.018 * s) },
+        Bone { name: "r_foot", parent: .Some(BP_R_SHIN), move_by: math.Vec3.new(0.0, -0.39 * s, -0.018 * s) },
+        Bone { name: "r_toe", parent: .Some(BP_R_FOOT), move_by: math.Vec3.new(0.0, -0.065 * s, 0.13 * s) },
+        Bone { name: "l_upperarm", parent: .Some(BP_CHEST), move_by: math.Vec3.new(0.265 * s, 0.12 * s, 0.0) },
+        Bone { name: "l_forearm", parent: .Some(BP_L_UPPER), move_by: math.Vec3.new(0.035 * s, -0.28 * s, 0.015 * s) },
+        Bone { name: "r_upperarm", parent: .Some(BP_CHEST), move_by: math.Vec3.new(-0.265 * s, 0.12 * s, 0.0) },
+        Bone { name: "r_forearm", parent: .Some(BP_R_UPPER), move_by: math.Vec3.new(-0.035 * s, -0.28 * s, 0.015 * s) },
+        Bone { name: "weapon", parent: .Some(BP_R_FORE), move_by: math.Vec3.new(-0.02 * s, -0.26 * s, 0.09 * s) },
+    ]
+}
+
+priv fn bp_build_leg_geom(bones: [Bone], s: f32) -> BpLegGeom {
+    let tl = bones[BP_L_SHIN].move_by
+    let sl = bones[BP_L_FOOT].move_by
+    BpLegGeom {
+        hip_local: bones[BP_L_THIGH].move_by,
+        shin_local: tl,
+        foot_local: sl,
+        toe_local: bones[BP_L_TOE].move_by,
+        l_thigh: tl.length(),
+        l_shin: sl.length(),
+        rest_knee_z: tl.z,
+        ankle_h: 0.09 * s,
+    }
+}
+
+/// Builds a stylized non-boxy 22-bone biped model with all 8 baked animation clips.
+pub fn build_biped(style: BipedStyle) -> Model {
+    let h = style.height.max(0.5)
+    let s = h / BP_BASE_H
+    let bk = style.bulk.max(0.6).min(1.6)
+    let wlen = style.weapon_len.max(0.5) * s
+    let bones = bp_make_bones(s)
+
+    let armor = Part { verts: [], index: [], material: BP_MAT_ARMOR, skinned: true }
+    let cloth = Part { verts: [], index: [], material: BP_MAT_CLOTH, skinned: true }
+    let trim = Part { verts: [], index: [], material: BP_MAT_TRIM, skinned: true }
+    let leather = Part { verts: [], index: [], material: BP_MAT_LEATHER, skinned: true }
+    let blade = Part { verts: [], index: [], material: BP_MAT_WEAPON, skinned: true }
+    let accent = Part { verts: [], index: [], material: BP_MAT_ACCENT, skinned: true }
+
+    // 1. Torso / Pelvis / Waist / Chest cuirass with smooth cross-bone weights
+    let torso_rings: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(0.0, 0.80 * s, -0.01 * s), rx: 0.140 * s * bk, rz: 0.102 * s * bk, j0: BP_PELVIS.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 0.90 * s, 0.00 * s), rx: 0.168 * s * bk, rz: 0.125 * s * bk, j0: BP_PELVIS.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 0.99 * s, 0.005 * s), rx: 0.148 * s * bk, rz: 0.112 * s * bk, j0: BP_PELVIS.to_u32(), j1: BP_SPINE.to_u32(), w1: 0.45, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.09 * s, 0.010 * s), rx: 0.155 * s * bk, rz: 0.118 * s * bk, j0: BP_SPINE.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.20 * s, 0.018 * s), rx: 0.195 * s * bk, rz: 0.142 * s * bk, j0: BP_SPINE.to_u32(), j1: BP_CHEST.to_u32(), w1: 0.55, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.32 * s, 0.022 * s), rx: 0.238 * s * bk, rz: 0.162 * s * bk, j0: BP_CHEST.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.42 * s, 0.012 * s), rx: 0.222 * s * bk, rz: 0.145 * s * bk, j0: BP_CHEST.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.49 * s, 0.002 * s), rx: 0.118 * s * bk, rz: 0.105 * s * bk, j0: BP_CHEST.to_u32(), j1: BP_NECK.to_u32(), w1: 0.35, twist_z: 0.0 },
+    ]
+    bp_loft(mut armor, torso_rings, 12, h, true, true, 0.16, 0.06)
+
+    // Waist belt + brass buckle + 4 beveled hip tassets (heroic flared silhouette)
+    let belt_rings: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(0.0, 0.94 * s, 0.0), rx: 0.168 * s * bk, rz: 0.130 * s * bk, j0: BP_PELVIS.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.00 * s, 0.0), rx: 0.172 * s * bk, rz: 0.133 * s * bk, j0: BP_PELVIS.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+    ]
+    bp_loft(mut leather, belt_rings, 12, h, false, false, 0.08, 0.04)
+    bp_plate(mut trim, math.Vec3.new(0.0, 0.97 * s, 0.145 * s * bk), math.Vec3.X, math.Vec3.Y, math.Vec3.Z, 0.048 * s, 0.036 * s, 0.022 * s, 0.006 * s, h, BP_PELVIS)
+    // Side & front hip tassets
+    for side in [-1.0f32, 1.0f32] {
+        let out = math.Vec3.new(side * 0.95, 0.0, 0.25).normalize_or_zero()
+        let up = math.Vec3.new(side * 0.24, 0.97, 0.0).normalize_or_zero()
+        let fwd = up.cross(out).normalize_or_zero()
+        bp_plate(mut armor, math.Vec3.new(side * 0.178 * s * bk, 0.85 * s, 0.02 * s), fwd, up, out, 0.075 * s * bk, 0.105 * s, 0.022 * s, 0.015 * s, h, BP_PELVIS)
+        bp_plate(mut trim, math.Vec3.new(side * 0.105 * s * bk, 0.84 * s, 0.128 * s * bk), math.Vec3.X, math.Vec3.new(0.0, 0.96, -0.28).normalize_or_zero(), math.Vec3.new(0.0, 0.28, 0.96).normalize_or_zero(), 0.056 * s * bk, 0.095 * s, 0.020 * s, 0.012 * s, h, BP_PELVIS)
+    }
+
+    // Chest gorget collar + accent emblem
+    let gorget_rings: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(0.0, 1.44 * s, 0.010 * s), rx: 0.145 * s * bk, rz: 0.122 * s * bk, j0: BP_CHEST.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.495 * s, 0.005 * s), rx: 0.124 * s * bk, rz: 0.108 * s * bk, j0: BP_CHEST.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.525 * s, 0.002 * s), rx: 0.102 * s * bk, rz: 0.094 * s * bk, j0: BP_CHEST.to_u32(), j1: BP_NECK.to_u32(), w1: 0.4, twist_z: 0.0 },
+    ]
+    bp_loft(mut trim, gorget_rings, 12, h, false, true, 0.08, 0.04)
+    bp_plate(mut accent, math.Vec3.new(0.0, 1.32 * s, 0.195 * s * bk), math.Vec3.X, math.Vec3.Y, math.Vec3.Z, 0.052 * s, 0.062 * s, 0.022 * s, 0.010 * s, h, BP_CHEST)
+
+    // 2. Neck & sculpted crested helmet (rigid to head 5 — lightest value focal point!)
+    let neck_rings: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(0.0, 1.48 * s, 0.0), rx: 0.072 * s * bk, rz: 0.072 * s * bk, j0: BP_NECK.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.58 * s, 0.005 * s), rx: 0.068 * s * bk, rz: 0.068 * s * bk, j0: BP_NECK.to_u32(), j1: BP_HEAD.to_u32(), w1: 0.5, twist_z: 0.0 },
+    ]
+    bp_loft(mut leather, neck_rings, 8, h, false, true, 0.0, 0.0)
+
+    let helm_rings: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(0.0, 1.56 * s, 0.008 * s), rx: 0.088 * s, rz: 0.105 * s, j0: BP_HEAD.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.62 * s, 0.015 * s), rx: 0.118 * s, rz: 0.132 * s, j0: BP_HEAD.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.69 * s, 0.012 * s), rx: 0.130 * s, rz: 0.145 * s, j0: BP_HEAD.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.76 * s, 0.002 * s), rx: 0.116 * s, rz: 0.130 * s, j0: BP_HEAD.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.82 * s, -0.008 * s), rx: 0.072 * s, rz: 0.082 * s, j0: BP_HEAD.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.85 * s, -0.012 * s), rx: 0.016 * s, rz: 0.020 * s, j0: BP_HEAD.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+    ]
+    bp_loft(mut armor, helm_rings, 14, h, true, true, 0.14, 0.06)
+    // Visor brow rim (trim gold) & glowing accent visor slit
+    bp_plate(mut trim, math.Vec3.new(0.0, 1.695 * s, 0.150 * s), math.Vec3.X, math.Vec3.new(0.0, 0.96, 0.28).normalize_or_zero(), math.Vec3.new(0.0, -0.28, 0.96).normalize_or_zero(), 0.105 * s, 0.020 * s, 0.026 * s, 0.036 * s, h, BP_HEAD)
+    bp_plate(mut accent, math.Vec3.new(0.0, 1.662 * s, 0.142 * s), math.Vec3.X, math.Vec3.Y, math.Vec3.Z, 0.082 * s, 0.014 * s, 0.018 * s, 0.032 * s, h, BP_HEAD)
+    // Heroic crest plume along top-back of helmet
+    let crest_rings: Vec<BpRing> = [
+        BpRing { center: math.Vec3.new(0.0, 1.72 * s, 0.10 * s), rx: 0.018 * s, rz: 0.035 * s, j0: BP_HEAD.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.85 * s, 0.03 * s), rx: 0.022 * s, rz: 0.068 * s, j0: BP_HEAD.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.82 * s, -0.10 * s), rx: 0.020 * s, rz: 0.075 * s, j0: BP_HEAD.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        BpRing { center: math.Vec3.new(0.0, 1.68 * s, -0.18 * s), rx: 0.012 * s, rz: 0.042 * s, j0: BP_HEAD.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+    ]
+    bp_loft(mut cloth, crest_rings, 6, h, true, true, 0.0, 0.0)
+
+    // 3. Broad heroic pauldrons + arms with 3-loop elbow rings + oversized gauntlets
+    for idx in 0u64..2 {
+        let side = if idx == 0 { 1.0f32 } else { -1.0f32 }
+        let up_b = if idx == 0 { BP_L_UPPER } else { BP_R_UPPER }
+        let fo_b = if idx == 0 { BP_L_FORE } else { BP_R_FORE }
+        let sh = bones[BP_CHEST].move_by.add(bones[BP_SPINE].move_by).add(bones[BP_PELVIS].move_by).add(bones[up_b].move_by)
+        let el = sh.add(bones[fo_b].move_by)
+        let wr = el.add(math.Vec3.new(side * 0.02 * s, -0.25 * s, 0.075 * s))
+
+        bp_pauldron(mut armor, sh, side, s, bk, h, up_b)
+        // Pauldron trim ridge
+        bp_pauldron(mut trim, sh.add(math.Vec3.new(side * 0.015 * s, 0.025 * s, 0.0)), side, s * 0.72, bk, h, up_b)
+
+        // Upper arm -> 3-loop elbow joint -> forearm tube
+        let arm_rings: Vec<BpRing> = [
+            BpRing { center: sh, rx: 0.068 * s * bk, rz: 0.068 * s * bk, j0: up_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            BpRing { center: sh.lerp(el, 0.45), rx: 0.064 * s * bk, rz: 0.066 * s * bk, j0: up_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            // 3-loop elbow joint ring (15% / 50% / 85%)
+            BpRing { center: sh.lerp(el, 0.86), rx: 0.056 * s * bk, rz: 0.058 * s * bk, j0: up_b.to_u32(), j1: fo_b.to_u32(), w1: 0.15, twist_z: 0.0 },
+            BpRing { center: el, rx: 0.054 * s * bk, rz: 0.056 * s * bk, j0: up_b.to_u32(), j1: fo_b.to_u32(), w1: 0.50, twist_z: 0.0 },
+            BpRing { center: el.lerp(wr, 0.16), rx: 0.056 * s * bk, rz: 0.058 * s * bk, j0: up_b.to_u32(), j1: fo_b.to_u32(), w1: 0.85, twist_z: 0.0 },
+            BpRing { center: el.lerp(wr, 0.55), rx: 0.062 * s * bk, rz: 0.062 * s * bk, j0: fo_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            BpRing { center: wr, rx: 0.050 * s * bk, rz: 0.054 * s * bk, j0: fo_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        ]
+        bp_loft(mut leather, arm_rings, 10, h, true, true, 0.0, 0.0)
+
+        // Oversized stylized gauntlet cuff + armored fist (rigid to forearm)
+        let g_rings: Vec<BpRing> = [
+            BpRing { center: el.lerp(wr, 0.35), rx: 0.078 * s * bk, rz: 0.080 * s * bk, j0: fo_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            BpRing { center: el.lerp(wr, 0.68), rx: 0.070 * s * bk, rz: 0.072 * s * bk, j0: fo_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            BpRing { center: wr.lerp(wr.add(math.Vec3.new(0.0, -0.09 * s, 0.025 * s)), 0.4), rx: 0.064 * s * bk, rz: 0.068 * s * bk, j0: fo_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            BpRing { center: wr.add(math.Vec3.new(0.0, -0.095 * s, 0.03 * s)), rx: 0.048 * s * bk, rz: 0.054 * s * bk, j0: fo_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+        ]
+        bp_loft(mut armor, g_rings, 10, h, true, true, 0.1, 0.04)
+    }
+
+    // 4. Tapered legs with 3-loop knee joint rings + knee cops + chunky boots resting at y = 0.0
+    for idx in 0u64..2 {
+        let side = if idx == 0 { 1.0f32 } else { -1.0f32 }
+        let th_b = if idx == 0 { BP_L_THIGH } else { BP_R_THIGH }
+        let sh_b = if idx == 0 { BP_L_SHIN } else { BP_R_SHIN }
+        let fo_b = if idx == 0 { BP_L_FOOT } else { BP_R_FOOT }
+        let to_b = if idx == 0 { BP_L_TOE } else { BP_R_TOE }
+
+        let hip = bones[BP_PELVIS].move_by.add(bones[th_b].move_by)
+        let knee = hip.add(bones[sh_b].move_by)
+        let ankle = knee.add(bones[fo_b].move_by)
+
+        let leg_rings: Vec<BpRing> = [
+            BpRing { center: hip.add(math.Vec3.new(0.0, 0.04 * s, 0.0)), rx: 0.095 * s * bk, rz: 0.100 * s * bk, j0: th_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            BpRing { center: hip.lerp(knee, 0.35), rx: 0.098 * s * bk, rz: 0.104 * s * bk, j0: th_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            BpRing { center: hip.lerp(knee, 0.68), rx: 0.086 * s * bk, rz: 0.092 * s * bk, j0: th_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            // 3-loop knee joint ring (15% / 50% / 85%)
+            BpRing { center: hip.lerp(knee, 0.88), rx: 0.072 * s * bk, rz: 0.076 * s * bk, j0: th_b.to_u32(), j1: sh_b.to_u32(), w1: 0.15, twist_z: 0.0 },
+            BpRing { center: knee, rx: 0.068 * s * bk, rz: 0.072 * s * bk, j0: th_b.to_u32(), j1: sh_b.to_u32(), w1: 0.50, twist_z: 0.0 },
+            BpRing { center: knee.lerp(ankle, 0.14), rx: 0.074 * s * bk, rz: 0.078 * s * bk, j0: th_b.to_u32(), j1: sh_b.to_u32(), w1: 0.85, twist_z: 0.0 },
+            BpRing { center: knee.lerp(ankle, 0.45), rx: 0.082 * s * bk, rz: 0.088 * s * bk, j0: sh_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            BpRing { center: knee.lerp(ankle, 0.82), rx: 0.068 * s * bk, rz: 0.072 * s * bk, j0: sh_b.to_u32(), j1: 0, w1: 0.0, twist_z: 0.0 },
+            BpRing { center: ankle, rx: 0.064 * s * bk, rz: 0.068 * s * bk, j0: sh_b.to_u32(), j1: fo_b.to_u32(), w1: 0.50, twist_z: 0.0 },
+        ]
+        bp_loft(mut armor, leg_rings, 10, h, true, true, 0.10, 0.05)
+
+        // Sculpted front knee cop (poleyn) rigid to shin so it moves crisply on flexion
+        bp_plate(mut trim, knee.add(math.Vec3.new(0.0, 0.01 * s, 0.082 * s * bk)), math.Vec3.X, math.Vec3.Y, math.Vec3.Z, 0.056 * s * bk, 0.064 * s, 0.026 * s, 0.022 * s, h, sh_b)
+        // Chunky stylized boot resting flush at y = 0.0
+        bp_boot(mut leather, hip.x, s, bk, h, fo_b, to_b)
+        let _ = side
+    }
+
+    // 5. Flowing 3-segment back cape (double-sided cloth, smoothly weighted chest -> cape_0 -> cape_1 -> cape_2)
+    let cape_cols: u64 = 6
+    let cape_rows: u64 = 9
+    let c_stride = cape_cols + 1
+    let c_base = cloth.count()
+    let c_pts: Vec<math.Vec3> = []
+    let c_nrm: Vec<math.Vec3> = []
+    let c_w: Vec<(u32, u32)> = []
+    for r in 0..=cape_rows {
+        let v = r.to_f32() / cape_rows.to_f32()
+        let y = (1.42 - v * 1.12) * s
+        let z_mid = (-0.155 - v * 0.165 - std.f32.sin(v * BP_PI) * 0.035) * s
+        let hw = (0.18 + v * 0.22) * s * bk
+        let (jw, ww) = if v < 0.22 {
+            bp_w_blend2(BP_CHEST.to_u32(), BP_CAPE0.to_u32(), v / 0.22)
+        } else if v < 0.56 {
+            bp_w_blend2(BP_CAPE0.to_u32(), BP_CAPE1.to_u32(), (v - 0.22) / 0.34)
+        } else {
+            bp_w_blend2(BP_CAPE1.to_u32(), BP_CAPE2.to_u32(), (v - 0.56) / 0.44)
+        }
+        c_w.push((jw, ww))
+        for c in 0..=cape_cols {
+            let u = c.to_f32() / cape_cols.to_f32()
+            let t = u * 2.0 - 1.0
+            let arch = (1.0 - t * t) * 0.045 * s
+            let pleat = std.f32.cos(t * BP_PI * 2.0) * 0.012 * v * s
+            c_pts.push(math.Vec3.new(t * hw, y, z_mid - arch + pleat))
+            c_nrm.push(math.Vec3.ZERO)
+        }
+    }
+    let c_tris: Vec<u32> = []
+    for r in 0..cape_rows {
+        for c in 0..cape_cols {
+            let a = r * c_stride + c
+            let b = a + 1
+            let cc = a + c_stride
+            let d = cc + 1
+            for tri in [[a, cc, b], [b, cc, d]] {
+                let fn_v = c_pts[tri[1]].sub(c_pts[tri[0]]).cross(c_pts[tri[2]].sub(c_pts[tri[0]]))
+                for idx in tri { c_nrm[idx] = c_nrm[idx].add(fn_v) }
+                c_tris.push((c_base + tri[0]).to_u32())
+                c_tris.push((c_base + tri[1]).to_u32())
+                c_tris.push((c_base + tri[2]).to_u32())
+            }
+        }
+    }
+    for r in 0..=cape_rows {
+        let (jw, ww) = c_w[r]
+        for c in 0..=cape_cols {
+            let idx = r * c_stride + c
+            bp_emit_v(mut cloth, c_pts[idx], c_nrm[idx], c.to_f32() / cape_cols.to_f32(), r.to_f32() / cape_rows.to_f32(), h, jw, ww)
+        }
+    }
+    for x in c_tris { cloth.index.push(x) }
+
+    // 6. Readable stylized halberd attached rigidly to weapon bone (21)
+    let r_grip = bones[BP_PELVIS].move_by
+        .add(bones[BP_SPINE].move_by)
+        .add(bones[BP_CHEST].move_by)
+        .add(bones[BP_R_UPPER].move_by)
+        .add(bones[BP_R_FORE].move_by)
+        .add(bones[BP_WEAPON].move_by)
+    bp_halberd_head(mut blade, mut trim, mut leather, r_grip, wlen, s, h)
+
+    let materials: Vec<Material> = [
+        bp_mat_from(style.armor_color, "armor", 0.72, 0.34, false),
+        bp_mat_from(style.cloth_color, "cloth", 0.0, 0.85, true),
+        bp_mat_from(style.trim_color, "trim", 0.86, 0.26, false),
+        bp_mat_from(0x3b2c22, "leather", 0.05, 0.78, false),
+        bp_mat_from(style.metal_color, "weapon", 0.90, 0.22, false),
+        bp_mat_from(style.accent_color, "accent", 0.18, 0.38, false),
+    ]
+
+    let model = Model {
+        bones,
+        meshes: [Mesh { name: "biped", parts: [armor, cloth, trim, leather, blade, accent] }],
+        materials,
+        skins: [],
+        clips: [],
+    }
+    let bind = model.pose(.None, 0.0)
+    let joints: Vec<u64> = [i for i in 0..model.bones.len()]
+    let inverse: Vec<math.Transform> = [bind[i].try_inverse() ?? math.Transform.IDENTITY for i in 0..model.bones.len()]
+    model.skins.push(Skin { joints, inverse })
+
+    let leg_g = bp_build_leg_geom(model.bones, s)
+    let base_pelvis_y = model.bones[BP_PELVIS].move_by.y
+
+    // Bake all 8 required clips at 60 Hz!
+    model.clips.push(bp_bake_walk_naive(model.bones, leg_g, s))
+    model.clips.push(bp_bake_gait("walk_bio", model.bones, leg_g, s, BpGaitSpec {
+        duration: 0.88, half_stride: 0.320 * s, stance_frac: 0.60, stance_x: 0.115 * s,
+        y_mid: base_pelvis_y - 0.036 * s, com_drop: 0.025 * s, shock_drop: 0.010 * s,
+        lat_shift: 0.040 * s, pelvis_yaw: 0.088, pelvis_drop: 0.068, thorax_yaw: 0.210,
+        torso_lean: 0.065, clearance: 0.115 * s, heel_pitch: -0.22, toe_pitch: 0.40,
+        arm_swing: 0.42, arm_out: 0.10, elbow_bend: -0.32, cape_base: 0.16, cape_wave: 0.09,
+        iso_snap: 0.0, weapon_sway: 0.18, asymmetry: 0.0,
+    }))
+    model.clips.push(bp_bake_gait("walk_iso", model.bones, leg_g, s, BpGaitSpec {
+        duration: 0.78, half_stride: 0.340 * s, stance_frac: 0.58, stance_x: 0.145 * s,
+        y_mid: base_pelvis_y - 0.046 * s, com_drop: 0.030 * s, shock_drop: 0.012 * s,
+        lat_shift: 0.050 * s, pelvis_yaw: 0.125, pelvis_drop: 0.080, thorax_yaw: 0.285,
+        torso_lean: 0.110, clearance: 0.135 * s, heel_pitch: -0.26, toe_pitch: 0.46,
+        arm_swing: 0.58, arm_out: 0.16, elbow_bend: -0.45, cape_base: 0.28, cape_wave: 0.17,
+        iso_snap: 0.65, weapon_sway: 0.32, asymmetry: 0.0,
+    }))
+    model.clips.push(bp_bake_gait("walk_iso_heavy", model.bones, leg_g, s, BpGaitSpec {
+        duration: 0.88, half_stride: 0.310 * s, stance_frac: 0.64, stance_x: 0.160 * s,
+        y_mid: base_pelvis_y - 0.048 * s, com_drop: 0.030 * s, shock_drop: 0.014 * s,
+        lat_shift: 0.054 * s, pelvis_yaw: 0.105, pelvis_drop: 0.070, thorax_yaw: 0.220,
+        torso_lean: 0.130, clearance: 0.110 * s, heel_pitch: -0.20, toe_pitch: 0.34,
+        arm_swing: 0.36, arm_out: 0.22, elbow_bend: -0.50, cape_base: 0.18, cape_wave: 0.11,
+        iso_snap: 0.50, weapon_sway: 0.22, asymmetry: 0.0,
+    }))
+    model.clips.push(bp_bake_gait("walk_iso_stalk", model.bones, leg_g, s, BpGaitSpec {
+        duration: 0.66, half_stride: 0.355 * s, stance_frac: 0.55, stance_x: 0.125 * s,
+        y_mid: base_pelvis_y - 0.050 * s, com_drop: 0.028 * s, shock_drop: 0.012 * s,
+        lat_shift: 0.036 * s, pelvis_yaw: 0.145, pelvis_drop: 0.065, thorax_yaw: 0.320,
+        torso_lean: 0.240, clearance: 0.145 * s, heel_pitch: -0.24, toe_pitch: 0.48,
+        arm_swing: 0.66, arm_out: 0.12, elbow_bend: -0.62, cape_base: 0.42, cape_wave: 0.22,
+        iso_snap: 0.70, weapon_sway: 0.36, asymmetry: 0.0,
+    }))
+    model.clips.push(bp_bake_gait("limp", model.bones, leg_g, s, BpGaitSpec {
+        duration: 1.00, half_stride: 0.275 * s, stance_frac: 0.62, stance_x: 0.135 * s,
+        y_mid: base_pelvis_y - 0.044 * s, com_drop: 0.026 * s, shock_drop: 0.014 * s,
+        lat_shift: 0.052 * s, pelvis_yaw: 0.110, pelvis_drop: 0.095, thorax_yaw: 0.180,
+        torso_lean: 0.220, clearance: 0.100 * s, heel_pitch: -0.18, toe_pitch: 0.30,
+        arm_swing: 0.30, arm_out: 0.14, elbow_bend: -0.45, cape_base: 0.14, cape_wave: 0.08,
+        iso_snap: 0.20, weapon_sway: 0.16, asymmetry: 0.38,
+    }))
+    model.clips.push(bp_bake_hit(model.bones))
+    model.clips.push(bp_bake_attack(model.bones))
+    model
+}
+
+// ---------------------------------------------------------------------------
+// Analytical 2-bone sagittal leg IK for exact ground-planted gait baking
+// ---------------------------------------------------------------------------
+
+/// Computes (thigh_q, shin_q, foot_q, toe_q) in local coordinates so the ankle reaches the exact
+/// 3D world offset `(dx, dy, dz)` from the hip while keeping the sole flush to `foot_pitch` in world space!
+priv fn bp_solve_leg_3d(g: BpLegGeom, pq: math.Quat, dx: f32, dy: f32, dz: f32, foot_pitch: f32, toe_pitch: f32) -> (math.Quat, math.Quat, math.Quat, math.Quat) {
+    // Rotate the leg's sagittal plane around Z so the ankle lands at the exact world X coordinate!
+    let plane_d = (dx * dx + dy * dy).sqrt().max(0.25)
+    let hip_roll = std.f32.atan2(dx, -dy) // +roll rotates -Y toward +X
+    let eff_dy = -plane_d
+
+    let max_reach = (g.l_thigh + g.l_shin) * 0.996
+    let min_reach = (g.l_thigh - g.l_shin).abs() + 0.02
+    let raw_dist = (eff_dy * eff_dy + dz * dz).sqrt()
+    let dist = raw_dist.max(min_reach).min(max_reach)
+    let scale = dist / raw_dist.max(1.0e-6)
+    let ty = eff_dy * scale
+    let tz = dz * scale
+
+    let alpha = std.f32.atan2(tz, -ty)
+    let c1 = ((g.l_thigh * g.l_thigh + dist * dist - g.l_shin * g.l_shin) / (2.0 * g.l_thigh * dist)).max(-1.0).min(1.0)
+    let c2 = ((g.l_thigh * g.l_thigh + g.l_shin * g.l_shin - dist * dist) / (2.0 * g.l_thigh * g.l_shin)).max(-1.0).min(1.0)
+    let hip_off = std.f32.acos(c1)
+    let knee_flex = BP_PI - std.f32.acos(c2)
+
+    let bind_thigh_fwd = std.f32.atan2(g.shin_local.z, -g.shin_local.y)
+    let bind_shin_fwd = std.f32.atan2(g.foot_local.z, -g.foot_local.y)
+    let bind_knee_bend = bind_thigh_fwd - bind_shin_fwd
+
+    let thigh_rx = -((alpha + hip_off) - bind_thigh_fwd)
+    let shin_rx = knee_flex - bind_knee_bend
+
+    // Build world-space thigh & shin orientations directly, then solve exact local rotations!
+    let world_thigh = math.Quat.from_rotation_z(hip_roll).mul(math.Quat.from_rotation_x(thigh_rx)).normalize_or_identity()
+    let shin_q = math.Quat.from_rotation_x(shin_rx)
+    let world_shin = world_thigh.mul(shin_q).normalize_or_identity()
+    let world_foot = math.Quat.from_rotation_x(foot_pitch)
+
+    let thigh_q = bp_quat_conj(pq).mul(world_thigh).normalize_or_identity()
+    let foot_q = bp_quat_conj(world_shin).mul(world_foot).normalize_or_identity()
+    (thigh_q, shin_q, foot_q, math.Quat.from_rotation_x(toe_pitch))
+}
+
+/// Evaluates world-space ankle target `(z, y, foot_pitch, toe_pitch)` at normalized phase `u` in [0, 1).
+/// Uses true ground-flat contact patch anchoring and crisp rocker/lift curves.
+priv fn bp_foot_target(u_raw: f32, sp: BpGaitSpec, s: f32, is_right: bool) -> (f32, f32, f32, f32) {
+    let u = u_raw - u_raw.floor()
+    let asym = if is_right { sp.asymmetry } else { 0.0 }
+    let stance = (sp.stance_frac * (1.0 - asym * 0.18)).max(0.42).min(0.76)
+    let stride = sp.half_stride * (1.0 - asym * 0.25)
+    let clear = sp.clearance * (1.0 - asym * 0.35)
+    let rocker_in = 0.065
+    let rocker_out = 0.095
+    let heel_arm = 0.095 * s
+    let ball_arm = 0.175 * s
+
+    if u < stance {
+        let p = u / stance
+        // Exact constant backward ground speed during entire stance -> zero skating!
+        let z_base = stride - 2.0 * stride * p
+        if p < rocker_in {
+            let t = bp_smoothstep(p / rocker_in)
+            let pitch = sp.heel_pitch * (1.0 - t)
+            let dy_ankle = heel_arm * (-std.f32.sin(pitch))
+            return (z_base, dy_ankle.max(0.0), pitch, 0.0)
+        } else if p > 1.0 - rocker_out {
+            let t = bp_smoothstep((p - (1.0 - rocker_out)) / rocker_out)
+            let pitch = sp.toe_pitch * t
+            let dy_ankle = ball_arm * std.f32.sin(pitch)
+            // Keep toe pad flat on the ground during heel-rise -> toe-off rocker.
+            let toe_rx = -pitch
+            return (z_base, dy_ankle.max(0.0), pitch, toe_rx)
+        }
+        return (z_base, 0.0, 0.0, 0.0)
+    }
+
+    // Swing phase: starts smoothly from toe-off ankle height and heel-strike height (no liftoff dip!).
+    let sw = (u - stance) / (1.0 - stance)
+    let s_adv = bp_lerp(bp_smoothstep(sw), bp_ease_out_cubic(sw), sp.iso_snap)
+    let z_sw = -stride + 2.0 * stride * s_adv
+    let lift_end = ball_arm * std.f32.sin(sp.toe_pitch) * (1.0 - bp_smoothstep(sw))
+        + heel_arm * (-std.f32.sin(sp.heel_pitch)) * bp_smoothstep(sw)
+    let arch = std.f32.sin(sw * BP_PI).max(0.0)
+    let y_sw = lift_end + clear * arch.sqrt()
+    let pitch = bp_lerp(sp.toe_pitch, sp.heel_pitch, bp_smoothstep(sw))
+    let toe_rx = bp_lerp(-sp.toe_pitch, 0.0, bp_smoothstep(sw))
+    (z_sw, y_sw, pitch, toe_rx)
+}
+
+priv fn bp_add_turn_track(mut tracks: Vec<Track>, bone: u64, times: [f32], quats: [math.Quat]) {
+    let vals: Vec<f32> = []
+    let prev = math.Quat.IDENTITY
+    for i in 0..quats.len() {
+        let q = quats[i].normalize_or_identity()
+        if i > 0 && prev.dot(q) < 0.0 { q = bp_quat_neg(q) }
+        prev = q
+        vals.push(q.x); vals.push(q.y); vals.push(q.z); vals.push(q.w)
+    }
+    tracks.push(Track { bone, channel: .Turn, blend: .Linear, times: times.to_vec(), values: vals })
+}
+
+priv fn bp_add_move_track(mut tracks: Vec<Track>, bone: u64, times: [f32], pts: [math.Vec3]) {
+    let vals: Vec<f32> = []
+    for p in pts { vals.push(p.x); vals.push(p.y); vals.push(p.z) }
+    tracks.push(Track { bone, channel: .Move, blend: .Linear, times: times.to_vec(), values: vals })
+}
+
+/// Gait A (Baseline): rigid pendulum leg swing, flat constant-height pelvis, no lateral shift,
+/// no counter-rotation, no foot rocker. Intentionally exhibits baseline faults vs Gait B & C.
+priv fn bp_bake_walk_naive(bones: [Bone], _g: BpLegGeom, s: f32) -> Clip {
+    let dur = 1.00f32
+    let n: u64 = (dur * BP_FPS).round().to_u64()
+    let times: Vec<f32> = [dur * i.to_f32() / n.to_f32() for i in 0..=n]
+    let pel_pos: Vec<math.Vec3> = []
+    let l_th: Vec<math.Quat> = []
+    let l_sh: Vec<math.Quat> = []
+    let r_th: Vec<math.Quat> = []
+    let r_sh: Vec<math.Quat> = []
+    let l_up: Vec<math.Quat> = []
+    let r_up: Vec<math.Quat> = []
+    let y0 = bones[BP_PELVIS].move_by.y - 0.015 * s
+    let amp = 0.42f32
+
+    for i in 0..=n {
+        let u = if i == n { 0.0f32 } else { i.to_f32() / n.to_f32() }
+        let ph = u * BP_TAU
+        let (sn, cs) = std.f32.sin_cos(ph)
+        // Constant-height flat pelvis with zero lateral shift or rotation.
+        pel_pos.push(math.Vec3.new(0.0, y0, 0.0))
+        // Pure rigid sinusoid pendulum swing, minimal knee flex, flat foot.
+        l_th.push(math.Quat.from_rotation_x(-amp * cs))
+        l_sh.push(math.Quat.from_rotation_x(0.06 * sn.max(0.0)))
+        r_th.push(math.Quat.from_rotation_x(amp * cs))
+        r_sh.push(math.Quat.from_rotation_x(0.06 * (-sn).max(0.0)))
+        l_up.push(math.Quat.from_rotation_x(0.22 * cs))
+        r_up.push(math.Quat.from_rotation_x(-0.22 * cs))
+    }
+
+    let tracks: Vec<Track> = []
+    bp_add_move_track(mut tracks, BP_PELVIS, times, pel_pos)
+    bp_add_turn_track(mut tracks, BP_L_THIGH, times, l_th)
+    bp_add_turn_track(mut tracks, BP_L_SHIN, times, l_sh)
+    bp_add_turn_track(mut tracks, BP_R_THIGH, times, r_th)
+    bp_add_turn_track(mut tracks, BP_R_SHIN, times, r_sh)
+    bp_add_turn_track(mut tracks, BP_L_UPPER, times, l_up)
+    bp_add_turn_track(mut tracks, BP_R_UPPER, times, r_up)
+    Clip { name: "walk_naive", length: dur, tracks }
+}
+
+/// Bakes a biomechanically grounded cyclic gait using exact planted-foot 2-bone IK.
+priv fn bp_bake_gait(name: str, bones: [Bone], g: BpLegGeom, s: f32, sp: BpGaitSpec) -> Clip {
+    let n: u64 = (sp.duration * BP_FPS).round().to_u64()
+    let times: Vec<f32> = [sp.duration * i.to_f32() / n.to_f32() for i in 0..=n]
+
+    let pel_p: Vec<math.Vec3> = []
+    let pel_q: Vec<math.Quat> = []
+    let spn_q: Vec<math.Quat> = []
+    let chs_q: Vec<math.Quat> = []
+    let nck_q: Vec<math.Quat> = []
+    let c0_q: Vec<math.Quat> = []
+    let c1_q: Vec<math.Quat> = []
+    let c2_q: Vec<math.Quat> = []
+    let lt_q: Vec<math.Quat> = []
+    let ls_q: Vec<math.Quat> = []
+    let lf_q: Vec<math.Quat> = []
+    let lto_q: Vec<math.Quat> = []
+    let rt_q: Vec<math.Quat> = []
+    let rs_q: Vec<math.Quat> = []
+    let rf_q: Vec<math.Quat> = []
+    let rto_q: Vec<math.Quat> = []
+    let lu_q: Vec<math.Quat> = []
+    let lf_arm_q: Vec<math.Quat> = []
+    let ru_q: Vec<math.Quat> = []
+    let rf_arm_q: Vec<math.Quat> = []
+    let wp_q: Vec<math.Quat> = []
+
+    let r_phase_off = if sp.asymmetry > 0.0 { 0.44f32 } else { 0.50f32 }
+    let hip_y_off = g.hip_local.y
+    let hip_x_off = g.hip_local.x
+
+    for i in 0..=n {
+        let u = if i == n { 0.0f32 } else { i.to_f32() / n.to_f32() }
+        let ph = u * BP_TAU
+        let (sn, cs) = std.f32.sin_cos(ph)
+        let cs2 = std.f32.cos(2.0 * ph)
+
+        // Biomechanical COM stride wheel:
+        // HIGHEST at mid-stance / passing (u = 0.25, 0.75 -> cs2 = -1),
+        // LOWEST at double-support / contact (u = 0.0, 0.5 -> cs2 = +1)!
+        let limp_dip = if sp.asymmetry > 0.0 { -0.022 * s * sp.asymmetry * sn.max(0.0) } else { 0.0 }
+        let shock = sp.shock_drop * std.f32.sin((u * 2.0 - 0.10) * BP_PI).max(0.0) * (1.0 - (u * 2.0 - std.f32.floor(u * 2.0)))
+        let py = sp.y_mid - sp.com_drop * cs2 - shock * 0.25 + limp_dip
+
+        // Lateral pelvis shift over the stance foot (+X on left stance, -X on right stance).
+        let px = sp.lat_shift * sn
+        // Anti-phase pelvis yaw: left hip forward (-Y) when left leg strikes forward (u = 0).
+        let p_yaw = -sp.pelvis_yaw * cs
+        // Trendelenburg pelvic drop toward the swing side (roll +Z drops right hip when left stands).
+        let p_drop = sp.pelvis_drop * sn
+        let pq = bp_quat_xyz(0.03 * sp.torso_lean, p_yaw, p_drop)
+        pel_p.push(math.Vec3.new(px, py, 0.0))
+        pel_q.push(pq)
+
+        // Counter-rotating spine + chest (neutralizes pelvic yaw & roll and adds expressive silhouette).
+        let t_yaw = (sp.pelvis_yaw + sp.thorax_yaw) * cs
+        let t_roll = -p_drop * 0.85 - (if sp.asymmetry > 0.0 { 0.10 * sp.asymmetry } else { 0.0 })
+        let t_pitch = sp.torso_lean + 0.025 * cs2
+        spn_q.push(bp_quat_xyz(t_pitch * 0.45, t_yaw * 0.45, t_roll * 0.45))
+        chs_q.push(bp_quat_xyz(t_pitch * 0.55, t_yaw * 0.55, t_roll * 0.55))
+        nck_q.push(bp_quat_xyz(-t_pitch * 0.65, -t_yaw * 0.55, -t_roll * 0.45))
+
+        // Flowing 3-segment cape follow-through (phase-lagged pendulum waves).
+        c0_q.push(math.Quat.from_rotation_x(sp.cape_base + sp.cape_wave * std.f32.sin(2.0 * ph - 0.5)))
+        c1_q.push(math.Quat.from_rotation_x(sp.cape_base * 0.45 + sp.cape_wave * 1.15 * std.f32.sin(2.0 * ph - 1.25)))
+        c2_q.push(math.Quat.from_rotation_x(sp.cape_wave * 1.35 * std.f32.sin(2.0 * ph - 2.05)))
+
+        // World-space planted foot targets -> transform into hip frame -> exact 3D leg IK!
+        let (lz_w, ly_off, l_fp, l_tp) = bp_foot_target(u, sp, s, false)
+        let (rz_w, ry_off, r_fp, r_tp) = bp_foot_target(u + r_phase_off, sp, s, true)
+
+        // Hip world positions accounting for pelvis yaw + pelvic drop + lateral shift.
+        let l_hip_w = math.Vec3.new(px, py, 0.0).add(pq.mul_vec3(math.Vec3.new(hip_x_off, hip_y_off, 0.0)))
+        let r_hip_w = math.Vec3.new(px, py, 0.0).add(pq.mul_vec3(math.Vec3.new(-hip_x_off, hip_y_off, 0.0)))
+
+        let l_dx = sp.stance_x - l_hip_w.x
+        let l_dy = (g.ankle_h + ly_off) - l_hip_w.y
+        let l_dz = lz_w - l_hip_w.z
+        let r_dx = -sp.stance_x - r_hip_w.x
+        let r_dy = (g.ankle_h + ry_off) - r_hip_w.y
+        let r_dz = rz_w - r_hip_w.z
+
+        let (lt_rot, ls_rot, lf_rot, lto_rot) = bp_solve_leg_3d(g, pq, l_dx, l_dy, l_dz, l_fp, l_tp)
+        let (rt_rot, rs_rot, rf_rot, rto_rot) = bp_solve_leg_3d(g, pq, r_dx, r_dy, r_dz, r_fp, r_tp)
+
+        lt_q.push(lt_rot)
+        ls_q.push(ls_rot)
+        lf_q.push(lf_rot)
+        lto_q.push(lto_rot)
+
+        rt_q.push(rt_rot)
+        rs_q.push(rs_rot)
+        rf_q.push(rf_rot)
+        rto_q.push(rto_rot)
+
+        // Counter-swinging arms (opposite phase to legs) + readable weapon silhouette swing!
+        let a_sw = sp.arm_swing * cs
+        lu_q.push(bp_quat_xyz(a_sw, 0.0, sp.arm_out))
+        lf_arm_q.push(math.Quat.from_rotation_x(sp.elbow_bend - 0.16 * (-cs).max(0.0)))
+        ru_q.push(bp_quat_xyz(-a_sw * 0.72, -0.08, -sp.arm_out - 0.06))
+        rf_arm_q.push(math.Quat.from_rotation_x(sp.elbow_bend - 0.25))
+        wp_q.push(bp_quat_xyz(0.18 + sp.weapon_sway * sn, -0.06, -0.10))
+    }
+
+    let tracks: Vec<Track> = []
+    bp_add_move_track(mut tracks, BP_PELVIS, times, pel_p)
+    bp_add_turn_track(mut tracks, BP_PELVIS, times, pel_q)
+    bp_add_turn_track(mut tracks, BP_SPINE, times, spn_q)
+    bp_add_turn_track(mut tracks, BP_CHEST, times, chs_q)
+    bp_add_turn_track(mut tracks, BP_NECK, times, nck_q)
+    bp_add_turn_track(mut tracks, BP_CAPE0, times, c0_q)
+    bp_add_turn_track(mut tracks, BP_CAPE1, times, c1_q)
+    bp_add_turn_track(mut tracks, BP_CAPE2, times, c2_q)
+    bp_add_turn_track(mut tracks, BP_L_THIGH, times, lt_q)
+    bp_add_turn_track(mut tracks, BP_L_SHIN, times, ls_q)
+    bp_add_turn_track(mut tracks, BP_L_FOOT, times, lf_q)
+    bp_add_turn_track(mut tracks, BP_L_TOE, times, lto_q)
+    bp_add_turn_track(mut tracks, BP_R_THIGH, times, rt_q)
+    bp_add_turn_track(mut tracks, BP_R_SHIN, times, rs_q)
+    bp_add_turn_track(mut tracks, BP_R_FOOT, times, rf_q)
+    bp_add_turn_track(mut tracks, BP_R_TOE, times, rto_q)
+    bp_add_turn_track(mut tracks, BP_L_UPPER, times, lu_q)
+    bp_add_turn_track(mut tracks, BP_L_FORE, times, lf_arm_q)
+    bp_add_turn_track(mut tracks, BP_R_UPPER, times, ru_q)
+    bp_add_turn_track(mut tracks, BP_R_FORE, times, rf_arm_q)
+    bp_add_turn_track(mut tracks, BP_WEAPON, times, wp_q)
+    Clip { name: name.clone(), length: sp.duration, tracks }
+}
+
+/// Short 0.35 s one-shot upper-body recoil/flinch clip (minimal leg disturbance).
+priv fn bp_bake_hit(_bones: [Bone]) -> Clip {
+    let dur = 0.35f32
+    let n: u64 = 21
+    let times: Vec<f32> = [dur * i.to_f32() / n.to_f32() for i in 0..=n]
+    let (spn, chs, nck, hd, lu, ru, c0): (Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>) = ([], [], [], [], [], [], [])
+    for i in 0..=n {
+        let u = i.to_f32() / n.to_f32()
+        // Sharp attack (peak at u ~ 0.18), smooth damped recovery back to 0.
+        let k = if u < 0.18 { bp_ease_out_cubic(u / 0.18) } else { 1.0 - bp_smoothstep((u - 0.18) / 0.82) }
+        spn.push(bp_quat_xyz(-0.22 * k, 0.12 * k, -0.05 * k))
+        chs.push(bp_quat_xyz(-0.30 * k, 0.20 * k, -0.08 * k))
+        nck.push(bp_quat_xyz(-0.18 * k, -0.10 * k, 0.0))
+        hd.push(bp_quat_xyz(-0.22 * k, 0.14 * k, 0.08 * k))
+        lu.push(bp_quat_xyz(-0.38 * k, 0.0, 0.36 * k))
+        ru.push(bp_quat_xyz(-0.30 * k, 0.0, -0.28 * k))
+        c0.push(math.Quat.from_rotation_x(0.45 * k))
+    }
+    let tracks: Vec<Track> = []
+    bp_add_turn_track(mut tracks, BP_SPINE, times, spn)
+    bp_add_turn_track(mut tracks, BP_CHEST, times, chs)
+    bp_add_turn_track(mut tracks, BP_NECK, times, nck)
+    bp_add_turn_track(mut tracks, BP_HEAD, times, hd)
+    bp_add_turn_track(mut tracks, BP_L_UPPER, times, lu)
+    bp_add_turn_track(mut tracks, BP_R_UPPER, times, ru)
+    bp_add_turn_track(mut tracks, BP_CAPE0, times, c0)
+    Clip { name: "hit", length: dur, tracks }
+}
+
+/// Snappy 0.55 s one-shot windup -> strike -> contact hold -> recovery clip.
+priv fn bp_bake_attack(_bones: [Bone]) -> Clip {
+    let dur = 0.55f32
+    let n: u64 = 33
+    let times: Vec<f32> = [dur * i.to_f32() / n.to_f32() for i in 0..=n]
+    let (spn, chs, ru, rf, wp, lu, c0, c1): (Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>, Vec<math.Quat>) = ([], [], [], [], [], [], [], [])
+    for i in 0..=n {
+        let u = i.to_f32() / n.to_f32()
+        // Phase envelope: windup (-1 at 0.33), strike (+1 at 0.54), hold (+1 to 0.68), recover (0 at 1.0).
+        let env: f32 = if u < 0.33 {
+            -bp_smoothstep(u / 0.33)
+        } else if u < 0.54 {
+            -1.0 + 2.0 * bp_ease_out_cubic((u - 0.33) / 0.21)
+        } else if u < 0.68 {
+            1.0
+        } else {
+            1.0 - bp_smoothstep((u - 0.68) / 0.32)
+        }
+        let pitch = if env < 0.0 { -0.18 * (-env) } else { 0.34 * env }
+        let yaw = if env < 0.0 { -0.45 * (-env) } else { 0.42 * env }
+        spn.push(bp_quat_xyz(pitch * 0.45, yaw * 0.42, 0.0))
+        chs.push(bp_quat_xyz(pitch * 0.55, yaw * 0.58, 0.0))
+        // Right weapon arm raises high-back during windup, snaps down-forward on strike.
+        let r_x = if env < 0.0 { -1.85 * (-env) } else { -0.55 + 1.05 * env }
+        let r_z = if env < 0.0 { -0.35 * (-env) } else { 0.22 * env }
+        ru.push(bp_quat_xyz(r_x, yaw * 0.2, r_z))
+        rf.push(math.Quat.from_rotation_x(if env < 0.0 { -0.65 * (-env) } else { -0.20 * env }))
+        wp.push(math.Quat.from_rotation_x(if env < 0.0 { -0.35 * (-env) } else { 0.72 * env }))
+        lu.push(bp_quat_xyz(-0.35 * env.abs(), 0.0, 0.28 * env.abs()))
+        c0.push(math.Quat.from_rotation_x(0.18 + 0.32 * env.abs()))
+        c1.push(math.Quat.from_rotation_x(0.10 + 0.25 * env.max(0.0)))
+    }
+    let tracks: Vec<Track> = []
+    bp_add_turn_track(mut tracks, BP_SPINE, times, spn)
+    bp_add_turn_track(mut tracks, BP_CHEST, times, chs)
+    bp_add_turn_track(mut tracks, BP_R_UPPER, times, ru)
+    bp_add_turn_track(mut tracks, BP_R_FORE, times, rf)
+    bp_add_turn_track(mut tracks, BP_WEAPON, times, wp)
+    bp_add_turn_track(mut tracks, BP_L_UPPER, times, lu)
+    bp_add_turn_track(mut tracks, BP_CAPE0, times, c0)
+    bp_add_turn_track(mut tracks, BP_CAPE1, times, c1)
+    Clip { name: "attack", length: dur, tracks }
+}
+
+// ---------------------------------------------------------------------------
+// Offline Stride Speed & Gait QA Calibrator
+// ---------------------------------------------------------------------------
+
+/// Finds mesh vertices on the bottom of a foot/toe so contact metrics track real sole geometry.
+priv fn bp_sole_verts(m: Model, foot_b: u64, toe_b: u64) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    for mi in 0..m.meshes.len() {
+        for pi in 0..m.meshes[mi].parts.len() {
+            let p = m.meshes[mi].parts[pi]
+            for v in 0..p.count() {
+                let y = std.f32.from_bits(p.verts[v * STRIDE + 1])
+                if y > 0.035 { continue }
+                let jw = p.verts[v * STRIDE + 9]
+                let ww = p.verts[v * STRIDE + 10]
+                let hit = false
+                for h in 0u32..4 {
+                    if (ww >> (h * 8)) & 255 > 0 {
+                        let jb = ((jw >> (h * 8)) & 255).to_u64()
+                        if jb == foot_b || jb == toe_b { hit = true }
+                    }
+                }
+                if hit { out.push((mi, pi, v)) }
+            }
+        }
+    }
+    out
+}
+
+priv fn bp_eval_sole(m: Model, joints: [math.Transform], verts: [(u64, u64, u64)]) -> (f32, math.Vec3) {
+    let min_y = 1.0e30f32
+    let pts: Vec<math.Vec3> = []
+    for (mi, pi, vi) in verts {
+        let p = m.meshes[mi].parts[pi]
+        let draw = Draw { node: 0, model: 0, mesh: mi, part: pi, world: math.Transform.IDENTITY, joints: .Some(0) }
+        let at = spot(draw, p, joints, vi)
+        if at.y < min_y { min_y = at.y }
+        pts.push(at)
+    }
+    if pts.len() == 0 { return (0.0, math.Vec3.ZERO) }
+    let sum = math.Vec3.ZERO
+    let cnt: u64 = 0
+    for pt in pts {
+        if pt.y <= min_y + 0.015 {
+            sum = sum.add(pt)
+            cnt += 1
+        }
+    }
+    (min_y, if cnt > 0 { sum.scale(1.0 / cnt.to_f32()) } else { pts[0] })
+}
+
+/// Evaluates planted-foot stride speed (Panacea least-squares), Foot-Skating Ratio (FSR),
+/// slide mm/m, ground penetration/float, loop seam error (t=0 vs t=duration), and COM vault.
+pub fn calibrate_gait(m: Model, clip_name: str, samples: u64) -> GaitMetrics {
+    let ci: Option<u64> = .None
+    for i in 0..m.clips.len() {
+        if m.clips[i].name == clip_name { ci = .Some(i); break }
+    }
+    let .Some(clip_idx) = ci else {
+        return GaitMetrics {
+            clip: clip_name.clone(), duration: 0.0, stride_speed: 0.0, fsr: 0.0,
+            slide_mm_per_m: 0.0, max_penetration_mm: 0.0, max_float_mm: 0.0,
+            loop_seam_mm: 0.0, com_mid_minus_contact_mm: 0.0,
+        }
+    }
+    let dur = m.clips[clip_idx].length
+    let n = std.num.max(samples, 16)
+    let pel_b = biped_bone_index(m, "pelvis") ?? 0
+    let lf_b = biped_bone_index(m, "l_foot") ?? 0
+    let lt_b = biped_bone_index(m, "l_toe") ?? 0
+    let rf_b = biped_bone_index(m, "r_foot") ?? 0
+    let rt_b = biped_bone_index(m, "r_toe") ?? 0
+    let l_sole = bp_sole_verts(m, lf_b, lt_b)
+    let r_sole = bp_sole_verts(m, rf_b, rt_b)
+
+    let ts: Vec<f32> = []
+    let ly: Vec<f32> = []
+    let ry: Vec<f32> = []
+    let lp: Vec<math.Vec3> = []
+    let rp: Vec<math.Vec3> = []
+    let py: Vec<f32> = []
+    let max_pen: f32 = 0.0
+    let max_flt: f32 = 0.0
+
+    let sk_opt: Option<u64> = if m.skins.len() > 0 { .Some(0u64) } else { .None }
+    let bones_0: Vec<math.Transform> = []
+    let bones_end: Vec<math.Transform> = []
+
+    for i in 0..n {
+        let t = if n > 1 { dur * i.to_f32() / (n - 1).to_f32() } else { 0.0 }
+        let bones = m.pose(.Some(clip_idx), t)
+        if i == 0 { bones_0 = bones.clone() }
+        if i == n - 1 { bones_end = bones.clone() }
+        let joints: Vec<math.Transform> = []
+        if sk_opt is .Some(si) {
+            let sk = m.skins[si]
+            for j in 0..sk.joints.len() { joints.push(bones[sk.joints[j]].mul(sk.inverse[j])) }
+        }
+        let (l_min, _l_patch) = if l_sole.len() > 0 { bp_eval_sole(m, joints, l_sole) } else { (bones[lf_b].translation.y, bones[lf_b].translation) }
+        let (r_min, _r_patch) = if r_sole.len() > 0 { bp_eval_sole(m, joints, r_sole) } else { (bones[rf_b].translation.y, bones[rf_b].translation) }
+        // Track actual ankle bone XZ for stable rocker-invariant skating & stride regression,
+        // paired with true deformed sole min_y for ground contact / penetration / float checks!
+        ts.push(t); ly.push(l_min); ry.push(r_min)
+        lp.push(bones[lf_b].translation)
+        rp.push(bones[rf_b].translation)
+        py.push(bones[pel_b].translation.y)
+        let low = l_min.min(r_min)
+        if low < 0.0 { max_pen = max_pen.max(-low) }
+        if low > 0.0 { max_flt = max_flt.max(low) }
+    }
+
+    // Loop seam: max bone translation delta between t = 0 and t = duration.
+    let seam: f32 = 0.0
+    for j in 0..bones_0.len() {
+        let d = bones_0[j].translation.distance(bones_end[j].translation)
+        if d > seam { seam = d }
+    }
+
+    // Panacea least-squares stride speed over contiguous stance segments (centered per segment).
+    let num: f64 = 0.0
+    let den: f64 = 0.0
+    for side in 0u64..2 {
+        let ys = if side == 0 { ly } else { ry }
+        let ps = if side == 0 { lp } else { rp }
+        let seg_t: Vec<f64> = []
+        let seg_z: Vec<f64> = []
+        for i in 0..n {
+            let grounded = ys[i] < 0.032
+            let moving_back = if i > 0 { ps[i].z <= ps[i - 1].z + 0.002 } else { true }
+            if grounded && moving_back {
+                seg_t.push(ts[i].to_f64())
+                seg_z.push(ps[i].z.to_f64())
+            } else {
+                if seg_t.len() >= 3 {
+                    let mt: f64 = 0.0
+                    let mz: f64 = 0.0
+                    for k in 0..seg_t.len() { mt += seg_t[k]; mz += seg_z[k] }
+                    mt /= seg_t.len().to_f64()
+                    mz /= seg_z.len().to_f64()
+                    for k in 0..seg_t.len() {
+                        let dt = seg_t[k] - mt
+                        num -= dt * (seg_z[k] - mz)
+                        den += dt * dt
+                    }
+                }
+                seg_t = []
+                seg_z = []
+            }
+        }
+        if seg_t.len() >= 3 {
+            let mt: f64 = 0.0
+            let mz: f64 = 0.0
+            for k in 0..seg_t.len() { mt += seg_t[k]; mz += seg_z[k] }
+            mt /= seg_t.len().to_f64()
+            mz /= seg_z.len().to_f64()
+            for k in 0..seg_t.len() {
+                let dt = seg_t[k] - mt
+                num -= dt * (seg_z[k] - mz)
+                den += dt * dt
+            }
+        }
+    }
+    let speed = if den > 1.0e-8 { (num / den).max(0.0).to_f32() } else { 0.0 }
+
+    // Foot-Skating Ratio (anchor drift > 25 mm while height < 50 mm in planted stance) & step-wise slide mm/m.
+    // Ignore airborne swing frames approaching contact when locking the stance anchor, so true
+    // planted-foot drift is measured without penalizing forward swing clearance.
+    let skate_frames: u64 = 0
+    let stance_frames: u64 = 0
+    let total_slide_m: f64 = 0.0
+    for side in 0u64..2 {
+        let ys = if side == 0 { ly } else { ry }
+        let ps = if side == 0 { lp } else { rp }
+        let anchored = false
+        let anc_t: f32 = 0.0
+        let anc_p = math.Vec3.ZERO
+        for i in 0..n {
+            let moving_back = if i > 0 { ps[i].z <= ps[i - 1].z + 0.004 } else { true }
+            if ys[i] < 0.050 && moving_back {
+                if !anchored {
+                    anchored = true
+                    anc_t = ts[i]
+                    anc_p = ps[i]
+                } else {
+                    let dt_anc = ts[i] - anc_t
+                    let exp_z = anc_p.z - speed * dt_anc
+                    let dx_a = ps[i].x - anc_p.x
+                    let dz_a = ps[i].z - exp_z
+                    let drift = (dx_a * dx_a + dz_a * dz_a).sqrt()
+                    stance_frames += 1
+                    if drift > 0.025 { skate_frames += 1 }
+                    if i > 0 && ys[i - 1] < 0.050 {
+                        let dt = ts[i] - ts[i - 1]
+                        let dx = ps[i].x - ps[i - 1].x
+                        let dz = (ps[i].z - ps[i - 1].z) + speed * dt
+                        total_slide_m += (dx * dx + dz * dz).sqrt().to_f64()
+                    }
+                }
+            } else {
+                anchored = false
+            }
+        }
+    }
+    let fsr = if stance_frames > 0 { skate_frames.to_f32() / stance_frames.to_f32() } else { 0.0 }
+    let fwd_dist = (speed * dur).max(0.001).to_f64()
+    let slide_mm_per_m = (total_slide_m * 1000.0 / fwd_dist).to_f32()
+
+    // COM height difference: passing / mid-stance (|l_z - r_z| near min) minus contact (|l_z - r_z| near max).
+    let max_sep: f32 = 0.0
+    let min_sep: f32 = 1.0e30
+    for i in 0..n {
+        let sep = (lp[i].z - rp[i].z).abs()
+        if sep > max_sep { max_sep = sep }
+        if sep < min_sep { min_sep = sep }
+    }
+    let span_sep = (max_sep - min_sep).max(0.001)
+    let mid_sum: f32 = 0.0
+    let mid_cnt: u64 = 0
+    let con_sum: f32 = 0.0
+    let con_cnt: u64 = 0
+    for i in 0..n {
+        let sep = (lp[i].z - rp[i].z).abs()
+        let frac = (sep - min_sep) / span_sep
+        if frac <= 0.22 {
+            mid_sum += py[i]
+            mid_cnt += 1
+        } else if frac >= 0.78 {
+            con_sum += py[i]
+            con_cnt += 1
+        }
+    }
+    let com_diff = if mid_cnt > 0 && con_cnt > 0 {
+        (mid_sum / mid_cnt.to_f32() - con_sum / con_cnt.to_f32()) * 1000.0
+    } else { 0.0 }
+
+    GaitMetrics {
+        clip: clip_name.clone(),
+        duration: dur,
+        stride_speed: speed,
+        fsr,
+        slide_mm_per_m,
+        max_penetration_mm: max_pen * 1000.0,
+        max_float_mm: max_flt * 1000.0,
+        loop_seam_mm: seam * 1000.0,
+        com_mid_minus_contact_mm: com_diff,
+    }
+}
