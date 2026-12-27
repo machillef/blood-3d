@@ -160,8 +160,10 @@ try {
     };
   }, !!values.ldr);
   const slot = "blood-3d.test";
+  let checkpointSha256 = null;
   if (values.load) {
     const value = readFileSync(values.load, "utf8");
+    checkpointSha256 = createHash("sha256").update(value).digest("hex");
     await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [slot, value]);
   }
   if (values.profile) await page.addInitScript(trackStorage);
@@ -192,12 +194,14 @@ try {
     return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER), dpr: devicePixelRatio,
       startupMs: marks.length ? Object.fromEntries(marks.map(e => [e.name.slice(4), +e.startTime.toFixed(2)])) : undefined,
       viewport: [innerWidth,innerHeight], width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
-      hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")),
+      colorBuffer: gl.getExtension("EXT_color_buffer_float") ? "float" : gl.getExtension("EXT_color_buffer_half_float") ? "half" : "ldr",
       timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
   }, values.quality);
+  info.hdr = info.colorBuffer !== "ldr";
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
   const report = { browser: browser.version(), flags, bytes, htmlSha256, captureRevision, note: values.note,
     ...info, hud, clip, motion, relight, subjects, states: values.states, omit: values.omit,
+    checkpointSha256, sceneSizes: [],
     replaySha256: createHash("sha256").update(keys).digest("hex"), frames: [], imageSha256: {} };
   const capture = async name => {
     const png = await page.screenshot({ clip, path: resolve(dir, name) });
@@ -216,7 +220,7 @@ try {
       a.ticks -= ticks;
       if (!a.ticks) ++cursor;
     }
-    const state = await page.evaluate(({ steps, release, first }) => {
+    const { state, sceneSize } = await page.evaluate(({ steps, release, first }) => {
       const b = window.__B3D;
       for (const { ticks, down, up, pointer } of steps) {
         for (const k of up) b.key(k, false);
@@ -234,10 +238,13 @@ try {
         if (first !== "lit" || b.view) b.view(first);
         b.advance(0, true);
       }
-      return b.tell();
+      // Read the actual scene target after each draw. Screen-only games can
+      // skip it. A state-only replay may not have drawn this pose at all.
+      return { state: b.tell(), sceneSize: first && b.targets ? b.targets()[2] ?? null : undefined };
     }, { steps, release: i === offsets.length - 1 ? held : [], first: views[0] });
     assert.equal(state.reducedMotion ?? false, motion === "reduced", "Rebuild the game with motion preferences");
     report.frames.push(state);
+    if (sceneSize !== undefined) report.sceneSizes.push(sceneSize);
     const suffix = String(i).padStart(4, "0");
     const drop = omit && +omit[2] === stop ? omit[1] : "";
     if (subjects) {
@@ -300,8 +307,15 @@ try {
     for (let n = tail; n > 0; n -= 100000) script.push(Math.min(n, 100000));
     const args = ["--keys", script.join(", ") || "1", "--at", offsets.join(",")];
     if (values.scene) args.push("--scene", values.scene);
-    if (values.load) args.push("--load", values.load);
+    if (values.load) {
+      assert.equal(createHash("sha256").update(readFileSync(values.load, "utf8")).digest("hex"),
+        checkpointSha256, "Checkpoint changed while replaying");
+      args.push("--load", values.load);
+    }
     if (motion === "reduced") args.push("--motion", motion);
+    // Leave bare commands to the platform's PATH search. Never substitute
+    // a file of the same name from the working directory.
+    if (/[/\\]/.test(values.native)) report.nativeSha256 = createHash("sha256").update(readFileSync(values.native)).digest("hex");
     const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8", maxBuffer: 16 << 20 }));
     assert.ok(native.every(f => (f.reducedMotion ?? false) === (motion === "reduced")), "Native motion preference differs");
     const state = ({ tick, sceneTick, hash, game }) => {

@@ -32,6 +32,19 @@ to compare historical reports without these digests. In that case
 `imagesChecked` is false and you must verify provenance separately.
 Use `--note "unmodified shadow filter"` to label a trial or local patch.
 
+Add `--matched` to `compare-frames.py` for a fixed-preset A/B test. It
+requires the same replay and input checkpoint, motion preference, browser,
+flags, renderer, colour support, HUD, viewport, DPR, canvas and per-frame
+scene target sizes. A screen-only game can report `null` for that target.
+Camera data and PNG digests are mandatory. Use `--art` as well for a
+deliberate pose change. Keep `--matched` off for comparisons across
+backends or rendering scales. `replaySha256` hashes the supplied keys
+(a script file is trimmed), `checkpointSha256` the loaded UTF-8 text
+or `null` for a fresh run. `nativeSha256` identifies the comparison
+executable when given a path instead of a bare command on `PATH`.
+Check build digests separately: different builds are expected,
+and the executable digest does not cover an external scene or its assets.
+
 The capture tool isolates the script from desktop input. In a headed
 browser even a stationary pointer can move the camera during a screenshot.
 `--no-hud` hides the overlay, including bars, damage numbers and gradients.

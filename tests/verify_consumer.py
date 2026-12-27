@@ -154,11 +154,20 @@ with tempfile.TemporaryDirectory() as folder:
             "--keys", keys, "--native", "build/probe", "--at", "0,60,185,310,435")
         report = json.loads(Path("build/run/report.json").read_text())
         assert report["htmlSha256"] == hashlib.sha256(original).hexdigest()
+        assert report["nativeSha256"] == hashlib.sha256(Path("build/probe").read_bytes()).hexdigest()
+        assert report["replaySha256"] == hashlib.sha256(keys.encode()).hexdigest() and report["checkpointSha256"] is None
+        assert report["sceneSizes"] == [[1280, 720]] * 5, report["sceneSizes"]
         assert report["cameraMatch"] and report["nativeMatch"] and report["frames"][-1]["game"] == won["game"]
         # A state-only replay over an old directory must not endorse stale pictures.
         shutil.copytree("build/run", "build/before")
         compare = [sys.executable, "engine/tools/compare-frames.py", "build/before", "build/run", "--limit", "0"]
-        run(*compare)
+        run(*compare, "--matched")
+        for key, other in [("replaySha256", "a" * 64), ("checkpointSha256", "c" * 64),
+                           ("renderer", "other"), ("quality", "low"), ("sceneSizes", [[640, 360]] * 5)]:
+            Path("build/run/report.json").write_text(json.dumps(report | {key: other}))
+            failed = subprocess.run([*compare, "--matched", "--art"], capture_output=True, text=True)
+            assert failed.returncode and f"matching {key}" in failed.stderr, failed
+        Path("build/run/report.json").write_text(json.dumps(report))
         run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
             "--keys", keys, "--states", "--at", "0,60,185,310,435", "--motion", "reduced", "--native", "build/probe")
         reduced = json.loads(Path("build/run/report.json").read_text())
