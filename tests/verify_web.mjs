@@ -75,6 +75,64 @@ try {
     assert.equal(warm.shown, "#" + warm.hash.slice(0, 8));
     assert.deepEqual(errors, []);
 
+    // Watch the live context on the packed page. Count resume requests too:
+    // the state can still read "suspended" while a resume is pending.
+    await page.evaluate(() => {
+      window.AudioContext = class extends AudioContext {
+        constructor(...args) { super(...args); window.liveAudio = this; }
+        resumes = 0;
+        resume() { this.resumes++; return super.resume(); }
+      };
+    });
+    const setHidden = hidden => page.evaluate(hidden => {
+      Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+      document.dispatchEvent(new Event("visibilitychange"));
+    }, hidden);
+    const setLost = lost => page.evaluate(lost => new Promise((resolve, reject) => {
+      const canvas = document.querySelector("#gl");
+      const gl = canvas.getContext("webgl2");
+      if (lost) window.loss = gl.getExtension("WEBGL_lose_context");
+      if (!window.loss) throw Error("Context loss unavailable");
+      const type = lost ? "webglcontextlost" : "webglcontextrestored";
+      const timeout = setTimeout(() => reject(Error(type)), 10000);
+      canvas.addEventListener(type, () => {
+        clearTimeout(timeout);
+        if (gl.isContextLost() !== lost) reject(Error(`Unexpected graphics state after ${type}`));
+        else resolve();
+      }, { once: true });
+      if (lost) window.loss.loseContext();
+      else window.loss.restoreContext();
+    }), lost);
+    const waitAudio = state => page.waitForFunction(s => window.liveAudio?.state === s, state);
+    const audioState = () => page.evaluate(() => [window.liveAudio.state, window.liveAudio.resumes]);
+    await setHidden(true);
+    await page.keyboard.press("a");
+    assert.equal(await page.evaluate(() => !!window.liveAudio), false, "first press while hidden");
+    await setHidden(false);
+    await page.keyboard.press("a");
+    await waitAudio("running");
+    await setHidden(true);
+    await waitAudio("suspended");
+    const paused = await audioState();
+    await setLost(true);
+    await setHidden(false);
+    assert.deepEqual(await audioState(), paused, "show during graphics loss");
+    await page.keyboard.press("a");
+    assert.deepEqual(await audioState(), paused, "key during graphics loss");
+    await setLost(false);
+    await waitAudio("running");
+    await setLost(true);
+    await waitAudio("suspended");
+    const lost = await audioState();
+    await setHidden(true);
+    await setLost(false);
+    await page.evaluate(() => window.__B3D.click(0.5, 0.5));
+    assert.deepEqual(await audioState(), lost, "restore and pointer while hidden");
+    await setHidden(false);
+    await waitAudio("running");
+    await page.evaluate(() => { delete document.hidden; });
+    assert.deepEqual(errors, []);
+
     // Exercise the host imports with a synthetic bank on a separate audio clock.
     const audio = await browser.newPage();
     await audio.setContent(readFileSync(new URL("../web/host/index.html", import.meta.url), "utf8"));

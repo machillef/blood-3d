@@ -1,9 +1,11 @@
 # Audio during graphics recovery
 
 An unlocked page should request playback only while visible and able to
-render. At `65a18d6` the [visibility handler](../../web/host/host.js)
-requests resume even while WebGL is lost. The optional Tear replay below
-**fails on that revision**. It is a reproducer outside CI.
+render. The [host](../../web/host/host.js) checks both conditions on
+visibility changes, graphics restoration and input. A first press while
+blocked waits for another press to unlock audio. The [Starter browser
+check](../verify_web.mjs) exercises both recovery orders, key and pointer
+input, and a live Chromium audio context. See the [browser commands](../../docs/verification.md#native-and-browser).
 
 ## Check the policy
 
@@ -46,9 +48,9 @@ node_modules/.bin/tear test tests/lifecycle/audio.system.ts --test webgl-audio \
 
 For generated orders replace the final replay command inside the subshell
 with `node_modules/.bin/tear test tests/lifecycle/audio.system.ts --seed 7 --runs 5`.
-Look for `assert:audio-state` at `show` with `lost: true`. A missing browser,
-extension or failing startup is a separate failure. Keep the replay as a
-regression when the handler changes.
+Expect all three replay steps to pass. On `3275279` the replay fails at
+`show` with `lost: true` and `assert:audio-state` reports `running` instead
+of `suspended`. A missing browser, extension or failing startup is a separate failure.
 
 The pilot uses Chromium, keyboard input, real `WEBGL_lose_context` events
 and synthetic `document.hidden` transitions. Tear blocks live Web Audio

@@ -212,7 +212,7 @@ canvas.addEventListener("webglcontextrestored", () => {
   if (window.__B3D) {
     wasm.b3d_web_blur(handle);
     wasm.b3d_web_advance(handle, 0, 1);
-    if (!document.hidden) actx?.resume();
+    syncAudio();
     $("#loading").classList.add("hidden");
   }
 });
@@ -272,7 +272,16 @@ async function decodeBank() {
   }));
   bank.files = null;
 }
+function canPlayAudio() {
+  return !document.hidden && !gl.isContextLost();
+}
+function syncAudio() {
+  if (canPlayAudio()) actx?.resume();
+  else actx?.suspend();
+}
 function unlockAudio() {
+  // A gesture can also start a new context, even during graphics recovery.
+  if (!canPlayAudio()) return;
   if (!actx) {
     const Ctx = window.AudioContext || window.webkitAudioContext;
     if (!Ctx) return;
@@ -793,8 +802,7 @@ async function boot() {
   canvas.addEventListener("wheel", (e) => { e.preventDefault(); wasm.b3d_web_wheel(handle, e.deltaY); }, { passive: false });
   addEventListener("contextmenu", (e) => e.preventDefault());
   addEventListener("blur", () => wasm.b3d_web_blur(handle));
-  // A hidden page stands still, so its music does too.
-  document.addEventListener("visibilitychange", () => { if (document.hidden) actx?.suspend(); else actx?.resume(); });
+  document.addEventListener("visibilitychange", syncAudio);
   $("#btn-audio")?.addEventListener("click", () => wasm.b3d_web_mute(handle));
 
   const tellBuf = wasm.blood_alloc(8192, 8) >>> 0;
