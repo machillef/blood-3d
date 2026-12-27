@@ -85,6 +85,7 @@ of `box`. Use a separate run for actors with different expectations.
 | --- | --- |
 | `required_tracks` | Each listed nonzero gameplay ID occurs exactly once in every sample. Use IDs expected by the simulation. Omit the rule across spawn and retirement. |
 | `min_visible` | At least this many opaque scene pixels. Pixel counts depend on the internal target size, including supersampling. |
+| `min_target` | Require a solid square of this side length in scene pixels, recomputed from the saved mask. A long thin sliver can pass `min_visible` and still fail this check. A `small_target` finding includes the best `[x,y,side]`, or null. Test the actual click separately. |
 | `min_fraction` | A nonempty isolated mask with at least this fraction visible (0 to 1). Uses pixel counts before rounding. A tiny, fully visible tip at the screen edge can pass; combine with `min_visible`. |
 | `max_occlusion` | Allow this many consecutive fully blocked samples of a submitted actor. Report the first sample past the limit, once per run. Cuts, missing actors, camera omissions and empty masks break runs. |
 | `anchor_rect` | Keep the projected node origin inside `[left,top,right,bottom]` in normalized viewport coordinates, measured from the top left. This checks the pivot, not the edges of a mesh. |

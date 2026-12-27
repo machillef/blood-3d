@@ -83,6 +83,14 @@ including its children. Inspect a child separately to see its own mask.
   frame's geometry, skinning, winding, texture cutouts and depth buffer.
   `fraction` is null when the isolated mask is empty. Check `shown`,
   `opaqueParts`, `submitted` and the normalized root `anchor` (u, v, depth).
+- `target` is `[x,y,side]` for the largest square containing only this
+  actor's visible pixels, or null if none survive. Ties prefer the top row,
+  then the leftmost column. Unlike the box centre, this point cannot fall
+  between two limbs. For a canvas filling the viewport, click
+  `[(x+side/2)*innerWidth/width, (y+side/2)*innerHeight/height]` using the
+  mask dimensions. Check the element under the pointer and the actual
+  response: an overlay can intercept a click or the game can pick a
+  different actor. For a replay input, omit `innerWidth` and `innerHeight`.
 - `blockedBy` counts the frontmost nodes in the remaining pixels. A null
   node means no mesh wrote there (including the procedural ground).
   An occluded actor may still have a silhouette. Glass, particles, light,

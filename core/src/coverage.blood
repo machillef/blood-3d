@@ -20,6 +20,32 @@ priv fn Region.rect(r: Region) -> std.json.Value {
     list([count(r.x), count(r.y), count(r.right-r.x), count(r.bottom-r.y)])
 }
 
+/// Largest square wholly inside a visible silhouette. The centre of the
+/// bounding box can lie between limbs or behind a different actor.
+@derive(Copy) struct Target {
+    x: u64 = 0, y: u64 = 0, side: u64 = 0
+}
+fn Target.offer(mut t: Target, x: u64, y: u64, side: u64) {
+    if side > t.side { t = Target { x: x+1-side, y: y+1-side, side } }
+}
+fn Target.json(t: Target) -> std.json.Value {
+    if t.side == 0 { .Null } else { list([count(t.x),count(t.y),count(t.side)]) }
+}
+
+/// One row of (owner, square side) pairs, with a blank left margin. A
+/// square extends by one if all three neighbours have the same owner.
+struct Squares { row: Vec<(u32,u64)>, diagonal: (u32,u64) }
+fn Squares.extend(mut s: Squares, x: u64, owner: u32) -> u64 {
+    let (left,up) = (s.row[x],s.row[x+1])
+    let side = if owner == 0 { 0u64 }
+        else if left.0 == owner && up.0 == owner && s.diagonal.0 == owner {
+            1+std.num.min(std.num.min(left.1,up.1),s.diagonal.1)
+        } else { 1 }
+    s.diagonal = up
+    s.row[x+1] = (owner,side)
+    side
+}
+
 /// Conservative readback rectangle in bottom-left framebuffer coordinates.
 /// Project the posed box with the actual camera matrix. When a corner crosses
 /// the eye, the projected corners no longer bound the clipped surface.
@@ -53,14 +79,20 @@ pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
     let counts = Vec.filled(s.scene.nodes.len()+1, 0u64)
     let full = Region { x: w, y: h }
     let seen = Region { x: w, y: h }
-    for i in 0..alone.len() {
-        if alone[i] == 0 { continue }
-        let (x,row) = (area[0]+i%area[2],area[1]+i/area[2])
+    let target = Target {}
+    let squares = Squares { row: Vec.filled(area[2]+1,(0u32,0u64)), diagonal: (0,0) }
+    for j in 0..area[3] {
+        let row = area[1]+area[3]-1-j
         let y = h-1-row
-        full.add(x,y)
-        let id = (owners[row*w+x] & 0xffffff).to_u64()
-        if id == k+1 { seen.add(x,y) }
-        else if id < counts.len() { counts[id] += 1 }
+        for i in 0..area[2] {
+            let x = area[0]+i
+            if alone[(row-area[1])*area[2]+i] == 0 { let _ = squares.extend(i,0); continue }
+            full.add(x,y)
+            let id = (owners[row*w+x] & 0xffffff).to_u64()
+            let side = squares.extend(i,if id == k+1 { 1 } else { 0 })
+            if id == k+1 { seen.add(x,y); target.offer(x,y,side) }
+            else if id < counts.len() { counts[id] += 1 }
+        }
     }
     let blocked: Vec<std.json.Value> = []
     for id in 0..counts.len() {
@@ -83,7 +115,7 @@ pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
         .put("clipTime",if n.clip_time is .Some(t) { exact(t) } else { .Null })
         .put("rig",s.rig_hash(k)).put("maskColor",hex(mask_rgb(k+1)))
         .put("isolated",count(full.pixels)).put("isolatedBox",full.rect())
-        .put("visible",count(seen.pixels)).put("visibleBox",seen.rect())
+        .put("visible",count(seen.pixels)).put("visibleBox",seen.rect()).put("target",target.json())
         .put("fraction",if full.pixels == 0 { .Null } else { about(seen.pixels.to_f32()/full.pixels.to_f32()) })
         .put("blockedBy",list(blocked)).done()
 }

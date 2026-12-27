@@ -1180,6 +1180,14 @@ class Sequence(Program):
         self.assertEqual(failures[0]["observed"], {"from": 6, "samples": 2, "blockedBy": [{"node": "post", "pixels": 8}]})
         self.assertEqual(self.both(actors=dict(max_occlusion=0))["errors"], 1)
         self.assertEqual(self.both(actors=dict(min_fraction=1))["errors"], 2)
+        self.assertEqual(self.both(actors=dict(min_target=2))["errors"], 2)
+        narrow = self.both(actors=dict(min_target=3))["actors"]["findings"]
+        self.assertEqual([f["observed"] for f in narrow], [[0, 0, 2], None, None, [0, 0, 2]])
+        first = report["frames"][0]["coverage"]["subjects"][0]
+        first["target"] = [1, 0, 2]  # one column lies outside this mask
+        self.report.write_text(json.dumps(report))
+        self.assertIn("target disagrees", self.both(ok=False, actors={})["error"]["says"])
+        first["target"] = [0, 0, 2]
         report["frames"][0]["coverage"]["subjects"][0].update(isolated=16, anchor=None)
         self.report.write_text(json.dumps(report))
         self.assertEqual(self.both(actors=dict(min_fraction=.5))["errors"], 2)
@@ -1192,7 +1200,7 @@ class Sequence(Program):
         self.assertEqual([(r["track"], r["code"]) for r in findings], [(11, "missing_track"), (22, "not_submitted")])
         for key, value in [("foot_y", [1, 0]), ("required_tracks", [22, 22]), ("min_visible", None),
                            ("max_fx", 256), ("min_contribution", -1), ("moving_rig", "yes"), ("max_step", -1),
-                           ("max_occlusion", 1.5), ("min_fraction", 1.1), ("anchor_rect", [0, .1, 1, .1])]:
+                           ("max_occlusion", 1.5), ("min_target", 2.5), ("min_fraction", 1.1), ("anchor_rect", [0, .1, 1, .1])]:
             self.both(ok=False, actors={key: value})
         original = self.report.read_text()
         self.report.write_text(original.replace('"track": 22', '"track": 22, "track": 11'))

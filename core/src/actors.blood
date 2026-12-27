@@ -8,6 +8,7 @@ priv struct ActorSample {
     position: math.Vec3, rotation: math.Vec3, scale: math.Vec3, rig: str
     seen: u64 = 0, edges: u64 = 0, contrast: u64 = 0, fx: u64 = 0, contribution: u64 = 0
     hidden_samples: u64 = 0, since: u64 = 0
+    target: Target = Target {}
 }
 
 priv fn ActorSample.where(a: ActorSample) -> Obj {
@@ -31,17 +32,17 @@ priv struct ActorReview {
 }
 
 priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
-    known(v,"actors","min_visible min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution moving_rig required_tracks foot_y")?
+    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution moving_rig required_tracks foot_y")?
     if v is .Object { keys, values } {
         let seen = Set.new<str>()
         for i in 0..keys.len() {
             if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("actors: null or repeated limit ${keys.get(i)}") }
         }
     }
-    for key in ["min_visible","min_fraction","max_occlusion","max_step","max_turn","max_scale_step","max_fx","min_edge","min_contribution"] {
+    for key in ["min_visible","min_target","min_fraction","max_occlusion","max_step","max_turn","max_scale_step","max_fx","min_edge","min_contribution"] {
         if at(v,key).is_null() { continue }
         let x = at(v,key).as_f64() ?? -1.0
-        if !x.to_f32().is_finite() || x < 0.0 || (key == "min_visible" || key == "max_occlusion") && at(v,key).as_u64().is_none()
+        if !x.to_f32().is_finite() || x < 0.0 || (key == "min_visible" || key == "min_target" || key == "max_occlusion") && at(v,key).as_u64().is_none()
             || key == "min_fraction" && x > 1.0
             || (key == "max_fx" || key == "min_edge" || key == "min_contribution") && x > 255.0 { fail bad("actors: invalid $key") }
     }
@@ -149,10 +150,13 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
                 .put("observed",count(0)).put("level",text("error")).put("evidence",text("measured")).done())
         }
     }
+    let squares = Squares { row: Vec.filled(w+1,(0u32,0u64)), diagonal: (0,0) }
     for y in 0..h {
         for x in 0..w {
             let c = mask_label(mask,(y*w+x)*4)
+            let side = squares.extend(x,c)
             let .Some(k) = indices.lookup(c) else { continue }
+            actors[k].target.offer(x,y,side)
             let i = screen_pixel(x,y,mask,lit)
             actors[k].seen += 1
             if quiet is .Some(q) { actors[k].fx += color_gap(lit,i,q,i) }
@@ -181,6 +185,12 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
         let a = actors[k]
         if a.seen != whole(row,"visible",w*h+1) || a.seen > full || full > w*h {
             fail bad("$file: ${a.node} coverage disagrees with the mask")
+        }
+        if row.get_view("target").is_some() && at(row,"target").encode() != a.target.json().encode() {
+            fail bad("$file: ${a.node} target disagrees with the mask")
+        }
+        if a.target.side < whole(r.rules,"min_target",0) {
+            r.found(a,"small_target","an owned square at least ${whole(r.rules,"min_target",0)} pixels wide",a.target.json(),false)
         }
         r.samples += 1
         if full > 0 {

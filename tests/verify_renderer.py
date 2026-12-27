@@ -122,6 +122,8 @@ class Renderer(unittest.TestCase):
             behind, front, twice, wall = frame["coverage"]["subjects"]
             self.assertEqual(front["visible"], 32*40)
             self.assertEqual(front["visibleBox"], [104, 40, 32, 40])
+            self.assertEqual(front["target"], [104, 40, 32])
+            self.assertIsNone(twice["target"])
             self.assertEqual(twice["blockedBy"], [{"node": "actor3", "pixels": 32*40}])
             self.assertEqual(behind["isolated"], 32*40)
             self.assertEqual(behind["submitted"], 1)
@@ -130,6 +132,7 @@ class Renderer(unittest.TestCase):
             self.assertEqual(wall["opaqueParts"], 0 if glass else 1)
             self.assertEqual(wall["status"], "no_opaque_parts" if glass else "visible")
             self.assertEqual(behind["status"], "visible" if glass else "occluded")
+            self.assertEqual(behind["target"] is not None, glass)
             self.assertLess(front["readPixels"], 200*120//4)
             self.assertAlmostEqual(front["bounds"]["min"][1], 0, places=4)
             mask = pixels(self.dir / frame["coverage"]["mask"])
