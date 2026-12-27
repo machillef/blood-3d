@@ -281,9 +281,9 @@ try {
     if (values.scene) args.push("--scene", values.scene);
     if (values.load) args.push("--load", values.load);
     const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8", maxBuffer: 16 << 20 }));
-    const state = ({ tick, hash, game }) => {
+    const state = ({ tick, sceneTick, hash, game }) => {
       assert.ok(Number.isSafeInteger(tick) && hash && game !== undefined, "Incomplete replay state");
-      return { tick, hash, game };
+      return { tick, sceneTick, hash, game };
     };
     assert.deepEqual(report.frames.map(state), native.map(state));
     report.nativeMatch = true;

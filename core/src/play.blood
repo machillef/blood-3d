@@ -235,6 +235,8 @@ pub struct Stage {
     /// Opt out when pauses or fast-forward require a separate effect clock.
     /// Call step_fx once per simulation step in that case.
     pub auto_fx: bool = true
+    /// With manual scene time, input continues even during a long pause.
+    input_tick: Option<u64> = .None
     pub cues: Vec<Cue> = []
     pub samples: Vec<Sample> = []
     /// The piece of music that plays now. An empty one is silence.
@@ -312,7 +314,7 @@ pub fn Stage.build_walls(mut s: Stage, except: u64) {
 
 pub trait Game {
     fn start(mut s: Stage) -> Self fails { Fault }
-    /// One tick. The scene's own motion and falling bodies have already moved.
+    /// One input tick. By default scene motion and falling bodies have already moved.
     fn tick(mut g: Self, mut s: Stage, i: Input)
     /// How the game stands, for scripts and tests.
     fn tell(g: Self) -> std.json.Value
@@ -320,10 +322,21 @@ pub trait Game {
 pub fn Stage.tick<G: Game>(mut s: Stage, mut g: G, i: Input) {
     s.cues.clear()
     s.samples.clear()
-    advance(mut s.scene, s.set.lib, s.cast, 1)
-    s.clear_broken()
+    if s.input_tick is .Some(t) { s.input_tick = .Some(t+1) }
+    else { s.step_scene() }
     if s.auto_fx { s.step_fx() }
     g.tick(mut s, i)
+}
+
+/// Call in Game.start to advance scene time explicitly in Game.tick.
+/// The replay clock still counts every input. Particle time is independent.
+pub fn Stage.manual_scene(mut s: Stage) {
+    if s.input_tick.is_none() { s.input_tick = .Some(s.scene.tick) }
+}
+
+pub fn Stage.step_scene(mut s: Stage) {
+    advance(mut s.scene, s.set.lib, s.cast, 1)
+    s.clear_broken()
 }
 
 /// Retire marks and age particles together. Between steps a game can
@@ -373,8 +386,10 @@ priv fn moves(script: str) -> Vec<ReplayMove> fails { Fault } {
 /// The pose hash covers actors and geometry. Report the camera separately
 /// so a change of framing is visible even in a replay with no pictures.
 pub fn Stage.snapshot(s: Stage, hash: str, move game: std.json.Value) -> Obj {
-    obj().put("tick", count(s.scene.tick)).put("hash", text(hash))
+    let out = obj().put("tick", count(s.input_tick ?? s.scene.tick)).put("hash", text(hash))
         .put("camera", camera_json(s.scene.camera)).put("game", move game)
+    if s.input_tick.is_some() { out = (move out).put("sceneTick", count(s.scene.tick)) }
+    out
 }
 
 /// Plays a script and tells how the game stands. Saves a picture of the end when `out` names a file.

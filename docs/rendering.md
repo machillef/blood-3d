@@ -704,6 +704,14 @@ while paused. A sustained effect needs one call each step at its current
 position. Give different fires different offsets in
 seconds so their flames vary independently.
 
+To pause model clips, falling bodies, texture motion and water as well,
+call `s.manual_scene()` in `Game.start`. This transfers responsibility
+for the scene clock to the game. Call `s.step_scene()` once per world
+step after processing pause controls. An input tick can now run zero,
+one or several world steps. In a replay `tick` counts inputs and
+`sceneTick` reports world time, both starting at the saved scene tick.
+The pose hash follows world time. `auto_fx` still controls effects.
+
 ```blood
 let seconds = s.scene.tick.to_f32()/60.0
 s.fx.torch(foot, 0xff650f, 1.0, seconds + 3.7)
