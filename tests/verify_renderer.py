@@ -44,6 +44,28 @@ class Renderer(unittest.TestCase):
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
 
+    def test_relight_cannot_publish_a_previous_frame_when_packing_fails(self):
+        # A hidden room may share fill slots. The scene and the edit are
+        # both valid separately; the error only surfaces on the trial draw.
+        scene = json.loads((ROOT / "games/starter/scene.json").read_text())
+        scene["nodes"].extend([dict(id="room", hidden=True), dict(id="lamp", parent="room")])
+        scene["lights"] = [dict(id=f"fill-{i}", shadows=False) for i in range(23)]
+        scene["lights"].extend([dict(id="cold", parent="lamp"), dict(id="warm", parent="lamp", shadows=False)])
+        src = self.dir / "scene.json"
+        src.write_text(json.dumps(scene))
+        subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "rooms"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        trials = self.dir / "trials.json"
+        trials.write_text(json.dumps([{"sun": {"intensity": 0}}, {"nodes": [{"id": "room", "hidden": False}]}]))
+        result = subprocess.run(["node", "tools/web-frame.mjs", self.dir / "rooms.html", self.dir,
+                                 "--size", "320x180", "--quality", "high", "--relight", trials],
+                                cwd=ROOT, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("at most 24 light slots, 25 required", result.stderr)
+        self.assertTrue(json.loads((self.dir / "report.json").read_text())["incomplete"])
+        self.assertNotEqual((self.dir / "lit-0000.png").read_bytes(), (self.dir / "lit-0000-light-1.png").read_bytes())
+        self.assertFalse((self.dir / "lit-0000-light-2.png").exists())
+
     def test_thin_bright_wires_keep_coverage_on_a_shallow_diagonal(self):
         # One metre spans 100 pixels. Each wire crosses many pixel phases
         # along its length. Normalize against the broad wire's interior

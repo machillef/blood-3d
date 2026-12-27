@@ -167,7 +167,10 @@ In an offline build at `#manual`, run
 `__B3D.relight({sun:{elevation:29},environment:{exposure:1.1}})`.
 Blood merges the changes into the current lighting using the scene schema.
 The override lasts for one draw. `__B3D.advance(0, true)` restores the
-normal image. Neither call steps the simulation.
+normal image. Neither call steps the simulation. A trial that cannot
+render (for example, revealing too many lights) throws after restoring
+the scene. The capture command stops before writing that variant and
+leaves the report marked `incomplete`.
 
 For repeatable comparisons write a JSON array to `build/lights.json`.
 

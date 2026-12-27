@@ -220,8 +220,13 @@ priv fn App.step_one<G: b3d.Game>(mut a: App<G>) needs { Page, Audio } {
 priv fn draw_stage(mut progs: Progs, mut s: b3d.Stage, w: u32, h: u32, pace: b3d.FrameBudget) needs { Gl } {
     let posed = b3d.pose_frame(s.scene, s.set.lib, s.cast, false)
     let shot = b3d.Shot { w, h, passes: 1, camera: s.scene.camera, quick: true, marks: s.marks }
-    let packed = provide { WebGlUpload } { try b3d.pack_live(s.scene, s.set.lib, posed, mut s.set.sent, shot) }
-    if packed is .Ok(p) { render_packed(mut progs, p, mut s, posed, pace) }
+    // Report failure without unwinding a trial past its node restoration.
+    let packed = try {
+        provide { WebGlUpload } { b3d.pack_live(s.scene, s.set.lib, posed, mut s.set.sent, shot)? }
+    } catch {
+        b3d.Fault { says, .. } => { Gl.patch_error(says); return }
+    }
+    render_packed(mut progs, packed, mut s, posed, pace)
 }
 
 priv fn App.draw_now<G: b3d.Game>(mut a: App<G>) needs { Gl } {
