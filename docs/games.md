@@ -116,17 +116,46 @@ inspection reads the file. To inspect a running offline game in the
 browser console, open its URL with `#manual` and call `__B3D.tell()`.
 `__B3D.advance(60, true)` steps one second and draws the result.
 
+### Repack after an asset edit
+
+Run `./build.sh web` once. After editing the scene, lighting, materials,
+GLBs, HUD, sounds or the engine's browser template or `host.js`, run:
+
+```sh
+unset B3D_DIR_ONLY
+./build.sh web --repack
+# Inside the engine checkout, use the same option before the package:
+tools/build-web.sh --repack starter_web games/starter/scene.json starter
+```
+
+`--repack` skips package fetch and both compiles. It runs the Blood
+packer again for the directory and the complete offline HTML. `B3D_RAW=1`
+skips compression. Keep `dist/<name>/` for generated files only: a
+successful pack replaces the directory, removing obsolete assets.
+Run one web build at a time per workspace. All games share `build/b3d-pack`.
+
+Read the JSON on stdout and check the exit status. Success reports
+`mode` (`build` or `repack`), `directory`, `html` and `htmlSha256`.
+With `B3D_DIR_ONLY=1` the last two are `null` and any old HTML is untouched.
+On failure, `error.code` describes the problem. Fix a missing asset and
+retry. For `stale_build`, run the normal web build. It always compiles
+and records the package, workspace sources (including new files), lock,
+build scripts, compiler settings, tool identities and both binaries.
+Even an edit to another workspace package can require a full build.
+
 Run `node engine/tools/web-frame.mjs --help` for the [capture options](rendering.md#compare-two-runs).
 A small 16:9 capture uses `--size 640x360`. Crop within that viewport with
 `--clip 160,90,320,180`. Use `--states` for state comparisons without pictures.
 
 With [Playwright installed](verification.md#native-and-browser), compare
 the new build with native. Expect `nativeMatch` and `cameraMatch` to be
-true in `build/replay/report.json`. Use a fresh offline build for this
-check. A directory-only build leaves the previous HTML in place.
+true in `build/replay/report.json`. Its `htmlSha256` should match the
+successful offline pack. Run the replay only if packing succeeds.
 
 ```sh
 ./build.sh
+unset B3D_DIR_ONLY
+./build.sh web --repack &&
 node engine/tools/web-frame.mjs dist/moonrunner.html build/replay --native build/moonrunner \
   --keys "60 a, 125 w, 125 d, 125 s" --at 0,60,185,310,435
 ```

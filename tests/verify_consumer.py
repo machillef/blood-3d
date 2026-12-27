@@ -5,6 +5,7 @@ outside the engine. The engine scripts themselves never edit the source checkout
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -82,12 +83,77 @@ with tempfile.TemporaryDirectory() as folder:
     assert wasm.startswith(b"\0asm") and Path("dist/probe/game.wasm").read_bytes() == wasm
     assert set(bundle["files"]) == {"scene.json", "art/marker.glb"}
     assert Path("game/marker.glb").read_bytes() == Path("dist/probe/art/marker.glb").read_bytes()
+
+    # A repack must either publish this edit or fail without changing either output.
+    page = Path("dist/probe.html")
+    original = page.read_bytes()
+    marker = Path("game/marker.glb")
+    source, model = Path(scene).read_bytes(), marker.read_bytes()
+
+    def outputs():
+        return {path: hashlib.sha256(path.read_bytes()).hexdigest()
+                for path in Path("dist").rglob("*") if path.is_file()}
+
+    def repack(error=None, **env):
+        previous = outputs()
+        p = subprocess.run(["./build.sh", "web", "--repack"], env={**os.environ, **env},
+                           capture_output=True, text=True, timeout=60)
+        result = json.loads(p.stdout)
+        if error:
+            assert p.returncode == 1 and result["error"]["code"] == error, p
+            assert outputs() == previous
+            return
+        assert p.returncode == 0 and result["mode"] == "repack" and result["directory"] == "dist/probe", p
+        if env.get("B3D_DIR_ONLY") == "1":
+            assert result["html"] is None and result["htmlSha256"] is None and outputs()[page] == previous[page]
+        else:
+            assert result["html"] == str(page) and result["htmlSha256"] == outputs()[page]
+
+    # Keep the old mtime and size for an edit. Also add an untracked source.
+    for path in map(Path, ("game/rules/play.blood", "game/web/new.blood", "game/web/package.blood",
+                           "workspace.blood", "package.lock", "build/probe.wasm", "build/b3d-pack")):
+        old = path.read_bytes() if path.exists() else None
+        if old is None:
+            path.write_text("namespace probe_web\n")
+        else:
+            times = path.stat()
+            path.write_bytes(old[:-1] + bytes([old[-1] ^ 1]))
+            os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+        repack("stale_build")
+        if old is None:
+            path.unlink()
+        else:
+            path.write_bytes(old)
+    repack("stale_build", BLOOD_CPU="changed")
+    note = Path("dist/probe/notes.txt")
+    note.write_text("keep")
+    repack("collision")
+    note.unlink()
+    marker.unlink()
+    repack("no_file")
+    board(marker, pbrMetallicRoughness={"baseColorFactor": [1, 0, 0, 1]})
+    edited = json.loads(source)
+    edited["sun"]["intensity"] = 4.25
+    Path(scene).write_text(json.dumps(edited))
+    repack(B3D_DIR_ONLY="1")
+    assert json.loads(Path("dist/probe/scene.json").read_bytes())["sun"]["intensity"] == 4.25
+    assert Path("dist/probe/art/marker.glb").read_bytes() == marker.read_bytes() != model
+    repack()
+    assert page.read_bytes() != original
+    fast = outputs()
+    run("./build.sh", "web")
+    assert outputs() == fast
+    Path(scene).write_bytes(source)
+    marker.write_bytes(model)
+    repack()
+    assert page.read_bytes() == original
     assert Path("package.lock").read_bytes() == lock
     run("git", "-C", "engine", "diff", "--exit-code", "HEAD")
     if args.browser:
         run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
             "--keys", keys, "--native", "build/probe", "--at", "0,60,185,310,435")
         report = json.loads(Path("build/run/report.json").read_text())
+        assert report["htmlSha256"] == hashlib.sha256(original).hexdigest()
         assert report["cameraMatch"] and report["nativeMatch"] and report["frames"][-1]["game"] == won["game"]
         # A state-only replay over an old directory must not endorse stale pictures.
         shutil.copytree("build/run", "build/before")
