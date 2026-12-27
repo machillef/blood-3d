@@ -10,14 +10,15 @@ const RAD2DEG: f32 = 57.2957795
 const PI: f32 = 3.14159265
 const FLOOR_Y: f32 = 0.01
 const BASE_SPEED: f32 = 1.50
-const FROST_MIN_X: f32 = -4.1
-const FROST_MAX_X: f32 = -0.3
-const HASTE_MIN_X: f32 = 0.3
-const HASTE_MAX_X: f32 = 4.1
+const FROST_START_FRAC: f32 = 0.18
+const FROST_END_FRAC: f32 = 0.38
+const HASTE_START_FRAC: f32 = 0.42
+const HASTE_END_FRAC: f32 = 0.64
 const FROST_FACTOR: f32 = 0.5
 const HASTE_FACTOR: f32 = 1.6
+const LIMP_SPEED_FACTOR: f32 = 0.68
 const HIT_INTERVAL: u64 = 120
-const LIMP_PROGRESS: f32 = 0.60
+const LIMP_PROGRESS: f32 = 0.72
 const UNIT_COUNT: u64 = 9
 const LANE_COUNT: u64 = 4
 
@@ -87,10 +88,11 @@ priv fn knee_bend_deg(hip: math.Vec3, knee: math.Vec3, ankle: math.Vec3) -> f32 
     std.f32.acos(clamp(u.dot(l), -1.0, 1.0)) * RAD2DEG
 }
 
-priv fn zone_speed_factor(m: Mode, x: f32) -> f32 {
+priv fn zone_speed_factor(m: Mode, travel_frac: f32, limping: bool) -> f32 {
     if m == .Exp1 || m == .Crowd { return 1.0 }
-    if x >= FROST_MIN_X && x <= FROST_MAX_X { return FROST_FACTOR }
-    if x >= HASTE_MIN_X && x <= HASTE_MAX_X { return HASTE_FACTOR }
+    if limping { return LIMP_SPEED_FACTOR }
+    if travel_frac >= FROST_START_FRAC && travel_frac <= FROST_END_FRAC { return FROST_FACTOR }
+    if travel_frac >= HASTE_START_FRAC && travel_frac <= HASTE_END_FRAC { return HASTE_FACTOR }
     1.0
 }
 
@@ -184,6 +186,7 @@ pub struct Play {
     pub hit_count: u64 = 0
     frost_zone: u64
     haste_zone: u64
+    zone_markers: Vec<u64>
     routes: Vec<b3d.Route>
     models: Vec<b3d.Model>
     upper_masks: Vec<Vec<f32>>
@@ -208,6 +211,7 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
     let show_zones = m != .Exp1 && m != .Crowd
     s.scene.nodes[g.frost_zone].hidden = !show_zones
     s.scene.nodes[g.haste_zone].hidden = !show_zones
+    for zm in g.zone_markers { s.scene.nodes[zm].hidden = !show_zones }
 
     let tube_cfg = b3d.TubeConfig {
         base_speed: BASE_SPEED,
@@ -270,13 +274,11 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
             ag.pos = math.Vec3.new(p0.x, FLOOR_Y, p0.z)
             ag.yaw = yaw0
         } else {
-            // Spread the 9-unit wave cleanly in staggered rows along the S-bend corridor.
-            let row = (i / 3).to_f32()
-            let col = (i % 3).to_f32() - 1.0
-            ag.dist = (row * 2.25).min(route.length * 0.45)
+            // Stagger the 9-unit wave cleanly along the S-bend (i * 1.35 m).
+            ag.dist = (i.to_f32() * 1.35).min(route.length * 0.65)
             let (rp, rf) = route.sample(ag.dist)
             let r_right = math.Vec3.new(rf.z, 0.0, -rf.x)
-            ag.lane_offset = col * 1.45 + (if row == 1.0 { 0.35 } else { 0.0 })
+            ag.lane_offset = ((i % 3).to_f32() - 1.0) * 1.25
             ag.pos = rp.add(r_right.scale(ag.lane_offset))
             ag.pos = math.Vec3.new(ag.pos.x, FLOOR_Y, ag.pos.z)
             ag.yaw = std.f32.atan2(rf.x, rf.z)
@@ -358,6 +360,15 @@ pub impl b3d.Game for Play {
     fn start(mut s: b3d.Stage) -> Play fails { b3d.Fault } {
         let frost_zone = s.node("frost-zone")?
         let haste_zone = s.node("haste-zone")?
+        let zone_markers: Vec<u64> = [
+            s.node("frost-zone-s")?,
+            s.node("frost-curb-w")?,
+            s.node("frost-curb-e")?,
+            s.node("haste-zone-s")?,
+            s.node("haste-curb-w")?,
+            s.node("haste-curb-e")?,
+            s.node("limp-curb")?,
+        ]
         let routes: Vec<b3d.Route> = []
         for k in 0..LANE_COUNT {
             routes.push(s.route("lane-$k")?)
@@ -422,7 +433,7 @@ pub impl b3d.Game for Play {
             })
         }
 
-        let g = Play { frost_zone, haste_zone, routes, models, upper_masks, bind_poses, ids, units, crowd_route }
+        let g = Play { frost_zone, haste_zone, zone_markers, routes, models, upper_masks, bind_poses, ids, units, crowd_route }
         g.configure_mode(mut s, .Exp1)
         g
     }
@@ -577,7 +588,9 @@ priv fn step_unit(
     lock_cfg: b3d.FootLockConfig,
     soft_ik_cfg: b3d.TwoBoneConfig,
 ) {
-    let sf = zone_speed_factor(mode, u.pos.x)
+    let travel_frac0 = if route.length > 0.001 { u.dist / route.length } else { 0.0 }
+    let limping0 = manual_limp || (is_exp2_course && travel_frac0 >= LIMP_PROGRESS)
+    let sf = zone_speed_factor(mode, travel_frac0, limping0)
     let prev_pos = u.pos
 
     // 1. Locomotion steering (L0 naive snap vs L1..L3 TubeAgent)
@@ -747,39 +760,62 @@ priv fn step_unit(
         }
         let pole_m = math.Vec3.Z
 
-        // Left leg
-        if l_contact {
-            let _l_bal = b3d.footbase_roll_pitch(0.0, 0.0, 0.14, 0.0)
-            lp.turns[ids.l_foot] = lp.turns[ids.l_foot].slerp(math.Quat.IDENTITY, 0.65).normalize_or_identity()
+        // Real world heel/toe balance via Johansen footbase_roll_pitch before flattening.
+        let lf0_w = node_world.transform_point3(mp0[ids.l_foot].translation)
+        let lt0_w = node_world.transform_point3(mp0[ids.l_toe].translation)
+        let rf0_w = node_world.transform_point3(mp0[ids.r_foot].translation)
+        let rt0_w = node_world.transform_point3(mp0[ids.r_toe].translation)
+        let scale_ankle = u.ankle_h * u.agent.scale_mul
+
+        let unit_lock_cfg = b3d.FootLockConfig {
+            unlock_dist: lock_cfg.unlock_dist * stride_scale.max(1.0),
+            ..lock_cfg
         }
-        let mp_l = b3d.local_to_model(model, lp, [])
-        let lf_w = node_world.transform_point3(mp_l[ids.l_foot].translation)
-        let lt_w = node_world.transform_point3(mp_l[ids.l_toe].translation)
+
+        if l_contact {
+            let l_bal = b3d.footbase_roll_pitch(lf0_w.y - scale_ankle, lt0_w.y, 0.14 * u.agent.scale_mul, FLOOR_Y)
+            let l_align = clamp(1.0 - (l_bal - 0.5).abs() * 1.4, 0.25, 0.85)
+            lp.turns[ids.l_foot] = lp.turns[ids.l_foot].slerp(math.Quat.IDENTITY, l_align).normalize_or_identity()
+        }
+        if r_contact {
+            let r_bal = b3d.footbase_roll_pitch(rf0_w.y - scale_ankle, rt0_w.y, 0.14 * u.agent.scale_mul, FLOOR_Y)
+            let r_align = clamp(1.0 - (r_bal - 0.5).abs() * 1.4, 0.25, 0.85)
+            lp.turns[ids.r_foot] = lp.turns[ids.r_foot].slerp(math.Quat.IDENTITY, r_align).normalize_or_identity()
+        }
+
+        let mp_pre = b3d.local_to_model(model, lp, [])
+        let lf_w = node_world.transform_point3(mp_pre[ids.l_foot].translation)
+        let lt_w = node_world.transform_point3(mp_pre[ids.l_toe].translation)
         let l_foot_offset = lf_w.sub(lt_w)
         let lt_warped = b3d.warp_foot_target(pel_w, lt_w, travel_dir, stride_scale)
-        let lt_locked = b3d.update_foot_lock(mut u.l_lock, lt_warped, l_contact, FLOOR_Y, DT, lock_cfg)
+        let lt_locked = b3d.update_foot_lock(mut u.l_lock, lt_warped, l_contact, FLOOR_Y, DT, unit_lock_cfg)
         let l_ank_w = lt_locked.add(l_foot_offset)
-        let l_min_y = FLOOR_Y + u.ankle_h * u.agent.scale_mul + (0.012 * u.agent.scale_mul)
+        let l_min_y = FLOOR_Y + scale_ankle + (0.012 * u.agent.scale_mul)
         if l_ank_w.y < l_min_y { l_ank_w = math.Vec3.new(l_ank_w.x, l_min_y, l_ank_w.z) }
-        let l_target_m = node_inv.transform_point3(l_ank_w)
-        b3d.apply_leg_ik(model, mut lp.moves, mut lp.turns, lp.scales, ids.l_thigh, ids.l_shin, ids.l_foot, l_target_m, pole_m, soft_ik_cfg)
 
-        // Right leg
-        if r_contact {
-            let _r_bal = b3d.footbase_roll_pitch(0.0, 0.0, 0.14, 0.0)
-            lp.turns[ids.r_foot] = lp.turns[ids.r_foot].slerp(math.Quat.IDENTITY, 0.65).normalize_or_identity()
-        }
-        let mp_r = b3d.local_to_model(model, lp, [])
-        let rf_w = node_world.transform_point3(mp_r[ids.r_foot].translation)
-        let rt_w = node_world.transform_point3(mp_r[ids.r_toe].translation)
+        let rf_w = node_world.transform_point3(mp_pre[ids.r_foot].translation)
+        let rt_w = node_world.transform_point3(mp_pre[ids.r_toe].translation)
         let r_foot_offset = rf_w.sub(rt_w)
         let rt_warped = b3d.warp_foot_target(pel_w, rt_w, travel_dir, stride_scale)
-        let rt_locked = b3d.update_foot_lock(mut u.r_lock, rt_warped, r_contact, FLOOR_Y, DT, lock_cfg)
+        let rt_locked = b3d.update_foot_lock(mut u.r_lock, rt_warped, r_contact, FLOOR_Y, DT, unit_lock_cfg)
         let r_ank_w = rt_locked.add(r_foot_offset)
         if r_ank_w.y < l_min_y { r_ank_w = math.Vec3.new(r_ank_w.x, l_min_y, r_ank_w.z) }
+
+        // Smooth bounded pelvis drop (up to 0.06 m) when locked foot nears full leg reach.
+        let leg_reach = model.bones[ids.l_shin].move_by.length() + model.bones[ids.l_foot].move_by.length()
+        let l_hip_m = mp_pre[ids.l_thigh].translation
+        let r_hip_m = mp_pre[ids.r_thigh].translation
+        let l_target_m = node_inv.transform_point3(l_ank_w)
         let r_target_m = node_inv.transform_point3(r_ank_w)
+        let max_d = l_hip_m.distance(l_target_m).max(r_hip_m.distance(r_target_m))
+        let safe_reach = leg_reach * 0.94
+        if max_d > safe_reach {
+            let pel_drop = clamp(max_d - safe_reach, 0.0, 0.06)
+            lp.moves[ids.pelvis] = math.Vec3.new(lp.moves[ids.pelvis].x, lp.moves[ids.pelvis].y - pel_drop, lp.moves[ids.pelvis].z)
+        }
+
+        b3d.apply_leg_ik(model, mut lp.moves, mut lp.turns, lp.scales, ids.l_thigh, ids.l_shin, ids.l_foot, l_target_m, pole_m, soft_ik_cfg)
         b3d.apply_leg_ik(model, mut lp.moves, mut lp.turns, lp.scales, ids.r_thigh, ids.r_shin, ids.r_foot, r_target_m, pole_m, soft_ik_cfg)
-        let _ = mp0
     }
 
     // Compute final model-space bone transforms and commit to runtime Node.bone_poses!

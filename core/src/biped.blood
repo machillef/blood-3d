@@ -43,7 +43,7 @@ const BP_MAT_ACCENT: u64 = 5
 @derive(Copy)
 pub struct BipedStyle {
     pub height: f32 = 1.85
-    pub armor_color: u32 = 0x5c6f82
+    pub armor_color: u32 = 0x7c92a8
     pub trim_color: u32 = 0xd6a84f
     pub cloth_color: u32 = 0x8f282b
     pub metal_color: u32 = 0xb8c4cf
@@ -254,6 +254,21 @@ priv fn bp_loft(mut part: Part, rings: [BpRing], segs: u64, height: f32, cap_bot
         }
     }
 
+    // Ensure outward winding regardless of whether rings progress up, down, or along Z.
+    let outward_sum: f32 = 0.0
+    for r in 0..n_rings - 1 {
+        let rc = rings[r].center.lerp(rings[r + 1].center, 0.5)
+        for k in 0..segs {
+            let a = r * stride + k
+            let b = a + 1
+            let c = a + stride
+            let fn_v = pts[b].sub(pts[a]).cross(pts[c].sub(pts[a]))
+            let radial = pts[a].add(pts[b]).add(pts[c]).scale(1.0 / 3.0).sub(rc)
+            outward_sum += fn_v.dot(radial)
+        }
+    }
+    let flip = outward_sum < 0.0
+
     // Build side triangles and accumulate area-weighted face normals.
     let tris: Vec<u32> = []
     for r in 0..n_rings - 1 {
@@ -262,7 +277,8 @@ priv fn bp_loft(mut part: Part, rings: [BpRing], segs: u64, height: f32, cap_bot
             let b = a + 1
             let c = a + stride
             let d = c + 1
-            for tri in [[a, b, c], [b, d, c]] {
+            let pair: [[u64; 3]; 2] = if flip { [[a, c, b], [b, c, d]] } else { [[a, b, c], [b, d, c]] }
+            for tri in pair {
                 let (p0, p1, p2) = (pts[tri[0]], pts[tri[1]], pts[tri[2]])
                 let fn_v = p1.sub(p0).cross(p2.sub(p0))
                 for idx in tri { norms[idx] = norms[idx].add(fn_v) }
@@ -889,7 +905,7 @@ pub fn build_biped(style: BipedStyle) -> Model {
     bp_halberd_head(mut blade, mut trim, mut leather, r_grip, wlen, s, h)
 
     let materials: Vec<Material> = [
-        bp_mat_from(style.armor_color, "armor", 0.72, 0.34, false),
+        bp_mat_from(style.armor_color, "armor", 0.32, 0.42, false),
         bp_mat_from(style.cloth_color, "cloth", 0.0, 0.85, true),
         bp_mat_from(style.trim_color, "trim", 0.86, 0.26, false),
         bp_mat_from(0x3b2c22, "leather", 0.05, 0.78, false),
@@ -927,7 +943,7 @@ pub fn build_biped(style: BipedStyle) -> Model {
         y_mid: base_pelvis_y - 0.046 * s, com_drop: 0.030 * s, shock_drop: 0.012 * s,
         lat_shift: 0.050 * s, pelvis_yaw: 0.125, pelvis_drop: 0.080, thorax_yaw: 0.285,
         torso_lean: 0.110, clearance: 0.135 * s, heel_pitch: -0.26, toe_pitch: 0.46,
-        arm_swing: 0.58, arm_out: 0.16, elbow_bend: -0.45, cape_base: 0.28, cape_wave: 0.17,
+        arm_swing: 0.58, arm_out: 0.16, elbow_bend: -0.45, cape_base: 0.16, cape_wave: 0.11,
         iso_snap: 0.65, weapon_sway: 0.32, asymmetry: 0.0,
     }))
     model.clips.push(bp_bake_gait("walk_iso_heavy", model.bones, leg_g, s, BpGaitSpec {
@@ -943,7 +959,7 @@ pub fn build_biped(style: BipedStyle) -> Model {
         y_mid: base_pelvis_y - 0.050 * s, com_drop: 0.028 * s, shock_drop: 0.012 * s,
         lat_shift: 0.036 * s, pelvis_yaw: 0.145, pelvis_drop: 0.065, thorax_yaw: 0.320,
         torso_lean: 0.240, clearance: 0.145 * s, heel_pitch: -0.24, toe_pitch: 0.48,
-        arm_swing: 0.66, arm_out: 0.12, elbow_bend: -0.62, cape_base: 0.42, cape_wave: 0.22,
+        arm_swing: 0.66, arm_out: 0.12, elbow_bend: -0.62, cape_base: 0.24, cape_wave: 0.14,
         iso_snap: 0.70, weapon_sway: 0.36, asymmetry: 0.0,
     }))
     model.clips.push(bp_bake_gait("limp", model.bones, leg_g, s, BpGaitSpec {
