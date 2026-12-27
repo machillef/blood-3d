@@ -93,6 +93,7 @@ priv fn wrap(text: str, width: f32, limit: u64) -> Vec<str> {
     for paragraph in text.split("\n") {
         let line = ""
         for word in paragraph.split(" ") {
+            if word == "" { continue }
             if line != "" && lines.len() + 1 < limit && span(line) + 6.0 + span(word) > width {
                 lines.push(move line)
                 line = ""
@@ -105,14 +106,14 @@ priv fn wrap(text: str, width: f32, limit: u64) -> Vec<str> {
     }
     lines
 }
-priv fn HudFrame.strip(mut p: HudFrame, lines: [str], y: f32, center: bool, color: u32) {
+priv fn HudFrame.strip(mut p: HudFrame, lines: [str], y: f32, center: bool, color: u32) -> HudBox {
     let longest = 0.0f32
     for line in lines { longest = longest.max(span(line)) }
     let size = (longest + 16.0).min(p.w-16.0)
     let r = box(if center { (p.w-size)*0.5 } else { 8.0 },y,size,lines.len().to_f32()*10.0+7.0)
-    p.targets.push(HudTarget { area: r })
     p.fill(r,PANEL)
     for i in 0..lines.len() { p.label(box(r.x+8.0,r.y+3.0+i.to_f32()*10.0,r.w-16.0,10.0),lines[i],1.0,color) }
+    r
 }
 priv fn shortcut(key: u8) -> str {
     match key {
@@ -200,50 +201,78 @@ priv fn native_hud(hud: b3d.Hud, camera: b3d.Camera, width: f32, height: f32, x:
     // Fit crowded menus at a smaller integer scale. Hover text must never
     // change the scale or move a button out from under the pointer.
     loop (unit: f32 = scale) {
-        let p = HudFrame { w: width/unit, h: height/unit, unit, x: x/unit, y: y/unit }
-        if p.w < 64.0 || p.h < 48.0 { break p }
-        if p.layout(hud,camera) || unit == 1.0 { break p }
+        let p = HudFrame { w: width, h: height, unit, x: x/unit, y: y/unit }
+        // Bar spacing is in viewport widths. Draw this layer in device
+        // pixels before switching to whole font cells for the panels.
+        if width >= 64.0 && height >= 48.0 { p.projected(hud,camera) }
+        p.w /= unit
+        p.h /= unit
+        if p.w < 64.0 || p.h < 48.0 || p.layout(hud) || unit == 1.0 { break p }
         continue(unit-1.0)
     }
 }
-priv fn HudFrame.layout(mut p: HudFrame, hud: b3d.Hud, camera: b3d.Camera) -> bool {
+priv fn HudFrame.projected(mut p: HudFrame, hud: b3d.Hud, camera: b3d.Camera) {
     let (w,h) = (p.w,p.h)
     let bars = hud.project_bars(camera, w/h)
+    let space = hud.bar_space.scale(w)
+    let width = if space.x > 0.0 { (space.x.floor()-1.0).max(5.0).min(48.0) } else { 30.0*p.unit }
+    let height = if space.y > 0.0 { (space.y.floor()-1.0).max(4.0).min(7.0) } else { 5.0*p.unit }
     for (b,uv) in bars {
-        let (left,top) = (uv.x*w-14.0,uv.y*h-2.0)
-        p.fill(box(left-1.0,top-1.0,30.0,5.0), INK)
-        if b.lost > 0.0 { p.fill(box(left,top,28.0*(b.pct+b.lost).min(1.0),3.0), PAPER) }
-        p.fill(box(left,top,28.0*b.pct.min(1.0),3.0), 0xff000000 | b.color)
-        if b.marked { p.fill(box(left-3.0,top-1.0,2.0,5.0), GOLD) }
+        let r = box(uv.x*w-width*0.5,uv.y*h-height*0.5,width,height)
+        p.fill(r,if b.marked { GOLD } else { INK })
+        let edge = if b.marked { 2.0f32 } else { 1.0 }
+        let inside = box(r.x+edge,r.y+1.0,width-2.0*edge,height-2.0)
+        if b.marked { p.fill(inside,INK) }
+        if b.lost > 0.0 { p.fill(box(inside.x,inside.y,inside.w*(b.pct+b.lost).min(1.0),inside.h), PAPER) }
+        if b.pct > 0.0 { p.fill(box(inside.x,inside.y,(inside.w*b.pct.min(1.0)).max(1.0),inside.h), 0xff000000 | b.color) }
     }
-    for (i,uv) in hud.project_pops(camera, w/h, w*p.unit, bars) {
-        let pop = hud.pops[i]
+    if hud.pops.len() == 0 { return }
+    let labels = b3d.Hud { bar_space: hud.bar_space }
+    for i in 0..std.num.min(hud.pops.len(),16u64) {
+        let pop = hud.pops[i].clone()
+        if pop.min_px.x.max(pop.space.x) > 0.0 && pop.min_px.y.max(pop.space.y) > 0.0 {
+            pop.min_px.x = pop.min_px.x.max(span(pop.text).min(96.0)*p.unit)
+            pop.min_px.y = pop.min_px.y.max(12.0*p.unit)
+        }
+        labels.pops.push(move pop)
+    }
+    for (i,uv) in labels.project_pops(camera, w/h, w, bars) {
+        let pop = labels.pops[i]
         let alpha = (pop.alpha.min(1.0).max(0.0)*255.0).to_u32() << 24
-        p.label(box(uv.x*w-48.0,uv.y*h+1.0,96.0,8.0), pop.text, 1.0, alpha)
-        p.label(box(uv.x*w-48.0,uv.y*h,96.0,8.0), pop.text, 1.0, alpha | pop.color)
+        let r = box(uv.x*w-48.0*p.unit,uv.y*h-5.0*p.unit,96.0*p.unit,8.0*p.unit)
+        p.label(box(r.x,r.y+p.unit,r.w,r.h), pop.text, p.unit, alpha)
+        p.label(r, pop.text, p.unit, alpha | pop.color)
     }
-    let top = 8.0f32
+}
+priv fn HudFrame.layout(mut p: HudFrame, hud: b3d.Hud) -> bool {
+    let (w,h) = (p.w,p.h)
+    let compact = h < 250.0 && hud.stats.len() >= 3
+    let stat_h = if compact { 14.0f32 } else { 19.0 }
+    let top = if compact { 4.0f32 } else { 8.0 }
     for (line,color) in [(hud.title.clone(),GOLD), (hud.status.clone(),PAPER)] {
-        if line == "" { continue }
+        if line == "" || hud.stats.len() > 0 { continue }
         let lines = wrap(line,w-32.0,2)
-        p.strip(lines,top,false,color)
+        let r = p.strip(lines,top,false,color)
+        p.targets.push(HudTarget { area: r })
         top += lines.len().to_f32()*10.0+8.0
     }
     let left = 8.0f32
     for stat in hud.stats {
         let value = if stat.caption == "" { stat.text.clone() } else { "${stat.caption} ${stat.text}" }
         let text = if stat.key == 0 { value } else { "[${shortcut(stat.key)}] $value" }
-        let r = box(left,top,(span(text)+18.0).min((w-12.0)/hud.stats.len().to_f32()-4.0),19.0)
+        let r = box(left,top,(span(text)+18.0).min((w-12.0)/hud.stats.len().to_f32()-4.0),stat_h)
         p.targets.push(HudTarget { area: r, key: stat.key, ready: true })
         p.fill(r,if stat.key != 0 && r.contains(p.x,p.y) { 0xff28465a } else { PANEL })
         p.fill(box(r.x,r.y,2.0,r.h),MINT)
         p.label(r,text,1.0,0xff000000 | stat.color)
         left += r.w+4.0
     }
-    if left > 8.0 { top += 23.0 }
+    let alongside = left > 8.0 && w-left-8.0 >= (span(hud.meter)+12.0).max(110.0)
+    if left > 8.0 && (!alongside || hud.meter == "") { top += stat_h+4.0 }
     if hud.meter != "" {
-        let size = (w-16.0).min(180.0)
-        let r = box((w-size)*0.5,top,size,18.0)
+        let limit = if compact { (span(hud.meter)+16.0).max(110.0).min(180.0) } else { 180.0 }
+        let size = (if alongside { w-left-8.0 } else { w-16.0 }).min(limit)
+        let r = box(if left > 8.0 { w-size-8.0 } else { (w-size)*0.5 },top,size,18.0)
         p.targets.push(HudTarget { area: r })
         p.fill(r,PANEL)
         p.label(r,hud.meter,1.0,PAPER)
@@ -264,8 +293,7 @@ priv fn HudFrame.layout(mut p: HudFrame, hud: b3d.Hud, camera: b3d.Camera) -> bo
     let menu = if hud.menu_title != "" || hud.menu.len() > 0 { p.menu(hud,top,bottom) }
     else if hud.banner != "" {
         let lines = wrap(hud.banner,w-32.0,3)
-        p.strip(lines,h*0.38,true,GOLD)
-        box(0.0,h*0.38,w,lines.len().to_f32()*10.0+7.0)
+        p.strip(lines,bottom-lines.len().to_f32()*10.0-7.0,true,GOLD)
     } else { box(0.0,0.0,0.0,0.0) }
     let fits = menu.h <= bottom-top
     let lines = wrap(if p.note != "" { p.note } else { hud.hint },w-32.0,3)
@@ -273,9 +301,65 @@ priv fn HudFrame.layout(mut p: HudFrame, hud: b3d.Hud, camera: b3d.Camera) -> bo
         let tall = lines.len().to_f32()*10.0+7.0
         // A hover note must never cover its own button, including low menus.
         if bottom-tall < menu.y+menu.h+4.0 { bottom = menu.y-4.0 }
-        if bottom-tall >= top { p.strip(lines,bottom-tall,true,PAPER) }
+        if bottom-tall >= top { let _ = p.strip(lines,bottom-tall,true,PAPER) }
     }
     fits
+}
+
+test "native HUD keeps an active view clear of messages and still exposes its controls" (seed: u64, mut t: std.Tape) {
+    let h = b3d.Hud { title: "Field", banner: "Track the leader  ·  150 HP", meter: "Leader",
+        stats: [b3d.HudStat { caption: "Wave", text: "5", key: 'w' }],
+        buttons: [b3d.HudButton { key: 'p', label: "Pause" }] }
+    for width in [640.0f32, 1280.0, 1920.0, 680.0+t.pick(1200).to_f32()] {
+        let height = width*0.5625
+        let frame = native_hud(h,b3d.Camera {},width,height,0.0,0.0)
+        assert frame.at(width*0.5,height*0.4).is_none()
+        assert frame.at(24.0*frame.unit,15.0*frame.unit) is .Some(stat) && stat.key == 'w'
+        assert frame.at(width*0.5,height-16.0*frame.unit) is .Some(action) && action.key == 'p'
+        // A passive message under the cursor cannot swallow a press or wheel.
+        let (input, pointer) = (b3d.Input {}, HudInput {})
+        let seen: [f32; 13] = [0.0; 13]
+        seen[4] = -1.0; seen[8] = width*0.5; seen[9] = height-42.0*frame.unit
+        seen[10] = 1.0; seen[11] = 1.0
+        hud_point(mut pointer,frame,seen,mut input)
+        assert input.left_hit() && input.left_down() && input.wheel == 1.0
+        let message = false
+        for i in 0..frame.words.len()/7 {
+            if frame.words[i*7+4] == GOLD && frame.words[i*7+5] != 0x1f1f1f1f {
+                let y = (1.0-std.f32.from_bits(frame.words[i*7+1]))*height*0.5
+                if y > height-52.0*frame.unit && y < height-34.0*frame.unit { message = true }
+            }
+        }
+        assert message
+    }
+    h.stats.push(b3d.HudStat { caption: "Armor", text: "120" })
+    h.stats.push(b3d.HudStat { caption: "Citizens", text: "310" })
+    h.meter = "Fleet  ·  Shielded"
+    let small = native_hud(h,b3d.Camera {},640.0,360.0,0.0,0.0)
+    assert small.unit == 2.0 && small.targets.len() == 5
+    let meter = small.targets[3].area
+    assert meter.y >= small.targets[2].area.y + small.targets[2].area.h
+    assert meter.w >= span(h.meter)
+    assert small.at(200.0,46.0).is_none()
+    assert small.at(24.0,30.0) is .Some(item) && item.key == 'w'
+}
+
+test "native HUD paints stacked health and reward inside the space reserved on screen" (seed: u64, mut t: std.Tape) {
+    let cam = b3d.Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let bar = b3d.HudBar { world: math.Vec3.ZERO, pct: 0.01 }
+    let h = b3d.Hud { bars: [bar,bar], bar_space: math.Vec2.new(0.026,0.0066),
+        pops: [b3d.HudPop { world: math.Vec3.ZERO, text: "+1", min_px: math.Vec2.new(20.0,20.0) }] }
+    for w in [640.0f32,800.0,1280.0,1920.0,640.0+t.pick(1400).to_f32()] {
+        let height = w*0.5625
+        let frame = native_hud(h,cam,w,height,0.0,0.0)
+        let a = frame.words
+        assert a.len() == 8*7
+        let width = (std.f32.from_bits(a[2])-std.f32.from_bits(a[0]))*w*0.5
+        assert width <= w*0.026 && width >= 12.0
+        assert std.f32.from_bits(a[9]) > std.f32.from_bits(a[7])
+        assert std.f32.from_bits(a[17]) >= std.f32.from_bits(a[1])
+        for j in 4u64..8 { assert std.f32.from_bits(a[j*7+3]) >= std.f32.from_bits(a[15]) }
+    }
 }
 
 test "native HUD keeps navigation hints and the end of a two-column guide" (seed: u64, mut t: std.Tape) {

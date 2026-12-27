@@ -27,8 +27,9 @@ closes it and the game prints its final state.
   can still show their note. Their presses do nothing.
 - Panels and controls consume pointer presses and wheel events. A press that
   begins there stays captured through release, even if its action closes the
-  menu. The exposed scene still receives world clicks. Projected bars and
-  floating text let clicks through. Losing focus clears pending input.
+  menu. The exposed scene still receives world clicks. Banners, hints,
+  projected bars and floating text let clicks through. Losing focus clears
+  pending input.
 
 ## Rendering and limits
 
@@ -58,7 +59,12 @@ script, and the window tests below for actual hit testing. Omitting
 The layout uses integer scales, wraps hints and status, and groups short
 actions below guides before shrinking crowded menus. It supports titles,
 banners, captions, prices, hover notes, stats,
-meters, projected bars and popups. Keep labels short: long lines are clipped
+meters, projected bars and popups. Stats replace the title and status,
+and banners sit above the action buttons. Set `Hud.bar_space` to reserve
+screen space in fractions of viewport width. Bars fit those cells within
+readable limits (5–48 by 4–7 pixels); the selection border stays inside.
+Without spacing they retain their default size and exact projections.
+Keep labels short: long lines are clipped
 with an ellipsis, menus show up to six guide rows (two columns for longer
 guides when space allows), and very small windows
 can run out of space. Unsupported characters appear as `?`. The native HUD
