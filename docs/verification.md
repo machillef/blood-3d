@@ -199,6 +199,11 @@ records the walker immediately and holds the next animation callback for
 the release screenshot. The last live render must already show the correct
 position. After resuming, the walker and capsule must stay put while the
 game advances at least four more ticks. Each browser wait has a 30 s limit.
+Then hold A. On the first advancing callback the walker must travel left by
+one step per elapsed tick. Focusing a child frame sends a trusted window blur
+while A is still down. The next advancing callback must show no drift.
+`live.edges` records input and callback times and ticks; this exercises
+browser focus transfer, not a physical desktop app switch.
 
 On Chromium 161 with SwiftShader the capsule occupied 3,160–3,254 pixels
 and moved 5–6 pixels per step on the straight run. The diagonal run moved

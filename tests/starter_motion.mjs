@@ -230,6 +230,45 @@ export async function checkStarterMotion(browser, html, out, ldr) {
     const stopped = position(stop,project(distance),"live stop");
     assert.ok(atRelease.x > position(start,project(0),"live start").x);
     assert.ok(Math.hypot(stopped.x-atRelease.x,stopped.y-atRelease.y) <= 2, "Slide after key-up");
+
+    // Reverse, then transfer focus without releasing A. Observe the first
+    // advancing callback on each side, even if several ticks run together.
+    await page.evaluate(() => {
+      const sample = () => {
+        const { tick, game } = __B3D.tell();
+        return { ms:performance.now(), tick, at:game.at, phase:game.phase };
+      };
+      window.edges = {};
+      const watch = name => event => {
+        const edge = edges[name] = { trusted:event.isTrusted, input:sample() };
+        requestAnimationFrame(function observe() {
+          const state = sample();
+          if (state.tick === edge.input.tick) return requestAnimationFrame(observe);
+          edge.next = state;
+          if (name === "reverse") {
+            const frame = document.body.appendChild(document.createElement("iframe"));
+            frame.style.position = "fixed";
+            frame.contentWindow.focus();
+          }
+        });
+      };
+      addEventListener("keydown", watch("reverse"), { once:true });
+      addEventListener("blur", watch("blur"), { once:true });
+    });
+    await page.keyboard.down("a");
+    await page.waitForFunction(() => window.edges.blur?.next);
+    const edges = report.live.edges = await page.evaluate(() => window.edges);
+    await page.keyboard.up("a");
+    for (const [name, sign] of [["reverse",-1],["blur",0]]) {
+      const { trusted, input, next } = edges[name];
+      const steps = next.tick-input.tick;
+      assert.ok(trusted && steps >= 1 && steps <= 4 && next.phase === "play", name);
+      assert.ok(Math.abs(next.at[0]-input.at[0]-sign*steps*3.4/60) <= .001,
+        `live ${name} at ${next.tick}: ${JSON.stringify(edges[name])}`);
+      assert.deepEqual(next.at.slice(1),input.at.slice(1));
+    }
+    assert.deepEqual(edges.reverse.input.at,after.game.at);
+    assert.equal(edges.blur.input.tick,edges.reverse.next.tick);
     assert.deepEqual(report.errors, []);
     report.complete = true;
   } catch (error) {
