@@ -1,4 +1,6 @@
-/// 45-degree isometric TD Animation Sandbox:
+/// 45-degree isometric TD Animation Sandbox & Simple Studio Picker:
+///   Studio ('s'/'0'): solo model picker on continuous curved S-bend road with:
+///     'm' model, 'w' walk (1..5), 'a' arms (A..D), 't' tier (L1..L3), 'v' speed (1.0/0.5/1.6x).
 ///   Exp 1 ('1'): walk_naive vs walk_bio vs walk_iso along identical curved S-bend lanes.
 ///   Exp 2 ('2' A/B, '3'..'6' focus L0..L3): S-bend + Frost (0.5x) + Haste (1.6x) + Hit + Limp.
 ///   Crowd ('7'): 9 phase-desynchronized enemies (3 variants) with TubeAgent separation.
@@ -23,10 +25,11 @@ const UNIT_COUNT: u64 = 9
 const LANE_COUNT: u64 = 4
 
 @derive(Copy, Eq)
-pub enum Mode { Exp1, Exp2, FocusL0, FocusL1, FocusL2, FocusL3, Crowd }
+pub enum Mode { Studio, Exp1, Exp2, FocusL0, FocusL1, FocusL2, FocusL3, Crowd }
 
 priv fn mode_name(m: Mode) -> str {
     match m {
+        .Studio => "studio"
         .Exp1 => "exp1"
         .Exp2 => "exp2"
         .FocusL0 => "l0"
@@ -40,6 +43,7 @@ priv fn mode_name(m: Mode) -> str {
 priv fn mode_label(m: Mode, exp2_gait: str) -> str {
     let g_tag = if exp2_gait == "walk_bio" { "bio" } else { "iso" }
     match m {
+        .Studio => "Studio"
         .Exp1 => "Exp 1: Naive / Bio / Iso"
         .Exp2 => "Exp 2 ($g_tag): L0 / L1 / L2 / L3"
         .FocusL0 => "L0 Baseline ($g_tag)"
@@ -50,16 +54,112 @@ priv fn mode_label(m: Mode, exp2_gait: str) -> str {
     }
 }
 
+priv fn studio_walk_clip(idx: u64) -> str {
+    match idx % 5 {
+        0 => "walk_1_shuffle"
+        1 => "walk_2_bio"
+        2 => "walk_3_iso"
+        3 => "walk_4_heavy"
+        _ => "walk_5_stalk"
+    }
+}
+
+priv fn studio_walk_label(idx: u64) -> str {
+    match idx % 5 {
+        0 => "Walk 1 Shuffle"
+        1 => "Walk 2 Bio"
+        2 => "Walk 3 Iso"
+        3 => "Walk 4 Heavy"
+        _ => "Walk 5 Stalk"
+    }
+}
+
+priv fn studio_arms_posture(idx: u64) -> b3d.ArmPosture {
+    match idx % 4 {
+        0 => b3d.ArmPosture.Relaxed
+        1 => b3d.ArmPosture.Brute
+        2 => b3d.ArmPosture.Zombie
+        _ => b3d.ArmPosture.Guard
+    }
+}
+
+priv fn studio_arms_code(idx: u64) -> str {
+    match idx % 4 {
+        0 => "A"
+        1 => "B"
+        2 => "C"
+        _ => "D"
+    }
+}
+
+priv fn studio_arms_label(idx: u64) -> str {
+    match idx % 4 {
+        0 => "Arms A Relaxed"
+        1 => "Arms B Brute"
+        2 => "Arms C Zombie"
+        _ => "Arms D Guard"
+    }
+}
+
+priv fn studio_speed_mul(idx: u64) -> f32 {
+    match idx % 3 {
+        0 => 1.0
+        1 => FROST_FACTOR
+        _ => HASTE_FACTOR
+    }
+}
+
+priv fn studio_speed_label(idx: u64) -> str {
+    match idx % 3 {
+        0 => "1.0x"
+        1 => "0.5x"
+        _ => "1.6x"
+    }
+}
+
+priv fn stem_from_path(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == 47 || b == 92 { last_slash = .Some(i) }
+    }
+    let start = match last_slash {
+        .Some(k) => k + 1
+        .None => 0
+    }
+    let end = path.len()
+    if end - start >= 4 {
+        let c0 = path.byte(end - 4)
+        let c1 = path.byte(end - 3)
+        let c2 = path.byte(end - 2)
+        let c3 = path.byte(end - 1)
+        if c0 == 46 && (c1 == 103 || c1 == 71) && (c2 == 108 || c2 == 76) && (c3 == 98 || c3 == 66) {
+            end -= 4
+        }
+    }
+    let out: Vec<u8> = []
+    for i in start..end { out.push(path.byte(i)) }
+    if out.len() == 0 { "model" } else { std.text.from_utf8_lossy(out.view_of()) }
+}
+
+priv struct StudioModelChoice {
+    name: str
+    file: str
+    unit_idx: u64
+}
+
 priv fn clip_stance_frac(clip_name: str) -> f32 {
-    if clip_name == "walk_bio" { return 0.60 }
-    if clip_name == "walk_iso" { return 0.58 }
-    if clip_name == "walk_iso_heavy" { return 0.64 }
-    if clip_name == "walk_iso_stalk" { return 0.55 }
+    if clip_name == "walk_1_shuffle" { return 0.70 }
+    if clip_name == "walk_bio" || clip_name == "walk_2_bio" { return 0.60 }
+    if clip_name == "walk_iso" || clip_name == "walk_3_iso" { return 0.58 }
+    if clip_name == "walk_iso_heavy" || clip_name == "walk_4_heavy" { return 0.65 }
+    if clip_name == "walk_iso_stalk" || clip_name == "walk_5_stalk" { return 0.53 }
     if clip_name == "limp" { return 0.62 }
     0.50
 }
 
 priv fn clip_r_strike(clip_name: str) -> f32 {
+    if clip_name == "walk_1_shuffle" { return 0.46 }
     if clip_name == "limp" { 0.42 } else { 0.50 }
 }
 
@@ -89,7 +189,8 @@ priv fn knee_bend_deg(hip: math.Vec3, knee: math.Vec3, ankle: math.Vec3) -> f32 
     std.f32.acos(clamp(u.dot(l), -1.0, 1.0)) * RAD2DEG
 }
 
-priv fn zone_speed_factor(m: Mode, travel_frac: f32, limping: bool) -> f32 {
+priv fn zone_speed_factor(m: Mode, travel_frac: f32, limping: bool, speed_mul: f32) -> f32 {
+    if m == .Studio { return if limping { LIMP_SPEED_FACTOR } else { speed_mul } }
     if m == .Exp1 || m == .Crowd { return 1.0 }
     if limping { return LIMP_SPEED_FACTOR }
     if travel_frac >= FROST_START_FRAC && travel_frac <= FROST_END_FRAC { return FROST_FACTOR }
@@ -147,10 +248,11 @@ priv fn apply_model_yaw(m: b3d.Model, mut turns: Vec<math.Quat>, bone: u64, delt
 
 priv fn rig_stride_for_clip(rig: RigInfo, clip: str) -> f32 {
     if clip == "walk_naive" { return rig.stride_naive }
-    if clip == "walk_bio" { return rig.stride_bio }
-    if clip == "walk_iso" { return rig.stride_iso }
-    if clip == "walk_iso_heavy" { return rig.stride_heavy }
-    if clip == "walk_iso_stalk" { return rig.stride_stalk }
+    if clip == "walk_1_shuffle" { return rig.stride_shuffle }
+    if clip == "walk_bio" || clip == "walk_2_bio" { return rig.stride_bio }
+    if clip == "walk_iso" || clip == "walk_3_iso" { return rig.stride_iso }
+    if clip == "walk_iso_heavy" || clip == "walk_4_heavy" { return rig.stride_heavy }
+    if clip == "walk_iso_stalk" || clip == "walk_5_stalk" { return rig.stride_stalk }
     if clip == "limp" { return rig.stride_limp }
     rig.stride_iso
 }
@@ -172,6 +274,7 @@ priv struct RigInfo {
     cape_2: Option<u64> = .None
     weapon: Option<u64> = .None
     stride_naive: f32 = 1.4
+    stride_shuffle: f32 = 1.0
     stride_bio: f32 = 1.4
     stride_iso: f32 = 1.4
     stride_heavy: f32 = 1.4
@@ -230,6 +333,13 @@ pub struct Play {
     pub run_ticks: u64 = 0
     pub manual_limp: bool = false
     pub hit_count: u64 = 0
+    pub studio_model_idx: u64 = 0
+    pub studio_walk: u64 = 2
+    pub studio_arms: u64 = 0
+    pub studio_tier: u64 = 2
+    pub studio_speed_idx: u64 = 0
+    pub arms_enabled: bool = false
+    studio_models: Vec<StudioModelChoice>
     frost_zone: u64
     haste_zone: u64
     zone_markers: Vec<u64>
@@ -242,14 +352,27 @@ pub struct Play {
     crowd_route: b3d.Route
 }
 
+pub fn Play.studio_unit_idx(g: Play) -> u64 {
+    if g.studio_models.len() == 0 { return 2 }
+    g.studio_models[g.studio_model_idx % g.studio_models.len()].unit_idx
+}
+
+pub fn Play.studio_model_name(g: Play) -> str {
+    if g.studio_models.len() == 0 { return "biped" }
+    g.studio_models[g.studio_model_idx % g.studio_models.len()].name.clone()
+}
+
 priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
     g.mode = m
     g.run_ticks = 0
     g.hit_count = 0
     g.manual_limp = false
+    if m == .Studio {
+        g.arms_enabled = true
+    }
     s.fx.clear()
 
-    let show_zones = m != .Exp1 && m != .Crowd
+    let show_zones = m != .Exp1 && m != .Crowd && m != .Studio
     s.scene.nodes[g.frost_zone].hidden = !show_zones
     s.scene.nodes[g.haste_zone].hidden = !show_zones
     for zm in g.zone_markers { s.scene.nodes[zm].hidden = !show_zones }
@@ -263,9 +386,11 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
         bank_gain: 0.42,
         max_bank_rad: 0.22,
     }
+    let solo_idx = g.studio_unit_idx()
 
     for i in 0..UNIT_COUNT {
         let active = match m {
+            .Studio => i == solo_idx
             .Exp1 => i < 3
             .Exp2 => i < 4
             .FocusL0 => i == 0
@@ -275,6 +400,7 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
             .Crowd => true
         }
         let tier: u64 = match m {
+            .Studio => g.studio_tier
             .Exp1 => if i == 0 { 0 } else { 1 }
             .Exp2 => i
             .FocusL0 => 0
@@ -284,12 +410,13 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
             .Crowd => 3
         }
         let gait = match m {
+            .Studio => studio_walk_clip(g.studio_walk)
             .Exp1 => if i == 0 { "walk_naive" } else if i == 1 { "walk_bio" } else { "walk_iso" }
             .Exp2 => g.exp2_gait.clone()
             .FocusL0 | .FocusL1 | .FocusL2 | .FocusL3 => g.exp2_gait.clone()
             .Crowd => if i < 3 { "walk_iso" } else if i < 6 { "walk_iso_heavy" } else { "walk_iso_stalk" }
         }
-        let r_idx: u64 = if m == .Crowd { 1 } else if i < LANE_COUNT { i } else { 1 }
+        let r_idx: u64 = if m == .Crowd || m == .Studio { 1 } else if i < LANE_COUNT { i } else { 1 }
         let route = if m == .Crowd { g.crowd_route } else { g.routes[r_idx] }
         let (p0, f0) = route.sample(0.0)
         let yaw0 = std.f32.atan2(f0.x, f0.z)
@@ -502,6 +629,7 @@ pub impl b3d.Game for Play {
                     cape_2: b3d.biped_bone_index(model, "cape_2"),
                     weapon: b3d.biped_bone_index(model, "weapon"),
                     stride_naive: calibrated_speed_for(model, map, is_biped, "walk_naive"),
+                    stride_shuffle: calibrated_speed_for(model, map, is_biped, "walk_1_shuffle"),
                     stride_bio: calibrated_speed_for(model, map, is_biped, "walk_bio"),
                     stride_iso: calibrated_speed_for(model, map, is_biped, "walk_iso"),
                     stride_heavy: calibrated_speed_for(model, map, is_biped, "walk_iso_heavy"),
@@ -531,20 +659,68 @@ pub impl b3d.Game for Play {
             })
         }
 
-        let g = Play { frost_zone, haste_zone, zone_markers, routes, models, rigs, upper_masks, bind_poses, units, crowd_route }
+        // Build deduplicated Studio model selector list.
+        // External Shape.Model files are deduplicated by exact file path; pure Shape.Biped scenes expose the 3 archetypes.
+        let studio_models: Vec<StudioModelChoice> = []
+        let has_model_files = false
+        for i in 0..UNIT_COUNT {
+            if s.scene.nodes[units[i].node].shape is .Model { file, .. } {
+                has_model_files = true
+                let dup = for sm in studio_models {
+                    if sm.file == file { break true }
+                } else { false }
+                if !dup {
+                    studio_models.push(StudioModelChoice {
+                        name: stem_from_path(file),
+                        file: file.clone(),
+                        unit_idx: i,
+                    })
+                }
+            }
+        }
+        if !has_model_files {
+            studio_models.push(StudioModelChoice { name: "sentinel", file: "biped:sentinel", unit_idx: 2 })
+            studio_models.push(StudioModelChoice { name: "heavy", file: "biped:heavy", unit_idx: 4 })
+            studio_models.push(StudioModelChoice { name: "stalker", file: "biped:stalker", unit_idx: 6 })
+        }
+
+        let g = Play { studio_models, frost_zone, haste_zone, zone_markers, routes, models, rigs, upper_masks, bind_poses, units, crowd_route }
         g.configure_mode(mut s, .Exp1)
         g
     }
 
     fn tick(mut g: Play, mut s: b3d.Stage, input: b3d.Input) {
-        if input.hit('1') { g.configure_mode(mut s, .Exp1) }
-        else if input.hit('2') { g.configure_mode(mut s, .Exp2) }
-        else if input.hit('3') { g.configure_mode(mut s, .FocusL0) }
-        else if input.hit('4') { g.configure_mode(mut s, .FocusL1) }
-        else if input.hit('5') { g.configure_mode(mut s, .FocusL2) }
-        else if input.hit('6') { g.configure_mode(mut s, .FocusL3) }
-        else if input.hit('7') { g.configure_mode(mut s, .Crowd) }
+        if input.hit('s') || input.hit('0') { g.configure_mode(mut s, .Studio) }
+        else if input.hit('1') { g.arms_enabled = false; g.configure_mode(mut s, .Exp1) }
+        else if input.hit('2') { g.arms_enabled = false; g.configure_mode(mut s, .Exp2) }
+        else if input.hit('3') { g.arms_enabled = false; g.configure_mode(mut s, .FocusL0) }
+        else if input.hit('4') { g.arms_enabled = false; g.configure_mode(mut s, .FocusL1) }
+        else if input.hit('5') { g.arms_enabled = false; g.configure_mode(mut s, .FocusL2) }
+        else if input.hit('6') { g.arms_enabled = false; g.configure_mode(mut s, .FocusL3) }
+        else if input.hit('7') { g.arms_enabled = false; g.configure_mode(mut s, .Crowd) }
         else if input.hit('r') { let cur = g.mode; g.configure_mode(mut s, cur) }
+
+        if input.hit('w') {
+            g.studio_walk = (g.studio_walk + 1) % 5
+            if g.mode == .Studio { g.configure_mode(mut s, .Studio) }
+        }
+        if input.hit('a') {
+            g.studio_arms = (g.studio_arms + 1) % 4
+            g.arms_enabled = true
+        }
+        if input.hit('t') {
+            g.studio_tier = if g.studio_tier >= 3 { 1 } else { g.studio_tier + 1 }
+            if g.mode == .Studio { g.configure_mode(mut s, .Studio) }
+        }
+        if input.hit('v') {
+            g.studio_speed_idx = (g.studio_speed_idx + 1) % 3
+        }
+        if input.hit('m') {
+            if g.studio_models.len() > 0 {
+                g.studio_model_idx = (g.studio_model_idx + 1) % g.studio_models.len()
+            }
+            if g.mode == .Studio { g.configure_mode(mut s, .Studio) }
+        }
 
         if input.hit('g') {
             g.exp2_gait = if g.exp2_gait == "walk_iso" { "walk_bio" } else { "walk_iso" }
@@ -565,8 +741,13 @@ pub impl b3d.Game for Play {
         // Snapshot positions for neighbor separation in Crowd mode.
         let prev_positions: Vec<math.Vec3> = [g.units[k].pos for k in 0..UNIT_COUNT]
 
+        let base_spd = if g.mode == .Studio {
+            clamp(g.units[g.studio_unit_idx()].stride_speed, 0.55, 2.20)
+        } else {
+            BASE_SPEED
+        }
         let tube_cfg = b3d.TubeConfig {
-            base_speed: BASE_SPEED,
+            base_speed: base_spd,
             corridor_half_width: if g.mode == .Crowd { 2.65 } else { 0.45 },
             lookahead: 0.95,
             r_min: 1.9,
@@ -582,6 +763,8 @@ pub impl b3d.Game for Play {
             max_pelvis_drop: 0.10,
         }
         let soft_ik_cfg = b3d.TwoBoneConfig { soft_zone: 0.008, max_stretch: 0.0, eps: 0.001 }
+        let active_arms = studio_arms_posture(g.studio_arms)
+        let active_speed_mul = studio_speed_mul(g.studio_speed_idx)
 
         for i in 0..UNIT_COUNT {
             if !g.units[i].active { continue }
@@ -600,6 +783,9 @@ pub impl b3d.Game for Play {
                 g.mode,
                 is_exp2_course,
                 g.manual_limp,
+                g.arms_enabled,
+                active_arms,
+                active_speed_mul,
                 model,
                 g.rigs[m_idx],
                 g.bind_poses[m_idx],
@@ -613,38 +799,67 @@ pub impl b3d.Game for Play {
         }
 
         // Concise, scannable HUD.
-        let stats: Vec<b3d.HudStat> = [b3d.HudStat { text: mode_label(g.mode, g.exp2_gait) }]
-        for i in 0..UNIT_COUNT {
-            if !g.units[i].active { continue }
-            if g.mode == .Crowd && i >= 3 { continue }
-            let u = g.units[i]
-            let rep = u.meter.report()
-            let tag = if g.mode == .Exp1 {
-                if i == 0 { "N" } else if i == 1 { "B" } else { "I" }
-            } else {
-                "L${u.tier}"
+        if g.mode == .Studio {
+            let solo = g.units[g.studio_unit_idx()]
+            let rep = solo.meter.report()
+            let recipe_text = "${g.studio_model_name()} | ${studio_walk_label(g.studio_walk)} | ${studio_arms_label(g.studio_arms)} | L${g.studio_tier} | ${studio_speed_label(g.studio_speed_idx)}"
+            s.hud = b3d.Hud {
+                stats: [
+                    b3d.HudStat { text: recipe_text },
+                    b3d.HudStat {
+                        caption: "slide",
+                        text: "${rep.slide_mm_per_m.round().to_i64()} mm/m fsr=${(rep.fsr * 100.0).round().to_i64()}%",
+                    },
+                ],
+                hint: "S Studio | M Model | W Walk 1-5 | A Arms A-D | T L1-L3 | V Speed | H Hit | R Reset",
+                buttons: [
+                    b3d.HudButton { key: 's', label: "Studio" },
+                    b3d.HudButton { key: 'm', label: "Model" },
+                    b3d.HudButton { key: 'w', label: "Walk 1-5" },
+                    b3d.HudButton { key: 'a', label: "Arms A-D" },
+                    b3d.HudButton { key: 't', label: "L1-L3" },
+                    b3d.HudButton { key: 'v', label: "Speed" },
+                    b3d.HudButton { key: 'h', label: "Hit" },
+                    b3d.HudButton { key: '2', label: "Exp2" },
+                    b3d.HudButton { key: '7', label: "Crowd" },
+                    b3d.HudButton { key: 'r', label: "Reset" },
+                ],
             }
-            stats.push(b3d.HudStat {
-                caption: tag,
-                text: "${rep.slide_mm_per_m.round().to_i64()}mm/m fsr=${(rep.fsr * 100.0).round().to_i64()}%",
-            })
-        }
-        s.hud = b3d.Hud {
-            stats,
-            hint: "1 Exp1 | 2 Exp2 | 3-6 L0-L3 | 7 Crowd | G Gait | H Hit | L Limp | R Reset",
-            buttons: [
-                b3d.HudButton { key: '1', label: "Exp1" },
-                b3d.HudButton { key: '2', label: "Exp2" },
-                b3d.HudButton { key: '3', label: "L0" },
-                b3d.HudButton { key: '4', label: "L1" },
-                b3d.HudButton { key: '5', label: "L2" },
-                b3d.HudButton { key: '6', label: "L3" },
-                b3d.HudButton { key: '7', label: "Crowd" },
-                b3d.HudButton { key: 'g', label: "Gait" },
-                b3d.HudButton { key: 'h', label: "Hit" },
-                b3d.HudButton { key: 'l', label: "Limp" },
-                b3d.HudButton { key: 'r', label: "Reset" },
-            ],
+        } else {
+            let stats: Vec<b3d.HudStat> = [b3d.HudStat { text: mode_label(g.mode, g.exp2_gait) }]
+            for i in 0..UNIT_COUNT {
+                if !g.units[i].active { continue }
+                if g.mode == .Crowd && i >= 3 { continue }
+                let u = g.units[i]
+                let rep = u.meter.report()
+                let tag = if g.mode == .Exp1 {
+                    if i == 0 { "N" } else if i == 1 { "B" } else { "I" }
+                } else {
+                    "L${u.tier}"
+                }
+                stats.push(b3d.HudStat {
+                    caption: tag,
+                    text: "${rep.slide_mm_per_m.round().to_i64()}mm/m fsr=${(rep.fsr * 100.0).round().to_i64()}%",
+                })
+            }
+            s.hud = b3d.Hud {
+                stats,
+                hint: "S Studio | 1 Exp1 | 2 Exp2 | 3-6 L0-L3 | 7 Crowd | G Gait | H Hit | L Limp | R Reset",
+                buttons: [
+                    b3d.HudButton { key: 's', label: "Studio" },
+                    b3d.HudButton { key: '1', label: "Exp1" },
+                    b3d.HudButton { key: '2', label: "Exp2" },
+                    b3d.HudButton { key: '3', label: "L0" },
+                    b3d.HudButton { key: '4', label: "L1" },
+                    b3d.HudButton { key: '5', label: "L2" },
+                    b3d.HudButton { key: '6', label: "L3" },
+                    b3d.HudButton { key: '7', label: "Crowd" },
+                    b3d.HudButton { key: 'g', label: "Gait" },
+                    b3d.HudButton { key: 'h', label: "Hit" },
+                    b3d.HudButton { key: 'l', label: "Limp" },
+                    b3d.HudButton { key: 'r', label: "Reset" },
+                ],
+            }
         }
     }
 
@@ -668,9 +883,18 @@ pub impl b3d.Game for Play {
                 .put("pos", b3d.about3(u.pos))
                 .done())
         }
+        let recipe = b3d.obj()
+            .put("model", b3d.text(g.studio_model_name()))
+            .put("walk_num", b3d.count((g.studio_walk % 5) + 1))
+            .put("walk_clip", b3d.text(studio_walk_clip(g.studio_walk)))
+            .put("arms", b3d.text(studio_arms_code(g.studio_arms)))
+            .put("tier", b3d.count(g.studio_tier))
+            .put("speed_mul", b3d.about(studio_speed_mul(g.studio_speed_idx)))
+            .done()
         b3d.obj()
             .put("mode", b3d.text(mode_name(g.mode)))
             .put("exp2_gait", b3d.text(g.exp2_gait))
+            .put("recipe", recipe)
             .put("ticks", b3d.count(g.run_ticks))
             .put("hits", b3d.count(g.hit_count))
             .put("limp", b3d.flag(g.manual_limp))
@@ -685,6 +909,9 @@ priv fn step_unit(
     mode: Mode,
     is_exp2_course: bool,
     manual_limp: bool,
+    arms_enabled: bool,
+    active_arms: b3d.ArmPosture,
+    speed_mul: f32,
     model: b3d.Model,
     rig: RigInfo,
     bind_pose: b3d.LocalPose,
@@ -697,12 +924,32 @@ priv fn step_unit(
 ) {
     let travel_frac0 = if route.length > 0.001 { u.dist / route.length } else { 0.0 }
     let limping0 = manual_limp || (is_exp2_course && travel_frac0 >= LIMP_PROGRESS)
-    let sf = zone_speed_factor(mode, travel_frac0, limping0)
+    let sf = zone_speed_factor(mode, travel_frac0, limping0, speed_mul)
     let prev_pos = u.pos
+    let wrapped = false
 
-    // 1. Locomotion steering (L0 naive snap vs L1..L3 TubeAgent)
-    if u.tier == 0 {
-        let speed = BASE_SPEED * sf
+    // In Studio mode, loop seamlessly back to the start of the curved S-bend before decelerating.
+    if mode == .Studio && route.length > 1.0 && u.dist >= route.length - 0.50 {
+        let (p0, f0) = route.sample(0.0)
+        let yaw0 = std.f32.atan2(f0.x, f0.z)
+        u.dist = 0.0
+        u.pos = math.Vec3.new(p0.x, FLOOR_Y, p0.z)
+        u.vel = f0.scale(tube_cfg.base_speed * sf)
+        u.yaw = yaw0
+        u.bank = 0.0
+        u.agent.dist = 0.0
+        u.agent.pos = u.pos
+        u.agent.vel = u.vel
+        u.agent.yaw = yaw0
+        u.agent.bank = 0.0
+        u.agent.yaw_rate = 0.0
+        u.l_lock = b3d.FootLockState {}
+        u.r_lock = b3d.FootLockState {}
+        u.meter.break_continuity()
+        wrapped = true
+    } else if u.tier == 0 {
+        // 1. Locomotion steering (L0 naive snap vs L1..L3 TubeAgent)
+        let speed = tube_cfg.base_speed * sf
         let next_d = (u.dist + speed * DT).min(route.length)
         let (np, nf) = route.sample(next_d)
         let finished = u.dist >= route.length - 0.001
@@ -836,6 +1083,12 @@ priv fn step_unit(
         if map.spine is .Some(b) { apply_model_yaw(model, mut lp.turns, b, ow.spine_yaws[0]) }
         if map.chest is .Some(b) { apply_model_yaw(model, mut lp.turns, b, ow.spine_yaws[1]) }
         if map.neck is .Some(b) { apply_model_yaw(model, mut lp.turns, b, ow.spine_yaws[2]) }
+    }
+
+    // Studio / interactive arm posture override in model world space.
+    if arms_enabled {
+        let speed_norm = clamp(speed_xz / tube_cfg.base_speed.max(0.1), 0.0, 1.0)
+        b3d.apply_arm_posture(model, mut lp, map, active_arms, u.phase, speed_norm)
     }
 
     // L3 SpringQuat secondary lag on optional cape chain & weapon.
@@ -980,20 +1233,22 @@ priv fn step_unit(
     let l_meas = math.Vec3.new(lt_world.x, l_sole_y, lt_world.z)
     let r_meas = math.Vec3.new(rt_world.x, r_sole_y, rt_world.z)
 
-    u.meter.record(b3d.LocomotionSample {
-        pelvis_world: pel_world,
-        l_foot_world: l_meas,
-        r_foot_world: r_meas,
-        l_contact,
-        r_contact,
-        l_knee_deg: knee_bend_deg(lh_w, lk_w, lf_world),
-        r_knee_deg: knee_bend_deg(rh_w, rk_w, rf_world),
-        floor_y: FLOOR_Y,
-        dt: DT,
-    })
+    if !wrapped {
+        u.meter.record(b3d.LocomotionSample {
+            pelvis_world: pel_world,
+            l_foot_world: l_meas,
+            r_foot_world: r_meas,
+            l_contact,
+            r_contact,
+            l_knee_deg: knee_bend_deg(lh_w, lk_w, lf_world),
+            r_knee_deg: knee_bend_deg(rh_w, rk_w, rf_world),
+            floor_y: FLOOR_Y,
+            dt: DT,
+        })
+    }
 
     // L3 phase-locked footstep dust events.
-    if u.tier >= 3 && speed_xz > 0.05 {
+    if !wrapped && u.tier >= 3 && speed_xz > 0.05 {
         let evs = events_for_clip(active_clip_name)
         let fired = b3d.fire_phase_events(u.prev_phase, u.phase, true, evs)
         for ev in fired {

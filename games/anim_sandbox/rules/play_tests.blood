@@ -208,3 +208,118 @@ test "Generic +X-facing scaled humanoid rig runs Exp 2 without optional cape/wea
     }
 }
 
+priv fn key_press(ch: u64) -> b3d.Input {
+    let inp = b3d.Input {}
+    inp.keys[ch] = 2
+    inp
+}
+
+test "Studio Picker cycles walk, arms, tier, speed, model, wraps continuously, and deduplicates GLB models" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g = Play.start(mut s)?
+        let idle = b3d.Input {}
+
+        // Enter Studio via 's' and verify solo mode + default recipe (Walk 3 Iso, Arms A, L2, 1.0x).
+        s.tick<Play>(mut g, key_press(115))
+        assert g.mode == .Studio
+        assert g.arms_enabled
+        let active_n: u64 = 0
+        for i in 0..UNIT_COUNT { if g.units[i].active { active_n += 1 } }
+        assert active_n == 1
+        assert s.scene.nodes[g.frost_zone].hidden
+        let j0 = g.tell().encode()
+        assert j0.contains("\"mode\":\"studio\"")
+        assert j0.contains("\"walk_num\":3")
+        assert j0.contains("\"walk_clip\":\"walk_3_iso\"")
+        assert j0.contains("\"arms\":\"A\"")
+        assert j0.contains("\"tier\":2")
+        assert j0.contains("\"speed_mul\":1")
+
+        // Cycle Walk ('w': 3 -> 4 -> 5 -> 1 -> 2 -> 3).
+        s.tick<Play>(mut g, key_press(119))
+        assert g.tell().encode().contains("\"walk_clip\":\"walk_4_heavy\"")
+        s.tick<Play>(mut g, key_press(119))
+        assert g.tell().encode().contains("\"walk_clip\":\"walk_5_stalk\"")
+        s.tick<Play>(mut g, key_press(119))
+        assert g.tell().encode().contains("\"walk_clip\":\"walk_1_shuffle\"")
+        s.tick<Play>(mut g, key_press(119))
+        assert g.tell().encode().contains("\"walk_clip\":\"walk_2_bio\"")
+        s.tick<Play>(mut g, key_press(119))
+        assert g.tell().encode().contains("\"walk_clip\":\"walk_3_iso\"")
+
+        // Cycle Arms ('a': A -> B -> C -> D -> A).
+        s.tick<Play>(mut g, key_press(97))
+        assert g.tell().encode().contains("\"arms\":\"B\"")
+        s.tick<Play>(mut g, key_press(97))
+        assert g.tell().encode().contains("\"arms\":\"C\"")
+        s.tick<Play>(mut g, key_press(97))
+        assert g.tell().encode().contains("\"arms\":\"D\"")
+        s.tick<Play>(mut g, key_press(97))
+        assert g.tell().encode().contains("\"arms\":\"A\"")
+
+        // Cycle Tier ('t': 2 -> 3 -> 1 -> 2).
+        s.tick<Play>(mut g, key_press(116))
+        assert g.studio_tier == 3 && g.units[g.studio_unit_idx()].tier == 3
+        s.tick<Play>(mut g, key_press(116))
+        assert g.studio_tier == 1 && g.units[g.studio_unit_idx()].tier == 1
+        s.tick<Play>(mut g, key_press(116))
+        assert g.studio_tier == 2 && g.units[g.studio_unit_idx()].tier == 2
+
+        // Cycle Speed ('v': 1.0 -> 0.5 -> 1.6 -> 1.0).
+        s.tick<Play>(mut g, key_press(118))
+        assert g.studio_speed_idx == 1 && g.tell().encode().contains("\"speed_mul\":0.5")
+        s.tick<Play>(mut g, key_press(118))
+        assert g.studio_speed_idx == 2 && g.tell().encode().contains("\"speed_mul\":1.6")
+        s.tick<Play>(mut g, key_press(118))
+        assert g.studio_speed_idx == 0 && g.tell().encode().contains("\"speed_mul\":1")
+
+        // Model cycle ('m') on pure Biped scene flips sentinel -> heavy -> stalker -> sentinel.
+        assert g.studio_model_name() == "sentinel"
+        s.tick<Play>(mut g, key_press(109))
+        assert g.studio_model_name() == "heavy"
+        s.tick<Play>(mut g, key_press(109))
+        assert g.studio_model_name() == "stalker"
+        s.tick<Play>(mut g, key_press(109))
+        assert g.studio_model_name() == "sentinel"
+
+        // Enter via '0' and verify continuous loop wrap over 900 ticks (>22 m on ~17 m road) without corrupting slide metrics.
+        s.tick<Play>(mut g, key_press(48))
+        assert g.mode == .Studio
+        let saw_wrap = false
+        let prev_d: f32 = 0.0
+        for _ in 0..900u64 {
+            s.tick<Play>(mut g, idle)
+            let d = g.units[g.studio_unit_idx()].dist
+            if d + 1.0 < prev_d { saw_wrap = true }
+            prev_d = d
+        }
+        let rep = g.units[g.studio_unit_idx()].meter.report()
+        dbg("studio_sentinel_w3_aA_l2 slide=${rep.slide_mm_per_m} fsr=${rep.fsr} pen=${rep.max_penetration_mm} travel=${rep.total_travel_m}")
+        assert saw_wrap
+        assert rep.total_travel_m > 18.0
+        assert rep.slide_mm_per_m < 80.0
+
+        // Multi-GLB deduplication: u0..u8 alternating two files must yield exactly 2 Studio models.
+        let s2 = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let xm = make_synthetic_ue5_x_model()
+        let x_idx = s2.set.lib.models.len()
+        s2.set.lib.models.push(xm)
+        for i in 0..UNIT_COUNT {
+            let n_idx = s2.node("u$i")?
+            let fname = if i % 2 == 0 { "assets/alpha_raw.glb" } else { "assets/beta_raw.glb" }
+            s2.scene.nodes[n_idx].shape = b3d.Shape.Model { file: fname }
+            s2.scene.nodes[n_idx].scale = math.Vec3.splat(1.85)
+            s2.cast.models[n_idx] = .Some(x_idx)
+        }
+        let g2 = Play.start(mut s2)?
+        s2.tick<Play>(mut g2, key_press(115))
+        assert g2.studio_models.len() == 2
+        assert g2.studio_model_name() == "alpha_raw"
+        s2.tick<Play>(mut g2, key_press(109))
+        assert g2.studio_model_name() == "beta_raw"
+        s2.tick<Play>(mut g2, key_press(109))
+        assert g2.studio_model_name() == "alpha_raw"
+    }
+}
+
