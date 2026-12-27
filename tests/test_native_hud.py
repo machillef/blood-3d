@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -105,6 +106,24 @@ class NativeHud(unittest.TestCase):
         self.expect(8, 10, 0x6de4cf)  # A new frame at single-pixel scale.
         state = self.finish()
         self.assertNotEqual(state["at"], self.origin, state)
+
+    def test_focus_loss_cancels_a_pending_menu_press_and_held_key(self):
+        # Queue the whole interaction before the game can tick. A stale
+        # menu tap or movement key would dismiss the title after refocus.
+        self.game.send_signal(signal.SIGSTOP)
+        try:
+            _, status = os.waitpid(self.game.pid, os.WUNTRACED)
+            self.assertTrue(os.WIFSTOPPED(status))
+            self.do("mousemove", 440, 232, "mousedown", 1, "keydown", "d",
+                    "windowfocus", self.root, "keyup", "d", "mouseup", 1,
+                    "windowfocus", self.window, "mousemove", 20, 20,
+                    "windowsize", self.window, 800, 450)
+        finally:
+            self.game.send_signal(signal.SIGCONT)
+        self.expect(520, 276, 0xffcd65)
+        self.do("mousemove", 520, 276, "click", 1)
+        self.expect(39, 35, 0xffdb73)
+        self.assertEqual(self.finish()["at"], self.origin)
 
 
 if __name__ == "__main__":
