@@ -99,12 +99,27 @@ if [[ $mode == repack ]]; then
 fi
 
 # Pack from scratch so removed assets disappear. Publish only a complete generation.
-stage=$(mktemp -d dist/.web-XXXXXXXX)
+publishing=0
 cleanup() {
-  if [[ -d $stage/old && ! -e $out ]]; then mv -T "$stage/old" "$out" || return; fi
+  trap '' HUP INT TERM
+  if (( publishing )); then
+    # A signal can arrive after rename but before mv returns to the shell.
+    # Missing staged sources tell us exactly which outputs were installed.
+    if [[ ! -d $stage/game ]]; then mv -T "$out" "$stage/game" || return; fi
+    if [[ -d $stage/old ]]; then mv -T "$stage/old" "$out" || return; fi
+    if [[ $html != null && ! -e $stage/game.html ]]; then
+      if [[ -f $stage/old.html ]]; then
+        mv -T "$stage/old.html" "$out.html" || return
+      else
+        rm -f -- "$out.html" || return
+      fi
+    fi
+  fi
   rm -rf -- "$stage"
 }
+stage=$(mktemp -d dist/.web-XXXXXXXX)
 trap cleanup EXIT
+trap 'fail interrupted "Web build interrupted."' HUP INT TERM
 if ! result=$(cd "$engine" && "$project/build/b3d-pack" "$project/$wasm" "$SCENE" "$project/$stage/game" "$TITLE"); then
   # Keep the packer's structured scene and asset errors.
   [[ -n $result ]] || fail pack "Web packer failed."
@@ -125,10 +140,16 @@ if [[ $mode == build ]]; then
   printf '%s\n' "$signature" > "$stage/stamp"
   mv -T "$stage/stamp" "$stamp"
 fi
+# Keep the old page available until its atomic replacement.
+if [[ $html != null && -f $out.html ]]; then
+  ln "$out.html" "$stage/old.html" 2>/dev/null || cp -p "$out.html" "$stage/old.html"
+fi
+publishing=1
 if [[ -d $out ]]; then mv -T "$out" "$stage/old"; fi
 mv -T "$stage/game" "$out"
 if [[ $html != null ]] && ! mv -T "$stage/game.html" "$out.html"; then
-  mv -T "$out" "$stage/game"
   fail publish "Could not install the offline page."
 fi
+trap '' HUP INT TERM
 printf '{"mode":"%s","directory":"%s","html":%s,"htmlSha256":%s}\n' "$mode" "$out" "$html" "$digest"
+publishing=0

@@ -85,6 +85,34 @@ decodes the offline bundle to compare the compiled Wasm, scene and asset
 with their directory counterparts. Browser execution is a
 separate check. No downstream repository participates in CI.
 
+## Optional Linux hardware capture
+
+Use the full Playwright Chromium build. A hardware request checks the
+expected PCI vendor and device against Chromium's primary adapter and
+the page's ANGLE renderer. It does not switch adapters.
+
+```sh
+tools/build-web.sh starter_web games/starter/scene.json starter
+dev=/sys/class/drm/renderD128/device
+vendor=$(cat "$dev/vendor")
+device=$(cat "$dev/device")
+B3D_GPU="${vendor#0x}:${device#0x}" node tools/web-frame.mjs dist/starter.html \
+  build/gpu --keys '12 d' --quality high --profile 30 --live --passes
+```
+
+Headless hardware mode requests EGL. For a desktop run use `B3D_HEADED=1`.
+Inspect `gpu`, `renderer`, `htmlSha256`, quality and the profile in
+`report.json`. Require the expected number of samples and advancing ticks.
+Missing or disjoint GPU queries leave GPU time unknown. This instrumented
+run cannot establish display pacing. Record competing load, display and
+vsync separately. A context loss or unconfirmed Intel, AMD or NVIDIA
+identity fails the request. A false or absent `gpu.sandboxed` leaves GPU
+process isolation unconfirmed. Keep the browser sandbox enabled.
+
+Control: repeat in a fresh directory with the same `B3D_GPU` and
+`B3D_SOFTWARE=1`. Require `Hardware WebGL2 unconfirmed`, SwiftShader and
+an incomplete report. A startup failure is inconclusive.
+
 ## Native and browser
 
 Build before running the external tests. Use a desktop Vulkan driver or
@@ -147,3 +175,57 @@ the first draw after a WebGL context reset.
   in its checkout. Store the two commits, game HTML digest, camera,
   browser and backend with the [captures](rendering.md#compare-two-runs).
   Matching hashes do not check pixels, sound, HUD events or live pacing.
+
+### Starter movement
+
+The `starter` browser scenario runs [a movement check](../tests/starter_motion.mjs)
+on a separate page. Use a new output directory. Read `movement.json`, including
+`complete`, and inspect `walk-00.png` through `walk-16.png` and their crops.
+The test holds D for 12 steps and releases for four. A walker moving 3.4 m/s
+at 60 Hz travels 0.680 m. The opening camera projects that to about 65 pixels
+at 1280×720, High, DPR 1. The X position of the left crate should stay fixed.
+The phase, reported XZ, orange capsule in the composited PNG and its signed
+steps must agree. The displayed position is independent of the pose hash,
+which includes the tick.
+
+Inspect `turn-00.png` through `turn-18.png` and `turn.frames` for the
+diagonal run. W+D for 12 ticks moves +0.481 m on X and −0.481 m on Z.
+The test projects the capsule midpoint at each depth and checks both
+screen axes: up and right, then down and left immediately on switching to
+A+S for ticks 13–15. Only the heading eases. A synthetic window `blur`
+with both keys still held must stop motion for ticks 16–17. A fresh W+D
+press must move the capsule again at 18. This exercises the browser
+handler without switching OS windows.
+
+`tools/verify --fast games/starter/rules/play_tests.blood` also drives
+the capsule into the south wall. Check normal motion stops at Z 4.12 m
+while sideways motion continues and heading takes the short way across
+zero. This uses scene transforms, independently of the browser captures.
+
+In the live loop, compare `live-start.png`, `live-release.png`
+and `live-stop.png` with the observed displacement. The key-up listener
+records the walker immediately and holds the next animation callback for
+the release screenshot. The last live render must already show the correct
+position. After resuming, the walker and capsule must stay put while the
+game advances at least four more ticks. Each browser wait has a 30 s limit.
+
+On Chromium 161 with SwiftShader the capsule occupied 3,160–3,254 pixels
+and moved 5–6 pixels per step on the straight run. The diagonal run moved
+from (640, 478) to (684, 442) at tick 12 and back to (673, 451) at 15.
+Each moving step differed from projection by less than 1.2 pixels per axis
+(2 allowed). Review the crops again if the palette, silhouette or camera changes.
+The live input check establishes response, not a device frame-rate target.
+
+To exercise the check, in a disposable checkout subtract 0.17 m from the
+hero node's X **after** copying the walker position on ticks 6–8. Rebuild the
+offline file. Expect `screen position at 6` while `game.at` and the last
+image remain correct. Covering the corridor with an opaque DOM panel on
+tick 7 must fail visibility even with correct WebGL pixels. Dropping D key-up
+must fail at 13. Restore and rebuild. The built-in control substitutes the
+body measurements from step 3 at step 6. It tests the grader alone.
+
+For a disposable control in a copy of `starter.html`, change the `__B3D.advance`
+wrapper to pass `false` for draw when the pre-step tick is 12 and
+`__B3D.tell().game.at[2] < 2.5`. The turn must fail at 13 even though
+the walker reverses and the next draw catches up. Separately remove the
+window `blur` listener in a fresh copy. Expect `walker at 16`.

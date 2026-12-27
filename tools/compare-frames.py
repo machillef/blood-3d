@@ -36,6 +36,8 @@ def main():
                     "quality", "colorBuffer", "dpr", "viewport", "width", "height", "sceneSizes", "hud"):
             if key not in ref or key not in test or ref[key] != test[key]:
                 args.error(f"--matched needs matching {key}")
+        if ref.get("omit") != test.get("omit"):
+            args.error("--matched needs matching omit settings")
         if test["quality"] == "auto":
             args.error("--matched needs a fixed quality preset")
     w, h = test["viewport"]
@@ -59,6 +61,13 @@ def main():
             args.error(f"frame {i} has a different pose hash")
         if not opt.art and a.get("sprite_hash") != b.get("sprite_hash"):
             args.error(f"frame {i} has a different sprite hash")
+        if opt.matched and opt.view == "absent":
+            # @tracked can resolve to different nodes at each sample.
+            if any("subjects" not in f.get("coverage", {}) for f in (a, b)):
+                args.error(f"--matched needs actor coverage at frame {i}")
+            left, right = ({row["node"] for row in f["coverage"]["subjects"]} for f in (a, b))
+            if left != right:
+                args.error(f"--matched needs matching omitted actors at frame {i}")
         if "camera" in a and "camera" in b:
             if a["camera"] != b["camera"]:
                 args.error(f"frame {i} has a different camera")

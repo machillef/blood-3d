@@ -39,3 +39,76 @@ test "actor evidence follows identities over pooled meshes, cuts and declared ho
     assert whole(at(result,"weakestEdge"),"tick",0) == 3
     assert [word(f,"code") for f in items(at(result,"findings"))] == ["weak_edge","fx_change","max_step","max_turn","max_scale_step","rig_hold"]
 }
+
+priv fn actor_stage(nodes: str) -> Stage fails { Fault } {
+    let scene = scene_of(nodes)?
+    let set = Session.new()
+    let .Some(model) = build_shape(scene.nodes[0].shape) else { fail bad("missing actor shape") }
+    set.lib.models.push(model)
+    let cast = Cast { models: Vec.filled(scene.nodes.len(),Option<u64>.None), troubles: [] }
+    cast.models[0] = .Some(0)
+    Stage { scene, set, cast }
+}
+
+// Round-trip the actual inspection row with a one-pixel mask for the first node.
+priv fn inspect_actor(mut r: ActorReview, s: Stage, held: bool) fails { Fault } {
+    let posed = pose(s.scene,s.set.lib,s.cast)
+    let row = s.coverage(posed,0,1,1,[1],[1],[0,0,1,1],nothing(),1,1)
+    let data = obj().put("width",count(1)).put("height",count(1)).put("subjects",list([row])).done()
+    let frame = obj().put("coverage",data).put("tick",count(s.scene.tick)).done()
+    let mask = image.Image { w: 1, h: 1, pixels: [0x9e,0x37,0x79,255] }
+    review_actors(mut r,js(frame.encode()),"lit.png",mask,mask,.None,.None,false,held)?
+}
+
+test "actor turns follow a spin through wrap and hold after a full turn" {
+    let s = actor_stage(r#"{"id":"wheel","shape":{"kind":"box"},"motion":[{"kind":"spin","amount":120,"phase":179}]}"#)?
+    let r = actor_rules(js(r#"{"max_turn":1}"#))?
+    for tick in [0u64,1,181,182] {
+        s.scene.tick = tick
+        inspect_actor(mut r,s,tick >= 181)?
+    }
+    assert [word(f,"code") for f in r.findings] == ["max_turn","hold"]
+    assert [whole(f,"tick",0) for f in r.findings] == [1u64,182]
+    for f in r.findings { assert ((at(f,"observed").as_f64() ?? 0.0)-2.0).abs() < 0.0001 }
+}
+
+test "sway composes in the node's axes before parent rotation and scale" {
+    let s = actor_stage(r#"{"id":"arm","shape":{"kind":"box"},"parent":"base","rotation":[0,0,90],
+        "motion":[{"kind":"sway","axis":[1,0,0],"amount":30,"period":2}]},
+        {"id":"base","rotation":[0,45,0],"scale":[2,1,3]}"#)?
+    let r = actor_rules(js(r#"{"max_turn":0.9}"#))?
+    inspect_actor(mut r,s,false)?
+    s.scene.tick = 30
+    inspect_actor(mut r,s,false)?
+    assert r.last[0].rotation.distance(math.Vec3.new(0.0,30.0,90.0)) < 0.0001
+    assert [word(f,"code") for f in r.findings] == ["max_turn"]
+}
+
+test "combined spin and sway retain yaw at both vertical pitches" {
+    let s = actor_stage(r#"{"id":"head","shape":{"kind":"box"},"motion":[{"kind":"spin","amount":60},
+        {"kind":"sway","axis":[1,0,0],"amount":90,"period":2}]}"#)?
+    let r = actor_rules(obj().done())?
+    for tick in [30u64,90] {
+        s.scene.tick = tick
+        inspect_actor(mut r,s,false)?
+        let pitch = if tick == 30 { 90.0f32 } else { -90.0 }
+        assert r.last[0].rotation.distance(math.Vec3.new(pitch,tick.to_f32(),0.0)) < 0.0001
+    }
+}
+
+test "actor holds and limits retain sub-thousandth steps on both sides of a rounding boundary" {
+    let s = actor_stage(r#"{"id":"block","shape":{"kind":"box"}}"#)?
+    let r = actor_rules(js(r#"{"max_step":0.0003,"max_turn":0.0003,"max_scale_step":0.0003}"#))?
+    let offsets = [0.0f32,0.0004,0.0006,0.001,0.001]
+    for tick in 0u64..5 {
+        s.scene.tick = tick
+        s.scene.nodes[0].position.x = offsets[tick]
+        s.scene.nodes[0].rotation.y = offsets[tick]
+        if tick == 4 { s.scene.nodes[0].rotation.x = 360.0 }
+        s.scene.nodes[0].scale.z = 1.0 + offsets[tick]
+        inspect_actor(mut r,s,tick == 1 || tick == 4)?
+    }
+    assert [word(f,"code") for f in r.findings] == ["hold","hold","hold","max_step","max_turn","max_scale_step"]
+    assert [whole(f,"tick",0) for f in r.findings] == [1u64,1,1,3,3,3]
+    for f in r.findings { assert ((at(f,"observed").as_f64() ?? 0.0)-0.0004).abs() < 0.000001 }
+}

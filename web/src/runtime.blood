@@ -224,8 +224,13 @@ priv fn draw_stage(mut progs: Progs, mut s: b3d.Stage, w: u32, h: u32, pace: b3d
     }
     let posed = b3d.pose_frame(s.scene, s.set.lib, s.cast, false)
     let shot = b3d.Shot { w, h, passes: 1, camera: s.scene.camera, quick: true, marks: s.marks }
-    let packed = provide { WebGlUpload } { try b3d.pack_live(s.scene, s.set.lib, posed, mut s.set.sent, shot) }
-    if packed is .Ok(p) { render_packed(mut progs, p, mut s, posed, pace) }
+    // Report failure without unwinding a trial past its node restoration.
+    let packed = try {
+        provide { WebGlUpload } { b3d.pack_live(s.scene, s.set.lib, posed, mut s.set.sent, shot)? }
+    } catch {
+        b3d.Fault { says, .. } => { Gl.patch_error(says); return }
+    }
+    render_packed(mut progs, packed, mut s, posed, pace)
 }
 
 priv fn App.draw_now<G: b3d.Game>(mut a: App<G>) needs { Gl } {
@@ -303,6 +308,9 @@ priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
         bar_data.push(r); bar_data.push(g); bar_data.push(bl)
         bar_data.push(if b.lost > 0.0 { (b.pct + b.lost).max(0.0).min(1.0) } else { 0.0 })
         bar_data.push(if b.marked { 1.0 } else { 0.0 })
+        // A u32 identifier may not fit exactly in a single f32.
+        bar_data.push((b.track & 65535).to_f32()); bar_data.push((b.track >> 16).to_f32())
+        bar_data.push(b.span); bar_data.push(b.lift(a.stages[0].scene.camera,aspect,uv))
     }
     Page.set_bars(bar_data, bars.len().to_i32())
 

@@ -567,14 +567,23 @@ const calls = {
     while (barEls.length < count) {
       const el = document.createElement("div");
       el.className = "wbar";
-      el.innerHTML = "<i></i>";
+      el.innerHTML = "<i></i><b></b>";
       wrap.appendChild(el);
       barEls.push(el);
     }
     for (let i = 0; i < barEls.length; i++) {
       const el = barEls[i];
-      if (i >= count) { el.style.display = "none"; continue; }
-      const o = i * 8;
+      if (i >= count) {
+        el.style.display = "none";
+        delete el.dataset.track;
+        continue;
+      }
+      const o = i * 12;
+      const track = arr[o+8] + 65536*arr[o+9];
+      if (track) el.dataset.track = track;
+      else delete el.dataset.track;
+      el.style.setProperty("--bar-span", arr[o+10]);
+      el.style.setProperty("--bar-lift", `${arr[o+11]*100}vh`);
       el.style.setProperty("--previous", arr[o+6]);
       el.classList.toggle("marked", arr[o+7] !== 0);
       el.style.display = "block";
@@ -862,6 +871,7 @@ async function boot() {
       try {
         wasm.b3d_web_advance(handle, 0, true);
         if (patchError) throw new RangeError(patchError);
+        if (gl.isContextLost()) throw new Error("Lost WebGL context during render trial");
       } finally { lightingPatch = null; }
     } : undefined,
     advance: (ticks, draw = true) => wasm.b3d_web_advance(handle, ticks, !!draw),

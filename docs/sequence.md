@@ -125,9 +125,14 @@ and effects can remain. Fully occluded actors have no samples for these
 colour checks; set `min_visible` if you require coverage.
 `actors.findings` keeps the first
 32 violations; the top-level `errors` counts all violations. Motion follows
-nonzero `track`, falling back to node ID. On holds, comparable transforms
-and rig digests must stay still. Poses cannot show which part of a foot
-was planted or whether the intended material was used.
+nonzero `track`, falling back to node ID. `world` is the posed origin,
+including parents and bob. `rotation` gives local `[x,y,z]` degrees (YXZ
+order), including spin and sway at the scene tick. `scale` is local.
+All three retain the sampled float precision. On holds, comparable
+transforms and rig digests must stay still. A full turn between samples
+can look still. Euler components can jump as pitch crosses ±90°.
+Poses cannot show which part of a foot was planted or whether the
+intended material was used.
 
 For example, during a fixed-camera crossing an actor may pass behind a post
 for two samples. Use `{"max_occlusion":2,"anchor_rect":[0.1,0.2,0.9,0.8]}`
