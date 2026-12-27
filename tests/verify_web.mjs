@@ -188,11 +188,9 @@ try {
     });
 
     console.log(JSON.stringify({ mode, initial, states, dawn, bench, errors }, null, 2));
-    if (errors.length > 0) process.exit(1);
-    if (!dawn.game.won || dawn.game.burning !== 3) {
-      console.error("Expected full dawn win with all 3 lanterns burning");
-      process.exit(1);
-    }
+    assert.deepEqual(errors, []);
+    assert.equal(dawn.game.won, true);
+    assert.equal(dawn.game.burning, 3);
   } else if (mode === "sunstone") {
     const combat25d = await page.evaluate(() => {
       const hold = (keys, ticks) => {
@@ -248,15 +246,11 @@ try {
     });
 
     console.log(JSON.stringify({ mode, initial, combat25d, combat3d, bench, errors }, null, 2));
-    if (errors.length > 0) process.exit(1);
-    if (!initial.game.iso || combat3d.game.iso) {
-      console.error("Expected 2.5D ortho initially and 3D perspective after C toggle");
-      process.exit(1);
-    }
-    if (combat25d.game.turrets < 2 || combat3d.game.kills < 1) {
-      console.error("Expected built turrets and defeated enemies");
-      process.exit(1);
-    }
+    assert.deepEqual(errors, []);
+    assert.equal(initial.game.iso, true);
+    assert.equal(combat3d.game.iso, false);
+    assert.ok(combat25d.game.turrets >= 2);
+    assert.ok(combat3d.game.kills >= 1);
   } else if (mode === "tempest") {
     const step = async (ticks, shot) => {
       const state = await page.evaluate((n) => {
