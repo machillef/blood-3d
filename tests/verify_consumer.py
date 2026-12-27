@@ -1,0 +1,114 @@
+"""Build the current Git commit as a dependency, outside the engine tree.
+
+Add --browser for the WebGL2 and storage fixture. Use a system temp directory
+outside the engine. The engine scripts themselves never edit the source checkout.
+"""
+import argparse
+import base64
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import zlib
+
+import test_program as program
+from test_program import ROOT, board, png
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("--browser", action="store_true")
+args = parser.parse_args()
+if not __debug__:
+    raise RuntimeError("Run this check with Python assertions enabled")
+os.environ.pop("B3D_DIR_ONLY", None)
+os.environ.pop("B3D_TARGET", None)
+os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
+
+with tempfile.TemporaryDirectory() as folder:
+    project = Path(folder) / "New game"
+    subprocess.run([ROOT / "tools/new-game.sh", "--external", project, "probe", "Probe"], check=True)
+    os.chdir(project)
+
+    def run(*cmd):
+        subprocess.run(cmd, check=True)
+
+    head = subprocess.check_output(["git", "-C", ROOT, "rev-parse", "HEAD"])
+    assert subprocess.check_output(["git", "-C", "engine", "rev-parse", "HEAD"]) == head
+    assert subprocess.check_output(["git", "ls-files", "-s", "engine"]).startswith(b"160000 " + head.strip())
+    lock = Path("package.lock").read_bytes()
+    run("./build.sh", "restore")
+    run("./build.sh", "check")
+    run("./build.sh", "test")
+    run("./build.sh", "cli")
+    program.PROGRAM = "build/blood-3d"
+    scene = "game/scene.json"
+    before = Path(scene).read_bytes()
+    valid, duplicate = program.mcp([("validate", {"scene": scene}), ("add", {"scene": scene, "id": "hero"})])
+    checked = program.cli("validate", scene)
+    assert checked["errors"] == checked["warnings"] == 0, checked
+    assert checked == json.loads(valid["content"][0]["text"])
+    error = program.cli("add", scene, "--id", "hero", ok=False)
+    assert error["error"]["code"] == "id_taken" and duplicate["isError"]
+    assert error == json.loads(duplicate["content"][0]["text"]) and Path(scene).read_bytes() == before
+    # Round-trip a procedural GLB through the public tools and both packages.
+    program.cli("open", "build/marker.json", "--new")
+    program.cli("add", "build/marker.json", "--id", "marker", "--shape",
+                '{"kind":"cylinder","radius":0.24,"height":1.4}', "--material", '{"color":"#278eaf"}')
+    program.cli("export", "build/marker.json", "--out", "game/marker.glb")
+    assert program.cli("audit", "game/marker.glb")["pass"]
+    added = program.cli("add", scene, "--id", "beacon", "--position", "[-6,0,0]",
+                        "--shape", '{"kind":"model","file":"marker.glb"}')
+    assert added["errors"] == added["warnings"] == 0, added
+    run("./build.sh")
+    keys = "60 a, 125 w, 125 d, 125 s"
+    won = json.loads(subprocess.check_output(["build/probe", "--keys", keys]))
+    assert won["tick"] == 435 and won["game"]["phase"] == "won" and won["game"]["gems"] == 4, won
+    run("./build.sh", "web")
+    html = Path("dist/probe.html").read_text()
+    bundle = json.loads(html.split('id="b3d-bundle">', 1)[1].split("</script>", 1)[0])
+    for name, payload in {"game.wasm": bundle["wasm"], **bundle["files"]}.items():
+        decoded = base64.b64decode(payload, validate=True)
+        data = zlib.decompress(decoded) if bundle["deflate"] else decoded
+        assert data == (Path("dist/probe") / name).read_bytes(), name
+    wasm = Path("build/probe.wasm").read_bytes()
+    assert wasm.startswith(b"\0asm") and Path("dist/probe/game.wasm").read_bytes() == wasm
+    assert set(bundle["files"]) == {"scene.json", "art/marker.glb"}
+    assert Path("game/marker.glb").read_bytes() == Path("dist/probe/art/marker.glb").read_bytes()
+    assert Path("package.lock").read_bytes() == lock
+    run("git", "-C", "engine", "diff", "--exit-code", "HEAD")
+    if args.browser:
+        run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
+            "--keys", keys, "--native", "build/probe", "--at", "0,60,185,310,435")
+        report = json.loads(Path("build/run/report.json").read_text())
+        assert report["cameraMatch"] and report["nativeMatch"] and report["frames"][-1]["game"] == won["game"]
+        # A state-only replay over an old directory must not endorse stale pictures.
+        shutil.copytree("build/run", "build/before")
+        compare = [sys.executable, "engine/tools/compare-frames.py", "build/before", "build/run", "--limit", "0"]
+        run(*compare)
+        run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
+            "--keys", keys, "--states", "--at", "0,60,185,310,435")
+        failed = subprocess.run(compare, capture_output=True, text=True)
+        assert failed.returncode and "was not captured in this run" in failed.stderr, failed
+        # Only consumer files change. Keep the ordinary hosts and the engine pin.
+        shutil.copy(ROOT / "tests/probe.blood", "game/rules/play.blood")
+        ink = png(8, 8, lambda x, y: (36, 16, 8) if (x+y) % 2 else (175, 39, 9))
+        board("game/ink.glb", [ink], pbrMetallicRoughness={"baseColorTexture": {"index": 0}})
+        scene = dict(blood3d=1, name="Probe", camera=dict(eye=[0, 8, 9], target=[0, 0, 0], fov=42, aperture=.2),
+                     sun=dict(size=3, intensity=4), floor=dict(show=True, height=-.5),
+                     environment=dict(probe=1, haze=.018, clouds=.7, contact=1, bloom=1, look="filmic"),
+                     lights=[dict(id="lamp", position=[0, 1.6, 0], intensity=25, range=6, color="#ff9528")],
+                     nodes=[
+                         dict(id="deck", shape=dict(kind="plane", size=[12, 8]), material=dict(color="#a39d84"),
+                              reflection_box=dict(center=[0, 2, 0], size=[16, 6, 12])),
+                         dict(id="block", position=[-2, .75, 0], shape=dict(kind="box", size=[1, 1.5, 1])),
+                         dict(id="sphere", position=[-3, .4, -1], shape=dict(kind="sphere", radius=.4),
+                              material=dict(color="#246672", silhouette="#ffee77")),
+                         dict(id="pool", position=[4.5, .02, 0], shape=dict(kind="plane", size=[3, 6]),
+                              material=dict(color="#14495b", roughness=.18, mirror_y=0, water=dict(filter="#398eaf"))),
+                         dict(id="card", hidden=True, shape=dict(kind="model", file="ink.glb")),
+                     ])
+        Path("game/scene.json").write_text(json.dumps(scene))
+        run("./build.sh", "web")
+        run("node", ROOT / "tests/verify_web.mjs", "dist/probe.html", "build/host", "probe")

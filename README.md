@@ -4,16 +4,25 @@ A 3D scene runtime and renderer for agents, written in [Blood](https://github.co
 
 > Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
 
-![Sun Court during the eighth wave of Arcane Courtyard, drawn in WebGL2](docs/renders/web-arcane.png)
+## Start a game in its own repository
 
-[Arcane Courtyard](#arcane-courtyard) is the browser showcase. Build an offline copy with Blood 0.0.24 and the WebAssembly linker on your path.
+With Git, Blood 0.0.24, clang and the WebAssembly linker on Linux, run
+these commands from a checkout of the engine. Pick an empty destination.
 
 ```sh
-tools/build.sh check
-tools/build-web.sh arcane_web games/arcane/scene.json arcane "Arcane Courtyard"
+tools/new-game.sh --external ../moonrunner moonrunner "Moon Runner"
+cd ../moonrunner
+./build.sh test
+./build.sh web
 ```
 
-Open `dist/arcane.html` directly in a desktop WebGL2 browser. [Lighting and rendering](docs/rendering.md) covers the presets, material examples, diagnostic views and timing tools.
+Open `dist/moonrunner.html` in a desktop WebGL2 browser. Use WASD to
+collect the gems and R to restart. Edit `game/rules/play.blood` and
+`game/scene.json` to make it yours. [Build, inspect and update a game](docs/games.md)
+covers the pinned engine, native Vulkan, assets and replay. See also
+[lighting and rendering](docs/rendering.md) and [verification](docs/verification.md).
+
+## Scenes
 
 ![The little observatory](docs/renders/observatory.png)
 
@@ -40,7 +49,7 @@ python3 tools/bench.py  # the measurements below
 ```
 
 - The first build downloads a pinned [wgpu-native](https://github.com/gfx-rs/wgpu-native) release and checks its SHA-256. It also fetches Blood's own packages.
-- GitHub runs `tools/build.sh check` and `tools/build.sh test` on every pull request. The tests that draw need a card, so run those yourself.
+- [CI and local checks](docs/verification.md) include an external game build, the rule tests and a native replay. Run the Vulkan and browser checks locally.
 - `BLOOD_ENV=file` names a shell file that puts Blood and its C compiler in the environment. `BLOOD_MEMORY` changes the 6 GB cap on the compiler.
 - `BLENDER=path` lets the tests find a Blender that is not on `PATH`. Tests that need Blender, Xvfb or a card say so when they skip.
 - `B3D_SOFTWARE=1` draws with the software Vulkan driver, if one is installed.
@@ -107,7 +116,7 @@ blood-3d edit observatory.json --changes @scene.changes.json
 
 ![The Lamplighter](docs/renders/lamplighter.png)
 
-**Start your own game** with one command. It copies [`games/starter`](games/starter), a small game that already runs: collect four gems before the hunter gets you, with keys, walls, sound, effects, a menu and a test.
+For a standalone project, [start here](#start-a-game-in-its-own-repository). To add an example **inside this workspace**, the command below copies [`games/starter`](games/starter), a small game that already runs: collect four gems before the hunter gets you, with keys, walls, sound, effects, a menu and a test.
 
 ```bash
 tools/new-game.sh moonrunner "Moon Runner"
@@ -140,7 +149,7 @@ build/lamplighter --keys "40 w, 1 e, 60" --out end.png # the same game from a sc
 # Build & pack any b3d.Game to pure-Blood WebAssembly (directory + single offline HTML):
 tools/build-web.sh lamplighter_web games/lamplighter/scene.json lamplighter "The Lamplighter"
 tools/build-web.sh sunstone_web games/sunstone/scene.json sunstone "Sunstone Citadel"
-tools/build-web.sh arcane_web games/arcane/scene.json arcane "Arcane Courtyard"
+tools/build-web.sh starter_web games/starter/scene.json starter "Starter"
 tools/build-web.sh tempest_web games/tempest/scene.json tempest "Tempest Ridge"
 # Open the single HTML file in dist/ directly in a WebGL2 browser.
 ```
@@ -152,33 +161,12 @@ Run the default build again before sharing or verifying the offline file.
 
 [`games/sunstone`](games/sunstone) (**Sunstone Citadel**) is a 2.5D/3D pure-Blood action-tactics courtyard defense game (press `C` to toggle live between 2.5D Isometric Orthographic and 3D Perspective Orbit, `WASD` to move, Click/`Space` for Solar Bolts, `Q` for Solar Nova, `Shift` to Dash, `1`/`2`/`3` to build Arcane/Ember/Frost turrets, `U` to upgrade, `N` for next wave). Both `games/lamplighter` and `games/sunstone` run from the exact same Blood rules on native Vulkan, headless scripted tests, and browser WebGL2 (`0.03–0.27 ms/tick` in Chromium Wasm).
 
-### Arcane Courtyard
-
-Hold the crystal for ten waves in each of three courts. Sun Court teaches the four towers, Tidewatch bends back on itself around the lighthouse and Cinder Gate splits the march across two roads. Each has its own boss. Veteran starts with twelve lives and tougher enemies.
-
-- Click a sun mark to build. Use Frost to slow packs, Storm against fliers and Pyro for groups on the ground. Click an enemy to focus fire. A second press of `Q` calls a meteor onto the marked foe or the leader.
-- Click the wave counter to scout. Start the next wave early for bonus gold. Choose a blessing after each pair of waves before the last.
-- Select a tower to change target priority or choose its final upgrade. A rank III tower can spend 90 gold for an eight-second Surge once per wave. Press `P` for the full controls.
-- Winning unlocks the next court. Earn stars for holding the crystal, killing the boss and finishing at full health. Retry a lost wave from its build window. The browser keeps a local checkpoint and separate records for each difficulty when storage is available. Keep the HTML at the same location in the same browser profile.
-
-[Replay the campaign](games/arcane/verification.md) on native and WebAssembly, inspect the [rules](games/arcane/rules/) or [rebuild the original art](games/arcane/art/README.md).
-
-```sh
-build/arcane --scene games/arcane/scene.json --keys "$(cat games/arcane/campaign.keys)" --at 23792,48148,72504
-# With Node, Playwright and Chromium installed
-node tests/verify_web.mjs dist/arcane.html build/web-verify arcane
-node tools/web-frame.mjs dist/arcane.html build/combat --quality high --native build/arcane \
-  --size 1280x720 --script games/arcane/campaign.keys --at 390,442,16174,21698
-```
-
-The meteor and wave eight images on this page use ticks 442 and 16174 of this run. Use `--save FILE` and `--load FILE` to carry a checkpoint between scripted runs. Browser scripts use a dedicated test slot and start from an empty journal by default.
-
 ### Browser game tools
 
-- **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. Assign `HudStat.key` to make a counter clickable. Arcane opens a report from the wave counter and lists portraits, health and advice with `Hud.guide` rows (`HudLine`). Their pictures come from `icons.png` beside the scene, a row of squares picked by number (Arcane Courtyard makes its own in [`icons.svg`](games/arcane/art/icons.svg)), and a button's note shows on hover or keyboard focus. An optional `hud.css` beside the scene styles both packages. Use `Hud.menu_style` to give a menu a CSS class, `Hud.menu_caption` and `HudStat.caption` for short labels, and `Input.hover_key` for previews. The native window does not show the HUD yet.
-- **[`Stage.fx`](docs/rendering.md#effects-in-webgl)** draws browser particles, shields, fire and shock waves. For example, `s.fx.blast(at, 0xff7a20, 2.0)` throws hot fragments, sparks and smoke. They have their own random stream and stay out of the pose hash.
+Use `--save FILE` and `--load FILE` to carry a checkpoint between scripted runs. Browser scripts use a dedicated test slot and start from an empty journal by default.
 
-![A meteor strikes in Arcane Courtyard](docs/renders/web-effects.png)
+- **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. Assign `HudStat.key` to make a counter clickable. List illustrated hints with `Hud.guide` rows (`HudLine`). Their pictures come from `icons.png` beside the scene, a row of squares picked by number, and a button's note shows on hover or keyboard focus. An optional `hud.css` beside the scene styles both packages. Use `Hud.menu_style` to give a menu a CSS class, `Hud.menu_caption` and `HudStat.caption` for short labels, and `Input.hover_key` for previews. The native window does not show the HUD yet.
+- **[`Stage.fx`](docs/rendering.md#effects-in-webgl)** draws browser particles, shields, fire and shock waves. For example, `s.fx.blast(at, 0xff7a20, 2.0)` throws hot fragments, sparks and smoke. They have their own random stream and stay out of the pose hash.
 
 - **`Stage.sound`** plays a sound by name, and `Stage.music` selects a piece. Use [blood-audio](https://github.com/machillef/blood-audio) `export` to write `sounds` beside the scene. WAV is the default; `--codec opus` reduces download size for browsers with Ogg Opus decoding. Both pack modes use the manifest. The browser respects `bus`, `cooldown` (ms, 40 if absent), `polyphony`, `priority` and `duck` (music attenuation in dB). Up to 32 effects play concurrently. After unlocking audio, `__B3D.volume("music", 0.5)` adjusts a bus from 0 to 1; custom effect buses feed `sfx`. `Stage.tone` and `Stage.noise` need no files.
 - **`Stage.spawn`** puts one more of a node in the scene while the game runs.
@@ -210,7 +198,7 @@ Use the [sample scene changes](docs/SKILL.md#scenery-and-motion) with `edit` on 
 | Task | Scene and runtime |
 | --- | --- |
 | Draw lightning | A seeded `bolt` spans one metre along local +Z, with up to eight forks in one mesh. Place it at the source, rotate by `aim_z(delta, roll)` in degrees and scale Z by the distance. For a moving projectile, `s.fx.streak(previous, current, color, size)` fills the gap between ticks. |
-| Build a course | Use `tree`, `rock`, `terrain` and `road` shapes. `terrain_height` takes normalized coordinates. `noise2(seed, x, z)` returns smooth values from −1 to 1. `Route.through(points, steps)` samples a centripetal Catmull–Rom curve. Use one step per span for a polyline. `s.route(id)` takes a world-space snapshot of a road, even a hidden one. `route.sample(metres)` returns position and heading. Arcane Courtyard uses the same road points for the flagstones and enemy movement. |
+| Build a course | Use `tree`, `rock`, `terrain` and `road` shapes. `terrain_height` takes normalized coordinates. `noise2(seed, x, z)` returns smooth values from −1 to 1. `Route.through(points, steps)` samples a centripetal Catmull–Rom curve. Use one step per span for a polyline. `s.route(id)` takes a world-space snapshot of a road, even a hidden one. `route.sample(metres)` returns position and heading. Use the same road points for the visible course and a moving vehicle. |
 | Direct a shot | A camera `intro` flies from a starting view through optional eye positions to the saved camera. `CameraPath.sample(tick)` seeks directly. `scene.skip_intro()` cuts to the destination without advancing physics. Apply `camera.shaken(seed, age, duration, metres)` to a fresh view each tick. `Camera.transition` and `Air.transition` share `Ease.sample` curves. |
 | Navigate and reach | Omit the ground when building walls. `WalkMap.new(walls, walker)` expands obstacle bounds by the walker's radius on one level. `hit(a, b)` returns the first node and distance, and `hit(a, a)` tests occupancy. `path(a, b)` uses A* over visible corners on small maps. When a walker touches a rock, `exit(at)` finds a clear starting point. Filter `corners` to a convex play area and follow the route with `Walker.walk`. `two_link(pivot, goal, pole, upper, lower)` returns the joint and closest reachable tip. |
 | Animate a storm | `water` and `rain` use the existing skinning path. `Waves.level(x, z, tick)` follows the rendered triangles in local space. A box with `fracture` or a call to `s.shatter(node, seed, speed)` releases its wall when it breaks. Rebuild the walk map then. Eight visual fragments tumble above local Y=0 and disappear after 90 ticks. |
@@ -286,7 +274,7 @@ At 64 passes, reflections take 0.8 s of the observatory (30% on top) and 0.3 s o
 | `app/` | Package `b3d_app`: `main`, the window loops, and the C that talks to wgpu-native and X11. |
 | `web/` | Package `b3d_web`: pure-Blood WebGL2 PBR/shadow/bloom renderer & browser game runtime (`wasm32-unknown-unknown`), plus the thin `web/host/` bridge (zero Three.js). |
 | `pack/` | Package `b3d_pack`: pure-Blood web bundler outputting `dist/<name>/` and a single offline `dist/<name>.html`. |
-| `games/` | Playable examples (`lamplighter`, `sunstone`, `arcane` and `tempest`) and the `starter` template. Rules stay C-free so native, headless tests and browser Wasm share one Blood core. |
+| `games/` | Playable examples (`lamplighter`, `sunstone` and `tempest`) and the `starter` template. Rules stay C-free so native, headless tests and browser Wasm share one Blood core. |
 | `tests/`, `tools/`, `examples/` | Outside tests, build and measuring scripts, the showcase. `tools/cc` makes the program look for wgpu-native beside itself. |
 
 All models, textures and pictures here are original. MIT license.

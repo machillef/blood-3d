@@ -3,6 +3,7 @@
     python3 tools/compare-frames.py build/reference build/candidate --view lit
 """
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -16,11 +17,17 @@ def main():
     args.add_argument("candidate", type=Path)
     args.add_argument("--view", default="lit")
     args.add_argument("--art", action="store_true", help="allow a change of pose hash, e.g. replacing models")
+    args.add_argument("--allow-legacy", action="store_true", help="accept old reports without PNG digests")
     args.add_argument("--limit", type=float, help="exit with failure above this peak channel error (0 to 255)")
     opt = args.parse_args()
     if not opt.view.isalpha() or opt.limit is not None and not 0 <= opt.limit <= 255:
         args.error("expected a view name and an optional limit between 0 and 255")
     ref, test = [json.loads((p / "report.json").read_text()) for p in (opt.reference, opt.candidate)]
+    if ref.get("incomplete") or test.get("incomplete"):
+        args.error("incomplete capture, run web-frame again")
+    checked = all("imageSha256" in report for report in (ref, test))
+    if not checked and not opt.allow_legacy:
+        args.error("missing PNG digests, recapture or pass --allow-legacy for old reports")
     w, h = test["viewport"]
     scale = ref["viewport"][0] // w
     if scale < 1 or ref["viewport"] != [w * scale, h * scale]:
@@ -46,6 +53,15 @@ def main():
         else:
             has_camera = False
         frame = f"{opt.view}-{i:04}.png"
+        for folder, report in ((opt.reference, ref), (opt.candidate, test)):
+            if "imageSha256" not in report:
+                continue
+            digest = report["imageSha256"].get(frame)
+            if not digest:
+                args.error(f"{folder}/{frame} was not captured in this run")
+            path = folder / frame
+            if not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+                args.error(f"{path} is missing or changed since capture")
         with Image.open(opt.reference / frame) as original, Image.open(opt.candidate / frame) as current:
             if original.size != (w * scale, h * scale) or current.size != (w, h):
                 args.error(f"{frame} size disagrees with its report")
@@ -61,7 +77,7 @@ def main():
             row["motionRms"] = float(np.sqrt(np.mean((delta - previous)**2)))
         rows.append(row)
         previous = delta
-    print(json.dumps(dict(scale=scale, cameraChecked=has_camera, frames=rows), indent=2))
+    print(json.dumps(dict(scale=scale, cameraChecked=has_camera, imagesChecked=checked, frames=rows), indent=2))
     if opt.limit is not None and any(frame["peak"] > opt.limit for frame in rows):
         raise SystemExit(1)
 

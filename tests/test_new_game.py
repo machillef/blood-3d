@@ -32,8 +32,27 @@ class NewGame(unittest.TestCase):
         self.assertFalse(any("starter" in t.replace(title, "").lower() for t in texts))
         self.assertEqual(json.loads((game / "scene.json").read_text())["name"], title)
         self.assertIn('"games/moonrunner", "games/moonrunner/rules", "games/moonrunner/web"', (self.copy / "workspace.blood").read_text())
-        self.assertIn(" moonrunner:moonrunner;", (self.copy / "tools" / "build.sh").read_text())
+        self.assertEqual((self.copy / "tools/build.sh").read_bytes(), (ROOT / "tools/build.sh").read_bytes())
         self.assertEqual(self.make("moonrunner", "Again").returncode, 1)
+
+    def test_external_refuses_engine_and_nonempty_projects(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        target = Path(folder.name)
+        (target / "notes").write_text("keep")
+        for path in (self.copy / "inside", target):
+            result = self.make("--external", path, "skier", "Skier")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("empty directory outside", result.stderr)
+            self.assertFalse((path / "engine").exists())
+        self.assertEqual((target / "notes").read_text(), "keep")
+        subprocess.run(["git", "init", "-q", target], check=True)
+        subprocess.run(["git", "-C", target, "add", "notes"], check=True)
+        (target / "notes").unlink()
+        result = self.make("--external", target, "skier", "Skier")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("empty index", result.stderr)
+        self.assertFalse((target / "engine").exists())
 
     def test_refuses_and_changes_nothing(self):
         before = (self.copy / "workspace.blood").read_text()

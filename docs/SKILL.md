@@ -12,6 +12,10 @@ A scene is one JSON file. Editing commands read it, apply their change and write
 
 Call `guide` once before your first scene. It has the units, the axes and an example.
 
+For an interactive game, [create an external project](games.md).
+Run `./build.sh cli` in the game, then use `build/blood-3d` on
+`game/scene.json`. Rebuild the offline page after edits.
+
 ## Workflow
 
 1. **Look first.** `inspect` a GLB before you place it: size, triangles, skins, pivot offset, clips and `not_drawn`. Run `audit` (`--preset general|unreal|web`) to catch rig, pivot, scale, texture or budget issues early. `inspect` an existing scene before you change it. For a new one, `open` with `new`.
