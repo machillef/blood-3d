@@ -12,6 +12,7 @@ if [[ ${1:-} == --game ]]; then
   shift 2
   targets=("$name:$name")
   case ${1:-} in
+    restore) [[ $# == 1 ]] || { echo "restore takes no extra arguments" >&2; exit 1; } ;;
     web) [[ $# == 1 ]] || { echo "web takes no extra arguments" >&2; exit 1; }
          exec "$engine/tools/build-web.sh" --project "${name}_web" game/scene.json "$name" ;;
     test) shift; set -- test game/ "$@" ;;
