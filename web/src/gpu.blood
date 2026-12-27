@@ -610,10 +610,15 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     // sheet enters the frame. Only the sheet needs transmission.
     let coat_level = if fast { quality.to_u64() } else { 3 }
     let coatings = [false; 4]
+    let trans: Vec<u64> = []
     for n in seen {
+        if p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.BLENDED { trans.push(n) }
         if p.parts[n*b3d.PART_WORDS+56] <= 0.0 { continue }
         coatings[if p.parts[n*b3d.PART_WORDS+51] > 0.0 { 3 } else { coat_level }] = true
     }
+    // Glass has its own stable distance sort after the sky. Leave no gaps
+    // in the opaque runs, and replay their actual order for pixel ownership.
+    if trans.len() > 0 { seen = [n for n in seen if p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] != b3d.BLENDED] }
     for k in 0..coatings.len() {
         if !coatings[k] { continue }
         let coated = variant(mut progs.coated,.Coat,k)
@@ -638,12 +643,10 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     let active = solid
     let masked = false
     Gl.blend_func(SRC_ALPHA, ONE_MINUS_SRC_ALPHA)
-    let trans: Vec<u64> = []
     let first: u64 = 0
     while first < seen.len() {
         let n = seen[first]
         let po = n*b3d.PART_WORDS
-        if p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.BLENDED { trans.push(n); first += 1; continue }
         let water = p.draws[n*b3d.DRAW_WORDS+b3d.MIRROR_FLAG] != 0 && plane == .Some(p.parts[po+43])
         // Depth is already final. At exact depth ties a hole in a mask
         // must still reveal its coplanar neighbour. Use binary coverage
@@ -666,6 +669,9 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         if !fast || next != solid { u4("u_thin", p.parts, po+48) }
         let end = first+1
         while end < seen.len() && end-first < INSTANCES && same_surface(p,n,seen[end]) { end += 1 }
+        if end+1 < seen.len() && end-first < INSTANCES && p.parts[po+22] == 0.0 {
+            end = gather(p,mut seen,first,end,w.to_u64(),h.to_u64())
+        }
         draw_part(p, seen[first..end])
         first = end
     }
@@ -1136,6 +1142,36 @@ priv fn same_surface(p: b3d.Packed, n: u64, other: u64) -> bool {
     if p.parts[a+22] < 0.0 || p.parts[b+22] < 0.0 { return false }
     for k in 16..b3d.PART_WORDS { if k != 22 && p.parts[a+k] != p.parts[b+k] { return false } }
     true
+}
+
+/// Let repeated rigid parts pass a few intervening surfaces only if they
+/// cannot share a pixel. Keep all depth ties in their original order.
+priv fn gather(p: b3d.Packed, mut order: [u64], first: u64, start: u64, w: u64, h: u64) -> u64 {
+    let a = order[first]
+    let end = start
+    let crossed = [[0u64; 4]; 8]
+    let tested = 0u64
+    for i in start+1..std.num.min(start+9,order.len()) {
+        let n = order[i]
+        if p.draws[a*b3d.DRAW_WORDS] != p.draws[n*b3d.DRAW_WORDS] || !same_surface(p,a,n) { continue }
+        if p.parts[n*b3d.PART_WORDS+22] != 0.0 { break }
+        while tested < i-end {
+            let prev = order[end+tested]
+            if p.parts[prev*b3d.PART_WORDS+22] != 0.0 { return end }
+            crossed[tested] = b3d.readback_box(p.bounds[prev],p.globals,w,h)
+            tested += 1
+        }
+        let r = b3d.readback_box(p.bounds[n],p.globals,w,h)
+        let overlap = for s in crossed[0..tested] {
+            if r[0] < s[0]+s[2] && s[0] < r[0]+r[2] && r[1] < s[1]+s[3] && s[1] < r[1]+r[3] { break true }
+        } else { false }
+        if overlap { continue }
+        for k in 0..tested { order[i-k] = order[i-k-1] }
+        order[end] = n
+        end += 1
+        if end-first == INSTANCES { break }
+    }
+    end
 }
 
 priv const INSTANCES: u64 = 8
