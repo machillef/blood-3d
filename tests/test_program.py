@@ -1016,6 +1016,8 @@ class Doors(Program):
         self.assertEqual(sequence["properties"]["box"]["type"], "array")
         usage = subprocess.check_output([PROGRAM, "sequence", "--help"], text=True)
         self.assertTrue(usage.startswith("blood-3d sequence REPORT"))
+        for description in (sequence["properties"]["actors"]["description"], usage):
+            self.assertIn("min_target_contribution", description)
         for key in sequence["properties"]:
             self.assertIn(f"\n  {key} ", usage)
         for name, words in (("watch", ["times number", "passes number"]), ("view", ["frames number", "Drag to turn"]), ("pace", ["frames number", "rays flag"])):
