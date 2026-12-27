@@ -48,11 +48,12 @@ if [[ -n $dest ]]; then
   if [[ ! -e $dest/.git ]]; then git init -q -b main "$dest"; fi
   # Seed the submodule from this commit, including in a shallow CI checkout.
   # The game records only its public upstream URL and the Git commit.
-  git clone --quiet --no-local --depth 1 "$PWD" "$dest/engine"
+  git -c advice.detachedHead=false clone --quiet --no-local --depth 1 "$PWD" "$dest/engine"
   cd "$dest"
   git -C engine switch --quiet --detach "$revision"
   git -C engine remote set-url origin "$repo"
-  git -C engine remote set-branches origin '*'
+  # A detached shallow source can yield an origin without any fetch refspec.
+  git -C engine config --replace-all remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
   git submodule add -q "$repo" engine
   git config -f .gitmodules submodule.engine.shallow true
   git add .gitmodules
