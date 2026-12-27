@@ -98,6 +98,9 @@ blood-3d export scene.json --out scene.glb --preset unreal       # full glTF 2.0
 
 `view` and `watch` reload when the scene or one of its GLB files changes. `blood-3d export` writes a scene back out as one glTF 2.0 GLB with `cameras` and `KHR_lights_punctual` (sun, point lamps and spotlights). Pass `--rig` to keep live skeletons, skins, model animation clips, and node `Motion` tracks instead of baking one static pose, or `--preset unreal` / `--preset three` to enable `--rig` and emit a sibling `.manifest.json` (hierarchy, markers, collider AABBs, lights, environment, camera, and clips) for direct UE5 Interchange or Three.js import.
 
+The [asset audit guide](docs/asset-audit.md) explains material reconstruction,
+attachment candidates, playback seams and the limits of an engine handoff.
+
 <details><summary>Animation contact sheet (<code>blood-3d filmstrip games/sunstone/scene.json --frames 8</code>)</summary>
 
 ![Sunstone Citadel filmstrip](docs/renders/sunstone-filmstrip.png)
@@ -201,7 +204,8 @@ Use the [sample scene changes](docs/SKILL.md#scenery-and-motion) with `edit` on 
 | Build a course | Use `tree`, `rock`, `terrain` and `road` shapes. `terrain_height` takes normalized coordinates. `noise2(seed, x, z)` returns smooth values from −1 to 1. `Route.through(points, steps)` samples a centripetal Catmull–Rom curve. Use one step per span for a polyline. `s.route(id)` takes a world-space snapshot of a road, even a hidden one. `route.sample(metres)` returns position and heading. Use the same road points for the visible course and a moving vehicle. |
 | Direct a shot | A camera `intro` flies from a starting view through optional eye positions to the saved camera. `CameraPath.sample(tick)` seeks directly. `scene.skip_intro()` cuts to the destination without advancing physics. Apply `camera.shaken(seed, age, duration, metres)` to a fresh view each tick. `Camera.transition` and `Air.transition` share `Ease.sample` curves. |
 | Navigate and reach | Omit the ground when building walls. `WalkMap.new(walls, walker)` expands obstacle bounds by the walker's radius on one level. `hit(a, b)` returns the first node and distance, and `hit(a, a)` tests occupancy. `path(a, b)` uses A* over visible corners on small maps. When a walker touches a rock, `exit(at)` finds a clear starting point. Filter `corners` to a convex play area and follow the route with `Walker.walk`. `two_link(pivot, goal, pole, upper, lower)` returns the joint and closest reachable tip. |
-| Animate a storm | `water` and `rain` use the existing skinning path. `Waves.level(x, z, tick)` follows the rendered triangles in local space. A box with `fracture` or a call to `s.shatter(node, seed, speed)` releases its wall when it breaks. Rebuild the walk map then. Eight visual fragments tumble above local Y=0 and disappear after 90 ticks. |
+| Animate a storm | `water` and `rain` use the existing skinning path. `Waves.level(x, z, tick)` follows the rendered triangles in local space. |
+| Break a prop | A box or a [crystal](docs/crystal.md) with `fracture` or a call to `s.shatter(node, seed, speed)` releases its wall when it breaks. Rebuild the walk map then. Eight box fragments or five prisms tumble above local Y=0 and disappear after 90 ticks. |
 
 Scene time runs at 60 ticks per second. `render --tick` and `filmstrip` sample the scene without playing the game rules. Use `--keys` for game actions. GLB export captures the current camera, waves, rain and fragments as a snapshot, including with `--rig`.
 
