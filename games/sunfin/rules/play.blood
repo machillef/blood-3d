@@ -1,0 +1,94 @@
+/// Click five sunfins in ten seconds. The first catch starts the clock.
+namespace sunfin_rules
+
+@derive(Copy) pub struct Play {
+    age: u64 = 0, left: u64 = 600, score: u64 = 0
+    caught: [bool; 5] = [false; 5]
+    last: u64 = 0, when: u64 = 0
+}
+
+pub impl b3d.Game for Play {
+    fn start(mut s: b3d.Stage) -> Play fails { b3d.Fault } {
+        s.sprites.clear = .Some(0x0b1530)
+        s.sprites.set_atlas(320,224,atlas())?
+        let g = Play {}
+        g.draw(mut s)
+        g
+    }
+
+    fn tick(mut g: Play, mut s: b3d.Stage, i: b3d.Input) {
+        if i.hit('r') { g = Play {}; g.draw(mut s); return }
+        if g.score == 5 || g.left == 0 { return }
+        // Resolve against the list shown when the pointer went down.
+        let hit = if i.left_hit() { s.sprites.pick(i) } else { 0u32 }
+        if hit != 0 {
+            g.last = hit.to_u64()-1
+            g.when = g.age
+            if hit > 5 {
+                g.left = 0
+                s.tone(1,300.0,65.0,0.4,0.7,0.0)
+            } else {
+                g.caught[g.last] = true
+                g.score += 1
+                s.tone(0,420.0,750.0+g.score.to_f32()*130.0,0.15,0.6,0.0)
+            }
+        }
+        if g.score > 0 && g.score < 5 && g.left > 0 { g.left -= 1 }
+        g.age += 1
+        g.draw(mut s)
+    }
+
+    fn tell(g: Play) -> std.json.Value {
+        b3d.obj().put("score",b3d.count(g.score)).put("left",b3d.count(g.left))
+            .put("phase",b3d.text(if g.score == 5 { "won" } else if g.left == 0 { "lost" } else { "play" })).done()
+    }
+}
+
+priv fn swimmer(n: u64, t: u64) -> b3d.Sprite {
+    let start = [52u64,342,148,471,246,134,299,173]
+    let depth = [48.0f32,47.0,83.0,116.0,117.0,49.0,84.0,118.0]
+    let step = (start[n]-32+t*(5+n%4)/12)%492
+    let x = (if step < 246 { 32+step } else { 524-step }).to_f32()
+    let y = depth[n]+(5.0*std.f32.sin((t+41*n).to_f32()*0.045)).round()
+    let mid = b3d.SpriteFrame { x: 28, y: 180, w: 28, h: 20, px: 14.0, py: 10.0, ticks: 5 }
+    let clip = [mid,b3d.SpriteFrame { x: 0, ticks: 7, ..mid },mid,b3d.SpriteFrame { x: 56, ticks: 9, ..mid }]
+    let frame = if n < 5 { b3d.sprite_frame(clip,t+9*n,true) }
+        else { b3d.SpriteFrame { x: 84, y: 180, w: 24, h: 21, px: 12.0, py: 10.0 } }
+    b3d.Sprite { frame, x, y, sx: if step < 246 { 1.0 } else { -1.0 }, id: n.to_u32()+1 }
+}
+
+priv fn Play.draw(g: Play, mut s: b3d.Stage) {
+    reef(mut s.sprites.items,g.age)
+    let glow = b3d.SpriteFrame { x: 200, y: 180, w: 42, h: 42, px: 21.0, py: 21.0 }
+    for n in 0u64..8 {
+        if n < 5 && g.caught[n] { continue }
+        let p = swimmer(n,g.age)
+        s.sprites.items.push(b3d.Sprite { frame: glow, x: p.x, y: p.y, sx: 1.5, sy: 1.5,
+            tint: if n < 5 { 0xffed69 } else { 0x460e62 }, alpha: 0.6 })
+        s.sprites.items.push(p)
+    }
+    if g.score > 0 && g.score < 5 && g.left > 0 && g.age-g.when < 26 {
+        let p = swimmer(g.last,g.when)
+        let u = (g.age-g.when).to_f32()/26.0
+        for j in 0u64..11 {
+            let (a,b) = std.f32.sin_cos(j.to_f32()*0.5712)
+            let r = 6.0+18.0*u
+            s.sprites.items.push(b3d.Sprite { frame: STAR, x: p.x+r*a, y: p.y+r*b-8.0*u, tint: 0xffed66, alpha: 1.0-u })
+        }
+    }
+    s.hud = b3d.Hud { title: "Sunfin", status: "${g.score} / 5", hint: "Click 5 gold fish in 10s  •  Avoid the puffers" }
+    if g.score == 5 || g.left == 0 {
+        s.hud.menu_title = if g.score == 5 { "Shoal saved!" } else if g.last >= 5 { "Ouch!" } else { "Time’s up!" }
+        if g.score < 5 { s.hud.menu_text = "${g.score} of 5 fish safe" }
+        s.hud.menu = [b3d.HudButton { key: 'r', label: "Play again" }]
+        s.hud.hint = ""
+    } else if g.score > 0 { s.hud.status = "${g.score} / 5   •   ${(g.left+59)/60}s" }
+}
+
+test "sunfin uses the displayed frame for a catch and a puffer sting" {
+    provide { std.sys.SystemFs, b3d.NoGpu } {
+        let end = b3d.rehearse<Play>("games/sunfin/scene.json", "1 @0.1625:0.26667:left, 1 @0.41875:0.28:left", "")?
+        let game = b3d.at(end,"game")
+        assert b3d.whole(game,"score",0) == 1 && b3d.word(game,"phase") == "lost"
+    }
+}

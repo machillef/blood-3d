@@ -1,0 +1,59 @@
+# Screen sprites in a browser game
+
+`Stage.sprites` draws an ordered layer after the WebGL2 composite, under
+the DOM HUD. Set `clear` to a background colour to skip the 3D passes.
+Native scripts can exercise the same timing and picking; native pictures
+and the 3D pose hash omit sprites.
+
+In `Game.start`, supply one top-down, straight-alpha RGBA8 atlas (up to
+2048×2048). Here `pixels` is a `Vec<u8>` made by the game:
+
+```blood
+s.sprites.clear = .Some(0x0b1530)
+s.sprites.set_atlas(32,16,move pixels)?
+```
+
+Fill `items` for the first picture, then replace or update them in `tick`.
+Pick before moving the actors. Later items draw over earlier ones. Picking
+ignores zero IDs, transparent texels, invisible sprites and letterbox margins.
+
+```blood
+if i.left_hit() && s.sprites.pick(i) == 7 { s.tone(0,440.0,880.0,0.1,0.3,0.0) }
+let a = b3d.SpriteFrame { w: 16, h: 16, px: 8.0, py: 12.0, ticks: 4 }
+let b = b3d.SpriteFrame { x: 16, ticks: 9, ..a }
+let frame = b3d.sprite_frame([a,b],s.scene.tick,true)
+s.sprites.items.clear()
+s.sprites.items.push(b3d.Sprite { frame, x: 160.0, y: 90.0, sx: -1.0, tint: 0xffcc88, alpha: 0.8, id: 7 })
+```
+
+- `width` and `height` default to 320×180 logical pixels, fitted and centred.
+  `(x,y)` places the pivot `(px,py)` measured from the region's top left
+  in source pixels. Negative scales mirror around the pivot.
+- Clips use elapsed 60 Hz ticks. Pass `false` to hold the last frame.
+  Zero-duration frames are skipped. Empty clips and invalid regions draw nothing.
+- Sampling is nearest, with no atlas padding required. Tint multiplies
+  display RGB. The shader premultiplies alpha for source-over blending.
+  The sheet uploads on replacement or resource reset. Visible instances
+  take 48 bytes each and share one draw.
+
+## Sunfin
+
+Click the five gold fish. The first catch starts a ten-second timer.
+Puffers sting. Press R to restart. The [rules and procedural atlas](../games/sunfin/rules)
+run on the regular `b3d.Game` clock.
+
+```sh
+unset B3D_DIR_ONLY
+tools/build-web.sh sunfin_web games/sunfin/scene.json sunfin Sunfin
+node tests/verify_sprites.mjs dist/sunfin.html build/sunfin
+```
+
+Use the [browser prerequisites](verification.md#native-and-browser).
+The script saves captures and `report.json`, including the offline page
+digest, renderer and ticks. At tick zero it hides one fish and reverses
+its order with its glow in the GPU stream, then restores the normal draw.
+It also exercises pointer input, restart, timeout and context restoration
+where available. After 12 warm-up frames it measures ten groups of 12
+tick-and-draw calls at 1280×720, with one synchronous pixel read per group.
+Timings include simulation, submission and the readbacks. Check the
+renderer before comparing timings.
