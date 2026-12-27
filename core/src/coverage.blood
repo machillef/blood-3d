@@ -1,0 +1,58 @@
+/// Reduce camera-depth and isolated node masks to per-actor measurements.
+namespace b3d
+
+/// The input image is bottom-up RGBA, one-based node indices in RGB.
+/// Spread adjacent ids across the colour cube for the inspection image.
+pub fn mask_rgb(id: u64) -> u32 { ((id * 0x9e3779) & 0xffffff).to_u32() }
+
+priv struct Region {
+    x: u64, y: u64, right: u64 = 0, bottom: u64 = 0, pixels: u64 = 0
+}
+priv fn Region.add(mut r: Region, x: u64, y: u64) {
+    r.pixels += 1
+    r.x = std.num.min(r.x, x)
+    r.y = std.num.min(r.y, y)
+    r.right = std.num.max(r.right, x+1)
+    r.bottom = std.num.max(r.bottom, y+1)
+}
+priv fn Region.rect(r: Region) -> std.json.Value {
+    if r.pixels == 0 { return .Null }
+    list([count(r.x), count(r.y), count(r.right-r.x), count(r.bottom-r.y)])
+}
+
+/// Pixels won at camera depth over the same actor drawn alone. A fully
+/// blocked actor has a positive denominator; a hidden or off-screen one
+/// doesn't. Never extrapolate coverage outside the camera or through glass.
+pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
+                      owners: [u32], alone: [u32], parts: u64, submitted: u64) -> std.json.Value {
+    let counts = Vec.filled(s.scene.nodes.len()+1, 0u64)
+    let full = Region { x: w, y: h }
+    let seen = Region { x: w, y: h }
+    for i in 0..alone.len() {
+        if alone[i] == 0 { continue }
+        let (x,y) = (i%w,h-1-i/w)
+        full.add(x,y)
+        let id = (owners[i] & 0xffffff).to_u64()
+        if id == k+1 { seen.add(x,y) }
+        else if id < counts.len() { counts[id] += 1 }
+    }
+    let blocked: Vec<std.json.Value> = []
+    for id in 0..counts.len() {
+        if counts[id] == 0 { continue }
+        let name = if id == 0 { std.json.Value.Null } else { text(s.scene.nodes[id-1].id) }
+        blocked.push(obj().put("node",name).put("pixels",count(counts[id])).done())
+    }
+    let n = s.scene.nodes[k]
+    let world = posed.worlds[k].translation
+    let anchor = project(s.scene.camera,w.to_f32()/h.to_f32(),world)
+    obj().put("node",text(n.id)).put("track",count(n.track.to_u64())).put("shown",flag(posed.shown[k]))
+        .put("opaqueParts",count(parts)).put("submitted",count(submitted))
+        .put("world",about3(world)).put("rotation",about3(n.rotation)).put("scale",about3(n.scale))
+        .put("anchor",if anchor is .Some(p) { about3(p) } else { .Null })
+        .put("clipTime",if n.clip_time is .Some(t) { exact(t) } else { .Null })
+        .put("rig",s.rig_hash(k)).put("maskColor",hex(mask_rgb(k+1)))
+        .put("isolated",count(full.pixels)).put("isolatedBox",full.rect())
+        .put("visible",count(seen.pixels)).put("visibleBox",seen.rect())
+        .put("fraction",if full.pixels == 0 { .Null } else { about(seen.pixels.to_f32()/full.pixels.to_f32()) })
+        .put("blockedBy",list(blocked)).done()
+}

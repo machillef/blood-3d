@@ -65,6 +65,70 @@ output pixel then averages its patch of reference pixels. Use
 capture. For a strict regression check, `--limit 0` fails on any changed
 channel. Use the same browser and GPU when judging small differences.
 
+## Inspect a moving actor
+
+```sh
+node tools/web-frame.mjs dist/starter.html build/actor --keys "12 a" \
+  --at 10,11,12 --quality high --inspect hero,hunter --without-fx
+```
+
+Look at `lit-0001.png`, `ids-0001.png` and `frames[1].coverage` in
+`report.json`. The mask uses the **scene target's** width and height.
+Boxes are `[x,y,width,height]` from its top left. Scale both axes to the
+viewport for comparison with the HUD. `maskColor` identifies the actor
+including its children. Inspect a child separately to see its own mask.
+
+- `isolated` counts pixels the opaque parts cover alone inside the camera.
+  `visible` counts those that won camera depth. The pass shares the
+  frame's geometry, skinning, winding, texture cutouts and depth buffer.
+  `fraction` is null when the isolated mask is empty. Check `shown`,
+  `opaqueParts`, `submitted` and the normalized root `anchor` (u, v, depth).
+- `blockedBy` counts the frontmost nodes in the remaining pixels. A null
+  node means no mesh wrote there (including the procedural ground).
+  An occluded actor may still have a silhouette. Glass, particles, light,
+  post-processing and the HUD can change legibility after the depth test.
+  Inspect the actual screenshot. `--without-fx` adds a `quiet-` comparison
+  without motes, projected decals or heat distortion at the same tick.
+  Lights, animated meshes, ground rings and the HUD remain.
+- `world` is the root's position. Rotation and scale are local. For animated
+  models `rig` fingerprints the sampled bones before root placement. A
+  changing rig alone cannot establish that the right pixels moved.
+  Games that reuse meshes can assign a stable nonzero `Node.track` per actor,
+  clear it on retirement and use `--inspect @tracked`. Spawned copies start
+  untracked. These labels stay out of scene files and pose hashes.
+
+Try adding `--omit hero@11` in a new directory. On tick 11 the hero has
+an isolated mask but zero submitted parts. Check the changed picture and
+the unchanged game, camera and pose. This trial omits the camera draws;
+shadows and reflections can remain. An unknown node, empty run, or failed
+readback is not a passing check. Inspect up to 64 subjects and 8 Mi scene
+pixels per frame. Each subject costs an isolated draw and readback. The
+inspection pass runs only on request in a manual browser replay.
+
+## Time a moving game
+
+For an uninstrumented animation interval, add `--pace 180 --live` to a
+normal capture. Compare with `--profile 180 --live --passes` separately.
+Use the same machine, browser, viewport, quality and script, with other
+GPU workloads stopped. Record the display type and vsync setting. Without
+`--live`, each moving frame advances one tick, even on a slow display.
+
+`--pace` skips timer queries, allocation hooks and readback fences. Both
+modes record six moving warmup frames before the sample. The start tick
+precedes warmup, the end tick follows the sample. `animationMs` measures
+callback intervals, `motionCpuMs` submission (including driver stalls),
+`tickEmaMs` the game's final tick-time estimate. `worst.index` is zero
+based. `over16_7` and `over33_3` are interval counts. Fixed-frame draw
+and state-call counts, allocation estimates, synchronized readback times
+and available GPU times belong to `--profile`. A missing GPU time is
+unknown. Never sum pass medians to estimate presentation time.
+
+`startupMs` gives timestamps since page navigation in the manual host.
+Wasm compilation and asset inflation overlap. `firstDraw` is submission
+of the initial scene; `ready` includes manual link checks and browser
+input registration. Both precede the requested replay preset and script.
+Neither measures when the monitor finished presenting the image.
+
 ## Compare lighting at a frozen tick
 
 In an offline build at `#manual`, run

@@ -85,6 +85,11 @@ priv fn local(n: Node, tick: u64) -> math.Transform {
 pub fn Digest.float(mut d: Digest, x: f32) { d.word(if x == 0.0 { 0 } else { x.to_bits().to_u64() }) }
 pub fn Digest.vec(mut d: Digest, v: math.Vec3) { d.float(v.x); d.float(v.y); d.float(v.z) }
 pub fn Digest.place(mut d: Digest, t: math.Transform) { d.vec(t.x_axis); d.vec(t.y_axis); d.vec(t.z_axis); d.vec(t.translation) }
+priv fn Digest.hex(d: Digest) -> str {
+    let bytes: [u8; 8] = [0; 8]
+    for k in 0u64..8 { bytes[k] = ((d.h >> (56 - k * 8)) & 255).to_u8() }
+    std.enc.hex_str(bytes)
+}
 
 priv fn Model.clip_at(m: Model, name: str, now: f64) -> (Option<u64>, f32) {
     if name == "" { return (.None,0.0) }
@@ -109,6 +114,17 @@ priv fn Model.sample_pose(m: Model, n: Node, tick: u64) -> (Vec<math.Transform>,
         return (m.placed(a,t,b,u,blend,n.bone_offsets), a.is_some() || b.is_some() || offset)
     }
     (m.placed(.None,0.0,.None,0.0,0.0,n.bone_offsets), offset)
+}
+
+/// Detect a frozen rig even when its root keeps moving across the screen.
+/// Hash the sampled local pose, excluding world placement and the clock.
+pub fn Stage.rig_hash(s: Stage, node: u64) -> std.json.Value {
+    let .Some(k) = s.cast.models[node] else { return .Null }
+    let (bones, animated) = s.set.lib.models[k].sample_pose(s.scene.nodes[node],s.scene.tick)
+    if !animated { return .Null }
+    let d = Digest {}
+    for b in bones { d.place(b) }
+    text(d.hex())
 }
 
 /// World transforms of glTF nodes whose names start with `prefix`, in
@@ -191,9 +207,7 @@ pub fn pose_frame(s: Scene, lib: Library, cast: Cast, digest: bool) -> Posed {
         }
     }
     if !digest { return out }
-    let bytes: [u8; 8] = [0; 8]
-    for k in 0u64..8 { bytes[k] = ((d.h >> (56 - k * 8)) & 255).to_u8() }
-    out.hash = std.enc.hex_str(bytes)
+    out.hash = d.hex()
     out
 }
 

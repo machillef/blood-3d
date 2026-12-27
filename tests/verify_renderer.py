@@ -5,6 +5,7 @@
 
 Uses the same Playwright install and B3D_HEADED/B3D_CHROME settings as web-frame.
 """
+import hashlib
 import json
 import math
 import statistics
@@ -29,7 +30,7 @@ class Renderer(unittest.TestCase):
                       ("hero", "hunter", "gem-0", "gem-1", "gem-2", "gem-3")]
         (self.dir / "hud.css").write_text("#hud {display:none}")
 
-    def picture(self, size, clip, *, camera, sun, quality="high", view="lit", floor=False, haze=0, **more):
+    def picture(self, size, clip, *, camera, sun, quality="high", view="lit", floor=False, haze=0, inspect=None, **more):
         scene = dict(blood3d=1, name="Light study", nodes=self.nodes, camera=camera, sun=sun,
                      floor=dict(show=floor, height=0), environment=dict(zenith="#000000", horizon="#000000",
                      ambient=0, bloom=0, contact=0, haze=haze, clouds=0, probe=1), **more)
@@ -37,8 +38,9 @@ class Renderer(unittest.TestCase):
         src.write_text(json.dumps(scene))
         subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "study"],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        args = ["--inspect", inspect] if inspect else ["--clip", clip]
         subprocess.run(["node", "tools/web-frame.mjs", self.dir / "study.html", self.dir,
-                        "--quality", quality, "--views", view, "--size", size, "--clip", clip],
+                        "--quality", quality, "--views", view, "--size", size, *args],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
 
@@ -107,6 +109,54 @@ class Renderer(unittest.TestCase):
         actors[-1]["material"]["opacity"] = 0.5
         self.nodes.extend(actors)
         check_glass(self, self.picture("200x120", "0,60,200,1", **scene)[0])
+
+    def test_camera_depth_attributes_occlusion_and_excludes_glass(self):
+        actors, scene = behind_wall()
+        self.nodes.extend(actors)
+        for glass in (False, True):
+            if glass:
+                actors[-1]["material"]["opacity"] = .5
+            image = self.picture("200x120", None, inspect="actor0,actor3,actor4,wall", **scene)
+            (check_glass if glass else check_silhouette)(self, image[60])
+            frame = json.loads((self.dir / "report.json").read_text())["frames"][0]
+            behind, front, twice, wall = frame["coverage"]["subjects"]
+            self.assertEqual(front["visible"], 32*40)
+            self.assertEqual(front["visibleBox"], [104, 40, 32, 40])
+            self.assertEqual(twice["blockedBy"], [{"node": "actor3", "pixels": 32*40}])
+            self.assertEqual(behind["isolated"], 32*40)
+            self.assertEqual(behind["submitted"], 1)
+            self.assertEqual(behind["fraction"], 1 if glass else 0)
+            self.assertEqual(behind["blockedBy"], [] if glass else [{"node": "wall", "pixels": 32*40}])
+            self.assertEqual(wall["opaqueParts"], 0 if glass else 1)
+            mask = pixels(self.dir / frame["coverage"]["mask"])
+            rgb = bytes.fromhex(front["maskColor"][1:])
+            self.assertEqual(sum(bytes(px[:3]) == rgb for row in mask for px in row), front["visible"])
+
+    def test_one_tick_omission_changes_pixels_with_same_game_and_pose(self):
+        def play(*args):
+            subprocess.run(["node", "tools/web-frame.mjs", "dist/starter.html", self.dir, "--size", "480x270",
+                            "--quality", "high", "--keys", "12 a", "--at", "10,11,12", *args],
+                           cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+            return json.loads((self.dir / "report.json").read_text())
+
+        clean = play("--pace", "3")
+        self.assertTrue(clean["profile"]["queryFree"])
+        self.assertEqual(clean["profile"]["animationMs"]["n"], 3)
+        self.assertIsNone(clean["profile"]["motionGpuMs"])
+        self.assertGreaterEqual(clean["startupMs"]["ready"], clean["startupMs"]["firstDraw"])
+        fault = play("--inspect", "hero", "--omit", "hero@11", "--without-fx")
+        for i, (a, b) in enumerate(zip(clean["frames"], fault["frames"], strict=True)):
+            for field in ("tick", "hash", "game", "camera"):
+                self.assertEqual(a[field], b[field])
+            actor, = b["coverage"]["subjects"]
+            self.assertEqual(actor["opaqueParts"], 3)  # empty parent, body and two eyes
+            self.assertGreater(actor["isolated"], 300)
+            self.assertEqual(actor["visible"], 0 if i == 1 else actor["isolated"])
+            self.assertEqual(actor["submitted"], 0 if i == 1 else 3)
+            name = f"lit-{i:04}.png"
+            self.assertEqual(clean["imageSha256"][name] == fault["imageSha256"][name], i != 1)
+            for path in (name, b["coverage"]["mask"], b["withoutFx"]):
+                self.assertEqual(fault["imageSha256"][path], hashlib.sha256((self.dir / path).read_bytes()).hexdigest())
 
     def test_spotlight_follows_parent(self):
         nodes, scene = spotlight()

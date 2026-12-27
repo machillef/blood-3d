@@ -45,6 +45,7 @@ priv const FACES: i32 = 26
 priv const CUBES: i32 = 27
 priv const BOTTOM: i32 = 28
 priv const LATTICE: i32 = 29
+priv const OWNERS: i32 = 30
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -63,6 +64,7 @@ pub struct Progs {
     pub haze: u32 = 0
     pub shadow: u32 = 0
     silhouette: u32 = 0
+    owners: u32 = 0
     pub cutout: u32 = 0
     lamp: u32 = 0
     pub floor: u32 = 0
@@ -422,6 +424,8 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     } else { Gl.release(LOCAL) }
     let g = p.globals
     let seen = b3d.visible(p.bounds,g[0..16])
+    let study = read_study(stage.scene)
+    if study.omit is .Some(k) { seen = [n for n in seen if !stage.scene.under(posed.draws[n].node,k)] }
     // A very thin buried face can leak single pixels at grazing angles.
     // Cull only in the main perspective view, with the eye over the finite
     // plane and the entire near rectangle above it. Keep x-ray silhouettes.
@@ -686,7 +690,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     Gl.draw_arrays(TRIANGLES, 0, 3)
 
     // Project onto opaque receivers before silhouettes and glass.
-    if stage.fx.projects && (view == 0 || view == 7) { draw_decals(progs.decal,stage.decal_batches(),g,v) }
+    if !study.quiet && stage.fx.projects && (view == 0 || view == 7) { draw_decals(progs.decal,stage.decal_batches(),g,v) }
 
     // Stencil is one where an actor won the camera depth test. Spend
     // each remaining sample at most once, even if several actors overlap.
@@ -746,7 +750,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     Gl.disable(CULL_FACE)
 
     // 2e. Sparks, smoke and fire, already in order. Their light is multiplied by their cover beforehand.
-    if stage.fx.count() > 0 && (view == 0 || view == 7) {
+    if !study.quiet && stage.fx.count() > 0 && (view == 0 || view == 7) {
         let motes = stage.fx.rows(stage.scene)
         target(OVERLAY, w, h)
         Gl.disable(DEPTH_TEST)
@@ -843,7 +847,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     u4("u_grade", g, b3d.GRADE)
     Gl.uniform_vec4("u_params", g[79].to_f64() / v.store, bloom / (spread * bright_store), g[91].to_f64(), view.to_f64())
     Gl.draw_arrays(TRIANGLES, 0, 3)
-    if aa && quality >= 2 {
+    if !study.quiet && aa && quality >= 2 {
         let warps = stage.fx.refraction(stage.scene)
         if warps.len() > 0 {
             Gl.uniform_int("u_warp", 1)
@@ -860,6 +864,10 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         Gl.bind_fbo_tex(0, display)
         Gl.uniform_int("u_tex", 0)
         Gl.draw_arrays(TRIANGLES, 0, 3)
+    }
+    if study.measure {
+        coverage(mut progs, p, stage, posed, seen, study.nodes, w, h)
+        target(0, out_w, out_h)
     }
 }
 
