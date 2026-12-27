@@ -8,8 +8,9 @@ and the 3D pose hash omit sprites.
 When `items` is nonempty, native replay snapshots and browser `tell()`
 also return `sprite_hash`. It covers the logical size, clear mode and
 ordered draw rows, including source frames, transforms, tint and opacity.
-It excludes atlas bytes, pick IDs and GPU output. Compare it separately
-from `hash` and check pixels for rendering changes.
+It excludes atlas bytes, pick IDs and GPU output. `web-frame.mjs --native`
+checks both hashes. `compare-frames.py` requires them to match unless
+you pass `--art`. Check pixels for rendering changes too.
 
 In `Game.start`, supply one top-down, straight-alpha RGBA8 atlas (up to
 2048×2048). Here `pixels` is a `Vec<u8>` made by the game:

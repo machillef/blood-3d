@@ -167,7 +167,11 @@ with tempfile.TemporaryDirectory() as folder:
             Path("build/run/report.json").write_text(json.dumps(report | {key: other}))
             failed = subprocess.run([*compare, "--matched", "--art"], capture_output=True, text=True)
             assert failed.returncode and f"matching {key}" in failed.stderr, failed
+        # A changed sprite layer can leave the 3D pose and game state untouched.
+        report["frames"][1]["sprite_hash"] = "0123456789abcdef"
         Path("build/run/report.json").write_text(json.dumps(report))
+        failed = subprocess.run(compare, capture_output=True, text=True)
+        assert failed.returncode and "frame 1 has a different sprite hash" in failed.stderr, failed
         run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
             "--keys", keys, "--states", "--at", "0,60,185,310,435", "--motion", "reduced", "--native", "build/probe")
         reduced = json.loads(Path("build/run/report.json").read_text())

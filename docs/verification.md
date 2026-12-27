@@ -114,6 +114,10 @@ python3 tests/verify_renderer.py -v
 python3 tests/verify_consumer.py --browser
 ```
 
+For changes to sprites, also run the [Sunfin checks](sprites.md#sunfin).
+They cover a standalone 2D canvas and a mixed 3D/sprite frame, including
+the first draw after a WebGL context reset.
+
 - The built-program suite compares CLI and MCP edits, failures, scenes and
   renders. It also exercises validation, asset interchange, Vulkan, replay
   and window behavior.
