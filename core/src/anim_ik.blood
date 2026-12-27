@@ -1,0 +1,726 @@
+/// Runtime 2-bone analytical Soft-IK, toe-pin foot locking, ground-roll balance,
+/// stride/orientation warping, TD curve-tube crowd steering, and live locomotion metrics.
+///
+/// Pure Blood (`namespace b3d`), zero FFI. Humanoid convention: Y-up, +Z forward,
+/// metres, sole at `y = 0.0`, knee pole bends toward local `+Z`.
+namespace b3d
+
+priv fn ik_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn ik_wrap_rad(a: f32) -> f32 {
+    let tau = PI * 2.0
+    let x = (a + PI) % tau
+    if x < 0.0 { x + tau - PI } else { x - PI }
+}
+
+priv fn ik_smooth01(t: f32) -> f32 {
+    let u = ik_clamp(t, 0.0, 1.0)
+    u * u * (3.0 - 2.0 * u)
+}
+
+/// Quintic complement `1 - 10s^3 + 15s^4 - 6s^5` (C2 smooth from 1 at s=0 to 0 at s=1).
+priv fn ik_quintic_decay(s: f32) -> f32 {
+    let u = ik_clamp(s, 0.0, 1.0)
+    1.0 - u * u * u * (10.0 - 15.0 * u + 6.0 * u * u)
+}
+
+priv fn ik_flat(v: math.Vec3) -> math.Vec3 {
+    math.Vec3.new(v.x, 0.0, v.z)
+}
+
+priv fn ik_flat_norm(v: math.Vec3) -> math.Vec3 {
+    ik_flat(v).normalize_or_zero()
+}
+
+/// Orthogonalize `pole` against unit `dir`, with a stable fallback if parallel or zero.
+priv fn ik_ortho_pole(dir: math.Vec3, pole: math.Vec3) -> math.Vec3 {
+    let p = pole.sub(dir.scale(pole.dot(dir)))
+    if p.try_normalize() is .Some(n) { return n }
+    let fallback = if dir.z.abs() < 0.9 { math.Vec3.Z } else { math.Vec3.X }
+    let q = fallback.sub(dir.scale(fallback.dot(dir)))
+    if q.try_normalize() is .Some(n) { return n }
+    math.Vec3.Z
+}
+
+/// Shortest rotation mapping `from_dir` to `to_dir` with bend-plane twist aligned
+/// from `from_bend` toward `to_bend` about `to_dir`.
+priv fn ik_swing_twist(from_dir: math.Vec3, from_bend: math.Vec3, to_dir: math.Vec3, to_bend: math.Vec3) -> math.Quat {
+    let fd = match from_dir.try_normalize() {
+        .Some(v) => v
+        .None => return math.Quat.IDENTITY
+    }
+    let td = match to_dir.try_normalize() {
+        .Some(v) => v
+        .None => return math.Quat.IDENTITY
+    }
+    let swing = math.Quat.from_rotation_arc(fd, td)
+    let cb = swing.mul_vec3(from_bend)
+    let cbp = cb.sub(td.scale(cb.dot(td))).try_normalize()
+    let tbp = to_bend.sub(td.scale(to_bend.dot(td))).try_normalize()
+    match (cbp, tbp) {
+        (.Some(c), .Some(t)) => {
+            let sin_a = td.dot(c.cross(t))
+            let cos_a = ik_clamp(c.dot(t), -1.0, 1.0)
+            let twist = math.Quat.from_axis_angle(td, std.f32.atan2(sin_a, cos_a))
+            twist.mul(swing).normalize_or_identity()
+        }
+        _ => swing.normalize_or_identity(),
+    }
+}
+
+/// Deterministic SplitMix64 hash returning a uniform float in `[0, 1)`.
+@overflow(wrap)
+priv fn ik_hash01(seed: u64, salt: u64) -> f32 {
+    let x = seed + salt * 0x9e3779b97f4a7c15 + 0x9e3779b97f4a7c15
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9
+    x = (x ^ (x >> 27)) * 0x94d049bb133111eb
+    ((x ^ (x >> 31)) >> 40).to_f32() / 16777216.0
+}
+
+priv fn ik_bone_world_rots(m: Model, moves: [math.Vec3], turns: [math.Quat], scales: [math.Vec3]) -> (Vec<math.Transform>, Vec<math.Quat>) {
+    let n = m.bones.len()
+    let world: Vec<math.Transform> = []
+    let rots: Vec<math.Quat> = []
+    for i in 0..n {
+        let b = m.bones[i]
+        let own = b.fixed ?? math.Transform.from_scale_rotation_translation(scales[i], turns[i], moves[i])
+        let w = if b.parent is .Some(p) && p < i { world[p].mul(own) } else { own }
+        let r = if b.parent is .Some(p) && p < i { rots[p].mul(turns[i]).normalize_or_identity() } else { turns[i].normalize_or_identity() }
+        world.push(w)
+        rots.push(r)
+    }
+    (world, rots)
+}
+
+// ---------------------------------------------------------------------------
+// 1. Analytical 2-Bone Leg IK + Soft-IK
+// ---------------------------------------------------------------------------
+
+/// Configuration for `solve_two_bone_ik`.
+///
+/// `soft_zone` (`S`): distance before full reach `D = L1 + L2 - eps` where exponential
+/// Soft-IK easing engages to eliminate knee-pop velocity spikes.
+/// `max_stretch`: bounded fractional leg length extension when target exceeds `D`
+/// (e.g., `0.0` for pure Soft-IK, `0.025` for 2.5% Kovar-style stretch A/B comparison).
+@derive(Copy)
+pub struct TwoBoneConfig {
+    pub soft_zone: f32 = 0.008
+    pub max_stretch: f32 = 0.0
+    pub eps: f32 = 0.001
+}
+
+/// Output of `solve_two_bone_ik`.
+///
+/// `upper_rot` and `lower_rot` are model/world-space delta rotations that map
+/// `(knee - hip)` -> `(result.knee - hip)` and `(ankle - knee)` -> `(result.ankle - result.knee)`
+/// respectively (before `stretch` scaling).
+@derive(Copy)
+pub struct TwoBoneResult {
+    pub knee: math.Vec3
+    pub ankle: math.Vec3
+    pub upper_rot: math.Quat
+    pub lower_rot: math.Quat
+    pub stretch: f32
+    pub clamped: bool
+}
+
+/// Exact analytical law-of-cosines 2-bone IK solver with exponential Soft-IK and optional stretch.
+///
+/// Uses `pole_dir` orthogonalized against `(target - hip)` to maintain a consistent knee-bend
+/// sign without flipping backwards near full extension.
+pub fn solve_two_bone_ik(
+    hip: math.Vec3,
+    knee: math.Vec3,
+    ankle: math.Vec3,
+    target: math.Vec3,
+    pole_dir: math.Vec3,
+    cfg: TwoBoneConfig,
+) -> TwoBoneResult {
+    let orig_upper = knee.sub(hip)
+    let orig_lower = ankle.sub(knee)
+    let l1_raw = orig_upper.length()
+    let l2_raw = orig_lower.length()
+    let eps = cfg.eps.max(1.0e-5)
+    let max_reach = (l1_raw + l2_raw - eps).max(1.0e-4)
+    let min_reach = ((l1_raw - l2_raw).abs() + eps).min(max_reach)
+
+    let delta = target.sub(hip)
+    let d_raw = delta.length()
+    let dir = match delta.try_normalize() {
+        .Some(v) => v
+        .None => match ankle.sub(hip).try_normalize() {
+            .Some(v) => v
+            .None => math.Vec3.new(0.0, -1.0, 0.0)
+        }
+    }
+
+    let soft = cfg.soft_zone.max(0.0).min(max_reach * 0.5)
+    let soft_start = max_reach - soft
+    let d_soft = if soft > 0.0 && d_raw > soft_start {
+        soft_start + soft * (1.0 - std.f32.exp(-(d_raw - soft_start) / soft))
+    } else {
+        d_raw
+    }
+
+    let clamped = false
+    let d_eff = d_soft
+    if d_eff < min_reach {
+        d_eff = min_reach
+        clamped = true
+    }
+
+    let stretch: f32 = 1.0
+    if d_raw > soft_start {
+        if cfg.max_stretch > 0.0 && d_eff > 1.0e-5 {
+            let max_s = 1.0 + cfg.max_stretch
+            let desired_s = (d_raw / d_eff).max(1.0)
+            if desired_s > max_s {
+                stretch = max_s
+                clamped = true
+            } else {
+                stretch = desired_s
+            }
+        } else if d_raw > d_eff + 1.0e-6 {
+            clamped = true
+        }
+    }
+
+    let l1 = l1_raw * stretch
+    let l2 = l2_raw * stretch
+    let r = d_eff * stretch
+
+    // Law of cosines for the hip angle in the bend plane.
+    let cos_hip = ik_clamp((l1 * l1 + r * r - l2 * l2) / (2.0 * l1 * r).max(1.0e-6), -1.0, 1.0)
+    let along = l1 * cos_hip
+    let perp = (l1 * l1 - along * along).max(0.0).sqrt()
+
+    let bend_dir = ik_ortho_pole(dir, pole_dir)
+    let new_knee = hip.add(dir.scale(along)).add(bend_dir.scale(perp))
+    let new_ankle = hip.add(dir.scale(r))
+
+    let orig_axis = ankle.sub(hip).try_normalize() ?? dir
+    let orig_bend = ik_ortho_pole(orig_axis, orig_upper.sub(orig_axis.scale(orig_upper.dot(orig_axis))))
+    let orig_bend_ref = if orig_upper.sub(orig_axis.scale(orig_upper.dot(orig_axis))).length_sq() > 1.0e-8 {
+        orig_bend
+    } else {
+        ik_ortho_pole(orig_axis, pole_dir)
+    }
+
+    let upper_rot = ik_swing_twist(orig_upper, orig_bend_ref, new_knee.sub(hip), bend_dir)
+    let lower_rot = math.Quat.from_rotation_arc(orig_lower, new_ankle.sub(new_knee)).normalize_or_identity()
+
+    TwoBoneResult { knee: new_knee, ankle: new_ankle, upper_rot, lower_rot, stretch, clamped }
+}
+
+/// Applies analytical 2-bone Soft-IK directly to a model's local `turns` (and `moves`
+/// only when `res.stretch > 1.0`), preserving foot orientation and parent-space hierarchy.
+pub fn apply_leg_ik(
+    m: Model,
+    mut moves: Vec<math.Vec3>,
+    mut turns: Vec<math.Quat>,
+    scales: [math.Vec3],
+    hip_idx: u64,
+    knee_idx: u64,
+    foot_idx: u64,
+    target_model: math.Vec3,
+    pole_model: math.Vec3,
+    cfg: TwoBoneConfig,
+) {
+    let n = m.bones.len()
+    if hip_idx >= n || knee_idx >= n || foot_idx >= n { return }
+    if moves.len() < n || turns.len() < n || scales.len() < n { return }
+
+    let (world, rots) = ik_bone_world_rots(m, moves, turns, scales)
+    let hip_pos = world[hip_idx].translation
+    let knee_pos = world[knee_idx].translation
+    let ankle_pos = world[foot_idx].translation
+
+    let res = solve_two_bone_ik(hip_pos, knee_pos, ankle_pos, target_model, pole_model, cfg)
+
+    let parent_rot = if m.bones[hip_idx].parent is .Some(p) && p < n { rots[p] } else { math.Quat.IDENTITY }
+    let hip_new_world = res.upper_rot.mul(rots[hip_idx]).normalize_or_identity()
+    let knee_new_world = res.lower_rot.mul(rots[knee_idx]).normalize_or_identity()
+
+    turns[hip_idx] = parent_rot.inverse().mul(hip_new_world).normalize_or_identity()
+    turns[knee_idx] = hip_new_world.inverse().mul(knee_new_world).normalize_or_identity()
+
+    if res.stretch > 1.0 + 1.0e-6 {
+        moves[knee_idx] = moves[knee_idx].scale(res.stretch)
+        moves[foot_idx] = moves[foot_idx].scale(res.stretch)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. Holden Toe-Pin Foot Locking & Johansen Ground Roll
+// ---------------------------------------------------------------------------
+
+/// Configuration for `update_foot_lock`.
+///
+/// `lock_dist`: max height above the sole plane at which a contacting toe initiates a lock.
+/// `unlock_dist`: max world-space drift from `pin_world` before a locked toe forcibly releases.
+/// `blend_time`: duration (seconds) for quintic inertialized release on unlock.
+@derive(Copy)
+pub struct FootLockConfig {
+    pub lock_dist: f32 = 0.14
+    pub unlock_dist: f32 = 0.32
+    pub blend_time: f32 = 0.08
+    pub sole_height: f32 = 0.0
+    pub max_pelvis_drop: f32 = 0.10
+}
+
+/// Persistent per-foot state for Holden toe-pin locking.
+@derive(Copy)
+pub struct FootLockState {
+    pub locked: bool = false
+    pub pin_world: math.Vec3 = math.Vec3.ZERO
+    pub blend_offset: math.Vec3 = math.Vec3.ZERO
+    pub blend_vel: math.Vec3 = math.Vec3.ZERO
+    pub blend_t: f32 = 1.0
+}
+
+/// Updates world-space toe locking for one foot and returns the clamped target toe position.
+///
+/// Locks when `contact` is true and the foot is within `lock_dist` of the sole plane;
+/// unlocks when `!contact` or drift from `pin_world` exceeds `unlock_dist`, decaying the
+/// offset along `1 - 10s^3 + 15s^4 - 6s^5` so lift-off never snaps. Always enforces
+/// `y >= floor_y + cfg.sole_height`.
+pub fn update_foot_lock(
+    mut st: FootLockState,
+    input_toe_world: math.Vec3,
+    contact: bool,
+    floor_y: f32,
+    dt: f32,
+    cfg: FootLockConfig,
+) -> math.Vec3 {
+    let sole_y = floor_y + cfg.sole_height
+    let step_dt = dt.max(0.0)
+    let blend_dur = cfg.blend_time.max(1.0e-5)
+
+    if st.locked {
+        let drift = input_toe_world.distance(st.pin_world)
+        if !contact || drift > cfg.unlock_dist {
+            let held = math.Vec3.new(st.pin_world.x, st.pin_world.y.max(sole_y), st.pin_world.z)
+            st.locked = false
+            st.blend_offset = held.sub(input_toe_world)
+            st.blend_vel = math.Vec3.ZERO
+            st.blend_t = 0.0
+            return held
+        }
+        return math.Vec3.new(st.pin_world.x, st.pin_world.y.max(sole_y), st.pin_world.z)
+    }
+
+    if st.blend_t < 1.0 {
+        let s = ik_clamp(st.blend_t + step_dt / blend_dur, 0.0, 1.0)
+        st.blend_t = s
+        let w = ik_quintic_decay(s)
+        let out = input_toe_world.add(st.blend_offset.scale(w))
+        if s >= 1.0 {
+            st.blend_offset = math.Vec3.ZERO
+            st.blend_vel = math.Vec3.ZERO
+        }
+        return math.Vec3.new(out.x, out.y.max(sole_y), out.z)
+    }
+
+    let floor_dist = (input_toe_world.y - sole_y).abs()
+    if contact && floor_dist < cfg.lock_dist {
+        let pin = math.Vec3.new(input_toe_world.x, input_toe_world.y.max(sole_y), input_toe_world.z)
+        st.locked = true
+        st.pin_world = pin
+        st.blend_offset = math.Vec3.ZERO
+        st.blend_vel = math.Vec3.ZERO
+        st.blend_t = 1.0
+        return pin
+    }
+
+    math.Vec3.new(input_toe_world.x, input_toe_world.y.max(sole_y), input_toe_world.z)
+}
+
+/// Johansen's ground-parallel footbase balance curve:
+/// `arctan(((heel - toe) / foot_len) * 20) / pi + 0.5`.
+///
+/// Maps heel-strike (`heel < toe`) toward `0.0`, flat stance (`heel == toe`) to `0.5`,
+/// and toe-off (`heel > toe`) toward `1.0`.
+pub fn footbase_roll_pitch(heel_y: f32, toe_y: f32, foot_len: f32, floor_y: f32) -> f32 {
+    if foot_len <= 1.0e-5 { return 0.5 }
+    let hh = heel_y - floor_y
+    let tt = toe_y - floor_y
+    std.f32.atan(((hh - tt) / foot_len) * 20.0) / PI + 0.5
+}
+
+// ---------------------------------------------------------------------------
+// 3. Stride Warping & Orientation Warping
+// ---------------------------------------------------------------------------
+
+/// Split of a desired movement speed ratio into bounded playback rate and spatial stride scale.
+@derive(Copy)
+pub struct StrideSplit {
+    pub playrate: f32
+    pub stride_scale: f32
+}
+
+/// Keeps animation `playrate` bounded to `[min_rate, max_rate]` (avoiding Benny Hill fast-play
+/// at haste or frozen slow-motion at frost) and absorbs the remaining speed ratio into
+/// `stride_scale` clamped to `[min_stride, max_stride]`.
+pub fn split_stride_speed(
+    game_speed: f32,
+    anim_stride_speed: f32,
+    min_rate: f32,
+    max_rate: f32,
+    min_stride: f32,
+    max_stride: f32,
+) -> StrideSplit {
+    let lo_r = min_rate.min(max_rate)
+    let hi_r = min_rate.max(max_rate)
+    let lo_s = min_stride.min(max_stride)
+    let hi_s = min_stride.max(max_stride)
+    if anim_stride_speed <= 1.0e-5 {
+        return StrideSplit { playrate: ik_clamp(1.0, lo_r, hi_r), stride_scale: ik_clamp(1.0, lo_s, hi_s) }
+    }
+    let ratio = game_speed.max(0.0) / anim_stride_speed
+    let playrate = ik_clamp(ratio, lo_r, hi_r)
+    let stride_scale = if playrate > 1.0e-5 {
+        ik_clamp(game_speed.max(0.0) / (playrate * anim_stride_speed), lo_s, hi_s)
+    } else {
+        ik_clamp(1.0, lo_s, hi_s)
+    }
+    StrideSplit { playrate, stride_scale }
+}
+
+/// Scales only the component of `(foot - pelvis)` along `travel_dir` by `stride_scale`.
+pub fn warp_foot_target(pelvis: math.Vec3, foot: math.Vec3, travel_dir: math.Vec3, stride_scale: f32) -> math.Vec3 {
+    let dir = match travel_dir.try_normalize() {
+        .Some(v) => v
+        .None => return foot
+    }
+    let rel = foot.sub(pelvis)
+    pelvis.add(rel).add(dir.scale((stride_scale - 1.0) * rel.dot(dir)))
+}
+
+/// Pelvis/lower-body yaw offset and progressive upper-body counter-twist across `[spine, chest, neck]`.
+@derive(Copy)
+pub struct OrientationWarp {
+    pub lower_yaw: f32
+    pub spine_yaws: [f32; 3]
+}
+
+/// Aligns lower body toward `travel_yaw` while counter-twisting `[spine, chest, neck]`
+/// by weights `[0.25, 0.35, 0.40]` back toward `facing_yaw`. Smoothly fades to `0` below
+/// `0.15 m/s` so idle/stop poses never coil.
+pub fn compute_orientation_warp(travel_yaw: f32, facing_yaw: f32, speed: f32, max_angle_rad: f32) -> OrientationWarp {
+    let cap = max_angle_rad.abs()
+    let fade = ik_smooth01(speed / 0.15)
+    let lower = ik_clamp(ik_wrap_rad(travel_yaw - facing_yaw), -cap, cap) * fade
+    let counter = -lower
+    OrientationWarp {
+        lower_yaw: lower,
+        spine_yaws: [counter * 0.25, counter * 0.35, counter * 0.40],
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Isometric TD Curve Steering, Centripetal Banking & Tube Crowd Lane
+// ---------------------------------------------------------------------------
+
+/// Steering parameters for `TubeAgent`.
+@derive(Copy)
+pub struct TubeConfig {
+    pub base_speed: f32 = 2.0
+    pub corridor_half_width: f32 = 0.85
+    pub lookahead: f32 = 0.9
+    pub r_min: f32 = 1.6
+    pub max_turn_rate: f32 = 5.5
+    pub bank_gain: f32 = 0.45
+    pub max_bank_rad: f32 = 0.24
+}
+
+/// State of one agent travelling along a `Route` tube.
+///
+/// Follows the `curve.blood` yaw convention (`yaw = atan2(dir.x, dir.z)` with Y-up, +Z forward):
+/// positive `yaw_rate` is a left turn (CCW viewed from above), and `bank` matches its sign
+/// (positive on left turn, negative on right turn; apply visual roll as `-bank` around local `+Z`).
+@derive(Copy)
+pub struct TubeAgent {
+    pub id: u64
+    pub dist: f32 = 0.0
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub yaw: f32 = 0.0
+    pub yaw_rate: f32 = 0.0
+    pub bank: f32 = 0.0
+    pub lane_offset: f32 = 0.0
+    pub speed_mul: f32 = 1.0
+    pub scale_mul: f32 = 1.0
+    pub phase_offset: f32 = 0.0
+}
+
+/// Spawns a `TubeAgent` at the start of `route` with deterministic hash-derived variation:
+/// `speed_mul` in `[0.96, 1.04]`, `scale_mul` in `[0.97, 1.03]`, `phase_offset` in `[0, 1)`,
+/// and `lane_offset` across `[-0.65, 0.65] * corridor_half_width`.
+pub fn TubeAgent.spawn(id: u64, route: Route, cfg: TubeConfig) -> TubeAgent {
+    let speed_mul = 0.96 + ik_hash01(id, 1) * 0.08
+    let scale_mul = 0.97 + ik_hash01(id, 2) * 0.06
+    let phase_offset = ik_hash01(id, 3)
+    let lane_offset = (ik_hash01(id, 4) * 2.0 - 1.0) * cfg.corridor_half_width * 0.65
+
+    let (p0, f0) = route.sample(0.0)
+    let fwd = ik_flat_norm(f0)
+    let use_fwd = if fwd.length_sq() > 1.0e-6 { fwd } else { math.Vec3.Z }
+    let right = math.Vec3.new(use_fwd.z, 0.0, -use_fwd.x)
+    let pos = p0.add(right.scale(lane_offset))
+    let yaw = std.f32.atan2(use_fwd.x, use_fwd.z)
+
+    TubeAgent {
+        id,
+        dist: 0.0,
+        pos,
+        vel: math.Vec3.ZERO,
+        yaw,
+        yaw_rate: 0.0,
+        bank: 0.0,
+        lane_offset,
+        speed_mul,
+        scale_mul,
+        phase_offset,
+    }
+}
+
+/// Advances a `TubeAgent` by `dt` seconds along `route`.
+///
+/// Combines lookahead pursuit with low-frequency wobble (`< 0.15 * corridor_half_width`),
+/// corrected Nav2 Regulated Pure Pursuit curvature slowdown (`clamp(R / r_min, 0.45, 1.0)`),
+/// soft inverse-distance neighbor separation clamped inside the corridor, capped angular
+/// velocity `max_turn_rate * speed_factor`, and smoothed centripetal banking.
+pub fn step_tube_agent(
+    mut a: TubeAgent,
+    route: Route,
+    speed_factor: f32,
+    neighbors: [math.Vec3],
+    cfg: TubeConfig,
+    dt: f32,
+) {
+    if dt <= 0.0 || route.length <= 1.0e-5 { return }
+    let half_w = cfg.corridor_half_width.max(0.0)
+    let sf = speed_factor.max(0.0)
+    let prev_pos = a.pos
+
+    let cur_d = ik_clamp(a.dist, 0.0, route.length)
+    let (_, c_fwd_raw) = route.sample(cur_d)
+    let c_fwd = ik_flat_norm(c_fwd_raw)
+    if cur_d >= route.length - 1.0e-4 || sf <= 1.0e-5 {
+        let damp = std.f32.exp(-10.0 * dt)
+        a.vel = math.Vec3.ZERO
+        a.yaw_rate = a.yaw_rate * damp
+        a.bank = a.bank * damp
+        return
+    }
+
+    let look_d = (cur_d + cfg.lookahead.max(0.1)).min(route.length)
+    let (l_pos, l_fwd_raw) = route.sample(look_d)
+    let l_fwd = ik_flat_norm(l_fwd_raw)
+    let use_l_fwd = if l_fwd.length_sq() > 1.0e-6 { l_fwd } else { c_fwd }
+    let l_right = math.Vec3.new(use_l_fwd.z, 0.0, -use_l_fwd.x)
+
+    // Estimate local and lookahead curvature via finite tangent difference.
+    let h = (cfg.lookahead * 0.35).max(0.15)
+    let back_d = (cur_d - h).max(0.0)
+    let ahead_d = (cur_d + h).min(route.length)
+    let (_, f_back_raw) = route.sample(back_d)
+    let (_, f_ahead_raw) = route.sample(ahead_d)
+    let f_back = ik_flat_norm(f_back_raw)
+    let f_ahead = ik_flat_norm(f_ahead_raw)
+
+    let ds_local = (ahead_d - back_d).max(0.05)
+    let dth_local = ik_wrap_rad(std.f32.atan2(f_ahead.x, f_ahead.z) - std.f32.atan2(f_back.x, f_back.z)).abs()
+    let kappa_local = dth_local / ds_local
+
+    let ds_look = (look_d - cur_d).max(0.05)
+    let dth_look = ik_wrap_rad(std.f32.atan2(use_l_fwd.x, use_l_fwd.z) - std.f32.atan2(c_fwd.x, c_fwd.z)).abs()
+    let kappa_look = dth_look / ds_look
+    let kappa = kappa_local.max(kappa_look)
+
+    // Corrected Nav2 Regulated Pure Pursuit: slow down when R < r_min.
+    let curve_scale = if kappa > 1.0e-4 && cfg.r_min > 0.0 {
+        let radius = 1.0 / kappa
+        ik_clamp(radius / cfg.r_min, 0.45, 1.0)
+    } else {
+        1.0
+    }
+
+    let speed = cfg.base_speed.max(0.0) * a.speed_mul * sf * curve_scale
+
+    // Gentle low-frequency lateral wobble strictly under 0.15 * corridor_half_width.
+    let wobble = std.f32.sin(cur_d * 0.9 + a.phase_offset * PI * 2.0) * (0.12 * half_w)
+
+    // Soft inverse-distance neighbor separation projected onto lateral axis.
+    let sep_radius = (half_w * 0.95).max(0.75)
+    let sep_lat: f32 = 0.0
+    for nb in neighbors {
+        let diff = ik_flat(a.pos.sub(nb))
+        let d = diff.length()
+        if d > 1.0e-5 && d < sep_radius {
+            let weight = (sep_radius - d) / (sep_radius * d.max(0.15))
+            sep_lat += diff.scale(weight / d).dot(l_right)
+        }
+    }
+    let desired_lat = ik_clamp(a.lane_offset + wobble + sep_lat * 0.45, -half_w, half_w)
+    let aim_pt = l_pos.add(l_right.scale(desired_lat))
+
+    let to_aim = ik_flat_norm(aim_pt.sub(a.pos))
+    let use_aim = if to_aim.length_sq() > 1.0e-6 { to_aim } else { use_l_fwd }
+    let target_yaw = std.f32.atan2(use_aim.x, use_aim.z)
+    let yaw_err = ik_wrap_rad(target_yaw - a.yaw)
+    let max_dtheta = cfg.max_turn_rate.max(0.0) * sf.max(0.1) * dt
+    let dtheta = ik_clamp(yaw_err, -max_dtheta, max_dtheta)
+    a.yaw = ik_wrap_rad(a.yaw + dtheta)
+    a.yaw_rate = dtheta / dt
+
+    let (sn, cs) = std.f32.sin_cos(a.yaw)
+    let step = math.Vec3.new(sn, 0.0, cs).scale(speed * dt)
+    let cand = a.pos.add(step)
+
+    let ds_est = step.dot(c_fwd).max(speed * dt * 0.25)
+    let min_d = (cur_d + speed * dt * 0.25).min(route.length)
+    let max_d = (cur_d + speed * dt * 1.75).min(route.length)
+    let next_d = (cur_d + ds_est).min(route.length)
+    // One-step arc-length refinement against the spline tangent, bounded so
+    // sharp chord corners at the outer corridor edge can never stall progress.
+    let (p_ref, f_ref_raw) = route.sample(next_d)
+    let f_ref = ik_flat_norm(f_ref_raw)
+    if f_ref.length_sq() > 1.0e-6 {
+        let corr = ik_flat(cand.sub(p_ref)).dot(f_ref)
+        next_d = ik_clamp(next_d + corr, min_d, max_d)
+    }
+
+    let (np, nf_raw) = route.sample(next_d)
+    let nf = ik_flat_norm(nf_raw)
+    let nr = math.Vec3.new(nf.z, 0.0, -nf.x)
+    let lat = ik_clamp(ik_flat(cand.sub(np)).dot(nr), -half_w, half_w)
+
+    a.dist = next_d
+    a.pos = math.Vec3.new(np.x + nr.x * lat, np.y, np.z + nr.z * lat)
+    a.vel = a.pos.sub(prev_pos).scale(1.0 / dt)
+
+    let speed_xz = math.Vec2.new(a.vel.x, a.vel.z).length()
+    let raw_bank = std.f32.atan(speed_xz * a.yaw_rate / 9.81) * cfg.bank_gain
+    let target_bank = ik_clamp(raw_bank, -cfg.max_bank_rad, cfg.max_bank_rad)
+    let alpha = 1.0 - std.f32.exp(-10.0 * dt)
+    a.bank = a.bank + (target_bank - a.bank) * alpha
+}
+
+// ---------------------------------------------------------------------------
+// 5. Deterministic Live Locomotion Quality Meter
+// ---------------------------------------------------------------------------
+
+/// One tick of world-space foot/pelvis/knee telemetry for `LocomotionMeter`.
+@derive(Copy)
+pub struct LocomotionSample {
+    pub pelvis_world: math.Vec3
+    pub l_foot_world: math.Vec3
+    pub r_foot_world: math.Vec3
+    pub l_contact: bool = false
+    pub r_contact: bool = false
+    pub l_knee_deg: f32 = 0.0
+    pub r_knee_deg: f32 = 0.0
+    pub floor_y: f32 = 0.0
+    pub dt: f32 = 0.016666668
+}
+
+/// Summary metrics reported by `LocomotionMeter.report`.
+@derive(Copy)
+pub struct LocomotionReport {
+    pub samples: u64 = 0
+    pub total_travel_m: f32 = 0.0
+    pub total_slide_m: f32 = 0.0
+    pub slide_mm_per_m: f32 = 0.0
+    pub fsr: f32 = 0.0
+    pub max_penetration_mm: f32 = 0.0
+    pub max_float_mm: f32 = 0.0
+    pub peak_knee_deg_per_sec: f32 = 0.0
+}
+
+/// Live deterministic accumulator for foot slide, FSR, ground penetration/float,
+/// and peak knee angular velocity (knee-pop detector).
+pub struct LocomotionMeter {
+    has_prev: bool = false
+    prev_pelvis: math.Vec3 = math.Vec3.ZERO
+    prev_l_foot: math.Vec3 = math.Vec3.ZERO
+    prev_r_foot: math.Vec3 = math.Vec3.ZERO
+    prev_l_contact: bool = false
+    prev_r_contact: bool = false
+    prev_l_knee_deg: f32 = 0.0
+    prev_r_knee_deg: f32 = 0.0
+    samples: u64 = 0
+    slide_frames: u64 = 0
+    total_travel_m: f32 = 0.0
+    total_slide_m: f32 = 0.0
+    max_penetration_mm: f32 = 0.0
+    max_float_mm: f32 = 0.0
+    peak_knee_deg_per_sec: f32 = 0.0
+}
+
+pub fn LocomotionMeter.new() -> LocomotionMeter {
+    LocomotionMeter {}
+}
+
+pub fn LocomotionMeter.record(mut m: LocomotionMeter, s: LocomotionSample) {
+    let lh = s.l_foot_world.y - s.floor_y
+    let rh = s.r_foot_world.y - s.floor_y
+    if lh < 0.0 { m.max_penetration_mm = m.max_penetration_mm.max(-lh * 1000.0) }
+    if rh < 0.0 { m.max_penetration_mm = m.max_penetration_mm.max(-rh * 1000.0) }
+    if s.l_contact && lh > 0.0 { m.max_float_mm = m.max_float_mm.max(lh * 1000.0) }
+    if s.r_contact && rh > 0.0 { m.max_float_mm = m.max_float_mm.max(rh * 1000.0) }
+
+    if m.has_prev && s.dt > 1.0e-6 {
+        let travel = ik_flat(s.pelvis_world.sub(m.prev_pelvis)).length()
+        m.total_travel_m += travel
+
+        let dl = ik_flat(s.l_foot_world.sub(m.prev_l_foot)).length()
+        let dr = ik_flat(s.r_foot_world.sub(m.prev_r_foot)).length()
+        if s.l_contact && m.prev_l_contact { m.total_slide_m += dl }
+        if s.r_contact && m.prev_r_contact { m.total_slide_m += dr }
+
+        let fsr_thresh = 0.025 * (60.0 * s.dt)
+        if (lh < 0.05 && dl > fsr_thresh) || (rh < 0.05 && dr > fsr_thresh) {
+            m.slide_frames += 1
+        }
+
+        let kl_vel = (s.l_knee_deg - m.prev_l_knee_deg).abs() / s.dt
+        let kr_vel = (s.r_knee_deg - m.prev_r_knee_deg).abs() / s.dt
+        m.peak_knee_deg_per_sec = m.peak_knee_deg_per_sec.max(kl_vel.max(kr_vel))
+        m.samples += 1
+    }
+
+    m.has_prev = true
+    m.prev_pelvis = s.pelvis_world
+    m.prev_l_foot = s.l_foot_world
+    m.prev_r_foot = s.r_foot_world
+    m.prev_l_contact = s.l_contact
+    m.prev_r_contact = s.r_contact
+    m.prev_l_knee_deg = s.l_knee_deg
+    m.prev_r_knee_deg = s.r_knee_deg
+}
+
+pub fn LocomotionMeter.report(m: LocomotionMeter) -> LocomotionReport {
+    let slide_mm_per_m = if m.total_travel_m > 1.0e-5 {
+        m.total_slide_m * 1000.0 / m.total_travel_m
+    } else {
+        0.0
+    }
+    let fsr = if m.samples > 0 {
+        m.slide_frames.to_f32() / m.samples.to_f32()
+    } else {
+        0.0
+    }
+    LocomotionReport {
+        samples: m.samples,
+        total_travel_m: m.total_travel_m,
+        total_slide_m: m.total_slide_m,
+        slide_mm_per_m,
+        fsr,
+        max_penetration_mm: m.max_penetration_mm,
+        max_float_mm: m.max_float_mm,
+        peak_knee_deg_per_sec: m.peak_knee_deg_per_sec,
+    }
+}
