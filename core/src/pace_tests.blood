@@ -1,0 +1,63 @@
+namespace b3d
+
+@derive(Copy)
+priv struct BudgetModel {}
+
+// Keep the ordered probes in half milliseconds. Two prefixes can show the
+// same quality and still make different decisions on the next interval.
+@derive(Eq, Hash)
+priv struct BudgetWindow {
+    probes: Vec<u32> = []
+    level: i32 = 2
+    warm: bool = false
+}
+
+impl verify.Model<BudgetWindow, u32> for BudgetModel {
+    fn init(_m: Self, mut out: Vec<BudgetWindow>) { out.push(BudgetWindow {}) }
+
+    fn actions(_m: Self, s: BudgetWindow, mut out: Vec<u32>) {
+        if s.probes.len() < 5 {
+            for probe in [32u32, 67, 90, 2000] { out.push(probe) }
+        }
+    }
+
+    fn step(_m: Self, s: BudgetWindow, probe: u32) -> Option<BudgetWindow> {
+        if s.probes.len() >= 5 { return .None }
+        let probes = s.probes.clone()
+        probes.push(probe)
+        let p = FrameBudget {}
+        for value in probes {
+            p.observe(value.to_f64() / 2.0)
+            p.observe(0.0)
+            p.observe(-1.0)
+            p.observe(1001.0)
+            for _ in 0..8 { p.observe(17.0) }
+        }
+        .Some(BudgetWindow { probes, level: p.level, warm: p.overrun() })
+    }
+
+    fn check(_m: Self, s: BudgetWindow, mut broken: Vec<verify.FailureId>) {
+        if s.probes.len() == 0 { return }
+        // Even the slowest prefix is below 900 ms at frame 44. Sort the
+        // accepted intervals and sum all but one maximum in integer units.
+        let frames: Vec<u32> = []
+        for value in s.probes {
+            frames.push(std.num.min(value, 90))
+            for _ in 0..8 { frames.push(34) }
+        }
+        frames.sort()
+        let total = 0u64
+        for i in 0..frames.len()-1 { total += frames[i].to_u64() }
+        let slow = total > 37 * (frames.len()-1)
+        let closed = frames.len() == 45
+        let level: i32 = if closed && slow { 1 } else { 2 }
+        if s.level != level || s.warm != (slow && !closed) {
+            broken.push(verify.FailureId.invariant("FrameBudget", .Custom("probes ${s.probes} (half ms): level ${s.level}, overrun ${s.warm}")))
+        }
+    }
+}
+
+test "automatic quality warms and drops only above the trimmed frame budget" {
+    let space = verify.spec<BudgetModel, BudgetWindow, u32>(BudgetModel {}).explore(.{ name: "Auto" })
+    assert space.states_len() == 1365 && space.generated_edges() == 1364
+}

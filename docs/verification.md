@@ -4,7 +4,57 @@ Use Linux with [the build prerequisites](../README.md#build). Run from the
 engine checkout. Keep the compiler at the version in `workspace.blood`.
 Use a new output directory for each baseline.
 
+## Focused feedback
+
+```sh
+tools/verify --fast core/src/pace.blood core/src/pace_tests.blood
+tools/verify --lint
+```
+
+Pass the relevant test files or directories to `--fast`. It runs Blood with
+fresh verdicts and reports selected and executed counts. An empty, skipped
+or incomplete run fails. It does not choose tests from the Git diff.
+
+The [Auto model](../core/src/pace_tests.blood) uses Blood's test-only
+`verify` package. It replays each prefix through `FrameBudget.observe`
+from High. Each block has one probe (16, 33.5, 45 or 1000 ms), three
+ignored intervals (0, −1, 1001 ms) and eight 17 ms frames. An independent
+integer sum after clipping, sorting and removing one maximum checks the
+quality level and `overrun()` at each block boundary. Exploration must
+finish all 1,365 prefixes including the root (1,364 edges). This covers
+the first 45 accepted frames, excluding early timeouts, later promotion
+trials, display caps and actual GPU timings.
+
+Negative control in a disposable copy: change `average >` to `average >=`
+in `let too_slow` in [pace.blood](../core/src/pace.blood) and run the
+model file alone. Five 33.5 ms probes (`[67, 67, 67, 67, 67]` in half
+milliseconds) give exactly 18.5 ms after trimming. Dropping to Medium
+there must fail.
+
+`--lint` lists warnings with locations and counts advice separately.
+Warnings are advisory. A failed command, errors or missing evidence exit
+nonzero. To compare with a base, save its report outside both checkouts:
+
+```sh
+# On the base revision; Blood exits 1 when it reports warnings.
+tools/build.sh lint --json core/ app/ web/ pack/ games/ > ../base-lint.json
+# In the candidate checkout, supply the path to that report.
+tools/verify --lint ../base-lint.json
+```
+
+Comparison counts occurrences by rule, file, definition, snippet and
+message. Moving a line alone does not mark it new. Use the same toolchain
+and directories for both reports. CI reports the candidate's findings
+in an advisory step. It does not compare baselines or block on warnings.
+
+For audio and WebGL event ordering, see the optional
+[TLA+ model and Tear reproducer](../tests/lifecycle/README.md).
+
 ## No graphics device
+
+On a clean commit `tools/verify --pre-pr` runs the following headless
+checks. Add `--browser` to include the standalone consumer's Playwright
+checks in the same build. Run lint and the renderer suite separately.
 
 ```sh
 tools/build.sh check
