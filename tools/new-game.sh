@@ -62,7 +62,7 @@ if [[ -n $dest ]]; then
   starter=engine/games/starter
   cat > workspace.blood <<'EOF'
 Workspace {
-    toolchain: "0.0.24"
+    toolchain: "0.0.25"
     members: [
         "engine/core", "engine/app", "engine/web", "engine/pack"
         "game", "game/rules", "game/web"

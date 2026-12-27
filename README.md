@@ -6,7 +6,7 @@ A 3D scene runtime and renderer for agents, written in [Blood](https://github.co
 
 ## Start a game in its own repository
 
-With Git, Blood 0.0.24, clang and the WebAssembly linker on Linux, run
+With Git, Blood 0.0.25, clang and the WebAssembly linker on Linux, run
 these commands from a checkout of the engine. Pick an empty destination.
 
 ```sh
@@ -37,7 +37,7 @@ Every surface has normal, roughness-metallic and occlusion maps, painted by the 
 
 ## Build
 
-Linux with a Vulkan driver, Blood 0.0.24, clang, the X11 development files, `curl` and `unzip`.
+Linux with a Vulkan driver, Blood 0.0.25, clang, the X11 development files, `curl` and `unzip`.
 
 ```bash
 tools/build.sh          # build/blood-3d and build/lamplighter and the other games, with libwgpu_native.so beside them
