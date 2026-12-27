@@ -1,0 +1,28 @@
+namespace b3d
+
+test "actor evidence follows identities over pooled meshes, cuts and declared holds" {
+    let mask = image.Image { w: 3, h: 1, pixels: [0,0,0,255, 0,255,0,255, 0,0,0,255] }
+    let lit = image.Image { w: 3, h: 1, pixels: [20,20,10,255, 220,20,30,255, 20,20,10,255] }
+    let filled = image.Image { w: 3, h: 1, pixels: [20,20,10,255, 20,20,10,255, 20,20,10,255] }
+    let r = actor_rules(js(r#"{"min_visible":1,"max_turn":5,"max_step":0.1,"max_scale_step":0.1,"min_edge":20,"max_fx":80,"moving_rig":true}"#))?
+    let row = js(r##"{"node":"a","track":4,"maskColor":"#00ff00","isolated":2,"visible":1,"submitted":1,"world":[0,0,0],"scale":[1,1,1],"rotation":[0,359,0],"rig":"pose1"}"##)
+    for tick in 0u64..6 {
+        let change = match tick {
+            1 => js(r#"{"node":"b","world":[0.08,0,0],"rotation":[0,1,0],"rig":"pose2"}"#)
+            3 => js(r#"{"world":[3,0,0],"scale":[2,1,1],"rotation":[0,43,0]}"#)
+            4 => js(r#"{"track":5,"world":[30,0,0]}"#)
+            5 => js(r#"{"world":[32,0,0],"scale":[3,1,1],"rotation":[20,40,60]}"#)
+            _ => obj().done()
+        }
+        row = merged(row,change)
+        let data = obj().put("width",count(3)).put("height",count(1)).put("subjects",list([row.clone()])).done()
+        let frame = obj().put("coverage",data).put("tick",count(tick)).done()
+        review_actors(mut r,frame,"lit-$tick.png",if tick == 3 { filled } else { lit },mask,.Some(lit.clone()),tick == 5,tick == 2)?
+        if tick == 2 { assert whole(actor_summary(r)?,"errors",1) == 0 }
+    }
+    let result = actor_summary(r)?
+    assert whole(result,"errors",0) == 6 && whole(result,"pairs",0) == 3
+    assert whole(at(result,"largestFxChange"),"tick",0) == 3
+    assert whole(at(result,"weakestEdge"),"tick",0) == 3
+    assert [word(f,"code") for f in items(at(result,"findings"))] == ["weak_edge","fx_change","max_step","max_turn","max_scale_step","rig_hold"]
+}

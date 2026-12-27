@@ -33,8 +33,7 @@ Check `errors` in the JSON. As with `validate`, a completed measurement
 returns success even when limits fail. Each entry under `metrics` reports
 the worst `value`, `tick`, pixel `box`, and corresponding `ticks` and
 `files` in comparison order. `severity` is `info` without a limit, `ok`
-inside it (including equality), or `error` outside it. Only requested
-limits count towards `errors`. An invalid capture or an expectation with
+inside it (including equality), or `error` outside it. An invalid capture or an expectation with
 no eligible samples fails the command (CLI exit 1, MCP `isError`).
 
 Distances are mean absolute differences over RGB channels in displayed
@@ -57,13 +56,59 @@ first and last intervals of equal length. Unavailable metrics are omitted.
 These checks sample pixels; they cannot establish continuity between
 captures, live frame pacing or artistic intent.
 
+## Pauses, actors and effects
+
+Use `--holds '[42,43]'` when 42 must match the preceding captured frame
+and 43 must match 42. These pairs break freeze runs. A changed RGB channel
+anywhere in the box fails a hold. Use `--no-hud` at capture time if a
+pause menu is supposed to change. Camera moves still change the picture.
+
+```sh
+node tools/web-frame.mjs dist/starter.html build/actor --keys '12 a' \
+  --at 10,11,12 --quality high --inspect hero --without-fx
+build/blood-3d sequence build/actor/report.json --actors '{"min_visible":1}'
+```
+
+Repeat with `--omit hero@11` in the capture command. With `--actors '{}'`
+the review reports `not_submitted` at tick 11: the actor covers pixels in
+isolation but had no opaque camera draw. Check for intentional culling.
+An actor fully blocked by another draw also has zero visible pixels, but
+does not fail this check. `longestOcclusion` counts **successive samples**
+in which the same subject was submitted yet fully occluded. It includes
+the blockers at the end of that run. Cuts and missing samples break runs.
+See [how the masks work](rendering.md#inspect-a-moving-actor).
+
+Actor rules apply to all selected subjects in the full frame, independent
+of `box`. Use a separate run for actors with different expectations.
+
+| `actors` key | Expected result |
+| --- | --- |
+| `required_tracks` | Each listed nonzero gameplay ID occurs exactly once in every sample. Use IDs expected by the simulation. Omit the rule across spawn and retirement. |
+| `min_visible` | At least this many opaque scene pixels. Pixel counts depend on the internal target size, including supersampling. |
+| `foot_y` | `[min,max]` for the lowest posed vertex in world metres. Include expected compression or bounce. Use only if mesh bounds are a meaningful contact proxy. |
+| `max_step`, `max_turn`, `max_scale_step` | World distance, largest local Euler component change in degrees (shorter arc), or largest local scale component change per input tick. Each uses the mean step across a sampled interval. |
+| `moving_rig` | When true, require a changed sampled bone pose for each comparable, unheld pair. Use for moving rigs, excluding intentional stepped poses. |
+| `min_edge` | Mean strongest-channel RGB difference across four-connected silhouette edges in the displayed PNG, from 0 to 255. |
+| `max_fx` | Mean strongest-channel change over visible mask pixels versus the paired `--without-fx` picture, from 0 to 255. |
+
+The last two are heuristics. Colours are sampled at mask pixel centres;
+HUD, upscaling, neighbouring objects and light spill can affect the result.
+A high change can improve visibility. Inspect `weakestEdge`, `largestFxChange`
+and their images before setting limits. `actors.findings` keeps the first
+32 violations; the top-level `errors` counts all violations. Motion follows
+nonzero `track`, falling back to node ID. On holds, comparable transforms
+and rig digests must stay still. Poses cannot show which part of a foot
+was planted or whether the intended material was used.
+
 ## Matching a run
 
 Use a fresh output directory. `sequence` requires increasing `frames[].tick`
 and checks every `lit-0000.png`, `lit-0001.png`, … against `imageSha256`
 and `viewport` or `clip`. It ignores other views and files outside the
 manifest. Leftover pictures cannot fill missing digest entries or rescue
-a states-only or incomplete report. `images_checked` covers lit PNGs only.
+a states-only or incomplete report. With `actors`, the tool also checks
+the ID masks, visible counts and paired effect images. It requires
+uncropped frames and keeps one mask and at most one quiet image at a time.
 
 Pass `--html_sha256` with the expected standalone HTML digest and `--ticks`
 with the exact expected tick list to reject a different build or sampling
