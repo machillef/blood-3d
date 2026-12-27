@@ -163,7 +163,7 @@ Run the default build again before sharing or verifying the offline file.
 
 ### Browser game tools
 
-For a 2D game, [draw and pick animated sprites](docs/sprites.md) with `Stage.sprites`. The [Sunfin example](games/sunfin) builds its own reef and fish atlas. Both hosts run the game rules. Sprite rendering requires WebGL2.
+For a 2D game, [draw and pick animated sprites](docs/sprites.md) with `Stage.sprites`. The [Sunfin example](games/sunfin) builds its own reef and fish atlas. Both Vulkan and WebGL2 draw the ordered layer in one batch, with the same picking rules. Run `build/sunfin` or open `dist/sunfin.html` after building.
 
 Use `--save FILE` and `--load FILE` to carry a checkpoint between scripted runs. Browser scripts use a dedicated test slot and start from an empty journal by default.
 

@@ -3,8 +3,9 @@
 `Stage.sprites` draws an ordered layer after the 3D composite and before
 the HUD in Vulkan and WebGL2. Set `clear` to a background colour to skip
 the 3D passes, even with an empty list. Native `--keys ... --out ...`
-pictures include the sprites at the last requested tick and omit the
-window HUD. Scripts without `--out` still run without a GPU.
+pictures include the sprites at the last requested tick. Add
+[`--hud 900x360`](native-hud.md) to capture the window layout and
+text over the sprites. Scripts without `--out` still run without a GPU.
 
 When `items` is nonempty, native replay snapshots and browser `tell()`
 also return `sprite_hash`. It covers the logical size, clear mode and
