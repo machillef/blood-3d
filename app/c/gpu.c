@@ -38,7 +38,7 @@ static WGPUBuffer overlay;
 static size_t overlay_room, overlay_count;
 static WGPUPipelineLayout scene;
 static uint32_t width, height, *draws, *draw_looks, draw_count, passes, smooth_floor, silhouettes, blended;
-enum { MARKED = 1, BLENDED = 2 };  // DEPTH_CLASS in frame.blood
+enum { MARKED = 1, BLENDED = 2, PRIORITY_MARK = 4 };  // DEPTH_CLASS in frame.blood
 static int rebind;
 static char error[600];
 
@@ -106,8 +106,8 @@ static WGPURenderPipeline pipeline(Pipe p) {
   if (p.depth == CAMERA_DEPTH && !p.no_write) {
     ds.stencilWriteMask = ds.stencilReadMask = 255;
     ds.stencilFront = ds.stencilBack = (WGPUStencilFaceState){
-        .compare = p.silhouette ? WGPUCompareFunction_Equal : WGPUCompareFunction_Always,
-        .passOp = p.silhouette ? WGPUStencilOperation_IncrementClamp : WGPUStencilOperation_Replace};
+        .compare = p.silhouette ? WGPUCompareFunction_Greater : WGPUCompareFunction_Always,
+        .passOp = WGPUStencilOperation_Replace};
     if (p.silhouette) {
       ds.depthCompare = WGPUCompareFunction_Greater;
       ds.depthWriteEnabled = WGPUOptionalBool_False;
@@ -348,7 +348,7 @@ uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const
       camera_pipes[mode] = pipeline((Pipe){"part_vs", mode ? "solid_fs" : "part_fs", HDR, CAMERA_DEPTH, 4, 1, .layout = scene, .cull = cull});
       if (!camera_pipes[mode] || error[0]) return fail("cannot start camera pipeline");
     }
-    silhouettes |= draws[i * DRAW + DRAW - 1] == MARKED;
+    silhouettes |= draws[i * DRAW + DRAW - 1] & (MARKED | PRIORITY_MARK);
     blended |= draws[i * DRAW + DRAW - 1] == BLENDED;
   }
   if (silhouettes && !silhouette_pipe)
@@ -371,7 +371,7 @@ static void send(WGPUCommandEncoder enc) {
 }
 // Draws the parts in `only`, or all of them, or those that do mirror the scene or do not. `side` goes to the shader with each part.
 // A null pipe selects the camera pipeline of each draw in submission order.
-enum { DULL, MIRROR, ALL, SILHOUETTE, AFTER = 4 };
+enum { DULL, MIRROR, ALL, SILHOUETTE, AFTER = 4, PRIORITY_SILHOUETTE = 8 };
 static void draw_parts(WGPURenderPassEncoder p, WGPURenderPipeline pipe, WGPUBindGroup group, const uint32_t *only, uint32_t n, uint32_t side, uint32_t which) {
   if (!n) return;
   if (pipe) wgpuRenderPassEncoderSetPipeline(p, pipe);
@@ -379,12 +379,14 @@ static void draw_parts(WGPURenderPassEncoder p, WGPURenderPipeline pipe, WGPUBin
   wgpuRenderPassEncoderSetVertexBuffer(p, 0, verts, 0, WGPU_WHOLE_SIZE);
   wgpuRenderPassEncoderSetIndexBuffer(p, indices, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
   uint32_t last = ~0u, ref = ~0u, which_light = which & ~AFTER;
+  uint32_t mark = which == SILHOUETTE ? MARKED : which == PRIORITY_SILHOUETTE ? PRIORITY_MARK : 0;
+  if (mark) wgpuRenderPassEncoderSetStencilReference(p, mark);
   WGPURenderPipeline current = pipe;
   for (uint32_t k = 0; k < n; k++) {
     uint32_t i = only ? only[k] : k, *d = draws + i * DRAW;
     if (which_light < ALL && (d[DRAW - 2] & 1) != which_light) continue;
-    if (which == SILHOUETTE) {
-      if (d[DRAW - 1] != MARKED) continue;
+    if (mark) {
+      if (d[DRAW - 1] != mark) continue;
     } else if (silhouettes && group == scene_group) {
       if ((d[DRAW - 1] == BLENDED) != !!(which & AFTER)) continue;
       if (!(which & AFTER) && ref != d[DRAW - 1]) wgpuRenderPassEncoderSetStencilReference(p, ref = d[DRAW - 1]);
@@ -431,7 +433,9 @@ uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *came
   if (silhouettes) wgpuRenderPassEncoderSetStencilReference(p, 0);
   draw_screen(p, rays && smooth_floor ? mirror_floor_pipe : floor_pipe, plain_group, 6);
   if (silhouettes) {
-    draw_parts(p, silhouette_pipe, scene_group, camera, seen, 0, SILHOUETTE);
+    // Highest priority first: the winning tint replaces the stencil and locks the sample.
+    if (silhouettes & PRIORITY_MARK) draw_parts(p, silhouette_pipe, scene_group, camera, seen, 0, PRIORITY_SILHOUETTE);
+    if (silhouettes & MARKED) draw_parts(p, silhouette_pipe, scene_group, camera, seen, 0, SILHOUETTE);
     // Stochastic glass writes depth for each surviving sample. Let it
     // cover the completed tint without turning the pane into a wall.
     if (blended) {

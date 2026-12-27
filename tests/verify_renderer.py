@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 
 from test_program import (ROOT, atlas_pair, behind_wall, board, channel, check_channel, check_rain,
-                          check_glass, check_silhouette, inclined_glass,
+                          check_glass, check_priority, check_silhouette, inclined_glass, priority_wall,
                           lacquer, light_chart, pixels, rain_plate, reflected_chart, check_reflected_chart,
                           reflector, rough_reflector, check_spot, spotlight)
 
@@ -139,6 +139,35 @@ class Renderer(unittest.TestCase):
         self.nodes.extend(actors)
         for quality in ("low", "high"):
             check_silhouette(self, self.picture("200x120", "0,60,200,1", quality=quality, **scene)[0])
+
+    def test_priority_silhouette(self):
+        actors, scene = priority_wall()
+        self.nodes.extend(actors)
+        for quality in ("low", "high"):
+            image = self.picture("200x120", None, inspect="actor3,actor4", quality=quality, **scene)
+            check_priority(self, image[60])
+            frame = json.loads((self.dir / "report.json").read_text())["frames"][0]
+            front, behind = frame["coverage"]["subjects"]
+            self.assertGreater(front["visible"], 0)
+            self.assertEqual(behind["visible"], 0)
+            self.assertEqual(behind["blockedBy"], [{"node": "actor3", "pixels": behind["isolated"]}])
+
+    def test_priority_silhouette_under_floor_preserves_cutouts(self):
+        # No ordinary marks. Only the solid can tint the floor. The cutout
+        # fails its alpha test and the glass belongs to a later pass.
+        board(self.dir / "hole.glb", alphaMode="MASK", alphaCutoff=.5,
+              pbrMetallicRoughness=dict(baseColorFactor=[1, 1, 1, .25]))
+        mark = dict(silhouette="#ff0000", silhouette_priority=True)
+        box = dict(kind="box", size=[.75, .7, .25], bevel=0)
+        self.nodes.extend([
+            dict(id="solid", position=[-1.3, -1, 0], shape=box, material=mark),
+            dict(id="cut", position=[0, -1.3, 0], scale=.35, shape=dict(kind="model", file="hole.glb"), material=mark),
+            dict(id="pane", position=[1.3, -1, 0], shape=box, material=dict(mark, opacity=.5)),
+        ])
+        row = self.picture("240x120", "0,60,240,1", floor=True, sun=dict(intensity=0),
+                           camera=dict(eye=[0, 4, 6], target=[0, -.8, 0], fov=30))[0]
+        self.assertGreater(max(r - g for r, g, b in row[:100]), 65)
+        self.assertLess(max(r - g for r, g, b in row[100:]), 6)
 
     def test_glass_is_not_an_opaque_silhouette_blocker(self):
         actors, scene = behind_wall()
