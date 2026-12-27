@@ -150,9 +150,12 @@ at 1280×720, High, DPR 1. The X position of the left crate should stay fixed.
 The phase, reported XZ, orange capsule in the composited PNG and its signed
 steps must agree. The displayed position is independent of the pose hash,
 which includes the tick. A separate W+D run checks diagonal speed in world
-coordinates. In the live loop, compare `live-start.png` and `live-stop.png`
-with the observed displacement. The walker must stay put after release
-while the game advances at least four more ticks.
+coordinates. In the live loop, compare `live-start.png`, `live-release.png`
+and `live-stop.png` with the observed displacement. The key-up listener
+records the walker immediately and holds the next animation callback for
+the release screenshot. The last live render must already show the correct
+position. After resuming, the walker and capsule must stay put while the
+game advances at least four more ticks. Each browser wait has a 30 s limit.
 
 On Chromium with SwiftShader the opening capsule occupied 3,160–3,254 pixels
 and moved 5–6 pixels per step. The area and position tolerances apply to this

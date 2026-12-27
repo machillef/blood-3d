@@ -96,6 +96,7 @@ function grade(frames) {
 
 export async function checkStarterMotion(browser, html, out, ldr) {
   const page = await browser.newPage({ offline:true, viewport:{ width:1280, height:720 }, deviceScaleFactor:1 });
+  page.setDefaultTimeout(30000);
   const url = pathToFileURL(html).href;
   const report = { complete:false, browser:browser.version(), htmlSha256:createHash("sha256").update(readFileSync(html)).digest("hex"),
     input:"12 d, 4", forcedLdr:!!ldr, frames:[], errors:[] };
@@ -156,6 +157,20 @@ export async function checkStarterMotion(browser, html, out, ldr) {
     assert.ok(Math.abs(x-axis) <= .001 && Math.abs(z-(2.5-axis)) <= .001, `diagonal: ${x},${z}`);
 
     // Observe the real loop separately. Wall time bounds the test, never distance.
+    await page.addInitScript(() => {
+      // Hold the next animation callback only while photographing key-up.
+      // No advance() or redraw: the last live render must already be correct.
+      const raf = window.requestAnimationFrame.bind(window);
+      window.requestAnimationFrame = callback => raf(function frame(now) {
+        if (window.holdRelease) raf(frame);
+        else callback(now);
+      });
+      addEventListener("keyup", event => {
+        if (event.code !== "KeyD") return;
+        window.releaseState = __B3D.tell();
+        window.holdRelease = true;
+      }, true);
+    });
     await open(false);
     await page.waitForFunction(() => __B3D.tell().tick > 0);
     assert.equal(await page.evaluate(() => __B3D.quality()), "high");
@@ -164,17 +179,28 @@ export async function checkStarterMotion(browser, html, out, ldr) {
     await page.keyboard.down("d");
     await page.waitForFunction(x => __B3D.tell().game.at[0] > x, before.game.at[0]);
     await page.keyboard.up("d");
-    const released = await page.evaluate(() => __B3D.tell());
+    const released = await page.evaluate(() => window.releaseState);
+    assert.ok(released, "No KeyD release");
+    const boundary = await capture("live-release", true);
+    report.live = { before, released, start, boundary };
+    const held = await page.evaluate(() => {
+      window.holdRelease = false;
+      return __B3D.tell();
+    });
+    assert.equal(held.tick, released.tick, "Advanced during release capture");
     await page.waitForFunction(t => __B3D.tell().tick >= t+4, released.tick);
     const stop = await capture("live-stop", true);
     const after = await page.evaluate(() => __B3D.tell());
-    report.live = { before, released, after, start, stop };
+    Object.assign(report.live, { after, stop });
     assert.deepEqual(before.game.at, [0,0,2.5]);
     assert.equal(after.game.phase,"play");
     const distance = released.game.at[0];
     assert.ok(distance > 0 && distance <= (released.tick-before.tick)*3.4/60 + .001);
     assert.deepEqual(after.game.at, released.game.at);
-    assert.ok(position(stop,distance,"live stop").x > position(start,0,"live start").x);
+    const atRelease = position(boundary,distance,"live release");
+    const stopped = position(stop,distance,"live stop");
+    assert.ok(atRelease.x > position(start,0,"live start").x);
+    assert.ok(Math.hypot(stopped.x-atRelease.x,stopped.y-atRelease.y) <= 2, "Slide after key-up");
     assert.deepEqual(report.errors, []);
     report.complete = true;
   } catch (error) {
