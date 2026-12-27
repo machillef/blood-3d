@@ -149,8 +149,10 @@ at 60 Hz travels 0.680 m. The opening camera projects that to about 65 pixels
 at 1280×720, High, DPR 1. The X position of the left crate should stay fixed.
 The phase, reported XZ, orange capsule in the composited PNG and its signed
 steps must agree. The displayed position is independent of the pose hash,
-which includes the tick. A separate W+D run checks diagonal speed. Real-time
-input must move and stop the hero while the game keeps ticking.
+which includes the tick. A separate W+D run checks diagonal speed in world
+coordinates. In the live loop, compare `live-start.png` and `live-stop.png`
+with the observed displacement. The walker must stay put after release
+while the game advances at least four more ticks.
 
 On Chromium with SwiftShader the opening capsule occupied 3,160–3,254 pixels
 and moved 5–6 pixels per step. The area and position tolerances apply to this
@@ -162,5 +164,5 @@ hero node's X **after** copying the walker position on ticks 6–8. Rebuild the
 offline file. Expect `screen position at 6` while `game.at` and the last
 image remain correct. Covering the corridor with an opaque DOM panel on
 tick 7 must fail visibility even with correct WebGL pixels. Dropping D key-up
-must fail at 13. Restore and rebuild. The built-in repeated-image check
-exercises the detector alone.
+must fail at 13. Restore and rebuild. The built-in control substitutes the
+body measurements from step 3 at step 6. It tests the grader alone.
