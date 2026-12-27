@@ -174,16 +174,24 @@ try {
       for (let i=0; i<31; i++) play("loud");
       play("low"); play("cue"); play("cue");
       const ids = [...voices].map(v => v.id);
-      const rate = [...voices].find(v => v.id === "cue").source.playbackRate.value;
+      const cue = [...voices].find(v => v.id === "cue").source;
+      const rate = cue.playbackRate.value;
+      const ended = new Promise(resolve => cue.addEventListener("ended", resolve, { once:true }));
       calls.audio_muted(true);
       volume("master",0.5);
-      const muted = actx.suspend(0.05), recovered = actx.suspend(0.5);
+      const muted = actx.suspend(0.05), released = actx.suspend(0.15), recovered = actx.suspend(0.5);
       const done = actx.startRendering();
       await muted;
       const duck = ducking.gain.value;
       calls.audio_muted(false);
       volume("sfx",0);
       volume("music",0);
+      await actx.resume();
+      // The cue ends at ~114 ms. Offline rendering can race past the
+      // main-thread ended handler that schedules the gain recovery.
+      await released;
+      await Promise.race([ended, new Promise((_, reject) =>
+        setTimeout(() => reject(Error("Missing cue end")), 5000))]);
       await actx.resume();
       await recovered;
       const masterLevel = master.gain.value, recovery = ducking.gain.value;
@@ -199,7 +207,7 @@ try {
     assert.equal(mix.rate,0.875);
     assert.equal(mix.ids.filter(id => id === "cue").length,1);
     assert(!mix.ids.includes("legacy"));
-    assert(mix.duck < 0.26 && mix.recovery > 0.99);
+    assert(mix.duck < 0.26 && mix.recovery > 0.99, JSON.stringify(mix));
     assert(Math.abs(mix.masterLevel - 0.5) < 0.001);
     assert(mix.muted === 0 && mix.audible > 0.001 && mix.sfx < 0.00001, JSON.stringify(mix));
     await audio.close();
