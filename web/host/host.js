@@ -156,20 +156,24 @@ function makeFbo(kind, w, h) {
 
 // Sampler objects follow the unit, even when a subsequent pass replaces
 // its texture. Restore the texture's own filter and comparison settings.
-const samplers = [];
+const samplers = [], bindings = [];
 function bindTexture(unit, texture, sampler = null) {
-  gl.activeTexture(gl.TEXTURE0 + unit);
   if ((samplers[unit] ?? null) !== sampler) {
     gl.bindSampler(unit, sampler);
     samplers[unit] = sampler;
   }
+  // Uploads and framebuffer allocation bind directly on scratch unit 15.
+  // On other units identical material slots often span hundreds of parts.
+  if (unit !== 15 && bindings[unit] === texture) return;
+  bindings[unit] = texture;
+  gl.activeTexture(gl.TEXTURE0 + unit);
   gl.bindTexture(gl.TEXTURE_2D, texture);
 }
 
 // A restored context invalidates every GL object, including extension handles.
 // Blood sees a new generation and resends the assets on the next draw.
 function createResources() {
-  progs.length = locs.length = samplers.length = 0;
+  progs.length = locs.length = samplers.length = bindings.length = 0;
   for (const key in fbos) delete fbos[key];
   texs.clear();
   vaosByBase.clear();
@@ -484,7 +488,7 @@ const calls = {
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, makeFbo(kind, w, h).fb);
   },
-  gl_mipmap() { gl.generateMipmap(gl.TEXTURE_2D); },
+  gl_mipmap(unit = 0) { gl.activeTexture(gl.TEXTURE0 + unit); gl.generateMipmap(gl.TEXTURE_2D); },
   gl_bind_fbo_tex(unit, kind) {
     if (kind === 24) return bindTexture(unit, fbos[1].tex, casterDepth);
     if (kind === 6) return bindTexture(unit, fbos[2].depth);
