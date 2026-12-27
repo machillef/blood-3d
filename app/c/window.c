@@ -20,7 +20,7 @@ uint32_t b3d_window(const char *title, size_t len, uint32_t w, uint32_t h) {
   XStoreName(display, window, name);
   quit = XInternAtom(display, "WM_DELETE_WINDOW", False);
   XSetWMProtocols(display, window, &quit, 1);
-  XSelectInput(display, window, KeyPressMask | KeyReleaseMask | FocusChangeMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | StructureNotifyMask);
+  XSelectInput(display, window, KeyPressMask | KeyReleaseMask | FocusChangeMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | EnterWindowMask | LeaveWindowMask | StructureNotifyMask);
   // A key that is held down must not look as if it were let go again and again.
   XkbSetDetectableAutoRepeat(display, True, NULL);
   XMapWindow(display, window);
@@ -34,6 +34,8 @@ WGPUSurface b3d_surface(WGPUInstance instance) {
 }
 // Fills in: turn x, turn y, slide x, slide y (pixels dragged with the left and the right button), wheel steps, last key, width, height,
 // pointer x, pointer y, buttons held, buttons pressed since the last call (1 left, 2 right, 4 middle).
+// Games request a 13th value: return at each button edge (1) or focus loss (-1).
+// Drain again before ticking. A later move in the queue cannot retarget a press.
 uint32_t b3d_events(float *out, size_t n) {
   static int x, y, buttons;
   if (n < 12) return 0;
@@ -54,6 +56,7 @@ uint32_t b3d_events(float *out, size_t n) {
     }
     // The release goes to another window, so nothing would ever let go.
     if (e.type == FocusOut) memset(held, 0, sizeof held), buttons = 0;
+    if (n > 12 && (e.type == EnterNotify || e.type == LeaveNotify)) x = e.xcrossing.x, y = e.xcrossing.y;
     if ((e.type == ButtonPress || e.type == ButtonRelease) && e.xbutton.button <= 3) {
       int bit = e.xbutton.button == 1 ? 1 : e.xbutton.button == 3 ? 2 : 4;
       if (e.type == ButtonPress) buttons |= bit, pressed |= bit, x = e.xbutton.x, y = e.xbutton.y;
@@ -64,6 +67,11 @@ uint32_t b3d_events(float *out, size_t n) {
       int slide = e.xmotion.state & (Button2Mask | Button3Mask);
       if (e.xmotion.state & (Button1Mask | Button2Mask | Button3Mask)) out[slide ? 2 : 0] += e.xmotion.x - x, out[slide ? 3 : 1] += e.xmotion.y - y;
       x = e.xmotion.x, y = e.xmotion.y;
+    }
+    if (n > 12 && e.type == FocusOut) { out[12] = -1; break; }
+    if (n > 12 && (e.type == ButtonPress || e.type == ButtonRelease)) {
+      x = e.xbutton.x, y = e.xbutton.y, out[12] = 1;
+      break;
     }
   }
   out[6] = width, out[7] = height, out[8] = x, out[9] = y, out[10] = buttons, out[11] = pressed;

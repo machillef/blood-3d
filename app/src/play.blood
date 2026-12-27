@@ -87,30 +87,41 @@ priv fn play_game<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env
     code
 }
 
-priv fn run<G: b3d.Game>(mut s: b3d.Stage, frames: u64, save: str, path: str) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Window, Speaker } fails { b3d.Fault } {
+priv fn run<G: b3d.Game>(mut s: b3d.Stage, frames: u64, save: str, path: str) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Card, Window, Speaker } fails { b3d.Fault } {
     let g = G.start(mut s)?
+    // The first overlay upload needs a surface before Stage.present.
+    let _ = b3d.Gpu.open(b3d.SHADER)?
     let sound = start_sound(path)
     defer Speaker.close()
     if sound.active { trigger(mut sound, s.cues, s.samples) }
-    let seen: [f32; 12] = [0.0; 12]
+    let seen: [f32; 13] = [0.0; 13]
+    let hud = HudFrame {}
+    let pointer = HudInput {}
     let (before, debt, shown) = (std.perf.now_ns(), 0u64, 0u64)
     let input = b3d.Input {}
     while Window.events(mut seen) != 0 {
+        if seen[12] < 0.0 {
+            pointer = HudInput {}
+            input = b3d.Input {}
+            continue
+        }
+        if seen[6] >= 1.0 && seen[7] >= 1.0 {
+            input.mouse = math.Vec2.new(seen[8] / seen[6], seen[9] / seen[7])
+            input.aspect = seen[6] / seen[7]
+            if seen[6] != hud.w * hud.unit || seen[7] != hud.h * hud.unit {
+                hud = native_hud(s.hud, s.scene.camera, seen[6], seen[7], seen[8], seen[9])
+            }
+        }
+        hud_point(mut pointer, hud, seen, mut input)
+        if seen[12] > 0.0 { continue }
         let now = std.perf.now_ns()
         // A long stop does not turn into a leap.
         debt = std.num.min(debt + (now - before), 100000000)
         before = now
-        input.drag = input.drag.add(math.Vec2.new(seen[0] + seen[2], seen[1] + seen[3]))
-        if seen[6] >= 1.0 && seen[7] >= 1.0 {
-            input.mouse = math.Vec2.new(seen[8] / seen[6], seen[9] / seen[7])
-            input.aspect = seen[6] / seen[7]
-        }
-        input.wheel -= seen[4]
-        input.buttons = seen[10].to_u8()
-        input.clicked = input.clicked | seen[11].to_u8()
         while debt >= 16666667 {
             debt -= 16666667
             Window.keys(mut input.keys)
+            hud_taps(mut pointer, mut input)
             s.tick<G>(mut g, input)
             sound_tick(mut sound, s.cues, s.samples)
             input.drag = math.Vec2.ZERO
@@ -122,6 +133,8 @@ priv fn run<G: b3d.Game>(mut s: b3d.Stage, frames: u64, save: str, path: str) ne
             s.save_pending = false
         }
         if seen[6] < 1.0 || seen[7] < 1.0 { continue }
+        hud = native_hud(s.hud, s.scene.camera, seen[6], seen[7], seen[8], seen[9])
+        good(Card.overlay(HUD_SHADER, hud.words))?
         s.present(seen[6].to_u32(),seen[7].to_u32())?
         shown += 1
         if shown == frames { break }

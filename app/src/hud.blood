@@ -1,0 +1,338 @@
+/// Native game HUD. Layout uses whole font pixels. Draw and hit test the
+/// same boxes, back to front for painting and front to back for input.
+namespace b3d_app
+
+priv const PANEL: u32 = 0xee101c2d
+priv const PAPER: u32 = 0xfffff7df
+priv const GOLD: u32 = 0xffffcd65
+priv const MINT: u32 = 0xff6de4cf
+priv const INK: u32 = 0xff102034
+
+@derive(Copy) priv struct HudBox { x: f32, y: f32, w: f32, h: f32 }
+priv fn box(x: f32, y: f32, w: f32, h: f32) -> HudBox {
+    HudBox { x: x.floor(), y: y.floor(), w: w.floor(), h: h.floor() }
+}
+priv fn HudBox.contains(r: HudBox, x: f32, y: f32) -> bool {
+    x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
+}
+@derive(Copy) priv struct HudTarget { area: HudBox, key: u8 = 0, ready: bool = false }
+priv struct HudFrame {
+    w: f32 = 0.0, h: f32 = 0.0, unit: f32 = 1.0
+    x: f32 = 0.0, y: f32 = 0.0
+    targets: Vec<HudTarget> = [], words: Vec<u32> = [], note: str = ""
+}
+
+priv fn HudFrame.at(p: HudFrame, x: f32, y: f32) -> Option<HudTarget> {
+    let i = p.targets.len()
+    while i > 0 {
+        i -= 1
+        if p.targets[i].area.contains(x / p.unit, y / p.unit) { return .Some(p.targets[i]) }
+    }
+    .None
+}
+
+/// A press can arrive between ticks. Capture the pointer until release,
+/// even if that press removes the menu or the pointer leaves the button.
+priv struct HudInput { captured: u8 = 0, taps: Vec<u8> = [] }
+priv fn hud_point(mut state: HudInput, p: HudFrame, seen: [f32], mut input: b3d.Input) {
+    let held = seen[10].to_u8()
+    let pressed = seen[11].to_u8()
+    let over = p.at(seen[8], seen[9])
+    input.hover_key = if over is .Some(t) { t.key } else { 0 }
+    if over.is_none() { input.wheel -= seen[4] }
+    // Movement in this batch precedes its final button edge.
+    if input.buttons & 1 != 0 { input.drag = input.drag.add(math.Vec2.new(seen[0],seen[1])) }
+    if input.buttons & 6 != 0 { input.drag = input.drag.add(math.Vec2.new(seen[2],seen[3])) }
+    if over is .Some(t) {
+        state.captured = state.captured | pressed
+        if pressed == 1 && t.ready && t.key != 0 { state.taps.push(t.key) }
+    } else { input.clicked = input.clicked | pressed }
+    state.captured = state.captured & held
+    input.buttons = held & (~state.captured)
+}
+priv fn hud_taps(mut state: HudInput, mut input: b3d.Input) {
+    for key in state.taps { input.keys[key.to_u64()] = input.keys[key.to_u64()] | 2 }
+    state.taps.clear()
+}
+
+priv fn HudFrame.quad(mut p: HudFrame, r: HudBox, color: u32, mask: u64) {
+    if r.w <= 0.0 || r.h <= 0.0 || mask == 0 { return }
+    p.words.push((2.0 * r.x / p.w - 1.0).to_bits())
+    p.words.push((1.0 - 2.0 * r.y / p.h).to_bits())
+    p.words.push((2.0 * (r.x + r.w) / p.w - 1.0).to_bits())
+    p.words.push((1.0 - 2.0 * (r.y + r.h) / p.h).to_bits())
+    p.words.push(color)
+    p.words.push((mask & 0xffffffff).to_u32())
+    p.words.push((mask >> 32).to_u32())
+}
+priv fn HudFrame.fill(mut p: HudFrame, r: HudBox, color: u32) {
+    p.quad(r, color, 0x1f1f1f1f1f1f1f)
+}
+priv fn span(text: str) -> f32 {
+    let n = 0u64
+    for _ in text.chars() { n += 1 }
+    n.to_f32() * 6.0
+}
+priv fn HudFrame.label(mut p: HudFrame, r: HudBox, text: str, size: f32, color: u32) {
+    let step = 6.0 * size
+    let width = span(text) * size
+    let x = r.x + ((r.w - width).max(0.0) * 0.5).floor()
+    let y = r.y + (r.h - 7.0 * size) * 0.5
+    for c in text.chars() {
+        if x + step > r.x + r.w { break }
+        let last = width > r.w && x + 2.0 * step > r.x + r.w
+        let letter: u32 = if last { 0x2026 } else { c }
+        let drop = if letter is 'g' | 'p' | 'q' | 'y' { 2.0 * size } else if letter == 'j' { size } else { 0.0 }
+        p.quad(box(x,y+drop,5.0*size,7.0*size), color, glyph(letter))
+        x += step
+    }
+}
+priv fn wrap(text: str, width: f32, limit: u64) -> Vec<str> {
+    let lines: Vec<str> = []
+    if text == "" { return lines }
+    for paragraph in text.split("\n") {
+        let line = ""
+        for word in paragraph.split(" ") {
+            if line != "" && lines.len() + 1 < limit && span(line) + 6.0 + span(word) > width {
+                lines.push(move line)
+                line = ""
+            }
+            if line != "" { line.push(" ") }
+            line.push(word)
+        }
+        if line != "" { lines.push(move line) }
+        if lines.len() >= limit { break }
+    }
+    lines
+}
+priv fn HudFrame.strip(mut p: HudFrame, lines: [str], y: f32, center: bool, color: u32) {
+    let longest = 0.0f32
+    for line in lines { longest = longest.max(span(line)) }
+    let size = (longest + 16.0).min(p.w-16.0)
+    let r = box(if center { (p.w-size)*0.5 } else { 8.0 },y,size,lines.len().to_f32()*10.0+7.0)
+    p.targets.push(HudTarget { area: r })
+    p.fill(r,PANEL)
+    for i in 0..lines.len() { p.label(box(r.x+8.0,r.y+3.0+i.to_f32()*10.0,r.w-16.0,10.0),lines[i],1.0,color) }
+}
+priv fn shortcut(key: u8) -> str {
+    match key {
+        0 => "", 1 => "LEFT", 2 => "RIGHT", 3 => "UP", 4 => "DOWN", 5 => "SHIFT", ' ' => "SPACE",
+        _ => {
+            if key < 33 || key > 126 { return "?" }
+            let s = ""
+            s.push_byte(if key >= 'a' && key <= 'z' { key - 32 } else { key })
+            s
+        }
+    }
+}
+
+priv fn HudFrame.button(mut p: HudFrame, r: HudBox, b: b3d.HudButton) {
+    let over = r.contains(p.x,p.y)
+    if over { p.note = b.note.clone() }
+    p.targets.push(HudTarget { area: r, key: b.key, ready: b.ready })
+    let active = b.ready && b.key != 0
+    let face = if !active { 0xff384351 } else if over { PAPER } else { GOLD }
+    let key = shortcut(b.key)
+    let cap = if key == "" { 0.0 } else { span(key) + 10.0 }
+    p.fill(r, face)
+    p.fill(box(r.x+4.0, r.y+4.0, cap, r.h-8.0), INK)
+    p.label(box(r.x+4.0, r.y+4.0, cap, r.h-8.0), key, 1.0, if active { face } else { 0xffb7bfcc })
+    let label = if b.price == "" { b.label.clone() } else { "${b.label}  ${b.price}" }
+    let text = if span(label)+2.0*(cap+6.0) <= r.w { r } else { box(r.x+cap+6.0,r.y,r.w-cap-10.0,r.h) }
+    p.label(text, label, 1.0, if active { INK } else { 0xffb7bfcc })
+}
+
+priv fn HudFrame.menu(mut p: HudFrame, hud: b3d.Hud, top: f32, bottom: f32) -> HudBox {
+    let w = (p.w-16.0).min(if hud.menu_text == "" && hud.guide.len() == 0 && hud.menu.len() <= 3 { 176.0 } else { 248.0 })
+    let inner = w-24.0
+    let caption = if hud.menu_caption == "" { 0.0f32 } else { 12.0 }
+    let title = if hud.menu_title == "" { 0.0f32 } else { 20.0 }
+    let lines = wrap(hud.menu_text, inner, 3)
+    let guide = std.num.min(hud.guide.len(), 5u64)
+    let gap = if lines.len()+guide > 0 { 5.0f32 } else { 0.0 }
+    let body = 24.0 + caption + title + (lines.len()+guide).to_f32()*11.0 + gap
+    let split = hud.menu.len() > 4 || body + hud.menu.len().to_f32()*26.0 > bottom-top
+    let cols = if split && hud.menu.len() > 1 && inner >= 180.0 { 2u64 } else { 1u64 }
+    let rows = (hud.menu.len()+cols-1)/cols
+    let h = body + rows.to_f32()*26.0
+    let x = ((p.w-w)*0.5).floor()
+    let y = (if hud.menu_low { bottom-h } else { ((p.h-h)*0.5).max(top).min(bottom-h) }).floor().max(0.0)
+    let r = box(x,y,w,h)
+    p.targets.push(HudTarget { area: r })
+    p.fill(box(x,y+3.0,w,h), 0x6607111f)
+    p.fill(r, 0xf7101c2d)
+    p.fill(box(x,y,w,2.0), MINT)
+    let at = y + 12.0
+    p.label(box(x+12.0,at,inner,caption), hud.menu_caption, 1.0, MINT)
+    at += caption
+    p.label(box(x+12.0,at,inner,title), hud.menu_title, if span(hud.menu_title)*2.0 <= inner { 2.0 } else { 1.0 }, PAPER)
+    at += title + 4.0
+    for line in lines { p.label(box(x+12.0,at,inner,11.0), line, 1.0, PAPER); at += 11.0 }
+    for i in 0..guide {
+        let line = hud.guide[i]
+        p.label(box(x+12.0,at,inner,11.0), "${line.label}  ${line.value}", 1.0, MINT)
+        at += 11.0
+    }
+    at += gap
+    let stride = (inner + 4.0)/cols.to_f32()
+    for i in 0..hud.menu.len() {
+        p.button(box(x+12.0+(i%cols).to_f32()*stride, at+(i/cols).to_f32()*26.0, stride-4.0, 22.0), hud.menu[i])
+    }
+    r
+}
+
+priv fn native_hud(hud: b3d.Hud, camera: b3d.Camera, width: f32, height: f32, x: f32, y: f32) -> HudFrame {
+    let scale = if width >= 1680.0 && height >= 900.0 { 3.0f32 } else if width >= 480.0 && height >= 270.0 { 2.0 } else { 1.0 }
+    // Fit crowded menus at a smaller integer scale. Hover text must never
+    // change the scale or move a button out from under the pointer.
+    loop (unit: f32 = scale) {
+        let p = HudFrame { w: width/unit, h: height/unit, unit, x: x/unit, y: y/unit }
+        if p.w < 64.0 || p.h < 48.0 { break p }
+        if p.layout(hud,camera) || unit == 1.0 { break p }
+        continue(unit-1.0)
+    }
+}
+priv fn HudFrame.layout(mut p: HudFrame, hud: b3d.Hud, camera: b3d.Camera) -> bool {
+    let (w,h) = (p.w,p.h)
+    let bars = hud.project_bars(camera, w/h)
+    for (b,uv) in bars {
+        let (left,top) = (uv.x*w-14.0,uv.y*h-2.0)
+        p.fill(box(left-1.0,top-1.0,30.0,5.0), INK)
+        if b.lost > 0.0 { p.fill(box(left,top,28.0*(b.pct+b.lost).min(1.0),3.0), PAPER) }
+        p.fill(box(left,top,28.0*b.pct.min(1.0),3.0), 0xff000000 | b.color)
+        if b.marked { p.fill(box(left-3.0,top-1.0,2.0,5.0), GOLD) }
+    }
+    for (i,uv) in hud.project_pops(camera, w/h, w*p.unit, bars) {
+        let pop = hud.pops[i]
+        let alpha = (pop.alpha.min(1.0).max(0.0)*255.0).to_u32() << 24
+        p.label(box(uv.x*w-48.0,uv.y*h+1.0,96.0,8.0), pop.text, 1.0, alpha)
+        p.label(box(uv.x*w-48.0,uv.y*h,96.0,8.0), pop.text, 1.0, alpha | pop.color)
+    }
+    let top = 8.0f32
+    for (line,color) in [(hud.title.clone(),GOLD), (hud.status.clone(),PAPER)] {
+        if line == "" { continue }
+        let lines = wrap(line,w-32.0,2)
+        p.strip(lines,top,false,color)
+        top += lines.len().to_f32()*10.0+8.0
+    }
+    let left = 8.0f32
+    for stat in hud.stats {
+        let value = if stat.caption == "" { stat.text.clone() } else { "${stat.caption} ${stat.text}" }
+        let text = if stat.key == 0 { value } else { "[${shortcut(stat.key)}] $value" }
+        let r = box(left,top,(span(text)+18.0).min((w-12.0)/hud.stats.len().to_f32()-4.0),19.0)
+        p.targets.push(HudTarget { area: r, key: stat.key, ready: true })
+        p.fill(r,if stat.key != 0 && r.contains(p.x,p.y) { 0xff28465a } else { PANEL })
+        p.fill(box(r.x,r.y,2.0,r.h),MINT)
+        p.label(r,text,1.0,0xff000000 | stat.color)
+        left += r.w+4.0
+    }
+    if left > 8.0 { top += 23.0 }
+    if hud.meter != "" {
+        let size = (w-16.0).min(180.0)
+        let r = box((w-size)*0.5,top,size,18.0)
+        p.targets.push(HudTarget { area: r })
+        p.fill(r,PANEL)
+        p.label(r,hud.meter,1.0,PAPER)
+        p.fill(box(r.x,r.y+r.h-2.0,r.w*hud.meter_pct.min(1.0),2.0),GOLD)
+        top += 22.0
+    }
+    let bottom = h - 8.0
+    if hud.buttons.len() > 0 {
+        let n = hud.buttons.len()
+        let cols = std.num.min(n, ((w-12.0)/90.0).floor().max(1.0).to_u64())
+        let stride = ((w-12.0)/cols.to_f32()).min(116.0)
+        bottom -= ((n+cols-1)/cols).to_f32()*26.0
+        for i in 0..n {
+            let bx = (w-cols.to_f32()*stride)*0.5+2.0+(i%cols).to_f32()*stride
+            p.button(box(bx,bottom+4.0+(i/cols).to_f32()*26.0,stride-4.0,22.0),hud.buttons[i])
+        }
+    }
+    let menu = if hud.menu_title != "" || hud.menu.len() > 0 { p.menu(hud,top,bottom) }
+    else if hud.banner != "" {
+        let lines = wrap(hud.banner,w-32.0,3)
+        p.strip(lines,h*0.38,true,GOLD)
+        box(0.0,h*0.38,w,lines.len().to_f32()*10.0+7.0)
+    } else { box(0.0,0.0,0.0,0.0) }
+    let fits = menu.h <= bottom-top
+    let lines = wrap(if p.note != "" { p.note } else { hud.hint },w-32.0,3)
+    if lines.len() > 0 {
+        let tall = lines.len().to_f32()*10.0+7.0
+        // A hover note must never cover its own button, including low menus.
+        if bottom-tall < menu.y+menu.h+4.0 { bottom = menu.y-4.0 }
+        if bottom-tall >= top { p.strip(lines,bottom-tall,true,PAPER) }
+    }
+    fits
+}
+
+test "native HUD consumes a press and its drag across frames and window sizes" (seed: u64, mut t: std.Tape) {
+    let h = b3d.Hud { menu_title: "Launch", menu: [b3d.HudButton { key: ' ', label: "Start" }] }
+    let (w,height) = (320.0f32+t.pick(1800).to_f32(),180.0f32+t.pick(1000).to_f32())
+    let p = native_hud(h,b3d.Camera {},w,height,0.0,0.0)
+    let (state,input) = (HudInput {},b3d.Input {})
+    let e: [f32; 13] = [0.0; 13]
+    e[8] = w*0.5 + (t.pick(140).to_f32()-70.0)*p.unit
+    e[9] = height*0.5 + (3.0+t.pick(16).to_f32())*p.unit
+    hud_point(mut state,p,e,mut input)
+    assert input.hover_key == ' ' && state.taps.len() == 0
+    e[10] = 1.0; e[11] = 1.0
+    hud_point(mut state,p,e,mut input)
+    assert !input.left_down() && !input.left_hit()
+    e[11] = 0.0; e[8] += 40.0; e[0] = 40.0
+    hud_point(mut state,HudFrame {},e,mut input)
+    assert input.hover_key == 0 && input.drag == math.Vec2.ZERO && !input.left_down()
+    input.keys[119] = 1 // Physical W remains held.
+    hud_taps(mut state,mut input)
+    assert input.hit(' ') && !input.down(' ') && input.down('w')
+    input.keys = [0; 256]
+    hud_taps(mut state,mut input)
+    assert !input.hit(' ')
+    e[10] = 0.0
+    hud_point(mut state,HudFrame {},e,mut input)
+    e[10] = 1.0; e[11] = 1.0
+    hud_point(mut state,HudFrame {},e,mut input)
+    assert input.left_hit() && input.left_down()
+    e[11] = 0.0
+    hud_point(mut state,p,e,mut input)
+    assert input.drag.x == 40.0
+}
+
+test "native HUD disabled actions still preview, and only a left press activates keyed stats" (seed: u64, mut t: std.Tape) {
+    let key = (1+t.pick(126)).to_u8()
+    let h = b3d.Hud { buttons: [b3d.HudButton { key, label: "Build", ready: false, note: "No gold" }],
+                      stats: [b3d.HudStat { key, text: "0" }] }
+    let x = 220.0f32+t.pick(200).to_f32()
+    let p = native_hud(h,b3d.Camera {},640.0,360.0,x,320.0)
+    assert p.note == "No gold"
+    let (state,input) = (HudInput {},b3d.Input {})
+    let e: [f32; 13] = [0.0; 13]
+    e[8] = x; e[9] = 320.0; e[11] = 1.0
+    hud_point(mut state,p,e,mut input)
+    assert input.hover_key == key && !input.left_hit() && state.taps.len() == 0
+    e[8] = 34.0; e[9] = 30.0; e[11] = if t.pick(2) == 0 { 2.0 } else { 4.0 }
+    hud_point(mut state,p,e,mut input)
+    assert input.hover_key == key && input.clicked == 0 && state.taps.len() == 0
+    e[11] = 1.0
+    hud_point(mut state,p,e,mut input)
+    hud_taps(mut state,mut input)
+    assert input.hit(key) && !input.left_hit()
+}
+
+test "native HUD keeps actions reachable below a guide in a short window" (seed: u64, mut t: std.Tape) {
+    let h = b3d.Hud { menu_title: "Dock", menu_caption: "Round 2", menu_text: "Pick a tool.", menu_low: true,
+                      buttons: [b3d.HudButton { key: 'r', label: "Reset" }] }
+    for _ in 0u64..5 { h.guide.push(b3d.HudLine { label: "Cost", value: "10" }) }
+    for i in 0u8..5 { h.menu.push(b3d.HudButton { key: 'a'+i, label: "Tool", note: "Equip this tool" }) }
+    let (w,height) = (480.0f32+t.pick(360).to_f32(),300.0f32+t.pick(240).to_f32())
+    let p = native_hud(h,b3d.Camera {},w,height,0.0,0.0)
+    let count = 0u64
+    for target in p.targets {
+        if target.key == 0 { continue }
+        let r = target.area
+        assert r.y >= 0.0 && r.y+r.h <= p.h && r.x >= 0.0 && r.x+r.w <= p.w
+        let (x,y) = ((r.x+r.w*0.5)*p.unit,(r.y+r.h*0.5)*p.unit)
+        let hot = native_hud(h,b3d.Camera {},w,height,x,y)
+        assert hot.at(x,y) is .Some(hit) && hit.key == target.key
+        count += 1
+    }
+    assert count == 6
+}

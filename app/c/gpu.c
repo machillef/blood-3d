@@ -32,6 +32,9 @@ static struct { uint32_t slots[MAPS]; WGPUBindGroup group; } *looks;
 static uint32_t look_count;
 static WGPURenderPipeline shadow_pipes[2], lamp_pipe, silhouette_pipe, part_pipe, floor_pipe, sky_pipe, add_pipe, finish_pipe, mirror_pipe, mirror_floor_pipe, bright_pipe, down_pipe, up_pipe;
 static WGPUShaderModule module;
+static WGPURenderPipeline overlay_pipe;
+static WGPUBuffer overlay;
+static size_t overlay_room, overlay_count;
 static WGPUPipelineLayout scene;
 static uint32_t width, height, *draws, *draw_looks, draw_count, passes, smooth_floor, silhouettes, blended;
 enum { MARKED = 1, BLENDED = 2 };  // DEPTH_CLASS in frame.blood
@@ -436,6 +439,38 @@ uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *came
 
 static void mapped(WGPUMapAsyncStatus s, WGPUStringView m, void *x, void *y) { *(int *)x = s == WGPUMapAsyncStatus_Success; }
 
+// One instanced draw on the window surface, after tone mapping. The instance
+// format and shaders come from the app; the core's scene bindings are untouched.
+uint32_t b3d_overlay(const char *wgsl, size_t len, const uint32_t *words, size_t n) {
+  enum { STRIDE = 7 };
+  if (!surface || n % STRIDE || n > ROOM / 4) return fail("invalid window overlay");
+  overlay_count = n / STRIDE;
+  if (!n) return 1;
+  if (!overlay_pipe) {
+    WGPUShaderSourceWGSL source = {.chain.sType = WGPUSType_ShaderSourceWGSL, .code = {wgsl, len}};
+    WGPUShaderModule shader = wgpuDeviceCreateShaderModule(device, &(WGPUShaderModuleDescriptor){.nextInChain = &source.chain});
+    WGPUVertexAttribute attr[] = {{.format = WGPUVertexFormat_Float32x4}, {.format = WGPUVertexFormat_Uint32x3, .offset = 16, .shaderLocation = 1}};
+    WGPUVertexBufferLayout layout = {.arrayStride = STRIDE * 4, .stepMode = WGPUVertexStepMode_Instance, .attributeCount = 2, .attributes = attr};
+    WGPUBlendState blend = {.color = {WGPUBlendOperation_Add, WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha},
+                            .alpha = {WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_One}};
+    WGPUColorTargetState ct = {.format = screen_format, .writeMask = WGPUColorWriteMask_All, .blend = &blend};
+    WGPUFragmentState fs = {.module = shader, .entryPoint = STR("overlay_fs"), .targetCount = 1, .targets = &ct};
+    if (!error[0]) overlay_pipe = wgpuDeviceCreateRenderPipeline(device, &(WGPURenderPipelineDescriptor){
+        .vertex = {.module = shader, .entryPoint = STR("overlay_vs"), .bufferCount = 1, .buffers = &layout},
+        .primitive.topology = WGPUPrimitiveTopology_TriangleList, .multisample = {.count = 1, .mask = ~0u}, .fragment = &fs});
+    wgpuShaderModuleRelease(shader);
+    if (!overlay_pipe || error[0]) return fail("cannot start window overlay");
+  }
+  if (n > overlay_room) {
+    if (overlay) wgpuBufferRelease(overlay);
+    overlay_room = n + 512;
+    overlay = buffer(overlay_room * 4, WGPUBufferUsage_Vertex);
+    if (!overlay || error[0]) return fail("cannot allocate window overlay");
+  }
+  wgpuQueueWriteBuffer(queue, overlay, 0, words, n * 4);
+  return !error[0];
+}
+
 // Halves the picture of what is brighter than white again and again, and adds the small ones back into the large ones.
 static void bloom(WGPUCommandEncoder enc) {
   if (!bloom_group) {
@@ -472,6 +507,11 @@ uint32_t b3d_finish(uint32_t glowing, uint8_t *out, size_t n) {
   if (glowing) bloom(enc);
   WGPURenderPassEncoder p = pass(enc, v, NULL, NULL, 1, 0);
   draw_screen(p, finish_pipe, glowing ? bloom_group : sum_group, 3);
+  if (surface && overlay_count) {
+    wgpuRenderPassEncoderSetPipeline(p, overlay_pipe);
+    wgpuRenderPassEncoderSetVertexBuffer(p, 0, overlay, 0, WGPU_WHOLE_SIZE);
+    wgpuRenderPassEncoderDraw(p, 6, overlay_count, 0, 0);
+  }
   end(p);
   wgpuTextureViewRelease(v);
   if (surface) {
@@ -508,6 +548,9 @@ void b3d_close(void) {
   if (device) {
     wgpuDevicePoll(device, 1, NULL);
     if (surface) wgpuSurfaceUnconfigure(surface);
+    if (overlay_pipe) wgpuRenderPipelineRelease(overlay_pipe);
+    if (overlay) wgpuBufferRelease(overlay);
+    overlay_pipe = NULL, overlay = NULL, overlay_room = overlay_count = 0;
     wgpuDeviceDestroy(device);
   }
   if (surface) wgpuSurfaceRelease(surface);
