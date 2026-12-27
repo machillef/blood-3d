@@ -231,17 +231,27 @@ try {
       const b = window.__B3D, gl = document.querySelector("#gl").getContext("webgl2");
       const initial = b.quality(), hash = b.tell().hash;
       const targets = {};
+      // Finish each draw before replacing its attachments. On software
+      // WebGL the entire preset and diagnostic sweep can queue tens of
+      // seconds of work before the first readback and lose the context.
+      const pixel = new Uint8Array(4);
+      const draw = () => {
+        b.advance(0, true);
+        gl.readPixels(gl.drawingBufferWidth >> 1, gl.drawingBufferHeight >> 1, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        if (gl.isContextLost() || pixel[3] !== 255) throw Error("Missing opaque frame during the quality sweep");
+        return pixel[0] + pixel[1] + pixel[2];
+      };
       for (const level of ["ultra", "high", "low", "auto", "medium"]) {
         b.quality(level);
-        b.advance(0, true);
+        draw();
         targets[level] = b.targets();
       }
-      const haze = new Uint8Array(4);
+      let scatter = 0;
       b.quality("high");
       for (const view of ["normal","depth","ao","shadow","roughness","indirect","albedo","bloom","haze","lights","lit"]) {
         b.view(view);
-        b.advance(0,true);
-        if (view === "haze") gl.readPixels(gl.drawingBufferWidth >> 1, gl.drawingBufferHeight >> 1, 1,1,gl.RGBA,gl.UNSIGNED_BYTE,haze);
+        const light = draw();
+        if (view === "haze") scatter = light;
       }
       b.quality(initial);
       b.advance(0,true);
@@ -261,7 +271,7 @@ try {
       catch (e) { rejected = e instanceof RangeError && e.message.includes("contrast"); }
       b.advance(0,true);
       if (!rejected || sample() !== original) throw Error("A trial leaked into the game");
-      return { targets, scatter: haze[0]+haze[1]+haze[2], same: hash === b.tell().hash, error: gl.getError(), hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")) };
+      return { targets, scatter, same: hash === b.tell().hash, error: gl.getError(), hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")) };
     });
     assert.ok(config.same);
     assert.equal(config.error, 0);
@@ -564,10 +574,15 @@ try {
     // the same screen position must still reach the centre pad when
     // Auto presents only part of the backing store.
     const fit = await page.evaluate(() => {
-      const b = window.__B3D;
-      b.quality("auto");
-      for (let i = 0; i <= 40; ++i) b.frame(i*46);
+      const b = window.__B3D, pixel = new Uint8Array(4);
       const gl = document.querySelector("#gl").getContext("webgl2");
+      b.quality("auto");
+      for (let i = 0; i <= 40; ++i) {
+        b.frame(i*46);
+        // The clock is synthetic. Wait for each actual draw as in the preset sweep.
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+        if (gl.isContextLost() || pixel[3] !== 255) throw Error(`Missing Auto frame ${i}`);
+      }
       return [b.targets()[2], gl.drawingBufferWidth, gl.getError()];
     });
     assert.deepEqual(fit, [[1152,648],1280,0]);
