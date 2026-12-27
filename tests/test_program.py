@@ -1072,6 +1072,11 @@ class Doors(Program):
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
         self.assertEqual(len(listed), 22)
+        for name in ("add", "update"):
+            tool = next(t for t in listed if t["name"] == name)
+            self.assertIn("silhouette_priority", tool["description"] if name == "add" else
+                          tool["inputSchema"]["properties"]["material"]["description"])
+            self.assertIn("silhouette_priority", subprocess.check_output([PROGRAM, name, "--help"], text=True))
         sequence = next(t for t in listed if t["name"] == "sequence")["inputSchema"]
         self.assertEqual(sequence["required"], ["report"])
         self.assertEqual(sequence["properties"]["expect"]["type"], "object")
