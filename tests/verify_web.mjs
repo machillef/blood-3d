@@ -301,8 +301,21 @@ try {
       window.__B3D.advance(ticks, true);
       return window.__B3D.tell();
     }, n);
+    const caption = page.locator("#hud-stats small");
+    assert.equal(await caption.innerText(), "Energy");
+    for (const [width, height] of [[800, 450], [1280, 720]]) {
+      await page.setViewportSize({ width, height });
+      const box = await caption.boundingBox();
+      assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= height);
+    }
     await checkPresets(page);
     const lens = page.locator('#hud-buttons button[data-key="102"]');
+    const note = lens.locator("small");
+    await page.mouse.move(50, 180);
+    assert.ok(await note.isHidden());
+    await page.keyboard.press("Tab");
+    await lens.focus();
+    assert.ok(await note.isVisible());
     await lens.hover();
     const preview = await step(1);
     assert.equal(preview.game.hover, 102);
