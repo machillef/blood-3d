@@ -78,10 +78,11 @@ priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails {
                 fail capture_error("tick $tick: expected $mask")
             }
             let evidence = obj().put("tick",count(tick)).put("coverage",c.to_value())
-            if frame.get("withoutFx") is .Some(q) {
-                let quiet = lit_png(i).replace("lit-","quiet-")
-                if (q.as_str() ?? "") != quiet { fail capture_error("tick $tick: expected $quiet") }
-                evidence = (move evidence).put("withoutFx",text(quiet))
+            for (key,prefix) in [("withoutFx","quiet-"),("withoutActors","absent-")] {
+                let .Some(q) = frame.get(key) else { continue }
+                let name = lit_png(i).replace("lit-",prefix)
+                if (q.as_str() ?? "") != name { fail capture_error("tick $tick: expected $name") }
+                evidence = (move evidence).put(key,text(name))
             }
             inspected.push(evidence.done())
         }
@@ -114,7 +115,7 @@ priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails {
         let name = field.key_str()
         if !name.ends_with(".png") || name.contains("-light-") { continue }
         if name.starts_with("lit-") { pictures += 1 }
-        else if !actors || !(name.starts_with("ids-") || name.starts_with("quiet-")) { continue }
+        else if !actors || !(name.starts_with("ids-") || name.starts_with("quiet-") || name.starts_with("absent-")) { continue }
         if digests.contains(name) { fail capture_error("duplicate imageSha256 for $name") }
         digests.insert(name, field.value.as_str() ?? "")
     }
@@ -205,7 +206,8 @@ priv fn measure(c: Capture, dir: str, box: PixelBox, side: u64, cut: [bool], hel
             let frame = c.inspected[i]
             let mask = c.png(dir,i,name.replace("lit-","ids-"))?
             let quiet: Option<image.Image> = if word(frame,"withoutFx") == "" { .None } else { .Some(c.png(dir,i,name.replace("lit-","quiet-"))?) }
-            review_actors(mut actors,frame,name,lit,mask,quiet,cut[i],held[i])?
+            let absent: Option<image.Image> = if word(frame,"withoutActors") == "" { .None } else { .Some(c.png(dir,i,name.replace("lit-","absent-"))?) }
+            review_actors(mut actors,frame,name,lit,mask,quiet,absent,cut[i],held[i])?
         }
         let now = lit.pixels
         let (mean, contrast) = box.levels(width, now)

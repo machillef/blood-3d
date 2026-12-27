@@ -65,11 +65,11 @@ pause menu is supposed to change. Camera moves still change the picture.
 
 ```sh
 node tools/web-frame.mjs dist/starter.html build/actor --keys '12 a' \
-  --at 10,11,12 --quality high --inspect hero --without-fx
+  --at 10,11,12 --quality high --inspect hero --without-fx --without-actors
 build/blood-3d sequence build/actor/report.json --actors '{"min_visible":1}'
 ```
 
-Repeat with `--omit hero@11` in the capture command. With `--actors '{}'`
+Replace `--without-actors` with `--omit hero@11` in the capture command. With `--actors '{}'`
 the review reports `not_submitted` at tick 11: the actor covers pixels in
 isolation but had no opaque camera draw. Check for intentional culling.
 An actor fully blocked by another draw also has zero visible pixels, but
@@ -90,11 +90,17 @@ of `box`. Use a separate run for actors with different expectations.
 | `moving_rig` | When true, require a changed sampled bone pose for each comparable, unheld pair. Use for moving rigs, excluding intentional stepped poses. |
 | `min_edge` | Mean strongest-channel RGB difference across four-connected silhouette edges in the displayed PNG, from 0 to 255. |
 | `max_fx` | Mean strongest-channel change over visible mask pixels versus the paired `--without-fx` picture, from 0 to 255. |
+| `min_contribution` | Mean strongest-channel change at the same pixels versus `--without-actors`, from 0 to 255. Low values can indicate a HUD covering the actor, opaque fog or camouflage. |
 
-The last two are heuristics. Colours are sampled at mask pixel centres;
+The last three are heuristics. Colours are sampled at mask pixel centres;
 HUD, upscaling, neighbouring objects and light spill can affect the result.
 A high change can improve visibility. Inspect `weakestEdge`, `largestFxChange`
-and their images before setting limits. `actors.findings` keeps the first
+and `leastContribution` and their images before setting limits. When several
+subjects are removed together, this measures the group at each subject's
+pixels. Inspect just one for an individual comparison. Shadows, reflections
+and effects can remain. Fully occluded actors have no samples for these
+colour checks; set `min_visible` if you require coverage.
+`actors.findings` keeps the first
 32 violations; the top-level `errors` counts all violations. Motion follows
 nonzero `track`, falling back to node ID. On holds, comparable transforms
 and rig digests must stay still. Poses cannot show which part of a foot
@@ -108,7 +114,7 @@ and `viewport` or `clip`. It ignores other views and files outside the
 manifest. Leftover pictures cannot fill missing digest entries or rescue
 a states-only or incomplete report. With `actors`, the tool also checks
 the ID masks, visible counts and paired effect images. It requires
-uncropped frames and keeps one mask and at most one quiet image at a time.
+uncropped frames and keeps one mask and at most one of each paired image at a time.
 
 Pass `--html_sha256` with the expected standalone HTML digest and `--ticks`
 with the exact expected tick list to reject a different build or sampling

@@ -6,7 +6,7 @@ namespace b3d
 priv struct ActorSample {
     id: str, node: str, track: u64, tick: u64, image: str, box: std.json.Value
     position: math.Vec3, rotation: math.Vec3, scale: math.Vec3, rig: str
-    seen: u64 = 0, edges: u64 = 0, contrast: u64 = 0, fx: u64 = 0
+    seen: u64 = 0, edges: u64 = 0, contrast: u64 = 0, fx: u64 = 0, contribution: u64 = 0
     hidden_samples: u64 = 0, since: u64 = 0
 }
 
@@ -26,21 +26,22 @@ priv struct ActorReview {
     lowest: std.json.Value = .Null, strongest: std.json.Value = .Null, weakest: std.json.Value = .Null
     fraction: f32 = 2.0, change: f32 = -1.0, edge: f32 = 256.0
     longest: u64 = 0, blocked: std.json.Value = .Null
+    faintest: std.json.Value = .Null, contribution: f32 = 256.0
 }
 
 priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
-    known(v,"actors","min_visible max_step max_turn max_scale_step max_fx min_edge moving_rig required_tracks foot_y")?
+    known(v,"actors","min_visible max_step max_turn max_scale_step max_fx min_edge min_contribution moving_rig required_tracks foot_y")?
     if v is .Object { keys, values } {
         let seen = Set.new<str>()
         for i in 0..keys.len() {
             if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("actors: null or repeated limit ${keys.get(i)}") }
         }
     }
-    for key in ["min_visible","max_step","max_turn","max_scale_step","max_fx","min_edge"] {
+    for key in ["min_visible","max_step","max_turn","max_scale_step","max_fx","min_edge","min_contribution"] {
         if at(v,key).is_null() { continue }
         let x = (at(v,key).as_f64() ?? -1.0).to_f32()
         if !x.is_finite() || x < 0.0 || key == "min_visible" && at(v,key).as_u64().is_none()
-            || (key == "max_fx" || key == "min_edge") && x > 255.0 { fail bad("actors: invalid $key") }
+            || (key == "max_fx" || key == "min_edge" || key == "min_contribution") && x > 255.0 { fail bad("actors: invalid $key") }
     }
     if !at(v,"moving_rig").is_null() && !at(v,"moving_rig").is_bool() { fail bad("actors: moving_rig must be boolean") }
     let r = ActorReview { rules: v.clone() }
@@ -93,7 +94,7 @@ priv fn screen_pixel(x: u64, y: u64, mask: image.Image, lit: image.Image) -> u64
 
 /// One pass over the mask, regardless of how many actors are being watched.
 priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit: image.Image,
-                      mask: image.Image, quiet: Option<image.Image>, cut: bool, held: bool) fails { Fault } {
+                      mask: image.Image, quiet: Option<image.Image>, absent: Option<image.Image>, cut: bool, held: bool) fails { Fault } {
     let coverage = at(frame,"coverage")
     let tick = whole(frame,"tick",0)
     let (w,h) = (mask.w.to_u64(),mask.h.to_u64())
@@ -103,6 +104,7 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
     }
     if quiet is .Some(q) && (q.w != lit.w || q.h != lit.h) { fail bad("$file: --without-fx dimensions changed") }
     if quiet.is_none() && !at(r.rules,"max_fx").is_null() { fail bad("actors: max_fx requires --without-fx") }
+    if absent.is_none() && !at(r.rules,"min_contribution").is_null() { fail bad("actors: min_contribution requires --without-actors") }
     let rows = items(at(coverage,"subjects"))
     let actors: Vec<ActorSample> = []
     let indices = Map.new<u32,u64>()
@@ -144,6 +146,7 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
             let i = screen_pixel(x,y,mask,lit)
             actors[k].seen += 1
             if quiet is .Some(q) { actors[k].fx += color_gap(lit,i,q,i) }
+            if absent is .Some(bg) { actors[k].contribution += color_gap(lit,i,bg,i) }
             for (u,v) in [(x+1,y),(x,y+1),(if x > 0 { x-1 } else { w },y),(x,if y > 0 { y-1 } else { h })] {
                 if u >= w || v >= h || mask_label(mask,(v*w+u)*4) == c { continue }
                 actors[k].edges += 1
@@ -211,6 +214,16 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
                 r.found(a,"fx_change","mean effect change <= ${at(r.rules,"max_fx").encode()}",about(fx),true)
             }
         }
+        if absent.is_some() && a.seen > 0 {
+            let value = a.contribution.to_f32()/a.seen.to_f32()
+            if value < r.contribution {
+                r.contribution = value
+                r.faintest = a.where().put("meanRgbGap",about(value)).put("pixels",count(a.seen)).put("absent",at(frame,"withoutActors")).done()
+            }
+            if value < (at(r.rules,"min_contribution").as_f64() ?? 0.0).to_f32() {
+                r.found(a,"low_contribution","mean change after removal >= ${at(r.rules,"min_contribution").encode()}",about(value),true)
+            }
+        }
         if cut { continue }
         for b in r.last {
             if a.id != b.id { continue }
@@ -245,7 +258,8 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
 priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
     if r.samples == 0 { fail bad("actors: no subjects in the capture") }
     if at(r.rules,"moving_rig").as_bool() == .Some(true) && r.rig_pairs == 0 { fail bad("actors: no comparable animated poses") }
-    if !at(r.rules,"max_fx").is_null() && r.strongest.is_null() || !at(r.rules,"min_edge").is_null() && r.weakest.is_null() {
+    if !at(r.rules,"max_fx").is_null() && r.strongest.is_null() || !at(r.rules,"min_edge").is_null() && r.weakest.is_null()
+        || !at(r.rules,"min_contribution").is_null() && r.faintest.is_null() {
         fail bad("actors: no visible pixels for the requested comparison")
     }
     if r.pairs == 0 && (!at(r.rules,"max_step").is_null() || !at(r.rules,"max_turn").is_null() || !at(r.rules,"max_scale_step").is_null()) {
@@ -254,5 +268,6 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
     obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
         .put("zeroVisible",count(r.covered)).put("leastVisible",r.lowest.clone()).put("largestFxChange",r.strongest.clone())
         .put("longestOcclusion",r.blocked.clone())
+        .put("leastContribution",r.faintest.clone())
         .put("weakestEdge",r.weakest.clone()).put("errors",count(r.errors)).put("findings",list(r.findings.clone())).done()
 }

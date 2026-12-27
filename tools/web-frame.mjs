@@ -13,7 +13,7 @@ const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   help: { type: "boolean", short: "h" }, note: string, keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
   states: { type: "boolean" }, "no-hud": { type: "boolean" },
-  inspect: string, "without-fx": { type: "boolean" }, omit: string,
+  inspect: string, "without-fx": { type: "boolean" }, "without-actors": { type: "boolean" }, omit: string,
   frames: string, step: string, profile: string, pace: string, native: string, scene: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
 if (values.help) {
@@ -29,6 +29,7 @@ Replay an offline game in Chromium and write report.json plus numbered PNGs.
   --inspect hero,door | --inspect @tracked Measure opaque pixel ownership in lit view.
   --omit hero@12                           Drop one node at a sampled tick for a control.
   --without-fx                             Pair lit with a second draw without particle FX.
+  --without-actors                         Also draw without the inspected actors, retaining FX and HUD.
   --no-hud --relight FILE                  Hide the HUD or try lighting, material and pose changes.
   --load FILE --save FILE                  Read or write a checkpoint.
   --profile N [--live] [--passes]          Measure additional frames after capture.
@@ -90,6 +91,8 @@ if (tail > 0) actions.push({ ticks: tail, held: [] });
 const views = values.states ? [] : (values.views ?? "lit").split(",");
 assert.ok(views.every(name => /^[a-z]+$/.test(name)), "Invalid view");
 const subjects = values.inspect?.split(",");
+assert.ok(!values["without-actors"] || (subjects && values.omit === undefined),
+  "--without-actors needs --inspect and a complete lit frame (no --omit)");
 if (subjects || values["without-fx"]) {
   assert.ok(views.join() === "lit" && !count && !clip && !values.relight,
     "Inspect full lit frames separately from profiling, other views, relighting or clips");
@@ -269,8 +272,14 @@ try {
       state.withoutFx = `quiet-${suffix}.png`;
       await capture(state.withoutFx);
     }
+    if (values["without-actors"]) {
+      const ids = state.coverage.subjects.map(row => row.node);
+      await page.evaluate(omit => { window.__B3D.inspect([], { omit }); }, ids);
+      state.withoutActors = `absent-${suffix}.png`;
+      await capture(state.withoutActors);
+    }
     if (subjects || values["without-fx"]) {
-      const { coverage, withoutFx, ...original } = state;
+      const { coverage, withoutFx, withoutActors, ...original } = state;
       assert.deepEqual(await page.evaluate(() => window.__B3D.tell()), original, "Inspection changed replay state");
     }
   }

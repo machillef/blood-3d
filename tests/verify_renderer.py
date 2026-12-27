@@ -157,8 +157,8 @@ class Renderer(unittest.TestCase):
             self.assertEqual(loser["blockedBy"], [dict(node=subjects[winner]["node"], pixels=32*40)])
 
     def test_one_tick_omission_changes_pixels_with_same_game_and_pose(self):
-        def play(*args):
-            subprocess.run(["node", "tools/web-frame.mjs", "dist/starter.html", self.dir, "--size", "480x270",
+        def play(*args, page="dist/starter.html"):
+            subprocess.run(["node", "tools/web-frame.mjs", page, self.dir, "--size", "480x270",
                             "--quality", "high", "--keys", "12 a", "--at", "10,11,12", *args],
                            cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
             return json.loads((self.dir / "report.json").read_text())
@@ -168,16 +168,36 @@ class Renderer(unittest.TestCase):
         self.assertEqual(clean["profile"]["animationMs"]["n"], 3)
         self.assertIsNone(clean["profile"]["motionGpuMs"])
         self.assertGreaterEqual(clean["startupMs"]["ready"], clean["startupMs"]["firstDraw"])
+        paired = play("--inspect", "hero", "--without-actors")
+        # Move a solid HUD panel over the hero. Both the simulation and the
+        # depth pass still see the actor, but none of its pixels reach the player.
+        page = self.dir / "panel.html"
+        panel = "<style>#hud::after{content:'';position:fixed;inset:152px auto auto 192px;width:56px;height:56px;background:#204060;z-index:99}</style>"
+        page.write_text((ROOT / "dist/starter.html").read_text().replace("</head>", panel + "</head>", 1))
+        covered = play("--inspect", "hero", "--without-actors", page=page)
+        for i, frame in enumerate(covered["frames"]):
+            x, y, w, h = frame["coverage"]["subjects"][0]["visibleBox"]
+            for path in (f"lit-{i:04}.png", frame["withoutActors"]):
+                rows = pixels(self.dir / path)
+                self.assertEqual({tuple(rgb[:3]) for row in rows[y:y+h] for rgb in row[x:x+w]}, {(32, 64, 96)})
         fault = play("--inspect", "hero", "--omit", "hero@11", "--without-fx")
         for i, (a, b) in enumerate(zip(clean["frames"], fault["frames"], strict=True)):
             for field in ("tick", "hash", "game", "camera"):
                 self.assertEqual(a[field], b[field])
+                self.assertEqual(a[field], covered["frames"][i][field])
             actor, = b["coverage"]["subjects"]
             self.assertEqual(actor["opaqueParts"], 3)  # empty parent, body and two eyes
             self.assertGreater(actor["isolated"], 300)
             self.assertEqual(actor["visible"], 0 if i == 1 else actor["isolated"])
             self.assertEqual(actor["submitted"], 0 if i == 1 else 3)
             name = f"lit-{i:04}.png"
+            self.assertEqual(clean["imageSha256"][name], paired["imageSha256"][name])
+            missing = paired["imageSha256"][paired["frames"][i]["withoutActors"]]
+            self.assertNotEqual(missing, clean["imageSha256"][name])
+            self.assertEqual(paired["frames"][i]["coverage"], covered["frames"][i]["coverage"])
+            self.assertNotEqual(covered["imageSha256"][name], clean["imageSha256"][name])
+            if i == 1:
+                self.assertEqual(missing, fault["imageSha256"][name])
             self.assertEqual(clean["imageSha256"][name] == fault["imageSha256"][name], i != 1)
             for path in (name, b["coverage"]["mask"], b["withoutFx"]):
                 self.assertEqual(fault["imageSha256"][path], hashlib.sha256((self.dir / path).read_bytes()).hexdigest())

@@ -1130,25 +1130,30 @@ class Sequence(Program):
         # Low resolution ID mask under a larger final image. Conceal the last
         # actor with a bright veil, keeping both submission and depth intact.
         report = self.capture([5, 6, 7, 8], lambda i, x, y: (255 if i == 3 or x < 4 else 10,) * 3)
-        rules = dict(required_tracks=[11], foot_y=[-.01, .06], max_fx=50, min_edge=15)
+        rules = dict(required_tracks=[11], foot_y=[-.01, .06], max_fx=50, min_edge=15, min_contribution=1)
         for i, frame in enumerate(report["frames"]):
             hidden = i in (1, 2)
             actor = dict(node=f"mesh-{i}", track=11, maskColor="#ff0000", visible=0 if hidden else 8,
                          isolated=8, submitted=1, world=[i, 0, 0], rotation=[0, 0, 0], scale=[1, 1, 1],
                          bounds=dict(min=[i, .34 if i == 2 else 0, 0]), isolatedBox=[0, 0, 2, 4])
             mask, quiet = f"ids-{i:04}.png", f"quiet-{i:04}.png"
-            frame.update(coverage=dict(width=6, height=4, mask=mask, subjects=[actor]), withoutFx=quiet)
+            absent = f"absent-{i:04}.png"
+            frame.update(coverage=dict(width=6, height=4, mask=mask, subjects=[actor]), withoutFx=quiet, withoutActors=absent)
             for name, data in [(mask, png(6, 4, lambda x, y: (255 if not hidden and x < 2 else 0, 0, 0))),
+                               (absent, png(12, 8, lambda x, y: (255 if i == 3 else 10,) * 3)),
                                (quiet, png(12, 8, lambda x, y: ((10 if i == 3 else 255) if x < 4 else 10,) * 3))]:
                 (self.dir / name).write_bytes(data)
                 report["imageSha256"][name] = hashlib.sha256(data).hexdigest()
         self.report.write_text(json.dumps(report))
         result = self.both(actors=rules)
-        self.assertEqual(result["errors"], 3)
+        self.assertEqual(result["errors"], 4)
         actors = result["actors"]
         self.assertEqual([(r["tick"], r["code"]) for r in actors["findings"]],
-                         [(7, "foot_y"), (8, "weak_edge"), (8, "fx_change")])
+                         [(7, "foot_y"), (8, "weak_edge"), (8, "fx_change"), (8, "low_contribution")])
         self.assertEqual(actors["largestFxChange"]["meanRgbGap"], 245)
+        self.assertEqual(actors["leastContribution"]["meanRgbGap"], 0)
+        self.assertEqual(actors["leastContribution"]["pixels"], 8)
+        self.assertEqual(actors["leastContribution"]["absent"], "absent-0003.png")
         longest = actors["longestOcclusion"]
         self.assertEqual((longest["from"], longest["tick"], longest["samples"]), (6, 7, 2))
         self.assertEqual(self.both(actors={}, cuts=[7])["actors"]["longestOcclusion"]["samples"], 1)
@@ -1158,18 +1163,21 @@ class Sequence(Program):
         findings = self.both(actors=dict(required_tracks=[11]))["actors"]["findings"]
         self.assertEqual([(r["track"], r["code"]) for r in findings], [(11, "missing_track"), (22, "not_submitted")])
         for key, value in [("foot_y", [1, 0]), ("required_tracks", [22, 22]), ("min_visible", None),
-                           ("max_fx", 256), ("moving_rig", "yes"), ("max_step", -1)]:
+                           ("max_fx", 256), ("min_contribution", -1), ("moving_rig", "yes"), ("max_step", -1)]:
             self.both(ok=False, actors={key: value})
         original = self.report.read_text()
         self.report.write_text(original.replace('"track": 22', '"track": 22, "track": 11'))
         self.assertEqual(self.both(ok=False, actors={})["error"]["code"], "bad_capture")
         self.report.write_text(original)
-        for name in ["quiet-0003.png", "ids-0000.png"]:
+        for name in ["quiet-0003.png", "ids-0000.png", "absent-0000.png"]:
             picture = self.dir / name
             saved = picture.read_bytes()
             picture.write_bytes((self.dir / "lit-0000.png").read_bytes())
             self.assertIn(name, self.both(ok=False, actors={})["error"]["says"])
             picture.write_bytes(saved)
+        del report["frames"][0]["withoutActors"]
+        self.report.write_text(json.dumps(report))
+        self.assertIn("--without-actors", self.both(ok=False, actors=rules)["error"]["says"])
 
     def test_unusable_reports_and_leftover_images(self):
         report = self.capture([2, 4, 6], lambda i, x, y: (i, i, i))

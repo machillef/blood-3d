@@ -90,6 +90,11 @@ including its children. Inspect a child separately to see its own mask.
   Inspect the actual screenshot. `--without-fx` adds a `quiet-` comparison
   without motes, projected decals or heat distortion at the same tick.
   Lights, animated meshes, ground rings and the HUD remain.
+- `--without-actors` captures the same scene with the selected actors
+  and their children omitted from camera draws. Compare `absent-` with
+  `lit-` inside the original mask to check how much of the actor survives
+  the final composite. A menu can hide every pixel that won depth.
+  Each optional comparison costs one more render and screenshot.
 - `world` is the root's position. Rotation and scale are local. For animated
   models `rig` fingerprints the sampled bones before root placement. A
   changing rig alone cannot establish that the right pixels moved.
@@ -101,7 +106,7 @@ including its children. Inspect a child separately to see its own mask.
   clear it on retirement and use `--inspect @tracked`. Spawned copies start
   untracked. These labels stay out of scene files and pose hashes.
 
-Try adding `--omit hero@11` in a new directory. On tick 11 the hero has
+Try `--omit hero@11` instead of `--without-actors` in a new directory. On tick 11 the hero has
 an isolated mask but zero submitted parts. Check the changed picture and
 the unchanged game, camera and pose. This trial omits the camera draws;
 shadows and reflections can remain. An unknown node, empty run, or failed

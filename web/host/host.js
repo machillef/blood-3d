@@ -837,9 +837,11 @@ async function boot() {
     },
     // Let the manual profiler drive the same fixed-step accumulator as live play.
     frame: manual ? now => wasm.b3d_web_frame(handle, now) : undefined,
-    inspect: manual ? (nodes, { quiet = false, omit = "" } = {}) => {
-      if (view !== 0 || !Array.isArray(nodes) || !nodes.every(n => typeof n === "string" && n) ||
-          typeof quiet !== "boolean" || typeof omit !== "string") throw new RangeError("Inspect a node list in lit view");
+    inspect: manual ? (nodes, { quiet = false, omit = [] } = {}) => {
+      if (typeof omit === "string") omit = omit ? [omit] : [];
+      const valid = ids => Array.isArray(ids) && ids.every(n => typeof n === "string" && n);
+      if (view !== 0 || !valid(nodes) || !valid(omit) || omit.length > 64 ||
+          typeof quiet !== "boolean") throw new RangeError("Inspect a node list in lit view; omit at most 64 nodes");
       inspection = enc.encode(JSON.stringify({ nodes, quiet, omit }));
       patchError = "";
       try {
