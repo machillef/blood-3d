@@ -1,6 +1,7 @@
 // Headless Chromium WebGL2 verification for pure-Blood b3d_web games.
 // Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone|probe|tempest|starter>
 import { checkAuto, checkImpact, checkPresets, checkWater } from "../tools/web-checks.mjs";
+import { checkStarterMotion } from "./starter_motion.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -37,10 +38,11 @@ try {
     if (m.type() === "error") errors.push(`console.error: ${m.text()}`);
   });
 
-  if (process.env.B3D_LDR) await page.addInitScript(() => {
+  const ldr = process.env.B3D_LDR && (() => {
     const proto = WebGL2RenderingContext.prototype, get = proto.getExtension;
     proto.getExtension = function(name) { return /^EXT_color_buffer_(half_)?float$/.test(name) ? null : get.call(this, name); };
   });
+  if (ldr) await page.addInitScript(ldr);
   await page.goto(pathToFileURL(htmlPath).href + (mode === "starter" ? "#manual&debug" : "#manual"));
   await page.waitForFunction(() => !!window.__B3D, null, { timeout: 20000 });
 
@@ -132,6 +134,8 @@ try {
     await waitAudio("running");
     await page.evaluate(() => { delete document.hidden; });
     assert.deepEqual(errors, []);
+
+    await checkStarterMotion(browser, htmlPath, outDir, ldr);
 
     // Exercise the host imports with a synthetic bank on a separate audio clock.
     const audio = await browser.newPage();

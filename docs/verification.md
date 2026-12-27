@@ -138,3 +138,34 @@ python3 tests/verify_consumer.py --browser
   in its checkout. Store the two commits, game HTML digest, camera,
   browser and backend with the [captures](rendering.md#compare-two-runs).
   Matching hashes do not check pixels, sound, HUD events or live pacing.
+
+### Starter movement
+
+The `starter` browser scenario runs [a movement check](../tests/starter_motion.mjs)
+on a separate page. Use a new output directory. Read `movement.json`, including
+`complete`, and inspect `walk-00.png` through `walk-16.png` and their crops.
+The test holds D for 12 steps and releases for four. A walker moving 3.4 m/s
+at 60 Hz travels 0.680 m. The opening camera projects that to about 65 pixels
+at 1280×720, High, DPR 1. The X position of the left crate should stay fixed.
+The phase, reported XZ, orange capsule in the composited PNG and its signed
+steps must agree. The displayed position is independent of the pose hash,
+which includes the tick. A separate W+D run checks diagonal speed in world
+coordinates. In the live loop, compare `live-start.png`, `live-release.png`
+and `live-stop.png` with the observed displacement. The key-up listener
+records the walker immediately and holds the next animation callback for
+the release screenshot. The last live render must already show the correct
+position. After resuming, the walker and capsule must stay put while the
+game advances at least four more ticks. Each browser wait has a 30 s limit.
+
+On Chromium with SwiftShader the opening capsule occupied 3,160–3,254 pixels
+and moved 5–6 pixels per step. The area and position tolerances apply to this
+shot only. Review the crops again if the palette, silhouette or camera changes.
+The live input check establishes response, not a device frame-rate target.
+
+To exercise the check, in a disposable checkout subtract 0.17 m from the
+hero node's X **after** copying the walker position on ticks 6–8. Rebuild the
+offline file. Expect `screen position at 6` while `game.at` and the last
+image remain correct. Covering the corridor with an opaque DOM panel on
+tick 7 must fail visibility even with correct WebGL pixels. Dropping D key-up
+must fail at 13. Restore and rebuild. The built-in control substitutes the
+body measurements from step 3 at step 6. It tests the grader alone.
