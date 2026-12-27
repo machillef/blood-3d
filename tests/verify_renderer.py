@@ -8,8 +8,10 @@ Uses the same Playwright install and B3D_HEADED/B3D_CHROME settings as web-frame
 import hashlib
 import json
 import math
+import os
 import statistics
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -44,6 +46,28 @@ class Renderer(unittest.TestCase):
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
 
+    def test_relight_cannot_publish_a_previous_frame_when_packing_fails(self):
+        # A hidden room may share fill slots. The scene and the edit are
+        # both valid separately; the error only surfaces on the trial draw.
+        scene = json.loads((ROOT / "games/starter/scene.json").read_text())
+        scene["nodes"].extend([dict(id="room", hidden=True), dict(id="lamp", parent="room")])
+        scene["lights"] = [dict(id=f"fill-{i}", shadows=False) for i in range(23)]
+        scene["lights"].extend([dict(id="cold", parent="lamp"), dict(id="warm", parent="lamp", shadows=False)])
+        src = self.dir / "scene.json"
+        src.write_text(json.dumps(scene))
+        subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "rooms"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        trials = self.dir / "trials.json"
+        trials.write_text(json.dumps([{"sun": {"intensity": 0}}, {"nodes": [{"id": "room", "hidden": False}]}]))
+        result = subprocess.run(["node", "tools/web-frame.mjs", self.dir / "rooms.html", self.dir,
+                                 "--size", "320x180", "--quality", "high", "--relight", trials],
+                                cwd=ROOT, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("at most 24 light slots, 25 required", result.stderr)
+        self.assertTrue(json.loads((self.dir / "report.json").read_text())["incomplete"])
+        self.assertNotEqual((self.dir / "lit-0000.png").read_bytes(), (self.dir / "lit-0000-light-1.png").read_bytes())
+        self.assertFalse((self.dir / "lit-0000-light-2.png").exists())
+
     def test_thin_bright_wires_keep_coverage_on_a_shallow_diagonal(self):
         # One metre spans 100 pixels. Each wire crosses many pixel phases
         # along its length. Normalize against the broad wire's interior
@@ -73,6 +97,18 @@ class Renderer(unittest.TestCase):
                     coverage += actual
             self.assertAlmostEqual(coverage / len(rows), 2*half, delta=.16)
             self.assertLess(math.sqrt(error / len(rows)), .27 if i == 0 else .19)
+
+    def test_software_cannot_satisfy_a_hardware_request(self):
+        env = dict(os.environ, B3D_SOFTWARE="1", B3D_GPU="ffff:ffff")
+        env.pop("B3D_HEADED", None)
+        run = subprocess.run(["node", "tools/web-frame.mjs", "dist/starter.html", self.dir, "--states"],
+                             cwd=ROOT, env=env, text=True, capture_output=True, timeout=120)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("Hardware WebGL2 unconfirmed", run.stderr)
+        report = json.loads((self.dir / "report.json").read_text())
+        self.assertTrue(report["incomplete"])
+        self.assertIn("SwiftShader", report["renderer"])
+        self.assertFalse(report["gpu"]["hardware"])
 
     def test_shallow_steps_have_consistent_coverage_across_brightness(self):
         # The right edge crosses an integer column every four rows. On
@@ -158,6 +194,78 @@ class Renderer(unittest.TestCase):
             loser = subjects[1-winner]
             self.assertEqual((loser["submitted"], loser["status"], loser["visible"]), (1, "occluded", 0))
             self.assertEqual(loser["blockedBy"], [dict(node=subjects[winner]["node"], pixels=32*40)])
+
+    def starter_at_tick_19(self):
+        scene = json.loads((ROOT / "games/starter/scene.json").read_text())
+        src = self.dir / "scene.json"
+        src.write_text(json.dumps(scene | {"tick": 19}))
+        subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "start"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        return self.dir / "start.html"
+
+    def test_capture_hash_identifies_the_opened_page_during_replacement(self):
+        page = self.starter_at_tick_19()
+        (self.dir / "relative.js").write_text("window.manual = location.hash === '#manual';")
+        original = page.read_bytes().replace(
+            b"</head>", b'<script src="relative.js"></script><script>if (!window.manual) throw Error("context")</script></head>', 1)
+        page.write_bytes(original)
+        replacement = (ROOT / "dist/starter.html").read_bytes()
+        (self.dir / "next.html").write_bytes(replacement)
+        # Swap the build after fingerprinting, just before the real browser starts.
+        hook = self.dir / "replace.cjs"
+        hook.write_text("""
+const { chromium } = require("playwright");
+const launch = chromium.launch.bind(chromium);
+chromium.launch = options => {
+  require("node:fs").renameSync(__dirname + "/next.html", __dirname + "/start.html");
+  return launch(options);
+};
+""")
+        subprocess.run(["node", "--require", hook, "tools/web-frame.mjs", page, self.dir, "--states"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        report = json.loads((self.dir / "report.json").read_text())
+        self.assertEqual(page.read_bytes(), replacement)
+        self.assertEqual(report["htmlSha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(report["bytes"], len(original))
+        self.assertEqual(report["frames"][0]["tick"], 19)
+
+    def test_omit_uses_reported_tick(self):
+        cmd = ["node", "tools/web-frame.mjs", self.starter_at_tick_19(), self.dir, "--size", "320x180",
+               "--states", "--keys", "2 a", "--at", "0,1,2", "--inspect", "hero"]
+        report = self.dir / "report.json"
+        with self.subTest(tick=20):
+            subprocess.run([*cmd, "--omit", "hero@20"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+            frames = json.loads(report.read_text())["frames"]
+            self.assertEqual([f["tick"] for f in frames], [19, 20, 21])
+            self.assertEqual([f["coverage"]["subjects"][0]["submitted"] for f in frames], [3, 0, 3])
+        with self.subTest(tick=1):
+            run = subprocess.run([*cmd, "--omit", "hero@1"], cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("--omit", run.stderr)
+            self.assertTrue(json.loads(report.read_text())["incomplete"])
+
+    def test_matched_checks_actor_omissions(self):
+        for node in ("hero", "hunter"):
+            for name, args in [(node, ["--without-actors"]), ("drop-" + node, ["--omit", node + "@0"])]:
+                subprocess.run(["node", "tools/web-frame.mjs", "dist/starter.html", self.dir / name,
+                                "--size", "320x180", "--quality", "high", "--inspect", node, *args],
+                               cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        compare = [sys.executable, "tools/compare-frames.py", "--matched", "--art"]
+        for name, other, view, match in [("hero", "hunter", "lit", True),
+                                         ("hero", "hero", "absent", True),
+                                         ("drop-hero", "drop-hero", "lit", True),
+                                         ("hero", "drop-hero", "lit", False),
+                                         ("drop-hero", "drop-hunter", "lit", False),
+                                         ("hero", "hunter", "absent", False)]:
+            with self.subTest(name=name, other=other, view=view):
+                run = subprocess.run([*compare, self.dir / name, self.dir / other, "--view", view],
+                                     cwd=ROOT, capture_output=True, text=True, timeout=30)
+                if match:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertTrue(json.loads(run.stdout)["settingsChecked"])
+                else:
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("matching omit", run.stderr)
 
     def test_one_tick_omission_changes_pixels_with_same_game_and_pose(self):
         def play(*args, page="dist/starter.html"):

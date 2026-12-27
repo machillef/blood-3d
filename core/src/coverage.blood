@@ -70,6 +70,21 @@ pub fn readback_box(box: math.Aabb, matrix: [f32], w: u64, h: u64) -> [u64; 4] {
     [x,y,(hi.x.ceil()+2.0).min(width).to_u64()-x,(hi.y.ceil()+2.0).min(height).to_u64()-y]
 }
 
+/// Invert orientation's YXZ order only for inspected actors with angular motion.
+priv fn local_angles(n: Node, tick: u64) -> math.Vec3 {
+    let turning = for m in n.motion { if m.kind != .Bob { break true } } else { false }
+    if !turning { return n.rotation }
+    let (_,turn) = sample_motion(n,tick)
+    let t = math.Transform.from_scale_rotation_translation(math.Vec3.ONE,turn,math.Vec3.ZERO)
+    let z = t.z_axis
+    // At vertical pitch yaw and roll share one axis. Put the turn in yaw.
+    if z.x*z.x + z.z*z.z < 1.0e-12 {
+        let yaw = std.f32.atan2(-t.x_axis.z,t.x_axis.x) * 180.0 / PI
+        return math.Vec3.new(if z.y < 0.0 { 90.0 } else { -90.0 },yaw,0.0)
+    }
+    aim_z(z,std.f32.atan2(t.x_axis.y,t.y_axis.y) * 180.0 / PI)
+}
+
 /// Pixels won at camera depth over the same actor drawn alone. A fully
 /// blocked actor has a positive denominator; a hidden or off-screen one
 /// doesn't. Never extrapolate coverage outside the camera or through glass.
@@ -110,7 +125,7 @@ pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
         .put("status",text(state)).put("readPixels",count(alone.len()))
         .put("bounds",if some(bounds) { obj().put("min",exact3(bounds.min)).put("max",exact3(bounds.max)).done() } else { .Null })
         .put("opaqueParts",count(parts)).put("submitted",count(submitted))
-        .put("world",about3(world)).put("rotation",about3(n.rotation)).put("scale",about3(n.scale))
+        .put("world",exact3(world)).put("rotation",exact3(local_angles(n,s.scene.tick))).put("scale",exact3(n.scale))
         .put("anchor",if anchor is .Some(p) { exact3(p) } else { .Null })
         .put("clipTime",if n.clip_time is .Some(t) { exact(t) } else { .Null })
         .put("rig",s.rig_hash(k)).put("maskColor",hex(mask_rgb(k+1)))

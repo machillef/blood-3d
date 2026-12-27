@@ -91,17 +91,18 @@ with tempfile.TemporaryDirectory() as folder:
     source, model = Path(scene).read_bytes(), marker.read_bytes()
 
     def outputs():
-        return {path: hashlib.sha256(path.read_bytes()).hexdigest()
-                for path in Path("dist").rglob("*") if path.is_file()}
+        return {path: hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+                for path in Path("dist").rglob("*")}
 
     def repack(error=None, **env):
         previous = outputs()
         p = subprocess.run(["./build.sh", "web", "--repack"], env={**os.environ, **env},
                            capture_output=True, text=True, timeout=60)
+        assert not list(Path("dist").glob(".web-*")), p
+        assert not error or outputs() == previous, p
         result = json.loads(p.stdout)
         if error:
             assert p.returncode == 1 and result["error"]["code"] == error, p
-            assert outputs() == previous
             return
         assert p.returncode == 0 and result["mode"] == "repack" and result["directory"] == "dist/probe", p
         if env.get("B3D_DIR_ONLY") == "1":
@@ -135,6 +136,29 @@ with tempfile.TemporaryDirectory() as folder:
     edited = json.loads(source)
     edited["sun"]["intensity"] = 4.25
     Path(scene).write_text(json.dumps(edited))
+    # Deliver the signal after the real rename, before the waiting shell resumes.
+    shim = Path("build/mv")
+    shim.write_text("""#!/bin/bash
+set -e
+if [[ ${2##*/} == "$STOP_AT" && $FAULT == fail ]]; then exit 1; fi
+command -p mv "$@"
+if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
+""")
+    shim.chmod(0o755)
+    path = str(shim.parent.resolve()) + os.pathsep + os.environ["PATH"]
+    repack("interrupted", PATH=path, STOP_AT="game", FAULT="TERM")
+    repack("interrupted", PATH=path, STOP_AT="probe", FAULT="TERM")
+    repack("interrupted", PATH=path, STOP_AT="game.html", FAULT="INT")
+    repack("publish", PATH=path, STOP_AT="game.html", FAULT="fail")
+    repack("interrupted", PATH=path, STOP_AT="game", FAULT="TERM", B3D_DIR_ONLY="1")
+    # With no previous generation, rollback must leave both paths absent.
+    Path("dist/probe").rename("dist/other")
+    page.rename("dist/other.html")
+    repack("interrupted", PATH=path, STOP_AT="game", FAULT="TERM")
+    repack("interrupted", PATH=path, STOP_AT="game.html", FAULT="HUP")
+    repack("publish", PATH=path, STOP_AT="game.html", FAULT="fail")
+    Path("dist/other").rename("dist/probe")
+    Path("dist/other.html").rename(page)
     repack(B3D_DIR_ONLY="1")
     assert json.loads(Path("dist/probe/scene.json").read_bytes())["sun"]["intensity"] == 4.25
     assert Path("dist/probe/art/marker.glb").read_bytes() == marker.read_bytes() != model

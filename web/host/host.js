@@ -858,6 +858,7 @@ async function boot() {
       try {
         wasm.b3d_web_advance(handle, 0, true);
         if (patchError) throw new RangeError(patchError);
+        if (gl.isContextLost()) throw new Error("Lost WebGL context during render trial");
       } finally { lightingPatch = null; }
     } : undefined,
     advance: (ticks, draw = true) => wasm.b3d_web_advance(handle, ticks, !!draw),
