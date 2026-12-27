@@ -70,11 +70,15 @@ pub struct Sample {
     pub track: u32 = 0
     /// Portion of the normal width to reserve and draw (0.5 to 1).
     pub span: f32 = 1.0
+    /// Extend the leader below the bar's anchor by this many world units.
+    pub leader: f32 = 0.0
 }
 
-/// How far a tracked bar has moved above its anchor, in viewport heights.
+/// Vertical distance from a tracked bar to its leader tip, in viewport heights.
 pub fn HudBar.lift(b: HudBar, camera: Camera, aspect: f32, uv: math.Vec2) -> f32 {
-    if b.track != 0 && project(camera,aspect,b.world) is .Some(p) { return (p.y-uv.y).max(0.0) }
+    if b.track == 0 { return 0.0 }
+    let tip = b.world.sub(math.Vec3.Y.scale(b.leader.max(0.0)))
+    if project(camera,aspect,tip) is .Some(p) { return (p.y-uv.y).max(0.0) }
     0.0
 }
 /// World-space projected floating popup label.
@@ -243,6 +247,10 @@ test "tracked bars reserve their actual width and keep a leader on the moving ow
     assert b[0].0.track == 5 && b[0].0.lift(cam,2.0,b[0].1) == 0.0
     assert b[2].0.track == base.track && b[2].0.pct == 0.7
     assert (b[2].0.lift(cam,2.0,b[2].1)-0.015).abs() < 0.00001
+    h.bars[2].leader = 0.25
+    let c = h.project_bars(cam,2.0)
+    assert c[0].1 == b[0].1
+    assert (c[0].0.lift(cam,2.0,c[0].1)-0.125).abs() < 0.00001
 }
 
 /// The game owns the format. Hosts move one bounded UTF-8 record at a time.

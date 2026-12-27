@@ -65,7 +65,10 @@ screen space in fractions of viewport width. Bars fit those cells within
 readable limits (5–48 by 4–7 pixels); the selection border stays inside.
 Without spacing they retain their default size and exact projections.
 Set a `HudBar`'s `track` to the owner's stable `Node.track` to draw a
-thin line back to its world anchor when bars stack. The browser also
+thin line back to its world anchor when bars stack. To leave room above
+a selected object, set `leader` to the vertical distance in world units
+from the anchor down to the object. The line ends at that projected
+height, directly under the bar. It does not sample depth. The browser also
 sets `data-track` on the visible `.wbar` for inspection. Leave it at
 zero for anonymous bars. `span` scales both width and reserved space
 from half to full size (default `1`). A custom web skin that overrides
