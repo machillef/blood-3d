@@ -1,6 +1,7 @@
 // Headless Chromium WebGL2 verification for pure-Blood b3d_web games.
 // Usage: node tests/verify_web.mjs <dist/game.html> <out_dir> <lamplighter|sunstone|probe|tempest|starter>
 import { checkAuto, checkImpact, checkPresets, checkWater } from "../tools/web-checks.mjs";
+import { checkStarterMotion } from "./starter_motion.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createRequire } from "node:module";
@@ -199,6 +200,7 @@ try {
     assert(Math.abs(mix.masterLevel - 0.5) < 0.001);
     assert(mix.muted === 0 && mix.audible > 0.001 && mix.sfx < 0.00001, JSON.stringify(mix));
     await audio.close();
+    await checkStarterMotion(browser, htmlPath, outDir);
     console.log(JSON.stringify({ mode, warm, mix, errors }));
   } else if (mode === "lamplighter") {
     // Walk to standing lantern, light it, walk to hanging, light it, walk to barrel lantern, light it -> dawn!
