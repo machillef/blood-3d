@@ -52,17 +52,8 @@ class ReplayHud(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("Xvfb") and shutil.which("xdotool"), "needs Xvfb and xdotool")
-class NativeHud(unittest.TestCase):
-    def setUp(self):
-        # Skip the long camera flight on software Vulkan. Leave the game's
-        # menu, movement rules, controls and real scene geometry in place.
-        folder = tempfile.TemporaryDirectory(dir=ROOT / "build")
-        self.addCleanup(folder.cleanup)
-        scene = json.loads((ROOT / "games/tempest/scene.json").read_text())
-        scene["intro"]["ticks"] = 1
-        self.origin = next(n["position"] for n in scene["nodes"] if n["id"] == "rover")
-        path = Path(folder.name) / "scene.json"
-        path.write_text(json.dumps(scene))
+class X11Window(unittest.TestCase):
+    def launch(self, game, title, *game_args):
         server = subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0", "1280x720x24", "-nolisten", "tcp"],
                                   stdout=subprocess.PIPE, text=True)
         self.addCleanup(server.communicate)
@@ -80,17 +71,12 @@ class NativeHud(unittest.TestCase):
         self.assertTrue(self.display)
         self.addCleanup(self.x.XCloseDisplay, self.display)
         self.root = self.x.XDefaultRootWindow(self.display)
-        self.game = subprocess.Popen([Path(PROGRAM).with_name("tempest"), "--scene", path], env=self.env,
+        self.game = subprocess.Popen([Path(PROGRAM).with_name(game), *game_args], env=self.env, cwd=ROOT,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         self.addCleanup(self.game.communicate)
         self.addCleanup(self.game.kill)
-        self.window = self.do("search", "--sync", "--onlyvisible", "--name", "Tempest Ridge")
-        self.do("windowfocus", self.window, "mousemove", 20, 20, "windowsize", self.window, 800, 450)
-        self.expect(520, 276, 0xffcd65)  # Start
-        self.do("windowsize", self.window, 640, 360)
-        self.expect(440, 232, 0xffcd65)
-        self.expect(310, 232, 0x102034)  # Label ink
-        self.expect(116, 222, 0xffcd65)  # Space shortcut
+        self.window = self.do("search", "--sync", "--onlyvisible", "--name", title)
+        self.do("windowfocus", self.window, "mousemove", 20, 20)
 
     def do(self, *args):
         return subprocess.check_output(["xdotool", *map(str, args)], env=self.env, text=True, timeout=15).strip()
@@ -117,6 +103,26 @@ class NativeHud(unittest.TestCase):
         state = json.loads(out)
         self.assertEqual(state["phase"], "play", state)
         return state
+
+
+class NativeHud(X11Window):
+    def setUp(self):
+        # Skip the long camera flight on software Vulkan. Leave the game's
+        # menu, movement rules, controls and real scene geometry in place.
+        folder = tempfile.TemporaryDirectory(dir=ROOT / "build")
+        self.addCleanup(folder.cleanup)
+        scene = json.loads((ROOT / "games/tempest/scene.json").read_text())
+        scene["intro"]["ticks"] = 1
+        self.origin = next(n["position"] for n in scene["nodes"] if n["id"] == "rover")
+        path = Path(folder.name) / "scene.json"
+        path.write_text(json.dumps(scene))
+        self.launch("tempest", "Tempest Ridge", "--scene", path)
+        self.do("windowsize", self.window, 800, 450)
+        self.expect(520, 276, 0xffcd65)  # Start
+        self.do("windowsize", self.window, 640, 360)
+        self.expect(440, 232, 0xffcd65)
+        self.expect(310, 232, 0x102034)  # Label ink
+        self.expect(116, 222, 0xffcd65)  # Space shortcut
 
     def test_start_consumes_the_press_and_drag(self):
         # Enter from a non-action part of the menu. Releasing over Start

@@ -3,7 +3,7 @@ namespace b3d
 
 /// What a renderer has to do. The core never sees how.
 pub service Gpu {
-    /// Starts the graphics card if needed, and returns its name.
+    /// Starts the graphics card and returns its name. An empty shader only needs the screen.
     fn open(shader: str) -> str fails { Fault }
     /// Native vertices are interleaved. Web vertices put the five depth
     /// words of all vertices first, then the nine surface words of each.
@@ -20,6 +20,8 @@ pub service Gpu {
     /// Add a pass with independent camera and directional shadow draw lists.
     /// `rays` enables mirror rays. `casts` lists each changed lamp face, count and part indices.
     fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { Fault }
+    /// Optional screen layer for the next finish. A clear colour replaces the 3D passes.
+    fn sprites(w: u32, h: u32, mut sheet: Sprites) fails { Fault }
     /// Copies the finished picture into `pixels`, four bytes each. An empty `pixels` shows it in the window. `bloom` is 1 when bright spots glow into their surroundings.
     fn finish(bloom: u32, mut pixels: [u8]) fails { Fault }
 }
@@ -32,6 +34,7 @@ pub layer NoGpu: Gpu {
     fn weave(words: [u32], size: u32, pixels: [u8]) fails { Fault } { let _ = (words.len(), size, pixels.len()) }
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { Fault } { let _ = (w, h, lamps, floor, parts.len(), joints.len(), draws.len(), tree.len()) }
     fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { Fault } { let _ = (rays, globals.len(), camera.len(), sun.len(), casts.len()) }
+    fn sprites(w: u32, h: u32, mut sheet: Sprites) fails { Fault } { let _ = (w, h, sheet.width) }
     fn finish(bloom: u32, mut pixels: [u8]) fails { Fault } { let _ = (bloom, pixels.len()) }
 }
 
@@ -596,17 +599,30 @@ pub fn Sent.bounds(mut sent: Sent, posed: Posed, lib: Library, quick: bool) -> V
 /// as WebGL keep the camera and shadow range exact round the whole stage.
 pub fn Stage.present(mut s: Stage, w: u32, h: u32) needs { Gpu } fails { Fault } {
     let pixels: [u8; 0] = []
-    s.draw_game(w,h,mut pixels)?
+    s.draw_game(w,h,true,mut pixels)?
 }
-fn Stage.draw_game(mut s: Stage, w: u32, h: u32, mut pixels: [u8]) needs { Gpu } fails { Fault } {
-    let posed = pose_frame(s.scene,s.set.lib,s.cast,false)
-    let all = s.set.sent.bounds(posed,s.set.lib,true)
-    let shot = Shot { w, h, passes: 1, camera: s.scene.camera, quick: true, resident: true, marks: s.marks }
-    let _ = draw(s.scene,s.set.lib,posed,all,mut s.set.sent,shot,mut pixels)?
+
+/// Windows and replay pictures composite the same list, once after all samples.
+fn Stage.draw_game(mut s: Stage, w: u32, h: u32, live: bool, mut pixels: [u8]) needs { Gpu } fails { Fault } {
+    let clear = s.sprites.clear.is_some()
+    if clear { let _ = Gpu.open("")? } else {
+        let posed = pose_frame(s.scene,s.set.lib,s.cast,false)
+        let all = if live { s.set.sent.bounds(posed,s.set.lib,true) } else { boxes(posed,s.set.lib) }
+        let shot = Shot { w, h, passes: if live { 1 } else { 32 }, camera: s.scene.camera, quick: live, resident: live, marks: s.marks }
+        let _ = shade_scene(s.scene,s.set.lib,posed,all,mut s.set.sent,shot)?
+    }
+    if clear || s.sprites.items.len() > 0 { Gpu.sprites(w,h,mut s.sprites)? }
+    Gpu.finish(if !clear && s.scene.air.bloom > 0.0 { 1 } else { 0 }, mut pixels)?
 }
 
 /// Draws one picture. `all` are the boxes of the drawn parts. With no room in `pixels` it goes to the window.
 pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot, mut pixels: [u8]) -> str needs { Gpu } fails { Fault } {
+    let card = shade_scene(s,lib,posed,all,mut sent,shot)?
+    Gpu.finish(if s.air.bloom > 0.0 { 1 } else { 0 }, mut pixels)?
+    card
+}
+
+priv fn shade_scene(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Sent, shot: Shot) -> str needs { Gpu } fails { Fault } {
     s.light_limits(posed.shown)?
     let card = Gpu.open(SHADER)?
     sent.upload(lib, posed, if shot.resident { .Game } else { .Visible })?
@@ -635,7 +651,6 @@ pub fn draw(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut sent: Se
         Gpu.shade(if tree.len() > 0 && i % step == 0 { 1 } else { 0 }, g, camera, sun, sides)?
     }
     sent.lit = lit
-    Gpu.finish(if s.air.bloom > 0.0 { 1 } else { 0 }, mut pixels)?
     card
 }
 

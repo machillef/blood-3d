@@ -10,7 +10,7 @@ import { deflateSync } from "node:zlib";
 
 const [input,output] = process.argv.slice(2).filter(arg => arg !== "--no-bench");
 const html = resolve(input ?? "dist/sunfin.html");
-const out = resolve(output ?? "build/sunfin");
+const out = resolve(output ?? "build/sunfin-web");
 const mixedHtml = resolve(out,"mixed.html");
 mkdirSync(out, { recursive: true });
 

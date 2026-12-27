@@ -1,14 +1,16 @@
-# Screen sprites in a browser game
+# Screen sprites in native and browser games
 
-`Stage.sprites` draws an ordered layer after the WebGL2 composite, under
-the DOM HUD. Set `clear` to a background colour to skip the 3D passes.
-Native scripts can exercise the same timing and picking; native pictures
-and the 3D pose hash omit sprites.
+`Stage.sprites` draws an ordered layer after the 3D composite and before
+the HUD in Vulkan and WebGL2. Set `clear` to a background colour to skip
+the 3D passes, even with an empty list. Native `--keys ... --out ...`
+pictures include the sprites at the last requested tick and omit the
+window HUD. Scripts without `--out` still run without a GPU.
 
 When `items` is nonempty, native replay snapshots and browser `tell()`
 also return `sprite_hash`. It covers the logical size, clear mode and
 ordered draw rows, including source frames, transforms, tint and opacity.
-It excludes atlas bytes, pick IDs and GPU output. `web-frame.mjs --native`
+It excludes atlas bytes, pick IDs and GPU output. The 3D pose `hash`
+remains independent of the sprite layer. `web-frame.mjs --native`
 checks both hashes. `compare-frames.py` requires them to match unless
 you pass `--art`. Check pixels for rendering changes too.
 
@@ -50,12 +52,24 @@ s.sprites.items.push(b3d.Sprite { frame, x: 160.0, y: 90.0, sx: -1.0, tint: 0xff
 
 Click the five gold fish. The first catch starts a ten-second timer.
 Puffers sting. Press R to restart. The [rules and procedural atlas](../games/sunfin/rules)
-run on the regular `b3d.Game` clock.
+run on the regular `b3d.Game` clock. On Linux with Vulkan:
+
+```sh
+B3D_TARGET=sunfin tools/build.sh
+build/sunfin
+build/sunfin --keys '1 @0.1625:0.26667:left' --at 0,1 --out build/catch.png
+python3 -B tests/test_native_sprites.py -v
+```
+
+The window needs X11. The scripted picture works headlessly. The native
+tests compare the same tick with and without a catch, then check a clipped
+swimmer over a textured 3D wall. With Xvfb and xdotool they also resize
+the window and click a fish under the HUD. For the offline browser build:
 
 ```sh
 unset B3D_DIR_ONLY
 tools/build-web.sh sunfin_web games/sunfin/scene.json sunfin Sunfin
-node tests/verify_sprites.mjs dist/sunfin.html build/sunfin
+node tests/verify_sprites.mjs dist/sunfin.html build/sunfin-web
 ```
 
 Use the [browser prerequisites](verification.md#native-and-browser) and
