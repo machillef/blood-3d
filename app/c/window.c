@@ -48,7 +48,9 @@ uint32_t b3d_events(float *out, size_t n) {
     if (e.type == ConfigureNotify) width = e.xconfigure.width, height = e.xconfigure.height;
     if (e.type == KeyPress || e.type == KeyRelease) {
       KeySym k = XLookupKeysym(&e.xkey, 0);
-      if (e.type == KeyPress && k == XK_Escape) return 0;
+      if (e.type == KeyPress && k == XK_Escape && n == 12) return 0;  // Scene viewer.
+      if (k == XK_Escape) k = 27;
+      if (k == XK_Return || k == XK_KP_Enter) k = 13;
       if (e.type == KeyPress && k < 256) out[5] = k;
       // The numbers of play.blood.
       k = k == XK_Left ? 1 : k == XK_Right ? 2 : k == XK_Up ? 3 : k == XK_Down ? 4 : k == XK_Shift_L || k == XK_Shift_R ? 5 : k;

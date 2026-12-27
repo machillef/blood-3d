@@ -19,6 +19,9 @@ closes it and the game prints its final state.
 - A left press on a ready menu item, action or keyed stat sets `Input.hit(key)`
   on the next tick. It leaves physical keys alone. Hold a physical key for
   continuous actions that use `Input.down(key)`.
+- Return sends key 13. Set `s.capture_escape = true` in `Game.start` to
+  handle Escape with `Input.hit(27)` as in a browser. The window manager's
+  close button still exits. By default Escape closes desktop games.
 - `Input.hover_key` identifies the button under the pointer. Disabled buttons
   can still show their note. Their presses do nothing.
 - Panels and controls consume pointer presses and wheel events. A press that
@@ -36,7 +39,8 @@ the CPU. The scene viewer, `--keys` and replay pictures have no overlay.
 The layout uses integer scales, wraps hints and status, and shrinks crowded
 menus. It supports titles, banners, captions, prices, hover notes, stats,
 meters, projected bars and popups. Keep labels short: long lines are clipped
-with an ellipsis, menus show up to five guide rows, and very small windows
+with an ellipsis, menus show up to six guide rows (two columns for longer
+guides when space allows), and very small windows
 can run out of space. Unsupported characters appear as `?`. The native HUD
 uses text and color; icon sheets, CSS styles and guide-row notes are omitted.
 
