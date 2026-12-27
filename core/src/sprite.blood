@@ -70,12 +70,26 @@ priv fn Sprites.rect(s: Sprites, p: Sprite) -> Option<math.Vec4> {
     .Some(r)
 }
 
+/// Compare centres and edges in logical pixels, with 12 fractional bits.
+/// Across 2048 pixels even half-grid steps are exactly representable in f32.
+pub const SPRITE_GRID: f32 = 4096.0
+priv fn snapped(x: f32) -> f32 { std.f32.round_ties_even(x*SPRITE_GRID)/SPRITE_GRID }
+
+/// Division only finds the nearest boundary. Decide which side by projecting
+/// that boundary back onto the same grid as the pointer (also in SPRITE_FS).
+priv fn sprite_texel(x: f32, start: f32, size: f32, count: u32) -> u32 {
+    let pitch = size/count.to_f32()
+    let k = std.f32.round_ties_even((x-start)/pitch)
+    let cell = if x < snapped(start+k*pitch) { k-1.0 } else { k }
+    std.num.min(cell.max(0.0).to_u32(),count-1)
+}
+
 /// Frontmost tagged, nontransparent texel. Letterbox margins never hit.
 pub fn Sprites.pick(s: Sprites, i: Input) -> u32 {
     if !(i.aspect > 0.0 && i.aspect.is_finite()) { return 0 }
     let span = s.span(i.aspect)
-    let x = (i.mouse.x-0.5)*span.x + s.width.to_f32()*0.5
-    let y = (i.mouse.y-0.5)*span.y + s.height.to_f32()*0.5
+    let x = snapped((i.mouse.x-0.5)*span.x + s.width.to_f32()*0.5)
+    let y = snapped((i.mouse.y-0.5)*span.y + s.height.to_f32()*0.5)
     if !(x >= 0.0 && x < s.width.to_f32() && y >= 0.0 && y < s.height.to_f32()) { return 0 }
     let n = s.items.len()
     while n > 0 {
@@ -83,10 +97,10 @@ pub fn Sprites.pick(s: Sprites, i: Input) -> u32 {
         let p = s.items[n]
         if p.id == 0 { continue }
         let .Some(r) = s.rect(p) else { continue }
-        if x < r.x || y < r.y || x >= r.x+r.z || y >= r.y+r.w { continue }
+        if x < snapped(r.x) || y < snapped(r.y) || x >= snapped(r.x+r.z) || y >= snapped(r.y+r.w) { continue }
         let f = p.frame
-        let u = std.num.min(((x-r.x)/r.z*f.w.to_f32()).to_u32(), f.w-1)
-        let v = std.num.min(((y-r.y)/r.w*f.h.to_f32()).to_u32(), f.h-1)
+        let u = sprite_texel(x,r.x,r.z,f.w)
+        let v = sprite_texel(y,r.y,r.w,f.h)
         let col = f.x + if p.sx < 0.0 { f.w-1-u } else { u }
         let row = f.y + if p.sy < 0.0 { f.h-1-v } else { v }
         if s.rgba[(row*s.w+col).to_u64()*4+3] != 0 { return p.id }

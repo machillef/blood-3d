@@ -64,6 +64,33 @@ test "fractional sprite picks keep the original texel grid when clipped" {
     }
 }
 
+test "fitted pixel centres respect both sprite and texel boundaries" {
+    let s = Sprites {}
+    let pixels = Vec.filled(28*20*4,0u8)
+    for row in [5u64,11] { pixels[(row*28+6)*4+3] = 255 }
+    s.set_atlas(28,20,move pixels)?
+    let frame = SpriteFrame { w: 28, h: 20, px: 9.0, py: 8.0 }
+    s.items = [Sprite { frame, x: 6.0, y: 48.0, sx: 1.25, sy: 1.75, id: 7 }]
+    // Origin (-5.25,34). Normalizing these exact edges at 640×360 can
+    // round them to opposite sides of an integer texel coordinate.
+    let step = 2.0f32/4096.0 // One logical grid step in screen pixels.
+    for y in [85.5f32,106.5] {
+        let i = Input { mouse: math.Vec2.new(4.5/640.0,y/360.0) }
+        assert s.pick(i) == 7
+        i.mouse.x = (4.5-step)/640.0
+        assert s.pick(i) == 0
+        i.mouse = math.Vec2.new(6.5/640.0,(y-step)/360.0)
+        assert s.pick(i) == 0
+    }
+    // A pointer on the top edge of this opaque texel used to round
+    // down from 36.75 to 36.749996 during the fit.
+    let dot = SpriteFrame { x: 6, y: 5, w: 1, h: 1 }
+    s.items = [Sprite { frame: dot, x: 1.75, y: 36.75, sx: 3.5, sy: 1.5, id: 8 }]
+    assert s.pick(Input { mouse: math.Vec2.new(3.5/640.0,73.5/360.0) }) == 8
+    assert s.pick(Input { mouse: math.Vec2.new(10.5/640.0,73.5/360.0) }) == 0
+    assert s.pick(Input { mouse: math.Vec2.new(3.5/640.0,76.5/360.0) }) == 0
+}
+
 test "replay distinguishes sprite frames and order without altering the pose" {
     let s = Stage { scene: Scene { name: "flips" }, set: Session.new(), cast: Cast { models: [], troubles: [] } }
     let hash = pose(s.scene,s.set.lib,s.cast).hash

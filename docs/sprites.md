@@ -36,6 +36,8 @@ s.sprites.items.push(b3d.Sprite { frame, x: 160.0, y: 90.0, sx: -1.0, tint: 0xff
   `(x,y)` places the pivot `(px,py)` measured from the region's top left
   in source pixels. Negative scales mirror around the pivot. Picking and
   drawing include the top and left edges and exclude the bottom and right.
+  Both compare sample positions and projected texel edges on a shared
+  1/4096 logical pixel grid, rounding ties to even.
 - Clips use elapsed 60 Hz ticks. Pass `false` to hold the last frame.
   Zero-duration frames are skipped. Empty clips and invalid regions draw nothing.
 - Sampling is nearest, with no atlas padding required. Tint multiplies

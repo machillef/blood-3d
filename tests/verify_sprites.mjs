@@ -204,7 +204,8 @@ try {
   await page.setViewportSize({width:640,height:360});
   await page.goto(mixedPage()+"#manual");
   await page.waitForFunction(() => !!window.__B3D);
-  points = { red:[230,308], green:[410,308], fish:[426,104], gap:[6,84], edge:[6,85] };
+  points = { red:[230,308], green:[410,308], fish:[426,104], gap:[6,84], edge:[6,85],
+    above:[14,77], left:[13,78], corner:[14,78], stripe:[7,106] };
   const mixed = await shot("mixed");
   const board = await shot("board-only",0,"no-sprites");
   const fish = await shot("fish-only",0,"no-board");
@@ -224,6 +225,12 @@ try {
   // pixel centres address transparent (6,4) and opaque (6,5) in its frame.
   assert.notDeepEqual(mixed.gap,[69,29,67]);
   assert.deepEqual(mixed.edge,[69,29,67]);
+  // This centre lands on both boundaries of texel (10,3).
+  assert.deepEqual(mixed.corner,[69,29,67]);
+  assert.notDeepEqual(mixed.left,mixed.corner);
+  assert.notDeepEqual(mixed.above,mixed.corner);
+  // At y=106.5, row 11 replaces row 10. Both are opaque.
+  assert.deepEqual(mixed.stripe,[255,219,181]);
   await page.mouse.click(6.5,84.5);
   const gap = await shot("mixed-miss",1);
   assert.equal(gap.game.score,0);
