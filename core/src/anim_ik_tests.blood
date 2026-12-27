@@ -110,12 +110,22 @@ test "apply_leg_ik updates hierarchical leg turns to reach target in model space
     let moves = [b.move_by for b in m.bones]
     let turns = [b.turn for b in m.bones]
     let scales = [b.scale for b in m.bones]
+    let (_, rots_before) = ik_bone_world_rots(m, moves, turns, scales)
+    let foot_rot_before = rots_before[3]
+    let shin_rot_before = rots_before[2]
     let target = math.Vec3.new(0.10, 0.14, 0.22)
 
     apply_leg_ik(m, mut moves, mut turns, scales, 1, 2, 3, target, math.Vec3.Z, TwoBoneConfig {})
-    let (world, _) = ik_bone_world_rots(m, moves, turns, scales)
+    let (world, rots_after) = ik_bone_world_rots(m, moves, turns, scales)
     assert world[3].translation.distance(target) < 0.002
     assert world[2].translation.z > 0.05
+    // Shin must have actually rotated (so a no-op cannot pass), while foot world orientation stays invariant.
+    let q_shin = rots_after[2].mul(shin_rot_before.inverse()).normalize_or_identity()
+    let shin_ang = 2.0 * std.f32.atan2(math.Vec3.new(q_shin.x, q_shin.y, q_shin.z).length(), q_shin.w.abs())
+    let q_foot = rots_after[3].mul(foot_rot_before.inverse()).normalize_or_identity()
+    let foot_ang = 2.0 * std.f32.atan2(math.Vec3.new(q_foot.x, q_foot.y, q_foot.z).length(), q_foot.w.abs())
+    assert shin_ang > 0.1
+    assert foot_ang < 0.001
 }
 
 test "foot lock pins toe within 1 mm in stance and decays smoothly on unlock" {

@@ -1,0 +1,835 @@
+/// 45-degree isometric TD Animation Sandbox:
+///   Exp 1 ('1'): walk_naive vs walk_bio vs walk_iso along identical curved S-bend lanes.
+///   Exp 2 ('2' A/B, '3'..'6' focus L0..L3): S-bend + Frost (0.5x) + Haste (1.6x) + Hit + Limp.
+///   Crowd ('7'): 9 phase-desynchronized enemies (3 variants) with TubeAgent separation.
+///   Controls: 'h' hit flinch, 'l' toggle limp, 'r' reset run.
+namespace anim_sandbox_rules
+
+const DT: f32 = 1.0 / 60.0
+const RAD2DEG: f32 = 57.2957795
+const PI: f32 = 3.14159265
+const FLOOR_Y: f32 = 0.01
+const BASE_SPEED: f32 = 1.50
+const FROST_MIN_X: f32 = -4.1
+const FROST_MAX_X: f32 = -0.3
+const HASTE_MIN_X: f32 = 0.3
+const HASTE_MAX_X: f32 = 4.1
+const FROST_FACTOR: f32 = 0.5
+const HASTE_FACTOR: f32 = 1.6
+const HIT_INTERVAL: u64 = 120
+const LIMP_PROGRESS: f32 = 0.60
+const UNIT_COUNT: u64 = 9
+const LANE_COUNT: u64 = 4
+
+@derive(Copy, Eq)
+pub enum Mode { Exp1, Exp2, FocusL0, FocusL1, FocusL2, FocusL3, Crowd }
+
+priv fn mode_name(m: Mode) -> str {
+    match m {
+        .Exp1 => "exp1"
+        .Exp2 => "exp2"
+        .FocusL0 => "l0"
+        .FocusL1 => "l1"
+        .FocusL2 => "l2"
+        .FocusL3 => "l3"
+        .Crowd => "crowd"
+    }
+}
+
+priv fn mode_label(m: Mode) -> str {
+    match m {
+        .Exp1 => "Exp 1: Naive / Bio / Iso"
+        .Exp2 => "Exp 2: L0 / L1 / L2 / L3"
+        .FocusL0 => "L0 Baseline"
+        .FocusL1 => "L1 Tube + Cal"
+        .FocusL2 => "L2 Warp + IK + Lock"
+        .FocusL3 => "L3 Full Polish"
+        .Crowd => "Crowd (9x 3-Variant)"
+    }
+}
+
+priv fn clip_stance_frac(clip_name: str) -> f32 {
+    if clip_name == "walk_bio" { return 0.60 }
+    if clip_name == "walk_iso" { return 0.58 }
+    if clip_name == "walk_iso_heavy" { return 0.64 }
+    if clip_name == "walk_iso_stalk" { return 0.55 }
+    if clip_name == "limp" { return 0.62 }
+    0.50
+}
+
+priv fn clip_r_strike(clip_name: str) -> f32 {
+    if clip_name == "limp" { 0.42 } else { 0.50 }
+}
+
+priv fn wrap01(p: f32) -> f32 {
+    let x = p % 1.0
+    if x < 0.0 { x + 1.0 } else { x }
+}
+
+priv fn in_contact(phase: f32, start: f32, frac: f32) -> bool {
+    let d = wrap01(phase - start)
+    d < frac
+}
+
+priv fn wrap_rad(a: f32) -> f32 {
+    let tau = PI * 2.0
+    let x = (a + PI) % tau
+    if x < 0.0 { x + tau - PI } else { x - PI }
+}
+
+priv fn clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+priv fn knee_bend_deg(hip: math.Vec3, knee: math.Vec3, ankle: math.Vec3) -> f32 {
+    let u = hip.sub(knee).normalize_or_zero()
+    let l = ankle.sub(knee).normalize_or_zero()
+    std.f32.acos(clamp(u.dot(l), -1.0, 1.0)) * RAD2DEG
+}
+
+priv fn zone_speed_factor(m: Mode, x: f32) -> f32 {
+    if m == .Exp1 || m == .Crowd { return 1.0 }
+    if x >= FROST_MIN_X && x <= FROST_MAX_X { return FROST_FACTOR }
+    if x >= HASTE_MIN_X && x <= HASTE_MAX_X { return HASTE_FACTOR }
+    1.0
+}
+
+priv fn events_for_clip(clip_name: str) -> Vec<b3d.AnimEvent> {
+    [b3d.AnimEvent { time: t, name: nm.clone() } for (t, nm) in b3d.biped_foot_events(clip_name)]
+}
+
+priv fn bone_idx(m: b3d.Model, name: str) -> u64 {
+    b3d.biped_bone_index(m, name) ?? 0
+}
+
+priv fn make_route_from_points(pts: [math.Vec3], steps: u64) -> b3d.Route {
+    b3d.Route.through(pts, steps)
+}
+
+priv fn unit_model_world(pos: math.Vec3, yaw: f32, bank: f32, scale_mul: f32) -> math.Transform {
+    let rot = math.Quat.from_euler(.Yxz, yaw, 0.0, -bank)
+    math.Transform.from_scale_rotation_translation(math.Vec3.splat(scale_mul), rot, pos)
+}
+
+priv fn apply_local_yaw(q: math.Quat, yaw: f32) -> math.Quat {
+    math.Quat.from_rotation_y(yaw).mul(q).normalize_or_identity()
+}
+
+pub struct Unit {
+    pub node: u64
+    pub shadow: u64
+    pub model_idx: u64
+    pub route_idx: u64
+    pub active: bool = false
+    pub tier: u64 = 0
+    pub gait: str = "walk_iso"
+    pub clip_idx: Option<u64> = .None
+    pub limp_idx: Option<u64> = .None
+    pub hit_idx: Option<u64> = .None
+    pub dur: f32 = 0.78
+    pub limp_dur: f32 = 1.0
+    pub hit_dur: f32 = 0.38
+    pub stride_speed: f32 = 1.5
+    pub limp_stride_speed: f32 = 0.88
+    pub stance_frac: f32 = 0.58
+    pub ankle_h: f32 = 0.065
+    pub phase: f32 = 0.0
+    pub prev_phase: f32 = 0.0
+    pub dist: f32 = 0.0
+    pub pos: math.Vec3 = math.Vec3.ZERO
+    pub vel: math.Vec3 = math.Vec3.ZERO
+    pub yaw: f32 = 1.5707963
+    pub bank: f32 = 0.0
+    pub agent: b3d.TubeAgent
+    pub l_lock: b3d.FootLockState = b3d.FootLockState {}
+    pub r_lock: b3d.FootLockState = b3d.FootLockState {}
+    pub db: b3d.DeadBlendState
+    pub prev_pose: b3d.LocalPose
+    pub prev_prev_pose: b3d.LocalPose
+    pub has_prev_pose: bool = false
+    pub limp_weight: f32 = 0.0
+    pub was_limp: bool = false
+    pub hit_timer: f32 = 0.0
+    pub cape_s0: b3d.SpringQuat = b3d.SpringQuat {}
+    pub cape_s1: b3d.SpringQuat = b3d.SpringQuat {}
+    pub cape_s2: b3d.SpringQuat = b3d.SpringQuat {}
+    pub weapon_s: b3d.SpringQuat = b3d.SpringQuat {}
+    pub meter: b3d.LocomotionMeter
+    pub dust_events: u64 = 0
+}
+
+priv struct BoneIds {
+    pelvis: u64 = 1
+    spine: u64 = 2
+    chest: u64 = 3
+    neck: u64 = 4
+    cape_0: u64 = 6
+    cape_1: u64 = 7
+    cape_2: u64 = 8
+    l_thigh: u64 = 9
+    l_shin: u64 = 10
+    l_foot: u64 = 11
+    l_toe: u64 = 12
+    r_thigh: u64 = 13
+    r_shin: u64 = 14
+    r_foot: u64 = 15
+    r_toe: u64 = 16
+    weapon: u64 = 21
+}
+
+pub struct Play {
+    pub mode: Mode = Mode.Exp1
+    pub run_ticks: u64 = 0
+    pub manual_limp: bool = false
+    pub hit_count: u64 = 0
+    frost_zone: u64
+    haste_zone: u64
+    routes: Vec<b3d.Route>
+    models: Vec<b3d.Model>
+    upper_masks: Vec<Vec<f32>>
+    bind_poses: Vec<b3d.LocalPose>
+    ids: BoneIds = BoneIds {}
+    pub units: Vec<Unit>
+    crowd_route: b3d.Route
+}
+
+priv fn calibrated_speed(m: b3d.Model, clip: str) -> f32 {
+    let g = b3d.calibrate_gait(m, clip, 120)
+    if g.stride_speed > 0.1 { g.stride_speed } else { 1.4 }
+}
+
+priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
+    g.mode = m
+    g.run_ticks = 0
+    g.hit_count = 0
+    g.manual_limp = false
+    s.fx.clear()
+
+    let show_zones = m != .Exp1 && m != .Crowd
+    s.scene.nodes[g.frost_zone].hidden = !show_zones
+    s.scene.nodes[g.haste_zone].hidden = !show_zones
+
+    let tube_cfg = b3d.TubeConfig {
+        base_speed: BASE_SPEED,
+        corridor_half_width: if m == .Crowd { 2.65 } else { 0.45 },
+        lookahead: 0.95,
+        r_min: 1.9,
+        max_turn_rate: 5.5,
+        bank_gain: 0.42,
+        max_bank_rad: 0.22,
+    }
+
+    for i in 0..UNIT_COUNT {
+        let active = match m {
+            .Exp1 => i < 3
+            .Exp2 => i < 4
+            .FocusL0 => i == 0
+            .FocusL1 => i == 1
+            .FocusL2 => i == 2
+            .FocusL3 => i == 3
+            .Crowd => true
+        }
+        let tier: u64 = match m {
+            .Exp1 => if i == 0 { 0 } else { 1 }
+            .Exp2 => i
+            .FocusL0 => 0
+            .FocusL1 => 1
+            .FocusL2 => 2
+            .FocusL3 => 3
+            .Crowd => 3
+        }
+        let gait = match m {
+            .Exp1 => if i == 0 { "walk_naive" } else if i == 1 { "walk_bio" } else { "walk_iso" }
+            .Exp2 => "walk_iso"
+            .FocusL0 | .FocusL1 | .FocusL2 | .FocusL3 => "walk_iso"
+            .Crowd => if i < 3 { "walk_iso" } else if i < 6 { "walk_iso_heavy" } else { "walk_iso_stalk" }
+        }
+        let r_idx: u64 = if m == .Crowd { 1 } else if i < LANE_COUNT { i } else { 1 }
+        let route = if m == .Crowd { g.crowd_route } else { g.routes[r_idx] }
+        let (p0, f0) = route.sample(0.0)
+        let yaw0 = std.f32.atan2(f0.x, f0.z)
+        let m_idx = g.units[i].model_idx
+        let model = g.models[m_idx]
+        let c_idx = b3d.find_clip(model, gait)
+        let dur = b3d.clip_duration(model, c_idx).max(0.1)
+        let limp_idx = b3d.find_clip(model, "limp")
+        let limp_dur = b3d.clip_duration(model, limp_idx).max(0.1)
+        let hit_idx = b3d.find_clip(model, "hit")
+        let hit_dur = b3d.clip_duration(model, hit_idx).max(0.1)
+        let stride_speed = calibrated_speed(model, gait)
+        let limp_stride = calibrated_speed(model, "limp")
+        let lt = g.ids.l_toe
+        let ankle_h = if lt < model.bones.len() { (-model.bones[lt].move_by.y).max(0.04) } else { 0.065 }
+
+        let ag = b3d.TubeAgent.spawn(100 + i * 37, route, tube_cfg)
+        if m != .Crowd {
+            ag.lane_offset = 0.0
+            ag.speed_mul = 1.0
+            ag.scale_mul = 1.0
+            ag.phase_offset = 0.0
+            ag.pos = math.Vec3.new(p0.x, FLOOR_Y, p0.z)
+            ag.yaw = yaw0
+        } else {
+            // Spread the 9-unit wave cleanly in staggered rows along the S-bend corridor.
+            let row = (i / 3).to_f32()
+            let col = (i % 3).to_f32() - 1.0
+            ag.dist = (row * 2.25).min(route.length * 0.45)
+            let (rp, rf) = route.sample(ag.dist)
+            let r_right = math.Vec3.new(rf.z, 0.0, -rf.x)
+            ag.lane_offset = col * 1.45 + (if row == 1.0 { 0.35 } else { 0.0 })
+            ag.pos = rp.add(r_right.scale(ag.lane_offset))
+            ag.pos = math.Vec3.new(ag.pos.x, FLOOR_Y, ag.pos.z)
+            ag.yaw = std.f32.atan2(rf.x, rf.z)
+        }
+
+        let start_phase = if m == .Crowd { ag.phase_offset } else { 0.0 }
+        let bind_p = g.bind_poses[m_idx]
+        let bp = b3d.LocalPose { moves: bind_p.moves.clone(), turns: bind_p.turns.clone(), scales: bind_p.scales.clone() }
+        let bp2 = b3d.LocalPose { moves: bind_p.moves.clone(), turns: bind_p.turns.clone(), scales: bind_p.scales.clone() }
+
+        let node_i = g.units[i].node
+        let shadow_i = g.units[i].shadow
+        g.units[i] = Unit {
+            node: node_i,
+            shadow: shadow_i,
+            model_idx: m_idx,
+            route_idx: r_idx,
+            active,
+            tier,
+            gait: gait.clone(),
+            clip_idx: c_idx,
+            limp_idx,
+            hit_idx,
+            dur,
+            limp_dur,
+            hit_dur,
+            stride_speed,
+            limp_stride_speed: limp_stride,
+            stance_frac: clip_stance_frac(gait),
+            ankle_h,
+            phase: start_phase,
+            prev_phase: start_phase,
+            dist: ag.dist,
+            pos: ag.pos,
+            vel: math.Vec3.ZERO,
+            yaw: ag.yaw,
+            bank: 0.0,
+            agent: ag,
+            l_lock: b3d.FootLockState {},
+            r_lock: b3d.FootLockState {},
+            db: b3d.DeadBlendState.new(model.bones.len()),
+            prev_pose: bp,
+            prev_prev_pose: bp2,
+            has_prev_pose: false,
+            limp_weight: 0.0,
+            was_limp: false,
+            hit_timer: 0.0,
+            cape_s0: b3d.SpringQuat { q: bind_p.turns[g.ids.cape_0], w: math.Vec3.ZERO },
+            cape_s1: b3d.SpringQuat { q: bind_p.turns[g.ids.cape_1], w: math.Vec3.ZERO },
+            cape_s2: b3d.SpringQuat { q: bind_p.turns[g.ids.cape_2], w: math.Vec3.ZERO },
+            weapon_s: b3d.SpringQuat { q: bind_p.turns[g.ids.weapon], w: math.Vec3.ZERO },
+            meter: b3d.LocomotionMeter.new(),
+            dust_events: 0,
+        }
+
+        s.scene.nodes[node_i].hidden = !active
+        s.scene.nodes[node_i].position = ag.pos
+        s.scene.nodes[node_i].rotation = math.Vec3.new(0.0, ag.yaw * RAD2DEG, 0.0)
+        s.scene.nodes[node_i].scale = math.Vec3.splat(ag.scale_mul)
+        s.scene.nodes[node_i].bone_poses = []
+        s.scene.nodes[shadow_i].hidden = !active || tier == 0
+        s.scene.nodes[shadow_i].position = math.Vec3.new(ag.pos.x, FLOOR_Y + 0.015, ag.pos.z)
+    }
+}
+
+priv fn Play.trigger_hit_all(mut g: Play) {
+    g.hit_count += 1
+    for i in 0..UNIT_COUNT {
+        if !g.units[i].active { continue }
+        g.units[i].hit_timer = g.units[i].hit_dur
+        if g.units[i].tier >= 3 {
+            g.units[i].cape_s0.impulse(math.Vec3.new(-3.2, 0.8, 0.0))
+            g.units[i].weapon_s.impulse(math.Vec3.new(2.4, 1.5, -1.8))
+        }
+    }
+}
+
+pub impl b3d.Game for Play {
+    fn start(mut s: b3d.Stage) -> Play fails { b3d.Fault } {
+        let frost_zone = s.node("frost-zone")?
+        let haste_zone = s.node("haste-zone")?
+        let routes: Vec<b3d.Route> = []
+        for k in 0..LANE_COUNT {
+            routes.push(s.route("lane-$k")?)
+        }
+        let crowd_route = make_route_from_points([
+            math.Vec3.new(-8.2, FLOOR_Y, 0.0),
+            math.Vec3.new(-5.2, FLOOR_Y, 0.0),
+            math.Vec3.new(-2.2, FLOOR_Y, -1.8),
+            math.Vec3.new(2.2, FLOOR_Y, 1.8),
+            math.Vec3.new(5.2, FLOOR_Y, 0.0),
+            math.Vec3.new(8.2, FLOOR_Y, 0.0),
+        ], 16)
+
+        let models: Vec<b3d.Model> = []
+        let upper_masks: Vec<Vec<f32>> = []
+        let bind_poses: Vec<b3d.LocalPose> = []
+        let units: Vec<Unit> = []
+        let ids = BoneIds {}
+
+        for i in 0..UNIT_COUNT {
+            let n_idx = s.node("u$i")?
+            let sh_idx = s.node("sh$i")?
+            let .Some(mi) = s.cast.models[n_idx] else {
+                fail b3d.Fault { code: "no_model", says: "node u$i has no model" }
+            }
+            let model = s.set.lib.models[mi]
+            if i == 0 {
+                ids = BoneIds {
+                    pelvis: bone_idx(model, "pelvis"),
+                    spine: bone_idx(model, "spine"),
+                    chest: bone_idx(model, "chest"),
+                    neck: bone_idx(model, "neck"),
+                    cape_0: bone_idx(model, "cape_0"),
+                    cape_1: bone_idx(model, "cape_1"),
+                    cape_2: bone_idx(model, "cape_2"),
+                    l_thigh: bone_idx(model, "l_thigh"),
+                    l_shin: bone_idx(model, "l_shin"),
+                    l_foot: bone_idx(model, "l_foot"),
+                    l_toe: bone_idx(model, "l_toe"),
+                    r_thigh: bone_idx(model, "r_thigh"),
+                    r_shin: bone_idx(model, "r_shin"),
+                    r_foot: bone_idx(model, "r_foot"),
+                    r_toe: bone_idx(model, "r_toe"),
+                    weapon: bone_idx(model, "weapon"),
+                }
+            }
+            let m_slot = models.len()
+            models.push(model.clone())
+            upper_masks.push(b3d.subtree_mask(model, "spine", 1.0))
+            let bp = b3d.bind_local_pose(model)
+            bind_poses.push(b3d.LocalPose { moves: bp.moves.clone(), turns: bp.turns.clone(), scales: bp.scales.clone() })
+            units.push(Unit {
+                node: n_idx,
+                shadow: sh_idx,
+                model_idx: m_slot,
+                route_idx: if i < LANE_COUNT { i } else { 1 },
+                agent: b3d.TubeAgent { id: 100 + i * 37 },
+                db: b3d.DeadBlendState.new(model.bones.len()),
+                prev_pose: b3d.LocalPose { moves: bp.moves.clone(), turns: bp.turns.clone(), scales: bp.scales.clone() },
+                prev_prev_pose: b3d.LocalPose { moves: bp.moves.clone(), turns: bp.turns.clone(), scales: bp.scales.clone() },
+                meter: b3d.LocomotionMeter.new(),
+            })
+        }
+
+        let g = Play { frost_zone, haste_zone, routes, models, upper_masks, bind_poses, ids, units, crowd_route }
+        g.configure_mode(mut s, .Exp1)
+        g
+    }
+
+    fn tick(mut g: Play, mut s: b3d.Stage, input: b3d.Input) {
+        if input.hit('1') { g.configure_mode(mut s, .Exp1) }
+        else if input.hit('2') { g.configure_mode(mut s, .Exp2) }
+        else if input.hit('3') { g.configure_mode(mut s, .FocusL0) }
+        else if input.hit('4') { g.configure_mode(mut s, .FocusL1) }
+        else if input.hit('5') { g.configure_mode(mut s, .FocusL2) }
+        else if input.hit('6') { g.configure_mode(mut s, .FocusL3) }
+        else if input.hit('7') { g.configure_mode(mut s, .Crowd) }
+        else if input.hit('r') { let cur = g.mode; g.configure_mode(mut s, cur) }
+
+        if input.hit('l') { g.manual_limp = !g.manual_limp }
+        if input.hit('h') { g.trigger_hit_all() }
+
+        g.run_ticks += 1
+        let is_exp2_course = g.mode == .Exp2 || g.mode == .FocusL0 || g.mode == .FocusL1 || g.mode == .FocusL2 || g.mode == .FocusL3
+        if is_exp2_course && g.run_ticks > 0 && g.run_ticks % HIT_INTERVAL == 0 {
+            g.trigger_hit_all()
+        }
+
+        // Snapshot positions for neighbor separation in Crowd mode.
+        let prev_positions: Vec<math.Vec3> = [g.units[k].pos for k in 0..UNIT_COUNT]
+
+        let tube_cfg = b3d.TubeConfig {
+            base_speed: BASE_SPEED,
+            corridor_half_width: if g.mode == .Crowd { 2.65 } else { 0.45 },
+            lookahead: 0.95,
+            r_min: 1.9,
+            max_turn_rate: 5.5,
+            bank_gain: 0.42,
+            max_bank_rad: 0.22,
+        }
+        let lock_cfg = b3d.FootLockConfig {
+            lock_dist: 0.14,
+            unlock_dist: 0.34,
+            blend_time: 0.08,
+            sole_height: 0.0,
+            max_pelvis_drop: 0.10,
+        }
+        let soft_ik_cfg = b3d.TwoBoneConfig { soft_zone: 0.008, max_stretch: 0.0, eps: 0.001 }
+
+        for i in 0..UNIT_COUNT {
+            if !g.units[i].active { continue }
+            let route = if g.mode == .Crowd { g.crowd_route } else { g.routes[g.units[i].route_idx] }
+            let m_idx = g.units[i].model_idx
+            let model = g.models[m_idx]
+            let neighbors: Vec<math.Vec3> = []
+            if g.mode == .Crowd {
+                for j in 0..UNIT_COUNT {
+                    if j != i && g.units[j].active { neighbors.push(prev_positions[j]) }
+                }
+            }
+            step_unit(
+                mut g.units[i],
+                mut s,
+                g.mode,
+                is_exp2_course,
+                g.manual_limp,
+                model,
+                g.bind_poses[m_idx],
+                g.upper_masks[m_idx],
+                g.ids,
+                route,
+                neighbors,
+                tube_cfg,
+                lock_cfg,
+                soft_ik_cfg,
+            )
+        }
+
+        // Concise, scannable HUD.
+        let stats: Vec<b3d.HudStat> = [b3d.HudStat { text: mode_label(g.mode) }]
+        for i in 0..UNIT_COUNT {
+            if !g.units[i].active { continue }
+            if g.mode == .Crowd && i >= 3 { continue }
+            let u = g.units[i]
+            let rep = u.meter.report()
+            let tag = if g.mode == .Exp1 {
+                if i == 0 { "N" } else if i == 1 { "B" } else { "I" }
+            } else {
+                "L${u.tier}"
+            }
+            stats.push(b3d.HudStat {
+                caption: tag,
+                text: "${rep.slide_mm_per_m.round().to_i64()}mm/m fsr=${(rep.fsr * 100.0).round().to_i64()}%",
+            })
+        }
+        s.hud = b3d.Hud {
+            stats,
+            hint: "1 Exp1 | 2 Exp2 | 3-6 L0-L3 | 7 Crowd | H Hit | L Limp | R Reset",
+            buttons: [
+                b3d.HudButton { key: '1', label: "Exp1" },
+                b3d.HudButton { key: '2', label: "Exp2" },
+                b3d.HudButton { key: '3', label: "L0" },
+                b3d.HudButton { key: '4', label: "L1" },
+                b3d.HudButton { key: '5', label: "L2" },
+                b3d.HudButton { key: '6', label: "L3" },
+                b3d.HudButton { key: '7', label: "Crowd" },
+                b3d.HudButton { key: 'h', label: "Hit" },
+                b3d.HudButton { key: 'l', label: "Limp" },
+                b3d.HudButton { key: 'r', label: "Reset" },
+            ],
+        }
+    }
+
+    fn tell(g: Play) -> std.json.Value {
+        let rows: Vec<std.json.Value> = []
+        for i in 0..UNIT_COUNT {
+            if !g.units[i].active { continue }
+            let u = g.units[i]
+            let rep = u.meter.report()
+            rows.push(b3d.obj()
+                .put("id", b3d.text("u$i"))
+                .put("tier", b3d.count(u.tier))
+                .put("gait", b3d.text(u.gait))
+                .put("slide_mm_per_m", b3d.about(rep.slide_mm_per_m))
+                .put("fsr", b3d.about(rep.fsr))
+                .put("max_penetration_mm", b3d.about(rep.max_penetration_mm))
+                .put("max_float_mm", b3d.about(rep.max_float_mm))
+                .put("peak_knee_deg_per_sec", b3d.about(rep.peak_knee_deg_per_sec))
+                .put("dust_events", b3d.count(u.dust_events))
+                .put("travel_m", b3d.about(rep.total_travel_m))
+                .put("pos", b3d.about3(u.pos))
+                .done())
+        }
+        b3d.obj()
+            .put("mode", b3d.text(mode_name(g.mode)))
+            .put("ticks", b3d.count(g.run_ticks))
+            .put("hits", b3d.count(g.hit_count))
+            .put("limp", b3d.flag(g.manual_limp))
+            .put("units", b3d.list(rows))
+            .done()
+    }
+}
+
+priv fn step_unit(
+    mut u: Unit,
+    mut s: b3d.Stage,
+    mode: Mode,
+    is_exp2_course: bool,
+    manual_limp: bool,
+    model: b3d.Model,
+    bind_pose: b3d.LocalPose,
+    upper_mask: [f32],
+    ids: BoneIds,
+    route: b3d.Route,
+    neighbors: [math.Vec3],
+    tube_cfg: b3d.TubeConfig,
+    lock_cfg: b3d.FootLockConfig,
+    soft_ik_cfg: b3d.TwoBoneConfig,
+) {
+    let sf = zone_speed_factor(mode, u.pos.x)
+    let prev_pos = u.pos
+
+    // 1. Locomotion steering (L0 naive snap vs L1..L3 TubeAgent)
+    if u.tier == 0 {
+        let speed = BASE_SPEED * sf
+        let next_d = (u.dist + speed * DT).min(route.length)
+        let (np, nf) = route.sample(next_d)
+        let finished = u.dist >= route.length - 0.001
+        u.dist = next_d
+        u.pos = math.Vec3.new(np.x, FLOOR_Y, np.z)
+        u.vel = if finished { math.Vec3.ZERO } else { u.pos.sub(prev_pos).scale(1.0 / DT) }
+        // Abrupt heading snap without centripetal bank.
+        u.yaw = std.f32.atan2(nf.x, nf.z)
+        u.bank = 0.0
+        u.agent.dist = next_d
+        u.agent.pos = u.pos
+        u.agent.vel = u.vel
+        u.agent.yaw = u.yaw
+        u.agent.bank = 0.0
+    } else {
+        b3d.step_tube_agent(mut u.agent, route, sf, neighbors, tube_cfg, DT)
+        u.dist = u.agent.dist
+        u.pos = math.Vec3.new(u.agent.pos.x, FLOOR_Y, u.agent.pos.z)
+        u.vel = u.agent.vel
+        u.yaw = u.agent.yaw
+        u.bank = u.agent.bank
+    }
+
+    let speed_xz = math.Vec2.new(u.vel.x, u.vel.z).length()
+    let travel_frac = if route.length > 0.001 { u.dist / route.length } else { 0.0 }
+    let want_limp = manual_limp || (is_exp2_course && travel_frac >= LIMP_PROGRESS)
+    let hit_active = u.hit_timer > 0.0
+    let hit_elapsed = (u.hit_dur - u.hit_timer).max(0.0)
+    if hit_active {
+        u.hit_timer = (u.hit_timer - DT).max(0.0)
+    }
+
+    // Trigger Dead Blending on L3 when transitioning into/out of limp.
+    if u.tier >= 3 && u.has_prev_pose && want_limp != u.was_limp {
+        u.db.trigger(u.prev_pose, u.prev_prev_pose, DT, 0.25, 0.08)
+    }
+    u.was_limp = want_limp
+
+    // Active locomotion clip & speed-to-playrate split.
+    let active_clip_name = if want_limp { "limp" } else { u.gait.clone() }
+    let active_dur = if want_limp { u.limp_dur } else { u.dur }
+    let active_stride = if want_limp { u.limp_stride_speed } else { u.stride_speed }
+    let stance_frac = clip_stance_frac(active_clip_name)
+    let r_strike = clip_r_strike(active_clip_name)
+
+    let playrate: f32 = 1.0
+    let stride_scale: f32 = 1.0
+    if mode == .Exp1 && u.gait == "walk_naive" {
+        playrate = if speed_xz > 0.05 { 1.0 } else { 0.0 }
+        stride_scale = 1.0
+    } else if u.tier == 0 {
+        // Uncalibrated naive playrate v / 1.5.
+        playrate = speed_xz / 1.5
+        stride_scale = 1.0
+    } else if u.tier == 1 {
+        playrate = if active_stride > 0.05 { speed_xz / active_stride } else { 1.0 }
+        stride_scale = 1.0
+    } else {
+        let split = b3d.split_stride_speed(speed_xz, active_stride, 0.80, 1.15, 0.50, 1.60)
+        playrate = split.playrate
+        stride_scale = split.stride_scale
+    }
+
+    u.prev_phase = u.phase
+    if speed_xz > 0.02 {
+        u.phase = wrap01(u.phase + (playrate * DT) / active_dur)
+    }
+
+    // 2. Sample local pose per tier.
+    let lp = if (u.tier == 0 || u.tier == 1) && hit_active {
+        // L0/L1: hard cut whole body to "hit" clip (disturbs legs & feet!).
+        b3d.sample_clip_local(model, u.hit_idx, hit_elapsed, false)
+    } else {
+        let base = b3d.sample_clip_local(model, u.clip_idx, u.phase * u.dur, true)
+        if want_limp {
+            let limp_p = b3d.sample_clip_local(model, u.limp_idx, u.phase * u.limp_dur, true)
+            if u.tier >= 3 {
+                u.limp_weight = (u.limp_weight + DT * 3.5).min(1.0)
+                let full_mask = Vec.filled(model.bones.len(), 1.0f32)
+                b3d.blend_masked(base, limp_p, full_mask, u.limp_weight)
+            } else {
+                u.limp_weight = 1.0
+                limp_p
+            }
+        } else if u.tier >= 3 && u.limp_weight > 0.001 {
+            let limp_p = b3d.sample_clip_local(model, u.limp_idx, u.phase * u.limp_dur, true)
+            u.limp_weight = (u.limp_weight - DT * 3.5).max(0.0)
+            let full_mask = Vec.filled(model.bones.len(), 1.0f32)
+            b3d.blend_masked(base, limp_p, full_mask, u.limp_weight)
+        } else {
+            u.limp_weight = 0.0
+            base
+        }
+    }
+
+    // L3 Dead Blending smoothing across state changes.
+    if u.tier >= 3 && u.db.active() {
+        lp = u.db.evaluate(lp, DT)
+    }
+
+    // L3 upper-body masked ozz-order additive "hit" flinch (legs untouched!).
+    if u.tier >= 3 && hit_active {
+        let hit_p = b3d.sample_clip_local(model, u.hit_idx, hit_elapsed, false)
+        let delta = b3d.make_additive_delta(hit_p, bind_pose)
+        let env = std.f32.sin(clamp(hit_elapsed / u.hit_dur, 0.0, 1.0) * PI)
+        lp = b3d.apply_additive(lp, delta, upper_mask, env)
+    }
+
+    // Save local pose history for DeadBlend velocity estimation.
+    if u.has_prev_pose {
+        u.prev_prev_pose = b3d.LocalPose {
+            moves: u.prev_pose.moves.clone(),
+            turns: u.prev_pose.turns.clone(),
+            scales: u.prev_pose.scales.clone(),
+        }
+    }
+    u.prev_pose = b3d.LocalPose {
+        moves: lp.moves.clone(),
+        turns: lp.turns.clone(),
+        scales: lp.scales.clone(),
+    }
+    u.has_prev_pose = true
+
+    // L2/L3 Orientation warping: align lower body toward travel direction, counter-twist spine.
+    if u.tier >= 2 {
+        let travel_yaw = if speed_xz > 0.05 { std.f32.atan2(u.vel.x, u.vel.z) } else { u.yaw }
+        let ow = b3d.compute_orientation_warp(travel_yaw, u.yaw, speed_xz, 0.45)
+        lp.turns[ids.pelvis] = apply_local_yaw(lp.turns[ids.pelvis], ow.lower_yaw)
+        lp.turns[ids.spine] = apply_local_yaw(lp.turns[ids.spine], ow.spine_yaws[0])
+        lp.turns[ids.chest] = apply_local_yaw(lp.turns[ids.chest], ow.spine_yaws[1])
+        lp.turns[ids.neck] = apply_local_yaw(lp.turns[ids.neck], ow.spine_yaws[2])
+    }
+
+    // L3 SpringQuat secondary lag on cape chain & weapon.
+    if u.tier >= 3 {
+        let yaw_sway = clamp(u.agent.yaw_rate * 0.04, -0.25, 0.25)
+        let speed_drag = clamp(speed_xz * 0.08, 0.0, 0.24)
+        let g0 = lp.turns[ids.cape_0].mul(math.Quat.from_euler(.Yxz, yaw_sway, speed_drag, -u.bank * 0.5))
+        let g1 = lp.turns[ids.cape_1].mul(math.Quat.from_euler(.Yxz, yaw_sway * 1.2, speed_drag * 0.6, 0.0))
+        let g2 = lp.turns[ids.cape_2].mul(math.Quat.from_euler(.Yxz, yaw_sway * 1.4, speed_drag * 0.4, 0.0))
+        let gw = lp.turns[ids.weapon].mul(math.Quat.from_euler(.Yxz, 0.0, -speed_drag * 0.25, -yaw_sway * 0.4))
+        lp.turns[ids.cape_0] = u.cape_s0.step(g0, 0.11, DT)
+        lp.turns[ids.cape_1] = u.cape_s1.step(g1, 0.14, DT)
+        lp.turns[ids.cape_2] = u.cape_s2.step(g2, 0.17, DT)
+        lp.turns[ids.weapon] = u.weapon_s.step(gw, 0.09, DT)
+    }
+
+    // Contact phase truth from clip spec.
+    let l_contact = speed_xz > 0.02 && in_contact(u.phase, 0.0, stance_frac)
+    let r_contact = speed_xz > 0.02 && in_contact(u.phase, r_strike, stance_frac)
+    let node_world = unit_model_world(u.pos, u.yaw, u.bank, u.agent.scale_mul)
+    let node_inv = node_world.inverse()
+
+    // L2/L3 Stride warping + Holden toe-pin foot lock + Johansen balance + Soft 2-bone IK.
+    if u.tier >= 2 {
+        let mp0 = b3d.local_to_model(model, lp, [])
+        let pel_w = node_world.transform_point3(mp0[ids.pelvis].translation)
+        let travel_dir = if speed_xz > 0.05 {
+            math.Vec3.new(u.vel.x, 0.0, u.vel.z).normalize_or_zero()
+        } else {
+            math.Vec3.new(std.f32.sin(u.yaw), 0.0, std.f32.cos(u.yaw))
+        }
+        let pole_m = math.Vec3.Z
+
+        // Left leg
+        if l_contact {
+            let _l_bal = b3d.footbase_roll_pitch(0.0, 0.0, 0.14, 0.0)
+            lp.turns[ids.l_foot] = lp.turns[ids.l_foot].slerp(math.Quat.IDENTITY, 0.65).normalize_or_identity()
+        }
+        let mp_l = b3d.local_to_model(model, lp, [])
+        let lf_w = node_world.transform_point3(mp_l[ids.l_foot].translation)
+        let lt_w = node_world.transform_point3(mp_l[ids.l_toe].translation)
+        let l_foot_offset = lf_w.sub(lt_w)
+        let lt_warped = b3d.warp_foot_target(pel_w, lt_w, travel_dir, stride_scale)
+        let lt_locked = b3d.update_foot_lock(mut u.l_lock, lt_warped, l_contact, FLOOR_Y, DT, lock_cfg)
+        let l_ank_w = lt_locked.add(l_foot_offset)
+        let l_min_y = FLOOR_Y + u.ankle_h * u.agent.scale_mul + (0.012 * u.agent.scale_mul)
+        if l_ank_w.y < l_min_y { l_ank_w = math.Vec3.new(l_ank_w.x, l_min_y, l_ank_w.z) }
+        let l_target_m = node_inv.transform_point3(l_ank_w)
+        b3d.apply_leg_ik(model, mut lp.moves, mut lp.turns, lp.scales, ids.l_thigh, ids.l_shin, ids.l_foot, l_target_m, pole_m, soft_ik_cfg)
+
+        // Right leg
+        if r_contact {
+            let _r_bal = b3d.footbase_roll_pitch(0.0, 0.0, 0.14, 0.0)
+            lp.turns[ids.r_foot] = lp.turns[ids.r_foot].slerp(math.Quat.IDENTITY, 0.65).normalize_or_identity()
+        }
+        let mp_r = b3d.local_to_model(model, lp, [])
+        let rf_w = node_world.transform_point3(mp_r[ids.r_foot].translation)
+        let rt_w = node_world.transform_point3(mp_r[ids.r_toe].translation)
+        let r_foot_offset = rf_w.sub(rt_w)
+        let rt_warped = b3d.warp_foot_target(pel_w, rt_w, travel_dir, stride_scale)
+        let rt_locked = b3d.update_foot_lock(mut u.r_lock, rt_warped, r_contact, FLOOR_Y, DT, lock_cfg)
+        let r_ank_w = rt_locked.add(r_foot_offset)
+        if r_ank_w.y < l_min_y { r_ank_w = math.Vec3.new(r_ank_w.x, l_min_y, r_ank_w.z) }
+        let r_target_m = node_inv.transform_point3(r_ank_w)
+        b3d.apply_leg_ik(model, mut lp.moves, mut lp.turns, lp.scales, ids.r_thigh, ids.r_shin, ids.r_foot, r_target_m, pole_m, soft_ik_cfg)
+        let _ = mp0
+    }
+
+    // Compute final model-space bone transforms and commit to runtime Node.bone_poses!
+    let final_bones = b3d.local_to_model(model, lp, [])
+    s.scene.nodes[u.node].position = u.pos
+    s.scene.nodes[u.node].rotation = math.Vec3.new(0.0, u.yaw * RAD2DEG, -u.bank * RAD2DEG)
+    s.scene.nodes[u.node].scale = math.Vec3.splat(u.agent.scale_mul)
+    s.scene.nodes[u.node].bone_poses = final_bones.clone()
+    s.scene.nodes[u.shadow].position = math.Vec3.new(u.pos.x, FLOOR_Y + 0.015, u.pos.z)
+    s.scene.nodes[u.shadow].hidden = u.tier == 0
+
+    // Measure live telemetry in world space.
+    let pel_world = node_world.transform_point3(final_bones[ids.pelvis].translation)
+    let lh_w = node_world.transform_point3(final_bones[ids.l_thigh].translation)
+    let lk_w = node_world.transform_point3(final_bones[ids.l_shin].translation)
+    let lf_world = node_world.transform_point3(final_bones[ids.l_foot].translation)
+    let lt_world = node_world.transform_point3(final_bones[ids.l_toe].translation)
+    let rh_w = node_world.transform_point3(final_bones[ids.r_thigh].translation)
+    let rk_w = node_world.transform_point3(final_bones[ids.r_shin].translation)
+    let rf_world = node_world.transform_point3(final_bones[ids.r_foot].translation)
+    let rt_world = node_world.transform_point3(final_bones[ids.r_toe].translation)
+    let l_sole_y = (lf_world.y - u.ankle_h * u.agent.scale_mul).min(lt_world.y)
+    let r_sole_y = (rf_world.y - u.ankle_h * u.agent.scale_mul).min(rt_world.y)
+    let l_meas = math.Vec3.new(lt_world.x, l_sole_y, lt_world.z)
+    let r_meas = math.Vec3.new(rt_world.x, r_sole_y, rt_world.z)
+
+    u.meter.record(b3d.LocomotionSample {
+        pelvis_world: pel_world,
+        l_foot_world: l_meas,
+        r_foot_world: r_meas,
+        l_contact,
+        r_contact,
+        l_knee_deg: knee_bend_deg(lh_w, lk_w, lf_world),
+        r_knee_deg: knee_bend_deg(rh_w, rk_w, rf_world),
+        floor_y: FLOOR_Y,
+        dt: DT,
+    })
+
+    // L3 phase-locked footstep dust events.
+    if u.tier >= 3 && speed_xz > 0.05 {
+        let evs = events_for_clip(active_clip_name)
+        let fired = b3d.fire_phase_events(u.prev_phase, u.phase, true, evs)
+        for ev in fired {
+            let foot_pt = if ev == "foot_l" {
+                math.Vec3.new(lt_world.x, FLOOR_Y + 0.03, lt_world.z)
+            } else {
+                math.Vec3.new(rt_world.x, FLOOR_Y + 0.03, rt_world.z)
+            }
+            s.fx.smoke(foot_pt, 0xe8e0cc, 3, 0.55)
+            u.dust_events += 1
+        }
+    }
+}

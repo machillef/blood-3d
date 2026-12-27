@@ -232,3 +232,46 @@ test "scroll UV0 at the simulation tick but leave a baked atlas fixed" {
     assert offsets(k,120) == math.Vec3.new(-0.5,0.25,1.0)
     assert offsets(k,480) == math.Vec3.new(0.0,0.0,1.0)
 }
+
+test "Shape.Biped round-trips, caches by style, validates cleanly, and respects runtime bone_poses" {
+    provide { std.sys.MemFs } {
+        let raw = r##"{"blood3d":1,"name":"biped","nodes":[{"id":"u","shape":{"kind":"biped","clip":"walk_bio","cloth_color":"#aa3344","bulk":1.1}}]}"##
+        let s = read_scene(js(raw))?
+        let back = read_scene(scene_json(s))?
+        assert back.nodes[0].shape is .Biped { style, clip, .. } && clip == "walk_bio" && style.cloth_color == 0xaa3344 && (style.bulk - 1.1).abs() < 0.001
+        // bone_poses is runtime-only and must not appear in serialized scene JSON.
+        assert !scene_json(s).encode().contains("bone_poses")
+
+        let lib = Library.new()
+        let cast1 = lib.cast(s, "")
+        assert cast1.troubles.len() == 0 && cast1.models[0].is_some()
+        let loads_after_first = lib.loads
+        assert loads_after_first == 1
+        // Changing clip/speed/blend at runtime must reuse cached model without rebuilding.
+        if s.nodes[0].shape is .Biped { style, .. } {
+            s.nodes[0].shape = .Biped { style, clip: "walk_iso_heavy", speed: 1.4, blend_clip: "limp", blend: 0.35 }
+        }
+        let cast2 = lib.cast(s, "")
+        assert cast2.models[0] == cast1.models[0] && lib.loads == loads_after_first
+
+        // Validate reports zero errors for a grounded Shape.Biped.
+        let found = check(s, lib, cast2, 1.5)
+        let err_count: u64 = 0
+        for f in found { if f.level == "error" { err_count += 1 } }
+        assert err_count == 0
+
+        // Runtime bone_poses overrides Model.sample_pose, digest hash, and skinning matrices.
+        let p0 = pose(s, lib, cast2)
+        let .Some(mi) = cast2.models[0] else { assert false; return }
+        let m = lib.models[mi]
+        let override_pose = m.pose(.Some(0), 0.15)
+        override_pose[1] = override_pose[1].mul(math.Transform.from_translation(math.Vec3.new(0.0, 0.25, 0.0)))
+        s.nodes[0].bone_poses = override_pose
+        let p1 = pose(s, lib, cast2)
+        assert p1.hash != p0.hash
+        assert p1.joints.len() == m.skins[0].joints.len()
+        // Changing bone_poses back restores the exact original hash deterministically.
+        s.nodes[0].bone_poses = []
+        assert pose(s, lib, cast2).hash == p0.hash
+    }
+}

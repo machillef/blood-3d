@@ -1,0 +1,81 @@
+/// Deterministic 60 Hz bake-off & determinism tests for Anim Sandbox.
+namespace anim_sandbox_rules
+
+test "Exp 1 S-bend bake-off: walk_bio and walk_iso beat walk_naive on foot slide and FSR" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g = Play.start(mut s)?
+        let idle = b3d.Input {}
+        for _ in 0..360u64 {
+            s.tick<Play>(mut g, idle)
+        }
+        let r0 = g.units[0].meter.report()
+        let r1 = g.units[1].meter.report()
+        let r2 = g.units[2].meter.report()
+        dbg("exp1_naive slide=${r0.slide_mm_per_m} fsr=${r0.fsr} pen=${r0.max_penetration_mm} float=${r0.max_float_mm} knee=${r0.peak_knee_deg_per_sec}")
+        dbg("exp1_bio   slide=${r1.slide_mm_per_m} fsr=${r1.fsr} pen=${r1.max_penetration_mm} float=${r1.max_float_mm} knee=${r1.peak_knee_deg_per_sec}")
+        dbg("exp1_iso   slide=${r2.slide_mm_per_m} fsr=${r2.fsr} pen=${r2.max_penetration_mm} float=${r2.max_float_mm} knee=${r2.peak_knee_deg_per_sec}")
+        assert r0.samples > 200 && r1.samples > 200 && r2.samples > 200
+        assert r1.slide_mm_per_m < r0.slide_mm_per_m
+        assert r2.slide_mm_per_m < r0.slide_mm_per_m
+        assert r1.fsr < r0.fsr
+        assert r2.fsr < r0.fsr
+    }
+}
+
+test "Exp 2 S-bend + Frost + Haste + Hit + Limp A/B ladder: L2 and L3 beat L0 and L3 fires dust" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g = Play.start(mut s)?
+        let press2 = b3d.Input {}
+        press2.keys[50] = 2
+        s.tick<Play>(mut g, press2)
+        let idle = b3d.Input {}
+        for _ in 0..419u64 {
+            s.tick<Play>(mut g, idle)
+        }
+        let r0 = g.units[0].meter.report()
+        let r1 = g.units[1].meter.report()
+        let r2 = g.units[2].meter.report()
+        let r3 = g.units[3].meter.report()
+        dbg("exp2_L0 slide=${r0.slide_mm_per_m} fsr=${r0.fsr} pen=${r0.max_penetration_mm} float=${r0.max_float_mm} knee=${r0.peak_knee_deg_per_sec} dust=${g.units[0].dust_events}")
+        dbg("exp2_L1 slide=${r1.slide_mm_per_m} fsr=${r1.fsr} pen=${r1.max_penetration_mm} float=${r1.max_float_mm} knee=${r1.peak_knee_deg_per_sec} dust=${g.units[1].dust_events}")
+        dbg("exp2_L2 slide=${r2.slide_mm_per_m} fsr=${r2.fsr} pen=${r2.max_penetration_mm} float=${r2.max_float_mm} knee=${r2.peak_knee_deg_per_sec} dust=${g.units[2].dust_events}")
+        dbg("exp2_L3 slide=${r3.slide_mm_per_m} fsr=${r3.fsr} pen=${r3.max_penetration_mm} float=${r3.max_float_mm} knee=${r3.peak_knee_deg_per_sec} dust=${g.units[3].dust_events}")
+        assert g.hit_count >= 3
+        assert r0.samples > 200 && r3.samples > 200
+        assert r2.slide_mm_per_m < r0.slide_mm_per_m
+        assert r3.slide_mm_per_m < r0.slide_mm_per_m
+        assert r2.fsr < r0.fsr
+        assert r3.fsr < r0.fsr
+        assert g.units[3].dust_events > 0
+        assert g.units[0].dust_events == 0
+    }
+}
+
+test "Anim Sandbox deterministic replay produces identical tell JSON and pose hash" {
+    provide { std.sys.SystemFs } {
+        let s1 = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g1 = Play.start(mut s1)?
+        let s2 = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g2 = Play.start(mut s2)?
+
+        let k2 = b3d.Input {}
+        k2.keys[50] = 2
+        let kh = b3d.Input {}
+        kh.keys[104] = 2
+        let idle = b3d.Input {}
+
+        s1.tick<Play>(mut g1, k2)
+        s2.tick<Play>(mut g2, k2)
+        for t in 0..180u64 {
+            let inp = if t == 60 { kh } else { idle }
+            s1.tick<Play>(mut g1, inp)
+            s2.tick<Play>(mut g2, inp)
+        }
+        assert g1.tell().encode() == g2.tell().encode()
+        let h1 = b3d.pose(s1.scene, s1.set.lib, s1.cast).hash
+        let h2 = b3d.pose(s2.scene, s2.set.lib, s2.cast).hash
+        assert h1 == h2
+    }
+}

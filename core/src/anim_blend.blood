@@ -39,6 +39,8 @@ pub struct DeadBlendState {
     vel_turns: Vec<math.Vec3> = []
     vel_scales: Vec<math.Vec3> = []
     prev_ghost_turns: Vec<math.Quat> = []
+    prev_dst_turns: Vec<math.Quat> = []
+    dst_aligned: Vec<bool> = []
     last_moves: Vec<math.Vec3> = []
     last_turns: Vec<math.Quat> = []
     last_scales: Vec<math.Vec3> = []
@@ -92,6 +94,29 @@ priv fn ab_clamp_scale_vel(v: math.Vec3, max_abs: f32) -> math.Vec3 {
 
 priv fn ab_align_quat(reference: math.Quat, q: math.Quat) -> math.Quat {
     if reference.dot(q) < 0.0 { q.neg() } else { q }
+}
+
+priv fn ab_slerp_hemisphere(a: math.Quat, b: math.Quat, t: f32) -> math.Quat {
+    let dot = (a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w).max(-1.0).min(1.0)
+    if dot > 0.9995 {
+        return math.Quat.from_xyzw(
+            a.x + (b.x - a.x) * t,
+            a.y + (b.y - a.y) * t,
+            a.z + (b.z - a.z) * t,
+            a.w + (b.w - a.w) * t,
+        ).normalize_or_identity()
+    }
+    let theta = std.f32.acos(dot)
+    let sin_t = std.f32.sin(theta)
+    if sin_t.abs() < 1.0e-5 { return a }
+    let wa = std.f32.sin((1.0 - t) * theta) / sin_t
+    let wb = std.f32.sin(t * theta) / sin_t
+    math.Quat.from_xyzw(
+        a.x * wa + b.x * wb,
+        a.y * wa + b.y * wb,
+        a.z * wa + b.z * wb,
+        a.w * wa + b.w * wb,
+    ).normalize_or_identity()
 }
 
 priv fn ab_slerp_shortest(a: math.Quat, b: math.Quat, t: f32) -> math.Quat {
@@ -294,6 +319,8 @@ priv fn ab_db_ensure(mut db: DeadBlendState, n: u64) {
         db.vel_turns.push(math.Vec3.ZERO)
         db.vel_scales.push(math.Vec3.ZERO)
         db.prev_ghost_turns.push(math.Quat.IDENTITY)
+        db.prev_dst_turns.push(math.Quat.IDENTITY)
+        db.dst_aligned.push(false)
         db.last_moves.push(math.Vec3.ZERO)
         db.last_turns.push(math.Quat.IDENTITY)
         db.last_scales.push(math.Vec3.ONE)
@@ -320,6 +347,8 @@ pub fn DeadBlendState.new(bone_count: u64) -> DeadBlendState {
         vel_turns: Vec.filled(bone_count, math.Vec3.ZERO)
         vel_scales: Vec.filled(bone_count, math.Vec3.ZERO)
         prev_ghost_turns: Vec.filled(bone_count, math.Quat.IDENTITY)
+        prev_dst_turns: Vec.filled(bone_count, math.Quat.IDENTITY)
+        dst_aligned: Vec.filled(bone_count, false)
         last_moves: Vec.filled(bone_count, math.Vec3.ZERO)
         last_turns: Vec.filled(bone_count, math.Quat.IDENTITY)
         last_scales: Vec.filled(bone_count, math.Vec3.ONE)
@@ -379,6 +408,8 @@ pub fn DeadBlendState.trigger(mut db: DeadBlendState, prev_pose: LocalPose, prev
             }
         }
         db.prev_ghost_turns[i] = db.src_turns[i]
+        db.prev_dst_turns[i] = db.src_turns[i]
+        db.dst_aligned[i] = false
         db.last_moves[i] = db.src_moves[i]
         db.last_turns[i] = db.src_turns[i]
         db.last_scales[i] = db.src_scales[i]
@@ -428,7 +459,14 @@ pub fn DeadBlendState.evaluate(mut db: DeadBlendState, dst: LocalPose, dt: f32) 
             db.prev_ghost_turns[i] = gq
             let gs = ab_dead_extrap_vec(db.src_scales[i], db.vel_scales[i], AB_MAX_SCL_VEL, db.half_life, t)
             om = gm.lerp(dm, s)
-            oq = gq.slerp(ab_align_quat(gq, dq), s).normalize_or_identity()
+            let dq_aligned = if db.dst_aligned[i] {
+                ab_align_quat(db.prev_dst_turns[i], dq)
+            } else {
+                db.dst_aligned[i] = true
+                ab_align_quat(gq, dq)
+            }
+            db.prev_dst_turns[i] = dq_aligned
+            oq = ab_align_quat(db.last_turns[i], ab_slerp_hemisphere(gq, dq_aligned, s))
             os = gs.lerp(ds, s)
         }
         if valid_dt {
