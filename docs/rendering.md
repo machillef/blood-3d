@@ -21,7 +21,9 @@ node tools/web-frame.mjs dist/starter.html build/after --keys "45 a, 15 w" --fra
 python3 tools/compare-frames.py build/before build/after --view lit
 ```
 
-`report.json` records `htmlSha256` and the byte count of the input file.
+`report.json` records `htmlSha256` and the byte count of the HTML snapshot
+served to Chromium at the original file URL. Replacing the file during
+browser startup cannot switch the capture to a different build.
 Use the standalone HTML for comparisons so this includes the assets and
 WebAssembly. `captureRevision` identifies the checkout running the tool
 when Git is available. It may differ from the revision that built the game.
@@ -34,8 +36,10 @@ Use `--note "unmodified shadow filter"` to label a trial or local patch.
 
 Add `--matched` to `compare-frames.py` for a fixed-preset A/B test. It
 requires the same replay and input checkpoint, motion preference, browser,
-flags, renderer, colour support, HUD, viewport, DPR, canvas and per-frame
-scene target sizes. A screen-only game can report `null` for that target.
+flags, renderer, colour support, HUD, viewport, DPR, canvas, per-frame
+scene target sizes and `--omit` setting (absent means no omission).
+For `--view absent`, the omitted node sets must also match at each frame.
+A screen-only game can report `null` for that target.
 Camera data and PNG digests are mandatory. Use `--art` as well for a
 deliberate pose change. Keep `--matched` off for comparisons across
 backends or rendering scales. `replaySha256` hashes the supplied keys
@@ -127,15 +131,21 @@ including its children. Inspect a child separately to see its own mask.
   clear it on retirement and use `--inspect @tracked`. Spawned copies start
   untracked. These labels stay out of scene files and pose hashes.
 
-Try `--omit hero@11` instead of `--without-actors` in a new directory. On tick 11 the hero has
-an isolated mask but zero submitted parts. Check the changed picture and
-the unchanged game, camera and pose. This trial omits the camera draws;
+Try `--omit hero@11` instead of `--without-actors` in a new directory.
+On tick 11 the hero has an isolated mask but zero submitted parts.
+Check the changed picture and the unchanged game, camera and pose.
+This trial omits the camera draws;
 shadows and reflections can remain. An unknown node, empty run, or failed
 readback is not a passing check. Inspect up to 64 subjects and 8 Mi scene
 pixels per frame. Each subject costs an isolated draw and a readback of
 the projected box (`readPixels`), falling back to the whole target when
 the box crosses the eye. The inspection pass runs only on request in a
 manual browser replay. Use [sequence](sequence.md) for automated checks.
+
+`--omit` uses the reported `tick`. For a scene starting at tick 19,
+`--at 0,1,2` samples ticks 19, 20 and 21; `--omit hero@20` affects the
+middle sample. An unsampled tick fails the run and leaves an incomplete
+report.
 
 ## Time a moving game
 

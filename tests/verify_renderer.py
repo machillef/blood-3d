@@ -11,6 +11,7 @@ import math
 import os
 import statistics
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -193,6 +194,78 @@ class Renderer(unittest.TestCase):
             loser = subjects[1-winner]
             self.assertEqual((loser["submitted"], loser["status"], loser["visible"]), (1, "occluded", 0))
             self.assertEqual(loser["blockedBy"], [dict(node=subjects[winner]["node"], pixels=32*40)])
+
+    def starter_at_tick_19(self):
+        scene = json.loads((ROOT / "games/starter/scene.json").read_text())
+        src = self.dir / "scene.json"
+        src.write_text(json.dumps(scene | {"tick": 19}))
+        subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "start"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        return self.dir / "start.html"
+
+    def test_capture_hash_identifies_the_opened_page_during_replacement(self):
+        page = self.starter_at_tick_19()
+        (self.dir / "relative.js").write_text("window.manual = location.hash === '#manual';")
+        original = page.read_bytes().replace(
+            b"</head>", b'<script src="relative.js"></script><script>if (!window.manual) throw Error("context")</script></head>', 1)
+        page.write_bytes(original)
+        replacement = (ROOT / "dist/starter.html").read_bytes()
+        (self.dir / "next.html").write_bytes(replacement)
+        # Swap the build after fingerprinting, just before the real browser starts.
+        hook = self.dir / "replace.cjs"
+        hook.write_text("""
+const { chromium } = require("playwright");
+const launch = chromium.launch.bind(chromium);
+chromium.launch = options => {
+  require("node:fs").renameSync(__dirname + "/next.html", __dirname + "/start.html");
+  return launch(options);
+};
+""")
+        subprocess.run(["node", "--require", hook, "tools/web-frame.mjs", page, self.dir, "--states"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        report = json.loads((self.dir / "report.json").read_text())
+        self.assertEqual(page.read_bytes(), replacement)
+        self.assertEqual(report["htmlSha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(report["bytes"], len(original))
+        self.assertEqual(report["frames"][0]["tick"], 19)
+
+    def test_omit_uses_reported_tick(self):
+        cmd = ["node", "tools/web-frame.mjs", self.starter_at_tick_19(), self.dir, "--size", "320x180",
+               "--states", "--keys", "2 a", "--at", "0,1,2", "--inspect", "hero"]
+        report = self.dir / "report.json"
+        with self.subTest(tick=20):
+            subprocess.run([*cmd, "--omit", "hero@20"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+            frames = json.loads(report.read_text())["frames"]
+            self.assertEqual([f["tick"] for f in frames], [19, 20, 21])
+            self.assertEqual([f["coverage"]["subjects"][0]["submitted"] for f in frames], [3, 0, 3])
+        with self.subTest(tick=1):
+            run = subprocess.run([*cmd, "--omit", "hero@1"], cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("--omit", run.stderr)
+            self.assertTrue(json.loads(report.read_text())["incomplete"])
+
+    def test_matched_checks_actor_omissions(self):
+        for node in ("hero", "hunter"):
+            for name, args in [(node, ["--without-actors"]), ("drop-" + node, ["--omit", node + "@0"])]:
+                subprocess.run(["node", "tools/web-frame.mjs", "dist/starter.html", self.dir / name,
+                                "--size", "320x180", "--quality", "high", "--inspect", node, *args],
+                               cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        compare = [sys.executable, "tools/compare-frames.py", "--matched", "--art"]
+        for name, other, view, match in [("hero", "hunter", "lit", True),
+                                         ("hero", "hero", "absent", True),
+                                         ("drop-hero", "drop-hero", "lit", True),
+                                         ("hero", "drop-hero", "lit", False),
+                                         ("drop-hero", "drop-hunter", "lit", False),
+                                         ("hero", "hunter", "absent", False)]:
+            with self.subTest(name=name, other=other, view=view):
+                run = subprocess.run([*compare, self.dir / name, self.dir / other, "--view", view],
+                                     cwd=ROOT, capture_output=True, text=True, timeout=30)
+                if match:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertTrue(json.loads(run.stdout)["settingsChecked"])
+                else:
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("matching omit", run.stderr)
 
     def test_one_tick_omission_changes_pixels_with_same_game_and_pose(self):
         def play(*args, page="dist/starter.html"):

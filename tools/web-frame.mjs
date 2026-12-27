@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -28,7 +28,7 @@ Replay an offline game in Chromium and write report.json plus numbered PNGs.
   --motion normal|reduced                  Set the motion preference on both hosts (default normal).
   --views lit,normal,depth,ao              Comma-separated views. Default is lit.
   --inspect hero,door | --inspect @tracked Measure opaque pixel ownership in lit view.
-  --omit hero@12                           Drop one node at a sampled tick for a control.
+  --omit hero@12                           Drop one node at a sampled report tick.
   --without-fx                             Pair lit with a second draw without particle FX.
   --without-actors                         Also draw without the inspected actors, retaining FX and HUD.
   --no-hud --relight FILE                  Hide the HUD or try lighting, material and pose changes.
@@ -104,8 +104,8 @@ if (subjects || values["without-fx"]) {
   assert.ok(!subjects || subjects.every(Boolean), "Expected a nonempty inspection list");
 }
 const omit = values.omit?.match(/^(.+)@(\d+)$/);
-if (values.omit !== undefined) assert.ok(subjects && omit && offsets.includes(+omit[2]),
-  "--omit NODE@TICK requires --inspect and a sampled tick");
+if (values.omit !== undefined) assert.ok(subjects && omit && Number.isSafeInteger(+omit[2]),
+  "--omit NODE@TICK requires --inspect and a nonnegative integer tick");
 const relight = values.relight === undefined ? undefined : JSON.parse(readFileSync(values.relight, "utf8"));
 if (relight !== undefined) assert.ok(!values.states && Array.isArray(relight) && relight.length,
   "--relight takes a file with an array of render trials and requires screenshots");
@@ -118,13 +118,8 @@ if (expectedGPU && !software && !process.env.B3D_HEADED) flags.push("--enable-gp
 if (process.env.B3D_NO_VSYNC) flags.push("--disable-gpu-vsync");
 // A saved build can predate the checkout by many commits. Fingerprint
 // the actual input separately from the revision running this probe.
-const digest = createHash("sha256");
-let bytes = 0;
-for await (const chunk of createReadStream(file)) {
-  bytes += chunk.length;
-  digest.update(chunk);
-}
-const htmlSha256 = digest.digest("hex");
+let html = readFileSync(file);
+const bytes = html.length, htmlSha256 = createHash("sha256").update(html).digest("hex");
 const repo = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
   cwd: new URL("..", import.meta.url), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
 });
@@ -179,7 +174,17 @@ try {
       Object.defineProperty(window, "__B3D", { value: api, configurable: true, writable: true });
     } });
   });
-  await page.goto(pathToFileURL(resolve(file)).href + (values.load || values.save ? "#manual&save" : "#manual"));
+  // A rebuild can replace the path before navigation. Serve the hashed bytes
+  // at the original URL so relative resources and file storage keep their base.
+  const source = pathToFileURL(resolve(file)).href;
+  let served;
+  await page.route(url => url.href === source, route => {
+    served = route.request();
+    return route.fulfill({ contentType: "text/html", body: html });
+  }, { times: 1 });
+  const response = await page.goto(source + (values.load || values.save ? "#manual&save" : "#manual"));
+  html = undefined;
+  assert.ok(served && response?.request() === served, "Browser did not open the fingerprinted HTML");
   const hud = !values["no-hud"];
   // A game can set visibility:visible on children of a hidden panel.
   await page.addStyleTag({ content: "body * { pointer-events: none !important }" +
@@ -231,7 +236,7 @@ try {
       console.error("WebGL context lost during hardware capture");
     }));
   }
-  let cursor = 0, elapsed = 0, held = [];
+  let cursor = 0, elapsed = 0, held = [], omitted = false;
   for (const [i, stop] of offsets.entries()) {
     // Split holds at sample boundaries without turning them into repeated presses.
     const steps = [];
@@ -270,7 +275,8 @@ try {
     report.frames.push(state);
     if (sceneSize !== undefined) report.sceneSizes.push(sceneSize);
     const suffix = String(i).padStart(4, "0");
-    const drop = omit && +omit[2] === stop ? omit[1] : "";
+    const drop = omit && +omit[2] === state.tick ? omit[1] : "";
+    if (drop) omitted = true;
     if (subjects) {
       const { png, ...evidence } = await page.evaluate(({ subjects, drop, states }) => {
         const { rgba, ...result } = window.__B3D.inspect(subjects, { omit: drop });
@@ -325,6 +331,7 @@ try {
       assert.deepEqual(await page.evaluate(() => window.__B3D.tell()), original, "Inspection changed replay state");
     }
   }
+  assert.ok(!omit || omitted, `--omit ${values.omit} did not match a sampled tick`);
   if (subjects) assert.ok(report.frames.some(f => f.coverage.subjects.length), "No subjects matched in this replay");
   if (values.native) {
     const script = keys ? [keys] : [];
