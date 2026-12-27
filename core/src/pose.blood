@@ -86,21 +86,25 @@ pub fn Digest.float(mut d: Digest, x: f32) { d.word(if x == 0.0 { 0 } else { x.t
 pub fn Digest.vec(mut d: Digest, v: math.Vec3) { d.float(v.x); d.float(v.y); d.float(v.z) }
 pub fn Digest.place(mut d: Digest, t: math.Transform) { d.vec(t.x_axis); d.vec(t.y_axis); d.vec(t.z_axis); d.vec(t.translation) }
 
+/// Match the fractional playback time at a wrap, including reverse playback.
+fn clip_seconds(length: f32, now: f64) -> f32 {
+    if length <= 0.0 { return 0.0 }
+    let t = now % length.to_f64()
+    (if t < 0.0 { t + length.to_f64() } else { t }).to_f32()
+}
+
 priv fn Model.clip_at(m: Model, name: str, now: f64) -> (Option<u64>, f32) {
     if name == "" { return (.None,0.0) }
     for i in 0..m.clips.len() {
         if m.clips[i].name != name { continue }
-        let length = m.clips[i].length.to_f64()
-        if length <= 0.0 { return (.Some(i),0.0) }
-        let t = now % length
-        return (.Some(i), (if t < 0.0 { t + length } else { t }).to_f32())
+        return (.Some(i),clip_seconds(m.clips[i].length,now))
     }
     (.None,0.0)
 }
 
 /// Instance clip timing, blending and local offsets are shared by mesh
 /// placement and attachment points. The flag marks an animated pose.
-priv fn Model.sample_pose(m: Model, n: Node, tick: u64) -> (Vec<math.Transform>, bool) {
+fn Model.sample_pose(m: Model, n: Node, tick: u64) -> (Vec<math.Transform>, bool) {
     let offset = n.bone_offsets.len() > 0
     if n.shape is .Model { clip, speed, blend_clip, blend, .. } {
         let now = if n.clip_time is .Some(t) { t.to_f64() } else { tick.to_f64() / TICKS * speed.to_f64() }

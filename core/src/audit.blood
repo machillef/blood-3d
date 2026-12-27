@@ -112,21 +112,6 @@ priv fn Handoff.looks(mut h: Handoff, m: Model, node: str, paint: Paint) {
     }
 }
 
-/// Match Model.clip_at: take the remainder in double precision, including reverse playback.
-priv fn clip_seconds(length: f32, now: f64) -> f32 {
-    if length <= 0.0 { return 0.0 }
-    let t = now % length.to_f64()
-    (if t < 0.0 { t + length.to_f64() } else { t }).to_f32()
-}
-
-priv fn active_clip(m: Model, name: str, now: f64) -> (Option<u64>, f32) {
-    if name == "" { return (.None, 0.0) }
-    for i in 0..m.clips.len() {
-        if m.clips[i].name == name { return (.Some(i), clip_seconds(m.clips[i].length, now)) }
-    }
-    (.None, 0.0)
-}
-
 /// Axis lengths include parents. Only explicitly addressed nodes are attachment
 /// evidence; any glTF node can be a socket, regardless of its name or mesh.
 priv fn Handoff.instance(mut h: Handoff, m: Model, n: Node, world: math.Transform, tick: u64) {
@@ -134,11 +119,8 @@ priv fn Handoff.instance(mut h: Handoff, m: Model, n: Node, world: math.Transfor
     let mirrored = world.matrix3().determinant() < 0.0
     if !mirrored && lengths.distance(math.Vec3.ONE) < 0.00001 && n.bone_offsets.len() == 0 { return }
     let row = obj().put("node", text(n.id)).put("world_axis_lengths", exact3(lengths)).put("mirrored", flag(mirrored))
-    if n.bone_offsets.len() > 0 && n.shape is .Model { clip, speed, blend_clip, blend, .. } {
-        let now = if n.clip_time is .Some(t) { t.to_f64() } else { tick.to_f64() / TICKS * speed.to_f64() }
-        let (a, t) = active_clip(m, clip, now)
-        let (b, u) = active_clip(m, blend_clip, now)
-        let bones = m.placed(a, t, b, u, blend, n.bone_offsets)
+    if n.bone_offsets.len() > 0 && n.shape is .Model { .. } {
+        let (bones, _) = m.sample_pose(n,tick)
         let targets: Vec<std.json.Value> = []
         for i in 0..m.bones.len() {
             if m.bones[i].offset(n.bone_offsets).is_none() { continue }
