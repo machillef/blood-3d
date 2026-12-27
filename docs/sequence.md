@@ -58,6 +58,22 @@ captures, live frame pacing or artistic intent.
 
 ## Pauses, actors and effects
 
+For a long replay, find the crossings first. `--states --inspect` measures
+camera depth and isolated draws at each sample without encoding masks or
+taking screenshots. For example, find the first missing camera submission:
+
+```sh
+node tools/web-frame.mjs dist/starter.html build/scan --keys '12 a' \
+  --at 8,9,10,11,12 --quality high --inspect hero --omit hero@11 --states
+jq '[.frames[] | select(any(.coverage.subjects[]; .status == "not_submitted")) | .tick]' build/scan/report.json
+```
+
+Rerun at 10,11,12 with the same flags except `--states` and a new output
+directory. Check the PNGs and run `sequence` on **that** report. A scan
+alone cannot verify final colour or the mask. `sequence` rejects it, even
+if the output directory contains older pictures. Use `--without-fx` and
+`--without-actors` only when saving pictures.
+
 Use `--holds '[42,43]'` when 42 must match the preceding captured frame
 and 43 must match 42. These pairs break freeze runs. A changed RGB channel
 anywhere in the box fails a hold. Use `--no-hud` at capture time if a

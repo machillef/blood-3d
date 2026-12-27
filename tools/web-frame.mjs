@@ -22,7 +22,7 @@ Replay an offline game in Chromium and write report.json plus numbered PNGs.
   --keys "45 a, 15 w" | --script FILE     Hold keys for a number of 60 Hz ticks.
   --at 0,45,60 | --frames N --step N      Sample offsets or capture from script end.
   --native EXE [--scene FILE]              Compare with native. Use 16:9 for cameras.
-  --states                                 Skip pictures. No timing or views.
+  --states                                 Skip PNGs. With --inspect, keep just the measurements.
   --size 1280x720 --clip x,y,width,height  Set the viewport and optional crop.
   --quality auto|low|medium|high|ultra     Choose a rendering preset.
   --views lit,normal,depth,ao              Comma-separated views. Default is lit.
@@ -94,7 +94,9 @@ const subjects = values.inspect?.split(",");
 assert.ok(!values["without-actors"] || (subjects && values.omit === undefined),
   "--without-actors needs --inspect and a complete lit frame (no --omit)");
 if (subjects || values["without-fx"]) {
-  assert.ok(views.join() === "lit" && !count && !clip && !values.relight,
+  assert.ok(!values.states || (!values["without-actors"] && !values["without-fx"]),
+    "Paired images require a capture without --states");
+  assert.ok((values.states || views.join() === "lit") && !count && !clip && !values.relight,
     "Inspect full lit frames separately from profiling, other views, relighting or clips");
   assert.ok(!subjects || subjects.every(Boolean), "Expected a nonempty inspection list");
 }
@@ -191,7 +193,7 @@ try {
   }, values.quality);
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
   const report = { browser: browser.version(), flags, bytes, htmlSha256, captureRevision, note: values.note,
-    ...info, hud, clip, relight, subjects, omit: values.omit,
+    ...info, hud, clip, relight, subjects, states: values.states, omit: values.omit,
     replaySha256: createHash("sha256").update(keys).digest("hex"), frames: [], imageSha256: {} };
   const capture = async name => {
     const png = await page.screenshot({ clip, path: resolve(dir, name) });
@@ -234,8 +236,9 @@ try {
     const suffix = String(i).padStart(4, "0");
     const drop = omit && +omit[2] === stop ? omit[1] : "";
     if (subjects) {
-      const { png, ...evidence } = await page.evaluate(({ subjects, drop }) => {
+      const { png, ...evidence } = await page.evaluate(({ subjects, drop, states }) => {
         const { rgba, ...result } = window.__B3D.inspect(subjects, { omit: drop });
+        if (states) return result;
         const { width, height } = result;
         // The mask is in internal scene pixels. PNGs use a top-left origin.
         const canvas = document.createElement("canvas");
@@ -248,11 +251,14 @@ try {
         }
         ctx.putImageData(image, 0, 0);
         return { ...result, png: canvas.toDataURL().split(",")[1] };
-      }, { subjects, drop });
-      const bytes = Buffer.from(png, "base64"), mask = `ids-${suffix}.png`;
-      writeFileSync(resolve(dir, mask), bytes);
-      report.imageSha256[mask] = createHash("sha256").update(bytes).digest("hex");
-      state.coverage = { ...evidence, mask };
+      }, { subjects, drop, states: values.states });
+      if (!values.states) {
+        const bytes = Buffer.from(png, "base64"), mask = `ids-${suffix}.png`;
+        writeFileSync(resolve(dir, mask), bytes);
+        report.imageSha256[mask] = createHash("sha256").update(bytes).digest("hex");
+        evidence.mask = mask;
+      }
+      state.coverage = evidence;
     }
     for (const [index, view] of views.entries()) {
       if (index) await page.evaluate(name => {

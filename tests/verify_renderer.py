@@ -184,7 +184,11 @@ class Renderer(unittest.TestCase):
                 rows = pixels(self.dir / path)
                 self.assertEqual({tuple(rgb[:3]) for row in rows[y:y+h] for rgb in row[x:x+w]}, {(32, 64, 96)})
         fault = play("--inspect", "hero", "--omit", "hero@11", "--without-fx")
+        scan = play("--inspect", "hero", "--omit", "hero@11", "--states")
+        self.assertTrue(scan["states"])
+        self.assertEqual(scan["imageSha256"], {})
         for i, (a, b) in enumerate(zip(clean["frames"], fault["frames"], strict=True)):
+            self.assertEqual(scan["frames"][i]["coverage"], {k: v for k, v in b["coverage"].items() if k != "mask"})
             for field in ("tick", "hash", "game", "camera"):
                 self.assertEqual(a[field], b[field])
                 self.assertEqual(a[field], covered["frames"][i][field])
