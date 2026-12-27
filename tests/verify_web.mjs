@@ -51,6 +51,7 @@ try {
     // Starter uses the default environment without a probe. Medium
     // and High share a shader but the first Low frame needs its own.
     await page.setViewportSize({width: 480, height: 270});
+    await page.evaluate(() => new Promise(requestAnimationFrame));
     const warm = await page.evaluate(() => {
       const b = window.__B3D, gl = document.querySelector("#gl").getContext("webgl2");
       let frame = 0, linked = -1, used = -1;
@@ -357,6 +358,14 @@ try {
     assert.equal(await caption.innerText(), "Energy");
     for (const [width, height] of [[800, 450], [1280, 720]]) {
       await page.setViewportSize({ width, height });
+      // Playwright can report the new viewport before the resize event
+      // has reached Wasm. Check the rendered size on each side of the change.
+      const size = await page.evaluate(async () => {
+        await new Promise(requestAnimationFrame);
+        window.__B3D.advance(0, true);
+        return window.__B3D.targets()[2];
+      });
+      assert.deepEqual(size, [width, height]);
       const box = await caption.boundingBox();
       assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= height);
     }
