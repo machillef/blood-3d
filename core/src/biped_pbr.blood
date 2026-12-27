@@ -1,0 +1,710 @@
+/// Pure-Blood procedural PBR texture synthesizer (albedo, tangent-space normal,
+/// packed glTF ORM, and optional emissive glow maps) for stylized biped assets.
+/// All generators are deterministic, seamless/tileable on `[0, 1)`, and produce
+/// RGBA `image.Image` buffers suitable for both native and Wasm runtime upload.
+namespace b3d
+
+const PBR_TAU: f32 = 6.2831853
+
+/// A complete tileable PBR material texture set.
+/// - `albedo`: sRGB RGBA (`a = 255`) with painterly color & crease variation.
+/// - `normal`: Tangent-space normal map (`R = 128 + nx*127`, `G = 128 + ny*127`, `B = 128 + nz*127`, `A = 255`).
+///   Uses glTF / OpenGL `+Y` up (decreasing `V`), matching `core/src/shader.blood` and `Part.lean`.
+/// - `orm`: Packed glTF ORM (`R = AO`, `G = roughness`, `B = metallic`, `A = 255`).
+/// - `glow`: Optional emissive RGBA map for luminous crystal veins / runes.
+pub struct PbrSwatch {
+    pub albedo: image.Image
+    pub normal: image.Image
+    pub orm: image.Image
+    pub glow: Option<image.Image> = .None
+}
+
+@derive(Copy)
+priv struct PbrRgb {
+    r: f32
+    g: f32
+    b: f32
+}
+
+@derive(Copy)
+priv struct PbrVoronoi {
+    d1: f32
+    d2: f32
+    id: f32
+    dx: f32
+    dy: f32
+}
+
+priv fn pbr_clamp01(x: f32) -> f32 { x.max(0.0).min(1.0) }
+
+priv fn pbr_lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn pbr_smooth(t: f32) -> f32 {
+    let x = pbr_clamp01(t)
+    x * x * (3.0 - 2.0 * x)
+}
+
+priv fn pbr_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    if (e1 - e0).abs() <= 1.0e-6 { return if x >= e1 { 1.0 } else { 0.0 } }
+    pbr_smooth((x - e0) / (e1 - e0))
+}
+
+priv fn pbr_wrap_u64(i: i32, period: u64) -> u64 {
+    let p = period.to_i32()
+    let m = i % p
+    (if m < 0 { m + p } else { m }).to_u64()
+}
+
+priv fn pbr_clean_size(size: u32) -> u32 {
+    if size == 0 { 128u32 } else if size < 4 { 4u32 } else { size }
+}
+
+priv fn pbr_rgb_from_hex(hex: u32) -> PbrRgb {
+    PbrRgb {
+        r: ((hex >> 16) & 255).to_f32() / 255.0,
+        g: ((hex >> 8) & 255).to_f32() / 255.0,
+        b: (hex & 255).to_f32() / 255.0,
+    }
+}
+
+priv fn pbr_rgb_scale(c: PbrRgb, k: f32) -> PbrRgb {
+    PbrRgb { r: pbr_clamp01(c.r * k), g: pbr_clamp01(c.g * k), b: pbr_clamp01(c.b * k) }
+}
+
+priv fn pbr_rgb_tint(c: PbrRgb, sr: f32, sg: f32, sb: f32) -> PbrRgb {
+    PbrRgb { r: pbr_clamp01(c.r * sr), g: pbr_clamp01(c.g * sg), b: pbr_clamp01(c.b * sb) }
+}
+
+priv fn pbr_rgb_mix(a: PbrRgb, b: PbrRgb, t: f32) -> PbrRgb {
+    let k = pbr_clamp01(t)
+    PbrRgb {
+        r: pbr_lerp(a.r, b.r, k),
+        g: pbr_lerp(a.g, b.g, k),
+        b: pbr_lerp(a.b, b.b, k),
+    }
+}
+
+priv fn pbr_rgb_add(a: PbrRgb, b: PbrRgb) -> PbrRgb {
+    PbrRgb { r: pbr_clamp01(a.r + b.r), g: pbr_clamp01(a.g + b.g), b: pbr_clamp01(a.b + b.b) }
+}
+
+priv fn pbr_u8(x: f32) -> u8 {
+    (pbr_clamp01(x) * 255.0).round().to_u8()
+}
+
+priv fn pbr_n_u8(v: f32) -> u8 {
+    (128.0 + v.max(-1.0).min(1.0) * 127.0).round().max(0.0).min(255.0).to_u8()
+}
+
+priv fn pbr_write_rgba(mut buf: Vec<u8>, off: u64, r: f32, g: f32, b: f32) {
+    buf[off] = pbr_u8(r)
+    buf[off + 1] = pbr_u8(g)
+    buf[off + 2] = pbr_u8(b)
+    buf[off + 3] = 255u8
+}
+
+/// Seamless periodic value noise in `[0, 1)` tiling cleanly across `[0, 1)` with independent integer periods.
+priv fn pbr_tnoise2(seed: u64, u: f32, v: f32, pu: u64, pv: u64) -> f32 {
+    let px = u * pu.to_f32()
+    let py = v * pv.to_f32()
+    let fx = px.floor()
+    let fy = py.floor()
+    let x0 = pbr_wrap_u64(fx.to_i32(), pu)
+    let y0 = pbr_wrap_u64(fy.to_i32(), pv)
+    let x1 = (x0 + 1) % pu
+    let y1 = (y0 + 1) % pv
+    let tx = pbr_smooth(px - fx)
+    let ty = pbr_smooth(py - fy)
+    let n00 = sample01(seed, x0, y0)
+    let n10 = sample01(seed, x1, y0)
+    let n01 = sample01(seed, x0, y1)
+    let n11 = sample01(seed, x1, y1)
+    let lo = pbr_lerp(n00, n10, tx)
+    let hi = pbr_lerp(n01, n11, tx)
+    pbr_lerp(lo, hi, ty)
+}
+
+/// Seamless periodic value noise in `[0, 1)` tiling cleanly across `[0, 1)` with integer cell period `period`.
+priv fn pbr_tnoise(seed: u64, u: f32, v: f32, period: u64) -> f32 {
+    pbr_tnoise2(seed, u, v, period, period)
+}
+
+/// Two- or three-octave seamless periodic fBm normalized to `[0, 1)`.
+priv fn pbr_tfbm(seed: u64, u: f32, v: f32, base_period: u64, octaves: u64) -> f32 {
+    let sum: f32 = 0.0
+    let norm: f32 = 0.0
+    let amp: f32 = 1.0
+    let per = base_period
+    for i in 0..octaves {
+        sum += pbr_tnoise(seed + i * 0x9e37, u, v, per) * amp
+        norm += amp
+        amp *= 0.5
+        per *= 2
+    }
+    if norm > 0.0 { sum / norm } else { 0.5 }
+}
+
+/// Seamless periodic 2D Voronoi query on a `cells x cells` torus lattice.
+priv fn pbr_voronoi(seed: u64, u: f32, v: f32, cells: u64) -> PbrVoronoi {
+    let cf = cells.to_f32()
+    let px = u * cf
+    let py = v * cf
+    let ix = px.floor().to_i32()
+    let iy = py.floor().to_i32()
+    let fx = px - ix.to_f32()
+    let fy = py - iy.to_f32()
+
+    let d1: f32 = 100.0
+    let d2: f32 = 100.0
+    let id: f32 = 0.0
+    let bx: f32 = 0.0
+    let by: f32 = 0.0
+
+    for oy in -1i32..=1i32 {
+        let cy = pbr_wrap_u64(iy + oy, cells)
+        for ox in -1i32..=1i32 {
+            let cx = pbr_wrap_u64(ix + ox, cells)
+            let rx = sample01(seed, cx, cy) * 0.72 + 0.14
+            let ry = sample01(seed + 0x517cc1b7, cx, cy) * 0.72 + 0.14
+            let dx = ox.to_f32() + rx - fx
+            let dy = oy.to_f32() + ry - fy
+            let d = (dx * dx + dy * dy).sqrt()
+            if d < d1 {
+                d2 = d1
+                d1 = d
+                id = sample01(seed + 0x2c1b3c6d, cx, cy)
+                bx = dx
+                by = dy
+            } else if d < d2 {
+                d2 = d
+            }
+        }
+    }
+    PbrVoronoi { d1, d2, id, dx: bx, dy: by }
+}
+
+/// Converts a seamless heightfield into a glTF tangent-space normal map via 3x3 torus-wrapped Sobel.
+/// Tangent `+X` points right (increasing `U`); `+Y` points up (decreasing `V`).
+priv fn pbr_height_to_normal(heights: [f32], s: u32, strength: f32) -> image.Image {
+    let su = s.to_u64()
+    let out: Vec<u8> = Vec.filled(su * su * 4, 255u8)
+    let scale = strength * (s.to_f32() / 128.0)
+    for y in 0..su {
+        let ym = if y == 0 { su - 1 } else { y - 1 }
+        let yp = if y + 1 == su { 0 } else { y + 1 }
+        let row = y * su
+        let row_m = ym * su
+        let row_p = yp * su
+        for x in 0..su {
+            let xm = if x == 0 { su - 1 } else { x - 1 }
+            let xp = if x + 1 == su { 0 } else { x + 1 }
+            let h00 = heights[row_m + xm]
+            let h10 = heights[row_m + x]
+            let h20 = heights[row_m + xp]
+            let h01 = heights[row + xm]
+            let h21 = heights[row + xp]
+            let h02 = heights[row_p + xm]
+            let h12 = heights[row_p + x]
+            let h22 = heights[row_p + xp]
+
+            let gx = (h20 + 2.0 * h21 + h22) - (h00 + 2.0 * h01 + h02)
+            let gy = (h02 + 2.0 * h12 + h22) - (h00 + 2.0 * h10 + h20)
+            // +U right -> nx = -dh/du; +B up (decreasing V) -> ny = +dh/dv.
+            let nx = -gx * scale
+            let ny = gy * scale
+            let nz: f32 = 1.0
+            let inv = 1.0 / (nx * nx + ny * ny + nz * nz).sqrt()
+            let off = (row + x) * 4
+            out[off] = pbr_n_u8(nx * inv)
+            out[off + 1] = pbr_n_u8(ny * inv)
+            out[off + 2] = pbr_n_u8(nz * inv)
+            out[off + 3] = 255u8
+        }
+    }
+    image.Image { w: s, h: s, pixels: out }
+}
+
+/// Generates seamless hammered stylized fantasy armor plates with beveled seams,
+/// corner rivets, worn metallic edges, and recessed crevice AO.
+/// Roughness: `0.32..0.52`, Metallic: `0.35..0.55`.
+pub fn pbr_painted_steel(base_rgb: u32, size: u32) -> PbrSwatch {
+    let s = pbr_clean_size(size)
+    let su = s.to_u64()
+    let total = su * su
+    let albedo: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let orm: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let heights: Vec<f32> = Vec.filled(total, 0.5f32)
+
+    let base = pbr_rgb_from_hex(base_rgb)
+    let shadow_col = pbr_rgb_tint(base, 0.58, 0.62, 0.72)
+    let edge_col = pbr_rgb_mix(base, PbrRgb { r: 0.90, g: 0.92, b: 0.96 }, 0.42)
+    let inv_s = 1.0 / s.to_f32()
+
+    for y in 0..su {
+        let v = (y.to_f32() + 0.5) * inv_s
+        // Staggered 2-row x 2-col plate layout; offset both U and V away from UV 0 seams so tiles wrap mid-plate.
+        let gv = (v + 0.25) * 2.0
+        let row_i = gv.floor().to_i32()
+        let lv = gv - row_i.to_f32()
+        let row_off = if (row_i & 1) == 0 { 0.25f32 } else { 0.75f32 }
+
+        for x in 0..su {
+            let u = (x.to_f32() + 0.5) * inv_s
+            let gu = (u + row_off) * 2.0
+            let col_i = gu.floor().to_i32()
+            let lu = gu - col_i.to_f32()
+
+            let du = lu.min(1.0 - lu)
+            let dv = lv.min(1.0 - lv)
+            let seam_d = du.min(dv)
+
+            // Recessed plate seam and beveled lip.
+            let seam = 1.0 - pbr_smoothstep(0.018, 0.052, seam_d)
+            let bevel = pbr_smoothstep(0.025, 0.085, seam_d)
+            let edge_band = pbr_smoothstep(0.028, 0.062, seam_d) * (1.0 - pbr_smoothstep(0.062, 0.145, seam_d))
+
+            // Gentle domed plate curvature.
+            let cx = lu - 0.5
+            let cy = lv - 0.5
+            let dome = pbr_clamp01(1.0 - (cx * cx + cy * cy) * 1.45)
+
+            // Corner rivets inset cleanly inside each plate.
+            let rx = (lu - 0.15).abs().min((lu - 0.85).abs())
+            let ry = (lv - 0.15).abs().min((lv - 0.85).abs())
+            let rd = (rx * rx + ry * ry).sqrt()
+            let rivet = pbr_smoothstep(0.048, 0.016, rd)
+            let rivet_ring = pbr_smoothstep(0.072, 0.048, rd) * (1.0 - rivet)
+
+            // Soft painterly mottling and subtle hammered steel dimples.
+            let mottle = pbr_tfbm(0x104a, u, v, 4, 3)
+            let hammer_v = pbr_voronoi(0x219b, u, v, 8)
+            let dimple = pbr_smoothstep(0.0, 0.42, hammer_v.d1)
+            let plate_var = sample01(0x33c1, pbr_wrap_u64(col_i, 2), pbr_wrap_u64(row_i, 2)) - 0.5
+
+            // Combined heightfield.
+            let h = 0.28 + 0.42 * bevel + 0.12 * dome + 0.06 * dimple + 0.03 * mottle + 0.26 * rivet - 0.07 * rivet_ring - 0.22 * seam
+            let idx = y * su + x
+            heights[idx] = h
+
+            // Stylized painterly color with slight edge wear & rivet sheen.
+            let wear = pbr_clamp01(edge_band * (0.55 + 0.45 * mottle) + rivet * 0.72)
+            let col = pbr_rgb_scale(base, 0.88 + 0.18 * mottle + 0.06 * dome + 0.07 * plate_var)
+            col = pbr_rgb_mix(col, edge_col, wear * 0.62)
+            col = pbr_rgb_mix(col, shadow_col, pbr_clamp01(seam * 0.85 + rivet_ring * 0.55))
+
+            // ORM: AO [0.42..1.0], Roughness [0.32..0.52], Metallic [0.35..0.55].
+            let ao = pbr_clamp01(0.96 - seam * 0.54 - rivet_ring * 0.26 + dome * 0.06)
+            let rough = pbr_clamp01(0.47 - wear * 0.15 + seam * 0.05 + (0.5 - mottle) * 0.06).max(0.32).min(0.52)
+            let metal = pbr_clamp01(0.39 + wear * 0.15 + dimple * 0.02 - seam * 0.04).max(0.35).min(0.55)
+
+            let off = idx * 4
+            pbr_write_rgba(mut albedo, off, col.r, col.g, col.b)
+            pbr_write_rgba(mut orm, off, ao, rough, metal)
+        }
+    }
+
+    let normal = pbr_height_to_normal(heights, s, 1.35)
+    PbrSwatch {
+        albedo: image.Image { w: s, h: s, pixels: albedo },
+        normal,
+        orm: image.Image { w: s, h: s, pixels: orm },
+        glow: .None,
+    }
+}
+
+/// Generates seamless stylized woven cloak fabric with directional twill weave,
+/// billowing macro folds, soft matte roughness (`0.78..0.92`), zero metallic, and fold AO.
+pub fn pbr_woven_cloth(base_rgb: u32, size: u32) -> PbrSwatch {
+    let s = pbr_clean_size(size)
+    let su = s.to_u64()
+    let total = su * su
+    let albedo: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let orm: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let heights: Vec<f32> = Vec.filled(total, 0.5f32)
+
+    let base = pbr_rgb_from_hex(base_rgb)
+    let dark_fold = pbr_rgb_tint(base, 0.54, 0.52, 0.62)
+    let lit_fold = pbr_rgb_mix(pbr_rgb_tint(base, 1.12, 1.07, 1.0), PbrRgb { r: 1.0, g: 0.96, b: 0.90 }, 0.16)
+    let inv_s = 1.0 / s.to_f32()
+
+    for y in 0..su {
+        let v = (y.to_f32() + 0.5) * inv_s
+        for x in 0..su {
+            let u = (x.to_f32() + 0.5) * inv_s
+
+            // Macro billowing cloak folds warped gently by periodic fbm.
+            let warp = (pbr_tfbm(0x41a3, u, v, 3, 2) - 0.5) * 0.85
+            let f1 = (u * PBR_TAU * 2.0 + v * PBR_TAU * 1.0 + warp).sin()
+            let f2 = (u * PBR_TAU * 1.0 - v * PBR_TAU * 2.0 + warp * 0.7).sin()
+            let fold = pbr_clamp01(0.5 + 0.34 * f1 + 0.18 * f2)
+
+            // Crisp directional twill weave (integer frequency = exact tile wrap).
+            let wp = (u * PBR_TAU * 16.0).sin() * 0.5 + 0.5
+            let wt = (v * PBR_TAU * 16.0).sin() * 0.5 + 0.5
+            let twill = ((u * 16.0 + v * 16.0) * PBR_TAU).sin() * 0.5 + 0.5
+            let weave = wp * 0.35 + wt * 0.35 + twill * 0.30
+            let mottle = pbr_tfbm(0x49d2, u, v, 4, 2)
+
+            let idx = y * su + x
+            heights[idx] = 0.25 + 0.48 * fold + 0.18 * weave + 0.06 * mottle
+
+            // Painterly color shift: cool shadowed troughs, warm sunlit crests.
+            let col = pbr_rgb_mix(dark_fold, lit_fold, fold)
+            col = pbr_rgb_scale(col, 0.90 + 0.12 * weave + 0.06 * (mottle - 0.5))
+
+            // ORM: AO [0.50..1.0], Roughness [0.78..0.92], Metallic 0.0.
+            let ao = pbr_clamp01(0.52 + 0.38 * fold + 0.10 * weave)
+            let rough = pbr_clamp01(0.89 - fold * 0.07 - weave * 0.04 + (0.5 - mottle) * 0.04).max(0.78).min(0.92)
+
+            let off = idx * 4
+            pbr_write_rgba(mut albedo, off, col.r, col.g, col.b)
+            pbr_write_rgba(mut orm, off, ao, rough, 0.0)
+        }
+    }
+
+    let normal = pbr_height_to_normal(heights, s, 0.95)
+    PbrSwatch {
+        albedo: image.Image { w: s, h: s, pixels: albedo },
+        normal,
+        orm: image.Image { w: s, h: s, pixels: orm },
+        glow: .None,
+    }
+}
+
+/// Generates seamless hammered gold/brass trim with filigree scroll grooves,
+/// crisp specular metallic (`0.70..0.88`), and roughness (`0.22..0.38`).
+pub fn pbr_gilded_trim(base_rgb: u32, size: u32) -> PbrSwatch {
+    let s = pbr_clean_size(size)
+    let su = s.to_u64()
+    let total = su * su
+    let albedo: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let orm: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let heights: Vec<f32> = Vec.filled(total, 0.5f32)
+
+    let base = pbr_rgb_from_hex(base_rgb)
+    let patina = pbr_rgb_tint(base, 0.52, 0.44, 0.30)
+    let highlight = pbr_rgb_mix(base, PbrRgb { r: 1.0, g: 0.95, b: 0.78 }, 0.48)
+    let inv_s = 1.0 / s.to_f32()
+
+    for y in 0..su {
+        let v = (y.to_f32() + 0.5) * inv_s
+        // Border molding ribs along top/bottom of each tile strip.
+        let band_d = v.min(1.0 - v)
+        let border_rib = pbr_smoothstep(0.06, 0.12, band_d) * (1.0 - pbr_smoothstep(0.16, 0.22, band_d))
+        let border_groove = 1.0 - pbr_smoothstep(0.02, 0.065, (band_d - 0.19).abs())
+
+        for x in 0..su {
+            let u = (x.to_f32() + 0.5) * inv_s
+
+            // Repeating filigree wave / diamond lattice in the center band.
+            let w_a = (u * PBR_TAU * 4.0 + v * PBR_TAU * 2.0).sin().abs()
+            let w_b = (u * PBR_TAU * 4.0 - v * PBR_TAU * 2.0).sin().abs()
+            let filigree_groove = (1.0 - pbr_smoothstep(0.05, 0.18, w_a.min(w_b))) * pbr_smoothstep(0.18, 0.26, band_d)
+            let center_boss = pbr_smoothstep(0.65, 0.95, (u * PBR_TAU * 4.0).cos() * (v * PBR_TAU * 2.0).cos())
+            let groove = pbr_clamp01(border_groove * 0.9 + filigree_groove * 0.85)
+
+            // Fine hand-hammered gold facets.
+            let vor = pbr_voronoi(0x631f, u, v, 10)
+            let hammer = pbr_smoothstep(0.0, 0.45, vor.d1)
+            let grain = pbr_tfbm(0x6aa5, u, v, 6, 2)
+
+            let idx = y * su + x
+            heights[idx] = 0.55 + 0.24 * border_rib + 0.16 * center_boss + 0.06 * hammer + 0.03 * grain - 0.36 * groove
+
+            let ridge = pbr_clamp01(border_rib * 0.7 + center_boss * 0.65 + (1.0 - groove) * 0.25)
+            let col = pbr_rgb_mix(base, highlight, ridge * 0.52)
+            col = pbr_rgb_mix(col, patina, groove * 0.78)
+            col = pbr_rgb_scale(col, 0.93 + 0.10 * hammer + 0.05 * (grain - 0.5))
+
+            // ORM: AO [0.42..1.0], Roughness [0.22..0.38], Metallic [0.70..0.88].
+            let ao = pbr_clamp01(0.98 - groove * 0.56 + border_rib * 0.04)
+            let rough = pbr_clamp01(0.28 + groove * 0.10 - ridge * 0.05 + (0.5 - grain) * 0.04).max(0.22).min(0.38)
+            let metal = pbr_clamp01(0.84 - groove * 0.14 + ridge * 0.04).max(0.70).min(0.88)
+
+            let off = idx * 4
+            pbr_write_rgba(mut albedo, off, col.r, col.g, col.b)
+            pbr_write_rgba(mut orm, off, ao, rough, metal)
+        }
+    }
+
+    let normal = pbr_height_to_normal(heights, s, 1.45)
+    PbrSwatch {
+        albedo: image.Image { w: s, h: s, pixels: albedo },
+        normal,
+        orm: image.Image { w: s, h: s, pixels: orm },
+        glow: .None,
+    }
+}
+
+/// Generates seamless dark tooled leather with organic pebble grain, recessed
+/// panel seams, and saddle stitching. Roughness: `0.68..0.85`, low metallic.
+pub fn pbr_tooled_leather(base_rgb: u32, size: u32) -> PbrSwatch {
+    let s = pbr_clean_size(size)
+    let su = s.to_u64()
+    let total = su * su
+    let albedo: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let orm: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let heights: Vec<f32> = Vec.filled(total, 0.5f32)
+
+    let base = pbr_rgb_from_hex(base_rgb)
+    let seam_col = pbr_rgb_tint(base, 0.45, 0.42, 0.40)
+    let worn_col = pbr_rgb_mix(pbr_rgb_tint(base, 1.25, 1.18, 1.08), PbrRgb { r: 0.52, g: 0.42, b: 0.30 }, 0.22)
+    let stitch_col = pbr_rgb_mix(base, PbrRgb { r: 0.78, g: 0.66, b: 0.46 }, 0.62)
+    let inv_s = 1.0 / s.to_f32()
+
+    for y in 0..su {
+        let v = (y.to_f32() + 0.5) * inv_s
+        let seam_v = (v - 0.5).abs()
+        let in_seam = 1.0 - pbr_smoothstep(0.014, 0.038, seam_v)
+
+        // Saddle stitch rows running parallel on both sides of the seam.
+        let stitch_row = 1.0 - pbr_smoothstep(0.010, 0.022, (seam_v - 0.088).abs())
+
+        for x in 0..su {
+            let u = (x.to_f32() + 0.5) * inv_s
+            let dash = pbr_smoothstep(0.45, 0.68, (u * PBR_TAU * 10.0).cos() * 0.5 + 0.5)
+            let stitch = stitch_row * dash
+
+            // Organic pebble grain from two periodic Voronoi scales + soft blotching.
+            let peb = pbr_voronoi(0x82b1, u, v, 12)
+            let pebble = 1.0 - pbr_smoothstep(0.0, 0.55, peb.d1)
+            let crease = 1.0 - pbr_smoothstep(0.0, 0.14, peb.d2 - peb.d1)
+            let wear_n = pbr_tfbm(0x8f43, u, v, 4, 3)
+
+            // Rubbed panel edge highlight just outside the seam.
+            let edge_wear = pbr_smoothstep(0.030, 0.070, seam_v) * (1.0 - pbr_smoothstep(0.070, 0.19, seam_v)) * (0.55 + 0.45 * wear_n)
+
+            let idx = y * su + x
+            heights[idx] = 0.42 + 0.14 * pebble - 0.09 * crease + 0.06 * wear_n - 0.28 * in_seam + 0.18 * stitch
+
+            let col = pbr_rgb_scale(base, 0.86 + 0.22 * wear_n + 0.06 * pebble)
+            col = pbr_rgb_mix(col, worn_col, edge_wear * 0.55)
+            col = pbr_rgb_mix(col, seam_col, pbr_clamp01(in_seam * 0.82 + crease * 0.28))
+            col = pbr_rgb_mix(col, stitch_col, stitch * 0.88)
+
+            // ORM: AO [0.40..1.0], Roughness [0.68..0.85], Metallic [0.02..0.06].
+            let ao = pbr_clamp01(0.95 - in_seam * 0.52 - crease * 0.18 + stitch * 0.06)
+            let rough = pbr_clamp01(0.81 - edge_wear * 0.12 - pebble * 0.03 + crease * 0.04 + in_seam * 0.04).max(0.68).min(0.85)
+            let metal: f32 = 0.03
+
+            let off = idx * 4
+            pbr_write_rgba(mut albedo, off, col.r, col.g, col.b)
+            pbr_write_rgba(mut orm, off, ao, rough, metal)
+        }
+    }
+
+    let normal = pbr_height_to_normal(heights, s, 1.35)
+    PbrSwatch {
+        albedo: image.Image { w: s, h: s, pixels: albedo },
+        normal,
+        orm: image.Image { w: s, h: s, pixels: orm },
+        glow: .None,
+    }
+}
+
+/// Generates seamless brushed Damascus-style forged blade steel with edge bevel sheen,
+/// high metallic (`0.78..0.92`), and crisp roughness (`0.18..0.34`).
+pub fn pbr_forged_blade(base_rgb: u32, size: u32) -> PbrSwatch {
+    let s = pbr_clean_size(size)
+    let su = s.to_u64()
+    let total = su * su
+    let albedo: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let orm: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let heights: Vec<f32> = Vec.filled(total, 0.5f32)
+
+    let base = pbr_rgb_from_hex(base_rgb)
+    let etched = pbr_rgb_tint(base, 0.62, 0.66, 0.74)
+    let sheen = pbr_rgb_mix(base, PbrRgb { r: 0.96, g: 0.98, b: 1.0 }, 0.55)
+    let inv_s = 1.0 / s.to_f32()
+
+    for y in 0..su {
+        let v = (y.to_f32() + 0.5) * inv_s
+        // Edge bevel highlight near tile borders (symmetric across seam).
+        let edge_d = v.min(1.0 - v)
+        let bevel = 1.0 - pbr_smoothstep(0.06, 0.24, edge_d)
+
+        for x in 0..su {
+            let u = (x.to_f32() + 0.5) * inv_s
+
+            // Flowing domain-warped Damascus steel layering.
+            let warp = (pbr_tfbm(0xa117, u, v, 3, 3) - 0.5) * 2.2
+            let dam_phase = u * PBR_TAU * 2.0 + v * PBR_TAU * 3.0 + warp * PBR_TAU * 0.65
+            let damascus = (dam_phase.sin() * 0.5 + 0.5) * 0.68 + ((dam_phase * 2.0).sin() * 0.5 + 0.5) * 0.32
+
+            // Fine directional brushed grinding streaks (anisotropic, periodic on both U and V).
+            let brush = pbr_tnoise2(0xa9e4, u, v, 24, 6)
+            let streak = pbr_lerp(0.5, brush, 0.75)
+
+            let idx = y * su + x
+            heights[idx] = 0.44 + 0.14 * damascus + 0.05 * streak + 0.22 * bevel
+
+            let col = pbr_rgb_mix(etched, base, damascus)
+            col = pbr_rgb_mix(col, sheen, pbr_clamp01(bevel * 0.65 + (damascus - 0.7).max(0.0) * 0.6))
+            col = pbr_rgb_scale(col, 0.94 + 0.10 * (streak - 0.5))
+
+            // ORM: AO [0.72..1.0], Roughness [0.18..0.34], Metallic [0.78..0.92].
+            let ao = pbr_clamp01(0.76 + 0.18 * damascus + 0.06 * bevel)
+            let rough = pbr_clamp01(0.32 - damascus * 0.08 - bevel * 0.08 + (0.5 - streak) * 0.05).max(0.18).min(0.34)
+            let metal = pbr_clamp01(0.80 + damascus * 0.07 + bevel * 0.06).max(0.78).min(0.92)
+
+            let off = idx * 4
+            pbr_write_rgba(mut albedo, off, col.r, col.g, col.b)
+            pbr_write_rgba(mut orm, off, ao, rough, metal)
+        }
+    }
+
+    let normal = pbr_height_to_normal(heights, s, 0.95)
+    PbrSwatch {
+        albedo: image.Image { w: s, h: s, pixels: albedo },
+        normal,
+        orm: image.Image { w: s, h: s, pixels: orm },
+        glow: .None,
+    }
+}
+
+/// Generates seamless faceted Voronoi crystal/arcane-stone surface with sharp normal bevels,
+/// bright specular facets, and an emissive `glow` map illuminating crystal veins and edges.
+pub fn pbr_arcane_crystal(base_rgb: u32, size: u32) -> PbrSwatch {
+    let s = pbr_clean_size(size)
+    let su = s.to_u64()
+    let total = su * su
+    let albedo: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let orm: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let glow: Vec<u8> = Vec.filled(total * 4, 255u8)
+    let heights: Vec<f32> = Vec.filled(total, 0.5f32)
+
+    let base = pbr_rgb_from_hex(base_rgb)
+    let deep = pbr_rgb_tint(base, 0.36, 0.42, 0.58)
+    let facet_hi = pbr_rgb_mix(base, PbrRgb { r: 0.92, g: 0.97, b: 1.0 }, 0.58)
+    let vein_col = pbr_rgb_mix(base, PbrRgb { r: 0.85, g: 0.98, b: 1.0 }, 0.65)
+    let inv_s = 1.0 / s.to_f32()
+
+    for y in 0..su {
+        let v = (y.to_f32() + 0.5) * inv_s
+        for x in 0..su {
+            let u = (x.to_f32() + 0.5) * inv_s
+
+            // Faceted Voronoi mosaic on a 5x5 periodic lattice.
+            let vor = pbr_voronoi(0xc41d, u, v, 5)
+            let edge = vor.d2 - vor.d1
+            let vein = 1.0 - pbr_smoothstep(0.015, 0.11, edge)
+            let inner_rim = 1.0 - pbr_smoothstep(0.08, 0.24, edge)
+
+            // Crisp angled crystal facet plane from cell ID + local vector to cell center.
+            let ang = vor.id * PBR_TAU
+            let (sa, ca) = std.f32.sin_cos(ang)
+            let plane = pbr_clamp01(0.5 + (vor.dx * ca + vor.dy * sa) * 0.72)
+            let stria = pbr_tfbm(0xcf72, u, v, 8, 2)
+
+            // Elevated pyramid-like bevels with sharp clefts along glowing veins.
+            let idx = y * su + x
+            heights[idx] = 0.20 + 0.44 * pbr_smoothstep(0.0, 0.26, edge) + 0.28 * plane + 0.06 * stria - 0.14 * vein
+
+            // Per-facet tonal shift + bright specular edge glow.
+            let col = pbr_rgb_mix(deep, base, 0.32 + 0.68 * vor.id)
+            col = pbr_rgb_mix(col, facet_hi, pbr_clamp01(plane * 0.48 + inner_rim * 0.28))
+            col = pbr_rgb_mix(col, vein_col, vein * 0.85)
+
+            // Subtle inner rune glint inside brighter facets.
+            let core_glow = if vor.id > 0.68 { pbr_smoothstep(0.32, 0.05, vor.d1) * 0.45 } else { 0.0 }
+            let emit = pbr_clamp01(vein * 0.95 + core_glow)
+            let gcol = pbr_rgb_scale(vein_col, emit)
+
+            // ORM: AO [0.55..1.0], glossy Roughness [0.14..0.36], Metallic [0.15..0.40].
+            let ao = pbr_clamp01(0.64 + 0.24 * plane + 0.12 * (1.0 - vein))
+            let rough = pbr_clamp01(0.16 + (1.0 - plane) * 0.10 + vein * 0.12 + stria * 0.04).max(0.14).min(0.36)
+            let metal = pbr_clamp01(0.36 - vein * 0.18 + (vor.id - 0.5) * 0.08).max(0.15).min(0.40)
+
+            let off = idx * 4
+            pbr_write_rgba(mut albedo, off, col.r, col.g, col.b)
+            pbr_write_rgba(mut orm, off, ao, rough, metal)
+            pbr_write_rgba(mut glow, off, gcol.r, gcol.g, gcol.b)
+        }
+    }
+
+    let normal = pbr_height_to_normal(heights, s, 1.85)
+    PbrSwatch {
+        albedo: image.Image { w: s, h: s, pixels: albedo },
+        normal,
+        orm: image.Image { w: s, h: s, pixels: orm },
+        glow: .Some(image.Image { w: s, h: s, pixels: glow }),
+    }
+}
+
+priv fn pbr_bind_swatch(mut m: Model, mat_idx: u64, move sw: PbrSwatch, relief: f32, shade: f32, glow_scale: f32) {
+    let albedo_i = m.images.len()
+    m.images.push(sw.albedo)
+    let normal_i = m.images.len()
+    m.images.push(sw.normal)
+    let orm_i = m.images.len()
+    m.images.push(sw.orm)
+    let glow_i: Option<u64> = if sw.glow is .Some(g) {
+        let idx = m.images.len()
+        m.images.push(g)
+        .Some(idx)
+    } else {
+        .None
+    }
+
+    // Texture maps carry full sRGB albedo, roughness (G), and metallic (B), so base multipliers become 1.0.
+    m.materials[mat_idx].color = math.Vec4.ONE
+    m.materials[mat_idx].metallic = 1.0
+    m.materials[mat_idx].roughness = 1.0
+    m.materials[mat_idx].image = .Some(albedo_i)
+    m.materials[mat_idx].normal_map = .Some(normal_i)
+    m.materials[mat_idx].rough_map = .Some(orm_i)
+    m.materials[mat_idx].shade_map = .Some(orm_i)
+    m.materials[mat_idx].relief = relief
+    m.materials[mat_idx].shade = shade
+    if glow_i is .Some(gi) {
+        m.materials[mat_idx].glow_map = .Some(gi)
+        m.materials[mat_idx].glow = math.Vec3.new(glow_scale, glow_scale, glow_scale)
+    }
+}
+
+priv fn pbr_pack_tangent(t: math.Vec3, side: f32) -> u32 {
+    let out: u32 = 0
+    for (k, x) in [(0u32, t.x), (8, t.y), (16, t.z), (24, side)] {
+        out = out | ((((x * 127.0).round().to_i32() + 256) & 255).to_u32() << k)
+    }
+    out
+}
+
+/// Gives degenerate-UV cap poles (skipped by `Part.lean` when UV area is zero)
+/// a valid unit orthonormal tangent matching `Part.lean`'s own fallback basis.
+priv fn pbr_fill_missing_tangents(mut p: Part) {
+    for v in 0..p.count() {
+        if p.verts[v * STRIDE + 11] != 0 { continue }
+        let n = p.normal(v).try_normalize() ?? math.Vec3.Y
+        let axis = if n.x.abs() < 0.7 { math.Vec3.X } else { math.Vec3.Y }
+        let t = n.cross(axis).normalize_or_zero()
+        p.verts[v * STRIDE + 11] = pbr_pack_tangent(t, 1.0)
+    }
+}
+
+/// Generates all 6 procedural PBR swatches from `style`, appends them to `m.images`,
+/// binds them onto `m.materials[0..5]` (armor, cloth, trim, leather, weapon, accent),
+/// and recomputes tangents via `Part.lean` on every mesh part that uses a normal map.
+/// No-ops safely if `m.materials.len() < 6`.
+pub fn apply_biped_pbr_maps(mut m: Model, style: BipedStyle, size: u32) {
+    if m.materials.len() < 6 { return }
+    let s = pbr_clean_size(size)
+
+    pbr_bind_swatch(mut m, 0, pbr_painted_steel(style.armor_color, s), 1.0, 0.85, 0.0)
+    pbr_bind_swatch(mut m, 1, pbr_woven_cloth(style.cloth_color, s), 0.75, 0.80, 0.0)
+    pbr_bind_swatch(mut m, 2, pbr_gilded_trim(style.trim_color, s), 1.15, 0.90, 0.0)
+    pbr_bind_swatch(mut m, 3, pbr_tooled_leather(0x3b2c22, s), 0.95, 0.88, 0.0)
+    pbr_bind_swatch(mut m, 4, pbr_forged_blade(style.metal_color, s), 0.65, 0.65, 0.0)
+    pbr_bind_swatch(mut m, 5, pbr_arcane_crystal(style.accent_color, s), 1.35, 0.75, 1.35)
+
+    for mi in 0..m.meshes.len() {
+        for pi in 0..m.meshes[mi].parts.len() {
+            let mat_i = m.meshes[mi].parts[pi].material
+            if mat_i < m.materials.len() && m.materials[mat_i].needs_tangents() {
+                let room = m.meshes[mi].parts[pi].count() * 2 + 64
+                let _ = m.meshes[mi].parts[pi].lean(room)
+                pbr_fill_missing_tangents(mut m.meshes[mi].parts[pi])
+            }
+        }
+    }
+}

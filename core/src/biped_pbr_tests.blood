@@ -1,0 +1,255 @@
+/// Deterministic unit & GLB round-trip integration tests for `core/src/biped_pbr.blood`.
+namespace b3d
+
+priv fn pbr_test_check_img(img: image.Image, expected_size: u32) -> (f64, f64, f64, f64, f64) {
+    assert img.w == expected_size && img.h == expected_size
+    assert img.pixels.len() == expected_size.to_u64() * expected_size.to_u64() * 4
+    let n = (expected_size.to_u64() * expected_size.to_u64()).to_f64()
+    let sr: f64 = 0.0
+    let sg: f64 = 0.0
+    let sb: f64 = 0.0
+    let min_l: f64 = 255.0
+    let max_l: f64 = 0.0
+    for i in 0..expected_size.to_u64() * expected_size.to_u64() {
+        let off = i * 4
+        let r = img.pixels[off].to_f64()
+        let g = img.pixels[off + 1].to_f64()
+        let b = img.pixels[off + 2].to_f64()
+        assert img.pixels[off + 3] == 255u8
+        sr += r
+        sg += g
+        sb += b
+        let l = 0.299 * r + 0.587 * g + 0.114 * b
+        if l < min_l { min_l = l }
+        if l > max_l { max_l = l }
+    }
+    (sr / n, sg / n, sb / n, min_l, max_l)
+}
+
+priv fn pbr_test_check_normal(img: image.Image, expected_size: u32) {
+    assert img.w == expected_size && img.h == expected_size
+    let b_sum: f64 = 0.0
+    let total = expected_size.to_u64() * expected_size.to_u64()
+    for i in 0..total {
+        let off = i * 4
+        assert img.pixels[off + 3] == 255u8
+        let nx = (img.pixels[off].to_f32() - 128.0) / 127.0
+        let ny = (img.pixels[off + 1].to_f32() - 128.0) / 127.0
+        let nz = (img.pixels[off + 2].to_f32() - 128.0) / 127.0
+        let len = (nx * nx + ny * ny + nz * nz).sqrt()
+        assert len >= 0.90 && len <= 1.10
+        assert nz > 0.0
+        b_sum += img.pixels[off + 2].to_f64()
+    }
+    assert b_sum / total.to_f64() > 180.0
+}
+
+priv fn pbr_test_check_seamless(img: image.Image, max_ratio: f64, abs_floor: f64) -> bool {
+    let s = img.w.to_u64()
+    let seam_x: f64 = 0.0
+    let seam_y: f64 = 0.0
+    let int_x: f64 = 0.0
+    let int_y: f64 = 0.0
+    for y in 0..s {
+        let a = (y * s) * 4
+        let b = (y * s + (s - 1)) * 4
+        for c in 0u64..3 {
+            seam_x += (img.pixels[a + c].to_f64() - img.pixels[b + c].to_f64()).abs()
+        }
+        for x in 1..s {
+            let p0 = (y * s + x - 1) * 4
+            let p1 = (y * s + x) * 4
+            for c in 0u64..3 { int_x += (img.pixels[p1 + c].to_f64() - img.pixels[p0 + c].to_f64()).abs() }
+        }
+    }
+    for x in 0..s {
+        let a = x * 4
+        let b = ((s - 1) * s + x) * 4
+        for c in 0u64..3 {
+            seam_y += (img.pixels[a + c].to_f64() - img.pixels[b + c].to_f64()).abs()
+        }
+        for y in 1..s {
+            let p0 = ((y - 1) * s + x) * 4
+            let p1 = (y * s + x) * 4
+            for c in 0u64..3 { int_y += (img.pixels[p1 + c].to_f64() - img.pixels[p0 + c].to_f64()).abs() }
+        }
+    }
+    let avg_sx = seam_x / (s * 3).to_f64()
+    let avg_sy = seam_y / (s * 3).to_f64()
+    let avg_ix = int_x / (s * (s - 1) * 3).to_f64()
+    let avg_iy = int_y / (s * (s - 1) * 3).to_f64()
+    let lim_x = (avg_ix * max_ratio + 2.0).max(abs_floor)
+    let lim_y = (avg_iy * max_ratio + 2.0).max(abs_floor)
+    avg_sx <= lim_x && avg_sy <= lim_y
+}
+
+priv fn pbr_test_check_orm_range(img: image.Image, rough_lo: f64, rough_hi: f64, metal_lo: f64, metal_hi: f64) {
+    let total = img.w.to_u64() * img.h.to_u64()
+    let min_ao: f64 = 1.0
+    for i in 0..total {
+        let off = i * 4
+        let ao = img.pixels[off].to_f64() / 255.0
+        let rough = img.pixels[off + 1].to_f64() / 255.0
+        let metal = img.pixels[off + 2].to_f64() / 255.0
+        assert img.pixels[off + 3] == 255u8
+        assert rough >= rough_lo - 0.01 && rough <= rough_hi + 0.01
+        assert metal >= metal_lo - 0.01 && metal <= metal_hi + 0.01
+        if ao < min_ao { min_ao = ao }
+    }
+    assert min_ao < 0.95
+}
+
+test "biped_pbr all 6 procedural swatches produce POT RGBA maps with variance, valid normals, ORM ranges and seamless wrapping" {
+    let sz: u32 = 128
+    let steel = pbr_painted_steel(0x7c92a8, sz)
+    let cloth = pbr_woven_cloth(0x8f282b, sz)
+    let trim = pbr_gilded_trim(0xd6a84f, sz)
+    let leather = pbr_tooled_leather(0x3b2c22, sz)
+    let blade = pbr_forged_blade(0xb8c4cf, sz)
+    let crystal = pbr_arcane_crystal(0x3fa7d6, sz)
+
+    // Verify 128x128 (65536 bytes), valid alpha, and non-constant luminance variance on every swatch.
+    let (_, _, _, s_lo, s_hi) = pbr_test_check_img(steel.albedo, sz)
+    let (_, _, _, c_lo, c_hi) = pbr_test_check_img(cloth.albedo, sz)
+    let (_, _, _, t_lo, t_hi) = pbr_test_check_img(trim.albedo, sz)
+    let (_, _, _, l_lo, l_hi) = pbr_test_check_img(leather.albedo, sz)
+    let (_, _, _, b_lo, b_hi) = pbr_test_check_img(blade.albedo, sz)
+    let (_, _, _, x_lo, x_hi) = pbr_test_check_img(crystal.albedo, sz)
+    assert s_hi - s_lo > 20.0
+    assert c_hi - c_lo > 20.0
+    assert t_hi - t_lo > 25.0
+    assert l_hi - l_lo > 15.0
+    assert b_hi - b_lo > 18.0
+    assert x_hi - x_lo > 30.0
+
+    // Verify normal maps: unit length, positive Z dominance (mean B > 180), and seamless wrapping.
+    pbr_test_check_normal(steel.normal, sz)
+    assert pbr_test_check_seamless(steel.normal, 2.0, 24.0)
+    pbr_test_check_normal(cloth.normal, sz)
+    assert pbr_test_check_seamless(cloth.normal, 2.0, 24.0)
+    pbr_test_check_normal(trim.normal, sz)
+    assert pbr_test_check_seamless(trim.normal, 2.0, 24.0)
+    pbr_test_check_normal(leather.normal, sz)
+    assert pbr_test_check_seamless(leather.normal, 2.0, 24.0)
+    pbr_test_check_normal(blade.normal, sz)
+    assert pbr_test_check_seamless(blade.normal, 2.0, 24.0)
+    pbr_test_check_normal(crystal.normal, sz)
+    assert pbr_test_check_seamless(crystal.normal, 2.0, 24.0)
+
+    // Verify ORM roughness/metallic physical ranges and crevice AO presence.
+    pbr_test_check_orm_range(steel.orm, 0.32, 0.52, 0.35, 0.55)
+    pbr_test_check_orm_range(cloth.orm, 0.78, 0.92, 0.0, 0.0)
+    pbr_test_check_orm_range(trim.orm, 0.22, 0.38, 0.70, 0.88)
+    pbr_test_check_orm_range(leather.orm, 0.68, 0.85, 0.0, 0.08)
+    pbr_test_check_orm_range(blade.orm, 0.18, 0.34, 0.78, 0.92)
+    pbr_test_check_orm_range(crystal.orm, 0.14, 0.36, 0.15, 0.40)
+
+    // Verify seamless tile wrapping across U=0/1 and V=0/1 borders for albedo.
+    assert pbr_test_check_seamless(steel.albedo, 2.0, 18.0)
+    assert pbr_test_check_seamless(cloth.albedo, 2.0, 18.0)
+    assert pbr_test_check_seamless(trim.albedo, 2.0, 18.0)
+    assert pbr_test_check_seamless(leather.albedo, 2.0, 18.0)
+    assert pbr_test_check_seamless(blade.albedo, 2.0, 18.0)
+    assert pbr_test_check_seamless(crystal.albedo, 2.0, 18.0)
+
+    // Only crystal carries an emissive vein glow map, with real dark-vs-bright contrast.
+    assert steel.glow.is_none()
+    assert cloth.glow.is_none()
+    assert trim.glow.is_none()
+    assert leather.glow.is_none()
+    assert blade.glow.is_none()
+    if crystal.glow is .Some(g) {
+        let (_, _, _, g_lo, g_hi) = pbr_test_check_img(g, sz)
+        assert g_lo < 5.0 && g_hi > 120.0
+    } else {
+        assert false
+    }
+}
+
+test "biped_pbr generators are byte-identical deterministic" {
+    // Exact torus periodicity of underlying periodic noise and Voronoi primitives.
+    for k in 0u64..8 {
+        let t = (k.to_f32() + 0.37) / 8.0
+        assert (pbr_tnoise(0x1234, 0.0, t, 5) - pbr_tnoise(0x1234, 1.0, t, 5)).abs() < 1.0e-5
+        assert (pbr_tnoise(0x1234, t, 0.0, 5) - pbr_tnoise(0x1234, t, 1.0, 5)).abs() < 1.0e-5
+        let vx0 = pbr_voronoi(0xc41d, 0.0, t, 5)
+        let vx1 = pbr_voronoi(0xc41d, 1.0, t, 5)
+        assert (vx0.d1 - vx1.d1).abs() < 1.0e-5 && (vx0.id - vx1.id).abs() < 1.0e-5
+        let vy0 = pbr_voronoi(0xc41d, t, 0.0, 5)
+        let vy1 = pbr_voronoi(0xc41d, t, 1.0, 5)
+        assert (vy0.d1 - vy1.d1).abs() < 1.0e-5 && (vy0.id - vy1.id).abs() < 1.0e-5
+    }
+
+    let a = pbr_painted_steel(0x7c92a8, 64)
+    let b = pbr_painted_steel(0x7c92a8, 64)
+    assert a.albedo.pixels.len() == b.albedo.pixels.len()
+    for i in 0..a.albedo.pixels.len() {
+        assert a.albedo.pixels[i] == b.albedo.pixels[i]
+        assert a.normal.pixels[i] == b.normal.pixels[i]
+        assert a.orm.pixels[i] == b.orm.pixels[i]
+    }
+}
+
+test "apply_biped_pbr_maps guards small models, wires all 6 materials, computes tangents and passes GLB audit" {
+    // Guard cleanly when fewer than 6 materials exist.
+    let small = Model { materials: [Material { name: "only_one" }] }
+    apply_biped_pbr_maps(mut small, BipedStyle {}, 32)
+    assert small.images.len() == 0
+    assert small.materials[0].image.is_none()
+
+    // Full biped binding + tangent + GLB round-trip + audit check.
+    let style = BipedStyle {}
+    let m = build_biped(style)
+    let tris_before = m.triangles()
+    apply_biped_pbr_maps(mut m, style, 64)
+
+    assert m.materials.len() == 6
+    // 6 swatches * 3 (albedo, normal, orm) + 1 glow map = 19 images.
+    assert m.images.len() == 19
+    for i in 0u64..6 {
+        let mat = m.materials[i]
+        assert mat.image.is_some()
+        assert mat.normal_map.is_some()
+        assert mat.rough_map.is_some()
+        assert mat.shade_map.is_some()
+        assert mat.roughness == 1.0 && mat.metallic == 1.0
+        assert mat.color == math.Vec4.ONE
+    }
+    assert m.materials[5].glow_map.is_some()
+    assert m.materials[5].glow.x > 0.0
+
+    for mi in 0..m.meshes.len() {
+        for p in m.meshes[mi].parts {
+            if m.materials[p.material].normal_map.is_some() {
+                for v in 0..p.count() {
+                    assert p.verts[v * STRIDE + 11] != 0
+                }
+            }
+        }
+    }
+
+    // Round-trip through write_glb_ex(rig: true) -> read_glb -> audit_glb (0 errors).
+    let lib = Library.new()
+    lib.models.push(m)
+    let scene = Scene {
+        name: "biped_pbr_roundtrip",
+        nodes: [Node { id: "hero", shape: .Model { file: "biped_pbr.glb", clip: "walk_bio" } }],
+    }
+    let cast = Cast { models: [.Some(0)], troubles: [] }
+    let posed = pose(scene, lib, cast)
+    let glb_bytes = write_glb_ex(scene, lib, cast, posed, ExportOptions { rig: true })?
+    let re = read_glb(glb_bytes)?
+    assert re.triangles() == tris_before
+    assert re.skins.len() == 1
+    assert re.clips.len() == 8
+    assert re.images.len() >= 19
+
+    for preset in ["general", "web", "unreal"] {
+        let rep = audit_glb("biped_pbr.glb", re, preset)?
+        assert at(rep, "pass").as_bool() == .Some(true)
+        assert at(rep, "errors").as_u64() == .Some(0)
+        let enc = rep.encode()
+        assert !enc.contains("missing_tangent")
+        assert !enc.contains("tex_npot")
+    }
+}
