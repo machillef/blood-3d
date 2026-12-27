@@ -77,6 +77,55 @@ fn rock(mut p: Part, seed: u64, radius: f32, h: f32) {
     }
 }
 
+/// One long point, a counterweight and three smaller growths. The roots
+/// overlap at ground level. Each closed hexagonal prism can leave intact.
+fn crystal(seed: u64, h: f32) -> Vec<Part> {
+    let parts: Vec<Part> = []
+    let turn = sample01(seed, 0, 0) * PI * 2.0
+    for (angle, rise, lean, width) in [
+        (0.0f32, 1.0f32, 0.15f32, 0.16f32), (3.05, 0.70, 0.49, 0.125),
+        (1.38, 0.51, 0.67, 0.106), (-1.06, 0.36, 0.86, 0.087), (-2.15, 0.24, 0.47, 0.068)
+    ] {
+        let k = parts.len()
+        let (x, z) = std.f32.sin_cos(turn + angle + 0.38 * (sample01(seed, k, 1) - 0.5))
+        let out = math.Vec3.new(x, 0.0, z)
+        let root = out.scale(if k == 0 { 0.0 } else { h * 0.155 })
+        let axis = math.Vec3.Y.add(out.scale(lean * (0.78 + 0.44 * sample01(seed, k, 2))))
+        let height = if k == 0 { h } else { h * rise * (0.90 + 0.20 * sample01(seed, k, 3)) }
+        let tip = root.add(axis.scale(height))
+        let radius = h * width * (0.92 + 0.16 * sample01(seed, k, 4))
+        let roll = PI * sample01(seed, k, 5)
+        let foot = [math.Vec3.ZERO; 6]
+        let shoulder = [math.Vec3.ZERO; 6]
+        for i in 0..6u64 {
+            let (a, b) = std.f32.sin_cos(roll + PI * i.to_f32() / 3.0)
+            let radial = math.Vec3.new(a, 0.0, b).scale(radius)
+            // Cut across the leaning shaft, varying the lengths of adjoining crown facets.
+            let cap = radius * (1.12 + 0.48 * sample01(seed, k, 6 + i))
+            foot[i] = root.add(radial)
+            shoulder[i] = foot[i].add(axis.scale(height - cap / axis.length() - radial.dot(axis) / axis.length_sq()))
+        }
+        let p = Part { verts: [], index: [], material: 0 }
+        for i in 0..6u64 {
+            let j = (i + 1) % 6
+            let light = (if i % 2 == 0 { 0.66 } else { 0.31 }) + 0.29 * sample01(seed, k, 12 + i)
+            let dark = pigment(0x8d8abd, light * 0.72)
+            let bright = pigment(0xe4faff, light)
+            facet(mut p, foot[j], foot[i], root, dark)
+            let n = foot[j].sub(foot[i]).cross(axis).normalize_or_zero()
+            let v = p.count().to_u32()
+            p.vertex(foot[i], n, 0.0, 0.0, dark, 0, 0)
+            p.vertex(foot[j], n, 1.0, 0.0, dark, 0, 0)
+            p.vertex(shoulder[i], n, 0.0, 1.0, bright, 0, 0)
+            p.vertex(shoulder[j], n, 1.0, 1.0, bright, 0, 0)
+            for index in [v, v + 1, v + 2, v + 2, v + 1, v + 3] { p.index.push(index) }
+            facet(mut p, shoulder[i], shoulder[j], tip, pigment(0xffffff, 1.19 - light * 0.6))
+        }
+        parts.push(p)
+    }
+    parts
+}
+
 fn road_mesh(mut p: Part, r: Route, width: f32) {
     for i in 0..r.points.len() {
         let a = r.points[if i > 0 { i - 1 } else { i }]
