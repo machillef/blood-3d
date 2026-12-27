@@ -1,0 +1,120 @@
+#!/usr/bin/env python3
+"""Run a focused Blood check, the headless CI checks, or advisory workspace lint."""
+import argparse
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+
+def warnings(report):
+    findings = report["findings"]
+    counts = Counter(f["severity"] for f in findings)
+    if (report["schema_version"] != 1 or report["count"] != len(findings)
+            or report["errors"] != 0 or counts["warning"] != report["warnings"]
+            or counts["advice"] != report["advice"] or len(findings) != report["warnings"] + report["advice"]):
+        raise ValueError("incomplete lint report or lint errors")
+    return [f for f in findings if f["severity"] == "warning"]
+
+
+def fingerprint(f):
+    return f["rule"], f["span"]["file"], f["def_name"], f["span"]["snippet"], f["message"]
+
+
+parser = argparse.ArgumentParser(description=__doc__)
+mode = parser.add_mutually_exclusive_group(required=True)
+mode.add_argument("--fast", nargs="+", metavar="TARGET", help="Blood test files or directories")
+mode.add_argument("--model", action="store_true", help="run the isolated FrameBudget model")
+mode.add_argument("--pre-pr", action="store_true", help="headless CI checks on a clean commit")
+parser.add_argument("--browser", action="store_true", help="include consumer browser checks with --pre-pr")
+mode.add_argument("--lint", nargs="?", const="", metavar="BASE_JSON", help="optionally compare a saved lint report")
+args = parser.parse_args()
+if args.browser and not args.pre_pr:
+    parser.error("--browser requires --pre-pr")
+if args.lint:
+    args.lint = Path(args.lint).absolute()
+os.chdir(Path(__file__).resolve().parent.parent)
+
+if args.lint is not None:
+    run = subprocess.run(["tools/build.sh", "lint", "--json", "core/", "app/", "web/", "pack/", "games/"],
+                         stdout=subprocess.PIPE, text=True)
+    try:
+        report = json.loads(run.stdout)
+        current = warnings(report)
+        # Exit 1 also covers compiler and workspace failures.
+        if run.returncode != int(bool(current)):
+            raise ValueError(f"unexpected lint exit {run.returncode}")
+    except (KeyError, TypeError, ValueError) as error:
+        print(run.stdout, file=sys.stderr)
+        sys.exit(f"Lint unavailable: {error}")
+    print(f"Advisory lint: {len(current)} warnings, {report['advice']} advice, 0 errors")
+    remaining = Counter()
+    if args.lint:
+        try:
+            remaining.update(map(fingerprint, warnings(json.loads(args.lint.read_text()))))
+        except (OSError, KeyError, TypeError, ValueError) as error:
+            sys.exit(f"Lint comparison unavailable: {error}")
+    new = 0
+    for finding in current:
+        key = fingerprint(finding)
+        added = args.lint and not remaining[key]
+        if remaining[key]:
+            remaining[key] -= 1
+        elif added:
+            new += 1
+        span = finding["span"]
+        print(f"{'NEW ' if added else ''}{span['file']}:{span['line']} {finding['rule']}: {finding['message']}")
+    if args.lint:
+        print(f"{new} new warnings, {sum(remaining.values())} removed")
+    sys.exit(0)
+
+if args.pre_pr:
+    if subprocess.check_output(["git", "status", "--porcelain"]):
+        sys.exit("Commit changes first: the consumer checks committed HEAD only.")
+    subprocess.run(["git", "rev-parse", "HEAD"], check=True)
+    subprocess.run(["tools/build.sh", "check"], check=True)
+
+
+def blood_tests(folder, targets):
+    run = subprocess.run(["tools/build.sh", "test", "--json", *targets], cwd=folder,
+                         stdout=subprocess.PIPE, text=True)
+    try:
+        result = json.loads(run.stdout)
+        if result["picked"] <= 10:
+            for choice in result["choices"]:
+                print(choice["name"])
+        print("Blood:", " ".join(f"{key}={result[key]}" for key in
+                                 ("picked", "executed", "cached", "passed", "failed", "skipped", "refused")), flush=True)
+        if (run.returncode or not result["ok"] or not result["picked"]
+                or result["executed"] != result["picked"] or result["passed"] != result["picked"]
+                or result["cached"] or result["failed"] or result["skipped"] or result["refused"]):
+            raise ValueError(f"failed or incomplete test run (exit {run.returncode})")
+    except (KeyError, TypeError, ValueError) as error:
+        print(run.stdout, file=sys.stderr)
+        sys.exit(f"Blood test evidence missing or invalid: {error}")
+
+
+os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
+if not args.model:
+    blood_tests(".", args.fast or [])
+
+if args.model or args.pre_pr:
+    # Blood reserves even test-only dependency names across a workspace.
+    # Keep `verify` available as a game name in both kinds of project.
+    with tempfile.TemporaryDirectory() as temp:
+        root = Path(temp)
+        for manifest in ("workspace.blood", "package.lock"):
+            shutil.copy(Path("tests/quality") / manifest, root)
+        shutil.copytree("tests/quality/model", root / "model")
+        shutil.copytree("core", root / "core")
+        (root / "tools").mkdir()
+        shutil.copy("tools/build.sh", root / "tools")
+        blood_tests(root, ["model/pace_tests.blood"])
+
+if args.pre_pr:
+    subprocess.run([sys.executable, "tests/test_new_game.py"], check=True)
+    subprocess.run([sys.executable, "tests/verify_consumer.py", *(["--browser"] if args.browser else [])], check=True)

@@ -25,6 +25,12 @@ if not __debug__:
 os.environ.pop("B3D_DIR_ONLY", None)
 os.environ.pop("B3D_TARGET", None)
 os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
+if args.browser:
+    # web-frame.mjs runs in the temporary clone, outside this install tree.
+    modules = str(ROOT / "node_modules")
+    if os.environ.get("NODE_PATH"):
+        modules += os.pathsep + os.environ["NODE_PATH"]
+    os.environ["NODE_PATH"] = modules
 
 with tempfile.TemporaryDirectory() as folder:
     project = Path(folder) / "New game"
