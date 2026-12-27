@@ -21,8 +21,10 @@ headers, `wasm-ld`, Git, Python 3 and access to the pinned downloads.
 The consumer test seeds a submodule from **committed HEAD** in a new
 directory outside the checkout. Commit changes you want to exercise there.
 It checks the gitlink and lock, compiles the scene tools and both game
-hosts, plays a native win and decodes the offline bundle to compare it
-with the compiled Wasm and directory contents. Browser execution is a
+hosts, and verifies CLI and MCP agreement on validation and a rejected
+edit. It creates a GLB, adds it to the game, plays a native win and
+decodes the offline bundle to compare the compiled Wasm, scene and asset
+with their directory counterparts. Browser execution is a
 separate check. No downstream repository participates in CI.
 
 ## Native and browser

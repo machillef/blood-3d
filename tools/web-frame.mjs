@@ -9,13 +9,30 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-const { chromium } = createRequire(import.meta.url)("playwright");
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
-  note: string, keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
+  help: { type: "boolean", short: "h" }, note: string, keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
   states: { type: "boolean" }, "no-hud": { type: "boolean" },
   frames: string, step: string, profile: string, native: string, scene: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
+if (values.help) {
+  console.log(`Usage: node tools/web-frame.mjs GAME.html OUT_DIR [options]
+Replay an offline game in Chromium and write report.json plus numbered PNGs.
+  --keys "45 a, 15 w" | --script FILE     Hold keys for a number of 60 Hz ticks.
+  --at 0,45,60 | --frames N --step N      Sample offsets or capture from script end.
+  --native EXE [--scene FILE]              Compare with native. Use 16:9 for cameras.
+  --states                                 Skip pictures. No timing or views.
+  --size 1280x720 --clip x,y,width,height  Set the viewport and optional crop.
+  --quality auto|low|medium|high|ultra     Choose a rendering preset.
+  --views lit,normal,depth,ao              Comma-separated views. Default is lit.
+  --no-hud --relight FILE                  Hide the HUD or try lighting changes.
+  --load FILE --save FILE                  Read or write a checkpoint.
+  --profile N [--live] [--passes]          Measure additional frames after capture.
+  --ldr | --half                           Restrict colour attachments.
+  --note TEXT                              Label the run.
+Example: node tools/web-frame.mjs dist/starter.html build/replay --size 640x360 --keys "60 a" --at 0,30,60`);
+  process.exit(0);
+}
 const [file, dir] = positionals;
 assert.ok(positionals.length === 2 && file && dir, "Use web-frame.mjs <game.html> <out-dir> [--keys '1 n, 60'] [--profile 90]");
 const [width, height] = (values.size ?? "1280x720").split("x").map(Number);
@@ -31,11 +48,12 @@ if (values.clip !== undefined) {
 const frames = Number(values.frames ?? 1), step = Number(values.step ?? 1), count = Number(values.profile ?? 0);
 assert.ok([width, height, frames, step, count + 1].every(n => Number.isSafeInteger(n) && n > 0));
 assert.ok(!values.scene || values.native, "--scene specifies the scene for --native");
-assert.ok(!values.live || count > 0, "--live needs --profile <frames>");
+assert.ok(!(values.live || values.passes) || count > 0, "--live and --passes need --profile <frames>");
 assert.ok(!values.states || (!count && !values.views), "--states skips captures and profiling");
 assert.ok(!values.half || !values.ldr, "Choose --ldr or --half");
-assert.ok(!values.script || !values.keys, "Use either --keys or --script");
-const keys = values.script ? readFileSync(values.script, "utf8").trim() : values.keys ?? "";
+assert.ok(values.script === undefined || values.keys === undefined, "Use either --keys or --script");
+const keys = values.script !== undefined ? readFileSync(values.script, "utf8").trim() : values.keys ?? "";
+assert.ok((values.script === undefined && values.keys === undefined) || keys.trim(), "Expected a nonempty replay");
 assert.ok(!values.at || (!values.frames && !values.step), "--at replaces --frames and --step");
 const actions = keys ? keys.split(",").map(item => {
   const words = item.trim().split(" ");
@@ -65,6 +83,7 @@ assert.ok(views.every(name => /^[a-z]+$/.test(name)), "Invalid view");
 const relight = values.relight === undefined ? undefined : JSON.parse(readFileSync(values.relight, "utf8"));
 if (relight !== undefined) assert.ok(!values.states && Array.isArray(relight) && relight.length,
   "--relight takes a file with an array of lighting changes and requires screenshots");
+const { chromium } = createRequire(import.meta.url)("playwright");
 const software = !!process.env.B3D_SOFTWARE || !process.env.B3D_HEADED;
 const flags = software ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [];
 if (process.env.B3D_NO_VSYNC) flags.push("--disable-gpu-vsync");

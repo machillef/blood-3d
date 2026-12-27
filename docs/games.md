@@ -43,7 +43,10 @@ The first run ends at tick 435 with `gems: 4` and `phase: "won"`.
 The second shows `lost` then `play`. Each sample includes a pose hash,
 camera and the JSON returned by your game. Offsets are relative to the
 start of the script. A sample in the middle of a key hold does not
-generate another press.
+generate another press. In scripts, `_` means Space (use `i.down(' ')`
+in Blood). The four arrow tokens are `<`, `>`, `^` and `v`. Move the pointer
+with `@0.25:0.75` using normalized coordinates from the top left. Append
+`:left` or `:right` to click once at the start of that segment.
 
 ## Replace the rules
 
@@ -76,7 +79,7 @@ s.scene.camera.eye = g.walker.at.add(math.Vec3.new(0.0, 6.0, 7.0))
   with `s.scene.nodes[index].hidden`. Spawning appends to the scene.
 - For walking, build walls once with stationary scenery visible and
   call `Walker.walk` as in the starter. For fast movement, test the
-  segment traversed in a tick, rather than only its endpoint.
+  entire segment traversed in a tick.
 - A `b3d.HudButton` produces the same key used by scripts. Give every
   essential action a keyboard binding. The native window lacks browser
   HUD and Web Audio. Try `s.tone(1, 440.0, 660.0, 0.2, 0.2, 0.0)` after
@@ -112,6 +115,10 @@ Inspect the returned findings as well as the exit status. Use
 inspection reads the file. To inspect a running offline game in the
 browser console, open its URL with `#manual` and call `__B3D.tell()`.
 `__B3D.advance(60, true)` steps one second and draws the result.
+
+Run `node engine/tools/web-frame.mjs --help` for the [capture options](rendering.md#compare-two-runs).
+A small 16:9 capture uses `--size 640x360`. Crop within that viewport with
+`--clip 160,90,320,180`. Use `--states` for state comparisons without pictures.
 
 With [Playwright installed](verification.md#native-and-browser), compare
 the new build with native. Expect `nativeMatch` and `cameraMatch` to be

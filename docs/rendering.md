@@ -8,6 +8,10 @@ judge its lighting.
 
 ## Compare two runs
 
+Use `node tools/web-frame.mjs --help` for options. For a quick crop
+try `--size 640x360 --clip 160,90,320,180`. Use the same viewport for
+input and comparison even when capturing just part of the screen.
+
 Capture the same script with two builds. For example, save the first
 game as `build/before.html`, build the next one and run this pair.
 

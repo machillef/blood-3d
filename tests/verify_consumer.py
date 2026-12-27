@@ -20,6 +20,8 @@ from test_program import ROOT, board, png
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--browser", action="store_true")
 args = parser.parse_args()
+if not __debug__:
+    raise RuntimeError("Run this check with Python assertions enabled")
 os.environ.pop("B3D_DIR_ONLY", None)
 os.environ.pop("B3D_TARGET", None)
 os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
@@ -45,10 +47,20 @@ with tempfile.TemporaryDirectory() as folder:
     before = Path(scene).read_bytes()
     valid, duplicate = program.mcp([("validate", {"scene": scene}), ("add", {"scene": scene, "id": "hero"})])
     checked = program.cli("validate", scene)
-    assert checked["errors"] == 0 and checked == json.loads(valid["content"][0]["text"])
+    assert checked["errors"] == checked["warnings"] == 0, checked
+    assert checked == json.loads(valid["content"][0]["text"])
     error = program.cli("add", scene, "--id", "hero", ok=False)
     assert error["error"]["code"] == "id_taken" and duplicate["isError"]
     assert error == json.loads(duplicate["content"][0]["text"]) and Path(scene).read_bytes() == before
+    # Round-trip a procedural GLB through the public tools and both packages.
+    program.cli("open", "build/marker.json", "--new")
+    program.cli("add", "build/marker.json", "--id", "marker", "--shape",
+                '{"kind":"cylinder","radius":0.24,"height":1.4}', "--material", '{"color":"#278eaf"}')
+    program.cli("export", "build/marker.json", "--out", "game/marker.glb")
+    assert program.cli("audit", "game/marker.glb")["pass"]
+    added = program.cli("add", scene, "--id", "beacon", "--position", "[-6,0,0]",
+                        "--shape", '{"kind":"model","file":"marker.glb"}')
+    assert added["errors"] == added["warnings"] == 0, added
     run("./build.sh")
     keys = "60 a, 125 w, 125 d, 125 s"
     won = json.loads(subprocess.check_output(["build/probe", "--keys", keys]))
@@ -62,7 +74,8 @@ with tempfile.TemporaryDirectory() as folder:
         assert data == (Path("dist/probe") / name).read_bytes(), name
     wasm = Path("build/probe.wasm").read_bytes()
     assert wasm.startswith(b"\0asm") and Path("dist/probe/game.wasm").read_bytes() == wasm
-    assert "scene.json" in bundle["files"]
+    assert set(bundle["files"]) == {"scene.json", "art/marker.glb"}
+    assert Path("game/marker.glb").read_bytes() == Path("dist/probe/art/marker.glb").read_bytes()
     assert Path("package.lock").read_bytes() == lock
     run("git", "-C", "engine", "diff", "--exit-code", "HEAD")
     if args.browser:
