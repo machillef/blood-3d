@@ -64,6 +64,12 @@ and banners sit above the action buttons. Set `Hud.bar_space` to reserve
 screen space in fractions of viewport width. Bars fit those cells within
 readable limits (5–48 by 4–7 pixels); the selection border stays inside.
 Without spacing they retain their default size and exact projections.
+Set a `HudBar`'s `track` to the owner's stable `Node.track` to draw a
+thin line back to its world anchor when bars stack. The browser also
+sets `data-track` on the visible `.wbar` for inspection. Leave it at
+zero for anonymous bars. `span` scales both width and reserved space
+from half to full size (default `1`). A custom web skin that overrides
+`width` should use `calc(32px * var(--bar-span,1))` or equivalent.
 Keep labels short: long lines are clipped
 with an ellipsis, menus show up to six guide rows (two columns for longer
 guides when space allows), and very small windows

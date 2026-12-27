@@ -415,9 +415,16 @@ try {
     const preview = await step(1);
     assert.equal(preview.game.hover, 102);
     assert.equal(preview.game.focused, true);
+    // A track above f32's exact integer range must survive the Wasm bridge.
+    const small = page.locator(`.wbar.marked[data-track="${0xffffffe1}"]`);
+    const full = await page.locator(".wbar:not([data-track])").boundingBox();
+    const bar = await small.boundingBox(), leader = await small.locator("b").boundingBox();
+    assert.ok(bar.width === full.width/2 && bar.y + bar.height < full.y);
+    assert.ok(leader.height > 0 && Math.abs(leader.y + leader.height - full.y - full.height/2) < 1);
     await lens.click();
     const pool = await step(2);
     assert.equal(pool.game.focused, false);
+    assert.equal(await page.locator(".wbar[data-track]").count(), 0);
     assert.notEqual(pool.hash, initial.hash);
     await checkWater(page);
     await checkAuto(page);
