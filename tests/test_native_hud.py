@@ -10,7 +10,45 @@ import tempfile
 import time
 import unittest
 
-from test_program import PROGRAM, ROOT
+from test_program import PROGRAM, ROOT, pixels
+
+
+class ReplayHud(unittest.TestCase):
+    def test_window_layout_and_pointer_at_the_last_requested_tick(self):
+        env = {**os.environ, "DISPLAY": ""}
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
+            shot = Path(folder) / "replay.png"
+            game = Path(PROGRAM).with_name("tempest")
+            args = [game, "--keys", "209, 2 @0.6875:0.644, 1 _", "--at", "0,210"]
+            plain = json.loads(subprocess.check_output(args, env=env, timeout=30))
+            ready = json.loads(subprocess.check_output([*args, "--out", shot, "--hud", "640x360"], env=env, timeout=90))
+            self.assertEqual(plain, ready)
+            self.assertEqual(ready[-1]["game"]["phase"], "ready")
+            frame = pixels(shot)
+            self.assertEqual((len(frame[0]), len(frame)), (640, 360))
+            self.assertEqual(frame[232][440], (255, 247, 223))  # Highlight at the scripted pointer.
+            self.assertEqual(frame[222][116], (255, 247, 223))  # Space shortcut on the same button.
+            started = json.loads(subprocess.check_output(
+                [game, "--keys", "1 _", "--out", shot, "--hud", "384x384"], env=env, timeout=90))
+            self.assertEqual(started["game"]["phase"], "play")
+            self.assertGreater(started["camera"]["fov"], ready[-1]["camera"]["fov"])
+            frame = pixels(shot)
+            self.assertEqual((len(frame[0]), len(frame)), (384, 384))
+            self.assertEqual(frame[10][8], (109, 228, 207))  # Stats, at single scale.
+
+    def test_invalid_capture_does_not_replace_a_picture(self):
+        with tempfile.TemporaryDirectory(dir=ROOT / "build") as folder:
+            pic = Path(folder) / "existing.png"
+            pic.write_bytes(b"previous")
+            game = Path(PROGRAM).with_name("tempest")
+            script, out, size = ["--keys", "1"], ["--out", pic], ["--hud", "640x360"]
+            for args in [script + size, out + size, script + out + size * 2,
+                         *(script + out + ["--hud", v] for v in ["", "64x", "0x48", "64x48x4", "4097x80",
+                                                                 "4096x4096", "18446744073709551615x80"])]:
+                result = subprocess.run([game, *args], text=True, capture_output=True, timeout=10)
+                self.assertEqual(result.returncode, 1, result)
+                self.assertEqual(json.loads(result.stdout)["error"]["code"], "bad_argument")
+                self.assertEqual(pic.read_bytes(), b"previous")
 
 
 @unittest.skipUnless(shutil.which("Xvfb") and shutil.which("xdotool"), "needs Xvfb and xdotool")

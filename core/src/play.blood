@@ -406,6 +406,15 @@ pub fn rehearse<G: Game>(path: str, script: str, out: str) -> std.json.Value nee
 /// offsets in a single run and stop at the last, even part way through a
 /// held key. Only the last pose needs a GPU if a picture was requested.
 pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
+    let (state, _) = s.play_script<G>(script, offsets, Input {}.aspect)?
+    if out != "" { s.save_frame(out,1280,720,false)? }
+    state
+}
+
+/// Drive gameplay without a renderer. The host can use the final pointer
+/// position and the same aspect ratio to lay out a replay picture.
+pub fn Stage.play_script<G: Game>(mut s: Stage, script: str, offsets: [u64], aspect: f32) -> (std.json.Value, math.Vec2) fails { Fault } {
+    if !aspect.is_finite() || aspect <= 0.0 { fail bad("expected a positive aspect ratio") }
     let actions = moves(script)?
     let stop: u64 = 0
     for a in actions { stop += a.ticks }
@@ -417,6 +426,7 @@ pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]
     let elapsed: u64 = 0
     let g = G.start(mut s)?
     let before: Vec<u8> = []
+    let mouse = Input {}.mouse
     for a in actions {
         if elapsed == stop { break }
         for t in 0..std.num.min(a.ticks,stop-elapsed) {
@@ -425,23 +435,35 @@ pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]
                 frames.push(s.snapshot(hash, g.tell()).done())
             }
             let click: u8 = if t == 0 { a.click } else { 0 }
-            let i = Input { mouse: a.mouse, clicked: click, buttons: click }
+            mouse = a.mouse
+            let i = Input { mouse, aspect, clicked: click, buttons: click }
             for k in a.keys { i.keys[k.to_u64()] = if t == 0 && !before.contains(k) { 3 } else { 1 } }
             s.tick<G>(mut g, i)
             elapsed += 1
         }
         before = a.keys.clone()
     }
-    let posed = pose(s.scene, s.set.lib, s.cast)
-    if out != "" {
-        let (w, h) = (1280u32, 720u32)
-        let shot = image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8) }
-        draw(s.scene, s.set.lib, posed, boxes(posed, s.set.lib), mut s.set.sent, Shot { w, h, passes: 32, camera: s.scene.camera, marks: s.marks }, mut shot.pixels)?
-        let png = try { image.png_encode(shot)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
-        write_file(out, png)?
-    }
-    let end = s.snapshot(posed.hash, g.tell()).done()
-    if offsets.len() == 0 { return end }
+    let end = s.snapshot(pose(s.scene, s.set.lib, s.cast).hash, g.tell()).done()
+    if offsets.len() == 0 { return (end,mouse) }
     frames.push(move end)
-    list(move frames)
+    (list(move frames),mouse)
+}
+
+pub fn game_picture_size(w: u64, h: u64) -> bool {
+    w >= 64 && h >= 48 && w <= 4096 && h <= 4096 && w*h <= 8388608
+}
+
+/// A live frame uses the window's single-pass renderer. A still picture
+/// uses the replay camera's 32 samples.
+pub fn Stage.save_frame(mut s: Stage, out: str, w: u32, h: u32, live: bool) needs { std.sys.Fs, Gpu } fails { Fault } {
+    if !game_picture_size(w.to_u64(),h.to_u64()) { fail bad("invalid game picture dimensions") }
+    let shot = image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8) }
+    if live {
+        s.draw_game(w,h,mut shot.pixels)?
+    } else {
+        let posed = pose_frame(s.scene,s.set.lib,s.cast,false)
+        draw(s.scene, s.set.lib, posed, boxes(posed, s.set.lib), mut s.set.sent, Shot { w, h, passes: 32, camera: s.scene.camera, marks: s.marks }, mut shot.pixels)?
+    }
+    let png = try { image.png_encode(shot)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
+    write_file(out, png)?
 }

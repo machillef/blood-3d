@@ -2,7 +2,7 @@
 namespace b3d_app
 
 /// A checkpoint is opt-in, so the same script always starts fresh unless given --load.
-const OPTIONS: str = "Arguments: --scene FILE, --keys SCRIPT, --at TICK,TICK,..., --out PICTURE, --frames NUMBER, --load FILE, --save FILE, --motion normal|reduced"
+const OPTIONS: str = "Arguments: --scene FILE, --keys SCRIPT, --at TICK,TICK,..., --out PICTURE [--hud WIDTHxHEIGHT], --frames NUMBER, --load FILE, --save FILE, --motion normal|reduced"
 pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window } {
     provide { Muted } { play_game<G>(scene, title) }
 }
@@ -21,11 +21,23 @@ priv fn play_game<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env
     let offsets: Vec<u64> = []
     let (load, save) = ("", "")
     let motion = ""
+    let (width,height) = (0u64,0u64)
     let (path, script, out, frames) = (scene.clone(), "", "", 0u64)
     let (has_scene, has_keys, has_out, has_frames) = (false, false, false, false)
     for i in 0..args.len() / 2 {
         let value = args[i * 2 + 1].clone()
         match args[i * 2] {
+            a if a == "--hud" => {
+                if width != 0 { return b3d.sorry("bad_argument", "--hud was given twice", "") }
+                let dims = value.split("x")
+                if dims.len() == 2 {
+                    width = std.num.parse_u64(dims[0]) ?? 0
+                    height = std.num.parse_u64(dims[1]) ?? 0
+                }
+                if !b3d.game_picture_size(width,height) {
+                    return b3d.sorry("bad_argument", "--hud needs WIDTHxHEIGHT", "Use at least 64x48, at most 4096 on each side and at most 8388608 pixels.")
+                }
+            }
             a if a == "--motion" => {
                 if motion != "" || (value != "normal" && value != "reduced") { return b3d.sorry("bad_argument", "--motion needs a single normal or reduced", "") }
                 motion = value
@@ -65,6 +77,7 @@ priv fn play_game<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env
     }
     if args.len() % 2 == 1 { return b3d.sorry("bad_argument", "${args[args.len() - 1]} needs a value", "") }
     if offsets.len() > 0 && !has_keys { return b3d.sorry("bad_argument", "--at needs a script of --keys", "") }
+    if width != 0 && (!has_keys || out == "") { return b3d.sorry("bad_argument", "--hud needs --keys and --out", "") }
     if save != "" && (save == path || save == out) { return b3d.sorry("bad_argument", "--save must be separate from the scene and picture", "") }
     let code = try {
         let s = b3d.Stage.open(path)?
@@ -74,7 +87,15 @@ priv fn play_game<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env
             if s.progress.len() > b3d.SAVE_BYTES { fail b3d.Fault { code: "bad_save", says: "checkpoint exceeds ${b3d.SAVE_BYTES} bytes" } }
         }
         if has_keys { provide { Wgpu(0) } {
-            let state = s.replay<G>(script, out, offsets)?
+            let state = if width == 0 { s.replay<G>(script, out, offsets)? } else {
+                let (w,h) = (width.to_f32(),height.to_f32())
+                let (result,mouse) = s.play_script<G>(script,offsets,w/h)?
+                let hud = native_hud(s.hud,s.scene.camera,w,h,mouse.x*w,mouse.y*h)
+                let _ = b3d.Gpu.open(b3d.SHADER)?
+                good(Card.overlay(HUD_SHADER,hud.words))?
+                s.save_frame(out,width.to_u32(),height.to_u32(),true)?
+                result
+            }
             if save != "" && s.progress != "" { b3d.write_file(save, s.progress)? }
             b3d.say(b3d.pretty(state), 0)
         } }

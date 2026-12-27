@@ -35,7 +35,25 @@ closes it and the game prints its final state.
 Blood uses the same rectangles for drawing and hit testing. The app sends
 rectangles and original 5×7 glyph masks in one instance buffer. The last
 window pass draws them after tone mapping, without copying the frame back to
-the CPU. The scene viewer, `--keys` and replay pictures have no overlay.
+the CPU. The scene viewer and ordinary replay pictures have no overlay.
+
+Use `--hud WIDTHxHEIGHT` with `--keys` and `--out` to capture the window
+renderer and HUD at a particular input tick without X11 or an audio device:
+
+```sh
+B3D_TARGET=tempest tools/build.sh
+build/tempest --keys '209, 2 @0.6875:0.644, 1 _' --at 0,210 \
+  --hud 640x360 --out build/ready.png
+```
+
+Check the highlighted Start button. The picture uses the single-pass
+game renderer, the final pointer position and the aspect ratio of the
+requested size throughout the script. Supported sizes start at 64×48,
+up to 4096 on either axis and 8,388,608 pixels total. Scripted pointer
+presses still go to the game. Use a button's key to activate it in a
+script, and the window tests below for actual hit testing. Omitting
+`--hud` keeps the 1280×720, 32-sample scene picture. Scripts without
+`--out` still need no graphics device.
 
 The layout uses integer scales, wraps hints and status, and groups short
 actions below guides before shrinking crowded menus. It supports titles,

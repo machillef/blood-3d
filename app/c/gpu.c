@@ -451,11 +451,11 @@ uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *came
 
 static void mapped(WGPUMapAsyncStatus s, WGPUStringView m, void *x, void *y) { *(int *)x = s == WGPUMapAsyncStatus_Success; }
 
-// One instanced draw on the window surface, after tone mapping. The instance
+// One instanced draw on the final target, after tone mapping. The instance
 // format and shaders come from the app; the core's scene bindings are untouched.
 uint32_t b3d_overlay(const char *wgsl, size_t len, const uint32_t *words, size_t n) {
   enum { STRIDE = 7 };
-  if (!surface || n % STRIDE || n > ROOM / 4) return fail("invalid window overlay");
+  if (!device || n % STRIDE || n > ROOM / 4) return fail("invalid game overlay");
   overlay_count = n / STRIDE;
   if (!n) return 1;
   if (!overlay_pipe) {
@@ -502,6 +502,8 @@ static void bloom(WGPUCommandEncoder enc) {
 }
 
 uint32_t b3d_finish(uint32_t glowing, uint8_t *out, size_t n) {
+  const size_t hud = overlay_count;
+  overlay_count = 0;
   WGPUSurfaceTexture current = {0};
   WGPUTexture to = target;
   if (surface) {
@@ -519,10 +521,10 @@ uint32_t b3d_finish(uint32_t glowing, uint8_t *out, size_t n) {
   if (glowing) bloom(enc);
   WGPURenderPassEncoder p = pass(enc, v, NULL, NULL, 1, 0);
   draw_screen(p, finish_pipe, glowing ? bloom_group : sum_group, 3);
-  if (surface && overlay_count) {
+  if (hud) {
     wgpuRenderPassEncoderSetPipeline(p, overlay_pipe);
     wgpuRenderPassEncoderSetVertexBuffer(p, 0, overlay, 0, WGPU_WHOLE_SIZE);
-    wgpuRenderPassEncoderDraw(p, 6, overlay_count, 0, 0);
+    wgpuRenderPassEncoderDraw(p, 6, hud, 0, 0);
   }
   end(p);
   wgpuTextureViewRelease(v);
