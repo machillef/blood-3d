@@ -19,6 +19,7 @@ priv struct ActorReview {
     rules: std.json.Value
     required: Vec<u64> = []
     bottom: Option<(f32,f32)> = .None
+    area: Option<(f32,f32,f32,f32)> = .None
     last: Vec<ActorSample> = []
     samples: u64 = 0, pairs: u64 = 0, rig_pairs: u64 = 0, covered: u64 = 0
     findings: Vec<std.json.Value> = []
@@ -30,21 +31,30 @@ priv struct ActorReview {
 }
 
 priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
-    known(v,"actors","min_visible max_step max_turn max_scale_step max_fx min_edge min_contribution moving_rig required_tracks foot_y")?
+    known(v,"actors","min_visible min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution moving_rig required_tracks foot_y")?
     if v is .Object { keys, values } {
         let seen = Set.new<str>()
         for i in 0..keys.len() {
             if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("actors: null or repeated limit ${keys.get(i)}") }
         }
     }
-    for key in ["min_visible","max_step","max_turn","max_scale_step","max_fx","min_edge","min_contribution"] {
+    for key in ["min_visible","min_fraction","max_occlusion","max_step","max_turn","max_scale_step","max_fx","min_edge","min_contribution"] {
         if at(v,key).is_null() { continue }
-        let x = (at(v,key).as_f64() ?? -1.0).to_f32()
-        if !x.is_finite() || x < 0.0 || key == "min_visible" && at(v,key).as_u64().is_none()
+        let x = at(v,key).as_f64() ?? -1.0
+        if !x.to_f32().is_finite() || x < 0.0 || (key == "min_visible" || key == "max_occlusion") && at(v,key).as_u64().is_none()
+            || key == "min_fraction" && x > 1.0
             || (key == "max_fx" || key == "min_edge" || key == "min_contribution") && x > 255.0 { fail bad("actors: invalid $key") }
     }
     if !at(v,"moving_rig").is_null() && !at(v,"moving_rig").is_bool() { fail bad("actors: moving_rig must be boolean") }
     let r = ActorReview { rules: v.clone() }
+    if !at(v,"anchor_rect").is_null() {
+        let rect = at(v,"anchor_rect")
+        let edges = [x.to_f32() for n in items(rect) if n.as_f64() is .Some(x) && x >= 0.0 && x <= 1.0]
+        if rect.len() != 4 || edges.len() != 4 || edges[2] <= edges[0] || edges[3] <= edges[1] {
+            fail bad("actors: anchor_rect needs normalized [left, top, right, bottom]")
+        }
+        r.area = .Some((edges[0],edges[1],edges[2],edges[3]))
+    }
     if !at(v,"required_tracks").is_null() {
         let tracks = items(at(v,"required_tracks"))
         if tracks.len() == 0 || tracks.len() > 64 { fail bad("actors: require between one and 64 track IDs") }
@@ -183,10 +193,28 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
             }
             if whole(row,"submitted",0) == 0 {
                 r.found(a,"not_submitted","at least one opaque draw for the isolated mask",count(0),false)
-            } else if a.hidden_samples > r.longest {
-                r.longest = a.hidden_samples
-                r.blocked = a.where().put("from",count(a.since)).put("samples",count(r.longest))
-                    .put("blockedBy",at(row,"blockedBy")).done()
+            } else if a.hidden_samples > 0 {
+                if a.hidden_samples > r.longest {
+                    r.longest = a.hidden_samples
+                    r.blocked = a.where().put("from",count(a.since)).put("samples",count(r.longest))
+                        .put("blockedBy",at(row,"blockedBy")).done()
+                }
+                if a.hidden_samples-1 == whole(r.rules,"max_occlusion",std.u64.MAX) {
+                    let observed = obj().put("from",count(a.since)).put("samples",count(a.hidden_samples))
+                        .put("blockedBy",at(row,"blockedBy")).done()
+                    r.found(a,"occlusion","at most ${whole(r.rules,"max_occlusion",0)} consecutive fully blocked samples",move observed,false)
+                }
+            }
+        }
+        if at(r.rules,"min_fraction").as_f64() is .Some(limit) && (full == 0 || a.seen.to_f64() / full.to_f64() < limit) {
+            let observed = obj().put("visible",count(a.seen)).put("isolated",count(full)).put("blockedBy",at(row,"blockedBy")).done()
+            r.found(a,"visible_fraction","nonempty isolated mask and visible fraction >= $limit",move observed,false)
+        }
+        if r.area is .Some((left,top,right,bottom)) {
+            let .Some(anchor) = row.get_view("anchor") else { fail bad("$file: missing anchor for ${a.node}") }
+            let p = triple(row,"anchor",file,math.Vec3.ZERO)?
+            if anchor.is_null() || !p.is_finite() || p.x < left || p.x > right || p.y < top || p.y > bottom {
+                r.found(a,"anchor_rect","projected origin inside ${at(r.rules,"anchor_rect").encode()}",at(row,"anchor"),false)
             }
         }
         if r.bottom is .Some((lo,hi)) {

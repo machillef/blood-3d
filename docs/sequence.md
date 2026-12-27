@@ -85,6 +85,9 @@ of `box`. Use a separate run for actors with different expectations.
 | --- | --- |
 | `required_tracks` | Each listed nonzero gameplay ID occurs exactly once in every sample. Use IDs expected by the simulation. Omit the rule across spawn and retirement. |
 | `min_visible` | At least this many opaque scene pixels. Pixel counts depend on the internal target size, including supersampling. |
+| `min_fraction` | A nonempty isolated mask with at least this fraction visible (0 to 1). Uses pixel counts before rounding. A tiny, fully visible tip at the screen edge can pass; combine with `min_visible`. |
+| `max_occlusion` | Allow this many consecutive fully blocked samples of a submitted actor. Report the first sample past the limit, once per run. Cuts, missing actors, camera omissions and empty masks break runs. |
+| `anchor_rect` | Keep the projected node origin inside `[left,top,right,bottom]` in normalized viewport coordinates, measured from the top left. This checks the pivot, not the edges of a mesh. |
 | `foot_y` | `[min,max]` for the lowest posed vertex in world metres. Include expected compression or bounce. Use only if mesh bounds are a meaningful contact proxy. |
 | `max_step`, `max_turn`, `max_scale_step` | World distance, largest local Euler component change in degrees (shorter arc), or largest local scale component change per input tick. Each uses the mean step across a sampled interval. |
 | `moving_rig` | When true, require a changed sampled bone pose for each comparable, unheld pair. Use for moving rigs, excluding intentional stepped poses. |
@@ -106,6 +109,12 @@ nonzero `track`, falling back to node ID. On holds, comparable transforms
 and rig digests must stay still. Poses cannot show which part of a foot
 was planted or whether the intended material was used.
 
+For example, during a fixed-camera crossing an actor may pass behind a post
+for two samples. Use `{"max_occlusion":2,"anchor_rect":[0.1,0.2,0.9,0.8]}`
+to find a longer obstruction or a wrong path. To list even brief losses of
+coverage, review the same run with `{"min_fraction":0.1}` instead. Keep a
+fixed sampling interval if the length of the obstruction matters.
+
 ## Matching a run
 
 Use a fresh output directory. `sequence` requires increasing `frames[].tick`
@@ -116,12 +125,15 @@ a states-only or incomplete report. With `actors`, the tool also checks
 the ID masks, visible counts and paired effect images. It requires
 uncropped frames and keeps one mask and at most one of each paired image at a time.
 
-Pass `--html_sha256` with the expected standalone HTML digest and `--ticks`
-with the exact expected tick list to reject a different build or sampling
-plan. `html_pinned` and `ticks_pinned` show which comparisons ran. The
-reported `htmlSha256` comes from the capture; the tool does not reopen
-the game or authenticate the report. A consistent old run can match the
-same build and ticks. Keep the input script and build revision with it.
+Pass `--html_sha256` with the expected standalone HTML digest, `--ticks`
+with the exact tick list and `--replay_sha256` with the expected script
+digest to reject a different build, sampling plan or input. `web-frame`
+hashes the UTF-8 string passed to `--keys` or the trimmed contents of
+`--script`. For example, `printf %s '12 a' | sha256sum` gives the digest
+of the example above. `html_pinned`, `ticks_pinned` and `replay_pinned`
+show which comparisons ran. Keep the build revision, checkpoint and
+rendering settings with the capture. The script digest excludes those
+inputs. These checks trust the report and do not reopen the game.
 
 The reader keeps a rolling triplet and the first frame. It accepts 2 to
 4096 samples, reports up to 16 MiB, viewport sides up to 8192 pixels and

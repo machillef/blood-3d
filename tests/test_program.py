@@ -1098,6 +1098,21 @@ class Sequence(Program):
         flat = self.both(expect=dict(min_contrast=50, min_luma=100, max_luma=100))
         self.assertEqual((flat["errors"], flat["metrics"]["min_contrast"]["tick"]), (1, 4))
 
+    def test_same_build_and_ticks_with_different_input(self):
+        script = hashlib.sha256(b"12 a").hexdigest()
+        args = dict(html_sha256="a" * 64, ticks=[10, 11, 12], replay_sha256=script)
+        report = self.capture(args["ticks"], lambda i, x, y: (i, x, y))
+        self.assertIsNone(self.both()["replaySha256"])
+        self.assertIn("replaySha256", self.both(ok=False, **args)["error"]["says"])
+        for value in ["?", hashlib.sha256(b"12 d").hexdigest(), script]:
+            self.report.write_text(json.dumps(report | dict(replaySha256=value)))
+            if value != script:
+                self.assertIn("replaySha256", self.both(ok=False, **args)["error"]["says"])
+            else:
+                result = self.both(**args)
+                self.assertTrue(result["replay_pinned"])
+                self.assertEqual(result["replaySha256"], script)
+
     def test_join_and_repeated_phase_have_independent_limits_and_tiles(self):
         for end in (40, 50, 90):
             self.capture([100, 102, 104, 106], lambda i, x, y: ([40, 50, 60, end][i],) * 3)
@@ -1135,7 +1150,8 @@ class Sequence(Program):
             hidden = i in (1, 2)
             actor = dict(node=f"mesh-{i}", track=11, maskColor="#ff0000", visible=0 if hidden else 8,
                          isolated=8, submitted=1, world=[i, 0, 0], rotation=[0, 0, 0], scale=[1, 1, 1],
-                         bounds=dict(min=[i, .34 if i == 2 else 0, 0]), isolatedBox=[0, 0, 2, 4])
+                         anchor=[.2 + .2 * i, .6, 2], bounds=dict(min=[i, .34 if i == 2 else 0, 0]),
+                         isolatedBox=[0, 0, 2, 4], blockedBy=[dict(node="post", pixels=8)] if hidden else [])
             mask, quiet = f"ids-{i:04}.png", f"quiet-{i:04}.png"
             absent = f"absent-{i:04}.png"
             frame.update(coverage=dict(width=6, height=4, mask=mask, subjects=[actor]), withoutFx=quiet, withoutActors=absent)
@@ -1157,13 +1173,26 @@ class Sequence(Program):
         longest = actors["longestOcclusion"]
         self.assertEqual((longest["from"], longest["tick"], longest["samples"]), (6, 7, 2))
         self.assertEqual(self.both(actors={}, cuts=[7])["actors"]["longestOcclusion"]["samples"], 1)
+        allowed = dict(max_occlusion=1, anchor_rect=[.2, .4, .9, .7])
+        self.assertEqual(self.both(actors=allowed, cuts=[7])["errors"], 0)
+        failures = self.both(actors=dict(allowed, anchor_rect=[.2, .4, .75, .7]))["actors"]["findings"]
+        self.assertEqual([(f["tick"], f["code"]) for f in failures], [(7, "occlusion"), (8, "anchor_rect")])
+        self.assertEqual(failures[0]["observed"], {"from": 6, "samples": 2, "blockedBy": [{"node": "post", "pixels": 8}]})
+        self.assertEqual(self.both(actors=dict(max_occlusion=0))["errors"], 1)
+        self.assertEqual(self.both(actors=dict(min_fraction=1))["errors"], 2)
+        report["frames"][0]["coverage"]["subjects"][0].update(isolated=16, anchor=None)
+        self.report.write_text(json.dumps(report))
+        self.assertEqual(self.both(actors=dict(min_fraction=.5))["errors"], 2)
+        self.assertEqual(self.both(actors=dict(min_fraction=.51))["errors"], 3)
+        self.assertEqual(self.both(actors=dict(anchor_rect=[0, 0, 1, 1]))["actors"]["findings"][0]["tick"], 5)
         actor = report["frames"][1]["coverage"]["subjects"][0]
         actor.update(track=22, submitted=0)
         self.report.write_text(json.dumps(report))
         findings = self.both(actors=dict(required_tracks=[11]))["actors"]["findings"]
         self.assertEqual([(r["track"], r["code"]) for r in findings], [(11, "missing_track"), (22, "not_submitted")])
         for key, value in [("foot_y", [1, 0]), ("required_tracks", [22, 22]), ("min_visible", None),
-                           ("max_fx", 256), ("min_contribution", -1), ("moving_rig", "yes"), ("max_step", -1)]:
+                           ("max_fx", 256), ("min_contribution", -1), ("moving_rig", "yes"), ("max_step", -1),
+                           ("max_occlusion", 1.5), ("min_fraction", 1.1), ("anchor_rect", [0, .1, 1, .1])]:
             self.both(ok=False, actors={key: value})
         original = self.report.read_text()
         self.report.write_text(original.replace('"track": 22', '"track": 22, "track": 11'))

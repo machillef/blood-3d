@@ -39,7 +39,7 @@ priv fn capture_bytes(path: str, limit: u64) -> std.bytes.Bytes needs { std.sys.
 }
 
 priv struct Capture {
-    ticks: Vec<u64>, digests: Map<str, str>, clip: PixelBox, html: str
+    ticks: Vec<u64>, digests: Map<str, str>, clip: PixelBox, html: str, replay: str
     inspected: Vec<std.json.Value> = []
 }
 priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails { Fault } {
@@ -103,8 +103,12 @@ priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails {
     if !clip.inside(width, height) || clip.w * clip.h > 8388608 { fail capture_error("capture must lie inside the viewport and have at most 8388608 pixels") }
 
     let html = if root.get("htmlSha256") is .Some(d) { d.as_str() ?? "" } else { "" }
-    if html.len() != 64 || (for c in html.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { break true } } else { false }) {
-        fail capture_error("missing or invalid htmlSha256")
+    let replay = if root.get("replaySha256") is .Some(d) { d.as_str() ?? "" } else { "" }
+    for (label,digest) in [("htmlSha256",html.clone()),("replaySha256",replay.clone())] {
+        if label == "replaySha256" && root.get(label).is_none() { continue }
+        if digest.len() != 64 || (for c in digest.chars() { if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { break true } } else { false }) {
+            fail capture_error("missing or invalid $label")
+        }
     }
     let .Some(images) = root.get("imageSha256") else { fail capture_error("missing imageSha256") }
     if !images.is_object() || images.len() == 0 { fail capture_error("no captured images in imageSha256") }
@@ -123,7 +127,7 @@ priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails {
         if !digests.contains(lit_png(i)) { fail capture_error("missing imageSha256 for ${lit_png(i)} at tick ${ticks[i]}") }
     }
     if pictures != ticks.len() { fail capture_error("more lit pictures than frames") }
-    Capture { ticks, digests, clip, html, inspected }
+    Capture { ticks, digests, clip, html, replay, inspected }
 }
 priv fn Capture.png(c: Capture, dir: str, i: u64, name: str) -> image.Image needs { std.sys.Fs } fails { Fault } {
     let label = "$name at tick ${c.ticks[i]}"
@@ -339,6 +343,10 @@ fn sequence(args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails {
     let expect = limits(args)?
     let html_pinned = args.get_view("html_sha256").is_some()
     if html_pinned && word(args, "html_sha256") != c.html { fail capture_error("htmlSha256 differs from the expected build") }
+    let replay_pinned = args.get_view("replay_sha256").is_some()
+    if replay_pinned && (c.replay == "" || word(args,"replay_sha256") != c.replay) {
+        fail capture_error("missing replaySha256 or a different input script")
+    }
     let ticks_pinned = args.get_view("ticks").is_some()
     if ticks_pinned {
         let wanted = at(args, "ticks")
@@ -376,6 +384,7 @@ fn sequence(args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails {
     let m = measure(c, folder(path), box, side, cut, held, actors)?
     if stamp_of(path) != stamp { fail capture_error("report changed during review") }
     let out = obj().put("report", text(path)).put("images_checked", flag(true)).put("htmlSha256", text(c.html))
+        .put("replaySha256",if c.replay == "" { .Null } else { text(c.replay) }).put("replay_pinned",flag(replay_pinned))
         .put("html_pinned", flag(html_pinned)).put("ticks_pinned", flag(ticks_pinned)).put("ticks", list([count(t) for t in c.ticks]))
         .put("clip", c.clip.json()).put("region", text(name)).put("box", box.json()).put("tile", count(side)).put("cuts", list(cuts)).put("holds",list(holds))
     (move m).report(c.ticks, expect, move out)?
