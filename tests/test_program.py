@@ -1072,12 +1072,19 @@ class Doors(Program):
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
         self.assertEqual(len(listed), 22)
+        for name in ("add", "update"):
+            tool = next(t for t in listed if t["name"] == name)
+            self.assertIn("silhouette_priority", tool["description"] if name == "add" else
+                          tool["inputSchema"]["properties"]["material"]["description"])
+            self.assertIn("silhouette_priority", subprocess.check_output([PROGRAM, name, "--help"], text=True))
         sequence = next(t for t in listed if t["name"] == "sequence")["inputSchema"]
         self.assertEqual(sequence["required"], ["report"])
         self.assertEqual(sequence["properties"]["expect"]["type"], "object")
         self.assertEqual(sequence["properties"]["box"]["type"], "array")
         usage = subprocess.check_output([PROGRAM, "sequence", "--help"], text=True)
         self.assertTrue(usage.startswith("blood-3d sequence REPORT"))
+        for description in (sequence["properties"]["actors"]["description"], usage):
+            self.assertIn("min_target_contribution", description)
         for key in sequence["properties"]:
             self.assertIn(f"\n  {key} ", usage)
         for name, words in (("watch", ["times number", "passes number"]), ("view", ["frames number", "Drag to turn"]), ("pace", ["frames number", "rays flag"])):
