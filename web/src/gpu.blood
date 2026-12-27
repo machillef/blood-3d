@@ -7,7 +7,6 @@ priv const GREATER: u32 = 0x0204
 priv const ALWAYS: u32 = 0x0207
 priv const KEEP: u32 = 0x1e00
 priv const REPLACE: u32 = 0x1e01
-priv const INCR: u32 = 0x1e02
 priv const DEPTH_TEST: u32 = 0x0b71
 priv const CULL_FACE: u32 = 0x0b44
 priv const BLEND: u32 = 0x0be2
@@ -434,7 +433,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     let span = g[87].max(1.0) * 24.0
     if g[83] >= 0.0 && g[99] > 0.0 && g[49] - g[75] > g[99] * (1.0 + g[93].abs() + g[97].abs())
         && (g[48]-g[84]).abs() < span && (g[50]-g[86]).abs() < span {
-        seen = [n for n in seen if p.bounds[n].max.y >= g[75] || p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.MARKED]
+        seen = [n for n in seen if p.bounds[n].max.y >= g[75] || (p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] & (b3d.MARKED | b3d.PRIORITY_MARK)) != 0]
     }
 
     if p.joints.len() > 0 { Gl.upload_joints(p.joints) }
@@ -500,8 +499,17 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
 
     // Preserve early depth testing for solid models. The lit draws then only read depth.
     Gl.color_mask(false, false, false, false)
-    let actors = [n for n in seen if view == 0 && p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.MARKED]
-    if actors.len() == 0 { shapes(progs, p, seen, false) }
+    let actors: Vec<u64> = []
+    let priority: Vec<u64> = []
+    if view == 0 {
+        for n in seen {
+            let layer = p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS]
+            if layer == b3d.MARKED { actors.push(n) }
+            else if layer == b3d.PRIORITY_MARK { priority.push(n) }
+        }
+    }
+    let marked = actors.len() + priority.len() > 0
+    if !marked { shapes(progs, p, seen, false) }
     else { shapes(progs, p, [n for n in seen if p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == 0], false) }
     if g[83] >= 0.0 {
         Gl.disable(CULL_FACE)
@@ -513,11 +521,17 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     }
     // Mark visible actors last. Enabling stencil writes over the whole
     // battlefield would also slow down terrain and foliage depth tests.
-    if actors.len() > 0 {
+    if marked {
         Gl.enable(STENCIL_TEST)
-        Gl.stencil_func(ALWAYS,1,255)
         Gl.stencil_op(KEEP,KEEP,REPLACE)
-        shapes(progs,p,actors,false)
+        if actors.len() > 0 {
+            Gl.stencil_func(ALWAYS,b3d.MARKED.to_i32(),255)
+            shapes(progs,p,actors,false)
+        }
+        if priority.len() > 0 {
+            Gl.stencil_func(ALWAYS,b3d.PRIORITY_MARK.to_i32(),255)
+            shapes(progs,p,priority,false)
+        }
         Gl.disable(STENCIL_TEST)
     }
     Gl.depth_mask(false)
@@ -692,9 +706,9 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     // Project onto opaque receivers before silhouettes and glass.
     if !study.quiet && stage.fx.projects && (view == 0 || view == 7) { draw_decals(progs.decal,stage.decal_batches(),g,v) }
 
-    // Stencil is one where an actor won the camera depth test. Spend
-    // each remaining sample at most once, even if several actors overlap.
-    if actors.len() > 0 {
+    // Draw higher priority first. Replacing a lower stencil value with
+    // the winning layer keeps every later tint off this sample.
+    if marked {
         if progs.silhouette == 0 {
             let fs = SHADOW_FS.replace("#version 300 es", "#version 300 es\n#define SILHOUETTE")
             progs.silhouette = Gl.program("silhouette", PART_VS, fs)
@@ -708,14 +722,18 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         output_gain(v)
         Gl.enable(BLEND)
         Gl.enable(STENCIL_TEST)
-        Gl.stencil_func(EQUAL,0,255)
-        Gl.stencil_op(KEEP,KEEP,INCR)
+        Gl.stencil_op(KEEP,KEEP,REPLACE)
         Gl.depth_func(GREATER)
-        for n in actors {
-            skip_backs(p,n,false)
-            surface(p,n)
-            u4("u_tint",p.parts,n*b3d.PART_WORDS+60)
-            draw_shape(p,[n])
+        for layer in [b3d.PRIORITY_MARK,b3d.MARKED] {
+            let group = if layer == b3d.PRIORITY_MARK { priority } else { actors }
+            if group.len() == 0 { continue }
+            Gl.stencil_func(GREATER,layer.to_i32(),255)
+            for n in group {
+                skip_backs(p,n,false)
+                surface(p,n)
+                u4("u_tint",p.parts,n*b3d.PART_WORDS+60)
+                draw_shape(p,[n])
+            }
         }
         Gl.depth_func(LEQUAL)
         Gl.disable(STENCIL_TEST)

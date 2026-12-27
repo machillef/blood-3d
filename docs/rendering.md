@@ -301,13 +301,18 @@ alpha cutouts and UV motion. Blended surfaces come after the tint
 on both backends. Looking through a pane does not mark the actor as
 hidden. The pane can still cover a wall and its tint.
 
-Both backends keep one bit of information per camera sample. It records
-whether a marked actor is visible. A second draw of the marked meshes
-blends the tint only where the depth test says the actor is farther
-away. Each successful blend locks that sample. Visible actors stay
-untouched and several hidden actors cannot stack up the brightness.
-At an overlap the first hidden layer in scene draw order supplies the
-tint. The browser uses a
+By default a visible marked actor blocks every other silhouette.
+For a selected actor set `"silhouette_priority": true` beside its
+`silhouette` colour to reveal it through ordinary actors as well.
+It still respects visible actors with the same priority. This changes
+the tint only. A hidden actor can contribute colour and still have
+zero visible pixels in the opaque camera mask.
+
+Both backends record the visible layer in the stencil buffer. They
+draw the hidden parts of priority actors first, then ordinary actors,
+in scene order within each group. A tint needs strictly greater depth
+and higher priority than the recorded layer. A successful blend stores
+its priority, so a sample receives at most one tint. The browser uses a
 [stencil operation](https://developer.mozilla.org/en-US/docs/Web/API/WebGLRenderingContext/stencilOp)
 on the same 24-bit depth texture it samples for fog and contact shading.
 It marks actors at the end of the depth pass to keep the terrain fast.
