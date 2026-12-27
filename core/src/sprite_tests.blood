@@ -1,0 +1,45 @@
+namespace b3d
+
+test "sprites seek uneven clips, skip empty holds and clamp a one-shot" {
+    let a = SpriteFrame { w: 8, h: 4, ticks: 2 }
+    let skip = SpriteFrame { x: 8, ticks: 0, ..a }
+    let b = SpriteFrame { x: 16, ticks: 3, ..a }
+    let clip = [a, skip, b, skip]
+    for i in 0u64..13 {
+        assert sprite_frame(clip,i,true).x == (if i%5 < 2 { 0 } else { 16 })
+        assert sprite_frame(clip,i,false).x == (if i < 2 { 0 } else { 16 })
+    }
+    assert sprite_frame([],0,true).w == 0
+    assert sprite_frame([skip],5,false).w == 0
+}
+
+test "sprites pick the frontmost covered texel after pivot, flips and fitting" {
+    let s = Sprites { width: 200, height: 100 }
+    let pixels = Vec.filled(16,255u8)
+    pixels[7] = 0
+    s.set_atlas(2,2,move pixels)?
+    assert (try s.set_atlas(2,2,[0])).is_err()
+    let (w,h,changed,atlas) = s.upload()
+    assert changed && w == 2 && h == 2 && atlas[7] == 0
+    assert !s.upload().2
+    let frame = SpriteFrame { w: 1, h: 1 }
+    let base = Sprite { frame, x: 60.0, y: 20.0, sx: 80.0, sy: 60.0, tint: 0xff0000, id: 1 }
+    let front = Sprite { frame: SpriteFrame { w: 2, h: 2, px: 0.5, py: 1.0 },
+        x: 120.0, y: 50.0, sx: -40.0, sy: -30.0, alpha: 0.5, id: 2 }
+    s.items = [base, Sprite { alpha: 0.0, ..base }, Sprite { frame: SpriteFrame { x: 2, ..frame }, ..base },
+        Sprite { x: -100.0, ..base }, front, Sprite { id: 0, ..base }]
+    let rows = s.rows()
+    assert rows.len() == 36 && rows[8] == 1.0 && rows[9] == 0.0
+    assert rows[12] == 60.0 && rows[13] == 20.0 && rows[18] == -2.0 && rows[19] == -2.0 && rows[23] == 0.5
+    let i = Input { aspect: 1.0, mouse: math.Vec2.new(0.4,0.575) }
+    assert s.pick(i) == 1
+    assert s.pick(Input { aspect: 0.0 }) == 0
+    i.mouse.x = 0.6
+    assert s.pick(i) == 2
+    i.mouse.x = 0.7
+    assert s.pick(i) == 0
+    s.items = [Sprite { x: -10.0, y: -10.0, ..base }]
+    assert s.pick(Input { aspect: 1.0, mouse: math.Vec2.new(0.1,0.22) }) == 0
+    assert s.pick(Input { aspect: 4.0, mouse: math.Vec2.new(0.24,0.1) }) == 0
+    assert s.pick(Input { aspect: 4.0, mouse: math.Vec2.new(0.26,0.1) }) == 1
+}

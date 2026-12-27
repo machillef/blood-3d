@@ -376,6 +376,10 @@ const calls = {
     if (instances === 1) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, firstIndex * 4);
     else gl.drawElementsInstanced(gl.TRIANGLES, count, gl.UNSIGNED_INT, firstIndex * 4, instances);
   },
+  gl_sprite_atlas(w, h, changed, pp, pn) {
+    if (changed || !texs.has("sprites")) calls.gl_upload_texture("sprites", 1, w, h, 1, pp, pn);
+    bindTexture(0, texs.get("sprites"));
+  },
   gl_motes(dp, dn, count) {
     if (!motesVao) {
       gl.bindVertexArray(motesVao = gl.createVertexArray());

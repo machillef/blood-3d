@@ -1,0 +1,64 @@
+/// A sprite layer uses the same three-vec4 instance stream as particles and decals.
+namespace b3d_web
+
+priv const SPRITE_VS: str = r#"#version 300 es
+precision highp float;
+layout(location=0) in vec4 a_rect;
+layout(location=1) in vec4 a_region;
+layout(location=2) in vec4 a_color;
+uniform vec4 u_canvas;
+out vec2 v_local;
+flat out vec4 v_region, v_color;
+void main() {
+    const vec2 corners[6] = vec2[6](vec2(0,0),vec2(1,0),vec2(1,1),vec2(0,0),vec2(1,1),vec2(0,1));
+    vec2 edge = clamp(a_rect.xy + corners[gl_VertexID]*a_rect.zw, vec2(0), u_canvas.xy);
+    gl_Position = vec4((edge-0.5*u_canvas.xy)*u_canvas.zw, 0, 1);
+    v_local = (edge-a_rect.xy)/a_rect.zw*abs(a_region.zw);
+    v_region = a_region;
+    v_color = a_color;
+}
+"#
+
+priv const SPRITE_FS: str = r#"#version 300 es
+precision highp float;
+uniform highp sampler2D u_atlas;
+in vec2 v_local;
+flat in vec4 v_region, v_color;
+out vec4 out_col;
+void main() {
+    vec2 last = abs(v_region.zw)-1.0;
+    vec2 p = clamp(floor(v_local), vec2(0), last);
+    p = mix(p, last-p, lessThan(v_region.zw,vec2(0)));
+    vec4 ink = texelFetch(u_atlas, ivec2(v_region.xy+p), 0)*v_color;
+    out_col = vec4(ink.rgb*ink.a, ink.a);
+}
+"#
+
+priv fn draw_sprites(mut progs: Progs, mut s: b3d.Sprites, w: u32, h: u32) needs { Gl } {
+    if s.clear is .Some(rgb) {
+        let scale = (Gl.max_side().to_f32()/std.num.max(w,h).to_f32()).min(1.0)
+        let dw = std.num.max(1, (w.to_f32()*scale).round().to_i32())
+        let dh = std.num.max(1, (h.to_f32()*scale).round().to_i32())
+        Gl.canvas(dw,dh,false)
+        target(0,dw,dh)
+        let (r,g,b) = hex_rgb(rgb)
+        Gl.clear_color(r.to_f64(),g.to_f64(),b.to_f64(),1.0)
+        Gl.clear(COLOR_BIT)
+    }
+    if s.width == 0 || s.height == 0 { return }
+    let rows = s.rows()
+    if rows.len() == 0 { return }
+    if progs.sprite == 0 { progs.sprite = Gl.program("sprites", SPRITE_VS, SPRITE_FS) }
+    Gl.use_program(progs.sprite)
+    let span = s.span(w.to_f32()/h.to_f32())
+    Gl.uniform_vec4("u_canvas", s.width.to_f64(), s.height.to_f64(), 2.0/span.x.to_f64(), -2.0/span.y.to_f64())
+    Gl.uniform_int("u_atlas",0)
+    let (aw,ah,changed,pixels) = s.upload()
+    Gl.sprite_atlas(aw,ah,changed,pixels)
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULL_FACE)
+    Gl.enable(BLEND)
+    Gl.blend_func(ONE,ONE_MINUS_SRC_ALPHA)
+    Gl.motes(rows,(rows.len()/12).to_i32())
+    Gl.disable(BLEND)
+}

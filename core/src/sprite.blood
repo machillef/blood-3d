@@ -1,0 +1,111 @@
+/// Screen-space artwork. Source rectangles and pivots use pixels from the top left.
+namespace b3d
+
+@derive(Copy) pub struct SpriteFrame {
+    pub x: u32 = 0, pub y: u32 = 0, pub w: u32, pub h: u32
+    pub px: f32 = 0.0, pub py: f32 = 0.0
+    pub ticks: u32 = 1
+}
+
+/// Seek from the start of a clip. A non-looping clip holds its last visible frame.
+pub fn sprite_frame(clip: [SpriteFrame], age: u64, looping: bool) -> SpriteFrame {
+    let duration = 0u64
+    for frame in clip { duration += frame.ticks.to_u64() }
+    if duration == 0 { return SpriteFrame { w: 0, h: 0 } }
+    let t = if looping { age % duration } else { std.num.min(age, duration-1) }
+    for frame in clip {
+        if t < frame.ticks.to_u64() { return frame }
+        t -= frame.ticks.to_u64()
+    }
+    SpriteFrame { w: 0, h: 0 }
+}
+
+@derive(Copy) pub struct Sprite {
+    pub frame: SpriteFrame, pub x: f32, pub y: f32
+    /// Negative scales reflect about the pivot.
+    pub sx: f32 = 1.0, pub sy: f32 = 1.0
+    pub tint: u32 = 0xffffff, pub alpha: f32 = 1.0
+    /// Nonzero IDs participate in picking.
+    pub id: u32 = 0
+}
+
+pub struct Sprites {
+    pub width: u32 = 320, pub height: u32 = 180
+    /// A clear colour replaces the 3D view. Otherwise draw over the final composite.
+    pub clear: Option<u32> = .None
+    pub items: Vec<Sprite> = []
+    w: u32 = 0, h: u32 = 0, rgba: Vec<u8> = [], dirty: bool = false
+}
+
+/// One straight-alpha RGBA8 sheet per stage, bounded by the WebGL2 minimum texture limit.
+pub fn Sprites.set_atlas(mut s: Sprites, w: u32, h: u32, move rgba: Vec<u8>) fails { Fault } {
+    if w == 0 || h == 0 || w > 2048 || h > 2048 || rgba.len() != 4*w.to_u64()*h.to_u64() {
+        fail bad("sprite atlas: expected RGBA8 pixels, dimensions from 1 to 2048")
+    }
+    s.w = w; s.h = h; s.rgba = move rgba; s.dirty = true
+}
+
+/// The renderer can request the same pixels again after a context loss.
+pub fn Sprites.upload(mut s: Sprites) -> (u32, u32, bool, [u8]) from { s } {
+    let changed = s.dirty
+    s.dirty = false
+    (s.w, s.h, changed, s.rgba[0..])
+}
+
+/// Centre the logical canvas, preserving aspect ratio. Use the same fit for input.
+pub fn Sprites.span(s: Sprites, aspect: f32) -> math.Vec2 {
+    let (w,h) = (s.width.to_f32(), s.height.to_f32())
+    math.Vec2.new(w.max(h*aspect), h.max(w/aspect))
+}
+
+priv fn Sprites.rect(s: Sprites, p: Sprite) -> Option<math.Vec4> {
+    let f = p.frame
+    if f.w == 0 || f.h == 0 || f.w > s.w || f.h > s.h || f.x > s.w-f.w || f.y > s.h-f.h ||
+        !(p.alpha > 0.0 && p.alpha.is_finite()) { return .None }
+    let (u,v) = (f.w.to_f32()*p.sx, f.h.to_f32()*p.sy)
+    let (x,y) = (p.x-f.px*p.sx+u.min(0.0), p.y-f.py*p.sy+v.min(0.0))
+    let r = math.Vec4.new(x,y,u.abs(),v.abs())
+    if !r.is_finite() || r.z == 0.0 || r.w == 0.0 || x >= s.width.to_f32() || y >= s.height.to_f32() ||
+        x+r.z <= 0.0 || y+r.w <= 0.0 { return .None }
+    .Some(r)
+}
+
+/// Frontmost tagged, nontransparent texel. Letterbox margins never hit.
+pub fn Sprites.pick(s: Sprites, i: Input) -> u32 {
+    if !(i.aspect > 0.0 && i.aspect.is_finite()) { return 0 }
+    let span = s.span(i.aspect)
+    let x = (i.mouse.x-0.5)*span.x + s.width.to_f32()*0.5
+    let y = (i.mouse.y-0.5)*span.y + s.height.to_f32()*0.5
+    if !(x >= 0.0 && x < s.width.to_f32() && y >= 0.0 && y < s.height.to_f32()) { return 0 }
+    let n = s.items.len()
+    while n > 0 {
+        n -= 1
+        let p = s.items[n]
+        if p.id == 0 { continue }
+        let .Some(r) = s.rect(p) else { continue }
+        if x < r.x || y < r.y || x >= r.x+r.z || y >= r.y+r.w { continue }
+        let f = p.frame
+        let u = std.num.min(((x-r.x)/r.z*f.w.to_f32()).to_u32(), f.w-1)
+        let v = std.num.min(((y-r.y)/r.w*f.h.to_f32()).to_u32(), f.h-1)
+        let col = f.x + if p.sx < 0.0 { f.w-1-u } else { u }
+        let row = f.y + if p.sy < 0.0 { f.h-1-v } else { v }
+        if s.rgba[(row*s.w+col).to_u64()*4+3] != 0 { return p.id }
+    }
+    0
+}
+
+/// Preserve painter's order in one instance stream. Sign the source extents for flips.
+pub fn Sprites.rows(s: Sprites) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(s.items.len()*12)
+    for p in s.items {
+        let .Some(r) = s.rect(p) else { continue }
+        out.push(r.x); out.push(r.y); out.push(r.z); out.push(r.w)
+        let f = p.frame
+        out.push(f.x.to_f32()); out.push(f.y.to_f32())
+        out.push(if p.sx < 0.0 { -f.w.to_f32() } else { f.w.to_f32() })
+        out.push(if p.sy < 0.0 { -f.h.to_f32() } else { f.h.to_f32() })
+        for shift in [16u32, 8, 0] { out.push(((p.tint >> shift) & 255).to_f32()/255.0) }
+        out.push(p.alpha.min(1.0))
+    }
+    out
+}
