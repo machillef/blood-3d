@@ -45,6 +45,9 @@ consumer for these checks.
 with unchanged pose, matching the omitted actor across captures, and
 refusing a stale frame on failed relighting. See [browser setup](#native-and-browser).
 CI runs these on SwiftShader in parallel with the headless checks.
+On failure the `starter-smoke` artifact keeps the available PNGs and
+`report.json` files for one day. To retain captures locally, set
+`B3D_SMOKE_DIR` to a fresh directory; each test gets its own subdirectory.
 
 Pass the relevant test files or directories to `--fast`. It runs Blood with
 fresh verdicts and reports selected and executed counts. An empty, skipped
