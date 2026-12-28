@@ -396,3 +396,53 @@ test "DeadBlendState preserves hemisphere continuity when ghost crosses 180 deg 
     // No 180-deg hemisphere flip jump on any tick.
     assert max_step_deg < 30.0
 }
+
+test "make_additive_delta and apply_additive preserve mirrored negative scales and guard near-zero scales" {
+    let mir_scale = math.Vec3.new(-1.0, 1.0, -2.0)
+    let ref_pose = LocalPose {
+        moves: [math.Vec3.ZERO]
+        turns: [math.Quat.IDENTITY]
+        scales: [mir_scale]
+    }
+    let same_pose = LocalPose {
+        moves: [math.Vec3.ZERO]
+        turns: [math.Quat.IDENTITY]
+        scales: [mir_scale]
+    }
+    let delta_same = make_additive_delta(same_pose, ref_pose)
+    assert (delta_same.scales[0].x - 1.0).abs() < 1.0e-5
+    assert (delta_same.scales[0].y - 1.0).abs() < 1.0e-5
+    assert (delta_same.scales[0].z - 1.0).abs() < 1.0e-5
+    let applied_same = apply_additive(ref_pose, delta_same, [1.0f32], 1.0)
+    assert applied_same.scales[0].distance(mir_scale) < 1.0e-5
+
+    // Scaled delta over mirrored negative bind scale.
+    let anim_pose = LocalPose {
+        moves: [math.Vec3.ZERO]
+        turns: [math.Quat.IDENTITY]
+        scales: [math.Vec3.new(-1.5, 1.2, -1.0)]
+    }
+    let delta_anim = make_additive_delta(anim_pose, ref_pose)
+    assert (delta_anim.scales[0].x - 1.5).abs() < 1.0e-5
+    assert (delta_anim.scales[0].y - 1.2).abs() < 1.0e-5
+    assert (delta_anim.scales[0].z - 0.5).abs() < 1.0e-5
+    let applied_anim = apply_additive(ref_pose, delta_anim, [1.0f32], 1.0)
+    assert applied_anim.scales[0].distance(anim_pose.scales[0]) < 1.0e-5
+
+    // Zero / near-zero positive and negative ref scales stay finite and preserve denominator sign.
+    let zero_ref = LocalPose {
+        moves: [math.Vec3.ZERO]
+        turns: [math.Quat.IDENTITY]
+        scales: [math.Vec3.new(0.0, -1.0e-7, 1.0e-7)]
+    }
+    let zero_pose = LocalPose {
+        moves: [math.Vec3.ZERO]
+        turns: [math.Quat.IDENTITY]
+        scales: [math.Vec3.new(1.0, -1.0, 1.0)]
+    }
+    let delta_zero = make_additive_delta(zero_pose, zero_ref)
+    assert delta_zero.scales[0].is_finite()
+    assert delta_zero.scales[0].x > 0.0
+    assert delta_zero.scales[0].y > 0.0
+    assert delta_zero.scales[0].z > 0.0
+}

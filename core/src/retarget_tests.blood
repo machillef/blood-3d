@@ -522,3 +522,56 @@ test "retarget_biped_clips scales pelvis bounce by hip height and calibrates hum
     assert metrics.loop_seam_mm < 1.0
     assert metrics.com_mid_minus_contact_mm > 0.0
 }
+
+test "matrix-based Bone.fixed root matches equivalent TRS root in retarget_pose and apply_arm_posture" {
+    let root_scl = math.Vec3.splat(2.0)
+    let root_rot = math.Quat.from_rotation_y(PI * 0.5)
+    let root_pos = math.Vec3.new(0.0, 0.1, 0.0)
+    let root_mat = math.Transform.from_scale_rotation_translation(root_scl, root_rot, root_pos)
+
+    // Base TRS rig scaled down so height is reasonable at root scale 2.0.
+    let m_trs = rt_make_ue5_apose_rig(0.5, 35.0)
+    m_trs.bones[0] = Bone { name: "Armature", parent: .None, move_by: root_pos, turn: root_rot, scale: root_scl }
+    let m_fix = rt_make_ue5_apose_rig(0.5, 35.0)
+    m_fix.bones[0] = Bone { name: "Armature", parent: .None, fixed: .Some(root_mat) }
+
+    let .Some(dm_trs) = detect_humanoid_map(m_trs) else { assert false; return }
+    let .Some(dm_fix) = detect_humanoid_map(m_fix) else { assert false; return }
+    assert dm_trs.forward.distance(dm_fix.forward) < 1.0e-3
+    assert rt_near(dm_trs.hip_height, dm_fix.hip_height, 1.0e-3)
+
+    // Verify rt_decompose_rs recovers signed scale and proper rotation for negative determinant.
+    let refl_mat = math.Transform.from_scale_rotation_translation(math.Vec3.new(-2.0, 1.5, 3.0), root_rot, root_pos)
+    let (rs, rq) = rt_decompose_rs(refl_mat)
+    assert rt_near(rs.x, -2.0, 1.0e-4) && rt_near(rs.y, 1.5, 1.0e-4) && rt_near(rs.z, 3.0, 1.0e-4)
+    assert rt_quat_diff_angle(rq, root_rot) < 1.0e-4
+
+    // 1. retarget_pose must produce identical world-space joint positions and orientations.
+    let src = build_biped(BipedStyle {})
+    let .Some(sm) = detect_humanoid_map(src) else { assert false; return }
+    let .Some(ci) = find_clip(src, "walk_bio") else { assert false; return }
+    let src_pose = sample_clip_local(src, .Some(ci), 0.25, false)
+    let ret_trs = retarget_pose(src, src_pose, sm, m_trs, dm_trs)
+    let ret_fix = retarget_pose(src, src_pose, sm, m_fix, dm_fix)
+    let w_ret_trs = rt_world_state(m_trs, ret_trs)
+    let w_ret_fix = rt_world_state(m_fix, ret_fix)
+    for i in 0..m_trs.bones.len() {
+        assert w_ret_trs.pos[i].distance(w_ret_fix.pos[i]) < 1.0e-3
+        assert rt_quat_diff_angle(w_ret_trs.rots[i], w_ret_fix.rots[i]) < 1.0e-3
+    }
+    // Fixed root's local turn/move must remain untouched.
+    assert rt_quat_diff_angle(ret_fix.turns[0], math.Quat.IDENTITY) < 1.0e-6
+    assert ret_fix.moves[0].distance(math.Vec3.ZERO) < 1.0e-6
+
+    // 2. apply_arm_posture must produce identical world-space joint positions and orientations.
+    let p_trs = bind_local_pose(m_trs)
+    let p_fix = bind_local_pose(m_fix)
+    apply_arm_posture(m_trs, mut p_trs, dm_trs, .Guard, 0.2, 0.8)
+    apply_arm_posture(m_fix, mut p_fix, dm_fix, .Guard, 0.2, 0.8)
+    let w_arm_trs = rt_world_state(m_trs, p_trs)
+    let w_arm_fix = rt_world_state(m_fix, p_fix)
+    for i in 0..m_trs.bones.len() {
+        assert w_arm_trs.pos[i].distance(w_arm_fix.pos[i]) < 1.0e-3
+        assert rt_quat_diff_angle(w_arm_trs.rots[i], w_arm_fix.rots[i]) < 1.0e-3
+    }
+}

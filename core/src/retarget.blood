@@ -120,6 +120,53 @@ priv fn rt_is_ancestor(m: Model, anc: u64, node: u64) -> bool {
     false
 }
 
+priv fn rt_decompose_rs(t: math.Transform) -> (math.Vec3, math.Quat) {
+    let sx = t.x_axis.length()
+    let sy = t.y_axis.length()
+    let sz = t.z_axis.length()
+    let c0 = if sx > 1.0e-6 { t.x_axis.scale(1.0 / sx) } else { math.Vec3.X }
+    let c1 = if sy > 1.0e-6 { t.y_axis.scale(1.0 / sy) } else { math.Vec3.Y }
+    let c2 = if sz > 1.0e-6 { t.z_axis.scale(1.0 / sz) } else { math.Vec3.Z }
+    if c0.dot(c1.cross(c2)) < 0.0 {
+        sx = -sx
+        c0 = c0.scale(-1.0)
+    }
+    let m00 = c0.x; let m01 = c1.x; let m02 = c2.x
+    let m10 = c0.y; let m11 = c1.y; let m12 = c2.y
+    let m20 = c0.z; let m21 = c1.z; let m22 = c2.z
+    let tr = m00 + m11 + m22
+    let q = if tr > 0.0 {
+        let s = (tr + 1.0).max(0.0).sqrt() * 2.0
+        if s > 1.0e-6 {
+            math.Quat.from_xyzw((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+        } else {
+            math.Quat.IDENTITY
+        }
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).max(0.0).sqrt() * 2.0
+        if s > 1.0e-6 {
+            math.Quat.from_xyzw(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+        } else {
+            math.Quat.IDENTITY
+        }
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).max(0.0).sqrt() * 2.0
+        if s > 1.0e-6 {
+            math.Quat.from_xyzw((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+        } else {
+            math.Quat.IDENTITY
+        }
+    } else {
+        let s = (1.0 + m22 - m00 - m11).max(0.0).sqrt() * 2.0
+        if s > 1.0e-6 {
+            math.Quat.from_xyzw((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+        } else {
+            math.Quat.IDENTITY
+        }
+    }
+    (math.Vec3.new(sx, sy, sz), q.normalize_or_identity())
+}
+
 priv fn rt_world_state(m: Model, pose: LocalPose) -> RtWorldState {
     let n = m.bones.len()
     let world: Vec<math.Transform> = []
@@ -132,9 +179,14 @@ priv fn rt_world_state(m: Model, pose: LocalPose) -> RtWorldState {
         let tr = (if i < pose.turns.len() { pose.turns[i] } else { b.turn }).normalize_or_identity()
         let sc = if i < pose.scales.len() { pose.scales[i] } else { b.scale }
         let own = b.fixed ?? math.Transform.from_scale_rotation_translation(sc, tr, mv)
+        let (local_scl, local_rot) = if b.fixed is .Some(mat) {
+            rt_decompose_rs(mat)
+        } else {
+            (sc, tr)
+        }
         let w = if b.parent is .Some(p) && p < i { world[p].mul(own) } else { own }
-        let r = if b.parent is .Some(p) && p < i { rots[p].mul(tr).normalize_or_identity() } else { tr }
-        let s = if b.parent is .Some(p) && p < i { scl[p].mul(sc) } else { sc }
+        let r = if b.parent is .Some(p) && p < i { rots[p].mul(local_rot).normalize_or_identity() } else { local_rot }
+        let s = if b.parent is .Some(p) && p < i { scl[p].mul(local_scl) } else { local_scl }
         world.push(w)
         rots.push(r)
         pos.push(w.translation)
@@ -449,17 +501,26 @@ priv fn rt_aim_arm(
     let u_bind_dir = bind.pos[f_idx].sub(bind.pos[u_idx]).try_normalize() ?? math.Vec3.NEG_Y
     let f_bind_dir = rt_forearm_bind_dir(m, bind, u_idx, f_idx)
 
+    let u_fixed = m.bones[u_idx].fixed.is_some()
+    let f_fixed = m.bones[f_idx].fixed.is_some()
     let u_swing = math.Quat.from_rotation_arc(u_bind_dir, target_u_dir).normalize_or_identity()
-    let desired_u_w = u_swing.mul(bind.rots[u_idx]).normalize_or_identity()
-    let u_parent_rot = if m.bones[u_idx].parent is .Some(p) && p < cur.rots.len() {
-        cur.rots[p]
+    let desired_u_w = if u_fixed {
+        cur.rots[u_idx]
     } else {
-        math.Quat.IDENTITY
+        let w = u_swing.mul(bind.rots[u_idx]).normalize_or_identity()
+        let u_parent_rot = if m.bones[u_idx].parent is .Some(p) && p < cur.rots.len() {
+            cur.rots[p]
+        } else {
+            math.Quat.IDENTITY
+        }
+        pose.turns[u_idx] = u_parent_rot.inverse().mul(w).normalize_or_identity()
+        w
     }
-    pose.turns[u_idx] = u_parent_rot.inverse().mul(desired_u_w).normalize_or_identity()
+    if f_fixed { return }
 
-    let f_carried_dir = u_swing.mul_vec3(f_bind_dir).try_normalize() ?? target_u_dir
-    let f_carried_rot = u_swing.mul(bind.rots[f_idx]).normalize_or_identity()
+    let applied_u_swing = desired_u_w.mul(bind.rots[u_idx].inverse()).normalize_or_identity()
+    let f_carried_dir = applied_u_swing.mul_vec3(f_bind_dir).try_normalize() ?? target_u_dir
+    let f_carried_rot = applied_u_swing.mul(bind.rots[f_idx]).normalize_or_identity()
     let f_swing = math.Quat.from_rotation_arc(f_carried_dir, target_f_dir).normalize_or_identity()
     let desired_f_w = f_swing.mul(f_carried_rot).normalize_or_identity()
 
@@ -648,6 +709,12 @@ pub fn retarget_pose(
         let b = dst_model.bones[i]
         let p_rot = if b.parent is .Some(p) && p < i { dst_world_rot[p] } else { math.Quat.IDENTITY }
         let p_scl = if b.parent is .Some(p) && p < i { dst_world_scl[p] } else { math.Vec3.ONE }
+        if b.fixed is .Some(mat) {
+            let (f_scl, f_rot) = rt_decompose_rs(mat)
+            dst_world_rot[i] = p_rot.mul(f_rot).normalize_or_identity()
+            dst_world_scl[i] = p_scl.mul(f_scl)
+            continue
+        }
         if mapped_src[i] is .Some(s_idx) {
             let delta_src = src_anim.rots[s_idx].mul(src_bind.rots[s_idx].inverse()).normalize_or_identity()
             let delta_dst = r_align.mul(delta_src).mul(r_align_inv).normalize_or_identity()

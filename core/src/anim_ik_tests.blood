@@ -91,11 +91,153 @@ test "Soft-IK strictly reduces peak knee angular velocity compared to hard-clamp
     assert peak_soft < peak_hard
     assert peak_stretch < peak_hard
 
+    // Verify hard IK actually caps ankle distance at max_reach (not extending leg beyond L1+L2).
+    let hard_over = hip.add(math.Vec3.new(0.0, -(full + 0.08), 0.0))
+    let r_hard_over = solve_two_bone_ik(hip, knee, ankle, hard_over, math.Vec3.Z, hard_cfg)
+    assert r_hard_over.clamped
+    assert r_hard_over.stretch == 1.0
+    assert (r_hard_over.knee.distance(hip) - l1).abs() < 0.001
+    assert (r_hard_over.ankle.distance(r_hard_over.knee) - l2).abs() < 0.001
+    assert r_hard_over.ankle.distance(hip) <= (full - hard_cfg.eps) + 0.001
+
     // Bounded stretch reaches slightly beyond L1+L2 while capping at 2.5%.
     let over = hip.add(math.Vec3.new(0.0, -(full + 0.08), 0.0))
     let r_over = solve_two_bone_ik(hip, knee, ankle, over, math.Vec3.Z, stretch_cfg)
     assert r_over.stretch > 1.0 && r_over.stretch <= 1.0251
     assert r_over.clamped
+}
+
+test "hard IK caps reach and preserves segment lengths on extreme over-extension" {
+    let hip = math.Vec3.new(0.0, 1.0, 0.0)
+    let knee = math.Vec3.new(0.0, 0.5, 0.02)
+    let ankle = math.Vec3.new(0.0, 0.0, 0.0)
+    let l1 = knee.distance(hip)
+    let l2 = ankle.distance(knee)
+    let cfg = TwoBoneConfig { soft_zone: 0.0, max_stretch: 0.0, eps: 0.001 }
+    let max_reach = l1 + l2 - cfg.eps
+    let target = hip.add(math.Vec3.new(0.0, -2.0, 0.0))
+    let res = solve_two_bone_ik(hip, knee, ankle, target, math.Vec3.Z, cfg)
+    assert res.stretch == 1.0
+    assert res.clamped
+    assert (res.knee.distance(hip) - l1).abs() < 0.001
+    assert (res.ankle.distance(res.knee) - l2).abs() < 0.001
+    assert res.ankle.distance(hip) <= max_reach + 0.001
+
+    // Exact 0.5 m straight segments targeting 2.0 m.
+    let s_hip = math.Vec3.new(0.0, 1.0, 0.0)
+    let s_knee = math.Vec3.new(0.0, 0.5, 0.0)
+    let s_ankle = math.Vec3.new(0.0, 0.0, 0.0)
+    let s_res = solve_two_bone_ik(s_hip, s_knee, s_ankle, math.Vec3.new(0.0, -1.0, 0.0), math.Vec3.Z, cfg)
+    assert s_res.stretch == 1.0
+    assert s_res.clamped
+    assert (s_res.knee.distance(s_hip) - 0.5).abs() < 0.001
+    assert (s_res.ankle.distance(s_res.knee) - 0.5).abs() < 0.001
+    assert s_res.ankle.distance(s_hip) <= (1.0 - cfg.eps) + 0.001
+    assert (s_res.ankle.distance(s_hip) - (1.0 - cfg.eps)).abs() < 0.001
+}
+
+test "ik_bone_world_rots and apply_leg_ik match TRS root when using matrix Bone.fixed root" {
+    let root_scl = math.Vec3.splat(2.0)
+    let root_rot = math.Quat.from_rotation_y(PI * 0.5)
+    let root_pos = math.Vec3.new(0.0, 0.1, 0.0)
+    let root_mat = math.Transform.from_scale_rotation_translation(root_scl, root_rot, root_pos)
+
+    let m_trs = Model {
+        bones: [
+            Bone { name: "root", parent: .None, move_by: root_pos, turn: root_rot, scale: root_scl },
+            Bone { name: "pelvis", parent: .Some(0), move_by: math.Vec3.new(0.0, 0.45, 0.0) },
+            Bone { name: "l_thigh", parent: .Some(1), move_by: math.Vec3.new(0.05, 0.0, 0.0) },
+            Bone { name: "l_shin", parent: .Some(2), move_by: math.Vec3.new(0.0, -0.225, 0.0) },
+            Bone { name: "l_foot", parent: .Some(3), move_by: math.Vec3.new(0.0, -0.225, 0.0) },
+        ],
+    }
+    let m_fix = Model {
+        bones: [
+            Bone { name: "root", parent: .None, fixed: .Some(root_mat) },
+            Bone { name: "pelvis", parent: .Some(0), move_by: math.Vec3.new(0.0, 0.45, 0.0) },
+            Bone { name: "l_thigh", parent: .Some(1), move_by: math.Vec3.new(0.05, 0.0, 0.0) },
+            Bone { name: "l_shin", parent: .Some(2), move_by: math.Vec3.new(0.0, -0.225, 0.0) },
+            Bone { name: "l_foot", parent: .Some(3), move_by: math.Vec3.new(0.0, -0.225, 0.0) },
+        ],
+    }
+
+    let trs_moves = [b.move_by for b in m_trs.bones]
+    let trs_turns = [b.turn for b in m_trs.bones]
+    let trs_scales = [b.scale for b in m_trs.bones]
+    let fix_moves = [b.move_by for b in m_fix.bones]
+    let fix_turns = [b.turn for b in m_fix.bones]
+    let fix_scales = [b.scale for b in m_fix.bones]
+
+    // Target in model space (rotated +90 deg Y means +Z local swings toward +X model space).
+    let target = math.Vec3.new(0.24, 0.24, -0.10)
+    let pole = math.Vec3.X
+    let cfg = TwoBoneConfig {}
+    apply_leg_ik(m_trs, mut trs_moves, mut trs_turns, trs_scales, 2, 3, 4, target, pole, cfg)
+    apply_leg_ik(m_fix, mut fix_moves, mut fix_turns, fix_scales, 2, 3, 4, target, pole, cfg)
+
+    let (w_trs, r_trs) = ik_bone_world_rots(m_trs, trs_moves, trs_turns, trs_scales)
+    let (w_fix, r_fix) = ik_bone_world_rots(m_fix, fix_moves, fix_turns, fix_scales)
+    assert w_fix[4].translation.distance(target) < 0.002
+    for i in 0..m_trs.bones.len() {
+        assert w_trs[i].translation.distance(w_fix[i].translation) < 0.001
+        let qd = r_trs[i].mul(r_fix[i].inverse()).normalize_or_identity()
+        let ang = 2.0 * std.f32.atan2(math.Vec3.new(qd.x, qd.y, qd.z).length(), qd.w.abs())
+        assert ang < 0.001
+    }
+
+    // Negative determinant reflection matrix must decompose to a valid proper rotation quaternion.
+    let refl = math.Transform.from_scale_rotation_translation(math.Vec3.new(-1.0, 1.0, 1.0), root_rot, root_pos)
+    let q_refl = ik_decompose_rot(refl)
+    let qd_r = q_refl.mul(root_rot.inverse()).normalize_or_identity()
+    let ang_r = 2.0 * std.f32.atan2(math.Vec3.new(qd_r.x, qd_r.y, qd_r.z).length(), qd_r.w.abs())
+    assert ang_r < 0.001
+}
+
+test "apply_leg_ik handles rotated helper twist bones between thigh/shin and shin/foot" {
+    let tw1 = math.Quat.from_rotation_y(35.0 * PI / 180.0).mul(math.Quat.from_rotation_z(15.0 * PI / 180.0)).normalize_or_identity()
+    let tw2 = math.Quat.from_rotation_y(-28.0 * PI / 180.0).mul(math.Quat.from_rotation_z(-12.0 * PI / 180.0)).normalize_or_identity()
+    let shin_local = tw1.inverse().mul_vec3(math.Vec3.new(0.0, -0.225, 0.0))
+    let foot_local = tw2.inverse().mul_vec3(math.Vec3.new(0.0, -0.225, 0.0))
+    let m = Model {
+        bones: [
+            Bone { name: "pelvis", parent: .None, move_by: math.Vec3.new(0.0, 0.90, 0.0) },
+            Bone { name: "l_thigh", parent: .Some(0), move_by: math.Vec3.new(0.10, 0.0, 0.0) },
+            Bone { name: "l_thigh_twist", parent: .Some(1), move_by: math.Vec3.new(0.0, -0.225, 0.0), turn: tw1 },
+            Bone { name: "l_shin", parent: .Some(2), move_by: shin_local, turn: tw1.inverse() },
+            Bone { name: "l_shin_twist", parent: .Some(3), move_by: math.Vec3.new(0.0, -0.225, 0.0), turn: tw2 },
+            Bone { name: "l_foot", parent: .Some(4), move_by: foot_local, turn: tw2.inverse() },
+        ],
+    }
+    let moves = [b.move_by for b in m.bones]
+    let turns = [b.turn for b in m.bones]
+    let scales = [b.scale for b in m.bones]
+    let (_, rots_before) = ik_bone_world_rots(m, moves, turns, scales)
+    let foot_rot_before = rots_before[5]
+    let target = math.Vec3.new(0.12, 0.14, 0.24)
+
+    apply_leg_ik(m, mut moves, mut turns, scales, 1, 3, 5, target, math.Vec3.Z, TwoBoneConfig {})
+    let (world_after, rots_after) = ik_bone_world_rots(m, moves, turns, scales)
+    let foot_err = world_after[5].translation.distance(target)
+    let q_foot = rots_after[5].mul(foot_rot_before.inverse()).normalize_or_identity()
+    let foot_ang = 2.0 * std.f32.atan2(math.Vec3.new(q_foot.x, q_foot.y, q_foot.z).length(), q_foot.w.abs())
+    assert foot_err < 0.002
+    assert foot_ang < 0.002
+    assert world_after[3].translation.z > 0.05
+
+    // Stretched reach must scale helper twist translations proportionally as well.
+    let s_moves = [b.move_by for b in m.bones]
+    let s_turns = [b.turn for b in m.bones]
+    let s_scales = [b.scale for b in m.bones]
+    let over_target = math.Vec3.new(0.10, -0.02, 0.0)
+    let s_cfg = TwoBoneConfig { soft_zone: 0.0, max_stretch: 0.05, eps: 0.001 }
+    apply_leg_ik(m, mut s_moves, mut s_turns, s_scales, 1, 3, 5, over_target, math.Vec3.Z, s_cfg)
+    let (sw_after, sr_after) = ik_bone_world_rots(m, s_moves, s_turns, s_scales)
+    assert sw_after[5].translation.distance(over_target) < 0.002
+    let q_sfoot = sr_after[5].mul(foot_rot_before.inverse()).normalize_or_identity()
+    let sfoot_ang = 2.0 * std.f32.atan2(math.Vec3.new(q_sfoot.x, q_sfoot.y, q_sfoot.z).length(), q_sfoot.w.abs())
+    assert sfoot_ang < 0.002
+    assert s_moves[2].length() > moves[2].length()
+    assert s_moves[4].length() > moves[4].length()
 }
 
 test "apply_leg_ik updates hierarchical leg turns to reach target in model space" {

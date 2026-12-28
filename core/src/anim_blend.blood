@@ -535,8 +535,17 @@ pub fn blend_masked(base: LocalPose, overlay: LocalPose, mask: [f32], weight: f3
     out
 }
 
+priv fn ab_safe_scale_ratio(num: f32, den: f32) -> f32 {
+    let safe_den = if den.abs() < AB_MIN_SCALE {
+        if den < 0.0 { -AB_MIN_SCALE } else { AB_MIN_SCALE }
+    } else {
+        den
+    }
+    num / safe_den
+}
+
 /// Computes an additive delta pose relative to `ref_pose`:
-/// `dT = pose.T - ref.T`, `dR = conj(ref.R) * pose.R`, `dS = pose.S / max(ref.S, 1e-5)`.
+/// `dT = pose.T - ref.T`, `dR = conj(ref.R) * pose.R`, `dS = pose.S / ref.S` (sign-preserving zero guard).
 pub fn make_additive_delta(pose: LocalPose, ref_pose: LocalPose) -> LocalPose {
     let n = pose.moves.len()
     let out = LocalPose {
@@ -551,9 +560,9 @@ pub fn make_additive_delta(pose: LocalPose, ref_pose: LocalPose) -> LocalPose {
         out.moves[i] = pose.moves[i].sub(rt)
         out.turns[i] = rr.conjugate().mul(pose.turns[i].normalize_or_identity()).normalize_or_identity()
         out.scales[i] = math.Vec3.new(
-            pose.scales[i].x / rs.x.max(AB_MIN_SCALE),
-            pose.scales[i].y / rs.y.max(AB_MIN_SCALE),
-            pose.scales[i].z / rs.z.max(AB_MIN_SCALE),
+            ab_safe_scale_ratio(pose.scales[i].x, rs.x),
+            ab_safe_scale_ratio(pose.scales[i].y, rs.y),
+            ab_safe_scale_ratio(pose.scales[i].z, rs.z),
         )
     }
     out

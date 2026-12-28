@@ -79,6 +79,75 @@ priv fn ik_hash01(seed: u64, salt: u64) -> f32 {
     ((x ^ (x >> 31)) >> 40).to_f32() / 16777216.0
 }
 
+priv fn ik_decompose_rot(t: math.Transform) -> math.Quat {
+    let sx = t.x_axis.length()
+    let sy = t.y_axis.length()
+    let sz = t.z_axis.length()
+    let c0 = if sx > 1.0e-6 { t.x_axis.scale(1.0 / sx) } else { math.Vec3.X }
+    let c1 = if sy > 1.0e-6 { t.y_axis.scale(1.0 / sy) } else { math.Vec3.Y }
+    let c2 = if sz > 1.0e-6 { t.z_axis.scale(1.0 / sz) } else { math.Vec3.Z }
+    if c0.dot(c1.cross(c2)) < 0.0 {
+        c0 = c0.scale(-1.0)
+    }
+    let m00 = c0.x; let m01 = c1.x; let m02 = c2.x
+    let m10 = c0.y; let m11 = c1.y; let m12 = c2.y
+    let m20 = c0.z; let m21 = c1.z; let m22 = c2.z
+    let tr = m00 + m11 + m22
+    let q = if tr > 0.0 {
+        let s = (tr + 1.0).max(0.0).sqrt() * 2.0
+        if s > 1.0e-6 {
+            math.Quat.from_xyzw((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s)
+        } else {
+            math.Quat.IDENTITY
+        }
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).max(0.0).sqrt() * 2.0
+        if s > 1.0e-6 {
+            math.Quat.from_xyzw(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+        } else {
+            math.Quat.IDENTITY
+        }
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).max(0.0).sqrt() * 2.0
+        if s > 1.0e-6 {
+            math.Quat.from_xyzw((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s)
+        } else {
+            math.Quat.IDENTITY
+        }
+    } else {
+        let s = (1.0 + m22 - m00 - m11).max(0.0).sqrt() * 2.0
+        if s > 1.0e-6 {
+            math.Quat.from_xyzw((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s)
+        } else {
+            math.Quat.IDENTITY
+        }
+    }
+    q.normalize_or_identity()
+}
+
+priv fn ik_scale_chain_moves(m: Model, mut moves: Vec<math.Vec3>, anc: u64, leaf: u64, factor: f32) {
+    let n = m.bones.len()
+    let chain: Vec<u64> = []
+    let cur: Option<u64> = .Some(leaf)
+    let found = false
+    for _ in 0..n {
+        let .Some(idx) = cur else { break }
+        if idx == anc {
+            found = true
+            break
+        }
+        if idx >= n { break }
+        chain.push(idx)
+        cur = m.bones[idx].parent
+    }
+    if !found { return }
+    for idx in chain {
+        if m.bones[idx].fixed.is_none() && idx < moves.len() {
+            moves[idx] = moves[idx].scale(factor)
+        }
+    }
+}
+
 priv fn ik_bone_world_rots(m: Model, moves: [math.Vec3], turns: [math.Quat], scales: [math.Vec3]) -> (Vec<math.Transform>, Vec<math.Quat>) {
     let n = m.bones.len()
     let world: Vec<math.Transform> = []
@@ -86,8 +155,13 @@ priv fn ik_bone_world_rots(m: Model, moves: [math.Vec3], turns: [math.Quat], sca
     for i in 0..n {
         let b = m.bones[i]
         let own = b.fixed ?? math.Transform.from_scale_rotation_translation(scales[i], turns[i], moves[i])
+        let local_rot = if b.fixed is .Some(mat) {
+            ik_decompose_rot(mat)
+        } else {
+            turns[i].normalize_or_identity()
+        }
         let w = if b.parent is .Some(p) && p < i { world[p].mul(own) } else { own }
-        let r = if b.parent is .Some(p) && p < i { rots[p].mul(turns[i]).normalize_or_identity() } else { turns[i].normalize_or_identity() }
+        let r = if b.parent is .Some(p) && p < i { rots[p].mul(local_rot).normalize_or_identity() } else { local_rot }
         world.push(w)
         rots.push(r)
     }
@@ -170,6 +244,10 @@ pub fn solve_two_bone_ik(
         d_eff = min_reach
         clamped = true
     }
+    if d_eff > max_reach {
+        d_eff = max_reach
+        clamped = true
+    }
 
     let stretch: f32 = 1.0
     if d_raw > soft_start {
@@ -181,6 +259,9 @@ pub fn solve_two_bone_ik(
                 clamped = true
             } else {
                 stretch = desired_s
+                if d_raw >= min_reach {
+                    clamped = false
+                }
             }
         } else if d_raw > d_eff + 1.0e-6 {
             clamped = true
@@ -231,6 +312,7 @@ pub fn apply_leg_ik(
     let n = m.bones.len()
     if hip_idx >= n || knee_idx >= n || foot_idx >= n { return }
     if moves.len() < n || turns.len() < n || scales.len() < n { return }
+    if m.bones[hip_idx].fixed.is_some() || m.bones[knee_idx].fixed.is_some() { return }
 
     let (world, rots) = ik_bone_world_rots(m, moves, turns, scales)
     let hip_pos = world[hip_idx].translation
@@ -239,17 +321,25 @@ pub fn apply_leg_ik(
 
     let res = solve_two_bone_ik(hip_pos, knee_pos, ankle_pos, target_model, pole_model, cfg)
 
-    let parent_rot = if m.bones[hip_idx].parent is .Some(p) && p < n { rots[p] } else { math.Quat.IDENTITY }
+    let hip_parent_rot = if m.bones[hip_idx].parent is .Some(p) && p < n { rots[p] } else { math.Quat.IDENTITY }
     let hip_new_world = res.upper_rot.mul(rots[hip_idx]).normalize_or_identity()
     let knee_new_world = res.lower_rot.mul(rots[knee_idx]).normalize_or_identity()
 
-    turns[hip_idx] = parent_rot.inverse().mul(hip_new_world).normalize_or_identity()
-    turns[knee_idx] = hip_new_world.inverse().mul(knee_new_world).normalize_or_identity()
-    turns[foot_idx] = knee_new_world.inverse().mul(rots[foot_idx]).normalize_or_identity()
+    turns[hip_idx] = hip_parent_rot.inverse().mul(hip_new_world).normalize_or_identity()
+
+    let (_, rots1) = ik_bone_world_rots(m, moves, turns, scales)
+    let knee_parent_rot = if m.bones[knee_idx].parent is .Some(p) && p < n { rots1[p] } else { math.Quat.IDENTITY }
+    turns[knee_idx] = knee_parent_rot.inverse().mul(knee_new_world).normalize_or_identity()
+
+    if m.bones[foot_idx].fixed.is_none() {
+        let (_, rots2) = ik_bone_world_rots(m, moves, turns, scales)
+        let foot_parent_rot = if m.bones[foot_idx].parent is .Some(p) && p < n { rots2[p] } else { math.Quat.IDENTITY }
+        turns[foot_idx] = foot_parent_rot.inverse().mul(rots[foot_idx]).normalize_or_identity()
+    }
 
     if res.stretch > 1.0 + 1.0e-6 {
-        moves[knee_idx] = moves[knee_idx].scale(res.stretch)
-        moves[foot_idx] = moves[foot_idx].scale(res.stretch)
+        ik_scale_chain_moves(m, mut moves, hip_idx, knee_idx, res.stretch)
+        ik_scale_chain_moves(m, mut moves, knee_idx, foot_idx, res.stretch)
     }
 }
 
