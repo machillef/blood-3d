@@ -1,0 +1,137 @@
+/// CLI entry point for the pure-Blood local HTTP Studio server (`b3d-studio`).
+namespace b3d_studio
+
+struct CliOptions {
+    port: u16 = 4173
+    dirs: Vec<str> = []
+    no_vault: bool = false
+    ui_dir: str = "studio/ui"
+    wasm_path: str = "build/studio.wasm"
+    print_url: bool = false
+    help: bool = false
+}
+
+fn usage() -> str {
+    "Usage: b3d-studio [OPTIONS]
+  --port PORT       Loopback port to bind on 127.0.0.1 (default: 4173; 0 = ephemeral)
+  --dir PATH        Scan folder recursively for .glb files or add a single .glb (repeatable)
+  --no-vault        Skip querying blood-vault
+  --ui-dir PATH     Directory containing index.html, studio.css, studio.js, studio-host.js (default: studio/ui)
+  --wasm PATH       Path to studio.wasm (default: build/studio.wasm)
+  --print-url       Emit startup URL JSON line to stdout and flush
+  -h, --help        Show this help"
+}
+
+fn parse_port(s: str) -> Result<u16, str> {
+    let n = (try std.num.parse_u64(s.trim())).ok() ?? { return .Err("invalid port '$s'") }
+    if n > 65535 { return .Err("port out of range (0..65535): $s") }
+    .Ok(n.to_u16())
+}
+
+fn parse_args(args: [str]) -> Result<CliOptions, str> {
+    let opts = CliOptions {}
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i]
+        if a == "-h" || a == "--help" {
+            opts.help = true
+            return .Ok(opts)
+        } else if a == "--no-vault" {
+            opts.no_vault = true
+        } else if a == "--print-url" {
+            opts.print_url = true
+        } else if a == "--port" {
+            if i + 1 >= args.len() { return .Err("--port requires a numeric argument") }
+            i += 1
+            let .Ok(p) = parse_port(args[i]) else { return .Err("invalid --port value '${args[i]}'") }
+            opts.port = p
+        } else if a.starts_with("--port=") {
+            let .Ok(p) = parse_port(a[7..a.len()].clone()) else { return .Err("invalid --port value") }
+            opts.port = p
+        } else if a == "--dir" {
+            if i + 1 >= args.len() { return .Err("--dir requires a path argument") }
+            i += 1
+            opts.dirs.push(args[i].clone())
+        } else if a.starts_with("--dir=") {
+            opts.dirs.push(a[6..a.len()].clone())
+        } else if a == "--ui-dir" {
+            if i + 1 >= args.len() { return .Err("--ui-dir requires a path argument") }
+            i += 1
+            opts.ui_dir = args[i].clone()
+        } else if a.starts_with("--ui-dir=") {
+            opts.ui_dir = a[9..a.len()].clone()
+        } else if a == "--wasm" {
+            if i + 1 >= args.len() { return .Err("--wasm requires a path argument") }
+            i += 1
+            opts.wasm_path = args[i].clone()
+        } else if a.starts_with("--wasm=") {
+            opts.wasm_path = a[7..a.len()].clone()
+        } else {
+            return .Err("unknown option '$a' (try --help)")
+        }
+        i += 1
+    }
+    .Ok(opts)
+}
+
+pub fn main() {
+    provide { std.sys.Host } {
+        std.sys.Process.ignore_sigpipe()
+        let args = std.os.args()
+        let opts = match parse_args(args) {
+            .Ok(o) => o,
+            .Err(msg) => {
+                std.sys.Stdio.eprintln("error: $msg")
+                std.sys.Process.exit(1)
+                return
+            }
+        }
+        if opts.help {
+            if (try std.sys.Stdio.write_out(std.bytes.of_str("${usage()}\n"))) is .Err(_) {}
+            return
+        }
+
+        let token = (try generate_token()).ok() ?? {
+            std.sys.Stdio.eprintln("error: failed to generate random session token")
+            std.sys.Process.exit(1)
+            return
+        }
+
+        let bound = match try bind_loopback(opts.port) {
+            .Ok(b) => move b,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("error: failed to bind 127.0.0.1:${opts.port}: ${e.path}")
+                std.sys.Process.exit(1)
+                return
+            }
+        }
+        let actual_port = bound.port
+
+        let cache_dir = default_cache_dir()
+        let cat = build_catalog(opts.dirs, opts.no_vault, cache_dir)
+        let cfg = ServerConfig {
+            port: actual_port,
+            token: token.clone(),
+            ui_dir: opts.ui_dir,
+            wasm_path: opts.wasm_path,
+        }
+
+        let url = "http://127.0.0.1:$actual_port/#token=$token"
+        if opts.print_url {
+            let line = b3d.obj()
+                .put("url", b3d.text(url))
+                .put("port", b3d.count(actual_port.to_u64()))
+                .put("token", b3d.text(token))
+                .done()
+                .encode()
+            if (try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))) is .Err(_) {}
+        } else {
+            std.sys.Stdio.eprintln("blood-studio listening on $url")
+            std.sys.Stdio.eprintln("catalog: ${cat.assets.len()} assets (vault_available=${cat.vault_available})")
+        }
+
+        let BoundListener { fd: listener, port: _ } = move bound
+        serve_loop(listener, mut cat, cfg)
+        if (try std.sys.Net.close(move listener)) is .Err(_) {}
+    }
+}

@@ -1,0 +1,269 @@
+/// Unit tests and real loopback TCP integration test for `b3d_studio`.
+namespace b3d_studio
+
+fn make_minimal_biped_glb() -> Vec<u8> fails { b3d.Fault } {
+    // Compact 8-bone humanoid rig exported through b3d.write_glb_ex (rig: true) so
+    // it fits comfortably in a single-threaded loopback socket buffer while exercising
+    // full b3d.read_glb + b3d.detect_humanoid_map classification.
+    let part = b3d.Part { verts: [], index: [0, 1, 2], material: 0, skinned: true }
+    let w: u32 = 255
+    part.vertex(math.Vec3.new(-0.15, 0.0, 0.0), math.Vec3.Z, 0.0, 0.0, 0xffffffffu32, 0u32, w)
+    part.vertex(math.Vec3.new(0.15, 0.0, 0.0), math.Vec3.Z, 1.0, 0.0, 0xffffffffu32, 0u32, w)
+    part.vertex(math.Vec3.new(0.0, 1.75, 0.0), math.Vec3.Z, 0.5, 1.0, 0xffffffffu32, 0u32, w)
+
+    let bones: Vec<b3d.Bone> = [
+        b3d.Bone { name: "root", parent: .None },
+        b3d.Bone { name: "pelvis", parent: .Some(0), move_by: math.Vec3.new(0.0, 0.95, 0.0), mesh: .Some(0), skin: .Some(0) },
+        b3d.Bone { name: "l_thigh", parent: .Some(1), move_by: math.Vec3.new(0.10, -0.05, 0.0) },
+        b3d.Bone { name: "l_shin", parent: .Some(2), move_by: math.Vec3.new(0.0, -0.45, 0.0) },
+        b3d.Bone { name: "l_foot", parent: .Some(3), move_by: math.Vec3.new(0.0, -0.40, 0.0) },
+        b3d.Bone { name: "r_thigh", parent: .Some(1), move_by: math.Vec3.new(-0.10, -0.05, 0.0) },
+        b3d.Bone { name: "r_shin", parent: .Some(5), move_by: math.Vec3.new(0.0, -0.45, 0.0) },
+        b3d.Bone { name: "r_foot", parent: .Some(6), move_by: math.Vec3.new(0.0, -0.40, 0.0) },
+    ]
+    let model = b3d.Model {
+        materials: [b3d.Material {}],
+        images: [],
+        meshes: [b3d.Mesh { name: "body", parts: [part] }],
+        bones,
+        skins: [],
+        clips: [b3d.Clip { name: "walk", length: 1.0, tracks: [] }],
+    }
+    let bind = model.pose(.None, 0.0)
+    let joints: Vec<u64> = [i for i in 0..model.bones.len()]
+    let inverse: Vec<math.Transform> = [bind[i].try_inverse() ?? math.Transform.IDENTITY for i in 0..model.bones.len()]
+    model.skins.push(b3d.Skin { joints, inverse })
+
+    let lib = b3d.Library.new()
+    lib.models.push(model)
+    let scene = b3d.Scene {
+        name: "biped_fixture",
+        nodes: [
+            b3d.Node { id: "hero", shape: .Model { file: "hero.glb" } },
+        ],
+    }
+    let cast = b3d.Cast { models: [.Some(0)], troubles: [] }
+    let posed = b3d.pose(scene, lib, cast)
+    b3d.write_glb_ex(scene, lib, cast, posed, b3d.ExportOptions { rig: true, cameras: false, lights: false })?
+}
+
+fn send_and_recv(port: u16, req_bytes: [u8], mut cat: Catalog, cfg: ServerConfig, listener: std.os.Fd) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let client = std.sys.Net.connect(addr, .None)?
+    if (try std.sys.Net.send(client, req_bytes)) is .Err(e) {
+        let _ = try std.sys.Net.close(move client)
+        fail e
+    }
+    let srv = match try std.sys.Net.accept(listener) {
+        .Ok(s) => move s,
+        .Err(e) => {
+            let _ = try std.sys.Net.close(move client)
+            fail e
+        }
+    }
+    handle_connection(move srv, mut cat, cfg)
+
+    let out = std.bytes.Bytes.with_capacity(4096)
+    let recv_err: Option<std.sys.IoError> = .None
+    loop {
+        match try std.sys.Net.recv_upto(client, mut out, 65536) {
+            .Ok(got) => { if got == 0 { break } }
+            .Err(e) => { recv_err = .Some(e); break }
+        }
+    }
+    let _ = try std.sys.Net.close(move client)
+    if recv_err is .Some(e) { fail e }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn split_http_response(resp: [u8]) -> (str, Vec<u8>) {
+    let sep: Option<u64> = .None
+    if resp.len() >= 4 {
+        for i in 0..(resp.len() - 3) {
+            if resp[i] == 13 && resp[i + 1] == 10 && resp[i + 2] == 13 && resp[i + 3] == 10 {
+                sep = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(idx) = sep else { return ("", resp.to_vec()) }
+    let head = std.text.from_utf8_lossy(resp[0..idx])
+    let body = resp[idx + 4..resp.len()].to_vec()
+    (head, body)
+}
+
+test "host, origin, token and filename security checks" {
+    assert is_valid_host("127.0.0.1:4173", 4173)
+    assert is_valid_host("localhost:4173", 4173)
+    assert is_valid_host("LOCALHOST:4173", 4173)
+    assert !is_valid_host("evil.example:4173", 4173)
+    assert !is_valid_host("127.0.0.1:9999", 4173)
+    assert !is_valid_host("127.0.0.1", 4173)
+
+    assert is_valid_origin("http://127.0.0.1:4173", 4173)
+    assert is_valid_origin("http://localhost:4173", 4173)
+    assert !is_valid_origin("https://127.0.0.1:4173", 4173)
+    assert !is_valid_origin("http://evil.example:4173", 4173)
+
+    assert tokens_equal("deadbeef", "deadbeef")
+    assert !tokens_equal("deadbeef", "deadbeee")
+    assert !tokens_equal("", "")
+    assert !tokens_equal("abc", "abcd")
+
+    assert sanitize_filename("../../etc/passwd\r\nX: y") == "passwdX y"
+    assert sanitize_filename("Hero_01.glb") == "Hero_01.glb"
+    assert sanitize_filename("..") == "upload.glb"
+}
+
+test "derive_project_and_category extracts project and category cleanly" {
+    let (p1, c1) = derive_project_and_category("/tmp/projects/arcane-td/art/enemies/goblin.glb")
+    assert p1 == "arcane-td"
+    assert c1 == "enemies"
+
+    let (p2, c2) = derive_project_and_category("/tmp/demo_pack/models/chair.glb")
+    assert p2 == "demo_pack"
+    assert c2 == "models"
+}
+
+test "fast GLB JSON header inspection classifies static, custom, humanoid, compressed and skips meshless" {
+    let meshless = "{\"asset\":{\"version\":\"2.0\"},\"animations\":[{\"name\":\"idle\"}]}"
+    assert inspect_glb_json_bytes(std.bytes.of_str(meshless), 0.0).is_none()
+
+    let static_doc = "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"accessors\":[{\"min\":[0,0,0],\"max\":[1,2.5,1]}]}"
+    let .Some(sinfo) = inspect_glb_json_bytes(std.bytes.of_str(static_doc), 0.0) else { assert false; return }
+    assert sinfo.rig == "static"
+    assert !sinfo.compressed
+    assert (sinfo.height_m - 2.5).abs() < 0.01
+
+    let custom_doc = "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{}]}],\"skins\":[{\"joints\":[0,1]}],\"nodes\":[{\"name\":\"tentacle_0\"},{\"name\":\"tentacle_1\"}],\"extensionsUsed\":[\"EXT_meshopt_compression\"],\"animations\":[{\"name\":\"\"}]}"
+    let .Some(cinfo) = inspect_glb_json_bytes(std.bytes.of_str(custom_doc), 1.4) else { assert false; return }
+    assert cinfo.rig == "custom"
+    assert cinfo.compressed
+    assert cinfo.bones == 2
+    assert cinfo.clips.len() == 1 && cinfo.clips[0] == "clip_0"
+    assert (cinfo.height_m - 1.4).abs() < 0.01
+
+    let hum_doc = "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{}]}],\"skins\":[{\"joints\":[0]}],\"nodes\":[{\"name\":\"mixamorig:Hips\"},{\"name\":\"mixamorig:LeftUpLeg\"},{\"name\":\"mixamorig:LeftLeg\"},{\"name\":\"mixamorig:LeftFoot\"},{\"name\":\"mixamorig:RightUpLeg\"},{\"name\":\"mixamorig:RightLeg\"},{\"name\":\"mixamorig:RightFoot\"}],\"animations\":[{\"name\":\"Walk\"}]}"
+    let .Some(hinfo) = inspect_glb_json_bytes(std.bytes.of_str(hum_doc), 0.0) else { assert false; return }
+    assert hinfo.rig == "humanoid"
+    assert hinfo.clips.len() == 1 && hinfo.clips[0] == "Walk"
+}
+
+test "procedural builtin thumbnail produces valid PNG signature" {
+    let png = render_builtin_thumb("sentinel")
+    assert png.len() > 100
+    assert png[0] == 0x89 && png[1] == 0x50 && png[2] == 0x4E && png[3] == 0x47
+}
+
+fn run_loopback_scenarios(tmp_dir_path: str, cache_dir: str, port: u16, listener: std.os.Fd) needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed, b3d.Fault } {
+    let token = generate_token()?
+    assert token.len() == 32
+
+    let cat = build_catalog([], true, cache_dir)
+    assert cat.assets.len() == 3
+    assert !cat.vault_available
+
+    let cfg = ServerConfig {
+        port,
+        token: token.clone(),
+        ui_dir: tmp_dir_path.clone(),
+        wasm_path: std.path.join(tmp_dir_path, "studio.wasm"),
+    }
+
+    // 1. Bad Host -> 403 Forbidden
+    let bad_host = std.bytes.of_str("GET /api/assets HTTP/1.1\r\nHost: evil.example:$port\r\nX-Studio-Token: $token\r\n\r\n")
+    let (h1, _) = split_http_response(send_and_recv(port, bad_host, mut cat, cfg, listener)?)
+    assert h1.starts_with("HTTP/1.1 403")
+    assert h1.contains("X-Content-Type-Options: nosniff")
+
+    // 1b. Bad Origin -> 403 Forbidden
+    let bad_origin = std.bytes.of_str("GET /api/assets HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://evil.example:$port\r\nX-Studio-Token: $token\r\n\r\n")
+    let (h1b, _) = split_http_response(send_and_recv(port, bad_origin, mut cat, cfg, listener)?)
+    assert h1b.starts_with("HTTP/1.1 403")
+
+    // 1c. Path traversal outside allowlist -> 404 Not Found
+    let trav = std.bytes.of_str("GET /../workspace.blood HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+    let (h1c, _) = split_http_response(send_and_recv(port, trav, mut cat, cfg, listener)?)
+    assert h1c.starts_with("HTTP/1.1 404")
+
+    // 1d. GET /api/asset/builtin:sentinel -> 400 Bad Request
+    let get_bi = std.bytes.of_str("GET /api/asset/builtin:sentinel HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\n\r\n")
+    let (h1d, _) = split_http_response(send_and_recv(port, get_bi, mut cat, cfg, listener)?)
+    assert h1d.starts_with("HTTP/1.1 400")
+
+    // 2. Missing token -> 401 Unauthorized + Cache-Control: no-store
+    let no_tok = std.bytes.of_str("GET /api/assets HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+    let (h2, _) = split_http_response(send_and_recv(port, no_tok, mut cat, cfg, listener)?)
+    assert h2.starts_with("HTTP/1.1 401")
+    assert h2.contains("Cache-Control: no-store")
+
+    // 3. GET /api/assets -> 200 JSON with 3 builtins
+    let get_assets = std.bytes.of_str("GET /api/assets HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\n\r\n")
+    let (h3, b3) = split_http_response(send_and_recv(port, get_assets, mut cat, cfg, listener)?)
+    assert h3.starts_with("HTTP/1.1 200")
+    let j3 = std.text.from_utf8(b3)?
+    assert j3.contains("\"id\":\"builtin:sentinel\"")
+    assert j3.contains("\"id\":\"builtin:heavy\"")
+    assert j3.contains("\"id\":\"builtin:stalker\"")
+    assert j3.contains("\"vault_available\":false")
+
+    // 4. POST /api/upload with pure-Blood biped GLB -> 200 with "rig":"humanoid" and id u0001
+    let biped_glb = make_minimal_biped_glb()?
+    let up_hdr = std.bytes.Bytes.new()
+    up_hdr.push_str("POST /api/upload HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\nX-Filename: sentinel_test.glb\r\nContent-Length: ${biped_glb.len()}\r\n\r\n")
+    up_hdr.push_bytes(biped_glb)
+    let (h4, b4) = split_http_response(send_and_recv(port, up_hdr.view_of(), mut cat, cfg, listener)?)
+    assert h4.starts_with("HTTP/1.1 200")
+    let j4 = std.text.from_utf8(b4)?
+    assert j4.contains("\"id\":\"u0001\"")
+    assert j4.contains("\"rig\":\"humanoid\"")
+
+    // 5. GET /api/asset/u0001 -> 200 valid GLB bytes
+    let get_u1 = std.bytes.of_str("GET /api/asset/u0001 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\n\r\n")
+    let (h5, b5) = split_http_response(send_and_recv(port, get_u1, mut cat, cfg, listener)?)
+    assert h5.starts_with("HTTP/1.1 200")
+    assert h5.contains("Content-Type: model/gltf-binary")
+    assert h5.contains("X-Asset-Rig: humanoid")
+    assert has_glb_v2_magic(b5)
+
+    // 6. GET /api/thumb/builtin:sentinel?token=... -> 200 valid PNG
+    let get_th = std.bytes.of_str("GET /api/thumb/builtin:sentinel?token=$token HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
+    let (h6, b6) = split_http_response(send_and_recv(port, get_th, mut cat, cfg, listener)?)
+    assert h6.starts_with("HTTP/1.1 200")
+    assert h6.contains("Content-Type: image/png")
+    assert b6.len() > 100
+    assert b6[0] == 0x89 && b6[1] == 0x50 && b6[2] == 0x4E && b6[3] == 0x47
+}
+
+test "loopback TCP integration covers auth, catalog, upload, asset fetch, and builtin thumb" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("b3d-studio-test-")?
+        let tmp_dir_path = tmp.path()
+        let cache_dir = std.path.join(tmp_dir_path, "cache")
+        if (try std.sys.Fs.make_dir_all(cache_dir)) is .Err(e) {
+            tmp.close_quiet()
+            fail e
+        }
+        let bound = match try bind_loopback(0) {
+            .Ok(b) => move b,
+            .Err(e) => {
+                tmp.close_quiet()
+                fail e
+            }
+        }
+        let port = bound.port
+        let BoundListener { fd: listener, port: _ } = move bound
+        let err_msg = ""
+        try {
+            run_loopback_scenarios(tmp_dir_path, cache_dir, port, listener)?
+        } catch {
+            std.sys.IoError { path, .. } => { err_msg = "io: $path" }
+            std.os.Errno { code } => { err_msg = "errno: $code" }
+            std.Malformed { .. } => { err_msg = "malformed utf8" }
+            b3d.Fault { code, says, .. } => { err_msg = "$code: $says" }
+        }
+        if (try std.sys.Net.close(move listener)) is .Err(_) {}
+        tmp.close_quiet()
+        assert err_msg == ""
+    }
+}
