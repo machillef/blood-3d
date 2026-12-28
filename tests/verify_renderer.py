@@ -5,32 +5,39 @@
 
 Uses the same Playwright install and B3D_HEADED/B3D_CHROME settings as web-frame.
 """
+import hashlib
 import json
 import math
 import os
 import statistics
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 from test_program import (ROOT, atlas_pair, behind_wall, board, channel, check_channel, check_rain,
-                          check_glass, check_silhouette, inclined_glass,
+                          check_glass, check_priority, check_silhouette, inclined_glass, priority_wall,
                           lacquer, light_chart, pixels, rain_plate, reflected_chart, check_reflected_chart,
                           reflector, rough_reflector, check_spot, spotlight)
 
 
 class Renderer(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(dir=ROOT / "build")
-        self.addCleanup(folder.cleanup)
-        self.dir = Path(folder.name)
+        # A CI runner can retain this small suite until the failure upload.
+        if output := os.environ.get("B3D_SMOKE_DIR"):
+            self.dir = Path(output).resolve() / self._testMethodName
+            self.dir.mkdir(parents=True, exist_ok=False)
+        else:
+            folder = tempfile.TemporaryDirectory(dir=ROOT / "build")
+            self.addCleanup(folder.cleanup)
+            self.dir = Path(folder.name)
         # Starter has six optional actors. Leave them out of the camera's view.
         self.nodes = [dict(id=name, position=[0, 0, -16]) for name in
                       ("hero", "hunter", "gem-0", "gem-1", "gem-2", "gem-3")]
         (self.dir / "hud.css").write_text("#hud {display:none}")
 
-    def picture(self, size, clip, *, camera, sun, quality="high", view="lit", floor=False, haze=0, **more):
+    def picture(self, size, clip, *, camera, sun, quality="high", view="lit", floor=False, haze=0, inspect=None, **more):
         scene = dict(blood3d=1, name="Light study", nodes=self.nodes, camera=camera, sun=sun,
                      floor=dict(show=floor, height=0), environment=dict(zenith="#000000", horizon="#000000",
                      ambient=0, bloom=0, contact=0, haze=haze, clouds=0, probe=1), **more)
@@ -38,10 +45,33 @@ class Renderer(unittest.TestCase):
         src.write_text(json.dumps(scene))
         subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "study"],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        args = ["--inspect", inspect] if inspect else ["--clip", clip]
         subprocess.run(["node", "tools/web-frame.mjs", self.dir / "study.html", self.dir,
-                        "--quality", quality, "--views", view, "--size", size, "--clip", clip],
+                        "--quality", quality, "--views", view, "--size", size, *args],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
+
+    def test_relight_cannot_publish_a_previous_frame_when_packing_fails(self):
+        # A hidden room may share fill slots. The scene and the edit are
+        # both valid separately; the error only surfaces on the trial draw.
+        scene = json.loads((ROOT / "games/starter/scene.json").read_text())
+        scene["nodes"].extend([dict(id="room", hidden=True), dict(id="lamp", parent="room")])
+        scene["lights"] = [dict(id=f"fill-{i}", shadows=False) for i in range(23)]
+        scene["lights"].extend([dict(id="cold", parent="lamp"), dict(id="warm", parent="lamp", shadows=False)])
+        src = self.dir / "scene.json"
+        src.write_text(json.dumps(scene))
+        subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "rooms"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        trials = self.dir / "trials.json"
+        trials.write_text(json.dumps([{"sun": {"intensity": 0}}, {"nodes": [{"id": "room", "hidden": False}]}]))
+        result = subprocess.run(["node", "tools/web-frame.mjs", self.dir / "rooms.html", self.dir,
+                                 "--size", "320x180", "--quality", "high", "--relight", trials],
+                                cwd=ROOT, capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("at most 24 light slots, 25 required", result.stderr)
+        self.assertTrue(json.loads((self.dir / "report.json").read_text())["incomplete"])
+        self.assertNotEqual((self.dir / "lit-0000.png").read_bytes(), (self.dir / "lit-0000-light-1.png").read_bytes())
+        self.assertFalse((self.dir / "lit-0000-light-2.png").exists())
 
     def test_thin_bright_wires_keep_coverage_on_a_shallow_diagonal(self):
         # One metre spans 100 pixels. Each wire crosses many pixel phases
@@ -115,11 +145,211 @@ class Renderer(unittest.TestCase):
         for quality in ("low", "high"):
             check_silhouette(self, self.picture("200x120", "0,60,200,1", quality=quality, **scene)[0])
 
+    def test_priority_silhouette(self):
+        actors, scene = priority_wall()
+        self.nodes.extend(actors)
+        for quality in ("low", "high"):
+            image = self.picture("200x120", None, inspect="actor3,actor4", quality=quality, **scene)
+            check_priority(self, image[60])
+            frame = json.loads((self.dir / "report.json").read_text())["frames"][0]
+            front, behind = frame["coverage"]["subjects"]
+            self.assertGreater(front["visible"], 0)
+            self.assertEqual(behind["visible"], 0)
+            self.assertEqual(behind["blockedBy"], [{"node": "actor3", "pixels": behind["isolated"]}])
+
+    def test_priority_silhouette_under_floor_preserves_cutouts(self):
+        # No ordinary marks. Only the solid can tint the floor. The cutout
+        # fails its alpha test and the glass belongs to a later pass.
+        board(self.dir / "hole.glb", alphaMode="MASK", alphaCutoff=.5,
+              pbrMetallicRoughness=dict(baseColorFactor=[1, 1, 1, .25]))
+        mark = dict(silhouette="#ff0000", silhouette_priority=True)
+        box = dict(kind="box", size=[.75, .7, .25], bevel=0)
+        self.nodes.extend([
+            dict(id="solid", position=[-1.3, -1, 0], shape=box, material=mark),
+            dict(id="cut", position=[0, -1.3, 0], scale=.35, shape=dict(kind="model", file="hole.glb"), material=mark),
+            dict(id="pane", position=[1.3, -1, 0], shape=box, material=dict(mark, opacity=.5)),
+        ])
+        row = self.picture("240x120", "0,60,240,1", floor=True, sun=dict(intensity=0),
+                           camera=dict(eye=[0, 4, 6], target=[0, -.8, 0], fov=30))[0]
+        self.assertGreater(max(r - g for r, g, b in row[:100]), 65)
+        self.assertLess(max(r - g for r, g, b in row[100:]), 6)
+
     def test_glass_is_not_an_opaque_silhouette_blocker(self):
         actors, scene = behind_wall()
         actors[-1]["material"]["opacity"] = 0.5
         self.nodes.extend(actors)
         check_glass(self, self.picture("200x120", "0,60,200,1", **scene)[0])
+
+    def test_camera_depth_attributes_occlusion_and_excludes_glass(self):
+        actors, scene = behind_wall()
+        self.nodes.extend(actors)
+        for glass in (False, True):
+            if glass:
+                actors[-1]["material"]["opacity"] = .5
+            image = self.picture("200x120", None, inspect="actor0,actor3,actor4,wall", **scene)
+            (check_glass if glass else check_silhouette)(self, image[60])
+            frame = json.loads((self.dir / "report.json").read_text())["frames"][0]
+            behind, front, twice, wall = frame["coverage"]["subjects"]
+            self.assertEqual(front["visible"], 32*40)
+            self.assertEqual(front["visibleBox"], [104, 40, 32, 40])
+            self.assertEqual(front["target"], [104, 40, 32])
+            self.assertIsNone(twice["target"])
+            self.assertEqual(twice["blockedBy"], [{"node": "actor3", "pixels": 32*40}])
+            self.assertEqual(behind["isolated"], 32*40)
+            self.assertEqual(behind["submitted"], 1)
+            self.assertEqual(behind["fraction"], 1 if glass else 0)
+            self.assertEqual(behind["blockedBy"], [] if glass else [{"node": "wall", "pixels": 32*40}])
+            self.assertEqual(wall["opaqueParts"], 0 if glass else 1)
+            self.assertEqual(wall["status"], "no_opaque_parts" if glass else "visible")
+            self.assertEqual(behind["status"], "visible" if glass else "occluded")
+            self.assertEqual(behind["target"] is not None, glass)
+            self.assertLess(front["readPixels"], 200*120//4)
+            self.assertAlmostEqual(front["bounds"]["min"][1], 0, places=4)
+            mask = pixels(self.dir / frame["coverage"]["mask"])
+            rgb = bytes.fromhex(front["maskColor"][1:])
+            self.assertEqual(sum(bytes(px[:3]) == rgb for row in mask for px in row), front["visible"])
+
+    def test_owner_matches_lit_winner_at_a_depth_tie_and_when_separated(self):
+        # Both actors write camera depth. At an exact tie the last opaque
+        # colour draw wins. Read the lit interior independently of the mask.
+        actors, scene = behind_wall()
+        shape = actors[0]["shape"]
+        red = dict(id="red", shape=shape, position=[0, 0, 0], material=dict(glow="#bb0000"))
+        green = dict(id="green", shape=shape, position=[0, 0, 0], material=dict(glow="#00bb00"))
+        for order, closer, winner in [([red, green], False, 1), ([green, red], False, 0),
+                                       ([red, green], True, 0)]:
+            self.nodes[6:] = order
+            red["position"][2] = .01 if closer else 0
+            image = self.picture("200x120", None, inspect="red,green", **scene)
+            self.assertGreater(image[60][100][winner], 120)
+            self.assertLess(image[60][100][1-winner], 6)
+            subjects = json.loads((self.dir / "report.json").read_text())["frames"][0]["coverage"]["subjects"]
+            self.assertEqual(subjects[winner]["visible"], 32*40)
+            loser = subjects[1-winner]
+            self.assertEqual((loser["submitted"], loser["status"], loser["visible"]), (1, "occluded", 0))
+            self.assertEqual(loser["blockedBy"], [dict(node=subjects[winner]["node"], pixels=32*40)])
+
+    def starter_at_tick_19(self):
+        scene = json.loads((ROOT / "games/starter/scene.json").read_text())
+        src = self.dir / "scene.json"
+        src.write_text(json.dumps(scene | {"tick": 19}))
+        subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "start"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
+        return self.dir / "start.html"
+
+    def test_capture_hash_identifies_the_opened_page_during_replacement(self):
+        page = self.starter_at_tick_19()
+        (self.dir / "relative.js").write_text("window.manual = location.hash === '#manual';")
+        original = page.read_bytes().replace(
+            b"</head>", b'<script src="relative.js"></script><script>if (!window.manual) throw Error("context")</script></head>', 1)
+        page.write_bytes(original)
+        replacement = (ROOT / "dist/starter.html").read_bytes()
+        (self.dir / "next.html").write_bytes(replacement)
+        # Swap the build after fingerprinting, just before the real browser starts.
+        hook = self.dir / "replace.cjs"
+        hook.write_text("""
+const { chromium } = require("playwright");
+const launch = chromium.launch.bind(chromium);
+chromium.launch = options => {
+  require("node:fs").renameSync(__dirname + "/next.html", __dirname + "/start.html");
+  return launch(options);
+};
+""")
+        subprocess.run(["node", "--require", hook, "tools/web-frame.mjs", page, self.dir, "--states"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        report = json.loads((self.dir / "report.json").read_text())
+        self.assertEqual(page.read_bytes(), replacement)
+        self.assertEqual(report["htmlSha256"], hashlib.sha256(original).hexdigest())
+        self.assertEqual(report["bytes"], len(original))
+        self.assertEqual(report["frames"][0]["tick"], 19)
+
+    def test_omit_uses_reported_tick(self):
+        cmd = ["node", "tools/web-frame.mjs", self.starter_at_tick_19(), self.dir, "--size", "320x180",
+               "--states", "--keys", "2 a", "--at", "0,1,2", "--inspect", "hero"]
+        report = self.dir / "report.json"
+        with self.subTest(tick=20):
+            subprocess.run([*cmd, "--omit", "hero@20"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+            frames = json.loads(report.read_text())["frames"]
+            self.assertEqual([f["tick"] for f in frames], [19, 20, 21])
+            self.assertEqual([f["coverage"]["subjects"][0]["submitted"] for f in frames], [3, 0, 3])
+        with self.subTest(tick=1):
+            run = subprocess.run([*cmd, "--omit", "hero@1"], cwd=ROOT, capture_output=True, text=True, timeout=120)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("--omit", run.stderr)
+            self.assertTrue(json.loads(report.read_text())["incomplete"])
+
+    def test_matched_checks_actor_omissions(self):
+        for node in ("hero", "hunter"):
+            for name, args in [(node, ["--without-actors"]), ("drop-" + node, ["--omit", node + "@0"])]:
+                subprocess.run(["node", "tools/web-frame.mjs", "dist/starter.html", self.dir / name,
+                                "--size", "320x180", "--quality", "high", "--inspect", node, *args],
+                               cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        compare = [sys.executable, "tools/compare-frames.py", "--matched", "--art"]
+        for name, other, view, match in [("hero", "hunter", "lit", True),
+                                         ("hero", "hero", "absent", True),
+                                         ("drop-hero", "drop-hero", "lit", True),
+                                         ("hero", "drop-hero", "lit", False),
+                                         ("drop-hero", "drop-hunter", "lit", False),
+                                         ("hero", "hunter", "absent", False)]:
+            with self.subTest(name=name, other=other, view=view):
+                run = subprocess.run([*compare, self.dir / name, self.dir / other, "--view", view],
+                                     cwd=ROOT, capture_output=True, text=True, timeout=30)
+                if match:
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertTrue(json.loads(run.stdout)["settingsChecked"])
+                else:
+                    self.assertNotEqual(run.returncode, 0)
+                    self.assertIn("matching omit", run.stderr)
+
+    def test_one_tick_omission_changes_pixels_with_same_game_and_pose(self):
+        def play(*args, page="dist/starter.html"):
+            subprocess.run(["node", "tools/web-frame.mjs", page, self.dir, "--size", "480x270",
+                            "--quality", "high", "--keys", "12 a", "--at", "10,11,12", *args],
+                           cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+            return json.loads((self.dir / "report.json").read_text())
+
+        clean = play("--pace", "3")
+        self.assertTrue(clean["profile"]["queryFree"])
+        self.assertEqual(clean["profile"]["animationMs"]["n"], 3)
+        self.assertIsNone(clean["profile"]["motionGpuMs"])
+        self.assertGreaterEqual(clean["startupMs"]["ready"], clean["startupMs"]["firstDraw"])
+        paired = play("--inspect", "hero", "--without-actors")
+        # Move a solid HUD panel over the hero. Both the simulation and the
+        # depth pass still see the actor, but none of its pixels reach the player.
+        page = self.dir / "panel.html"
+        panel = "<style>#hud::after{content:'';position:fixed;inset:152px auto auto 192px;width:56px;height:56px;background:#204060;z-index:99}</style>"
+        page.write_text((ROOT / "dist/starter.html").read_text().replace("</head>", panel + "</head>", 1))
+        covered = play("--inspect", "hero", "--without-actors", page=page)
+        for i, frame in enumerate(covered["frames"]):
+            x, y, w, h = frame["coverage"]["subjects"][0]["visibleBox"]
+            for path in (f"lit-{i:04}.png", frame["withoutActors"]):
+                rows = pixels(self.dir / path)
+                self.assertEqual({tuple(rgb[:3]) for row in rows[y:y+h] for rgb in row[x:x+w]}, {(32, 64, 96)})
+        fault = play("--inspect", "hero", "--omit", "hero@11", "--without-fx")
+        scan = play("--inspect", "hero", "--omit", "hero@11", "--states")
+        self.assertTrue(scan["states"])
+        self.assertEqual(scan["imageSha256"], {})
+        for i, (a, b) in enumerate(zip(clean["frames"], fault["frames"], strict=True)):
+            self.assertEqual(scan["frames"][i]["coverage"], {k: v for k, v in b["coverage"].items() if k != "mask"})
+            for field in ("tick", "hash", "game", "camera"):
+                self.assertEqual(a[field], b[field])
+                self.assertEqual(a[field], covered["frames"][i][field])
+            actor, = b["coverage"]["subjects"]
+            self.assertEqual(actor["opaqueParts"], 3)  # empty parent, body and two eyes
+            self.assertGreater(actor["isolated"], 300)
+            self.assertEqual(actor["visible"], 0 if i == 1 else actor["isolated"])
+            self.assertEqual(actor["submitted"], 0 if i == 1 else 3)
+            name = f"lit-{i:04}.png"
+            self.assertEqual(clean["imageSha256"][name], paired["imageSha256"][name])
+            missing = paired["imageSha256"][paired["frames"][i]["withoutActors"]]
+            self.assertNotEqual(missing, clean["imageSha256"][name])
+            self.assertEqual(paired["frames"][i]["coverage"], covered["frames"][i]["coverage"])
+            self.assertNotEqual(covered["imageSha256"][name], clean["imageSha256"][name])
+            if i == 1:
+                self.assertEqual(missing, fault["imageSha256"][name])
+            self.assertEqual(clean["imageSha256"][name] == fault["imageSha256"][name], i != 1)
+            for path in (name, b["coverage"]["mask"], b["withoutFx"]):
+                self.assertEqual(fault["imageSha256"][path], hashlib.sha256((self.dir / path).read_bytes()).hexdigest())
 
     def test_spotlight_follows_parent(self):
         nodes, scene = spotlight()
@@ -346,6 +576,7 @@ class Renderer(unittest.TestCase):
         row = self.picture("800x480", "340,237,120,6", camera=dict(eye=[0, 1, 7], target=[0, 1, 0], ortho=7.5),
                            sun=dict(intensity=0))[3]
         self.assertGreater(row[12][0] - row[12][1], 155)
+        self.assertGreater(min(row[108][:2]), 160)
         self.assertLess(abs(row[108][0] - row[108][1]), 8)
 
     def test_low_draws_sorted_glass_after_the_sky(self):
@@ -391,6 +622,10 @@ class Renderer(unittest.TestCase):
 
     def test_rain_lands_on_the_coat(self):
         nodes, scene = rain_plate()
+        # A thin coated surface outside the sampled strip must leave
+        # the solid coat's rain uniforms and highlight intact.
+        nodes.append(dict(id="leaf", position=[-1.45, .3, 0], shape=dict(kind="plane", size=[.4, .4]),
+                          material=dict(translucency=.5, clearcoat=.7)))
         self.nodes.extend(nodes)
         check_rain(self, self.picture("800x480", "310,238,180,4", **scene)[2])
 
@@ -421,6 +656,23 @@ class Renderer(unittest.TestCase):
         cloth = self.picture("800x480", "398,237,4,6", **scene)[3][2]
         for before, after in zip(row[400], cloth):
             self.assertAlmostEqual(before, after, delta=1)
+
+    def test_mixed_coats_keep_transmission_in_both_camera_passes(self):
+        for name, mode in (("cloth", "OPAQUE"), ("veil", "BLEND")):
+            board(self.dir / f"{name}.glb", alphaMode=mode, doubleSided=True,
+                  pbrMetallicRoughness={"metallicFactor": 0})
+        for x, name, thin in [(-2.4, "cloth", 0), (0, "cloth", .65), (2.4, "veil", .65)]:
+            self.nodes.append(dict(id=f"panel{len(self.nodes)}", position=[x, 0, 0],
+                                   shape=dict(kind="model", file=f"{name}.glb"),
+                                   material=dict(color="#ff4008", clearcoat=.5, translucency=thin,
+                                                 opacity=.5 if name == "veil" else 1)))
+        row = self.picture("800x480", "0,237,800,6", quality="low",
+                           camera=dict(eye=[0, 1, 7], target=[0, 1, 0], fov=33),
+                           sun=dict(intensity=3, azimuth=180, elevation=18))[3]
+        self.assertLess(max(row[122]), 8, row[122])
+        for pixel in (row[400], row[678]):
+            self.assertGreater(pixel[0], max(85, pixel[1] * 1.3), pixel)
+        self.assertGreater(row[400][0] - row[678][0], 15)
 
 
 if __name__ == "__main__":

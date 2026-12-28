@@ -11,12 +11,14 @@ pub enum Shape {
     Cylinder { radius: f32, top: f32, height: f32, bevel: f32 }
     Capsule { radius: f32, height: f32 }
     Torus { radius: f32, tube: f32 }
+    Lathe { profile: Vec<math.Vec2>, segments: u64, engraving: str, repeats: u64 }
     Plane { size: math.Vec2 }
     Water(Waves)
     Rain(Rain)
     Bolt { seed: u64, forks: u64, width: f32 }
     Tree { seed: u64, height: f32, leaves: u32, bark: u32 }
     Rock { seed: u64, radius: f32, height: f32 }
+    Crystal { seed: u64, height: f32 }
     Road { points: Vec<math.Vec3>, width: f32, steps: u64 }
     Terrain { seed: u64, size: math.Vec2, height: f32, steps: u64, island: bool }
     Model { file: str, clip: str = "", speed: f32 = 1.0, blend_clip: str = "", blend: f32 = 0.0 }
@@ -47,6 +49,8 @@ pub struct Paint {
     pub rim: Option<u32> = .None, pub rim_strength: f32 = 1.0
     /// Colour for the portions of an opaque actor hidden by other geometry.
     pub silhouette: Option<u32> = .None
+    /// With a silhouette, show this actor through ordinary marked actors too.
+    pub silhouette_priority: bool = false
 }
 @derive(Copy, Eq)
 pub enum Move { Spin, Bob, Sway }
@@ -77,6 +81,9 @@ pub struct Node {
     pub reflection_box: Option<ReflectionBox> = .None
     /// An instance can hold or seek its model clips independently of the global clock.
     pub clip_time: Option<f32> = .None
+    /// Optional game identity for a pooled actor. Runtime inspection only.
+    /// Set this on placement, clear it on retirement. Zero means untracked.
+    pub track: u32 = 0
     pub bone_offsets: Vec<BoneOffset> = []
     /// Transient runtime-only model-space bone poses (not serialized to scene JSON).
     pub bone_poses: Vec<math.Transform> = []
@@ -246,7 +253,7 @@ priv fn name_of(v: std.json.Value, where: str) -> str fails { Fault } {
     id
 }
 
-const SHAPES: str = "box, sphere, cylinder, capsule, torus, plane, bolt, tree, rock, road, terrain, water, rain, model, biped"
+const SHAPES: str = "box, sphere, cylinder, capsule, torus, lathe, plane, bolt, tree, rock, crystal, road, terrain, water, rain, model, biped"
 priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     if v.is_null() { return .Empty }
     let kind = word(v, "kind")
@@ -255,7 +262,9 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         k if k == "water" => "kind seed size height period steps"
         k if k == "tree" => "kind seed height leaves bark"
         k if k == "rock" => "kind seed height radius"
+        k if k == "crystal" => "kind seed height"
         k if k == "road" => "kind points width steps"
+        k if k == "lathe" => "kind profile segments engraving repeats"
         k if k == "terrain" => "kind seed size height steps island"
         k if k == "bolt" => "kind seed forks width"
         k if k == "box" => "kind size bevel", k if k == "sphere" => "kind radius", k if k == "cylinder" => "kind radius top height bevel",
@@ -271,6 +280,33 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     if kind == "rock" {
         let radius = above(v, "radius", where, 0.5)?
         return .Rock { seed, radius, height: above(v, "height", where, radius)? }
+    }
+    if kind == "crystal" { return .Crystal { seed, height: bounded(v, "height", where, 1.5, 0.001, 1000.0)? } }
+    if kind == "lathe" {
+        let pts = list_of(v, "profile", where)?
+        if pts.len() < 2 || pts.len() > 64 { fail wrong(where, "lathe needs 2 to 64 [radius, height] points") }
+        let profile: Vec<math.Vec2> = []
+        for x in pts {
+            if !x.is_array() || x.len() != 2 { fail wrong(where, "expected [radius, height] in lathe profile") }
+            let r = (x.at(0) ?? .Null).as_f64() ?? -1.0
+            let h = (x.at(1) ?? .Null).as_f64() ?? -1.0
+            let p = math.Vec2.new(r.to_f32(), h.to_f32())
+            if !((r == 0.0 || p.x >= 0.00001) && r <= 1000.0 && h >= 0.0 && h <= 1000.0) {
+                fail wrong(where, "lathe radius must be zero or at least 0.00001; both coordinates must be within 0 to 1000")
+            }
+            if profile.len() > 0 {
+                let q = profile[profile.len() - 1]
+                if p.sub(q).length() < 0.00001 || p.x + q.x == 0.0 { fail wrong(where, "lathe spans need 0.00001 m length and at least one nonzero radius") }
+            }
+            profile.push(p)
+        }
+        let segments = whole_of(v, "segments", where, 96)?
+        if segments < 3 || segments > 256 { fail wrong(where, "lathe segments must be 3 to 256") }
+        let engraving = text_of(v, "engraving", where)?
+        if engraving != "" && engraving != "dial" && engraving != "guilloche" { fail wrong(where, "lathe engraving must be dial or guilloche") }
+        let repeats = whole_of(v, "repeats", where, 12)?
+        if repeats < 1 || repeats > 64 || engraving == "" && !at(v,"repeats").is_null() { fail wrong(where, "lathe repeats need an engraving and must be 1 to 64") }
+        return .Lathe { profile, segments, engraving, repeats }
     }
     if kind == "road" {
         let steps = whole_of(v, "steps", where, 8)?
@@ -383,6 +419,7 @@ priv fn shape_json(s: Shape) -> std.json.Value {
         .Empty => .Null
         .Tree { seed, height, leaves, bark } => obj().put("kind", text("tree")).put("seed", count(seed)).put("height", exact(height)).put("leaves", hex(leaves)).put("bark", hex(bark)).done()
         .Rock { seed, radius, height } => obj().put("kind", text("rock")).put("seed", count(seed)).put("radius", exact(radius)).put("height", exact(height)).done()
+        .Crystal { seed, height } => obj().put("kind", text("crystal")).put("seed", count(seed)).put("height", exact(height)).done()
         .Road { points, width, steps } => obj().put("kind", text("road")).put("points", list([exact3(p) for p in points])).put("width", exact(width)).put("steps", count(steps)).done()
         .Terrain { seed, size, height, steps, island } => obj().put("kind", text("terrain")).put("seed", count(seed)).put("size", list([exact(size.x), exact(size.y)])).put("height", exact(height)).put("steps", count(steps)).put("island", flag(island)).done()
         .Rain(r) => {
@@ -407,6 +444,11 @@ priv fn shape_json(s: Shape) -> std.json.Value {
         }
         .Capsule { radius, height } => obj().put("kind", text("capsule")).put("radius", exact(radius)).put("height", exact(height)).done()
         .Torus { radius, tube } => obj().put("kind", text("torus")).put("radius", exact(radius)).put("tube", exact(tube)).done()
+        .Lathe { profile, segments, engraving, repeats } => {
+            let o = obj().put("kind", text("lathe")).put("profile", list([list([exact(p.x), exact(p.y)]) for p in profile])).put("segments", count(segments))
+            if engraving != "" { o = (move o).put("engraving", text(engraving)).put("repeats", count(repeats)) }
+            (move o).done()
+        }
         .Plane { size } => obj().put("kind", text("plane")).put("size", list([exact(size.x), exact(size.y)])).done()
         .Model { file, clip, speed, blend_clip, blend } => {
             let o = obj().put("kind", text("model")).put("file", text(file))
@@ -459,11 +501,12 @@ fn water_json(p: WaterLight) -> std.json.Value {
 
 priv fn read_paint(v: std.json.Value, where: str) -> Paint fails { Fault } {
     if v.is_null() { return Paint {} }
-    known(v, "$where material", "color tint metallic roughness clearcoat coat_roughness glow strength glow_depth prism water translucency transmission_color opacity scroll mirror_y rim rim_strength silhouette")?
+    known(v, "$where material", "color tint metallic roughness clearcoat coat_roughness glow strength glow_depth prism water translucency transmission_color opacity scroll mirror_y rim rim_strength silhouette silhouette_priority")?
     Paint { color: tint(v, "color", where)?, tint: tint(v, "tint", where)?, metallic: unit(v, "metallic", where)?, roughness: unit(v, "roughness", where)?, glow: tint(v, "glow", where)?, strength: number(v, "strength", where, 1.0)?, opacity: unit(v, "opacity", where)?,
         clearcoat: unit(v, "clearcoat", where)?, coat_roughness: unit(v, "coat_roughness", where)?,
         translucency: unit(v, "translucency", where)?, transmission_color: tint(v, "transmission_color", where)?,
         glow_depth: unit(v, "glow_depth", where)?, silhouette: tint(v, "silhouette", where)?, rim: tint(v, "rim", where)?, rim_strength: number(v, "rim_strength", where, 1.0)?,
+        silhouette_priority: bool_of(v, "silhouette_priority", where, false)?,
         water: if at(v, "water").is_null() { .None } else { .Some(read_water(at(v, "water"), "$where water")?) }
         prism: if at(v, "prism").is_null() { .None } else { .Some(read_prism(at(v, "prism"), "$where prism")?) }
         mirror_y: if at(v, "mirror_y").is_null() { .None } else { .Some(number(v, "mirror_y", where, 0.0)?) },
@@ -474,6 +517,7 @@ priv fn paint_json(p: Paint) -> std.json.Value {
     if p.color is .Some(c) { o = (move o).put("color", hex(c)) }
     if p.tint is .Some(c) { o = (move o).put("tint", hex(c)) }
     if p.silhouette is .Some(c) { o = (move o).put("silhouette", hex(c)) }
+    if p.silhouette_priority { o = (move o).put("silhouette_priority", flag(true)) }
     if p.rim is .Some(c) { o = (move o).put("rim", hex(c)) }
     if p.rim_strength != 1.0 { o = (move o).put("rim_strength", exact(p.rim_strength)) }
     if p.metallic is .Some(x) { o = (move o).put("metallic", exact(x)) }
@@ -491,6 +535,33 @@ priv fn paint_json(p: Paint) -> std.json.Value {
     if p.mirror_y is .Some(y) { o = (move o).put("mirror_y", exact(y)) }
     if p.opacity is .Some(x) { o = (move o).put("opacity", exact(x)) }
     (move o).done()
+}
+
+/// Prepare a one-frame comparison without changing the cast or replay.
+/// Keep runtime fields (including the track and game-authored offsets).
+pub fn Scene.trial_nodes(s: Scene, patch: std.json.Value) -> Vec<(u64,Node)> fails { Fault } {
+    let edits: Vec<(u64,Node)> = []
+    for change in list_of(patch, "nodes", "render trial")? {
+        known(change, "render trial node", "id material clip_time position rotation scale hidden")?
+        let id = text_of(change, "id", "render trial node")?
+        let .Some(i) = s.find(id) else { fail wrong("render trial", "no node named \"$id\"") }
+        for (j,_) in edits { if i == j { fail wrong("render trial", "repeated node \"$id\"") } }
+        let n = s.nodes[i].clone()
+        if (try change.get("material")).ok() is .Some(p) {
+            n.paint = read_paint(merged(paint_json(n.paint),p),id)?
+        }
+        if (try change.get("clip_time")).ok().is_some() { n.clip_time = maybe(change,"clip_time",id)? }
+        n.position = triple(change,"position",id,n.position)?
+        n.rotation = triple(change,"rotation",id,n.rotation)?
+        n.scale = triple(change,"scale",id,n.scale)?
+        n.hidden = bool_of(change,"hidden",id,n.hidden)?
+        if !n.position.is_finite() || !n.rotation.is_finite() || !n.scale.is_finite() ||
+           !(n.clip_time ?? 0.0).is_finite() || n.scale.x.abs().min(n.scale.y.abs()).min(n.scale.z.abs()) < 1.0e-6 {
+            fail wrong(id, "use finite transforms and clip time, and a nonzero scale")
+        }
+        edits.push((i,move n))
+    }
+    edits
 }
 
 const WORDS: [(Move, str); 3] = [(Move.Spin, "spin"), (Move.Bob, "bob"), (Move.Sway, "sway")]
@@ -528,7 +599,7 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     let fracture: Option<Fracture> = .None
     let f = at(v, "fracture")
     if !f.is_null() {
-        if !(shape is .Box { .. }) { fail wrong(where, "fracture needs a box") }
+        if !shape.breakable() { fail wrong(where, "fracture needs a box or crystal") }
         known(f, "$where fracture", "tick seed speed")?
         fracture = .Some(Fracture { tick: whole_of(f, "tick", where, 0)?, seed: whole_of(f, "seed", where, 0)?, speed: above(f, "speed", where, 3.0)? })
     }

@@ -22,6 +22,180 @@ priv fn budget_for(name: str) -> Budget fails { Fault } {
 
 priv fn is_pot(n: u32) -> bool { n > 0 && (n & (n - 1)) == 0 }
 
+/// Observations for a target importer or material author. None of these decide `pass`.
+priv struct Handoff {
+    materials: Vec<std.json.Value> = []
+    instances: Vec<std.json.Value> = []
+    clips: Vec<std.json.Value> = []
+}
+
+priv fn Handoff.json(move h: Handoff) -> std.json.Value {
+    obj().put("materials", list(h.materials)).put("instances", list(h.instances))
+        .put("sample_hz", count(TICKS.to_u64())).put("loop_candidates", list(h.clips)).done()
+}
+
+/// Slot order matches Material.single_level and the renderer's texture bindings.
+priv const MAP_ROLES: [(str, str, str); 8] = [
+    ("baseColor", "RGB A:linear", "sRGB"), ("normal", "RGB", "linear"),
+    ("metallicRoughness", "G:roughness B:metallic", "linear"), ("emissive", "RGB", "sRGB"),
+    ("occlusion", "R", "linear"), ("clearcoat", "R", "linear"),
+    ("clearcoatRoughness", "G", "linear"), ("clearcoatNormal", "RGB", "linear")
+]
+
+priv fn material_maps(k: Material) -> [Option<u64>; 8] {
+    [k.image, k.normal_map, k.rough_map, k.glow_map, k.shade_map, k.coat_map, k.coat_rough_map, k.coat_normal]
+}
+
+/// Follow bindings: a primitive missing UV1 can use a different material from
+/// its neighbor, even when both named the same material in the source file.
+priv fn Handoff.looks(mut h: Handoff, m: Model, node: str, paint: Paint) {
+    let used: Vec<u64> = []
+    let seen = Set.new<u64>()
+    let spaces = Vec.filled(m.images.len(), 0u32)
+    for b in m.bones {
+        let .Some(mesh) = b.mesh else { continue }
+        for p in m.meshes[mesh].parts {
+            if !seen.insert(p.material) { continue }
+            used.push(p.material)
+            let slots = material_maps(m.materials[p.material])
+            for j in 0..slots.len() {
+                let .Some(i) = slots[j] else { continue }
+                spaces[i] = spaces[i] | (if MAP_ROLES[j].2 == "sRGB" { 1 } else { 2 })
+            }
+        }
+    }
+    for index in used {
+        let k = painted(m.materials[index], paint)
+        let (extras, extensions, scene_only): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [])
+        if k.scroll != math.Vec2.ZERO { extras.push(text("blood_scroll")) }
+        if k.translucency > 0.0 && k.transmission_color.is_none() { extras.push(text("blood_translucency")) }
+        if k.irradiance { extras.push(text("blood_irradiance")) }
+        if k.water.is_some() { extras.push(text("blood_water")) }
+        if k.prism.is_some() { extras.push(text("blood_prism")) }
+        if k.glow_depth > 0.0 { extras.push(text("blood_glow_depth")) }
+        if k.mirror_y.is_some() { extras.push(text("blood_mirror_y")) }
+        if k.glow.x.max(k.glow.y).max(k.glow.z) > 1.0 { extensions.push(text("KHR_materials_emissive_strength")) }
+        if k.clearcoat > 0.0 || k.coat_roughness > 0.0 || k.coat_map.is_some() || k.coat_rough_map.is_some() || k.coat_normal.is_some() {
+            extensions.push(text("KHR_materials_clearcoat"))
+        }
+        if k.transmission_color.is_some() { extensions.push(text("KHR_materials_diffuse_transmission")) }
+        if paint.rim.is_some() { scene_only.push(text("rim")) }
+        if paint.silhouette.is_some() { scene_only.push(text("silhouette")) }
+
+        let slots = material_maps(k)
+        let maps = obj()
+        for j in 0..slots.len() {
+            let .Some(i) = slots[j] else { continue }
+            let (name, channels, space) = MAP_ROLES[j]
+            let second = (j == 3 && k.glow_uv1) || (j == 4 && k.shade_uv1)
+            let map = obj().put("image", count(i)).put("uv", count(if second { 1 } else { 0 }))
+                .put("space", text(space)).put("channels", text(channels))
+            if spaces[i] == 3 { map = (move map).put("mixed_space", flag(true)) }
+            if k.single_level[j] { map = (move map).put("single_level", flag(true)) }
+            if j == 1 && k.relief != 1.0 { map = (move map).put("scale", exact(k.relief)) }
+            if j == 7 && k.coat_relief != 1.0 { map = (move map).put("scale", exact(k.coat_relief)) }
+            if j == 4 && k.shade != 1.0 { map = (move map).put("strength", exact(k.shade)) }
+            maps = (move maps).put(name, (move map).done())
+        }
+        let textures = (move maps).done()
+        let alpha = if k.cutoff > 0.0 { "MASK" } else if k.blend { "BLEND" } else { "OPAQUE" }
+        if textures.len() == 0 && extras.len() == 0 && extensions.len() == 0 && scene_only.len() == 0 && alpha == "OPAQUE" && !k.double_sided { continue }
+        let row = obj().put("index", count(index)).put("name", text(k.name)).put("alpha_mode", text(alpha))
+        if node != "" { row = (move row).put("node", text(node)) }
+        if k.cutoff > 0.0 { row = (move row).put("alpha_cutoff", exact(k.cutoff)) }
+        if k.double_sided { row = (move row).put("double_sided", flag(true)) }
+        if extras.len() > 0 { row = (move row).put("extras", list(extras)) }
+        if extensions.len() > 0 { row = (move row).put("extensions", list(extensions)) }
+        if scene_only.len() > 0 { row = (move row).put("scene_only", list(scene_only)) }
+        if textures.len() > 0 { row = (move row).put("textures", textures) }
+        h.materials.push((move row).done())
+    }
+}
+
+/// Axis lengths include parents. Only explicitly addressed nodes are attachment
+/// evidence; any glTF node can be a socket, regardless of its name or mesh.
+priv fn Handoff.instance(mut h: Handoff, m: Model, n: Node, world: math.Transform, tick: u64) {
+    let lengths = math.Vec3.new(world.x_axis.length(), world.y_axis.length(), world.z_axis.length())
+    let mirrored = world.matrix3().determinant() < 0.0
+    if !mirrored && lengths.distance(math.Vec3.ONE) < 0.00001 && n.bone_offsets.len() == 0 { return }
+    let row = obj().put("node", text(n.id)).put("world_axis_lengths", exact3(lengths)).put("mirrored", flag(mirrored))
+    if n.bone_offsets.len() > 0 && (n.shape is .Model { .. } || n.shape is .Biped { .. }) {
+        let (bones, _) = m.sample_pose(n,tick)
+        let targets: Vec<std.json.Value> = []
+        for i in 0..m.bones.len() {
+            if m.bones[i].offset(n.bone_offsets).is_none() { continue }
+            targets.push(obj().put("name", text(m.bones[i].name)).put("index", count(i))
+                .put("world_position", about3(world.mul(bones[i]).translation)).done())
+        }
+        row = (move row).put("tick", count(tick)).put("offset_targets", list(targets))
+    }
+    h.instances.push((move row).done())
+}
+
+priv fn track_delta(t: Track, a: (Vec<math.Vec3>, Vec<math.Quat>, Vec<math.Vec3>), b: (Vec<math.Vec3>, Vec<math.Quat>, Vec<math.Vec3>)) -> f32 {
+    if t.channel == .Move { return a.0[t.bone].distance(b.0[t.bone]) }
+    if t.channel == .Scale { return a.2[t.bone].distance(b.2[t.bone]) }
+    // Shortest arc, also stable for tiny angles and opposite signs of the same rotation.
+    let (p, q) = (a.1[t.bone], b.1[t.bone])
+    let x = math.Vec4.new(p.x, p.y, p.z, p.w)
+    let y = math.Vec4.new(q.x, q.y, q.z, q.w).scale(if p.dot(q) < 0.0 { -1.0 } else { 1.0 })
+    std.f32.atan2(x.sub(y).length(), x.add(y).length()) * (720.0 / PI)
+}
+
+@derive(Copy)
+priv struct Boundary { index: u64 = 0, endpoint: f32 = 0.0, before: f32 = 0.0, wrap: f32 = 0.0, after: f32 = 0.0 }
+
+priv fn Boundary.row(b: Boundary, m: Model, clip: Clip) -> Obj {
+    let t = clip.tracks[b.index]
+    let mode = match t.blend { .Linear => "LINEAR", .Cubic => "CUBICSPLINE", .Step => "STEP" }
+    obj().put("track", count(b.index)).put("bone", text(m.bones[t.bone].name)).put("interpolation", text(mode))
+}
+
+/// Measure source clips at unit speed, independently of which instance is
+/// playing. Keep one endpoint and one wrap per channel, even on a large rig.
+priv fn Handoff.loops(mut h: Handoff, m: Model, node: str) {
+    for ci in 0..m.clips.len() {
+        let c = m.clips[ci]
+        if c.length <= 0.0 || c.tracks.len() == 0 { continue }
+        let length = c.length.to_f64()
+        let tick = (length * TICKS).ceil()
+        // A fractional last tick can land well past zero on the next cycle.
+        let times = [clip_seconds(c.length, (tick + dt) / TICKS) for dt in [-2.0f64, -1.0, 0.0, 1.0]]
+        let sampled = length * TICKS >= 2.0 && times[0] < times[1] && times[1] > times[2] && times[2] < times[3]
+        let start = sample_local(m, .Some(ci), 0.0)
+        let finish = sample_local(m, .Some(ci), c.length)
+        let v = [sample_local(m, .Some(ci), time) for time in times if sampled]
+        let row = obj().put("index", count(ci)).put("name", text(c.name)).put("seconds", exact(c.length))
+        if node != "" { row = (move row).put("source_node", text(node)) }
+        if sampled { row = (move row).put("wrap_tick", count(tick.to_u64())) }
+        for (channel, key) in [(Channel.Move, "translation_m"), (Channel.Turn, "rotation_deg"), (Channel.Scale, "scale")] {
+            let (end, edge) = (Boundary {}, Boundary {})
+            let targets = Set.new<u64>()
+            // The last track on a channel wins in sample_local. A matrix overrides TRS.
+            for j in 0..c.tracks.len() {
+                let i = c.tracks.len() - 1 - j
+                let t = c.tracks[i]
+                if t.channel != channel || m.bones[t.bone].fixed.is_some() || !targets.insert(t.bone) { continue }
+                let b = Boundary { index: i, endpoint: track_delta(t, start, finish) }
+                if targets.len() == 1 || b.endpoint > end.endpoint { end = b }
+                if !sampled { continue }
+                b.before = track_delta(t, v[0], v[1])
+                b.wrap = track_delta(t, v[1], v[2])
+                b.after = track_delta(t, v[2], v[3])
+                if targets.len() == 1 || b.wrap - b.before.max(b.after) > edge.wrap - edge.before.max(edge.after) { edge = b }
+            }
+            if targets.len() == 0 { continue }
+            let info = obj().put("tracks", count(targets.len())).put("endpoint", end.row(m, c).put("delta", exact(end.endpoint)).done())
+            if sampled {
+                info = (move info).put("wrap", edge.row(m, c).put("delta", exact(edge.wrap)).put("endpoint_delta", exact(edge.endpoint))
+                    .put("before", exact(edge.before)).put("after", exact(edge.after)).done())
+            }
+            row = (move row).put(key, (move info).done())
+        }
+        h.clips.push((move row).done())
+    }
+}
+
 priv fn model_bounds(m: Model) -> (math.Aabb, u64) {
     let places = m.pose(.None, 0.0)
     let box = nothing()
@@ -142,19 +316,48 @@ pub fn audit_model_findings(label: str, m: Model, b: Budget, mut out: Vec<Findin
                     out.push(Finding { level: "error", code: "zero_skin_weight", item: "$label/${m.meshes[mi].name}", says: "$bad_w skinned vertices have zero joint weights" })
                 }
             }
-            if m.materials[p.material].normal_map.is_some() {
-                let no_tan = for v in 0..p.count() { if p.verts[v * STRIDE + 11] == 0 { break true } } else { false }
+            let k = m.materials[p.material]
+            if k.normal_map.is_some() || k.coat_normal.is_some() {
+                let no_tan = for v in 0..p.count() { if p.verts[v * STRIDE + 11] & 0x00ffffff == 0 { break true } } else { false }
                 if no_tan {
-                    out.push(Finding { level: "warning", code: "missing_tangent", item: "$label/${m.meshes[mi].name}", says: "material uses a normal map but mesh lacks valid tangents" })
+                    out.push(Finding { level: "warning", code: "missing_tangent", item: "$label/${m.meshes[mi].name}", says: "part $pi uses a normal map on material \"${k.name}\" but lacks valid tangents" })
                 }
             }
         }
     }
 
-    // Animation clip sanity
+    let clip_names = Set.new<str>()
     for c in m.clips {
         if c.tracks.len() == 0 || c.length <= 0.0 {
             out.push(Finding { level: "warning", code: "empty_clip", item: "$label/${c.name}", says: "clip \"${c.name}\" has ${c.tracks.len()} tracks and duration ${about(c.length).encode()} s" })
+        }
+        if c.name == "" {
+            out.push(Finding { level: "warning", code: "unnamed_clip", item: label.clone(), says: "an empty clip name selects the rest pose" })
+        } else if !clip_names.insert(c.name.clone()) {
+            out.push(Finding { level: "warning", code: "duplicate_clip", item: "$label/${c.name}", says: "playback by name selects the first clip named \"${c.name}\"" })
+        }
+        let seen = Set.new<u64>()
+        for j in 0..c.tracks.len() {
+            let i = c.tracks.len() - 1 - j
+            let t = c.tracks[i]
+            let bone = m.bones[t.bone]
+            let item = "$label/${c.name}#track$i"
+            let channel: u64 = match t.channel { .Move => 0, .Turn => 1, .Scale => 2 }
+            if bone.fixed.is_some() {
+                out.push(Finding { level: "warning", code: "matrix_track", item, says: "the fixed matrix on \"${bone.name}\" overrides this track" })
+            } else if !seen.insert(3 * t.bone + channel) {
+                out.push(Finding { level: "warning", code: "duplicate_track", item, says: "a later track targets the same channel on \"${bone.name}\"" })
+            } else if t.channel == .Scale && rig_bone[t.bone] {
+                // A cubic key stores incoming tangent, value, outgoing tangent.
+                for key in 0..t.times.len() {
+                    let s = at3(t.values, if t.blend == .Cubic { key * 3 + 1 } else { key })
+                    let lo = s.x.min(s.y).min(s.z)
+                    if lo <= 0.0 || s.x.max(s.y).max(s.z) - lo > 0.02 {
+                        out.push(Finding { level: "warning", code: "animated_bone_scale", item, says: "check retargeting: \"${bone.name}\" has scale ${exact3(s).encode()} at ${exact(t.times[key]).encode()} s" })
+                        break
+                    }
+                }
+            }
         }
     }
 
@@ -169,6 +372,9 @@ pub fn audit_glb(path: str, m: Model, preset_name: str) -> std.json.Value fails 
     let b = budget_for(preset_name)?
     let found: Vec<Finding> = []
     audit_model_findings(path, m, b, mut found)
+    let handoff = Handoff {}
+    handoff.looks(m, "", Paint {})
+    handoff.loops(m, "")
     let (box, part_count) = model_bounds(m)
     let pivot = if some(box) { math.Vec3.new((box.min.x + box.max.x) * 0.5, box.min.y, (box.min.z + box.max.z) * 0.5) } else { math.Vec3.ZERO }
     let max_joints: u64 = 0
@@ -189,6 +395,7 @@ pub fn audit_glb(path: str, m: Model, preset_name: str) -> std.json.Value fails 
     let has_err = for f in found { if f.level == "error" { break true } } else { false }
     tally(obj().put("target", text(path)).put("preset", text(b.preset)).put("pass", flag(!has_err)), found)
         .put("stats", stats)
+        .put("handoff", (move handoff).json())
         .put("findings", list([f.json() for f in found]))
         .done()
 }
@@ -206,9 +413,17 @@ pub fn audit_scene(path: str, s: Scene, lib: Library, cast: Cast, preset_name: s
         found.push(Finding { level: "warning", code: "scene_tri_budget", item: "scene", says: "scene has $total_tris triangles, above the ${b.preset} scene budget of $scene_budget" })
     }
     let checked: Set<u64> = Set.new<u64>()
+    let handoff = Handoff {}
     for i in 0..s.nodes.len() {
-        if (s.nodes[i].shape is .Model { .. } || s.nodes[i].shape is .Biped { .. }) && cast.models[i] is .Some(mi) && checked.insert(mi) {
-            audit_model_findings(s.nodes[i].id, lib.models[mi], b, mut found)
+        let .Some(mi) = cast.models[i] else { continue }
+        let n = s.nodes[i]
+        if (n.shape is .Model { .. } || n.shape is .Biped { .. }) && checked.insert(mi) {
+            audit_model_findings(n.id, lib.models[mi], b, mut found)
+            handoff.loops(lib.models[mi], n.id)
+        }
+        if posed.shown[i] {
+            handoff.looks(lib.models[mi], n.id, n.paint)
+            if n.shape is .Model { .. } || n.shape is .Biped { .. } { handoff.instance(lib.models[mi], n, posed.worlds[i], s.tick) }
         }
     }
     let has_err = for f in found { if f.level == "error" { break true } } else { false }
@@ -221,6 +436,7 @@ pub fn audit_scene(path: str, s: Scene, lib: Library, cast: Cast, preset_name: s
         .done()
     tally(obj().put("target", text(path)).put("preset", text(b.preset)).put("pass", flag(!has_err)), found)
         .put("stats", stats)
+        .put("handoff", (move handoff).json())
         .put("findings", list([f.json() for f in found]))
         .done()
 }

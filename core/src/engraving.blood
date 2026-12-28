@@ -1,0 +1,56 @@
+namespace b3d
+
+/// Distance to the nearest incision, in fractions of a repeating tile.
+priv fn incision(pattern: str, u: f32, v: f32) -> f32 {
+    let x = (u - 0.5).abs()
+    let y = (v - 0.5).abs()
+    let d = (y - 0.435).abs() - 0.009
+    if pattern == "dial" {
+        let mark = (u * 10.0).round()
+        let minor = (u - mark * 0.1).abs() - 0.009
+        d = d.min(minor.max((if mark == 5.0 { 0.17f32 } else { 0.27f32 }) - y).max(y - 0.385))
+        d = d.min((x - 0.5).abs().max(y * 0.17) - 0.045)
+        return d.min((x + y * 0.55 - 0.076).abs() - 0.012)
+    }
+    let wave = std.f32.cos(PI * 2.0 * u)
+    for height in [0.18f32, 0.25, 0.32] {
+        d = d.min((y - (0.18 + wave * (height - 0.18))).abs() - 0.009)
+    }
+    d.min((x + y * 0.85 - 0.105).abs() - 0.014)
+}
+
+/// The same cut darkens the metal, breaks up the reflection and indents the normal.
+fn engraving_maps(pattern: str) -> Vec<image.Image> {
+    let n = 128u64
+    let depth: Vec<f32> = []
+    for j in 0..n {
+        for i in 0..n {
+            let d = incision(pattern, (i.to_f32() + 0.5) / n.to_f32(), (j.to_f32() + 0.5) / n.to_f32())
+            depth.push((0.5 - d * 48.0).max(0.0).min(1.0))
+        }
+    }
+    let pigment: Vec<u8> = []
+    let normals: Vec<u8> = []
+    let orm: Vec<u8> = []
+    for j in 0..n {
+        for i in 0..n {
+            let cut = depth[j * n + i]
+            let dx = depth[j * n + (i + 1) % n] - depth[j * n + (i + n - 1) % n]
+            let dy = depth[((j + 1) % n) * n + i] - depth[((j + n - 1) % n) * n + i]
+            // Height is negative depth; tangent-space +Y points towards decreasing V.
+            let normal = math.Vec3.new(dx, -dy, 0.85).normalize_or_zero()
+            for c in [normal.x, normal.y, normal.z] { normals.push((128.0 + 127.0 * c).round().to_u8()) }
+            normals.push(255)
+            let grey = (255.0 - cut * 198.0).to_u8()
+            for c in [grey, grey, grey, 255] { pigment.push(c) }
+            orm.push((255.0 - cut * 128.0).to_u8())
+            orm.push((158.0 + cut * 97.0).to_u8())
+            orm.push((255.0 - cut * 155.0).to_u8())
+            orm.push(255)
+        }
+    }
+    let size = n.to_u32()
+    [image.Image { w: size, h: size, pixels: pigment },
+     image.Image { w: size, h: size, pixels: normals },
+     image.Image { w: size, h: size, pixels: orm }]
+}

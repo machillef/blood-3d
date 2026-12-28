@@ -79,6 +79,7 @@ pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl
             // buffers for decoded models before growing the Wasm heap.
             a.files.clear()
             let s = b3d.Stage.open(sp)?
+            s.reduced_motion = Page.reduced_motion()
             let bytes = Vec.filled(b3d.SAVE_BYTES, 0u8)
             let size = Page.load(s.scene.name, mut bytes)
             if size > 0 { s.progress = std.text.from_utf8_lossy(bytes[0..size.to_u64()]) }
@@ -217,10 +218,19 @@ priv fn App.step_one<G: b3d.Game>(mut a: App<G>) needs { Page, Audio } {
 }
 
 priv fn draw_stage(mut progs: Progs, mut s: b3d.Stage, w: u32, h: u32, pace: b3d.FrameBudget) needs { Gl } {
+    if s.sprites.clear.is_some() {
+        draw_sprites(mut progs, mut s.sprites, w.to_f32()/h.to_f32(), w.to_i32(), h.to_i32())
+        return
+    }
     let posed = b3d.pose_frame(s.scene, s.set.lib, s.cast, false)
     let shot = b3d.Shot { w, h, passes: 1, camera: s.scene.camera, quick: true, marks: s.marks }
-    let packed = provide { WebGlUpload } { try b3d.pack_live(s.scene, s.set.lib, posed, mut s.set.sent, shot) }
-    if packed is .Ok(p) { render_packed(mut progs, p, mut s, posed, pace) }
+    // Report failure without unwinding a trial past its node restoration.
+    let packed = try {
+        provide { WebGlUpload } { b3d.pack_live(s.scene, s.set.lib, posed, mut s.set.sent, shot)? }
+    } catch {
+        b3d.Fault { says, .. } => { Gl.patch_error(says); return }
+    }
+    render_packed(mut progs, packed, mut s, posed, pace)
 }
 
 priv fn App.draw_now<G: b3d.Game>(mut a: App<G>) needs { Gl } {
@@ -298,6 +308,9 @@ priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
         bar_data.push(r); bar_data.push(g); bar_data.push(bl)
         bar_data.push(if b.lost > 0.0 { (b.pct + b.lost).max(0.0).min(1.0) } else { 0.0 })
         bar_data.push(if b.marked { 1.0 } else { 0.0 })
+        // A u32 identifier may not fit exactly in a single f32.
+        bar_data.push((b.track & 65535).to_f32()); bar_data.push((b.track >> 16).to_f32())
+        bar_data.push(b.span); bar_data.push(b.lift(a.stages[0].scene.camera,aspect,uv))
     }
     Page.set_bars(bar_data, bars.len().to_i32())
 
@@ -371,8 +384,7 @@ pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { G
     if !a.ready_ok { return }
     for _ in 0..ticks { a.step_one() }
     if draw {
-        // Manual lighting trials last for exactly one draw. Restore both
-        // fields before a game, a save or another trial can observe them.
+        // Manual trials last for exactly one draw. No node copies on ordinary frames.
         let bytes: Vec<u8> = []
         let size = Gl.lighting_patch(mut bytes)
         if size == 0 { a.draw_now() } else {
@@ -381,14 +393,21 @@ pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { G
             let patch = (try std.json.Value.parse(std.text.from_utf8_lossy(bytes))).ok() ?? .Null
             let (sun,air) = (a.stages[0].scene.sun,a.stages[0].scene.air)
             try {
-                b3d.known(patch, "lighting trial", "sun environment")?
+                b3d.known(patch, "render trial", "sun environment nodes")?
+                let edits = a.stages[0].scene.trial_nodes(patch)?
                 if (try patch.get("sun")).ok() is .Some(p) {
                     a.stages[0].scene.sun = b3d.read_sun(b3d.merged(b3d.sun_json(sun), p))?
                 }
                 if (try patch.get("environment")).ok() is .Some(p) {
                     a.stages[0].scene.air = b3d.read_air(b3d.merged(b3d.air_json(air), p))?
                 }
+                let old: Vec<(u64,b3d.Node)> = []
+                while (try edits.pop()).ok() is .Some((i,n)) {
+                    old.push((i,a.stages[0].scene.nodes[i].clone()))
+                    a.stages[0].scene.nodes[i] = move n
+                }
                 a.draw_now()
+                while (try old.pop()).ok() is .Some((i,n)) { a.stages[0].scene.nodes[i] = move n }
             } catch {
                 b3d.Fault { says, .. } => Gl.patch_error(says)
             }

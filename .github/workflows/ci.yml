@@ -1,4 +1,4 @@
-# Type checks and unit tests. They need no graphics card, so a plain GitHub machine is enough.
+# Use software WebGL on the hosted runner. Hardware checks stay local.
 name: CI
 on:
   push:
@@ -28,10 +28,11 @@ jobs:
           mkdir "$RUNNER_TEMP/blood"
           tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+      - run: python3 tests/test_verify.py
       - run: tools/build.sh check
       - run: tools/build.sh test
       - run: tools/verify --model
-      - name: Test project creation and a standalone consumer
+      - name: Test project creation, CLI/MCP replay and a standalone consumer
         run: |
           if ! command -v wasm-ld || ! test -f /usr/include/X11/Xlib.h; then
             sudo apt-get update -qq
@@ -39,6 +40,37 @@ jobs:
           fi
           python3 tests/test_new_game.py
           python3 tests/verify_consumer.py
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *install-blood
+      - name: Check Starter pixels and capture reports on SwiftShader
+        env:
+          B3D_SMOKE_DIR: ${{ runner.temp }}/starter-smoke
+        run: |
+          if ! command -v wasm-ld; then
+            sudo apt-get update -qq
+            sudo apt-get install -y lld
+          fi
+          npm install --ignore-scripts --no-save --no-package-lock playwright@1.66.1
+          python3 -m venv "$RUNNER_TEMP/images"
+          "$RUNNER_TEMP/images/bin/pip" install numpy==2.3.5 Pillow==12.1.1
+          export B3D_CHROME
+          B3D_CHROME=$(command -v google-chrome)
+          "$RUNNER_TEMP/images/bin/python" tools/verify --smoke
+      - name: Save smoke images and reports on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: starter-smoke
+          retention-days: 1
+          path: |
+            ${{ runner.temp }}/starter-smoke/**/*.png
+            ${{ runner.temp }}/starter-smoke/**/report.json
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 5

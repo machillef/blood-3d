@@ -1,0 +1,28 @@
+/// Exercise the replay reader in the graphics-free engine checks.
+namespace b3d
+
+test "sequence uses the captured pixels and rejects a changed frame on the next MCP call" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        let hashes = obj()
+        let frames: Vec<std.json.Value> = []
+        let pictures = [image.png_encode(image.Image { w: 1, h: 1, pixels: [red, 0, 0, 255] })? for red in [0u8, 240]]
+        for i in 0..5 {
+            let file = "lit-000$i.png"
+            let png = pictures[if i == 3 { 1 } else { 0 }]
+            std.sys.Fs.write("/$file", png)?
+            hashes = (move hashes).put(file, text(std.enc.hex_str(std.crypto.sha256(png))))
+            frames.push(obj().put("tick", count(30 + i * 2)).done())
+        }
+        let report = obj().put("viewport", list([count(1), count(1)])).put("htmlSha256", text(std.text.repeat("0", 64)))
+            .put("frames", list(frames)).put("imageSha256", (move hashes).done()).done()
+        std.sys.write_text("/report.json", report.encode())?
+        let s = Session.new()
+        let args = r#"{"report":"/report.json","expect":{"max_pop":79,"max_freeze":2,"max_phase":0}}"#
+        let result = send(mut s, "sequence", args)
+        assert whole(result, "errors", 0) == 1 && whole(result, "triplets", 0) == 3
+        let pop = at(at(result, "metrics"), "max_pop")
+        assert whole(pop, "tick", 0) == 36 && at(pop, "value").as_f64() == .Some(80.0)
+        std.sys.Fs.write("/lit-0003.png", pictures[0])?
+        assert word(at(send(mut s, "sequence", args), "error"), "code") == "bad_capture"
+    }
+}

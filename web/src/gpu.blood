@@ -7,7 +7,6 @@ priv const GREATER: u32 = 0x0204
 priv const ALWAYS: u32 = 0x0207
 priv const KEEP: u32 = 0x1e00
 priv const REPLACE: u32 = 0x1e01
-priv const INCR: u32 = 0x1e02
 priv const DEPTH_TEST: u32 = 0x0b71
 priv const CULL_FACE: u32 = 0x0b44
 priv const BLEND: u32 = 0x0be2
@@ -45,6 +44,7 @@ priv const FACES: i32 = 26
 priv const CUBES: i32 = 27
 priv const BOTTOM: i32 = 28
 priv const LATTICE: i32 = 29
+priv const OWNERS: i32 = 30
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -63,6 +63,7 @@ pub struct Progs {
     pub haze: u32 = 0
     pub shadow: u32 = 0
     silhouette: u32 = 0
+    owners: u32 = 0
     pub cutout: u32 = 0
     lamp: u32 = 0
     pub floor: u32 = 0
@@ -84,6 +85,7 @@ pub struct Progs {
     contrast: f32 = 0.0, saturation: f32 = 0.0
     pub mote: u32 = 0
     decal: u32 = 0
+    sprite: u32 = 0
     pub generation: u32 = 0
 }
 
@@ -129,6 +131,7 @@ pub layer WebGlUpload: b3d.Gpu needs { Gl } {
         let _ = (w, h, lamps, floor, parts.len(), joints.len(), draws.len(), tree.len())
     }
     fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { b3d.Fault } { let _ = (rays, globals.len(), camera.len(), sun.len(), casts.len()) }
+    fn sprites(w: u32, h: u32, mut sheet: b3d.Sprites) fails { b3d.Fault } { let _ = (w, h, sheet.width) }
     fn finish(bloom: u32, mut pixels: [u8]) fails { b3d.Fault } { let _ = (bloom, pixels.len()) }
 }
 
@@ -422,13 +425,15 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     } else { Gl.release(LOCAL) }
     let g = p.globals
     let seen = b3d.visible(p.bounds,g[0..16])
+    let study = read_study(stage.scene)
+    for k in study.omit { seen = [n for n in seen if !stage.scene.under(posed.draws[n].node,k)] }
     // A very thin buried face can leak single pixels at grazing angles.
     // Cull only in the main perspective view, with the eye over the finite
     // plane and the entire near rectangle above it. Keep x-ray silhouettes.
     let span = g[87].max(1.0) * 24.0
     if g[83] >= 0.0 && g[99] > 0.0 && g[49] - g[75] > g[99] * (1.0 + g[93].abs() + g[97].abs())
         && (g[48]-g[84]).abs() < span && (g[50]-g[86]).abs() < span {
-        seen = [n for n in seen if p.bounds[n].max.y >= g[75] || p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.MARKED]
+        seen = [n for n in seen if p.bounds[n].max.y >= g[75] || (p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] & (b3d.MARKED | b3d.PRIORITY_MARK)) != 0]
     }
 
     if p.joints.len() > 0 { Gl.upload_joints(p.joints) }
@@ -494,8 +499,17 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
 
     // Preserve early depth testing for solid models. The lit draws then only read depth.
     Gl.color_mask(false, false, false, false)
-    let actors = [n for n in seen if view == 0 && p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.MARKED]
-    if actors.len() == 0 { shapes(progs, p, seen, false) }
+    let actors: Vec<u64> = []
+    let priority: Vec<u64> = []
+    if view == 0 {
+        for n in seen {
+            let layer = p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS]
+            if layer == b3d.MARKED { actors.push(n) }
+            else if layer == b3d.PRIORITY_MARK { priority.push(n) }
+        }
+    }
+    let marked = actors.len() + priority.len() > 0
+    if !marked { shapes(progs, p, seen, false) }
     else { shapes(progs, p, [n for n in seen if p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == 0], false) }
     if g[83] >= 0.0 {
         Gl.disable(CULL_FACE)
@@ -507,11 +521,17 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     }
     // Mark visible actors last. Enabling stencil writes over the whole
     // battlefield would also slow down terrain and foliage depth tests.
-    if actors.len() > 0 {
+    if marked {
         Gl.enable(STENCIL_TEST)
-        Gl.stencil_func(ALWAYS,1,255)
         Gl.stencil_op(KEEP,KEEP,REPLACE)
-        shapes(progs,p,actors,false)
+        if actors.len() > 0 {
+            Gl.stencil_func(ALWAYS,b3d.MARKED.to_i32(),255)
+            shapes(progs,p,actors,false)
+        }
+        if priority.len() > 0 {
+            Gl.stencil_func(ALWAYS,b3d.PRIORITY_MARK.to_i32(),255)
+            shapes(progs,p,priority,false)
+        }
         Gl.disable(STENCIL_TEST)
     }
     Gl.depth_mask(false)
@@ -602,19 +622,17 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         }
         materials(progs.prism, g, v, tiles)
     }
-    // Share the general coating program with Ultra and diagnostics.
-    // For the other tiers a specialised draw drops unused probe, shadow
-    // and transmission paths. A coated sheet still needs transmission.
-    let coated: u32 = 0
-    let coat_level = quality.to_u64()
-    let coating = false
+    // Keep the tier-specific shader on solid surfaces when a coated
+    // sheet enters the frame. Only the sheet needs transmission.
+    let coat_level = if fast { quality.to_u64() } else { 3 }
+    let coatings = [false; 4]
     for n in seen {
         if p.parts[n*b3d.PART_WORDS+56] <= 0.0 { continue }
-        coating = true
-        if p.parts[n*b3d.PART_WORDS+51] > 0.0 { coat_level = 3; break }
+        coatings[if p.parts[n*b3d.PART_WORDS+51] > 0.0 { 3 } else { coat_level }] = true
     }
-    if coating {
-        coated = variant(mut progs.coated,.Coat,if fast { coat_level } else { 3 })
+    for k in 0..coatings.len() {
+        if !coatings[k] { continue }
+        let coated = variant(mut progs.coated,.Coat,k)
         materials(coated,g,v,tiles)
         shower(g,quality)
         Gl.uniform_int("u_coat_map",9)
@@ -628,7 +646,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
             let _ = variant(mut progs.tier,.Solid,solid_key-1)
         } else if thin && progs.sheet[sheet_key-1] == 0 {
             let _ = variant(mut progs.sheet,.Sheet,sheet_key-1)
-        } else if coating && coat_level != 3 && progs.coated[coat_level-1] == 0 {
+        } else if coatings[coat_level] && coat_level != 3 && progs.coated[coat_level-1] == 0 {
             let _ = variant(mut progs.coated,.Coat,coat_level-1)
         }
     }
@@ -652,7 +670,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
             if holes { Gl.enable(BLEND) } else { Gl.disable(BLEND) }
         }
         let next = if p.parts[po+22] < 0.0 { progs.prism } else if water { planar }
-            else { surface_program(p,po,solid,sheet,finish,coated) }
+            else { surface_program(p,po,solid,sheet,finish,progs.coated[coat_level],progs.coated[3]) }
         if next != active { Gl.use_program(next); active = next }
         if water {
             // A coating and a water interface never share one surface.
@@ -686,11 +704,11 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     Gl.draw_arrays(TRIANGLES, 0, 3)
 
     // Project onto opaque receivers before silhouettes and glass.
-    if stage.fx.projects && (view == 0 || view == 7) { draw_decals(progs.decal,stage.decal_batches(),g,v) }
+    if !study.quiet && stage.fx.projects && (view == 0 || view == 7) { draw_decals(progs.decal,stage.decal_batches(),g,v) }
 
-    // Stencil is one where an actor won the camera depth test. Spend
-    // each remaining sample at most once, even if several actors overlap.
-    if actors.len() > 0 {
+    // Draw higher priority first. Replacing a lower stencil value with
+    // the winning layer keeps every later tint off this sample.
+    if marked {
         if progs.silhouette == 0 {
             let fs = SHADOW_FS.replace("#version 300 es", "#version 300 es\n#define SILHOUETTE")
             progs.silhouette = Gl.program("silhouette", PART_VS, fs)
@@ -704,14 +722,18 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         output_gain(v)
         Gl.enable(BLEND)
         Gl.enable(STENCIL_TEST)
-        Gl.stencil_func(EQUAL,0,255)
-        Gl.stencil_op(KEEP,KEEP,INCR)
+        Gl.stencil_op(KEEP,KEEP,REPLACE)
         Gl.depth_func(GREATER)
-        for n in actors {
-            skip_backs(p,n,false)
-            surface(p,n)
-            u4("u_tint",p.parts,n*b3d.PART_WORDS+60)
-            draw_shape(p,[n])
+        for layer in [b3d.PRIORITY_MARK,b3d.MARKED] {
+            let group = if layer == b3d.PRIORITY_MARK { priority } else { actors }
+            if group.len() == 0 { continue }
+            Gl.stencil_func(GREATER,layer.to_i32(),255)
+            for n in group {
+                skip_backs(p,n,false)
+                surface(p,n)
+                u4("u_tint",p.parts,n*b3d.PART_WORDS+60)
+                draw_shape(p,[n])
+            }
         }
         Gl.depth_func(LEQUAL)
         Gl.disable(STENCIL_TEST)
@@ -736,7 +758,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         active = progs.sky
         for n in trans {
             let po = n*b3d.PART_WORDS
-            let next = surface_program(p,po,solid,sheet,finish,coated)
+            let next = surface_program(p,po,solid,sheet,finish,progs.coated[coat_level],progs.coated[3])
             if next != active { Gl.use_program(next); active = next }
             if !fast || next != solid { u4("u_thin", p.parts, po+48) }
             draw_part(p, [n])
@@ -746,7 +768,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     Gl.disable(CULL_FACE)
 
     // 2e. Sparks, smoke and fire, already in order. Their light is multiplied by their cover beforehand.
-    if stage.fx.count() > 0 && (view == 0 || view == 7) {
+    if !study.quiet && stage.fx.count() > 0 && (view == 0 || view == 7) {
         let motes = stage.fx.rows(stage.scene)
         target(OVERLAY, w, h)
         Gl.disable(DEPTH_TEST)
@@ -843,7 +865,7 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
     u4("u_grade", g, b3d.GRADE)
     Gl.uniform_vec4("u_params", g[79].to_f64() / v.store, bloom / (spread * bright_store), g[91].to_f64(), view.to_f64())
     Gl.draw_arrays(TRIANGLES, 0, 3)
-    if aa && quality >= 2 {
+    if !study.quiet && aa && quality >= 2 {
         let warps = stage.fx.refraction(stage.scene)
         if warps.len() > 0 {
             Gl.uniform_int("u_warp", 1)
@@ -860,6 +882,13 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
         Gl.bind_fbo_tex(0, display)
         Gl.uniform_int("u_tex", 0)
         Gl.draw_arrays(TRIANGLES, 0, 3)
+    }
+    if study.measure {
+        coverage(mut progs, p, stage, posed, seen, study.nodes, w, h)
+        target(0, out_w, out_h)
+    }
+    if stage.sprites.items.len() > 0 {
+        draw_sprites(mut progs, mut stage.sprites, p.w.to_f32()/p.h.to_f32(), out_w, out_h)
     }
 }
 
@@ -954,7 +983,7 @@ priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
     Gl.disable(CULL_FACE)
     Gl.use_program(progs.local)
     Gl.bind_fbo_tex(0,FACES)
-    Gl.mipmap()
+    Gl.mipmap(0)
     Gl.uniform_int("u_faces",0)
     Gl.draw_arrays(TRIANGLES,0,3)
     Gl.release(FACES)
@@ -1110,8 +1139,8 @@ priv fn surface(p: b3d.Packed, n: u64) needs { Gl } {
     Gl.bind_texture(0, p.draws[n * b3d.DRAW_WORDS + 3])
 }
 
-priv fn surface_program(p: b3d.Packed, i: u64, solid: u32, sheet: u32, finish: u32, coated: u32) -> u32 {
-    if p.parts[i+56] > 0.0 { return coated }
+priv fn surface_program(p: b3d.Packed, i: u64, solid: u32, sheet: u32, finish: u32, coated: u32, thin_coat: u32) -> u32 {
+    if p.parts[i+56] > 0.0 { return if p.parts[i+51] > 0.0 { thin_coat } else { coated } }
     if p.parts[i+51] > 0.0 { return sheet }
     if finish != solid && polished(p,i) { return finish }
     solid

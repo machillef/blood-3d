@@ -69,7 +69,8 @@ priv fn turned(per_second: f32, tick: u64, phase: f32) -> f32 {
     let d = (per_second.to_f64() * tick.to_f64() / TICKS + phase.to_f64()) % 360.0
     d.to_f32() * PI / 180.0
 }
-priv fn local(n: Node, tick: u64) -> math.Transform {
+/// Sample before scale and parenting so inspection can use the same local turn.
+priv fn sample_motion(n: Node, tick: u64) -> (math.Vec3, math.Quat) {
     let at = n.position
     let turn = orientation(n.rotation)
     for m in n.motion {
@@ -80,6 +81,10 @@ priv fn local(n: Node, tick: u64) -> math.Transform {
             .Bob => { at = at.add(m.axis.scale(wave * m.amount)) }
         }
     }
+    (at, turn)
+}
+priv fn local(n: Node, tick: u64) -> math.Transform {
+    let (at, turn) = sample_motion(n, tick)
     math.Transform.from_scale_rotation_translation(n.scale, turn, at)
 }
 
@@ -89,22 +94,31 @@ priv fn local(n: Node, tick: u64) -> math.Transform {
 pub fn Digest.float(mut d: Digest, x: f32) { d.word(if x == 0.0 { 0 } else { x.to_bits().to_u64() }) }
 pub fn Digest.vec(mut d: Digest, v: math.Vec3) { d.float(v.x); d.float(v.y); d.float(v.z) }
 pub fn Digest.place(mut d: Digest, t: math.Transform) { d.vec(t.x_axis); d.vec(t.y_axis); d.vec(t.z_axis); d.vec(t.translation) }
+priv fn Digest.hex(d: Digest) -> str {
+    let bytes: [u8; 8] = [0; 8]
+    for k in 0u64..8 { bytes[k] = ((d.h >> (56 - k * 8)) & 255).to_u8() }
+    std.enc.hex_str(bytes)
+}
+
+/// Match the fractional playback time at a wrap, including reverse playback.
+fn clip_seconds(length: f32, now: f64) -> f32 {
+    if length <= 0.0 { return 0.0 }
+    let t = now % length.to_f64()
+    (if t < 0.0 { t + length.to_f64() } else { t }).to_f32()
+}
 
 priv fn Model.clip_at(m: Model, name: str, now: f64) -> (Option<u64>, f32) {
     if name == "" { return (.None,0.0) }
     for i in 0..m.clips.len() {
         if m.clips[i].name != name { continue }
-        let length = m.clips[i].length.to_f64()
-        if length <= 0.0 { return (.Some(i),0.0) }
-        let t = now % length
-        return (.Some(i), (if t < 0.0 { t + length } else { t }).to_f32())
+        return (.Some(i),clip_seconds(m.clips[i].length,now))
     }
     (.None,0.0)
 }
 
 /// Instance clip timing, blending and local offsets are shared by mesh
 /// placement and attachment points. The flag marks an animated pose.
-priv fn Model.sample_pose(m: Model, n: Node, tick: u64) -> (Vec<math.Transform>, bool) {
+fn Model.sample_pose(m: Model, n: Node, tick: u64) -> (Vec<math.Transform>, bool) {
     if n.bone_poses.len() == m.bones.len() && m.bones.len() > 0 {
         return (n.bone_poses.clone(), true)
     }
@@ -122,6 +136,17 @@ priv fn Model.sample_pose(m: Model, n: Node, tick: u64) -> (Vec<math.Transform>,
         return (m.placed(a,t,b,u,blend,n.bone_offsets), a.is_some() || b.is_some() || offset)
     }
     (m.placed(.None,0.0,.None,0.0,0.0,n.bone_offsets), offset)
+}
+
+/// Detect a frozen rig even when its root keeps moving across the screen.
+/// Hash the sampled local pose, excluding world placement and the clock.
+pub fn Stage.rig_hash(s: Stage, node: u64) -> std.json.Value {
+    let .Some(k) = s.cast.models[node] else { return .Null }
+    let (bones, animated) = s.set.lib.models[k].sample_pose(s.scene.nodes[node],s.scene.tick)
+    if !animated { return .Null }
+    let d = Digest {}
+    for b in bones { d.place(b) }
+    text(d.hex())
 }
 
 /// World transforms of glTF nodes whose names start with `prefix`, in
@@ -197,16 +222,14 @@ pub fn pose_frame(s: Scene, lib: Library, cast: Cast, digest: bool) -> Posed {
             }
             for p in 0..m.meshes[mesh].parts.len() {
                 let draw = Draw { node: i, model: k, mesh, part: p, world: out.worlds[i].mul(bones[b]), joints: if m.meshes[mesh].parts[p].skinned { joints } else { .None } }
-                if s.nodes[i].fracture is .Some(f) && s.tick >= f.tick && s.nodes[i].shape is .Box { size, .. } {
-                    f.pieces(size, s.tick, draw, mut out.draws, mut d)
+                if s.nodes[i].fracture is .Some(f) && s.tick >= f.tick && s.nodes[i].shape.breakable() {
+                    f.pieces(s.nodes[i].shape, m.meshes[mesh].parts[p], s.tick, draw, mut out.draws, mut d)
                 } else { out.draws.push(draw) }
             }
         }
     }
     if !digest { return out }
-    let bytes: [u8; 8] = [0; 8]
-    for k in 0u64..8 { bytes[k] = ((d.h >> (56 - k * 8)) & 255).to_u8() }
-    out.hash = std.enc.hex_str(bytes)
+    out.hash = d.hex()
     out
 }
 
@@ -249,7 +272,8 @@ pub fn heading(d: Draw, p: Part, joints: [math.Transform], i: u64) -> math.Vec4 
 }
 /// The exact box around every drawn part, in the order of `draws`.
 pub fn boxes(posed: Posed, lib: Library) -> Vec<math.Aabb> { [box_of(d, posed, lib) for d in posed.draws] }
-priv fn box_of(d: Draw, posed: Posed, lib: Library) -> math.Aabb {
+/// Exact posed vertex bounds for a single draw, including skinning.
+pub fn box_of(d: Draw, posed: Posed, lib: Library) -> math.Aabb {
     let p = lib.models[d.model].meshes[d.mesh].parts[d.part]
     vertex_box(d,p,posed.joints,0,p.count())
 }

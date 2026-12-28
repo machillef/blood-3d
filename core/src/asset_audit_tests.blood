@@ -1,0 +1,180 @@
+/// The auditor sees the same loaded model and painted instances as the renderer.
+namespace b3d
+
+test "audit identifies retained texture channels and separates material extras from glTF extensions" {
+    let look = r#""pbrMetallicRoughness":{"baseColorTexture":{"index":0},"metallicRoughnessTexture":{"index":0}},
+        "alphaMode":"MASK","alphaCutoff":0.25,"doubleSided":true,
+        "occlusionTexture":{"index":1,"texCoord":1,"strength":0.5},"emissiveTexture":{"index":0,"texCoord":1},"emissiveFactor":[1,0,0],
+        "extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":1,"clearcoatRoughnessTexture":{"index":0}},
+        "KHR_materials_diffuse_transmission":{"diffuseTransmissionFactor":0.5},"KHR_materials_emissive_strength":{"emissiveStrength":2}},
+        "extras":{"blood_irradiance":true,"blood_scroll":[1,0],"blood_translucency":0.25}"#
+    let m = read_glb(square_glb(false, r#","TEXCOORD_1":7"#, look))?
+    let report = audit_glb("tile.glb", m, "general")?
+    assert at(report,"pass").as_bool() == .Some(true)
+    let materials = items(at(at(report,"handoff"),"materials"))
+    assert materials.len() == 1 && word(materials[0],"name") == "look"
+    let row = materials[0]
+    assert at(row,"extras").encode() == r#"["blood_scroll","blood_irradiance"]"#
+    assert at(row,"extensions").encode() == r#"["KHR_materials_emissive_strength","KHR_materials_clearcoat","KHR_materials_diffuse_transmission"]"#
+    assert word(row,"alpha_mode") == "MASK" && at(row,"alpha_cutoff").as_f64() == .Some(0.25) && at(row,"double_sided").as_bool() == .Some(true)
+    let maps = at(row,"textures")
+    let color = at(maps,"baseColor")
+    assert word(color,"space") == "sRGB" && at(color,"mixed_space").as_bool() == .Some(true)
+    let rough = at(maps,"metallicRoughness")
+    assert word(rough,"channels") == "G:roughness B:metallic" && word(rough,"space") == "linear" && whole(rough,"uv",9) == 0
+    assert word(at(maps,"clearcoatRoughness"),"channels") == "G"
+    let ao = at(maps,"occlusion")
+    assert word(ao,"channels") == "R" && whole(ao,"uv",9) == 1 && at(ao,"single_level").as_bool() == .Some(true)
+    assert at(ao,"strength").as_f64() == .Some(0.5)
+    assert whole(at(maps,"emissive"),"uv",9) == 1 && word(at(maps,"emissive"),"space") == "sRGB"
+
+    // Same material, but the primitive lacks UV1. Only its fallback is bound.
+    let lost = audit_glb("tile.glb", read_glb(square_glb(false, "", look))?, "general")?
+    let fallback = items(at(at(lost,"handoff"),"materials"))
+    assert fallback.len() == 1 && whole(fallback[0],"index",0) == 2
+    assert at(fallback[0],"extras").encode() == r#"["blood_scroll"]"#
+    assert at(at(fallback[0],"textures"),"emissive").is_null() && at(at(fallback[0],"textures"),"occlusion").is_null()
+    assert !at(fallback[0],"extensions").encode().contains("KHR_materials_emissive_strength")
+    assert at(lost,"findings").encode().contains("TEXCOORD_1 is missing")
+}
+
+test "audit keeps a plain material quiet and checks clearcoat normal tangents without a base normal" {
+    let plain = read_glb(triangle(PLAIN, r#"[{"mesh":0,"translation":[-0.5,0,0]}]"#))?
+    let clean = audit_glb("plain.glb",plain,"unreal")?
+    assert at(clean,"pass").as_bool() == .Some(true) && at(clean,"findings").len() == 0
+    for key in ["materials","instances","loop_candidates"] { assert at(at(clean,"handoff"),key).encode() == "[]" }
+
+    let layer = r#""extensions":{"KHR_materials_clearcoat":{"clearcoatFactor":1,"clearcoatTexture":{"index":0},"clearcoatNormalTexture":{"index":0,"scale":0.25}}}"#
+    let m = read_glb(square_glb(false,"",layer))?
+    let ok = audit_glb("coat.glb",m,"general")?
+    assert !at(ok,"findings").encode().contains("missing_tangent")
+    let maps = at(items(at(at(ok,"handoff"),"materials"))[0],"textures")
+    assert word(at(maps,"clearcoat"),"channels") == "R" && at(at(maps,"clearcoatNormal"),"scale").as_f64() == .Some(0.25)
+    assert at(at(maps,"clearcoatNormal"),"mixed_space").is_null()
+    m.meshes[0].parts[0].verts[11] = 0x7f000000 // Handedness without a direction.
+    let broken = audit_glb("coat.glb",m,"general")?
+    assert at(broken,"findings").encode().contains("missing_tangent")
+}
+
+test "audit respects instance paint, hidden parents, offset targets and inherited scale" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        std.sys.Fs.write("/strip.glb", bending_strip())?
+        let scene = scene_of(r##"{"id":"frame","scale":[-2,3,2]},
+            {"id":"left","parent":"frame","shape":{"kind":"model","file":"strip.glb"},
+             "bone_offsets":[{"bone":"high","position":[1,0,0]}],"material":{"rim":"#ff0000","translucency":0.4}},
+            {"id":"right","position":[8,0,0],"shape":{"kind":"model","file":"strip.glb"},
+             "material":{"translucency":0.4,"transmission_color":"#ffffff","silhouette":"#00ff00"}},
+            {"id":"hidden","hidden":true},{"id":"child","parent":"hidden","shape":{"kind":"model","file":"strip.glb"}},
+            {"id":"pane","shape":{"kind":"box","size":[1,1,1]},"material":{"prism":{}}}"##)?
+        store("/s.json", scene)?
+        let s = Session.new()
+        let data = run(mut s,"audit",js(r#"{"scene":"/s.json","preset":"unreal"}"#))?.data
+        let handoff = at(data,"handoff")
+        let mats = items(at(handoff,"materials"))
+        assert mats.len() == 3
+        assert word(mats[0],"node") == "left" && at(mats[0],"extras").encode() == r#"["blood_translucency"]"#
+        assert at(mats[0],"scene_only").encode() == r#"["rim"]"#
+        assert word(mats[1],"node") == "right" && at(mats[1],"extensions").encode() == r#"["KHR_materials_diffuse_transmission"]"#
+        assert at(mats[1],"extras").is_null() && at(mats[1],"scene_only").encode() == r#"["silhouette"]"#
+        assert word(mats[2],"node") == "pane" && at(mats[2],"extras").encode() == r#"["blood_prism"]"#
+        let instances = items(at(handoff,"instances"))
+        assert instances.len() == 1 && word(instances[0],"node") == "left"
+        assert at(instances[0],"world_axis_lengths").encode() == "[2,3,2]" && at(instances[0],"mirrored").as_bool() == .Some(true)
+        let targets = items(at(instances[0],"offset_targets"))
+        assert targets.len() == 1 && word(targets[0],"name") == "high" && at(targets[0],"world_position").encode() == "[-2,3,0]"
+        let clips = items(at(handoff,"loop_candidates"))
+        assert clips.len() == 1 && word(clips[0],"name") == "Bend" && whole(handoff,"sample_hz",0) == 60
+        let turn = at(clips[0],"rotation_deg")
+        assert at(at(turn,"endpoint"),"delta").as_f64() == .Some(180.0)
+        assert ((at(at(turn,"wrap"),"delta").as_f64() ?? 0.0) - 177.0).abs() < 0.001
+
+        let stage = Stage.open("/s.json")?
+        let posed = pose(stage.scene,stage.set.lib,stage.cast)
+        let raw = glb_json_chunk(write_glb(stage.scene,stage.set.lib,posed)?)?
+        let written = items(at(raw,"materials"))
+        assert written.len() == mats.len()
+        for i in 0..mats.len() {
+            for group in ["extras","extensions"] {
+                let keys = items(at(mats[i],group))
+                let block = at(written[i],group)
+                assert keys.len() == block.len()
+                for key in keys { assert !at(block,key.as_str() ?? "").is_null() }
+            }
+        }
+        stage.scene.tick = 15
+        stage.scene.nodes[1].shape = .Model { file: "strip.glb", blend_clip: "Bend", blend: 0.5, speed: -1.0 }
+        let moving = audit_scene("s.json",stage.scene,stage.set.lib,stage.cast,"general")?
+        let left = items(at(at(moving,"handoff"),"instances"))[0]
+        let position = at(items(at(left,"offset_targets"))[0],"world_position")
+        assert position.encode() == about3(stage.sockets(1,"high")[0].translation).encode() && position.encode() != "[-2,3,0]"
+    }
+}
+
+test "audit compares the first playback wrap to its neighbors independently of endpoint agreement" {
+    let m = read_glb(bending_strip())?
+    m.clips = [Clip { name: "Move", length: 1.0, tracks: [
+        // A steady one-shot with a reset, and a larger STEP at the wrap despite equal endpoints.
+        Track { bone: 0, channel: .Move, blend: .Linear, times: [0.0,1.0], values: [0.0,0.0,0.0, 1.0,0.0,0.0] }
+        Track { bone: 1, channel: .Move, blend: .Step, times: [0.0,0.5,1.0], values: [0.0,0.0,0.0, 2.0,0.0,0.0, 0.0,0.0,0.0] }
+        Track { bone: 0, channel: .Turn, blend: .Linear, times: [0.0,1.0], values: [0.0,0.0,0.0,1.0, 0.0,0.0,0.0,-1.0] }
+        Track { bone: 1, channel: .Scale, blend: .Cubic, times: [0.0,1.0],
+            values: [8.0,0.0,0.0, 1.0,1.0,1.0, 1.0,1.0,1.0, 1.0,1.0,1.0, 2.0,2.0,2.0, 0.0,0.0,9.0] }
+    ] }]
+    let report = audit_glb("strip.glb",m,"unreal")?
+    assert at(report,"pass").as_bool() == .Some(true) && at(report,"findings").len() == 0
+    let clips = items(at(at(report,"handoff"),"loop_candidates"))
+    assert clips.len() == 1 && whole(clips[0],"wrap_tick",0) == 60
+    let moves = at(clips[0],"translation_m")
+    assert whole(moves,"tracks",0) == 2
+    let end = at(moves,"endpoint")
+    assert word(end,"bone") == "rig" && at(end,"delta").as_f64() == .Some(1.0)
+    let wrap = at(moves,"wrap")
+    assert word(wrap,"bone") == "low" && word(wrap,"interpolation") == "STEP"
+    assert at(wrap,"endpoint_delta").as_f64() == .Some(0.0) && at(wrap,"delta").as_f64() == .Some(2.0)
+    assert at(wrap,"before").as_f64() == .Some(0.0) && at(wrap,"after").as_f64() == .Some(0.0)
+    let turns = at(clips[0],"rotation_deg")
+    assert at(at(turns,"endpoint"),"delta").as_f64() == .Some(0.0) && at(at(turns,"wrap"),"delta").as_f64() == .Some(0.0)
+    let scales = at(at(clips[0],"scale"),"wrap")
+    assert ((at(scales,"delta").as_f64() ?? 0.0) - 1.703183).abs() < 0.00001
+    assert ((at(scales,"before").as_f64() ?? 0.0) - 0.028868).abs() < 0.00001
+}
+
+test "audit preserves fractional wrap timing and ranks a jump above faster smooth motion" {
+    let m = read_glb(bending_strip())?
+    m.clips = [
+        Clip { name: "Travel", length: 0.125, tracks: [
+            Track { bone: 0, channel: .Move, blend: .Linear, times: [0.0,0.125], values: [0.0,0.0,0.0, 15.0,0.0,0.0] }
+            Track { bone: 1, channel: .Move, blend: .Linear, times: [0.0,0.03125,0.09375,0.125],
+                values: [0.0,0.0,0.0, 60.0,0.0,0.0, -60.0,0.0,0.0, 0.0,0.0,0.0] }
+        ] }
+        Clip { name: "Flash", length: 0.01, tracks: [
+            Track { bone: 0, channel: .Move, blend: .Step, times: [0.0,0.01], values: [0.0,0.0,0.0, 1.0,0.0,0.0] }
+        ] }
+    ]
+    let report = audit_glb("strip.glb",m,"web")?
+    let clips = items(at(at(report,"handoff"),"loop_candidates"))
+    assert clips.len() == 2 && whole(clips[0],"wrap_tick",0) == 8 && at(clips[1],"wrap_tick").is_null()
+    // On the root the four samples are 12, 14, 1, 3. The other bone moves 32 each tick.
+    let wrap = at(at(clips[0],"translation_m"),"wrap")
+    assert word(wrap,"bone") == "rig" && ((at(wrap,"delta").as_f64() ?? 0.0) - 13.0).abs() < 0.00001
+    for key in ["before","after"] { assert ((at(wrap,key).as_f64() ?? 0.0) - 2.0).abs() < 0.00001 }
+    let short = at(clips[1],"translation_m")
+    assert at(short,"wrap").is_null() && at(at(short,"endpoint"),"delta").as_f64() == .Some(1.0)
+}
+
+test "audit reports ambiguous or ineffective animation and only checks keyed rig scale" {
+    let m = read_glb(bending_strip())?
+    m.bones[0].fixed = .Some(math.Transform.IDENTITY)
+    let scale = Track { bone: 1, channel: .Scale, blend: .Linear, times: [0.0,1.0], values: [1.0,1.0,1.0, 1.0,0.0,2.0] }
+    m.clips.push(Clip { name: "Bend", length: 1.0, tracks: [
+        Track { bone: 0, ..scale.clone() }, scale.clone(), scale.clone(), Track { bone: 2, ..scale.clone() }
+    ] })
+    let report = audit_glb("strip.glb",m,"unreal")?
+    let issues = items(at(report,"findings"))
+    assert at(report,"pass").as_bool() == .Some(true) && issues.len() == 4
+    for code in ["duplicate_clip","duplicate_track","matrix_track","animated_bone_scale"] {
+        assert [word(f,"item") for f in issues if word(f,"code") == code].len() == 1
+    }
+    let clips = items(at(at(report,"handoff"),"loop_candidates"))
+    assert whole(at(clips[1],"scale"),"tracks",0) == 2
+}

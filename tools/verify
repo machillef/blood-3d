@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Run a focused Blood check, the headless CI checks, or advisory workspace lint."""
+"""Select engine checks from a Git diff or run a specific verification mode."""
 import argparse
 from collections import Counter
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -25,8 +26,44 @@ def fingerprint(f):
     return f["rule"], f["span"]["file"], f["def_name"], f["span"]["snippet"], f["message"]
 
 
+def changed_checks(base):
+    # Compare the working tree with the fork point, keeping both sides of moves.
+    start = subprocess.check_output(["git", "merge-base", "--", base, "HEAD"], text=True).strip()
+    paths = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", start, "--"])
+    paths += subprocess.check_output(["git", "ls-files", "--others", "--exclude-standard", "-z"])
+    checks = set()
+    for path in os.fsdecode(paths).split("\0"):
+        if not path or path.startswith("docs/") or path in {"README.md", "LICENSE", "AGENTS.md", "CLAUDE.md", "GEMINI.md"}:
+            continue
+        if path.startswith("app/"):
+            checks.update(("app", "replay"))
+        elif path.startswith("games/"):
+            checks.add("games")
+            if path.startswith("games/starter/"):
+                checks.update(("smoke", "template"))
+        elif path.startswith(("web/", "pack/")) or path in {
+                "tools/web-frame.mjs", "tools/compare-frames.py", "tests/verify_renderer.py"}:
+            checks.add("smoke")
+        elif path.startswith("tests/quality/"):
+            checks.add("model")
+        elif path in {"tools/new-game.sh", "tests/test_new_game.py"}:
+            checks.add("template")
+        elif path == "tests/test_program.py":
+            checks.update(("replay", "smoke"))
+        else:
+            # Core is shared by both hosts. Be conservative for unknown inputs too.
+            checks.update(("blood", "model", "replay", "selection", "smoke", "template"))
+    if "blood" in checks:
+        checks.difference_update(("app", "games"))
+    return checks
+
+
 parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group(required=True)
+mode.add_argument("--changed", nargs="?", const="origin/main", metavar="BASE", help="select checks since the merge base")
+parser.add_argument("--plan", action="store_true", help="print the --changed selection without running it")
+mode.add_argument("--replay", action="store_true", help="build the CLI and check sequence reports through CLI and MCP")
+mode.add_argument("--smoke", action="store_true", help="build Starter and run short WebGL checks")
 mode.add_argument("--fast", nargs="+", metavar="TARGET", help="Blood test files or directories")
 mode.add_argument("--model", action="store_true", help="run the isolated FrameBudget model")
 mode.add_argument("--pre-pr", action="store_true", help="headless CI checks on a clean commit")
@@ -35,6 +72,8 @@ mode.add_argument("--lint", nargs="?", const="", metavar="BASE_JSON", help="opti
 args = parser.parse_args()
 if args.browser and not args.pre_pr:
     parser.error("--browser requires --pre-pr")
+if args.plan and args.changed is None:
+    parser.error("--plan requires --changed")
 if args.lint:
     args.lint = Path(args.lint).absolute()
 os.chdir(Path(__file__).resolve().parent.parent)
@@ -72,11 +111,21 @@ if args.lint is not None:
         print(f"{new} new warnings, {sum(remaining.values())} removed")
     sys.exit(0)
 
-if args.pre_pr:
+if args.changed is not None:
+    checks = changed_checks(args.changed)
+    print("Selected:", " ".join(sorted(checks)) or "none (no code changes)", flush=True)
+    if args.plan or not checks:
+        sys.exit(0)
+elif args.pre_pr:
+    checks = {"blood", "model", "selection", "template"}
+    if args.browser:
+        checks.add("smoke")
     if subprocess.check_output(["git", "status", "--porcelain"]):
         sys.exit("Commit changes first: the consumer checks committed HEAD only.")
     subprocess.run(["git", "rev-parse", "HEAD"], check=True)
     subprocess.run(["tools/build.sh", "check"], check=True)
+else:
+    checks = {name for name in ("fast", "model", "smoke", "replay") if getattr(args, name)}
 
 
 def blood_tests(folder, targets):
@@ -99,10 +148,12 @@ def blood_tests(folder, targets):
 
 
 os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
-if not args.model:
-    blood_tests(".", args.fast or [])
+if "selection" in checks:
+    subprocess.run([sys.executable, "tests/test_verify.py"], check=True)
+if checks & {"blood", "fast", "app", "games"}:
+    blood_tests(".", args.fast or [p + "/" for p in ("app", "games") if p in checks])
 
-if args.model or args.pre_pr:
+if "model" in checks:
     # Blood reserves even test-only dependency names across a workspace.
     # Keep `verify` available as a game name in both kinds of project.
     with tempfile.TemporaryDirectory() as temp:
@@ -115,6 +166,23 @@ if args.model or args.pre_pr:
         shutil.copy("tools/build.sh", root / "tools")
         blood_tests(root, ["model/pace_tests.blood"])
 
-if args.pre_pr:
+if "template" in checks:
     subprocess.run([sys.executable, "tests/test_new_game.py"], check=True)
+if "replay" in checks:
+    subprocess.run(["tools/build.sh"], env={**os.environ, "B3D_TARGET": "blood-3d"}, check=True)
+    os.environ.pop("B3D", None)
+    subprocess.run([sys.executable, "tests/test_program.py", "Sequence", "-v"], check=True)
+if "smoke" in checks:
+    os.environ.pop("B3D_DIR_ONLY", None)
+    build = subprocess.check_output(["tools/build-web.sh", "starter_web", "games/starter/scene.json", "starter"])
+    bundle = json.loads(build)
+    page = Path("dist/starter.html")
+    if bundle["html"] != str(page) or bundle["htmlSha256"] != hashlib.sha256(page.read_bytes()).hexdigest():
+        sys.exit("Smoke requires the offline Starter page from this build.")
+    print(build.decode().strip(), flush=True)
+    subprocess.run([sys.executable, "tests/verify_renderer.py", "-v",
+                    "Renderer.test_one_tick_omission_changes_pixels_with_same_game_and_pose",
+                    "Renderer.test_matched_checks_actor_omissions",
+                    "Renderer.test_relight_cannot_publish_a_previous_frame_when_packing_fails"], check=True)
+if args.pre_pr:
     subprocess.run([sys.executable, "tests/verify_consumer.py", *(["--browser"] if args.browser else [])], check=True)

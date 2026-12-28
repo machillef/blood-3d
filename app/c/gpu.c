@@ -30,11 +30,17 @@ static WGPUBindGroup light_group, scene_group, plain_group, hdr_group, sum_group
 // clearcoat weight, clearcoat roughness and clearcoat normals.
 static struct { uint32_t slots[MAPS]; WGPUBindGroup group; } *looks;
 static uint32_t look_count;
-static WGPURenderPipeline shadow_pipes[2], lamp_pipe, silhouette_pipe, part_pipe, floor_pipe, sky_pipe, add_pipe, finish_pipe, mirror_pipe, mirror_floor_pipe, bright_pipe, down_pipe, up_pipe;
+static WGPURenderPipeline shadow_pipes[2], lamp_pipe, silhouette_pipe, floor_pipe, sky_pipe, add_pipe, finish_pipe, mirror_pipe, mirror_floor_pipe, bright_pipe, down_pipe, up_pipe;
+static WGPURenderPipeline camera_pipes[4];  // solid_mode in frame.blood; zero keeps fragment discards
 static WGPUShaderModule module;
+typedef struct { WGPURenderPipeline pipe; WGPUBuffer rows; size_t room; uint32_t count; } Batch;
+static Batch overlay, sprites;
+static WGPUBuffer sprite_view;
+static WGPUBindGroup sprite_group;
+static WGPUColor sprite_clear;
 static WGPUPipelineLayout scene;
 static uint32_t width, height, *draws, *draw_looks, draw_count, passes, smooth_floor, silhouettes, blended;
-enum { MARKED = 1, BLENDED = 2 };  // DEPTH_CLASS in frame.blood
+enum { MARKED = 1, BLENDED = 2, PRIORITY_MARK = 4 };  // DEPTH_CLASS in frame.blood
 static int rebind;
 static char error[600];
 
@@ -87,7 +93,7 @@ static uint32_t look_of(const uint32_t *slots) {
   return look_count++;
 }
 
-typedef struct { const char *vs, *fs; WGPUTextureFormat color, depth; uint32_t samples; int mesh, add, no_write, far_is_zero, silhouette; WGPUPipelineLayout layout; } Pipe;
+typedef struct { const char *vs, *fs; WGPUTextureFormat color, depth; uint32_t samples; int mesh, add, no_write, far_is_zero, silhouette; WGPUPipelineLayout layout; WGPUCullMode cull; } Pipe;
 static WGPURenderPipeline pipeline(Pipe p) {
   static const WGPUVertexAttribute attrs[] = {
       {.format = WGPUVertexFormat_Float32x3, .offset = 0, .shaderLocation = 0}, {.format = WGPUVertexFormat_Float32x3, .offset = 12, .shaderLocation = 1},
@@ -102,8 +108,8 @@ static WGPURenderPipeline pipeline(Pipe p) {
   if (p.depth == CAMERA_DEPTH && !p.no_write) {
     ds.stencilWriteMask = ds.stencilReadMask = 255;
     ds.stencilFront = ds.stencilBack = (WGPUStencilFaceState){
-        .compare = p.silhouette ? WGPUCompareFunction_Equal : WGPUCompareFunction_Always,
-        .passOp = p.silhouette ? WGPUStencilOperation_IncrementClamp : WGPUStencilOperation_Replace};
+        .compare = p.silhouette ? WGPUCompareFunction_Greater : WGPUCompareFunction_Always,
+        .passOp = WGPUStencilOperation_Replace};
     if (p.silhouette) {
       ds.depthCompare = WGPUCompareFunction_Greater;
       ds.depthWriteEnabled = WGPUOptionalBool_False;
@@ -112,7 +118,7 @@ static WGPURenderPipeline pipeline(Pipe p) {
       ct.blend = &blend;
     }
   }
-  return wgpuDeviceCreateRenderPipeline(device, &(WGPURenderPipelineDescriptor){.layout = p.layout, .vertex = {.module = module, .entryPoint = STR(p.vs), .bufferCount = p.mesh, .buffers = &layout}, .primitive = {.topology = WGPUPrimitiveTopology_TriangleList}, .multisample = {.count = p.samples, .mask = ~0u}, .depthStencil = p.depth ? &ds : NULL, .fragment = &fs});
+  return wgpuDeviceCreateRenderPipeline(device, &(WGPURenderPipelineDescriptor){.layout = p.layout, .vertex = {.module = module, .entryPoint = STR(p.vs), .bufferCount = p.mesh, .buffers = &layout}, .primitive = {.topology = WGPUPrimitiveTopology_TriangleList, .cullMode = p.cull}, .multisample = {.count = p.samples, .mask = ~0u}, .depthStencil = p.depth ? &ds : NULL, .fragment = &fs});
 }
 
 static int bind_scene(void) {
@@ -159,7 +165,9 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
     if (!device) { b3d_close(); return fail("the graphics card refused to start"); }
     queue = wgpuDeviceGetQueue(device);
     screen_format = surface ? WGPUTextureFormat_BGRA8Unorm : WGPUTextureFormat_RGBA8Unorm;
-
+  }
+  // A screen-only game can start without building any 3D pipelines or shadow maps.
+  if (len && !module) {
     smooth = wgpuDeviceCreateSampler(device, &(WGPUSamplerDescriptor){.addressModeU = WGPUAddressMode_Repeat, .addressModeV = WGPUAddressMode_Repeat, .magFilter = WGPUFilterMode_Linear, .minFilter = WGPUFilterMode_Linear, .mipmapFilter = WGPUMipmapFilterMode_Linear, .lodMaxClamp = 32, .maxAnisotropy = 8});
     compare = wgpuDeviceCreateSampler(device, &(WGPUSamplerDescriptor){.compare = WGPUCompareFunction_LessEqual, .magFilter = WGPUFilterMode_Linear, .minFilter = WGPUFilterMode_Linear, .lodMaxClamp = 32, .maxAnisotropy = 1});
     WGPUShaderStage both = WGPUShaderStage_Vertex | WGPUShaderStage_Fragment;
@@ -179,7 +187,6 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
     shadow_pipes[1] = pipeline((Pipe){"sky_vs", "shadow_fs", 0, DEPTH, 1, 1, .layout = lights});
     lamp_pipe = pipeline((Pipe){"lamp_vs", "lamp_fs", 0, DEPTH, 1, 1, .far_is_zero = 1, .layout = lights});
     wgpuPipelineLayoutRelease(lights);
-    part_pipe = pipeline((Pipe){"part_vs", "part_fs", HDR, CAMERA_DEPTH, 4, 1, .layout = scene});
     floor_pipe = pipeline((Pipe){"floor_vs", "floor_fs", HDR, CAMERA_DEPTH, 4, .layout = scene});
     sky_pipe = pipeline((Pipe){"screen_vs", "sky_fs", HDR, CAMERA_DEPTH, 4, .no_write = 1, .layout = scene});
     add_pipe = pipeline((Pipe){"screen_vs", "add_fs", HDR, 0, 1, .add = 1, .layout = scene});
@@ -261,13 +268,23 @@ uint32_t b3d_texture(uint32_t slot, uint32_t data, uint32_t w, uint32_t h, uint3
   return !error[0];
 }
 
-static void resize(uint32_t w, uint32_t h) {
-  if (!w || !h || (w == width && h == height)) return;
+static void resize(uint32_t w, uint32_t h, int with_scene) {
+  WGPUTextureUsage drawn = WGPUTextureUsage_RenderAttachment;
+  if (w != width || h != height) {
+    width = w, height = h;
+    if (surface)
+      wgpuSurfaceConfigure(surface, &(WGPUSurfaceConfiguration){.device = device, .format = screen_format, .usage = drawn, .width = w, .height = h, .presentMode = WGPUPresentMode_Fifo, .alphaMode = WGPUCompositeAlphaMode_Auto});
+    else {
+      if (target) wgpuTextureRelease(target);
+      target = texture(w, h, screen_format, 1, 1, drawn | WGPUTextureUsage_CopySrc);
+    }
+  } else if (!with_scene || color) return;
   if (color) {
     WGPUTextureView old[] = {color, depth, hdr, sum};
     for (int i = 0; i < 4; i++) wgpuTextureViewRelease(old[i]);
     wgpuBindGroupRelease(hdr_group), wgpuBindGroupRelease(sum_group);
-    if (target) wgpuTextureRelease(target);
+    color = depth = hdr = sum = NULL;
+    hdr_group = sum_group = NULL;
     if (bloom_group) wgpuBindGroupRelease(bloom_group);
     bloom_group = NULL;
     for (int i = 0; i < HALVES; i++) {
@@ -275,17 +292,12 @@ static void resize(uint32_t w, uint32_t h) {
       halves[i] = NULL;
     }
   }
-  width = w, height = h;
-  WGPUTextureUsage drawn = WGPUTextureUsage_RenderAttachment;
+  if (!with_scene) return;
   color = view_of(texture(w, h, HDR, 4, 1, drawn));
   depth = view_of(texture(w, h, CAMERA_DEPTH, 4, 1, drawn));
   hdr = view_of(texture(w, h, HDR, 1, 1, drawn | WGPUTextureUsage_TextureBinding));
   sum = view_of(texture(w, h, HDR, 1, 1, drawn | WGPUTextureUsage_TextureBinding));
   hdr_group = tile_group(hdr), sum_group = tile_group(sum);
-  if (surface)
-    wgpuSurfaceConfigure(surface, &(WGPUSurfaceConfiguration){.device = device, .format = screen_format, .usage = drawn, .width = w, .height = h, .presentMode = WGPUPresentMode_Fifo, .alphaMode = WGPUCompositeAlphaMode_Auto});
-  else
-    target = texture(w, h, screen_format, 1, 1, drawn | WGPUTextureUsage_CopySrc);
 }
 
 // Six square depth pictures around each lamp. Without lamps a tiny one fills the place.
@@ -309,7 +321,7 @@ uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const
   // The shader gets the part and the side of a shadow cube in one number.
   if (nd / DRAW > 0xfffff) return fail("too many parts");
   if (np * 4 > ROOM || nj * 4 > ROOM || nt * 4 > ROOM) return fail("the scene is too large for the graphics card");
-  resize(w, h);
+  resize(w, h, 1);
   if (grow(&parts, &parts_size, np * 4) | grow(&joints, &joints_size, nj * 4) | grow(&moving, &moving_size, nt * 4) | light_lamps(lamps) | rebind) bind_scene();
   rebind = 0;
   if (error[0]) {
@@ -338,7 +350,14 @@ uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const
   silhouettes = blended = 0;
   for (uint32_t i = 0; i < draw_count; i++) {
     draw_looks[i] = look_of(draws + i * DRAW + 3);
-    silhouettes |= draws[i * DRAW + DRAW - 1] == MARKED;
+    uint32_t mode = draws[i * DRAW + DRAW - 2] >> 1;
+    if (mode > 3) return fail("unknown camera pipeline");
+    if (!camera_pipes[mode]) {
+      WGPUCullMode cull = mode == 2 ? WGPUCullMode_Back : mode == 3 ? WGPUCullMode_Front : WGPUCullMode_None;
+      camera_pipes[mode] = pipeline((Pipe){"part_vs", mode ? "solid_fs" : "part_fs", HDR, CAMERA_DEPTH, 4, 1, .layout = scene, .cull = cull});
+      if (!camera_pipes[mode] || error[0]) return fail("cannot start camera pipeline");
+    }
+    silhouettes |= draws[i * DRAW + DRAW - 1] & (MARKED | PRIORITY_MARK);
     blended |= draws[i * DRAW + DRAW - 1] == BLENDED;
   }
   if (silhouettes && !silhouette_pipe)
@@ -360,23 +379,30 @@ static void send(WGPUCommandEncoder enc) {
   wgpuCommandBufferRelease(c), wgpuCommandEncoderRelease(enc);
 }
 // Draws the parts in `only`, or all of them, or those that do mirror the scene or do not. `side` goes to the shader with each part.
-enum { DULL, MIRROR, ALL, SILHOUETTE, AFTER = 4 };
+// A null pipe selects the camera pipeline of each draw in submission order.
+enum { DULL, MIRROR, ALL, SILHOUETTE, AFTER = 4, PRIORITY_SILHOUETTE = 8 };
 static void draw_parts(WGPURenderPassEncoder p, WGPURenderPipeline pipe, WGPUBindGroup group, const uint32_t *only, uint32_t n, uint32_t side, uint32_t which) {
   if (!n) return;
-  wgpuRenderPassEncoderSetPipeline(p, pipe);
+  if (pipe) wgpuRenderPassEncoderSetPipeline(p, pipe);
   wgpuRenderPassEncoderSetBindGroup(p, 0, group, 0, NULL);
   wgpuRenderPassEncoderSetVertexBuffer(p, 0, verts, 0, WGPU_WHOLE_SIZE);
   wgpuRenderPassEncoderSetIndexBuffer(p, indices, WGPUIndexFormat_Uint32, 0, WGPU_WHOLE_SIZE);
   uint32_t last = ~0u, ref = ~0u, which_light = which & ~AFTER;
+  uint32_t mark = which == SILHOUETTE ? MARKED : which == PRIORITY_SILHOUETTE ? PRIORITY_MARK : 0;
+  if (mark) wgpuRenderPassEncoderSetStencilReference(p, mark);
+  WGPURenderPipeline current = pipe;
   for (uint32_t k = 0; k < n; k++) {
     uint32_t i = only ? only[k] : k, *d = draws + i * DRAW;
-    if (which_light < ALL && d[DRAW - 2] != which_light) continue;
-    if (which == SILHOUETTE) {
-      if (d[DRAW - 1] != MARKED) continue;
+    if (which_light < ALL && (d[DRAW - 2] & 1) != which_light) continue;
+    if (mark) {
+      if (d[DRAW - 1] != mark) continue;
     } else if (silhouettes && group == scene_group) {
       if ((d[DRAW - 1] == BLENDED) != !!(which & AFTER)) continue;
       if (!(which & AFTER) && ref != d[DRAW - 1]) wgpuRenderPassEncoderSetStencilReference(p, ref = d[DRAW - 1]);
     }
+    // Keep draw order and stencil ownership, even for coplanar parts.
+    if (!pipe && current != camera_pipes[d[DRAW - 2] >> 1])
+      wgpuRenderPassEncoderSetPipeline(p, current = camera_pipes[d[DRAW - 2] >> 1]);
     if (draw_looks[i] != last) wgpuRenderPassEncoderSetBindGroup(p, 1, looks[last = draw_looks[i]].group, 0, NULL);
     wgpuRenderPassEncoderDrawIndexed(p, d[1], 1, d[0], d[2], side << 20 | i);
   }
@@ -410,17 +436,19 @@ uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *came
   }
   WGPURenderPassEncoder p = pass(enc, color, hdr, depth, 1, 0);
   draw_screen(p, sky_pipe, plain_group, 3);
-  draw_parts(p, part_pipe, scene_group, camera, seen, 0, rays ? DULL : ALL);
+  draw_parts(p, NULL, scene_group, camera, seen, 0, rays ? DULL : ALL);
   // Draw reflective parts after their dull occluders to save rays.
   if (rays) draw_parts(p, mirror_pipe, scene_group, camera, seen, 0, MIRROR);
   if (silhouettes) wgpuRenderPassEncoderSetStencilReference(p, 0);
   draw_screen(p, rays && smooth_floor ? mirror_floor_pipe : floor_pipe, plain_group, 6);
   if (silhouettes) {
-    draw_parts(p, silhouette_pipe, scene_group, camera, seen, 0, SILHOUETTE);
+    // Highest priority first: the winning tint replaces the stencil and locks the sample.
+    if (silhouettes & PRIORITY_MARK) draw_parts(p, silhouette_pipe, scene_group, camera, seen, 0, PRIORITY_SILHOUETTE);
+    if (silhouettes & MARKED) draw_parts(p, silhouette_pipe, scene_group, camera, seen, 0, SILHOUETTE);
     // Stochastic glass writes depth for each surviving sample. Let it
     // cover the completed tint without turning the pane into a wall.
     if (blended) {
-      draw_parts(p, part_pipe, scene_group, camera, seen, 0, AFTER | (rays ? DULL : ALL));
+      draw_parts(p, NULL, scene_group, camera, seen, 0, AFTER | (rays ? DULL : ALL));
       if (rays) draw_parts(p, mirror_pipe, scene_group, camera, seen, 0, AFTER | MIRROR);
     }
   }
@@ -435,6 +463,93 @@ uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *came
 }
 
 static void mapped(WGPUMapAsyncStatus s, WGPUStringView m, void *x, void *y) { *(int *)x = s == WGPUMapAsyncStatus_Success; }
+
+// Screen layers share a six-vertex quad. Sprites supply premultiplied RGBA;
+// HUD glyphs use straight alpha. Neither uses the scene bindings.
+static int batch(Batch *b, const char *wgsl, size_t len, const void *words, size_t n) {
+  int image = b == &sprites;
+  uint32_t stride = image ? 12 : 7;
+  b->count = 0;
+  if (!device || n % stride || n > ROOM / 4) return fail("invalid screen batch");
+  if (!n) return 1;
+  if (!b->pipe) {
+    WGPUShaderSourceWGSL source = {.chain.sType = WGPUSType_ShaderSourceWGSL, .code = {wgsl, len}};
+    WGPUShaderModule shader = wgpuDeviceCreateShaderModule(device, &(WGPUShaderModuleDescriptor){.nextInChain = &source.chain});
+    WGPUVertexAttribute attr[] = {{.format = WGPUVertexFormat_Float32x4},
+                                  {.format = image ? WGPUVertexFormat_Float32x4 : WGPUVertexFormat_Uint32x3, .offset = 16, .shaderLocation = 1},
+                                  {.format = WGPUVertexFormat_Float32x4, .offset = 32, .shaderLocation = 2}};
+    WGPUVertexBufferLayout layout = {.arrayStride = stride * 4, .stepMode = WGPUVertexStepMode_Instance, .attributeCount = image ? 3 : 2, .attributes = attr};
+    WGPUBlendState blend = {.color = {WGPUBlendOperation_Add, image ? WGPUBlendFactor_One : WGPUBlendFactor_SrcAlpha, WGPUBlendFactor_OneMinusSrcAlpha},
+                            .alpha = {WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_One}};
+    WGPUColorTargetState ct = {.format = screen_format, .writeMask = WGPUColorWriteMask_All, .blend = &blend};
+    WGPUFragmentState fs = {.module = shader, .entryPoint = STR("overlay_fs"), .targetCount = 1, .targets = &ct};
+    if (!error[0]) b->pipe = wgpuDeviceCreateRenderPipeline(device, &(WGPURenderPipelineDescriptor){
+        .vertex = {.module = shader, .entryPoint = STR("overlay_vs"), .bufferCount = 1, .buffers = &layout},
+        .primitive.topology = WGPUPrimitiveTopology_TriangleList, .multisample = {.count = 1, .mask = ~0u}, .fragment = &fs});
+    wgpuShaderModuleRelease(shader);
+    if (!b->pipe || error[0]) return fail("cannot start screen pipeline");
+  }
+  if (n > b->room) {
+    if (b->rows) wgpuBufferRelease(b->rows);
+    b->room = 0;
+    b->rows = buffer((n + 512) * 4, WGPUBufferUsage_Vertex);
+    if (!b->rows || error[0]) return fail("cannot allocate screen batch");
+    b->room = n + 512;
+  }
+  wgpuQueueWriteBuffer(queue, b->rows, 0, words, n * 4);
+  if (!error[0]) b->count = n / stride;
+  return !error[0];
+}
+
+uint32_t b3d_overlay(const char *wgsl, size_t len, const uint32_t *words, size_t n) {
+  return batch(&overlay, wgsl, len, words, n);
+}
+
+// Two vec4s for the shader, then an optional opaque clear colour. The bind
+// group holds the atlas between draws, independently of the 3D texture slots.
+uint32_t b3d_sprites(uint32_t w, uint32_t h, const char *wgsl, size_t len, const float *view, size_t nv,
+                     const float *rows, size_t n, uint32_t aw, uint32_t ah, uint32_t changed, const uint8_t *px, size_t np) {
+  if (!w || !h || nv != 12) return fail("invalid sprite view");
+  if (n && (!aw || !ah || aw > 2048 || ah > 2048 || np != (size_t)aw * ah * 4)) return fail("invalid sprite atlas");
+  if (view[11]) resize(w, h, 0);
+  else if (!color || width != w || height != h) return fail("sprite view does not match the scene");
+  if (changed && sprite_group) {
+    wgpuBindGroupRelease(sprite_group);
+    sprite_group = NULL;
+  }
+  if (!batch(&sprites, wgsl, len, rows, n)) return 0;
+  if (n) {
+    if (!sprite_view) sprite_view = buffer(32, WGPUBufferUsage_Uniform);
+    if (!sprite_view || error[0]) return fail("cannot allocate sprite view");
+    wgpuQueueWriteBuffer(queue, sprite_view, 0, view, 32);
+    if (!sprite_group) {
+      WGPUTexture t = texture(aw, ah, WGPUTextureFormat_RGBA8Unorm, 1, 1, WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst);
+      if (!t) return fail("cannot allocate sprite atlas");
+      wgpuQueueWriteTexture(queue, &(WGPUTexelCopyTextureInfo){.texture = t}, px, np, &(WGPUTexelCopyBufferLayout){.bytesPerRow = aw * 4, .rowsPerImage = ah}, &(WGPUExtent3D){aw, ah, 1});
+      WGPUTextureView atlas = view_of(t);
+      WGPUBindGroupLayout layout = wgpuRenderPipelineGetBindGroupLayout(sprites.pipe, 0);
+      WGPUBindGroupEntry e[] = {{.binding = 0, .buffer = sprite_view, .size = 32}, {.binding = 1, .textureView = atlas}};
+      if (!error[0]) sprite_group = wgpuDeviceCreateBindGroup(device, &(WGPUBindGroupDescriptor){.layout = layout, .entryCount = 2, .entries = e});
+      wgpuBindGroupLayoutRelease(layout);
+      wgpuTextureViewRelease(atlas);
+      if (!sprite_group || error[0]) {
+        if (sprite_group) wgpuBindGroupRelease(sprite_group);
+        sprite_group = NULL;
+        return fail("cannot bind sprite atlas");
+      }
+    }
+  }
+  sprite_clear = (WGPUColor){view[8], view[9], view[10], view[11]};
+  return !error[0];
+}
+
+static void draw_batch(WGPURenderPassEncoder p, Batch b, WGPUBindGroup group) {
+  if (!b.count) return;
+  wgpuRenderPassEncoderSetPipeline(p, b.pipe);
+  if (group) wgpuRenderPassEncoderSetBindGroup(p, 0, group, 0, NULL);
+  wgpuRenderPassEncoderSetVertexBuffer(p, 0, b.rows, 0, WGPU_WHOLE_SIZE);
+  wgpuRenderPassEncoderDraw(p, 6, b.count, 0, 0);
+}
 
 // Halves the picture of what is brighter than white again and again, and adds the small ones back into the large ones.
 static void bloom(WGPUCommandEncoder enc) {
@@ -455,6 +570,11 @@ static void bloom(WGPUCommandEncoder enc) {
 }
 
 uint32_t b3d_finish(uint32_t glowing, uint8_t *out, size_t n) {
+  // Consume the layers even when a resize drops this frame.
+  Batch sheet = sprites, hud = overlay;
+  WGPUColor clear = sprite_clear;
+  sprites.count = overlay.count = 0;
+  sprite_clear = (WGPUColor){0};
   WGPUSurfaceTexture current = {0};
   WGPUTexture to = target;
   if (surface) {
@@ -470,8 +590,11 @@ uint32_t b3d_finish(uint32_t glowing, uint8_t *out, size_t n) {
   WGPUTextureView v = wgpuTextureCreateView(to, NULL);
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, NULL);
   if (glowing) bloom(enc);
-  WGPURenderPassEncoder p = pass(enc, v, NULL, NULL, 1, 0);
-  draw_screen(p, finish_pipe, glowing ? bloom_group : sum_group, 3);
+  WGPURenderPassColorAttachment ca = {.view = v, .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED, .loadOp = WGPULoadOp_Clear, .clearValue = clear, .storeOp = WGPUStoreOp_Store};
+  WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &(WGPURenderPassDescriptor){.colorAttachmentCount = 1, .colorAttachments = &ca});
+  if (!clear.a) draw_screen(p, finish_pipe, glowing ? bloom_group : sum_group, 3);
+  draw_batch(p, sheet, sprite_group);
+  draw_batch(p, hud, NULL);
   end(p);
   wgpuTextureViewRelease(v);
   if (surface) {
@@ -508,6 +631,18 @@ void b3d_close(void) {
   if (device) {
     wgpuDevicePoll(device, 1, NULL);
     if (surface) wgpuSurfaceUnconfigure(surface);
+    if (sprite_group) wgpuBindGroupRelease(sprite_group);
+    if (sprite_view) wgpuBufferRelease(sprite_view);
+    if (sprites.pipe) wgpuRenderPipelineRelease(sprites.pipe);
+    if (sprites.rows) wgpuBufferRelease(sprites.rows);
+    if (overlay.pipe) wgpuRenderPipelineRelease(overlay.pipe);
+    if (overlay.rows) wgpuBufferRelease(overlay.rows);
+    if (target) wgpuTextureRelease(target);
+    sprite_group = NULL, sprite_view = NULL;
+    sprites = overlay = (Batch){0};
+    sprite_clear = (WGPUColor){0};
+    for (int i = 0; i < 4; i++) if (camera_pipes[i]) wgpuRenderPipelineRelease(camera_pipes[i]);
+    memset(camera_pipes, 0, sizeof camera_pipes);
     wgpuDeviceDestroy(device);
   }
   if (surface) wgpuSurfaceRelease(surface);
@@ -525,7 +660,7 @@ void b3d_close(void) {
   light_group = scene_group = plain_group = hdr_group = sum_group = bloom_group = NULL;
   memset(half_groups, 0, sizeof half_groups);
   looks = NULL, look_count = 0;
-  shadow_pipes[0] = shadow_pipes[1] = lamp_pipe = silhouette_pipe = part_pipe = floor_pipe = sky_pipe = add_pipe = finish_pipe = mirror_pipe = mirror_floor_pipe = bright_pipe = down_pipe = up_pipe = NULL;
+  shadow_pipes[0] = shadow_pipes[1] = lamp_pipe = silhouette_pipe = floor_pipe = sky_pipe = add_pipe = finish_pipe = mirror_pipe = mirror_floor_pipe = bright_pipe = down_pipe = up_pipe = NULL;
   module = NULL, scene = NULL;
   draws = draw_looks = NULL;
   width = height = draw_count = lamp_count = passes = smooth_floor = 0;

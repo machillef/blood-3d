@@ -1,0 +1,109 @@
+namespace b3d
+
+test "sprites seek uneven clips, skip empty holds and clamp a one-shot" {
+    let a = SpriteFrame { w: 8, h: 4, ticks: 2 }
+    let skip = SpriteFrame { x: 8, ticks: 0, ..a }
+    let b = SpriteFrame { x: 16, ticks: 3, ..a }
+    let clip = [a, skip, b, skip]
+    for i in 0u64..13 {
+        assert sprite_frame(clip,i,true).x == (if i%5 < 2 { 0 } else { 16 })
+        assert sprite_frame(clip,i,false).x == (if i < 2 { 0 } else { 16 })
+    }
+    assert sprite_frame([],0,true).w == 0
+    assert sprite_frame([skip],5,false).w == 0
+}
+
+test "sprites pick the frontmost covered texel after pivot, flips and fitting" {
+    let s = Sprites { width: 200, height: 100 }
+    let pixels = Vec.filled(16,255u8)
+    pixels[7] = 0
+    s.set_atlas(2,2,move pixels)?
+    assert (try s.set_atlas(2,2,[0])).is_err()
+    let (w,h,changed,atlas) = s.upload()
+    assert changed && w == 2 && h == 2 && atlas[7] == 0
+    assert !s.upload().2
+    let frame = SpriteFrame { w: 1, h: 1 }
+    let base = Sprite { frame, x: 60.0, y: 20.0, sx: 80.0, sy: 60.0, tint: 0xff0000, id: 1 }
+    let front = Sprite { frame: SpriteFrame { w: 2, h: 2, px: 0.5, py: 1.0 },
+        x: 120.0, y: 50.0, sx: -40.0, sy: -30.0, alpha: 0.5, id: 2 }
+    s.items = [base, Sprite { alpha: 0.0, ..base }, Sprite { frame: SpriteFrame { x: 2, ..frame }, ..base },
+        Sprite { x: -100.0, ..base }, front, Sprite { id: 0, ..base }]
+    let rows = s.rows()
+    assert rows.len() == 36 && rows[8] == 1.0 && rows[9] == 0.0
+    assert rows[12] == 60.0 && rows[13] == 20.0 && rows[18] == -2.0 && rows[19] == -2.0 && rows[23] == 0.5
+    let i = Input { aspect: 1.0, mouse: math.Vec2.new(0.4,0.575) }
+    assert s.pick(i) == 1
+    assert s.pick(Input { aspect: 0.0 }) == 0
+    i.mouse.x = 0.6
+    assert s.pick(i) == 2
+    i.mouse.x = 0.7
+    assert s.pick(i) == 0
+    s.items = [Sprite { x: -10.0, y: -10.0, ..base }]
+    assert s.pick(Input { aspect: 1.0, mouse: math.Vec2.new(0.1,0.22) }) == 0
+    assert s.pick(Input { aspect: 4.0, mouse: math.Vec2.new(0.24,0.1) }) == 0
+    assert s.pick(Input { aspect: 4.0, mouse: math.Vec2.new(0.26,0.1) }) == 1
+}
+
+test "fractional sprite picks keep the original texel grid when clipped" {
+    let s = Sprites { width: 8, height: 4 }
+    // The region is a checkerboard with a transparent gutter on all sides.
+    let pixels = Vec.filled(6*4*4,0u8)
+    for k in [8u64,10,13,15] { pixels[4*k+3] = 128 }
+    s.set_atlas(6,4,move pixels)?
+    let frame = SpriteFrame { x: 1, y: 1, w: 4, h: 2, px: 1.0, py: 0.5 }
+    s.items = [Sprite { frame, x: 3.25, y: 1.625, sx: -1.5, sy: 1.25, id: 7 }]
+    // Sample every quarter pixel including the exact texel boundaries.
+    // After the flip only 1/4 pixel of the leftmost column remains.
+    for y in 0u64..16 {
+        for x in 0u64..32 {
+            let i = Input { aspect: 2.0, mouse: math.Vec2.new(x.to_f32()/32.0,y.to_f32()/16.0) }
+            let top = x < 1 || x >= 7 && x < 13
+            let hit = x < 19 && y >= 4 && y < 14 && (y < 9) == top
+            assert s.pick(i) == (if hit { 7 } else { 0 })
+        }
+    }
+}
+
+test "fitted pixel centres respect both sprite and texel boundaries" {
+    let s = Sprites {}
+    let pixels = Vec.filled(28*20*4,0u8)
+    for row in [5u64,11] { pixels[(row*28+6)*4+3] = 255 }
+    s.set_atlas(28,20,move pixels)?
+    let frame = SpriteFrame { w: 28, h: 20, px: 9.0, py: 8.0 }
+    s.items = [Sprite { frame, x: 6.0, y: 48.0, sx: 1.25, sy: 1.75, id: 7 }]
+    // Origin (-5.25,34). Normalizing these exact edges at 640×360 can
+    // round them to opposite sides of an integer texel coordinate.
+    let step = 2.0f32/4096.0 // One logical grid step in screen pixels.
+    for y in [85.5f32,106.5] {
+        let i = Input { mouse: math.Vec2.new(4.5/640.0,y/360.0) }
+        assert s.pick(i) == 7
+        i.mouse.x = (4.5-step)/640.0
+        assert s.pick(i) == 0
+        i.mouse = math.Vec2.new(6.5/640.0,(y-step)/360.0)
+        assert s.pick(i) == 0
+    }
+    // A pointer on the top edge of this opaque texel used to round
+    // down from 36.75 to 36.749996 during the fit.
+    let dot = SpriteFrame { x: 6, y: 5, w: 1, h: 1 }
+    s.items = [Sprite { frame: dot, x: 1.75, y: 36.75, sx: 3.5, sy: 1.5, id: 8 }]
+    assert s.pick(Input { mouse: math.Vec2.new(3.5/640.0,73.5/360.0) }) == 8
+    assert s.pick(Input { mouse: math.Vec2.new(10.5/640.0,73.5/360.0) }) == 0
+    assert s.pick(Input { mouse: math.Vec2.new(3.5/640.0,76.5/360.0) }) == 0
+}
+
+test "replay distinguishes sprite frames and order without altering the pose" {
+    let s = Stage { scene: Scene { name: "flips" }, set: Session.new(), cast: Cast { models: [], troubles: [] } }
+    let hash = pose(s.scene,s.set.lib,s.cast).hash
+    assert s.snapshot(hash,.Null).done().get_view("sprite_hash").is_none()
+    s.sprites.set_atlas(2,1,[255,0,0,255, 0,255,0,255])?
+    let a = Sprite { frame: SpriteFrame { w: 1, h: 1 }, x: 4.0, y: 5.0 }
+    let b = Sprite { frame: SpriteFrame { x: 1, ..a.frame }, ..a }
+    s.sprites.items = [a,b]
+    let first = word(s.snapshot(hash,.Null).done(),"sprite_hash")
+    assert first.len() == 16
+    s.sprites.items = [a,a]
+    assert word(s.snapshot(hash,.Null).done(),"sprite_hash") != first
+    s.sprites.items = [b,a]
+    let reversed = s.snapshot(hash,.Null).done()
+    assert word(reversed,"sprite_hash") != first && word(reversed,"hash") == hash
+}

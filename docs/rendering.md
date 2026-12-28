@@ -6,6 +6,15 @@ WGSL pipeline with stochastic sampling and ray intersections. Compare game
 state and geometry across backends and use each backend's own images to
 judge its lighting.
 
+The native camera creates pipelines as it encounters material types.
+Opaque draws can reject hidden fragments before shading. One-sided parts
+cull back faces, or front faces for mirrored transforms. Two-sided parts
+keep both. Cutouts and blended surfaces still perform a per-fragment
+opacity test. Ray reflections keep their own pass. The camera switches
+pipelines in draw order so coincident surfaces and the silhouette stencil
+keep their previous owners. Measure first use separately from steady play:
+compiling another pipeline can stall the frame which introduces it.
+
 ## Compare two runs
 
 Use `node tools/web-frame.mjs --help` for options. For a quick crop
@@ -21,7 +30,9 @@ node tools/web-frame.mjs dist/starter.html build/after --keys "45 a, 15 w" --fra
 python3 tools/compare-frames.py build/before build/after --view lit
 ```
 
-`report.json` records `htmlSha256` and the byte count of the input file.
+`report.json` records `htmlSha256` and the byte count of the HTML snapshot
+served to Chromium at the original file URL. Replacing the file during
+browser startup cannot switch the capture to a different build.
 Use the standalone HTML for comparisons so this includes the assets and
 WebAssembly. `captureRevision` identifies the checkout running the tool
 when Git is available. It may differ from the revision that built the game.
@@ -31,6 +42,21 @@ can endorse an image left by a previous run. Pass `--allow-legacy` only
 to compare historical reports without these digests. In that case
 `imagesChecked` is false and you must verify provenance separately.
 Use `--note "unmodified shadow filter"` to label a trial or local patch.
+
+Add `--matched` to `compare-frames.py` for a fixed-preset A/B test. It
+requires the same replay and input checkpoint, motion preference, browser,
+flags, renderer, colour support, HUD, viewport, DPR, canvas, per-frame
+scene target sizes and `--omit` setting (absent means no omission).
+For `--view absent`, the omitted node sets must also match at each frame.
+A screen-only game can report `null` for that target.
+Camera data and PNG digests are mandatory. Use `--art` as well for a
+deliberate pose change. Keep `--matched` off for comparisons across
+backends or rendering scales. `replaySha256` hashes the supplied keys
+(a script file is trimmed), `checkpointSha256` the loaded UTF-8 text
+or `null` for a fresh run. `nativeSha256` identifies the comparison
+executable when given a path instead of a bare command on `PATH`.
+Check build digests separately: different builds are expected,
+and the executable digest does not cover an external scene or its assets.
 
 The capture tool isolates the script from desktop input. In a headed
 browser even a stationary pointer can move the camera during a screenshot.
@@ -65,13 +91,105 @@ output pixel then averages its patch of reference pixels. Use
 capture. For a strict regression check, `--limit 0` fails on any changed
 channel. Use the same browser and GPU when judging small differences.
 
-## Compare lighting at a frozen tick
+## Inspect a moving actor
+
+```sh
+node tools/web-frame.mjs dist/starter.html build/actor --keys "12 a" \
+  --at 10,11,12 --quality high --inspect hero,hunter --without-fx
+```
+
+Look at `lit-0001.png`, `ids-0001.png` and `frames[1].coverage` in
+`report.json`. The mask uses the **scene target's** width and height.
+Boxes are `[x,y,width,height]` from its top left. Scale both axes to the
+viewport for comparison with the HUD. `maskColor` identifies the actor
+including its children. Inspect a child separately to see its own mask.
+
+- `isolated` counts pixels the opaque parts cover alone inside the camera.
+  `visible` counts those that won camera depth. The pass shares the
+  frame's geometry, skinning, winding, texture cutouts and depth buffer.
+  `fraction` is null when the isolated mask is empty. Check `shown`,
+  `opaqueParts`, `submitted` and the normalized root `anchor` (u, v, depth).
+- `target` is `[x,y,side]` for the largest square containing only this
+  actor's visible pixels, or null if none survive. Ties prefer the top row,
+  then the leftmost column. Unlike the box centre, this point cannot fall
+  between two limbs. For a canvas filling the viewport, click
+  `[(x+side/2)*innerWidth/width, (y+side/2)*innerHeight/height]` using the
+  mask dimensions. Check the element under the pointer and the actual
+  response: an overlay can intercept a click or the game can pick a
+  different actor. For a replay input, omit `innerWidth` and `innerHeight`.
+- `blockedBy` counts the frontmost nodes in the remaining pixels. A null
+  node means no mesh wrote there (including the procedural ground).
+  An occluded actor may still have a silhouette. Glass, particles, light,
+  post-processing and the HUD can change legibility after the depth test.
+  Inspect the actual screenshot. `--without-fx` adds a `quiet-` comparison
+  without motes, projected decals or heat distortion at the same tick.
+  Lights, animated meshes, ground rings and the HUD remain.
+- `--without-actors` captures the same scene with the selected actors
+  and their children omitted from camera draws. Compare `absent-` with
+  `lit-` inside the original mask to check how much of the actor survives
+  the final composite. A menu can hide every pixel that won depth.
+  Each optional comparison costs one more render and screenshot.
+- `world` is the root's position. Rotation and scale are local. For animated
+  models `rig` fingerprints the sampled bones before root placement. A
+  changing rig alone cannot establish that the right pixels moved.
+  `bounds` contains world-space minima and maxima of the posed opaque
+  vertices, including children. Transparent texels in a cutout still have
+  geometry. `status` separates hidden nodes, nodes without opaque parts,
+  empty camera coverage, skipped draws, full occlusion and visible pixels.
+  Games that reuse meshes can assign a stable nonzero `Node.track` per actor,
+  clear it on retirement and use `--inspect @tracked`. Spawned copies start
+  untracked. These labels stay out of scene files and pose hashes.
+
+Try `--omit hero@11` instead of `--without-actors` in a new directory.
+On tick 11 the hero has an isolated mask but zero submitted parts.
+Check the changed picture and the unchanged game, camera and pose.
+This trial omits the camera draws;
+shadows and reflections can remain. An unknown node, empty run, or failed
+readback is not a passing check. Inspect up to 64 subjects and 8 Mi scene
+pixels per frame. Each subject costs an isolated draw and a readback of
+the projected box (`readPixels`), falling back to the whole target when
+the box crosses the eye. The inspection pass runs only on request in a
+manual browser replay. Use [sequence](sequence.md) for automated checks.
+
+`--omit` uses the reported `tick`. For a scene starting at tick 19,
+`--at 0,1,2` samples ticks 19, 20 and 21; `--omit hero@20` affects the
+middle sample. An unsampled tick fails the run and leaves an incomplete
+report.
+
+## Time a moving game
+
+For an uninstrumented animation interval, add `--pace 180 --live` to a
+normal capture. Compare with `--profile 180 --live --passes` separately.
+Use the same machine, browser, viewport, quality and script, with other
+GPU workloads stopped. Record the display type and vsync setting. Without
+`--live`, each moving frame advances one tick, even on a slow display.
+
+`--pace` skips timer queries, allocation hooks and readback fences. Both
+modes record six moving warmup frames before the sample. The start tick
+precedes warmup, the end tick follows the sample. `animationMs` measures
+callback intervals, `motionCpuMs` submission (including driver stalls),
+`tickEmaMs` the game's final tick-time estimate. `worst.index` is zero
+based. `over16_7` and `over33_3` are interval counts. Fixed-frame draw
+and state-call counts, allocation estimates, synchronized readback times
+and available GPU times belong to `--profile`. A missing GPU time is
+unknown. Never sum pass medians to estimate presentation time.
+
+`startupMs` gives timestamps since page navigation in the manual host.
+Wasm compilation and asset inflation overlap. `firstDraw` is submission
+of the initial scene; `ready` includes manual link checks and browser
+input registration. Both precede the requested replay preset and script.
+Neither measures when the monitor finished presenting the image.
+
+## Compare lighting, materials and poses at a frozen tick
 
 In an offline build at `#manual`, run
 `__B3D.relight({sun:{elevation:29},environment:{exposure:1.1}})`.
 Blood merges the changes into the current lighting using the scene schema.
 The override lasts for one draw. `__B3D.advance(0, true)` restores the
-normal image. Neither call steps the simulation.
+normal image. Neither call steps the simulation. A trial that cannot
+render (for example, revealing too many lights) throws after restoring
+the scene. The capture command stops before writing that variant and
+leaves the report marked `incomplete`.
 
 For repeatable comparisons write a JSON array to `build/lights.json`.
 
@@ -79,7 +197,9 @@ For repeatable comparisons write a JSON array to `build/lights.json`.
 [
   {"sun":{"elevation":25,"azimuth":160}},
   {"environment":{"bloom":0,"contact":0}},
-  {"environment":{"haze":0.035,"warmth":-0.1}}
+  {"environment":{"haze":0.035,"warmth":-0.1}},
+  {"nodes":[{"id":"body","material":{"rim":"#ffc880","rim_strength":0.55}}]},
+  {"nodes":[{"id":"hero","position":[0,0.3,2.5],"rotation":[0,65,0]}]}
 ]
 ```
 
@@ -92,6 +212,16 @@ Each view produces the original, then one variant per entry, numbered
 from `-light-1`. The report includes the changes. The profiler always
 measures the game's lighting. A different sun direction rebuilds local
 reflections if the scene uses them. Baked illumination remains fixed.
+
+`nodes` can address each **current** node ID once. `position`, `rotation`,
+`scale` and `hidden` replace local values; `clip_time` seeks a model in
+seconds (`null` releases the override). `material` merges with the current
+instance paint; use `null` to clear a property. Shape, parent and game
+state stay fixed. A pooled node can represent a different actor on a later
+tick. Static reflection captures, HUD anchors, game hit areas and effects
+already in flight do not move with a trial. Use this to compare a look,
+then edit the source and replay to verify the whole interaction. A rejected
+trial also leaves the game intact.
 
 ## Choosing a WebGL preset
 
@@ -171,13 +301,18 @@ alpha cutouts and UV motion. Blended surfaces come after the tint
 on both backends. Looking through a pane does not mark the actor as
 hidden. The pane can still cover a wall and its tint.
 
-Both backends keep one bit of information per camera sample. It records
-whether a marked actor is visible. A second draw of the marked meshes
-blends the tint only where the depth test says the actor is farther
-away. Each successful blend locks that sample. Visible actors stay
-untouched and several hidden actors cannot stack up the brightness.
-At an overlap the first hidden layer in scene draw order supplies the
-tint. The browser uses a
+By default a visible marked actor blocks every other silhouette.
+For a selected actor set `"silhouette_priority": true` beside its
+`silhouette` colour to reveal it through ordinary actors as well.
+It still respects visible actors with the same priority. This changes
+the tint only. A hidden actor can contribute colour and still have
+zero visible pixels in the opaque camera mask.
+
+Both backends record the visible layer in the stencil buffer. They
+draw the hidden parts of priority actors first, then ordinary actors,
+in scene order within each group. A tint needs strictly greater depth
+and higher priority than the recorded layer. A successful blend stores
+its priority, so a sample receives at most one tint. The browser uses a
 [stencil operation](https://developer.mozilla.org/en-US/docs/Web/API/WebGLRenderingContext/stencilOp)
 on the same 24-bit depth texture it samples for fog and contact shading.
 It marks actors at the end of the depth pass to keep the terrain fast.
@@ -639,6 +774,14 @@ ground rings and age particles together. Skip both updates and emission
 while paused. A sustained effect needs one call each step at its current
 position. Give different fires different offsets in
 seconds so their flames vary independently.
+
+To pause model clips, falling bodies, texture motion and water as well,
+call `s.manual_scene()` in `Game.start`. This transfers responsibility
+for the scene clock to the game. Call `s.step_scene()` once per world
+step after processing pause controls. An input tick can now run zero,
+one or several world steps. In a replay `tick` counts inputs and
+`sceneTick` reports world time, both starting at the saved scene tick.
+The pose hash follows world time. `auto_fx` still controls effects.
 
 ```blood
 let seconds = s.scene.tick.to_f32()/60.0

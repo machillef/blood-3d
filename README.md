@@ -1,6 +1,6 @@
 # blood-3d
 
-A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 21 commands edit, check, audit, export and draw it from the **command line** and over **MCP**, without a window.
+A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 22 commands edit, check, audit, export and draw it from the **command line** and over **MCP**, without a window. Use [sequence](docs/sequence.md) to check the frames of a rendered replay.
 
 > Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
 
@@ -23,6 +23,12 @@ covers the pinned engine, native Vulkan, assets and replay. See also
 [lighting and rendering](docs/rendering.md) and [verification](docs/verification.md).
 
 ## Scenes
+
+![The Meridian Engine, turned and engraved in Blood](docs/renders/meridian.png)
+
+[Rebuild the instrument](docs/lathe.md) from [one scene file](examples/meridian.json).
+Blood turns profiles around an axis and cuts patterns into the material. The
+scene needs no model files or texture downloads.
 
 ![The little observatory](docs/renders/observatory.png)
 
@@ -49,7 +55,7 @@ python3 tools/bench.py  # the measurements below
 ```
 
 - The first build downloads a pinned [wgpu-native](https://github.com/gfx-rs/wgpu-native) release and checks its SHA-256. It also fetches Blood's own packages.
-- [CI and local checks](docs/verification.md) include an external game build, the rule tests and a native replay. Run the Vulkan and browser checks locally.
+- [CI and local checks](docs/verification.md) include an external game build, native replay, CLI/MCP report checks and a short Starter WebGL run. Use `tools/verify --changed --plan` to preview local checks for your diff, then `tools/verify --changed` to run them. The full Vulkan and browser suites stay local.
 - `BLOOD_ENV=file` names a shell file that puts Blood and its C compiler in the environment. `BLOOD_MEMORY` changes the 6 GB cap on the compiler.
 - `BLENDER=path` lets the tests find a Blender that is not on `PATH`. Tests that need Blender, Xvfb or a card say so when they skip.
 - `B3D_SOFTWARE=1` draws with the software Vulkan driver, if one is installed.
@@ -97,6 +103,9 @@ blood-3d export scene.json --out scene.glb --preset unreal       # full glTF 2.0
 ```
 
 `view` and `watch` reload when the scene or one of its GLB files changes. `blood-3d export` writes a scene back out as one glTF 2.0 GLB with `cameras` and `KHR_lights_punctual` (sun, point lamps and spotlights). Pass `--rig` to keep live skeletons, skins, model animation clips, and node `Motion` tracks instead of baking one static pose, or `--preset unreal` / `--preset three` to enable `--rig` and emit a sibling `.manifest.json` (hierarchy, markers, collider AABBs, lights, environment, camera, and clips) for direct UE5 Interchange or Three.js import.
+
+The [asset audit guide](docs/asset-audit.md) explains material reconstruction,
+attachment candidates, playback seams and the limits of an engine handoff.
 
 <details><summary>Animation contact sheet (<code>blood-3d filmstrip games/sunstone/scene.json --frames 8</code>)</summary>
 
@@ -163,12 +172,15 @@ Run the default build again before sharing or verifying the offline file.
 
 ### Browser game tools
 
+For a 2D game, [draw and pick animated sprites](docs/sprites.md) with `Stage.sprites`. The [Sunfin example](games/sunfin) builds its own reef and fish atlas. Both Vulkan and WebGL2 draw the ordered layer in one batch, with the same picking rules. Run `build/sunfin` or open `dist/sunfin.html` after building.
+
 Use `--save FILE` and `--load FILE` to carry a checkpoint between scripted runs. Browser scripts use a dedicated test slot and start from an empty journal by default.
 
-- **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) are for browser games. A button presses a key, so a script can do all that the mouse does. Assign `HudStat.key` to make a counter clickable. List illustrated hints with `Hud.guide` rows (`HudLine`). Their pictures come from `icons.png` beside the scene, a row of squares picked by number, and a button's note shows on hover or keyboard focus. An optional `hud.css` beside the scene styles both packages. Use `Hud.menu_style` to give a menu a CSS class, `Hud.menu_caption` and `HudStat.caption` for short labels, and `Input.hover_key` for previews. The native window does not show the HUD yet.
+- **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) work in the browser and the [native game window](docs/native-hud.md). A button presses a key, so a script can do all that the mouse does. Assign `HudStat.key` to make a counter clickable. List hints with `Hud.guide` rows (`HudLine`). The browser adds illustrations from `icons.png` beside the scene, a row of squares picked by number. An optional `hud.css` styles both web packages. Use `Hud.menu_style` to give a menu a CSS class, `Hud.menu_caption` and `HudStat.caption` for short labels, and `Input.hover_key` for previews. The native layout uses text and colours.
 - **[`Stage.fx`](docs/rendering.md#effects-in-webgl)** draws browser particles, shields, fire and shock waves. For example, `s.fx.blast(at, 0xff7a20, 2.0)` throws hot fragments, sparks and smoke. They have their own random stream and stay out of the pose hash.
 
 - **`Stage.sound`** plays a sound by name, and `Stage.music` selects a piece. Use [blood-audio](https://github.com/machillef/blood-audio) `export` to write `sounds` beside the scene. WAV is the default; `--codec opus` reduces download size for browsers with Ogg Opus decoding. Both pack modes use the manifest. The browser respects `bus`, `cooldown` (ms, 40 if absent), `polyphony`, `priority` and `duck` (music attenuation in dB). Up to 32 effects play concurrently. After unlocking audio, `__B3D.volume("music", 0.5)` adjusts a bus from 0 to 1; custom effect buses feed `sfx`. `Stage.tone` and `Stage.noise` need no files.
+- **[Native sound effects](docs/native-sound.md)** are opt-in with `play_with_sound`. The Linux window mixes procedural cues and WAV samples through ALSA when available. Scripts stay silent.
 - **`Stage.spawn`** puts one more of a node in the scene while the game runs.
 - Not there yet: moving obstacles and ray-traced reflections in the WebGL2 backend.
 - `blood-3d pace SCENE` measures how fast a scene plays. The same `pace` call is available over MCP. It samples the live pose, bounds and draw work after ten warm-up frames. Run one measurement at a time. A moving window leaves out ray traced reflections, so mirrors show only the sky. They come back when `view` is paused.
@@ -179,7 +191,7 @@ In [Tempest Ridge](games/tempest), drive a salvage crane through a storm. Recove
 
 - Click a crystal to drive around the rocks and lift it. You can queue the next trip while the arm is busy. Click the lighthouse to deliver the cargo.
 - Or steer with WASD or the arrows and hold Space near a case. Space also skips the opening. R restarts the run.
-- The three lights on the cab show remaining health. The lights over the lighthouse door count the crystals. The browser adds a HUD, sound effects and particles.
+- The three lights on the cab show remaining health. The lights over the lighthouse door count the crystals. Both windows show the HUD. The browser adds sound effects and particles.
 
 The [island](games/tempest/scene.json) uses only built-in geometry. The [rules](games/tempest/rules) run on both platforms. From the repository root, after building the native programs and the web game above, try these commands.
 
@@ -201,7 +213,8 @@ Use the [sample scene changes](docs/SKILL.md#scenery-and-motion) with `edit` on 
 | Build a course | Use `tree`, `rock`, `terrain` and `road` shapes. `terrain_height` takes normalized coordinates. `noise2(seed, x, z)` returns smooth values from −1 to 1. `Route.through(points, steps)` samples a centripetal Catmull–Rom curve. Use one step per span for a polyline. `s.route(id)` takes a world-space snapshot of a road, even a hidden one. `route.sample(metres)` returns position and heading. Use the same road points for the visible course and a moving vehicle. |
 | Direct a shot | A camera `intro` flies from a starting view through optional eye positions to the saved camera. `CameraPath.sample(tick)` seeks directly. `scene.skip_intro()` cuts to the destination without advancing physics. Apply `camera.shaken(seed, age, duration, metres)` to a fresh view each tick. `Camera.transition` and `Air.transition` share `Ease.sample` curves. |
 | Navigate and reach | Omit the ground when building walls. `WalkMap.new(walls, walker)` expands obstacle bounds by the walker's radius on one level. `hit(a, b)` returns the first node and distance, and `hit(a, a)` tests occupancy. `path(a, b)` uses A* over visible corners on small maps. When a walker touches a rock, `exit(at)` finds a clear starting point. Filter `corners` to a convex play area and follow the route with `Walker.walk`. `two_link(pivot, goal, pole, upper, lower)` returns the joint and closest reachable tip. |
-| Animate a storm | `water` and `rain` use the existing skinning path. `Waves.level(x, z, tick)` follows the rendered triangles in local space. A box with `fracture` or a call to `s.shatter(node, seed, speed)` releases its wall when it breaks. Rebuild the walk map then. Eight visual fragments tumble above local Y=0 and disappear after 90 ticks. |
+| Animate a storm | `water` and `rain` use the existing skinning path. `Waves.level(x, z, tick)` follows the rendered triangles in local space. |
+| Break a prop | A box or a [crystal](docs/crystal.md) with `fracture` or a call to `s.shatter(node, seed, speed)` releases its wall when it breaks. Rebuild the walk map then. Eight box fragments or five prisms tumble above local Y=0 and disappear after 90 ticks. |
 
 Scene time runs at 60 ticks per second. `render --tick` and `filmstrip` sample the scene without playing the game rules. Use `--keys` for game actions. GLB export captures the current camera, waves, rain and fragments as a snapshot, including with `--rig`.
 

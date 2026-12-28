@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -12,8 +12,9 @@ import { parseArgs } from "node:util";
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   help: { type: "boolean", short: "h" }, note: string, keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
-  states: { type: "boolean" }, "no-hud": { type: "boolean" },
-  frames: string, step: string, profile: string, native: string, scene: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
+  states: { type: "boolean" }, "no-hud": { type: "boolean" }, motion: string,
+  inspect: string, "without-fx": { type: "boolean" }, "without-actors": { type: "boolean" }, omit: string,
+  frames: string, step: string, profile: string, pace: string, native: string, scene: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
 if (values.help) {
   console.log(`Usage: node tools/web-frame.mjs GAME.html OUT_DIR [options]
@@ -21,19 +22,27 @@ Replay an offline game in Chromium and write report.json plus numbered PNGs.
   --keys "45 a, 15 w" | --script FILE     Hold keys for a number of 60 Hz ticks.
   --at 0,45,60 | --frames N --step N      Sample offsets or capture from script end.
   --native EXE [--scene FILE]              Compare with native. Use 16:9 for cameras.
-  --states                                 Skip pictures. No timing or views.
+  --states                                 Skip PNGs. With --inspect, keep just the measurements.
   --size 1280x720 --clip x,y,width,height  Set the viewport and optional crop.
   --quality auto|low|medium|high|ultra     Choose a rendering preset.
+  --motion normal|reduced                  Set the motion preference on both hosts (default normal).
   --views lit,normal,depth,ao              Comma-separated views. Default is lit.
-  --no-hud --relight FILE                  Hide the HUD or try lighting changes.
+  --inspect hero,door | --inspect @tracked Measure opaque pixel ownership in lit view.
+  --omit hero@12                           Drop one node at a sampled report tick.
+  --without-fx                             Pair lit with a second draw without particle FX.
+  --without-actors                         Also draw without the inspected actors, retaining FX and HUD.
+  --no-hud --relight FILE                  Hide the HUD or try lighting, material and pose changes.
   --load FILE --save FILE                  Read or write a checkpoint.
   --profile N [--live] [--passes]          Measure additional frames after capture.
+  --pace N [--live]                        Only animation pacing, without GPU queries or fences.
   --ldr | --half                           Restrict colour attachments.
   --note TEXT                              Label the run.
 Example: node tools/web-frame.mjs dist/starter.html build/replay --size 640x360 --keys "60 a" --at 0,30,60`);
   process.exit(0);
 }
 const [file, dir] = positionals;
+const motion = values.motion ?? "normal";
+assert.ok(["normal","reduced"].includes(motion), "--motion must be normal or reduced");
 assert.ok(positionals.length === 2 && file && dir, "Use web-frame.mjs <game.html> <out-dir> [--keys '1 n, 60'] [--profile 90]");
 const [width, height] = (values.size ?? "1280x720").split("x").map(Number);
 let clip;
@@ -45,10 +54,14 @@ if (values.clip !== undefined) {
     "--clip x,y,width,height must be inside the viewport and requires screenshots");
   clip = { x, y, width: w, height: h };
 }
-const frames = Number(values.frames ?? 1), step = Number(values.step ?? 1), count = Number(values.profile ?? 0);
-assert.ok([width, height, frames, step, count + 1].every(n => Number.isSafeInteger(n) && n > 0));
+const frames = Number(values.frames ?? 1), step = Number(values.step ?? 1), count = Number(values.profile ?? values.pace ?? 0);
+assert.ok([width, height, frames, step].every(n => Number.isSafeInteger(n) && n > 0));
+assert.ok(values.profile === undefined || values.pace === undefined, "Choose --profile or --pace");
+if (values.profile !== undefined || values.pace !== undefined)
+  assert.ok(Number.isSafeInteger(count) && count > 0, "Expected a positive frame count");
 assert.ok(!values.scene || values.native, "--scene specifies the scene for --native");
-assert.ok(!(values.live || values.passes) || count > 0, "--live and --passes need --profile <frames>");
+assert.ok(!values.live || count > 0, "--live needs --profile or --pace");
+assert.ok(!values.passes || values.profile, "--passes needs --profile");
 assert.ok(!values.states || (!count && !values.views), "--states skips captures and profiling");
 assert.ok(!values.half || !values.ldr, "Choose --ldr or --half");
 assert.ok(values.script === undefined || values.keys === undefined, "Use either --keys or --script");
@@ -80,9 +93,22 @@ const tail = offsets.at(-1) - end;
 if (tail > 0) actions.push({ ticks: tail, held: [] });
 const views = values.states ? [] : (values.views ?? "lit").split(",");
 assert.ok(views.every(name => /^[a-z]+$/.test(name)), "Invalid view");
+const subjects = values.inspect?.split(",");
+assert.ok(!values["without-actors"] || (subjects && values.omit === undefined),
+  "--without-actors needs --inspect and a complete lit frame (no --omit)");
+if (subjects || values["without-fx"]) {
+  assert.ok(!values.states || (!values["without-actors"] && !values["without-fx"]),
+    "Paired images require a capture without --states");
+  assert.ok((values.states || views.join() === "lit") && !count && !clip && !values.relight,
+    "Inspect full lit frames separately from profiling, other views, relighting or clips");
+  assert.ok(!subjects || subjects.every(Boolean), "Expected a nonempty inspection list");
+}
+const omit = values.omit?.match(/^(.+)@(\d+)$/);
+if (values.omit !== undefined) assert.ok(subjects && omit && Number.isSafeInteger(+omit[2]),
+  "--omit NODE@TICK requires --inspect and a nonnegative integer tick");
 const relight = values.relight === undefined ? undefined : JSON.parse(readFileSync(values.relight, "utf8"));
 if (relight !== undefined) assert.ok(!values.states && Array.isArray(relight) && relight.length,
-  "--relight takes a file with an array of lighting changes and requires screenshots");
+  "--relight takes a file with an array of render trials and requires screenshots");
 const { chromium } = createRequire(import.meta.url)("playwright");
 const expectedGPU = process.env.B3D_GPU?.toLowerCase();
 if (expectedGPU !== undefined) assert.match(expectedGPU, /^[0-9a-f]{4}:[0-9a-f]{4}$/, "Expected B3D_GPU=vendor:device in PCI hex");
@@ -92,13 +118,8 @@ if (expectedGPU && !software && !process.env.B3D_HEADED) flags.push("--enable-gp
 if (process.env.B3D_NO_VSYNC) flags.push("--disable-gpu-vsync");
 // A saved build can predate the checkout by many commits. Fingerprint
 // the actual input separately from the revision running this probe.
-const digest = createHash("sha256");
-let bytes = 0;
-for await (const chunk of createReadStream(file)) {
-  bytes += chunk.length;
-  digest.update(chunk);
-}
-const htmlSha256 = digest.digest("hex");
+let html = readFileSync(file);
+const bytes = html.length, htmlSha256 = createHash("sha256").update(html).digest("hex");
 const repo = spawnSync("git", ["rev-parse", "--verify", "HEAD"], {
   cwd: new URL("..", import.meta.url), encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
 });
@@ -114,7 +135,8 @@ const browser = await chromium.launch({
 });
 
 try {
-  const page = await browser.newPage({ viewport: { width, height }, offline: true });
+  const page = await browser.newPage({ viewport: { width, height }, offline: true,
+    reducedMotion: motion === "reduced" ? "reduce" : "no-preference" });
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
   page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
@@ -137,15 +159,36 @@ try {
     };
   }, !!values.ldr);
   const slot = "blood-3d.test";
+  let checkpointSha256 = null;
   if (values.load) {
     const value = readFileSync(values.load, "utf8");
+    checkpointSha256 = createHash("sha256").update(value).digest("hex");
     await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [slot, value]);
   }
-  if (count) await page.addInitScript(trackStorage);
-  await page.goto(pathToFileURL(resolve(file)).href + (values.load || values.save ? "#manual&save" : "#manual"));
+  if (values.profile) await page.addInitScript(trackStorage);
+  if (count) await page.addInitScript(() => {
+    // Also works with earlier offline bundles. The host publishes its API
+    // after the initial draw and listener registration, before our replay.
+    Object.defineProperty(window, "__B3D", { configurable: true, set(api) {
+      performance.mark("b3d.ready");
+      Object.defineProperty(window, "__B3D", { value: api, configurable: true, writable: true });
+    } });
+  });
+  // A rebuild can replace the path before navigation. Serve the hashed bytes
+  // at the original URL so relative resources and file storage keep their base.
+  const source = pathToFileURL(resolve(file)).href;
+  let served;
+  await page.route(url => url.href === source, route => {
+    served = route.request();
+    return route.fulfill({ contentType: "text/html", body: html });
+  }, { times: 1 });
+  const response = await page.goto(source + (values.load || values.save ? "#manual&save" : "#manual"));
+  html = undefined;
+  assert.ok(served && response?.request() === served, "Browser did not open the fingerprinted HTML");
   const hud = !values["no-hud"];
+  // A game can set visibility:visible on children of a hidden panel.
   await page.addStyleTag({ content: "body * { pointer-events: none !important }" +
-    (hud ? "" : "#hud, #world-bars, #world-pops { visibility: hidden !important }") });
+    (hud ? "" : "#hud, #world-bars, #world-pops { opacity: 0 !important }") });
   await page.waitForFunction(() => window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error"), null, { timeout: 45000 });
   assert.deepEqual(errors, []);
   const info = await page.evaluate(quality => {
@@ -156,14 +199,19 @@ try {
       b.advance(0, true);
     }
     const debug = gl.getExtension("WEBGL_debug_renderer_info");
-    return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER),
+    const marks = performance.getEntriesByType("mark").filter(e => e.name.startsWith("b3d."));
+    return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER), dpr: devicePixelRatio,
+      startupMs: marks.length ? Object.fromEntries(marks.map(e => [e.name.slice(4), +e.startTime.toFixed(2)])) : undefined,
       viewport: [innerWidth,innerHeight], width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
-      hdr: !!(gl.getExtension("EXT_color_buffer_float") || gl.getExtension("EXT_color_buffer_half_float")),
+      colorBuffer: gl.getExtension("EXT_color_buffer_float") ? "float" : gl.getExtension("EXT_color_buffer_half_float") ? "half" : "ldr",
       timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
   }, values.quality);
+  info.hdr = info.colorBuffer !== "ldr";
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
   const report = { browser: browser.version(), flags, bytes, htmlSha256, captureRevision, note: values.note,
-    ...info, hud, clip, relight, frames: [], imageSha256: {} };
+    ...info, hud, clip, motion, relight, subjects, states: values.states, omit: values.omit,
+    checkpointSha256, sceneSizes: [],
+    replaySha256: createHash("sha256").update(keys).digest("hex"), frames: [], imageSha256: {} };
   const capture = async name => {
     const png = await page.screenshot({ clip, path: resolve(dir, name) });
     report.imageSha256[name] = createHash("sha256").update(png).digest("hex");
@@ -188,7 +236,7 @@ try {
       console.error("WebGL context lost during hardware capture");
     }));
   }
-  let cursor = 0, elapsed = 0, held = [];
+  let cursor = 0, elapsed = 0, held = [], omitted = false;
   for (const [i, stop] of offsets.entries()) {
     // Split holds at sample boundaries without turning them into repeated presses.
     const steps = [];
@@ -201,7 +249,7 @@ try {
       a.ticks -= ticks;
       if (!a.ticks) ++cursor;
     }
-    const state = await page.evaluate(({ steps, release, first }) => {
+    const { state, sceneSize } = await page.evaluate(({ steps, release, first }) => {
       const b = window.__B3D;
       for (const { ticks, down, up, pointer } of steps) {
         for (const k of up) b.key(k, false);
@@ -219,33 +267,91 @@ try {
         if (first !== "lit" || b.view) b.view(first);
         b.advance(0, true);
       }
-      return b.tell();
+      // Read the actual scene target after each draw. Screen-only games can
+      // skip it. A state-only replay may not have drawn this pose at all.
+      return { state: b.tell(), sceneSize: first && b.targets ? b.targets()[2] ?? null : undefined };
     }, { steps, release: i === offsets.length - 1 ? held : [], first: views[0] });
+    assert.equal(state.reducedMotion ?? false, motion === "reduced", "Rebuild the game with motion preferences");
     report.frames.push(state);
+    if (sceneSize !== undefined) report.sceneSizes.push(sceneSize);
+    const suffix = String(i).padStart(4, "0");
+    const drop = omit && +omit[2] === state.tick ? omit[1] : "";
+    if (drop) omitted = true;
+    if (subjects) {
+      const { png, ...evidence } = await page.evaluate(({ subjects, drop, states }) => {
+        const { rgba, ...result } = window.__B3D.inspect(subjects, { omit: drop });
+        if (states) return result;
+        const { width, height } = result;
+        // The mask is in internal scene pixels. PNGs use a top-left origin.
+        const canvas = document.createElement("canvas");
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext("2d"), image = ctx.createImageData(width, height);
+        const stride = width*4;
+        for (let y = 0; y < height; ++y) {
+          image.data.set(rgba.subarray(y*stride, (y+1)*stride), (height-1-y)*stride);
+        }
+        ctx.putImageData(image, 0, 0);
+        return { ...result, png: canvas.toDataURL().split(",")[1] };
+      }, { subjects, drop, states: values.states });
+      if (!values.states) {
+        const bytes = Buffer.from(png, "base64"), mask = `ids-${suffix}.png`;
+        writeFileSync(resolve(dir, mask), bytes);
+        report.imageSha256[mask] = createHash("sha256").update(bytes).digest("hex");
+        evidence.mask = mask;
+      }
+      state.coverage = evidence;
+    }
     for (const [index, view] of views.entries()) {
       if (index) await page.evaluate(name => {
         const b = window.__B3D;
         if (name !== "lit" || b.view) b.view(name);
         b.advance(0, true);
       }, view);
-      const name = view + "-" + String(i).padStart(4, "0");
+      const name = view + "-" + suffix;
       await capture(name + ".png");
       for (const [k, changes] of (relight ?? []).entries()) {
         await page.evaluate(patch => window.__B3D.relight(patch), changes);
         await capture(name + "-light-" + (k+1) + ".png");
       }
     }
+    if (values["without-fx"]) {
+      await page.evaluate(omit => { window.__B3D.inspect([], { quiet: true, omit }); }, drop);
+      state.withoutFx = `quiet-${suffix}.png`;
+      await capture(state.withoutFx);
+    }
+    if (values["without-actors"]) {
+      const ids = state.coverage.subjects.map(row => row.node);
+      await page.evaluate(omit => { window.__B3D.inspect([], { omit }); }, ids);
+      state.withoutActors = `absent-${suffix}.png`;
+      await capture(state.withoutActors);
+    }
+    if (subjects || values["without-fx"]) {
+      const { coverage, withoutFx, withoutActors, ...original } = state;
+      assert.deepEqual(await page.evaluate(() => window.__B3D.tell()), original, "Inspection changed replay state");
+    }
   }
+  assert.ok(!omit || omitted, `--omit ${values.omit} did not match a sampled tick`);
+  if (subjects) assert.ok(report.frames.some(f => f.coverage.subjects.length), "No subjects matched in this replay");
   if (values.native) {
     const script = keys ? [keys] : [];
     for (let n = tail; n > 0; n -= 100000) script.push(Math.min(n, 100000));
     const args = ["--keys", script.join(", ") || "1", "--at", offsets.join(",")];
     if (values.scene) args.push("--scene", values.scene);
-    if (values.load) args.push("--load", values.load);
+    if (values.load) {
+      assert.equal(createHash("sha256").update(readFileSync(values.load, "utf8")).digest("hex"),
+        checkpointSha256, "Checkpoint changed while replaying");
+      args.push("--load", values.load);
+    }
+    if (motion === "reduced") args.push("--motion", motion);
+    // Leave bare commands to the platform's PATH search. Never substitute
+    // a file of the same name from the working directory.
+    if (/[/\\]/.test(values.native)) report.nativeSha256 = createHash("sha256").update(readFileSync(values.native)).digest("hex");
     const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8", maxBuffer: 16 << 20 }));
-    const state = ({ tick, hash, game }) => {
+    assert.ok(native.every(f => (f.reducedMotion ?? false) === (motion === "reduced")), "Native motion preference differs");
+    const state = ({ tick, sceneTick, hash, sprite_hash, game }) => {
       assert.ok(Number.isSafeInteger(tick) && hash && game !== undefined, "Incomplete replay state");
-      return { tick, hash, game };
+      return { tick, sceneTick, hash, sprite_hash, game };
     };
     assert.deepEqual(report.frames.map(state), native.map(state));
     report.nativeMatch = true;
@@ -263,7 +369,7 @@ try {
     assert.ok(save, "This script has no checkpoint");
     writeFileSync(values.save, save);
   }
-  if (count) report.profile = await page.evaluate(profile, { count, passes: values.passes, live: values.live });
+  if (count) report.profile = await page.evaluate(profile, { count, passes: values.passes, live: values.live, pace: !!values.pace });
   assert.equal(await page.evaluate(() => document.querySelector("#gl").getContext("webgl2").getError()), 0);
   assert.deepEqual(errors, []);
   writeFileSync(output, JSON.stringify(report, null, 2) + "\n");
@@ -317,9 +423,9 @@ function trackStorage() {
 
 // Separate static GPU queries from animation frame spacing. A readback bounds the
 // queue and gives us a wall-clock fallback when the timer extension is unavailable.
-async function profile({ count, passes, live }) {
+async function profile({ count, passes, live, pace }) {
   const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
-  const timer = gl.getExtension("EXT_disjoint_timer_query_webgl2"), pixel = new Uint8Array(4);
+  const timer = !pace && gl.getExtension("EXT_disjoint_timer_query_webgl2"), pixel = new Uint8Array(4);
   const fence = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
   let stamp;
   const next = () => new Promise(r => requestAnimationFrame(ts => { stamp = ts; r(performance.now()); }));
@@ -331,39 +437,11 @@ async function profile({ count, passes, live }) {
       mean: +(samples.reduce((a,b) => a+b,0)/samples.length).toFixed(3) };
   };
   b.view?.("lit");
-  for (let i = 0; i < 18; ++i) b.advance(0,true);
-  fence();
-  const bytes = window.finishTracking();
-  let draws = 0, triangles = 0;
-  const drawing = ["drawArrays", "drawArraysInstanced", "drawElements", "drawElementsInstanced"];
-  for (const method of drawing) {
-    const orig = gl[method];
-    gl[method] = function(...args) {
-      ++draws;
-      const vertices = method.startsWith("drawElements") ? args[1] : args[2];
-      triangles += vertices * (method.endsWith("Instanced") ? args.at(-1) : 1) / 3;
-      return orig.apply(this, args);
-    };
-  }
-  b.advance(0,true);
-  for (const method of drawing) delete gl[method];
-  fence();
-  await next();
-  const cpu = [], wall = [], gpu = [], queries = [], raf = [];
-  if (timer) gl.getParameter(timer.GPU_DISJOINT_EXT);
-  for (let i = 0; i < count; ++i) {
-    if (timer) {
-      const q = gl.createQuery();
-      gl.beginQuery(timer.TIME_ELAPSED_EXT,q);
-      queries.push(q);
-    }
-    const start = performance.now();
-    b.advance(0,true);
-    cpu.push(performance.now() - start);
-    if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
-    fence();
-    wall.push(performance.now() - start);
-  }
+  const mode = live ? "live" : "one-tick";
+  const startTick = b.tell().tick;
+  const frozen = pace ? {} : await measureStill();
+  if (pace) for (let i = 0; i < 18; ++i) { b.advance(0,true); await next(); }
+
   async function collect(queue, add) {
     for (let i = 0; queue.length && i < 60; ++i) {
       await next();
@@ -376,15 +454,59 @@ async function profile({ count, passes, live }) {
     }
     return true;
   }
-  const disjoint = !await collect(queries, (_,ms) => gpu.push(ms));
-  if (disjoint) gpu.length = 0;
-  for (const q of queries) gl.deleteQuery(q);
+
+  async function measureStill() {
+    for (let i = 0; i < 18; ++i) b.advance(0,true);
+    fence();
+    const bytes = window.finishTracking();
+    let draws = 0, triangles = 0;
+    const calls = {};
+    const methods = ["drawArrays", "drawArraysInstanced", "drawElements", "drawElementsInstanced",
+      "bindTexture", "activeTexture", "bindVertexArray", "useProgram", "uniform4f", "uniform4fv", "texSubImage2D"];
+    for (const method of methods) {
+      const orig = gl[method];
+      calls[method] = 0;
+      gl[method] = function(...args) {
+        ++calls[method];
+        if (method.startsWith("draw")) {
+          ++draws;
+          const vertices = method.startsWith("drawElements") ? args[1] : args[2];
+          triangles += vertices * (method.endsWith("Instanced") ? args.at(-1) : 1) / 3;
+        }
+        return orig.apply(this, args);
+      };
+    }
+    b.advance(0,true);
+    for (const method of methods) delete gl[method];
+    fence();
+    await next();
+    const cpu = [], wall = [], gpu = [], queries = [];
+    if (timer) gl.getParameter(timer.GPU_DISJOINT_EXT);
+    for (let i = 0; i < count; ++i) {
+      if (timer) {
+        const q = gl.createQuery();
+        gl.beginQuery(timer.TIME_ELAPSED_EXT,q);
+        queries.push(q);
+      }
+      const start = performance.now();
+      b.advance(0,true);
+      cpu.push(performance.now() - start);
+      if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
+      fence();
+      wall.push(performance.now() - start);
+    }
+    const disjoint = !await collect(queries, (_,ms) => gpu.push(ms));
+    if (disjoint) gpu.length = 0;
+    for (const q of queries) gl.deleteQuery(q);
+    const passMs = passes && timer ? await measurePasses() : {};
+    return { bytes, calls, draws, triangles, cpuMs: stats(cpu), readbackMs: stats(wall),
+      gpuMs: stats(gpu), passMs, disjoint, missedQueries: queries.length };
+  }
 
   // Time program groups on separate draws, never nesting elapsed queries.
   // Per-pass numbers include transitions and should not be summed as a frame time.
-  const passMs = {};
-  if (passes && timer) {
-    const queue = [], samples = {};
+  async function measurePasses() {
+    const queue = [], samples = {}, passMs = {};
     const use = gl.useProgram.bind(gl), bind = gl.bindFramebuffer.bind(gl);
     let group, target, frame;
     gl.bindFramebuffer = (kind, fb) => {
@@ -422,13 +544,15 @@ async function profile({ count, passes, live }) {
     });
     if (valid && !queue.length) for (const [key, samplesMs] of Object.entries(samples)) passMs[key] = stats(samplesMs);
     for (const q of queue) gl.deleteQuery(q);
+    return passMs;
   }
+
   // Time animation separately. The default advances one tick per draw, even
   // on a slow renderer. --live exercises real pacing, including Auto changes.
   const targets = b.targets?.(), segments = [];
   // Read the next set of queries only after the animation. A fence
   // between these frames would measure the stall as well as the game.
-  const motion = [], moving = [], submit = [];
+  const motion = [], moving = [], submit = [], raf = [];
   if (timer) gl.getParameter(timer.GPU_DISJOINT_EXT);
   let prev = await next();
   for (let i = 0; i < count + 6; ++i) {
@@ -444,11 +568,12 @@ async function profile({ count, passes, live }) {
       submit.push(performance.now() - start);
       if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
     }
+    const t = live && i >= 6 ? b.targets() : null;
     const now = await next();
     if (i >= 6) {
       raf.push(now - prev);
-      if (live) {
-        const t = b.targets(), last = segments.at(-1);
+      if (t?.[1] && t[2]) {
+        const last = segments.at(-1);
         if (last?.shadow !== t[1][0] || last.scene[0] !== t[2][0] || last.scene[1] !== t[2][1]) {
           segments.push({ start: i - 6, scene: t[2], shadow: t[1][0], samples: [] });
         }
@@ -463,8 +588,11 @@ async function profile({ count, passes, live }) {
   const pacing = live ? segments.map(({ samples, ...v }) => ({ ...v, animationMs: stats(samples),
     cpuMs: stats(submit.slice(v.start, v.start + samples.length)),
     gpuMs: stats(moving.slice(v.start, v.start + samples.length)) })) : undefined;
-  return { bytes, draws, triangles, targets, pacing, cpuMs: stats(cpu), readbackMs: stats(wall),
-    gpuMs: stats(gpu), passMs, disjoint, missedQueries: queries.length,
+  const end = b.tell();
+  const worst = raf.reduce((a,v,i) => v > raf[a] ? i : a, 0);
+  return { ...frozen, mode, queryFree: pace, targets, pacing, startTick, endTick: end.tick, tickEmaMs: end.tick_ms,
+    warmup: { still: 18, moving: 6 }, over16_7: raf.filter(n => n > 16.7).length, over33_3: raf.filter(n => n > 33.3).length,
+    worst: { index: worst, intervalMs: +raf[worst].toFixed(3), submitMs: +submit[worst].toFixed(3) },
     motionGpuMs: stats(moving), motionCpuMs: stats(submit), motionDisjoint, missedMotionQueries: motion.length,
-    animationMs: stats(raf), endTick: b.tell().tick };
+    animationMs: stats(raf) };
 }

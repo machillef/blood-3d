@@ -10,6 +10,22 @@ fn codes(s: Scene) -> str needs { std.sys.Fs } {
     std.text.join(["${f.item}:${f.code}" for f in check(s, lib, cast, 1.5)], " ")
 }
 
+test "render trials change selected properties without erasing runtime identity" {
+    let s = scene_of(r#"{"id":"root"},{"id":"prop","parent":"root","clip_time":1.5,"material":{"roughness":0.26,"metallic":0.7}}"#)?
+    s.nodes[1].track = 47
+    let edits = s.trial_nodes(js(r#"{"nodes":[{"id":"prop","material":{"roughness":0.6,"metallic":null},"clip_time":null,"position":[0,1,0]}]}"#))?
+    assert edits.len() == 1 && edits[0].0 == 1
+    let n = edits[0].1
+    assert n.track == 47 && n.parent == "root" && n.position.y == 1.0
+    assert n.clip_time.is_none() && n.paint.roughness == .Some(0.6) && n.paint.metallic.is_none()
+    assert s.nodes[1].paint.roughness == .Some(0.26) && s.nodes[1].clip_time == .Some(1.5)
+    for bad in [r#"{"id":"absent"}"#,r#"{"id":"prop","scale":[1,0,1]}"#,r#"{"id":"prop","shape":{}}"#,
+        r#"{"id":"prop","material":{"roughness":2}}"#,r#"{"id":"root"}"#] {
+        assert (try s.trial_nodes(js("{\"nodes\":[{\"id\":\"root\",\"hidden\":true},$bad]}"))).ok().is_none()
+        assert !s.nodes[0].hidden
+    }
+}
+
 test "spawned actors keep unique, reloadable ids even when authors have used the next suffix" {
     provide { std.sys.MemFs } {
         let s = scene_of(r#"{"id":"ship","shape":{"kind":"box"}},{"id":"ship+3"},{"id":"long"}"#)?

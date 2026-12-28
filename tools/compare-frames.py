@@ -16,7 +16,8 @@ def main():
     args.add_argument("reference", type=Path)
     args.add_argument("candidate", type=Path)
     args.add_argument("--view", default="lit")
-    args.add_argument("--art", action="store_true", help="allow a change of pose hash, e.g. replacing models")
+    args.add_argument("--art", action="store_true", help="allow changes to pose and sprite hashes, e.g. replacing models")
+    args.add_argument("--matched", action="store_true", help="require the same replay inputs, browser, renderer and rendering settings")
     args.add_argument("--allow-legacy", action="store_true", help="accept old reports without PNG digests")
     args.add_argument("--limit", type=float, help="exit with failure above this peak channel error (0 to 255)")
     opt = args.parse_args()
@@ -28,6 +29,17 @@ def main():
     checked = all("imageSha256" in report for report in (ref, test))
     if not checked and not opt.allow_legacy:
         args.error("missing PNG digests, recapture or pass --allow-legacy for old reports")
+    if opt.matched:
+        if not checked or any(len(r.get("sceneSizes", [])) != len(r["frames"]) for r in (ref, test)):
+            args.error("--matched needs captures with PNG digests and per-frame scene sizes")
+        for key in ("replaySha256", "checkpointSha256", "motion", "browser", "renderer", "flags",
+                    "quality", "colorBuffer", "dpr", "viewport", "width", "height", "sceneSizes", "hud"):
+            if key not in ref or key not in test or ref[key] != test[key]:
+                args.error(f"--matched needs matching {key}")
+        if ref.get("omit") != test.get("omit"):
+            args.error("--matched needs matching omit settings")
+        if test["quality"] == "auto":
+            args.error("--matched needs a fixed quality preset")
     w, h = test["viewport"]
     scale = ref["viewport"][0] // w
     if scale < 1 or ref["viewport"] != [w * scale, h * scale]:
@@ -47,11 +59,22 @@ def main():
             args.error(f"frame {i} has a different tick or game state")
         if not opt.art and a["hash"] != b["hash"]:
             args.error(f"frame {i} has a different pose hash")
+        if not opt.art and a.get("sprite_hash") != b.get("sprite_hash"):
+            args.error(f"frame {i} has a different sprite hash")
+        if opt.matched and opt.view == "absent":
+            # @tracked can resolve to different nodes at each sample.
+            if any("subjects" not in f.get("coverage", {}) for f in (a, b)):
+                args.error(f"--matched needs actor coverage at frame {i}")
+            left, right = ({row["node"] for row in f["coverage"]["subjects"]} for f in (a, b))
+            if left != right:
+                args.error(f"--matched needs matching omitted actors at frame {i}")
         if "camera" in a and "camera" in b:
             if a["camera"] != b["camera"]:
                 args.error(f"frame {i} has a different camera")
         else:
             has_camera = False
+            if opt.matched:
+                args.error(f"--matched needs camera data at frame {i}")
         frame = f"{opt.view}-{i:04}.png"
         for folder, report in ((opt.reference, ref), (opt.candidate, test)):
             if "imageSha256" not in report:
@@ -77,7 +100,8 @@ def main():
             row["motionRms"] = float(np.sqrt(np.mean((delta - previous)**2)))
         rows.append(row)
         previous = delta
-    print(json.dumps(dict(scale=scale, cameraChecked=has_camera, imagesChecked=checked, frames=rows), indent=2))
+    print(json.dumps(dict(scale=scale, cameraChecked=has_camera, imagesChecked=checked,
+                          settingsChecked=opt.matched, frames=rows), indent=2))
     if opt.limit is not None and any(frame["peak"] > opt.limit for frame in rows):
         raise SystemExit(1)
 

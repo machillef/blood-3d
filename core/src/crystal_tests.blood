@@ -1,0 +1,128 @@
+namespace b3d
+
+test "crystal seeds build five closed prisms with a shared ground plane and unequal heights" {
+    let s = scene_of(r#"{"id":"ore","shape":{"kind":"crystal"}}"#)?
+    let shape = at(node_json(s.nodes[0]),"shape")
+    assert whole(shape,"seed",99) == 0 && at(shape,"height").as_f64() == .Some(1.5)
+    for bad in [r#""seed":-1"#, r#""seed":1.5"#, r#""height":0"#, r#""height":0.0001"#, r#""height":1001"#, r#""height":1e40"#, r#""sides":12"#] {
+        assert refused("{\"blood3d\":1,\"nodes\":[{\"id\":\"ore\",\"shape\":{\"kind\":\"crystal\",$bad}}]}").contains("ore")
+    }
+    for seed in 0..12u64 {
+        let height = if seed == 0 { 0.001f32 } else if seed == 1 { 1000.0 } else { 2.0 }
+        let shape = Shape.Crystal { seed, height }
+        let .Some(m) = build_shape(shape) else { assert false; return }
+        let .Some(again) = build_shape(shape) else { assert false; return }
+        let parts = m.meshes[0].parts
+        assert parts.len() == 5 && m.triangles() == 120
+        assert own_box(parts[0]).max.y == height
+        let last = height * 2.0
+        for k in 0..parts.len() {
+            let p = parts[k]
+            assert p.verts == again.meshes[0].parts[k].verts && p.index == again.meshes[0].parts[k].index
+            assert p.facets().is_some() // Closed, convex, consistently wound, including the underside.
+            let b = own_box(p)
+            assert b.min.y == 0.0 && b.max.y > height * 0.15 && b.max.y < last
+            last = b.max.y
+            for t in 0..p.index.len()/3 {
+                let a = p.index[t*3].to_u64()
+                let edge = p.point(p.index[t*3+1].to_u64()).sub(p.point(a))
+                let side = p.point(p.index[t*3+2].to_u64()).sub(p.point(a))
+                assert edge.cross(side).normalize_or_zero().dot(p.normal(a)) > 0.999
+            }
+            let colors = Set.new<u32>()
+            for i in 0..p.count() {
+                assert p.point(i).is_finite() && (p.normal(i).length() - 1.0).abs() < 0.0001
+                let _ = colors.insert(p.verts[i * STRIDE + 8])
+            }
+            assert colors.len() >= 6
+        }
+    }
+}
+
+test "crystal authoring shares geometry across paints and exports the tumbling facets" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+        let session = Session.new()
+        let _ = run(mut session,"open",js(r#"{"scene":"/s.json","new":true}"#))?
+        let _ = send(mut session,"add",r#"{"scene":"/s.json","id":"ore","shape":{"kind":"crystal","seed":17,"height":1.8},"position":[2,0,1],"rotation":[0,38,0],"fracture":{"tick":10,"seed":7}}"#)
+        let s = load("/s.json")?
+        assert s.nodes.len() == 1 && codes(s) == ""
+        assert s.nodes[0].shape is .Crystal { seed, height } && seed == 17 && height == 1.8
+        let cast = session.lib.cast(s,"")
+        let .Some(a) = cast.models[0] else { assert false; return }
+        let _ = run(mut session,"update",js(r##"{"scene":"/s.json","id":"ore","material":{"color":"#75eedb"}}"##))?
+        let _ = run(mut session,"step",js(r#"{"scene":"/s.json","ticks":28}"#))?
+        let moving = load("/s.json")?
+        let posed = pose(moving,session.lib,cast)
+        let shot = Shot { w: 640, h: 360, camera: moving.camera, passes: 1 }
+        let packet = pack_live(moving,session.lib,posed,mut Sent.new(),shot)?
+        assert session.lib.loads == 1 && packet.draws.len() == 5 * DRAW_WORDS
+        let _ = run(mut session,"export",js(r#"{"scene":"/s.json","out":"/ore.glb","rig":true}"#))?
+        let back = scene_of(r#"{"id":"back","shape":{"kind":"model","file":"/ore.glb"}}"#)?
+        let lib = Library.new()
+        let imported = lib.cast(back,"")
+        assert imported.troubles.len() == 0 && lib.models[0].triangles() == 120
+        let restored = pose(back,lib,imported)
+        let wanted = corners(moving,posed,session.lib,.None)
+        let got = corners(back,restored,lib,.None)
+        assert got.len() == wanted.len() && restored.draws.len() == 5
+        for i in 0..got.len() { assert got[i].distance(wanted[i]) < 0.0001 }
+        for d in restored.draws {
+            let p = lib.models[0].meshes[d.mesh].parts[d.part]
+            assert p.verts[8] != WHITE && lib.models[0].materials[p.material].color.truncate().distance(linear(0x75eedb)) < 0.001
+        }
+        let _ = run(mut session,"update",js(r#"{"scene":"/s.json","id":"ore","shape":{"seed":18}}"#))?
+        let changed = session.lib.cast(load("/s.json")?,"")
+        let .Some(b) = changed.models[0] else { assert false; return }
+        assert a != b && session.lib.models[a].meshes[0].parts[0].point(0) != session.lib.models[b].meshes[0].parts[0].point(0)
+    }
+}
+
+test "crystal impact and scheduled break release the same walls and tumble the original pieces" {
+    provide { std.sys.MemFs } {
+        let s = scene_of(r#"{"id":"ore","position":[1.5,0,0],"shape":{"kind":"crystal","seed":31},"fracture":{"tick":10,"seed":9,"speed":3.5}},
+            {"id":"wall","position":[4,0,0],"shape":{"kind":"box","size":[0.2,2,6]}},{"id":"me"}"#)?
+        s.tick = 9
+        write_file("/ore.json",pretty(scene_json(s)))?
+        let timed = Stage.open("/ore.json")?
+        let hit = Stage.open("/ore.json")?
+        hit.scene.nodes[0].fracture = .None
+        timed.build_walls(2)
+        hit.build_walls(2)
+        let step = math.Vec3.X.scale(0.05)
+        assert timed.walls.len() == 6 && walked(timed,1.6,step,30).at.x < 1.3
+        let before = pose(timed.scene,timed.set.lib,timed.cast)
+        let g = Counter {}
+        timed.tick<Counter>(mut g,Input {})
+        assert timed.walls.len() == 1 && timed.walls[0].node == 1 && !timed.shatter(0,9,3.5)
+        assert !hit.shatter(0,9,0.0) && hit.walls.len() == 6
+        assert hit.shatter(0,9,3.5) && !hit.shatter(0,9,3.5)
+        assert hit.walls.len() == 1 && walked(hit,1.6,step,60).at.x > 2.9
+        let start = pose(hit.scene,hit.set.lib,hit.cast)
+        assert corners(hit.scene,start,hit.set.lib,.None) == corners(timed.scene,before,timed.set.lib,.None)
+        advance(mut hit.scene,hit.set.lib,hit.cast,18)
+        let moved = pose(hit.scene,hit.set.lib,hit.cast)
+        timed.scene.tick = 28
+        let seek = pose(timed.scene,timed.set.lib,timed.cast)
+        assert moved.draws.len() == 6 && seek.draws.len() == 6
+        for i in 0..5u64 {
+            let d = moved.draws[i]
+            assert d.part == i && d.world == seek.draws[i].world && d.world != start.draws[i].world
+            assert d.world.y_axis != moved.draws[(i + 1) % 5].world.y_axis
+            assert (d.world.matrix3().determinant() - 1.0).abs() < 0.00001
+        }
+        hit.build_walls(2)
+        assert hit.walls.len() == 1 && hit.walls[0].node == 1
+        assert pose(read_scene(scene_json(hit.scene))?,hit.set.lib,hit.cast).hash == moved.hash
+        hit.scene.nodes[0].fracture = .Some(Fracture { tick: 9, seed: 10, speed: 3.5 })
+        assert pose(hit.scene,hit.set.lib,hit.cast).draws[0].world != moved.draws[0].world
+        for age in [1u64,18,48,65,89] {
+            timed.scene.tick = 10 + age
+            let frame = pose(timed.scene,timed.set.lib,timed.cast)
+            assert frame.draws.len() == 6
+            for b in boxes(frame,timed.set.lib) { assert b.min.y >= -0.00001 }
+        }
+        timed.scene.tick = 100
+        let after = pose(timed.scene,timed.set.lib,timed.cast)
+        assert after.draws.len() == 1 && after.draws[0].node == 1 && timed.scene.nodes.len() == 3
+    }
+}

@@ -5,6 +5,7 @@ outside the engine. The engine scripts themselves never edit the source checkout
 """
 import argparse
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -49,6 +50,9 @@ with tempfile.TemporaryDirectory() as folder:
     run("./build.sh", "test")
     run("./build.sh", "cli")
     program.PROGRAM = "build/blood-3d"
+    # Reuse the consumer's fresh binary for the headless CLI/MCP regressions.
+    subprocess.run([sys.executable, ROOT / "tests/test_program.py", "Sequence", "-v"],
+                   env={**os.environ, "B3D": str(Path(program.PROGRAM).resolve())}, check=True)
     scene = "game/scene.json"
     before = Path(scene).read_bytes()
     valid, duplicate = program.mcp([("validate", {"scene": scene}), ("add", {"scene": scene, "id": "hero"})])
@@ -82,19 +86,125 @@ with tempfile.TemporaryDirectory() as folder:
     assert wasm.startswith(b"\0asm") and Path("dist/probe/game.wasm").read_bytes() == wasm
     assert set(bundle["files"]) == {"scene.json", "art/marker.glb"}
     assert Path("game/marker.glb").read_bytes() == Path("dist/probe/art/marker.glb").read_bytes()
+
+    # A repack must either publish this edit or fail without changing either output.
+    page = Path("dist/probe.html")
+    original = page.read_bytes()
+    marker = Path("game/marker.glb")
+    source, model = Path(scene).read_bytes(), marker.read_bytes()
+
+    def outputs():
+        return {path: hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None
+                for path in Path("dist").rglob("*")}
+
+    def repack(error=None, **env):
+        previous = outputs()
+        p = subprocess.run(["./build.sh", "web", "--repack"], env={**os.environ, **env},
+                           capture_output=True, text=True, timeout=60)
+        assert not list(Path("dist").glob(".web-*")), p
+        assert not error or outputs() == previous, p
+        result = json.loads(p.stdout)
+        if error:
+            assert p.returncode == 1 and result["error"]["code"] == error, p
+            return
+        assert p.returncode == 0 and result["mode"] == "repack" and result["directory"] == "dist/probe", p
+        if env.get("B3D_DIR_ONLY") == "1":
+            assert result["html"] is None and result["htmlSha256"] is None and outputs()[page] == previous[page]
+        else:
+            assert result["html"] == str(page) and result["htmlSha256"] == outputs()[page]
+
+    # Keep the old mtime and size for an edit. Also add an untracked source.
+    for path in map(Path, ("game/rules/play.blood", "game/web/new.blood", "game/web/package.blood",
+                           "workspace.blood", "package.lock", "build/probe.wasm", "build/b3d-pack")):
+        old = path.read_bytes() if path.exists() else None
+        if old is None:
+            path.write_text("namespace probe_web\n")
+        else:
+            times = path.stat()
+            path.write_bytes(old[:-1] + bytes([old[-1] ^ 1]))
+            os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+        repack("stale_build")
+        if old is None:
+            path.unlink()
+        else:
+            path.write_bytes(old)
+    repack("stale_build", BLOOD_CPU="changed")
+    note = Path("dist/probe/notes.txt")
+    note.write_text("keep")
+    repack("collision")
+    note.unlink()
+    marker.unlink()
+    repack("no_file")
+    board(marker, pbrMetallicRoughness={"baseColorFactor": [1, 0, 0, 1]})
+    edited = json.loads(source)
+    edited["sun"]["intensity"] = 4.25
+    Path(scene).write_text(json.dumps(edited))
+    # Deliver the signal after the real rename, before the waiting shell resumes.
+    shim = Path("build/mv")
+    shim.write_text("""#!/bin/bash
+set -e
+if [[ ${2##*/} == "$STOP_AT" && $FAULT == fail ]]; then exit 1; fi
+command -p mv "$@"
+if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
+""")
+    shim.chmod(0o755)
+    path = str(shim.parent.resolve()) + os.pathsep + os.environ["PATH"]
+    repack("interrupted", PATH=path, STOP_AT="game", FAULT="TERM")
+    repack("interrupted", PATH=path, STOP_AT="probe", FAULT="TERM")
+    repack("interrupted", PATH=path, STOP_AT="game.html", FAULT="INT")
+    repack("publish", PATH=path, STOP_AT="game.html", FAULT="fail")
+    repack("interrupted", PATH=path, STOP_AT="game", FAULT="TERM", B3D_DIR_ONLY="1")
+    # With no previous generation, rollback must leave both paths absent.
+    Path("dist/probe").rename("dist/other")
+    page.rename("dist/other.html")
+    repack("interrupted", PATH=path, STOP_AT="game", FAULT="TERM")
+    repack("interrupted", PATH=path, STOP_AT="game.html", FAULT="HUP")
+    repack("publish", PATH=path, STOP_AT="game.html", FAULT="fail")
+    Path("dist/other").rename("dist/probe")
+    Path("dist/other.html").rename(page)
+    repack(B3D_DIR_ONLY="1")
+    assert json.loads(Path("dist/probe/scene.json").read_bytes())["sun"]["intensity"] == 4.25
+    assert Path("dist/probe/art/marker.glb").read_bytes() == marker.read_bytes() != model
+    repack()
+    assert page.read_bytes() != original
+    fast = outputs()
+    run("./build.sh", "web")
+    assert outputs() == fast
+    Path(scene).write_bytes(source)
+    marker.write_bytes(model)
+    repack()
+    assert page.read_bytes() == original
     assert Path("package.lock").read_bytes() == lock
     run("git", "-C", "engine", "diff", "--exit-code", "HEAD")
     if args.browser:
         run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
             "--keys", keys, "--native", "build/probe", "--at", "0,60,185,310,435")
         report = json.loads(Path("build/run/report.json").read_text())
+        assert report["htmlSha256"] == hashlib.sha256(original).hexdigest()
+        assert report["nativeSha256"] == hashlib.sha256(Path("build/probe").read_bytes()).hexdigest()
+        assert report["replaySha256"] == hashlib.sha256(keys.encode()).hexdigest() and report["checkpointSha256"] is None
+        assert report["sceneSizes"] == [[1280, 720]] * 5, report["sceneSizes"]
         assert report["cameraMatch"] and report["nativeMatch"] and report["frames"][-1]["game"] == won["game"]
         # A state-only replay over an old directory must not endorse stale pictures.
         shutil.copytree("build/run", "build/before")
         compare = [sys.executable, "engine/tools/compare-frames.py", "build/before", "build/run", "--limit", "0"]
-        run(*compare)
+        run(*compare, "--matched")
+        for key, other in [("replaySha256", "a" * 64), ("checkpointSha256", "c" * 64),
+                           ("renderer", "other"), ("quality", "low"), ("sceneSizes", [[640, 360]] * 5)]:
+            Path("build/run/report.json").write_text(json.dumps(report | {key: other}))
+            failed = subprocess.run([*compare, "--matched", "--art"], capture_output=True, text=True)
+            assert failed.returncode and f"matching {key}" in failed.stderr, failed
+        # A changed sprite layer can leave the 3D pose and game state untouched.
+        report["frames"][1]["sprite_hash"] = "0123456789abcdef"
+        Path("build/run/report.json").write_text(json.dumps(report))
+        failed = subprocess.run(compare, capture_output=True, text=True)
+        assert failed.returncode and "frame 1 has a different sprite hash" in failed.stderr, failed
         run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
-            "--keys", keys, "--states", "--at", "0,60,185,310,435")
+            "--keys", keys, "--states", "--at", "0,60,185,310,435", "--motion", "reduced", "--native", "build/probe")
+        reduced = json.loads(Path("build/run/report.json").read_text())
+        assert reduced["motion"] == "reduced" and reduced["nativeMatch"] and reduced["cameraMatch"]
+        assert all(f["reducedMotion"] for f in reduced["frames"])
+        assert [f["game"] for f in reduced["frames"]] == [f["game"] for f in report["frames"]]
         failed = subprocess.run(compare, capture_output=True, text=True)
         assert failed.returncode and "was not captured in this run" in failed.stderr, failed
         # Only consumer files change. Keep the ordinary hosts and the engine pin.

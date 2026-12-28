@@ -1,0 +1,60 @@
+/// Native screen layer. Keep the same three vec4s and grid as WebGL and Sprites.pick.
+namespace b3d_app
+
+priv const SPRITE_SHADER: str = r#"
+struct Fit { canvas: vec4f, view: vec4f }
+@group(0) @binding(0) var<uniform> fit: Fit;
+@group(0) @binding(1) var atlas: texture_2d<f32>;
+struct Tile {
+  @builtin(position) pos: vec4f,
+  @location(0) @interpolate(flat) texel: vec4f,
+  @location(1) @interpolate(flat) region: vec4f,
+  @location(2) @interpolate(flat) color: vec4f,
+}
+@vertex fn overlay_vs(@builtin(vertex_index) i: u32, @location(0) rect: vec4f,
+                      @location(1) region: vec4f, @location(2) color: vec4f) -> Tile {
+  let corner = array(0u, 1u, 2u, 2u, 1u, 3u)[i];
+  let uv = vec2f(f32(corner & 1u), f32(corner >> 1u));
+  let c = fit.canvas;
+  let v = fit.view;
+  let edge = clamp(rect.xy + uv*rect.zw, vec2f(0), c.xy);
+  // Choose the first covered pixel centre at each edge before rasterization.
+  var pixel = floor((edge + 0.5*(c.zw-c.xy))*v.xy/c.zw);
+  let centre = ((pixel+0.5)/v.xy-0.5)*c.zw + 0.5*c.xy;
+  pixel += select(vec2f(0),vec2f(1),round(centre*v.z) < round(edge*v.z));
+  let pos = vec4f((pixel/v.xy-0.5)*vec2f(2,-2),0,1);
+  return Tile(pos, vec4f(rect.xy,rect.zw/abs(region.zw)), region, color);
+}
+@fragment fn overlay_fs(in: Tile) -> @location(0) vec4f {
+  let c = fit.canvas;
+  let v = fit.view;
+  // WGSL positions already start at the top left. Project candidate texel
+  // edges on the original unclipped rectangle, rounding ties to even.
+  let pt = round(((in.pos.xy/v.xy-0.5)*c.zw + 0.5*c.xy)*v.z)*v.w;
+  let k = round((pt-in.texel.xy)/in.texel.zw);
+  let edge = round((in.texel.xy + k*in.texel.zw)*v.z)*v.w;
+  let last = abs(in.region.zw)-1.0;
+  let p = clamp(k-select(vec2f(0),vec2f(1),pt < edge),vec2f(0),last);
+  let cell = select(p,last-p,in.region.zw < vec2f(0));
+  let ink = textureLoad(atlas, vec2i(in.region.xy+cell), 0)*in.color;
+  return vec4f(ink.rgb*ink.a,ink.a);
+}
+"#
+
+priv fn screen_sprites(w: u32, h: u32, mut sheet: b3d.Sprites) needs { Card } fails { b3d.Fault } {
+    if w == 0 || h == 0 { fail b3d.Fault { code: "gpu", says: "picture size must be at least 1x1" } }
+    let span = sheet.span(w.to_f32()/h.to_f32())
+    let view = [sheet.width.to_f32(), sheet.height.to_f32(), span.x, span.y,
+                w.to_f32(), h.to_f32(), b3d.SPRITE_GRID, 1.0/b3d.SPRITE_GRID, 0.0, 0.0, 0.0, 0.0]
+    if sheet.clear is .Some(rgb) {
+        for i in 0u32..3 { view[8+i.to_u64()] = ((rgb >> (16-i*8)) & 255).to_f32()/255.0 }
+        view[11] = 1.0
+    }
+    let rows: Vec<f32> = if sheet.width == 0 || sheet.height == 0 { [] } else { sheet.rows() }
+    if rows.len() == 0 {
+        if sheet.clear.is_some() { good(Card.sprites(w,h,SPRITE_SHADER,view,rows,0,0,0,[]))? }
+        return
+    }
+    let (aw,ah,changed,pixels) = sheet.upload()
+    good(Card.sprites(w,h,SPRITE_SHADER,view,rows,aw,ah,if changed { 1 } else { 0 },pixels))?
+}

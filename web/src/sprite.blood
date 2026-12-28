@@ -1,0 +1,78 @@
+/// A sprite layer uses the same three-vec4 instance stream as particles and decals.
+namespace b3d_web
+
+priv const SPRITE_VS: str = r#"#version 300 es
+precision highp float;
+layout(location=0) in vec4 a_rect;
+layout(location=1) in vec4 a_region;
+layout(location=2) in vec4 a_color;
+uniform vec4 u_canvas, u_view;
+flat out vec4 v_texel, v_region, v_color;
+void main() {
+    const vec2 corners[6] = vec2[6](vec2(0,0),vec2(1,0),vec2(1,1),vec2(0,0),vec2(1,1),vec2(0,1));
+    vec2 edge = clamp(a_rect.xy + corners[gl_VertexID]*a_rect.zw, vec2(0), u_canvas.xy);
+    // Include a centre on the top or left edge, exclude one on the bottom
+    // or right. Use whole pixel edges so the rasterizer cannot break ties.
+    vec2 pixel = floor((edge + 0.5*(u_canvas.zw-u_canvas.xy))*u_view.xy/u_canvas.zw);
+    vec2 centre = ((pixel+0.5)/u_view.xy-0.5)*u_canvas.zw + 0.5*u_canvas.xy;
+    pixel += vec2(lessThan(roundEven(centre*u_view.z),roundEven(edge*u_view.z)));
+    gl_Position = vec4((pixel/u_view.xy-0.5)*vec2(2,-2), 0, 1);
+    v_texel = vec4(a_rect.xy, a_rect.zw/abs(a_region.zw));
+    v_region = a_region;
+    v_color = a_color;
+}
+"#
+
+priv const SPRITE_FS: str = r#"#version 300 es
+precision highp float;
+uniform highp sampler2D u_atlas;
+uniform vec4 u_canvas, u_view;
+flat in vec4 v_texel, v_region, v_color;
+out vec4 out_col;
+void main() {
+    // Rasterized edges snap to a subpixel grid. Interpolating from them can
+    // select a different texel from Sprites.pick, especially on clipped quads.
+    vec2 uv = vec2(gl_FragCoord.x, u_view.y-gl_FragCoord.y)/u_view.xy;
+    vec2 canvas = roundEven(((uv-0.5)*u_canvas.zw + 0.5*u_canvas.xy)*u_view.z)*u_view.w;
+    // Match sprite_texel: a reciprocal rounded down by the GPU must not
+    // send a sample exactly on an edge to the preceding atlas texel.
+    vec2 k = roundEven((canvas-v_texel.xy)/v_texel.zw);
+    vec2 edge = roundEven((v_texel.xy + k*v_texel.zw)*u_view.z)*u_view.w;
+    vec2 last = abs(v_region.zw)-1.0;
+    vec2 p = clamp(k-vec2(lessThan(canvas,edge)), vec2(0), last);
+    p = mix(p, last-p, lessThan(v_region.zw,vec2(0)));
+    vec4 ink = texelFetch(u_atlas, ivec2(v_region.xy+p), 0)*v_color;
+    out_col = vec4(ink.rgb*ink.a, ink.a);
+}
+"#
+
+priv fn draw_sprites(mut progs: Progs, mut s: b3d.Sprites, aspect: f32, w: i32, h: i32) needs { Gl } {
+    let (dw,dh) = (w,h)
+    if s.clear is .Some(rgb) {
+        let scale = (Gl.max_side().to_f32()/std.num.max(w,h).to_f32()).min(1.0)
+        dw = std.num.max(1, (w.to_f32()*scale).round().to_i32())
+        dh = std.num.max(1, (h.to_f32()*scale).round().to_i32())
+        Gl.canvas(dw,dh,false)
+        target(0,dw,dh)
+        let (r,g,b) = hex_rgb(rgb)
+        Gl.clear_color(r.to_f64(),g.to_f64(),b.to_f64(),1.0)
+        Gl.clear(COLOR_BIT)
+    }
+    if s.width == 0 || s.height == 0 { return }
+    let rows = s.rows()
+    if rows.len() == 0 { return }
+    if progs.sprite == 0 { progs.sprite = Gl.program("sprites", SPRITE_VS, SPRITE_FS) }
+    Gl.use_program(progs.sprite)
+    let span = s.span(aspect)
+    Gl.uniform_vec4("u_canvas", s.width.to_f64(), s.height.to_f64(), span.x.to_f64(), span.y.to_f64())
+    Gl.uniform_vec4("u_view", dw.to_f64(), dh.to_f64(), b3d.SPRITE_GRID.to_f64(), 1.0/b3d.SPRITE_GRID.to_f64())
+    Gl.uniform_int("u_atlas",0)
+    let (aw,ah,changed,pixels) = s.upload()
+    Gl.sprite_atlas(aw,ah,changed,pixels)
+    Gl.disable(DEPTH_TEST)
+    Gl.disable(CULL_FACE)
+    Gl.enable(BLEND)
+    Gl.blend_func(ONE,ONE_MINUS_SRC_ALPHA)
+    Gl.motes(rows,(rows.len()/12).to_i32())
+    Gl.disable(BLEND)
+}

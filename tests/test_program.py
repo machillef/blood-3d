@@ -5,6 +5,7 @@
 B3D names another binary. Tests that need a graphics card, Xvfb or Blender say so when they skip.
 """
 import ctypes
+import hashlib
 import json
 import math
 import os
@@ -150,10 +151,14 @@ def check_reflected_chart(case, row, stride):
 def atlas_pair(folder):
     """At 32 px/m each horizontal pixel spans eight texels. Only the centre four belong to the red patch."""
     stripes = png(512, 64, lambda x, y: (255, 0, 0) if 2 <= x % 8 < 6 else (0, 255, 0))
+    # Repeat the identical rows to give the mipmapped control an 8x8
+    # footprint. An 8x1 footprint lets anisotropic samplers choose different
+    # tap locations and weight the same red and green stripes unequally.
+    uv = (1, 8, 0, 8, 0, 0, 1, 0)
     nodes = []
     for x, kind in [(-1.5, 9729), (1.5, 9987)]:
         file = f"strip{kind}.glb"
-        board(folder / file, [stripes], atlas=True, min_filter=kind,
+        board(folder / file, [stripes], atlas=uv, min_filter=kind,
               emissiveFactor=[1, 1, 1], emissiveTexture={"index": 0, "texCoord": 1})
         nodes.append(dict(id=f"strip{kind}", position=[x, 0, 0], shape=dict(kind="model", file=file)))
     return nodes
@@ -214,6 +219,31 @@ def check_silhouette(test, row):
     test.assertLess(front[0] + front[2], 6)
     test.assertGreater(wall[2], 120)
     test.assertLess(wall[0] + wall[1], 6)
+
+
+def priority_wall():
+    actors, scene = behind_wall()
+    # Behind the wall, the red priority actor must win even when it
+    # comes after green. Behind another actor, red must still appear.
+    actors[1]["material"]["silhouette"] = "#00ff00"
+    for i in (2, 4):
+        actors[i]["material"]["silhouette_priority"] = True
+    # Protect a visible priority actor from a second priority actor.
+    actors.append(dict(actors[4], id="front", position=[1.5, 0, 2]))
+    actors.append(dict(actors[4], id="back", position=[1.5, 0, -.5]))
+    return actors, scene
+
+
+def check_priority(test, row):
+    single, pair, through, front = (row[x] for x in (40, 80, 120, 160))
+    test.assertGreater(single[0], 65)
+    for i in range(3):
+        test.assertAlmostEqual(pair[i], single[i], delta=3)
+    test.assertGreater(through[0], 65)
+    test.assertGreater(through[1], 100)
+    test.assertLess(through[2], 6)
+    test.assertGreater(front[1], 120)
+    test.assertLess(front[0] + front[2], 6)
 
 
 def check_glass(test, row):
@@ -340,6 +370,34 @@ def check_spot(test, row):
 
 
 class Pictures(Program):
+    def test_opaque_pipelines_preserve_winding_cutouts_and_draw_order(self):
+        # A skinned board faces +Z. Reflecting X reverses its winding
+        # without reversing its front. Turning it around hides that side.
+        glow = dict(emissiveFactor=[.55, 0, 0], pbrMetallicRoughness=dict(metallicFactor=0, baseColorFactor=[0, 0, 0, 1]))
+        board(self.dir / "front.glb", skin=True, **glow)
+        board(self.dir / "both.glb", doubleSided=True, **glow)
+        board(self.dir / "cut.glb", alphaMode="MASK", alphaCutoff=.5, emissiveFactor=[1, 0, 0],
+              pbrMetallicRoughness=dict(metallicFactor=0, baseColorFactor=[0, 0, 0, .25]))
+        nodes = []
+        for i, (name, flip, yaw) in enumerate([("front", 1, 0), ("front", -1, 0), ("front", -1, 180),
+                                               ("both", 1, 180), ("cut", 1, 0), ("front", 1, 0)]):
+            nodes.append(dict(id=f"panel{i}", position=[2*i-5, 0, 0], scale=[flip, 1, 1],
+                              rotation=[0, yaw, 0], shape=dict(kind="model", file=f"{name}.glb")))
+        nodes[-1]["material"] = dict(opacity=0)
+        # Same depth, later submission. Sorting by pipeline would let
+        # the green board win over one of the original red faces.
+        for i, name in [(0, "both"), (3, "front")]:
+            nodes.append(dict(id=f"late{i}", position=nodes[i]["position"], material=dict(glow="#00ff00"),
+                              shape=dict(kind="model", file=f"{name}.glb")))
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=nodes, floor=dict(show=False),
+            camera=dict(eye=[0, 1, 8], target=[0, 1, 0], ortho=1.5), sun=dict(intensity=0),
+            environment=dict(ambient=0, bloom=0, horizon="#000000", zenith="#000000", ground="#000000"))))
+        row = pixels(self.draw(width=240, height=60, passes=1))[30]
+        for i, visible in enumerate([True, True, False, True, False, False]):
+            r, g, b = row[20+40*i]
+            self.assertLess(g+b, 10, i)
+            self.assertTrue(r > 170 if visible else r < 10, (i, r))
+
     def test_an_offscreen_wall_casts_into_an_empty_view(self):
         # At this angle a 3 m wall beyond the right edge shades the
         # centre of the floor. Its part must remain in the sun view.
@@ -358,6 +416,13 @@ class Pictures(Program):
                                               environment=dict(ambient=0, bloom=0), **scene)))
         for passes in (1, 4):
             check_silhouette(self, pixels(self.draw(width=200, height=120, passes=passes))[60])
+
+    def test_priority_silhouette(self):
+        actors, scene = priority_wall()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=actors, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        for passes in (1, 4):
+            check_priority(self, pixels(self.draw(width=200, height=120, passes=passes))[60])
 
     def test_glass_is_not_an_opaque_silhouette_blocker(self):
         actors, scene = behind_wall()
@@ -626,6 +691,7 @@ class Pictures(Program):
                    dict(do="environment", ambient=0, bloom=0, floor=dict(show=False)))
         row = pixels(self.draw(passes=1))[48]
         self.assertGreater(row[32][0] - row[32][1], 155)
+        self.assertGreater(min(row[128][:2]), 160)
         self.assertLess(abs(row[128][0] - row[128][1]), 8)
 
     def test_partial_msaa_coverage_stays_inside_the_light_chart(self):
@@ -958,7 +1024,7 @@ class Doors(Program):
                      "material": {"water": {"filter": "#4795ad", "caustics": 0.38}, "mirror_y": 0.0}}),
             ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "material": {"prism": {"ior": 1.5, "filter": "#cdeeff"}}, "motion": [{"kind": "spin", "amount": 90}]}),
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]},
-                                  {"do": "update", "id": "rock", "material": {"color": "#667788", "silhouette": "#ff9748"}},
+                                  {"do": "update", "id": "rock", "material": {"color": "#667788", "silhouette": "#ff9748", "silhouette_priority": True}},
                                   BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]},
                                   {"do": "update", "id": "ball", "material": {"translucency": 0.3, "transmission_color": "#d07744", "clearcoat": 0.8, "coat_roughness": 0.2}}]}),
             ("camera", {"fit": "scene", "azimuth": 40, "aperture": 0.16, "focus": 6}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
@@ -991,7 +1057,9 @@ class Doors(Program):
                         words += [f"--{k}"] if v is True else [f"--{k}", v if isinstance(v, str) else json.dumps(v)]
                     answers.append(cli(*words, ok=name != "add" or args != {"id": "top"}))
             saved = json.loads((home / "s.json").read_text())
-            self.assertEqual(next(n for n in saved["nodes"] if n["id"] == "rock")["material"]["silhouette"], "#ff9748")
+            paint = next(n for n in saved["nodes"] if n["id"] == "rock")["material"]
+            self.assertEqual(paint["silhouette"], "#ff9748")
+            self.assertIs(paint["silhouette_priority"], True)
             for a in answers:
                 a.pop("stats", None)
             sides[door] = json.dumps(answers).replace(str(home), ""), [(home / f).read_bytes() for f in ("s.json", "render.png", "turnaround.png")]
@@ -1003,13 +1071,283 @@ class Doors(Program):
         listed = json.loads(subprocess.run([PROGRAM, "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True).stdout)["result"]["tools"]
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
-        self.assertEqual(len(listed), 21)
+        self.assertEqual(len(listed), 22)
+        for name in ("add", "update"):
+            tool = next(t for t in listed if t["name"] == name)
+            self.assertIn("silhouette_priority", tool["description"] if name == "add" else
+                          tool["inputSchema"]["properties"]["material"]["description"])
+            self.assertIn("silhouette_priority", subprocess.check_output([PROGRAM, name, "--help"], text=True))
+        sequence = next(t for t in listed if t["name"] == "sequence")["inputSchema"]
+        self.assertEqual(sequence["required"], ["report"])
+        self.assertEqual(sequence["properties"]["expect"]["type"], "object")
+        self.assertEqual(sequence["properties"]["box"]["type"], "array")
+        usage = subprocess.check_output([PROGRAM, "sequence", "--help"], text=True)
+        self.assertTrue(usage.startswith("blood-3d sequence REPORT"))
+        for description in (sequence["properties"]["actors"]["description"], usage):
+            self.assertIn("min_target_contribution", description)
+        for key in sequence["properties"]:
+            self.assertIn(f"\n  {key} ", usage)
         for name, words in (("watch", ["times number", "passes number"]), ("view", ["frames number", "Drag to turn"]), ("pace", ["frames number", "rays flag"])):
             for flag in ("--help", "-h"):
                 r = subprocess.run([PROGRAM, name, flag], capture_output=True, text=True, timeout=10)
                 self.assertEqual((r.returncode, r.stdout.startswith(f"blood-3d {name} SCENE")), (0, True), r.stdout)
                 for w in words:
                     self.assertIn(w, r.stdout)
+
+
+class Sequence(Program):
+    def capture(self, ticks, pixel, size=(12, 8), **extra):
+        self.report = self.dir / "report.json"
+        report = dict(viewport=size, htmlSha256="a" * 64, frames=[], imageSha256={}) | extra
+        for i, tick in enumerate(ticks):
+            picture = self.dir / f"lit-{i:04}.png"
+            data = png(*size, lambda x, y: pixel(i, x, y))
+            picture.write_bytes(data)
+            report["imageSha256"][picture.name] = hashlib.sha256(data).hexdigest()
+            # A pose hash cannot reveal a pixel glitch.
+            report["frames"].append(dict(tick=tick, hash="same", game={}))
+        self.report.write_text(json.dumps(report))
+        return report
+
+    def both(self, ok=True, **args):
+        words = [w for k, v in args.items() for w in (f"--{k}", v if isinstance(v, str) else json.dumps(v))]
+        got = cli("sequence", self.report, *words, ok=ok)
+        answer, = mcp([("sequence", dict(report=str(self.report), **args))])
+        self.assertEqual(answer.get("isError", False), not ok)
+        self.assertEqual(json.loads(answer["content"][0]["text"]), got)
+        return got
+
+    def test_local_flash_over_a_fade_and_a_cut(self):
+        ticks = [53, 55, 58, 63, 65]
+        area = dict(region="panel", box=[2, 1, 17, 12], tile=4, ticks=ticks, html_sha256="a" * 64)
+        for flash in (False, True):
+            def pixel(i, x, y):
+                if x < 2:
+                    return (255 if i == 1 else 0,) * 3
+                if flash and i == 2 and x == 18 and 9 <= y < 13:
+                    return (150,) * 3
+                return ([30, 36, 45, 60, 66][i],) * 3
+
+            self.capture(ticks, pixel, size=(23, 15), viewport=[40, 24], clip=dict(x=8, y=3, width=23, height=15), width=4, height=4)
+            result = self.both(**area, expect=dict(max_pop=0, max_freeze=0))
+            self.assertEqual((result["region"], result["clip"], result["ticks"]), ("panel", [8, 3, 23, 15], ticks))
+            self.assertTrue(result["images_checked"] and result["html_pinned"] and result["ticks_pinned"])
+            self.assertEqual((result["pairs"], result["triplets"], result["errors"]), (4, 3, int(flash)))
+            pop = result["metrics"]["max_pop"]
+            self.assertEqual(pop["value"], 90 if flash else 0)
+        self.assertEqual((pop["severity"], pop["tick"], pop["box"]), ("error", 58, [18, 9, 1, 4]))
+        self.assertEqual((pop["before"], pop["after"], pop["drift"]), (114, 90, 24))
+        self.assertEqual(pop["ticks"], [55, 58, 63])
+        self.assertEqual(pop["files"], ["lit-0001.png", "lit-0002.png", "lit-0003.png"])
+        # Starting a new shot on the high sample still leaves 150 -> 60 -> 66.
+        rebound = self.both(**area, cuts=[58], expect=dict(max_pop=0))
+        self.assertEqual((rebound["errors"], rebound["metrics"]["max_pop"]["value"]), (1, 6))
+        self.assertEqual(rebound["metrics"]["max_pop"]["tick"], 63)
+        cut = self.both(**area, cuts=[63], expect=dict(max_pop=0))
+        self.assertEqual((cut["pairs"], cut["triplets"], cut["errors"]), (3, 1, 0))
+        self.assertEqual(cut["metrics"]["max_pop"]["tick"], 55)
+
+    def test_repeated_samples_and_blank_exposures_are_opt_in(self):
+        self.capture([0, 1, 7, 9, 14, 15], lambda i, x, y: ([0, 90, 90, 90, 255, 127][i] if x else 8 * i,) * 3)
+        info = self.both()
+        self.assertFalse(info["ticks_pinned"] or info["html_pinned"])
+        self.assertEqual(info["errors"], 0)
+        self.assertTrue(all(r["severity"] == "info" for r in info["metrics"].values()))
+        self.assertEqual(info["metrics"]["max_freeze"]["value"], 0)
+        area = dict(box=[1, 0, 11, 8])
+        result = self.both(**area, expect=dict(max_freeze=1, min_luma=1, max_luma=254, min_contrast=1))
+        self.assertEqual(result["errors"], 4)
+        rows = result["metrics"]
+        self.assertEqual((rows["max_freeze"]["value"], rows["max_freeze"]["ticks"]), (2, [1, 9]))
+        self.assertEqual((rows["min_luma"]["value"], rows["max_luma"]["value"], rows["max_luma"]["tick"]), (0, 255, 14))
+        self.assertEqual(rows["min_contrast"]["value"], 0)
+        self.assertEqual(self.both(**area, expect=dict(max_freeze=2))["errors"], 0)
+        self.assertEqual(self.both(**area, cuts=[7], expect=dict(max_freeze=1))["errors"], 0)
+        self.capture([3, 4], lambda i, x, y: ((50 if x < 6 else 150) if not i else 100,) * 3)
+        flat = self.both(expect=dict(min_contrast=50, min_luma=100, max_luma=100))
+        self.assertEqual((flat["errors"], flat["metrics"]["min_contrast"]["tick"]), (1, 4))
+
+    def test_same_build_and_ticks_with_different_input(self):
+        script = hashlib.sha256(b"12 a").hexdigest()
+        args = dict(html_sha256="a" * 64, ticks=[10, 11, 12], replay_sha256=script)
+        report = self.capture(args["ticks"], lambda i, x, y: (i, x, y))
+        self.assertIsNone(self.both()["replaySha256"])
+        self.assertIn("replaySha256", self.both(ok=False, **args)["error"]["says"])
+        for value in ["?", hashlib.sha256(b"12 d").hexdigest(), script]:
+            self.report.write_text(json.dumps(report | dict(replaySha256=value)))
+            if value != script:
+                self.assertIn("replaySha256", self.both(ok=False, **args)["error"]["says"])
+            else:
+                result = self.both(**args)
+                self.assertTrue(result["replay_pinned"])
+                self.assertEqual(result["replaySha256"], script)
+
+    def test_join_and_repeated_phase_have_independent_limits_and_tiles(self):
+        for end in (40, 50, 90):
+            self.capture([100, 102, 104, 106], lambda i, x, y: ([40, 50, 60, end][i],) * 3)
+            rows = self.both(expect=dict(max_join=0, max_phase=0))["metrics"]
+            self.assertEqual(rows["max_phase"]["severity"], "ok" if end == 40 else "error")
+            self.assertEqual(rows["max_join"]["severity"], "error" if end == 90 else "ok")
+        # The left tile has a larger gap but moves just as fast on either side.
+        self.capture([20, 21, 22, 23], lambda i, x, y: (([10, 110, 10, 110] if x < 8 else [40, 50, 60, 90])[i],) * 3)
+        rows = self.both(tile=8, expect=dict(max_join=29, max_phase=100))["metrics"]
+        seam = rows["max_join"]
+        self.assertEqual((seam["value"], seam["distance"], seam["before"], seam["after"]), (30, 50, 30, 10))
+        self.assertEqual((seam["box"], seam["ticks"]), ([8, 0, 4, 8], [22, 23, 20, 21]))
+        self.assertEqual(rows["max_phase"]["box"], [0, 0, 8, 8])
+        self.capture([0, 15], lambda i, x, y: (i if x == y == 0 else 0, 0, 0), size=(64, 64))
+        exact = self.both(tile=64, expect=dict(max_phase=0))
+        self.assertEqual(exact["errors"], 1)
+        self.assertAlmostEqual(exact["metrics"]["max_phase"]["value"], 1 / (3 * 4096))
+
+    def test_holds_require_equal_pixels_and_break_freeze_runs(self):
+        self.capture([6, 7, 8, 9], lambda i, x, y: ([24, 24, 24, 25][i], 0, 0))
+        held = self.both(holds=[7, 8], expect=dict(max_freeze=0))
+        self.assertEqual((held["errors"], held["metrics"]["hold"]["value"]), (0, 0))
+        defect = self.both(holds=[7, 8, 9])
+        self.assertEqual((defect["errors"], defect["metrics"]["hold"]["ticks"]), (1, [8, 9]))
+        for args in [dict(holds=[6]), dict(holds=[7, 7]), dict(holds=[7], cuts=[7]),
+                     dict(holds=[7, 8, 9], expect=dict(max_freeze=0))]:
+            self.both(ok=False, **args)
+
+    def test_actor_evidence_rejects_swapped_images_and_distinguishes_occlusion(self):
+        # Low resolution ID mask under a larger final image. Conceal the last
+        # actor with a bright veil, keeping both submission and depth intact.
+        report = self.capture([5, 6, 7, 8], lambda i, x, y: (255 if i == 3 or x < 4 else 10,) * 3)
+        rules = dict(required_tracks=[11], foot_y=[-.01, .06], max_fx=50, min_edge=15, min_contribution=1)
+        for i, frame in enumerate(report["frames"]):
+            hidden = i in (1, 2)
+            actor = dict(node=f"mesh-{i}", track=11, maskColor="#ff0000", visible=0 if hidden else 8,
+                         isolated=8, submitted=1, world=[i, 0, 0], rotation=[0, 0, 0], scale=[1, 1, 1],
+                         anchor=[.2 + .2 * i, .6, 2], bounds=dict(min=[i, .34 if i == 2 else 0, 0]),
+                         isolatedBox=[0, 0, 2, 4], blockedBy=[dict(node="post", pixels=8)] if hidden else [])
+            mask, quiet = f"ids-{i:04}.png", f"quiet-{i:04}.png"
+            absent = f"absent-{i:04}.png"
+            frame.update(coverage=dict(width=6, height=4, mask=mask, subjects=[actor]), withoutFx=quiet, withoutActors=absent)
+            for name, data in [(mask, png(6, 4, lambda x, y: (255 if not hidden and x < 2 else 0, 0, 0))),
+                               (absent, png(12, 8, lambda x, y: (255 if i == 3 else 10,) * 3)),
+                               (quiet, png(12, 8, lambda x, y: ((10 if i == 3 else 255) if x < 4 else 10,) * 3))]:
+                (self.dir / name).write_bytes(data)
+                report["imageSha256"][name] = hashlib.sha256(data).hexdigest()
+        self.report.write_text(json.dumps(report))
+        result = self.both(actors=rules)
+        self.assertEqual(result["errors"], 4)
+        actors = result["actors"]
+        self.assertEqual([(r["tick"], r["code"]) for r in actors["findings"]],
+                         [(7, "foot_y"), (8, "weak_edge"), (8, "fx_change"), (8, "low_contribution")])
+        self.assertEqual(actors["largestFxChange"]["meanRgbGap"], 245)
+        self.assertEqual(actors["leastContribution"]["meanRgbGap"], 0)
+        self.assertEqual(actors["leastContribution"]["pixels"], 8)
+        self.assertEqual(actors["leastContribution"]["absent"], "absent-0003.png")
+        longest = actors["longestOcclusion"]
+        self.assertEqual((longest["from"], longest["tick"], longest["samples"]), (6, 7, 2))
+        self.assertEqual(self.both(actors={}, cuts=[7])["actors"]["longestOcclusion"]["samples"], 1)
+        allowed = dict(max_occlusion=1, anchor_rect=[.2, .4, .9, .7])
+        self.assertEqual(self.both(actors=allowed, cuts=[7])["errors"], 0)
+        failures = self.both(actors=dict(allowed, anchor_rect=[.2, .4, .75, .7]))["actors"]["findings"]
+        self.assertEqual([(f["tick"], f["code"]) for f in failures], [(7, "occlusion"), (8, "anchor_rect")])
+        self.assertEqual(failures[0]["observed"], {"from": 6, "samples": 2, "blockedBy": [{"node": "post", "pixels": 8}]})
+        self.assertEqual(self.both(actors=dict(max_occlusion=0))["errors"], 1)
+        self.assertEqual(self.both(actors=dict(min_fraction=1))["errors"], 2)
+        self.assertEqual(self.both(actors=dict(min_target=2))["errors"], 2)
+        narrow = self.both(actors=dict(min_target=3))["actors"]["findings"]
+        self.assertEqual([f["observed"] for f in narrow], [[0, 0, 2], None, None, [0, 0, 2]])
+        first = report["frames"][0]["coverage"]["subjects"][0]
+        first["target"] = [1, 0, 2]  # one column lies outside this mask
+        self.report.write_text(json.dumps(report))
+        self.assertIn("target disagrees", self.both(ok=False, actors={})["error"]["says"])
+        first["target"] = [0, 0, 2]
+        report["frames"][0]["coverage"]["subjects"][0].update(isolated=16, anchor=None)
+        self.report.write_text(json.dumps(report))
+        self.assertEqual(self.both(actors=dict(min_fraction=.5))["errors"], 2)
+        self.assertEqual(self.both(actors=dict(min_fraction=.51))["errors"], 3)
+        self.assertEqual(self.both(actors=dict(anchor_rect=[0, 0, 1, 1]))["actors"]["findings"][0]["tick"], 5)
+        actor = report["frames"][1]["coverage"]["subjects"][0]
+        actor.update(track=22, submitted=0)
+        self.report.write_text(json.dumps(report))
+        findings = self.both(actors=dict(required_tracks=[11]))["actors"]["findings"]
+        self.assertEqual([(r["track"], r["code"]) for r in findings], [(11, "missing_track"), (22, "not_submitted")])
+        for key, value in [("foot_y", [1, 0]), ("required_tracks", [22, 22]), ("min_visible", None),
+                           ("max_fx", 256), ("min_contribution", -1), ("moving_rig", "yes"), ("max_step", -1),
+                           ("max_occlusion", 1.5), ("min_target", 2.5), ("min_fraction", 1.1), ("anchor_rect", [0, .1, 1, .1])]:
+            self.both(ok=False, actors={key: value})
+        original = self.report.read_text()
+        self.report.write_text(original.replace('"track": 22', '"track": 22, "track": 11'))
+        self.assertEqual(self.both(ok=False, actors={})["error"]["code"], "bad_capture")
+        self.report.write_text(original)
+        for name in ["quiet-0003.png", "ids-0000.png", "absent-0000.png"]:
+            picture = self.dir / name
+            saved = picture.read_bytes()
+            picture.write_bytes((self.dir / "lit-0000.png").read_bytes())
+            self.assertIn(name, self.both(ok=False, actors={})["error"]["says"])
+            picture.write_bytes(saved)
+        del report["frames"][0]["withoutActors"]
+        self.report.write_text(json.dumps(report))
+        self.assertIn("--without-actors", self.both(ok=False, actors=rules)["error"]["says"])
+
+    def test_hud_can_hide_the_target_while_the_actor_still_contributes(self):
+        # A 2x4 silhouette under a 4x8 patch. The top 2x2 square wins the tie.
+        # On the second tick a panel covers that square, leaving the legs visible.
+        report = self.capture([21, 22], lambda i, x, y: (180, 100, 50))
+        for i, frame in enumerate(report["frames"]):
+            actor = dict(node="pilot", track=7, maskColor="#ff0000", visible=8, isolated=8,
+                         submitted=1, world=[0]*3, rotation=[0]*3, scale=[1]*3, target=[0, 0, 2])
+            mask, absent = f"ids-{i:04}.png", f"absent-{i:04}.png"
+            frame.update(coverage=dict(width=6, height=4, subjects=[actor], mask=mask), withoutActors=absent)
+            for name, data in [(mask, png(6, 4, lambda x, y: (255 if x < 2 else 0, 0, 0))),
+                               (absent, png(12, 8, lambda x, y: (180 if i and y < 4 else 60, 100, 50)))]:
+                (self.dir / name).write_bytes(data)
+                report["imageSha256"][name] = hashlib.sha256(data).hexdigest()
+        self.report.write_text(json.dumps(report))
+        result = self.both(actors=dict(min_target=2, min_contribution=60, min_target_contribution=1))
+        self.assertEqual(result["errors"], 1)
+        self.assertEqual(result["actors"]["leastContribution"]["meanRgbGap"], 60)
+        worst = result["actors"]["leastTargetContribution"]
+        self.assertEqual((worst["tick"], worst["target"], worst["meanRgbGap"]), (22, [0, 0, 2], 0))
+        issue, = result["actors"]["findings"]
+        self.assertEqual((issue["code"], issue["tick"], issue["evidence"]), ("faint_target", 22, "heuristic"))
+        self.both(ok=False, actors=dict(min_target_contribution=256))
+        del report["frames"][0]["withoutActors"]
+        self.report.write_text(json.dumps(report))
+        self.assertIn("--without-actors", self.both(ok=False, actors=dict(min_target_contribution=1))["error"]["says"])
+
+    def test_unusable_reports_and_leftover_images(self):
+        report = self.capture([2, 4, 6], lambda i, x, y: (i, i, i))
+        for text in ('{"incomplete":true}', '{"frames":', json.dumps(report).replace('"tick": 2', '"tick": 1, "tick": 2'),
+                     json.dumps(report).replace('"imageSha256":', '"imageSha256": {}, "imageSha256":')):
+            self.report.write_text(text)
+            self.assertEqual(self.both(ok=False)["error"]["code"], "bad_capture")
+        for patch in [dict(incomplete=True), dict(frames=[]), dict(frames=[{}, {}]), dict(imageSha256={}),
+                      dict(frames=[dict(tick=1), dict(tick=1), dict(tick=2)]), dict(frames=report["frames"][:2]),
+                      dict(viewport=[4096, 4096]), dict(viewport=[12, 0]), dict(imageSha256={"lit-0000.png": "0" * 64}),
+                      dict(clip=dict(x=1, y=0, width=12, height=8))]:
+            with self.subTest(patch=patch):
+                self.report.write_text(json.dumps(report | patch))
+                self.assertEqual(self.both(ok=False)["error"]["code"], "bad_capture")
+        self.report.write_text(json.dumps(report))
+        frame = self.dir / "lit-0001.png"
+        for data, reason in [(png(12, 8, lambda x, y: (2, 3, 4)), "SHA-256"), (b"broken", "decode"),
+                             (png(11, 8, lambda x, y: (0, 0, 0)), "12x8")]:
+            frame.write_bytes(data)
+            if reason != "SHA-256":
+                report["imageSha256"][frame.name] = hashlib.sha256(data).hexdigest()
+                self.report.write_text(json.dumps(report))
+            error = self.both(ok=False)["error"]["says"]
+            self.assertIn(reason, error)
+            self.assertIn("lit-0001.png at tick 4", error)
+        frame.unlink()
+        self.assertIn("lit-0001.png at tick 4", self.both(ok=False)["error"]["says"])
+
+    def test_refuse_mismatched_pins_and_empty_checks(self):
+        self.capture([8, 10, 11], lambda i, x, y: (i, i, i))
+        for args in [dict(html_sha256="b" * 64), dict(ticks=[8, 9, 11]), dict(ticks=[8, 10])]:
+            self.assertEqual(self.both(ok=False, **args)["error"]["code"], "bad_capture")
+        for args in [dict(expect=dict(max_join=1)), dict(cuts=[10], expect=dict(max_pop=1)),
+                     dict(cuts=[10, 11], expect=dict(max_freeze=1)), dict(cuts=[10, 10]), dict(cuts=[9]),
+                     dict(expect=None), dict(expect=dict(max_popup=1)), dict(expect=dict(max_freeze=1.2)), dict(expect=dict(max_phase=-1)),
+                     dict(box=[0, 0, 13, 8]), dict(box=[0, 1, 0, 1]), dict(box=[1.5, 0, 1, 1]), dict(tile=0)]:
+            with self.subTest(args=args):
+                self.assertEqual(self.both(ok=False, **args)["error"]["code"], "bad_argument")
 
 
 class Usage(Program):
@@ -1234,7 +1572,8 @@ class Live(Program):
         self.assertIn("--help", cli("open", self.scene)["nodes"])
         # view and game binaries reject invalid --frames and empty --keys.
         self.assertEqual(cli("view", self.scene, "--frames", "abc", ok=False)["error"]["code"], "bad_argument")
-        for bad_args in (("--keys", ""), ("--frames", "abc")):
+        for bad_args in (("--keys", ""), ("--frames", "abc"), ("--motion", "slow"),
+                         ("--motion", "normal", "--motion", "reduced")):
             g = subprocess.run(self.game(*bad_args), capture_output=True, text=True, timeout=10)
             self.assertEqual(g.returncode, 1)
             self.assertEqual(json.loads(g.stdout)["error"]["code"], "bad_argument")

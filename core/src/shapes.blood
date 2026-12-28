@@ -16,14 +16,36 @@ pub fn build_shape(s: Shape) -> Option<Model> {
         .Water(w) => w.mesh(mut part)
         .Tree { seed, height, leaves, bark } => pine(mut part, seed, height, leaves, bark)
         .Rock { seed, radius, height } => rock(mut part, seed, radius, height)
+        .Crystal { seed, height } => return .Some(Model {
+            bones: [Bone { name: "shape", mesh: .Some(0) }]
+            meshes: [Mesh { name: "crystal", parts: crystal(seed, height) }]
+            materials: [Material { name: "quartz", color: linear(0x86e2ef).extend(1.0), roughness: 0.26 }]
+        })
         .Road { points, width, steps } => road_mesh(mut part, Route.through(points, steps), width)
         .Terrain { seed, size, height, steps, island } => terrain(mut part, seed, size, height, steps, island)
         .Bolt { seed, forks, width } => bolt(mut part, seed, forks, width)
         .Box { size, bevel } => box_into(size, bevel, mut part)
+        .Lathe { profile, segments, engraving, repeats } => {
+            let ring: Vec<[f32; 4]> = []
+            for i in 1..profile.len() {
+                let (a, b) = (profile[i - 1], profile[i])
+                let d = b.sub(a).normalize_or_zero()
+                for p in [a, b] { ring.push([p.x, p.y, d.y, -d.x]) }
+            }
+            lathe(ring, segments, if engraving == "" { 0 } else { repeats }, mut part)
+            if engraving != "" {
+                return .Some(Model {
+                    bones: [Bone { name: "shape", mesh: .Some(0) }]
+                    meshes: [Mesh { name: "lathe", parts: [part] }]
+                    materials: [Material { name: engraving.clone(), image: .Some(0), normal_map: .Some(1), rough_map: .Some(2), shade_map: .Some(2) }]
+                    images: engraving_maps(engraving)
+                })
+            }
+        }
         .Sphere { radius } => {
             let ring: Vec<[f32; 4]> = []
             for i in 0..33u64 { let (a, b) = std.f32.sin_cos(PI * i.to_f32() / 32.0); ring.push([a * radius, radius - b * radius, a, -b]) }
-            lathe(ring, 64, mut part)
+            lathe(ring, 64, 0, mut part)
         }
         .Cylinder { radius, top, height, bevel } => {
             let side = math.Vec2.new(height, radius - top).normalize_or_zero()
@@ -34,18 +56,18 @@ pub fn build_shape(s: Shape) -> Option<Model> {
             for i in 0..=steps { corner(-PI / 2.0 + (PI / 2.0 + tilt) * i.to_f32() / steps.to_f32(), (radius - bevel).max(0.0), bevel, bevel, mut ring) }
             for i in 0..=steps { corner(tilt + (PI / 2.0 - tilt) * i.to_f32() / steps.to_f32(), (top - bevel).max(0.0), height - bevel, bevel, mut ring) }
             ring.push([0.0, height, 0.0, 1.0])
-            lathe(ring, 64, mut part)
+            lathe(ring, 64, 0, mut part)
         }
         .Capsule { radius, height } => {
             let ring: Vec<[f32; 4]> = []
             for i in 0..=16u64 { corner(-PI / 2.0 + PI / 2.0 * i.to_f32() / 16.0, 0.0, radius, radius, mut ring) }
             for i in 0..=16u64 { corner(PI / 2.0 * i.to_f32() / 16.0, 0.0, height - radius, radius, mut ring) }
-            lathe(ring, 48, mut part)
+            lathe(ring, 48, 0, mut part)
         }
         .Torus { radius, tube } => {
             let ring: Vec<[f32; 4]> = []
             for i in 0..=32u64 { corner(PI * 2.0 * i.to_f32() / 32.0, radius, tube, tube, mut ring) }
-            lathe(ring, 96, mut part)
+            lathe(ring, 96, 0, mut part)
         }
         .Plane { size } => {
             let (x, z) = (size.x * 0.5, size.y * 0.5)
@@ -64,7 +86,7 @@ priv fn corner(angle: f32, x: f32, y: f32, r: f32, mut ring: Vec<[f32; 4]>) {
 }
 
 /// Turns a profile around the Y axis. The profile runs from the bottom, up the outside, to the top.
-priv fn lathe(ring: Vec<[f32; 4]>, around: u64, mut part: Part) {
+priv fn lathe(ring: Vec<[f32; 4]>, around: u64, repeats: u64, mut part: Part) {
     let up: f32 = 0.0
     for i in 0..ring.len() {
         let p = ring[i]
@@ -72,7 +94,11 @@ priv fn lathe(ring: Vec<[f32; 4]>, around: u64, mut part: Part) {
         for k in 0..=around {
             let turn = k.to_f32() / around.to_f32()
             let (s, c) = if k == around { (0.0f32, 1.0f32) } else { std.f32.sin_cos(turn * PI * 2.0) }
-            part.vertex(math.Vec3.new(p[0] * c, p[1], p[0] * s), math.Vec3.new(p[2] * c, p[3], p[2] * s), turn, up, WHITE, 0, 0)
+            // A cut spans one band. U follows the circle, and -V runs up the profile.
+            let u = if repeats > 0 { turn * repeats.to_f32() } else { turn }
+            let v = if repeats > 0 { 1.0 - (i % 2).to_f32() } else { up }
+            part.vertex(math.Vec3.new(p[0] * c, p[1], p[0] * s), math.Vec3.new(p[2] * c, p[3], p[2] * s), u, v, WHITE, 0, 0)
+            if repeats > 0 { part.verts[part.verts.len() - STRIDE + 11] = pack_tangent(math.Vec3.new(-s, 0.0, c), -1.0) }
         }
     }
     for i in 1..ring.len() {
