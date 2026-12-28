@@ -22,6 +22,7 @@ pub enum Shape {
     Road { points: Vec<math.Vec3>, width: f32, steps: u64 }
     Terrain { seed: u64, size: math.Vec2, height: f32, steps: u64, island: bool }
     Model { file: str, clip: str = "", speed: f32 = 1.0, blend_clip: str = "", blend: f32 = 0.0 }
+    Biped { style: BipedStyle = BipedStyle {}, clip: str = "walk_iso", speed: f32 = 1.0, blend_clip: str = "", blend: f32 = 0.0 }
 }
 /// The filter is the colour of white light after a metre inside the solid.
 /// A positive core radius concentrates the material's glow at its centre.
@@ -84,6 +85,8 @@ pub struct Node {
     /// Set this on placement, clear it on retirement. Zero means untracked.
     pub track: u32 = 0
     pub bone_offsets: Vec<BoneOffset> = []
+    /// Transient runtime-only model-space bone poses (not serialized to scene JSON).
+    pub bone_poses: Vec<math.Transform> = []
     pub motion: Vec<Motion> = []
     pub body: Option<Body> = .None
     pub fracture: Option<Fracture> = .None
@@ -250,7 +253,7 @@ priv fn name_of(v: std.json.Value, where: str) -> str fails { Fault } {
     id
 }
 
-const SHAPES: str = "box, sphere, cylinder, capsule, torus, lathe, plane, bolt, tree, rock, crystal, road, terrain, water, rain, model"
+const SHAPES: str = "box, sphere, cylinder, capsule, torus, lathe, plane, bolt, tree, rock, crystal, road, terrain, water, rain, model, biped"
 priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     if v.is_null() { return .Empty }
     let kind = word(v, "kind")
@@ -266,6 +269,7 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         k if k == "bolt" => "kind seed forks width"
         k if k == "box" => "kind size bevel", k if k == "sphere" => "kind radius", k if k == "cylinder" => "kind radius top height bevel",
         k if k == "capsule" => "kind radius height", k if k == "torus" => "kind radius tube", k if k == "plane" => "kind size", k if k == "model" => "kind file clip speed blend_clip blend",
+        k if k == "biped" => "kind clip speed blend_clip blend height armor_color trim_color cloth_color metal_color accent_color bulk weapon_len",
         _ => fail Fault { code: "bad_scene", says: "$where: unknown shape ${v.encode()}", hint: "Shapes: $SHAPES. Example: {\"kind\":\"box\",\"size\":[1,2,1]}" },
     }
     known(v, "$where shape", keys)?
@@ -365,6 +369,21 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         if file == "" { fail wrong(where, "a model needs a \"file\"") }
         return .Model { file, clip: text_of(v, "clip", where)?, speed: number(v, "speed", where, 1.0)?, blend_clip: text_of(v, "blend_clip", where)?, blend: unit(v, "blend", where)? ?? 0.0 }
     }
+    if kind == "biped" {
+        let d = BipedStyle {}
+        let style = BipedStyle {
+            height: above(v, "height", where, d.height)?
+            armor_color: tint(v, "armor_color", where)? ?? d.armor_color
+            trim_color: tint(v, "trim_color", where)? ?? d.trim_color
+            cloth_color: tint(v, "cloth_color", where)? ?? d.cloth_color
+            metal_color: tint(v, "metal_color", where)? ?? d.metal_color
+            accent_color: tint(v, "accent_color", where)? ?? d.accent_color
+            bulk: above(v, "bulk", where, d.bulk)?
+            weapon_len: above(v, "weapon_len", where, d.weapon_len)?
+        }
+        let clip = if at(v, "clip").is_null() { "walk_iso" } else { text_of(v, "clip", where)? }
+        return .Biped { style, clip, speed: number(v, "speed", where, 1.0)?, blend_clip: text_of(v, "blend_clip", where)?, blend: unit(v, "blend", where)? ?? 0.0 }
+    }
     let radius = above(v, "radius", where, 0.5)?
     if kind == "sphere" { return .Sphere(radius) }
     if kind == "torus" {
@@ -381,6 +400,19 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
 pub fn hex(c: u32) -> std.json.Value {
     let bytes: [u8; 3] = [(c >> 16).to_u8(), ((c >> 8) & 255).to_u8(), (c & 255).to_u8()]
     text("#${std.enc.hex_str(bytes)}")
+}
+pub fn biped_style_json(st: BipedStyle) -> std.json.Value {
+    let d = BipedStyle {}
+    let o = obj()
+    if st.height != d.height { o = (move o).put("height", exact(st.height)) }
+    if st.armor_color != d.armor_color { o = (move o).put("armor_color", hex(st.armor_color)) }
+    if st.trim_color != d.trim_color { o = (move o).put("trim_color", hex(st.trim_color)) }
+    if st.cloth_color != d.cloth_color { o = (move o).put("cloth_color", hex(st.cloth_color)) }
+    if st.metal_color != d.metal_color { o = (move o).put("metal_color", hex(st.metal_color)) }
+    if st.accent_color != d.accent_color { o = (move o).put("accent_color", hex(st.accent_color)) }
+    if st.bulk != d.bulk { o = (move o).put("bulk", exact(st.bulk)) }
+    if st.weapon_len != d.weapon_len { o = (move o).put("weapon_len", exact(st.weapon_len)) }
+    (move o).done()
 }
 priv fn shape_json(s: Shape) -> std.json.Value {
     match s {
@@ -424,6 +456,23 @@ priv fn shape_json(s: Shape) -> std.json.Value {
             if speed != 1.0 { o = (move o).put("speed", exact(speed)) }
             if blend_clip != "" { o = (move o).put("blend_clip", text(blend_clip)) }
             if blend > 0.0 { o = (move o).put("blend", exact(blend)) }
+            (move o).done()
+        }
+        .Biped { style, clip, speed, blend_clip, blend } => {
+            let d = BipedStyle {}
+            let o = obj().put("kind", text("biped"))
+            if clip != "walk_iso" { o = (move o).put("clip", text(clip)) }
+            if speed != 1.0 { o = (move o).put("speed", exact(speed)) }
+            if blend_clip != "" { o = (move o).put("blend_clip", text(blend_clip)) }
+            if blend > 0.0 { o = (move o).put("blend", exact(blend)) }
+            if style.height != d.height { o = (move o).put("height", exact(style.height)) }
+            if style.armor_color != d.armor_color { o = (move o).put("armor_color", hex(style.armor_color)) }
+            if style.trim_color != d.trim_color { o = (move o).put("trim_color", hex(style.trim_color)) }
+            if style.cloth_color != d.cloth_color { o = (move o).put("cloth_color", hex(style.cloth_color)) }
+            if style.metal_color != d.metal_color { o = (move o).put("metal_color", hex(style.metal_color)) }
+            if style.accent_color != d.accent_color { o = (move o).put("accent_color", hex(style.accent_color)) }
+            if style.bulk != d.bulk { o = (move o).put("bulk", exact(style.bulk)) }
+            if style.weapon_len != d.weapon_len { o = (move o).put("weapon_len", exact(style.weapon_len)) }
             (move o).done()
         }
     }
@@ -575,7 +624,7 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     let bone_offsets: Vec<BoneOffset> = []
     for entry in list_of(v, "bone_offsets", where)? {
         let label = "$where bone_offsets"
-        if !(shape is .Model { .. }) { fail wrong(label, "only a model has bones") }
+        if !(shape is .Model { .. } || shape is .Biped { .. }) { fail wrong(label, "only a model has bones") }
         known(entry, label, "bone position rotation")?
         let bone = text_of(entry, "bone", label)?
         if bone == "" { fail wrong(label, "give the bone name") }

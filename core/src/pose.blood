@@ -44,7 +44,11 @@ pub fn Library.cast(mut lib: Library, s: Scene, dir: str) -> Cast needs { std.sy
             out.models.push(got)
             continue
         }
-        let key = at(node_json(n), "shape").encode()
+        let key = if n.shape is .Biped { style, .. } {
+            "biped ${biped_style_json(style).encode()}"
+        } else {
+            at(node_json(n), "shape").encode()
+        }
         if lib.places.lookup(key) is .Some(i) { out.models.push(.Some(i)); continue }
         if build_shape(n.shape) is .Some(m) { lib.loads += 1; out.models.push(.Some(lib.add(key, m, ""))) } else { out.models.push(.None) }
     }
@@ -115,8 +119,17 @@ priv fn Model.clip_at(m: Model, name: str, now: f64) -> (Option<u64>, f32) {
 /// Instance clip timing, blending and local offsets are shared by mesh
 /// placement and attachment points. The flag marks an animated pose.
 fn Model.sample_pose(m: Model, n: Node, tick: u64) -> (Vec<math.Transform>, bool) {
+    if n.bone_poses.len() == m.bones.len() && m.bones.len() > 0 {
+        return (n.bone_poses.clone(), true)
+    }
     let offset = n.bone_offsets.len() > 0
     if n.shape is .Model { clip, speed, blend_clip, blend, .. } {
+        let now = if n.clip_time is .Some(t) { t.to_f64() } else { tick.to_f64() / TICKS * speed.to_f64() }
+        let (a,t) = m.clip_at(clip,now)
+        let (b,u) = if blend > 0.0 { m.clip_at(blend_clip,now) } else { (Option<u64>.None,0.0f32) }
+        return (m.placed(a,t,b,u,blend,n.bone_offsets), a.is_some() || b.is_some() || offset)
+    }
+    if n.shape is .Biped { clip, speed, blend_clip, blend, .. } {
         let now = if n.clip_time is .Some(t) { t.to_f64() } else { tick.to_f64() / TICKS * speed.to_f64() }
         let (a,t) = m.clip_at(clip,now)
         let (b,u) = if blend > 0.0 { m.clip_at(blend_clip,now) } else { (Option<u64>.None,0.0f32) }

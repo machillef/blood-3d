@@ -138,6 +138,7 @@ pub fn check(s: Scene, lib: Library, cast: Cast, wide: f32) -> Vec<Finding> {
         if n.paint.scroll is .Some(v) { numbers(mut out, n.id, [("U speed", v.x), ("V speed", v.y)]) }
         if n.clip_time is .Some(t) { numbers(mut out, n.id, [("clip time", t)]) }
         if n.shape is .Model { speed, .. } { numbers(mut out, n.id, [("clip speed", speed)]) }
+        if n.shape is .Biped { speed, .. } { numbers(mut out, n.id, [("clip speed", speed)]) }
         if n.body is .Some(b) { numbers(mut out, n.id, [("body velocity", flaw(b.velocity)), ("body gravity", b.gravity)]) }
         for m in n.motion { numbers(mut out, n.id, [("motion amount", m.amount), ("motion phase", m.phase)]) }
         if n.scale.x.abs().min(n.scale.y.abs()).min(n.scale.z.abs()) < 1.0e-6 { out.push(Finding { level: "error", code: "flat_scale", item: n.id.clone(), says: "a scale of 0 makes it vanish. Use hidden instead" }) }
@@ -161,6 +162,21 @@ pub fn check(s: Scene, lib: Library, cast: Cast, wide: f32) -> Vec<Finding> {
             for want in [clip.clone(), blend_clip.clone()] {
                 if want != "" && !names.contains(want) {
                     out.push(Finding { level: "error", code: "no_clip", item: s.nodes[i].id.clone(), says: "the file has no clip \"$want\". ${if names.len() == 0 { "It has none at all" } else { "It has: ${std.text.join(names, ", ")}" }}" })
+                }
+            }
+        }
+        if s.nodes[i].shape is .Biped { clip, blend_clip, .. } && cast.models[i] is .Some(k) {
+            for offset in s.nodes[i].bone_offsets {
+                let count: u64 = 0
+                for b in lib.models[k].bones { if b.name == offset.bone { count += 1 } }
+                if count != 1 {
+                    out.push(Finding { level: "error", code: "bad_bone", item: s.nodes[i].id.clone(), says: "expected one bone named \"${offset.bone}\", found $count" })
+                }
+            }
+            let names = [c.name.clone() for c in lib.models[k].clips]
+            for want in [clip.clone(), blend_clip.clone()] {
+                if want != "" && !names.contains(want) {
+                    out.push(Finding { level: "error", code: "no_clip", item: s.nodes[i].id.clone(), says: "the biped has no clip \"$want\". It has: ${std.text.join(names, ", ")}" })
                 }
             }
         }

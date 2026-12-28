@@ -1,0 +1,429 @@
+/// Deterministic 60 Hz bake-off & determinism tests for Anim Sandbox.
+namespace anim_sandbox_rules
+
+test "Exp 1 S-bend bake-off: walk_bio and walk_iso beat walk_naive on foot slide and FSR" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g = Play.start(mut s)?
+        let idle = b3d.Input {}
+        for _ in 0..360u64 {
+            s.tick<Play>(mut g, idle)
+        }
+        let r0 = g.units[0].meter.report()
+        let r1 = g.units[1].meter.report()
+        let r2 = g.units[2].meter.report()
+        dbg("exp1_naive slide=${r0.slide_mm_per_m} fsr=${r0.fsr} pen=${r0.max_penetration_mm} float=${r0.max_float_mm} knee=${r0.peak_knee_deg_per_sec}")
+        dbg("exp1_bio   slide=${r1.slide_mm_per_m} fsr=${r1.fsr} pen=${r1.max_penetration_mm} float=${r1.max_float_mm} knee=${r1.peak_knee_deg_per_sec}")
+        dbg("exp1_iso   slide=${r2.slide_mm_per_m} fsr=${r2.fsr} pen=${r2.max_penetration_mm} float=${r2.max_float_mm} knee=${r2.peak_knee_deg_per_sec}")
+        assert r0.samples > 200 && r1.samples > 200 && r2.samples > 200
+        assert r1.slide_mm_per_m < r0.slide_mm_per_m
+        assert r2.slide_mm_per_m < r0.slide_mm_per_m
+        assert r1.fsr < r0.fsr
+        assert r2.fsr < r0.fsr
+    }
+}
+
+test "Exp 2 S-bend + Frost + Haste + Hit + Limp A/B ladder: L2 and L3 beat L0 and L3 fires dust" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g = Play.start(mut s)?
+        let press2 = b3d.Input {}
+        press2.keys[50] = 2
+        s.tick<Play>(mut g, press2)
+        let idle = b3d.Input {}
+        for _ in 0..419u64 {
+            s.tick<Play>(mut g, idle)
+        }
+        let r0 = g.units[0].meter.report()
+        let r1 = g.units[1].meter.report()
+        let r2 = g.units[2].meter.report()
+        let r3 = g.units[3].meter.report()
+        dbg("exp2_L0 slide=${r0.slide_mm_per_m} fsr=${r0.fsr} pen=${r0.max_penetration_mm} float=${r0.max_float_mm} knee=${r0.peak_knee_deg_per_sec} dust=${g.units[0].dust_events}")
+        dbg("exp2_L1 slide=${r1.slide_mm_per_m} fsr=${r1.fsr} pen=${r1.max_penetration_mm} float=${r1.max_float_mm} knee=${r1.peak_knee_deg_per_sec} dust=${g.units[1].dust_events}")
+        dbg("exp2_L2 slide=${r2.slide_mm_per_m} fsr=${r2.fsr} pen=${r2.max_penetration_mm} float=${r2.max_float_mm} knee=${r2.peak_knee_deg_per_sec} dust=${g.units[2].dust_events}")
+        dbg("exp2_L3 slide=${r3.slide_mm_per_m} fsr=${r3.fsr} pen=${r3.max_penetration_mm} float=${r3.max_float_mm} knee=${r3.peak_knee_deg_per_sec} dust=${g.units[3].dust_events}")
+        assert g.hit_count >= 3
+        assert r0.samples > 200 && r3.samples > 200
+        assert r2.slide_mm_per_m < r0.slide_mm_per_m
+        assert r3.slide_mm_per_m < r0.slide_mm_per_m
+        assert r2.fsr < r0.fsr
+        assert r3.fsr < r0.fsr
+        assert g.units[3].dust_events > 0
+        assert g.units[0].dust_events == 0
+    }
+}
+
+test "Anim Sandbox deterministic replay produces identical tell JSON and pose hash" {
+    provide { std.sys.SystemFs } {
+        let s1 = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g1 = Play.start(mut s1)?
+        let s2 = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g2 = Play.start(mut s2)?
+
+        let k2 = b3d.Input {}
+        k2.keys[50] = 2
+        let kh = b3d.Input {}
+        kh.keys[104] = 2
+        let idle = b3d.Input {}
+
+        s1.tick<Play>(mut g1, k2)
+        s2.tick<Play>(mut g2, k2)
+        for t in 0..180u64 {
+            let inp = if t == 60 { kh } else { idle }
+            s1.tick<Play>(mut g1, inp)
+            s2.tick<Play>(mut g2, inp)
+        }
+        assert g1.tell().encode() == g2.tell().encode()
+        let h1 = b3d.pose(s1.scene, s1.set.lib, s1.cast).hash
+        let h2 = b3d.pose(s2.scene, s2.set.lib, s2.cast).hash
+        assert h1 == h2
+    }
+}
+
+priv fn near_f(a: f32, b: f32, eps: f32) -> bool { (a - b).abs() <= eps }
+
+priv fn make_synthetic_ue5_x_model() -> b3d.Model {
+    let r_y90 = math.Quat.from_rotation_y(PI * 0.5)
+    let roll_pel = math.Quat.from_euler(.Yxz, 0.03, -0.03, PI * 0.5)
+    let bones: Vec<b3d.Bone> = [
+        b3d.Bone { name: "Armature", parent: .None },
+        b3d.Bone { name: "root", parent: .Some(0), move_by: math.Vec3.ZERO, turn: r_y90 },
+        b3d.Bone { name: "pelvis", parent: .Some(1), move_by: math.Vec3.new(0.0, 0.48, 0.0), turn: roll_pel },
+        b3d.Bone { name: "spine_01", parent: .Some(2), move_by: math.Vec3.new(0.0, 0.08, 0.0), turn: math.Quat.from_rotation_y(-0.2) },
+        b3d.Bone { name: "spine_03", parent: .Some(3), move_by: math.Vec3.new(0.0, 0.09, 0.0), turn: math.Quat.from_rotation_y(0.15) },
+        b3d.Bone { name: "neck_01", parent: .Some(4), move_by: math.Vec3.new(0.0, 0.12, 0.0) },
+        b3d.Bone { name: "head", parent: .Some(5), move_by: math.Vec3.new(0.0, 0.08, 0.0) },
+        // In root's +90 deg Y frame, local +X is model -Z (anatomical left for +X facing) and -X is model +Z (right).
+        b3d.Bone { name: "thigh_l", parent: .Some(2), move_by: roll_pel.inverse().mul_vec3(math.Vec3.new(0.08, -0.03, 0.0)) },
+        b3d.Bone { name: "calf_l", parent: .Some(7), move_by: r_y90.mul(roll_pel).inverse().mul_vec3(math.Vec3.new(0.0, -0.20, 0.0)) },
+        b3d.Bone { name: "foot_l", parent: .Some(8), move_by: r_y90.mul(roll_pel).inverse().mul_vec3(math.Vec3.new(0.0, -0.19, 0.0)) },
+        b3d.Bone { name: "ball_l", parent: .Some(9), move_by: r_y90.mul(roll_pel).inverse().mul_vec3(math.Vec3.new(0.07, -0.04, 0.0)) },
+        b3d.Bone { name: "thigh_r", parent: .Some(2), move_by: roll_pel.inverse().mul_vec3(math.Vec3.new(-0.08, -0.03, 0.0)) },
+        b3d.Bone { name: "calf_r", parent: .Some(11), move_by: r_y90.mul(roll_pel).inverse().mul_vec3(math.Vec3.new(0.0, -0.20, 0.0)) },
+        b3d.Bone { name: "foot_r", parent: .Some(12), move_by: r_y90.mul(roll_pel).inverse().mul_vec3(math.Vec3.new(0.0, -0.19, 0.0)) },
+        b3d.Bone { name: "ball_r", parent: .Some(13), move_by: r_y90.mul(roll_pel).inverse().mul_vec3(math.Vec3.new(0.07, -0.04, 0.0)) },
+    ]
+    b3d.Model { bones }
+}
+
+test "Banking Euler decomposition keeps forward aligned and rolls sideways for any yaw_offset" {
+    let yaw: f32 = 1.1
+    let bank: f32 = 0.20
+    let offsets: [f32; 4] = [0.0, -PI * 0.5, PI, -0.412]
+    let forwards: [math.Vec3; 4] = [
+        math.Vec3.Z,
+        math.Vec3.X,
+        math.Vec3.new(0.0, 0.0, -1.0),
+        math.Vec3.new(std.f32.sin(0.412), 0.0, std.f32.cos(0.412)),
+    ]
+    let expect_fwd = math.Vec3.new(std.f32.sin(yaw), 0.0, std.f32.cos(yaw))
+    let heading_right = math.Vec3.new(std.f32.cos(yaw), 0.0, -std.f32.sin(yaw))
+    let expect_up = math.Quat.from_rotation_y(yaw).mul_vec3(math.Quat.from_rotation_z(-bank).mul_vec3(math.Vec3.Y))
+    for i in 0..4u64 {
+        let q = unit_model_rot(yaw, bank, offsets[i])
+        let e = quat_to_euler_yxz_deg(q).scale(PI / 180.0)
+        let rq = math.Quat.from_euler(.Yxz, e.y, e.x, e.z)
+        let got_fwd = rq.mul_vec3(forwards[i])
+        let got_up = rq.mul_vec3(math.Vec3.Y)
+        assert near_f(got_fwd.x, expect_fwd.x, 1.0e-3) && near_f(got_fwd.y, 0.0, 1.0e-3) && near_f(got_fwd.z, expect_fwd.z, 1.0e-3)
+        assert near_f(got_up.x, expect_up.x, 1.0e-3) && near_f(got_up.y, expect_up.y, 1.0e-3) && near_f(got_up.z, expect_up.z, 1.0e-3)
+        // Bank tilts sideways, never nose-up/down along heading forward.
+        assert got_up.dot(expect_fwd).abs() < 1.0e-3
+        assert got_up.dot(heading_right).abs() > 0.15
+    }
+}
+
+test "World-up orientation warp twists around model +Y on rotated UE5 pelvis/spine axes" {
+    let m = make_synthetic_ue5_x_model()
+    let bp = b3d.bind_local_pose(m)
+    let turns = bp.turns.clone()
+    let pel_before = bone_model_rot(m, turns, 2)
+    let sp_before = bone_model_rot(m, turns, 3)
+    apply_model_yaw(m, mut turns, 2, 0.35)
+    apply_model_yaw(m, mut turns, 3, -0.35)
+    let pel_after = bone_model_rot(m, turns, 2)
+    let sp_after = bone_model_rot(m, turns, 3)
+    let pel_exp = math.Quat.from_rotation_y(0.35).mul(pel_before).normalize_or_identity()
+    assert pel_after.dot(pel_exp).abs() > 0.9999
+    assert sp_after.dot(sp_before).abs() > 0.9999
+}
+
+test "Gait toggle key 'g' switches Exp 2 between walk_iso and walk_bio" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g = Play.start(mut s)?
+        let k2 = b3d.Input {}
+        k2.keys[50] = 2
+        let kg = b3d.Input {}
+        kg.keys[103] = 2
+        s.tick<Play>(mut g, k2)
+        assert g.exp2_gait == "walk_iso"
+        assert g.units[2].gait == "walk_iso"
+        s.tick<Play>(mut g, kg)
+        assert g.exp2_gait == "walk_bio"
+        assert g.units[2].gait == "walk_bio"
+        assert g.tell().encode().contains("\"exp2_gait\":\"walk_bio\"")
+        s.tick<Play>(mut g, kg)
+        assert g.exp2_gait == "walk_iso"
+        assert g.units[2].gait == "walk_iso"
+    }
+}
+
+test "Generic +X-facing scaled humanoid rig runs Exp 2 without optional cape/weapon bones" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let x_model = make_synthetic_ue5_x_model()
+        let x_idx = s.set.lib.models.len()
+        s.set.lib.models.push(x_model)
+        for i in 0..UNIT_COUNT {
+            let n_idx = s.node("u$i")?
+            s.scene.nodes[n_idx].shape = b3d.Shape.Model { file: "synthetic_ue5_x" }
+            s.scene.nodes[n_idx].scale = math.Vec3.splat(1.85)
+            s.cast.models[n_idx] = .Some(x_idx)
+        }
+        let g = Play.start(mut s)?
+        assert g.rigs.len() == 1
+        assert !g.rigs[0].is_biped
+        assert near_f(g.rigs[0].yaw_offset, -PI * 0.5, 1.0e-3)
+        assert g.rigs[0].cape_0.is_none() && g.rigs[0].weapon.is_none()
+        let k2 = b3d.Input {}
+        k2.keys[50] = 2
+        s.tick<Play>(mut g, k2)
+        let idle = b3d.Input {}
+        for _ in 0..360u64 {
+            s.tick<Play>(mut g, idle)
+        }
+        let r0 = g.units[0].meter.report()
+        let r2 = g.units[2].meter.report()
+        let r3 = g.units[3].meter.report()
+        assert r0.samples > 200 && r2.samples > 200 && r3.samples > 200
+        assert r2.slide_mm_per_m < r0.slide_mm_per_m
+        assert r3.slide_mm_per_m < r0.slide_mm_per_m
+        assert g.units[3].dust_events > 0
+        let n2 = s.scene.nodes[g.units[2].node]
+        let e = n2.rotation.scale(PI / 180.0)
+        let q = math.Quat.from_euler(.Yxz, e.y, e.x, e.z)
+        let fwd_w = q.mul_vec3(math.Vec3.X)
+        assert fwd_w.x > 0.7
+    }
+}
+
+priv fn key_press(ch: u64) -> b3d.Input {
+    let inp = b3d.Input {}
+    inp.keys[ch] = 2
+    inp
+}
+
+test "Studio Picker cycles walk, arms, tier, speed, model, wraps continuously, and deduplicates GLB models" {
+    provide { std.sys.SystemFs } {
+        let s = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g = Play.start(mut s)?
+        let idle = b3d.Input {}
+
+        // Enter Studio via 's' and verify solo mode + default recipe (Walk 3 Iso, Arms A, L2, 1.0x).
+        s.tick<Play>(mut g, key_press(115))
+        assert g.mode == .Studio
+        assert g.arms_enabled
+        let active_n: u64 = 0
+        for i in 0..UNIT_COUNT { if g.units[i].active { active_n += 1 } }
+        assert active_n == 1
+        assert s.scene.nodes[g.frost_zone].hidden
+        let j0 = g.tell().encode()
+        assert j0.contains("\"mode\":\"studio\"")
+        assert j0.contains("\"walk_num\":3")
+        assert j0.contains("\"walk_clip\":\"walk_3_iso\"")
+        assert j0.contains("\"arms\":\"A\"")
+        assert j0.contains("\"tier\":2")
+        assert j0.contains("\"speed_mul\":1")
+
+        // Cycle Walk ('w': 3 -> 4 -> 5 -> 1 -> 2 -> 3).
+        s.tick<Play>(mut g, key_press(119))
+        assert g.tell().encode().contains("\"walk_clip\":\"walk_4_heavy\"")
+        s.tick<Play>(mut g, key_press(119))
+        assert g.tell().encode().contains("\"walk_clip\":\"walk_5_stalk\"")
+        s.tick<Play>(mut g, key_press(119))
+        assert g.tell().encode().contains("\"walk_clip\":\"walk_1_shuffle\"")
+        s.tick<Play>(mut g, key_press(119))
+        assert g.tell().encode().contains("\"walk_clip\":\"walk_2_bio\"")
+        s.tick<Play>(mut g, key_press(119))
+        assert g.tell().encode().contains("\"walk_clip\":\"walk_3_iso\"")
+
+        // Cycle Arms ('a': A -> B -> C -> D -> A).
+        s.tick<Play>(mut g, key_press(97))
+        assert g.tell().encode().contains("\"arms\":\"B\"")
+        s.tick<Play>(mut g, key_press(97))
+        assert g.tell().encode().contains("\"arms\":\"C\"")
+        s.tick<Play>(mut g, key_press(97))
+        assert g.tell().encode().contains("\"arms\":\"D\"")
+        s.tick<Play>(mut g, key_press(97))
+        assert g.tell().encode().contains("\"arms\":\"A\"")
+
+        // Cycle Tier ('t': 2 -> 3 -> 1 -> 2).
+        s.tick<Play>(mut g, key_press(116))
+        assert g.studio_tier == 3 && g.units[g.studio_unit_idx()].tier == 3
+        s.tick<Play>(mut g, key_press(116))
+        assert g.studio_tier == 1 && g.units[g.studio_unit_idx()].tier == 1
+        s.tick<Play>(mut g, key_press(116))
+        assert g.studio_tier == 2 && g.units[g.studio_unit_idx()].tier == 2
+
+        // Cycle Speed ('v': 1.0 -> 0.5 -> 1.6 -> 1.0).
+        s.tick<Play>(mut g, key_press(118))
+        assert g.studio_speed_idx == 1 && g.tell().encode().contains("\"speed_mul\":0.5")
+        s.tick<Play>(mut g, key_press(118))
+        assert g.studio_speed_idx == 2 && g.tell().encode().contains("\"speed_mul\":1.6")
+        s.tick<Play>(mut g, key_press(118))
+        assert g.studio_speed_idx == 0 && g.tell().encode().contains("\"speed_mul\":1")
+
+        // Model cycle ('m') on pure Biped scene flips sentinel -> heavy -> stalker -> sentinel.
+        assert g.studio_model_name() == "sentinel"
+        s.tick<Play>(mut g, key_press(109))
+        assert g.studio_model_name() == "heavy"
+        s.tick<Play>(mut g, key_press(109))
+        assert g.studio_model_name() == "stalker"
+        s.tick<Play>(mut g, key_press(109))
+        assert g.studio_model_name() == "sentinel"
+
+        // Enter via '0' and verify continuous loop wrap over 900 ticks (>22 m on ~17 m road) without corrupting slide metrics.
+        s.tick<Play>(mut g, key_press(48))
+        assert g.mode == .Studio
+        let saw_wrap = false
+        let prev_d: f32 = 0.0
+        for _ in 0..900u64 {
+            s.tick<Play>(mut g, idle)
+            let d = g.units[g.studio_unit_idx()].dist
+            if d + 1.0 < prev_d { saw_wrap = true }
+            prev_d = d
+        }
+        let rep = g.units[g.studio_unit_idx()].meter.report()
+        dbg("studio_sentinel_w3_aA_l2 slide=${rep.slide_mm_per_m} fsr=${rep.fsr} pen=${rep.max_penetration_mm} travel=${rep.total_travel_m}")
+        assert saw_wrap
+        assert rep.total_travel_m > 18.0
+        assert rep.slide_mm_per_m < 80.0
+
+        // Multi-GLB deduplication: u0..u8 alternating two files must yield exactly 2 Studio models.
+        let s2 = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let xm = make_synthetic_ue5_x_model()
+        let x_idx = s2.set.lib.models.len()
+        s2.set.lib.models.push(xm)
+        for i in 0..UNIT_COUNT {
+            let n_idx = s2.node("u$i")?
+            let fname = if i % 2 == 0 { "assets/alpha_raw.glb" } else { "assets/beta_raw.glb" }
+            s2.scene.nodes[n_idx].shape = b3d.Shape.Model { file: fname }
+            s2.scene.nodes[n_idx].scale = math.Vec3.splat(1.85)
+            s2.cast.models[n_idx] = .Some(x_idx)
+        }
+        let g2 = Play.start(mut s2)?
+        s2.tick<Play>(mut g2, key_press(115))
+        assert g2.studio_models.len() == 2
+        assert g2.studio_model_name() == "alpha_raw"
+        s2.tick<Play>(mut g2, key_press(109))
+        assert g2.studio_model_name() == "beta_raw"
+        s2.tick<Play>(mut g2, key_press(109))
+        assert g2.studio_model_name() == "alpha_raw"
+    }
+}
+
+test "Limp and walk_1_shuffle contact and dust events align with shared biped_gait_timing" {
+    provide { std.sys.SystemFs } {
+        let t_limp = b3d.biped_gait_timing("limp")
+        let ev_limp = events_for_clip("limp")
+        assert ev_limp.len() == 2
+        assert near_f(ev_limp[0].time, t_limp.l_strike, 1.0e-5) && ev_limp[0].name == "foot_l"
+        assert near_f(ev_limp[1].time, t_limp.r_strike, 1.0e-5) && ev_limp[1].name == "foot_r"
+        assert near_f(t_limp.r_strike, 0.58, 1.0e-4) && t_limp.r_stance < t_limp.l_stance
+
+        let t_shuf = b3d.biped_gait_timing("walk_1_shuffle")
+        let ev_shuf = events_for_clip("walk_1_shuffle")
+        assert ev_shuf.len() == 2
+        assert near_f(ev_shuf[0].time, t_shuf.l_strike, 1.0e-5) && ev_shuf[0].name == "foot_l"
+        assert near_f(ev_shuf[1].time, t_shuf.r_strike, 1.0e-5) && ev_shuf[1].name == "foot_r"
+        assert near_f(t_shuf.r_strike, 0.54, 1.0e-4) && t_shuf.r_stance < t_shuf.l_stance
+
+        let s = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g = Play.start(mut s)?
+        let idle = b3d.Input {}
+
+        // Studio L3 limp: confirm right-foot dust fires at r_strike (~0.58) and slide stays low.
+        s.tick<Play>(mut g, key_press(115))
+        s.tick<Play>(mut g, key_press(116)) // tier 2 -> 3
+        s.tick<Play>(mut g, key_press(108)) // manual limp ON
+        let ui = g.studio_unit_idx()
+        let right_limp_dust: u64 = 0
+        for _ in 0..360u64 {
+            let before = g.units[ui].dust_events
+            s.tick<Play>(mut g, idle)
+            let after = g.units[ui].dust_events
+            if after > before {
+                let d_r = wrap01(g.units[ui].phase - t_limp.r_strike)
+                if d_r < 0.15 { right_limp_dust += 1 }
+            }
+        }
+        let r_limp = g.units[ui].meter.report()
+        dbg("limp_l3 slide=${r_limp.slide_mm_per_m} fsr=${r_limp.fsr} dust=${g.units[ui].dust_events} r_dust=${right_limp_dust}")
+        assert g.units[ui].dust_events > 0 && right_limp_dust > 0
+        assert r_limp.slide_mm_per_m < 80.0
+
+        // Studio walk_1_shuffle on L2 and L3: confirm right-foot dust at ~0.54 and low slide.
+        let s2 = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g2 = Play.start(mut s2)?
+        s2.tick<Play>(mut g2, key_press(115)) // Studio (walk 3, tier 2)
+        for _ in 0..3u64 { s2.tick<Play>(mut g2, key_press(119)) } // 3 -> 4 -> 5 -> 1 (walk_1_shuffle)
+        let ui2 = g2.studio_unit_idx()
+        assert g2.units[ui2].gait == "walk_1_shuffle"
+        assert near_f(g2.units[ui2].stance_frac, t_shuf.l_stance, 1.0e-5)
+        for _ in 0..300u64 { s2.tick<Play>(mut g2, idle) }
+        let r_shuf_l2 = g2.units[ui2].meter.report()
+
+        s2.tick<Play>(mut g2, key_press(116)) // tier 2 -> 3
+        let right_shuf_dust: u64 = 0
+        for _ in 0..360u64 {
+            let before = g2.units[ui2].dust_events
+            s2.tick<Play>(mut g2, idle)
+            let after = g2.units[ui2].dust_events
+            if after > before {
+                let d_r = wrap01(g2.units[ui2].phase - t_shuf.r_strike)
+                if d_r < 0.15 { right_shuf_dust += 1 }
+            }
+        }
+        let r_shuf_l3 = g2.units[ui2].meter.report()
+        dbg("shuffle slide_l2=${r_shuf_l2.slide_mm_per_m} slide_l3=${r_shuf_l3.slide_mm_per_m} dust=${g2.units[ui2].dust_events} r_dust=${right_shuf_dust}")
+        assert g2.units[ui2].dust_events > 0 && right_shuf_dust > 0
+        assert r_shuf_l2.slide_mm_per_m < 80.0
+        assert r_shuf_l3.slide_mm_per_m < 80.0
+    }
+}
+
+test "bone_model_rot extracts rotation from Bone.fixed matrix-only bones" {
+    let m = make_synthetic_ue5_x_model()
+    let q_root = math.Quat.from_rotation_y(PI * 0.5)
+    m.bones[1].turn = math.Quat.IDENTITY
+    m.bones[1].fixed = .Some(math.Transform.from_scale_rotation_translation(
+        math.Vec3.new(1.0, 2.0, 1.0),
+        q_root,
+        math.Vec3.new(1.0, 0.0, -2.0),
+    ))
+    let bp = b3d.bind_local_pose(m)
+    let turns = bp.turns.clone()
+    let pel_before = bone_model_rot(m, turns, 2)
+    let sp_before = bone_model_rot(m, turns, 3)
+    let exp_pel = q_root.mul(m.bones[2].turn).normalize_or_identity()
+    assert pel_before.dot(exp_pel).abs() > 0.9999
+
+    apply_model_yaw(m, mut turns, 2, 0.35)
+    apply_model_yaw(m, mut turns, 3, -0.35)
+    let pel_after = bone_model_rot(m, turns, 2)
+    let sp_after = bone_model_rot(m, turns, 3)
+    assert pel_after.dot(math.Quat.from_rotation_y(0.35).mul(pel_before).normalize_or_identity()).abs() > 0.9999
+    assert sp_after.dot(sp_before).abs() > 0.9999
+
+    // Also exercise negative-trace 180-degree rotation branch in Shepperd's method.
+    for q_test in [
+        math.Quat.from_rotation_x(PI),
+        math.Quat.from_rotation_y(PI),
+        math.Quat.from_rotation_z(PI),
+    ] {
+        let mat = math.Transform.from_scale_rotation_translation(math.Vec3.new(2.0, 3.0, 0.5), q_test, math.Vec3.ZERO)
+        assert mat_rot_quat(mat).dot(q_test).abs() > 0.9999
+    }
+}
+

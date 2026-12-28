@@ -119,7 +119,7 @@ priv fn Handoff.instance(mut h: Handoff, m: Model, n: Node, world: math.Transfor
     let mirrored = world.matrix3().determinant() < 0.0
     if !mirrored && lengths.distance(math.Vec3.ONE) < 0.00001 && n.bone_offsets.len() == 0 { return }
     let row = obj().put("node", text(n.id)).put("world_axis_lengths", exact3(lengths)).put("mirrored", flag(mirrored))
-    if n.bone_offsets.len() > 0 && n.shape is .Model { .. } {
+    if n.bone_offsets.len() > 0 && (n.shape is .Model { .. } || n.shape is .Biped { .. }) {
         let (bones, _) = m.sample_pose(n,tick)
         let targets: Vec<std.json.Value> = []
         for i in 0..m.bones.len() {
@@ -417,13 +417,13 @@ pub fn audit_scene(path: str, s: Scene, lib: Library, cast: Cast, preset_name: s
     for i in 0..s.nodes.len() {
         let .Some(mi) = cast.models[i] else { continue }
         let n = s.nodes[i]
-        if n.shape is .Model { .. } && checked.insert(mi) {
+        if (n.shape is .Model { .. } || n.shape is .Biped { .. }) && checked.insert(mi) {
             audit_model_findings(n.id, lib.models[mi], b, mut found)
             handoff.loops(lib.models[mi], n.id)
         }
         if posed.shown[i] {
             handoff.looks(lib.models[mi], n.id, n.paint)
-            if n.shape is .Model { .. } { handoff.instance(lib.models[mi], n, posed.worlds[i], s.tick) }
+            if n.shape is .Model { .. } || n.shape is .Biped { .. } { handoff.instance(lib.models[mi], n, posed.worlds[i], s.tick) }
         }
     }
     let has_err = for f in found { if f.level == "error" { break true } } else { false }

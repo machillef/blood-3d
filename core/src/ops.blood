@@ -445,12 +445,25 @@ priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std
                     fail Fault { code: "no_clip", says: "node \"${scene.nodes[i].id}\" has no clip \"$clip_override\"" }
                 }
             }
+        } else if scene.nodes[i].shape is .Biped { style, clip, speed, blend_clip, blend } && cast.models[i] is .Some(mi) {
+            let m = s.lib.models[mi]
+            let use_clip = if clip_override != "" { clip_override.clone() } else { clip.clone() }
+            if use_clip != "" {
+                let found_len: Option<f32> = for c in m.clips { if c.name == use_clip { break .Some(c.length) } } else { .None }
+                if found_len is .Some(l) {
+                    scene.nodes[i].shape = .Biped { style, clip: use_clip.clone(), speed, blend_clip: blend_clip.clone(), blend }
+                    if active_clip == "" { active_clip = use_clip }
+                    if l > clip_len { clip_len = l }
+                } else if clip_override != "" && target_node.is_some() {
+                    fail Fault { code: "no_clip", says: "node \"${scene.nodes[i].id}\" has no clip \"$clip_override\"" }
+                }
+            }
         }
     }
     if clip_override != "" && clip_len == 0.0 {
         // Also allow zero-length check failure if clip wasn't found anywhere in scene
         let matched = for i in 0..scene.nodes.len() {
-            if scene.nodes[i].shape is .Model { .. } && cast.models[i] is .Some(mi) {
+            if (scene.nodes[i].shape is .Model { .. } || scene.nodes[i].shape is .Biped { .. }) && cast.models[i] is .Some(mi) {
                 if (for c in s.lib.models[mi].clips { if c.name == clip_override { break true } } else { false }) { break true }
             }
         } else { false }
