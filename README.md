@@ -49,7 +49,7 @@ python3 tools/bench.py  # the measurements below
 ```
 
 - The first build downloads a pinned [wgpu-native](https://github.com/gfx-rs/wgpu-native) release and checks its SHA-256. It also fetches Blood's own packages.
-- [CI and local checks](docs/verification.md) include an external game build, the rule tests and a native replay. Run the Vulkan and browser checks locally.
+- [CI and local checks](docs/verification.md) include an external game build, native replay, CLI/MCP report checks and a short Starter WebGL run. Use `tools/verify --changed --plan` to preview local checks for your diff, then `tools/verify --changed` to run them. The full Vulkan and browser suites stay local.
 - `BLOOD_ENV=file` names a shell file that puts Blood and its C compiler in the environment. `BLOOD_MEMORY` changes the 6 GB cap on the compiler.
 - `BLENDER=path` lets the tests find a Blender that is not on `PATH`. Tests that need Blender, Xvfb or a card say so when they skip.
 - `B3D_SOFTWARE=1` draws with the software Vulkan driver, if one is installed.

@@ -50,6 +50,9 @@ with tempfile.TemporaryDirectory() as folder:
     run("./build.sh", "test")
     run("./build.sh", "cli")
     program.PROGRAM = "build/blood-3d"
+    # Reuse the consumer's fresh binary for the headless CLI/MCP regressions.
+    subprocess.run([sys.executable, ROOT / "tests/test_program.py", "Sequence", "-v"],
+                   env={**os.environ, "B3D": str(Path(program.PROGRAM).resolve())}, check=True)
     scene = "game/scene.json"
     before = Path(scene).read_bytes()
     valid, duplicate = program.mcp([("validate", {"scene": scene}), ("add", {"scene": scene, "id": "hero"})])

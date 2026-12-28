@@ -7,10 +7,47 @@ Use a new output directory for each baseline.
 ## Focused feedback
 
 ```sh
+tools/verify --changed --plan
+tools/verify --changed
 tools/verify --fast core/src/pace.blood
 tools/verify --model
 tools/verify --lint
 ```
+
+`--changed [BASE]` compares the working tree with the merge base of HEAD
+and `origin/main` (or the given base). Fetch first. It includes tracked
+edits and non-ignored untracked files, counts both ends of a rename, and
+unions the checks below. `--plan` prints the selection without building.
+Use `--changed HEAD` for just the current edits. A missing base is an
+error; documentation-only changes print `none`.
+
+| Changed inputs | Local checks |
+| --- | --- |
+| `app/` | App Blood tests and CLI/MCP replay |
+| `games/` | Example Blood tests; Starter also selects template and smoke |
+| `web/`, `pack/`, frame capture, comparison or renderer tests | Starter smoke |
+| `tests/test_program.py` | Replay and smoke |
+| `tests/quality/` | Auto model |
+| Project generator or its tests | Template tests |
+| Core, workspace or other inputs | All Blood tests, model, selection, template, replay and smoke |
+
+This is a first pass. CI keeps its fixed checks on every PR. Run
+`--pre-pr` to exercise a committed checkout as a dependency. Use the
+specific game, hardware or window checks below when those surfaces change.
+
+`tools/verify --replay` builds only the CLI and runs the `Sequence`
+cases through both CLI and MCP, including swapped images, stale reports,
+occlusion and freeze detection. CI reuses the CLI built by the standalone
+consumer for these checks.
+
+`tools/verify --smoke` builds a fresh offline Starter and runs three
+[renderer tests](../tests/verify_renderer.py): one missing draw at tick 11
+with unchanged pose, matching the omitted actor across captures, and
+refusing a stale frame on failed relighting. See [browser setup](#native-and-browser).
+CI runs these on SwiftShader in parallel with the headless checks.
+On failure the `starter-smoke` artifact keeps the available PNGs and
+`report.json` files for one day. To retain captures locally, set
+`B3D_SMOKE_DIR` to a fresh directory; each test gets its own subdirectory.
 
 Pass the relevant test files or directories to `--fast`. It runs Blood with
 fresh verdicts and reports selected and executed counts. An empty, skipped
@@ -60,18 +97,19 @@ For audio and WebGL event ordering, see the optional
 ## No graphics device
 
 On a clean commit `tools/verify --pre-pr` runs the following headless
-checks. Add `--browser` to include the standalone consumer's Playwright
-checks in the same build. Run lint and the renderer suite separately.
+checks. Add `--browser` to include Starter smoke and the standalone
+consumer's Playwright checks. Run lint and the full renderer suite separately.
 
 ```sh
 tools/build.sh check
+python3 tests/test_verify.py
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test
 tools/verify --model
 python3 tests/test_new_game.py
 python3 tests/verify_consumer.py
 ```
 
-These are the engine CI checks. Check the number of executed tests.
+These are the headless CI checks. Check the number of executed tests.
 A narrow Blood selection can miss callers. The first two commands
 need no native SDK. The consumer test needs native build tools, X11
 headers, `wasm-ld`, Git, Python 3 and access to the pinned downloads.

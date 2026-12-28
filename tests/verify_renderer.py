@@ -24,9 +24,14 @@ from test_program import (ROOT, atlas_pair, behind_wall, board, channel, check_c
 
 class Renderer(unittest.TestCase):
     def setUp(self):
-        folder = tempfile.TemporaryDirectory(dir=ROOT / "build")
-        self.addCleanup(folder.cleanup)
-        self.dir = Path(folder.name)
+        # A CI runner can retain this small suite until the failure upload.
+        if output := os.environ.get("B3D_SMOKE_DIR"):
+            self.dir = Path(output).resolve() / self._testMethodName
+            self.dir.mkdir(parents=True, exist_ok=False)
+        else:
+            folder = tempfile.TemporaryDirectory(dir=ROOT / "build")
+            self.addCleanup(folder.cleanup)
+            self.dir = Path(folder.name)
         # Starter has six optional actors. Leave them out of the camera's view.
         self.nodes = [dict(id=name, position=[0, 0, -16]) for name in
                       ("hero", "hunter", "gem-0", "gem-1", "gem-2", "gem-3")]
