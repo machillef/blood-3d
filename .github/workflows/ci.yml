@@ -32,6 +32,18 @@ jobs:
       - run: tools/build.sh check
       - run: tools/build.sh test
       - run: tools/verify --model
+      - name: Test Studio UI, anim-studio, and desktop entry helper
+        run: |
+          python3 -m unittest tests/test_studio_ui.py tests/test_anim_studio.py
+          bash -n tools/blood-studio.sh
+          tmp_xdg=$(mktemp -d)
+          trap 'rm -rf "$tmp_xdg"' EXIT
+          XDG_DATA_HOME="$tmp_xdg" tools/blood-studio.sh --install-desktop
+          test -f "$tmp_xdg/applications/blood-studio.desktop"
+          test -f "$tmp_xdg/icons/hicolor/scalable/apps/blood-studio.svg"
+          XDG_DATA_HOME="$tmp_xdg" tools/blood-studio.sh --uninstall-desktop
+          test ! -e "$tmp_xdg/applications/blood-studio.desktop"
+          test ! -e "$tmp_xdg/icons/hicolor/scalable/apps/blood-studio.svg"
       - name: Test project creation, CLI/MCP replay and a standalone consumer
         run: |
           if ! command -v wasm-ld || ! test -f /usr/include/X11/Xlib.h; then
@@ -71,6 +83,35 @@ jobs:
           path: |
             ${{ runner.temp }}/starter-smoke/**/*.png
             ${{ runner.temp }}/starter-smoke/**/report.json
+  studio-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - *install-blood
+      - name: Build and smoke-test Blood Studio on SwiftShader
+        run: |
+          if ! command -v wasm-ld; then
+            sudo apt-get update -qq
+            sudo apt-get install -y lld
+          fi
+          blood pkg fetch >/dev/null
+          mkdir -p build
+          blood build b3d_studio.main -o build/b3d-studio
+          blood build studio_web --target wasm32-unknown-unknown --emit cdylib -o build/studio.wasm
+          B3D_CHROME="$(command -v google-chrome || command -v google-chrome-stable)" \
+            node tests/verify_studio_smoke.mjs --out "$RUNNER_TEMP/studio-smoke"
+      - name: Save Studio smoke screenshot and report on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: studio-smoke
+          retention-days: 1
+          path: |
+            ${{ runner.temp }}/studio-smoke/*.png
+            ${{ runner.temp }}/studio-smoke/*.json
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -89,7 +130,11 @@ jobs:
             git worktree add --detach "$base" HEAD^1
             if cmp -s <(grep toolchain: workspace.blood) <(grep toolchain: "$base/workspace.blood"); then
               report="$RUNNER_TEMP/base-lint.json"
-              "$base/tools/build.sh" lint --json core/ app/ web/ pack/ games/ > "$report" || test "$?" = 1
+              lint_dirs=(core/ app/ web/ pack/ games/)
+              if [[ -d "$base/studio" ]]; then
+                lint_dirs+=(studio/)
+              fi
+              "$base/tools/build.sh" lint --json "${lint_dirs[@]}" > "$report" || test "$?" = 1
               exec tools/verify --lint "$report"
             fi
             echo "Toolchain changed; reporting candidate findings only."

@@ -64,6 +64,23 @@ class Selection(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("offline Starter page", run.stderr)
 
+    def test_studio_paths_select_studio_check(self):
+        (self.root / "studio/ui").mkdir(parents=True)
+        (self.root / "tests").mkdir(exist_ok=True)
+        studio_paths = (
+            "studio/ui/studio.js",
+            "tools/blood-studio.sh",
+            "tools/anim-studio.sh",
+            "tests/test_studio_ui.py",
+            "tests/test_anim_studio.py",
+            "tests/verify_studio_smoke.mjs",
+        )
+        for rel in studio_paths:
+            path = self.root / rel
+            path.write_text("x\n")
+            self.assertEqual(self.plan(), "Selected: studio", f"Wrong selection for {rel}")
+            path.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()
