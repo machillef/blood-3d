@@ -17,6 +17,7 @@ pub enum Shape {
     Bolt { seed: u64, forks: u64, width: f32 }
     Tree { seed: u64, height: f32, leaves: u32, bark: u32 }
     Rock { seed: u64, radius: f32, height: f32 }
+    Crystal { seed: u64, height: f32 }
     Road { points: Vec<math.Vec3>, width: f32, steps: u64 }
     Terrain { seed: u64, size: math.Vec2, height: f32, steps: u64, island: bool }
     Model { file: str, clip: str = "", speed: f32 = 1.0, blend_clip: str = "", blend: f32 = 0.0 }
@@ -248,7 +249,7 @@ priv fn name_of(v: std.json.Value, where: str) -> str fails { Fault } {
     id
 }
 
-const SHAPES: str = "box, sphere, cylinder, capsule, torus, plane, bolt, tree, rock, road, terrain, water, rain, model"
+const SHAPES: str = "box, sphere, cylinder, capsule, torus, plane, bolt, tree, rock, crystal, road, terrain, water, rain, model"
 priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     if v.is_null() { return .Empty }
     let kind = word(v, "kind")
@@ -257,6 +258,7 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         k if k == "water" => "kind seed size height period steps"
         k if k == "tree" => "kind seed height leaves bark"
         k if k == "rock" => "kind seed height radius"
+        k if k == "crystal" => "kind seed height"
         k if k == "road" => "kind points width steps"
         k if k == "terrain" => "kind seed size height steps island"
         k if k == "bolt" => "kind seed forks width"
@@ -273,6 +275,7 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         let radius = above(v, "radius", where, 0.5)?
         return .Rock { seed, radius, height: above(v, "height", where, radius)? }
     }
+    if kind == "crystal" { return .Crystal { seed, height: bounded(v, "height", where, 1.5, 0.001, 1000.0)? } }
     if kind == "road" {
         let steps = whole_of(v, "steps", where, 8)?
         if steps < 1 || steps > 32 { fail wrong(where, "road steps must be 1 to 32 per span") }
@@ -356,6 +359,7 @@ priv fn shape_json(s: Shape) -> std.json.Value {
         .Empty => .Null
         .Tree { seed, height, leaves, bark } => obj().put("kind", text("tree")).put("seed", count(seed)).put("height", exact(height)).put("leaves", hex(leaves)).put("bark", hex(bark)).done()
         .Rock { seed, radius, height } => obj().put("kind", text("rock")).put("seed", count(seed)).put("radius", exact(radius)).put("height", exact(height)).done()
+        .Crystal { seed, height } => obj().put("kind", text("crystal")).put("seed", count(seed)).put("height", exact(height)).done()
         .Road { points, width, steps } => obj().put("kind", text("road")).put("points", list([exact3(p) for p in points])).put("width", exact(width)).put("steps", count(steps)).done()
         .Terrain { seed, size, height, steps, island } => obj().put("kind", text("terrain")).put("seed", count(seed)).put("size", list([exact(size.x), exact(size.y)])).put("height", exact(height)).put("steps", count(steps)).put("island", flag(island)).done()
         .Rain(r) => {
@@ -513,7 +517,7 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     let fracture: Option<Fracture> = .None
     let f = at(v, "fracture")
     if !f.is_null() {
-        if !(shape is .Box { .. }) { fail wrong(where, "fracture needs a box") }
+        if !shape.breakable() { fail wrong(where, "fracture needs a box or crystal") }
         known(f, "$where fracture", "tick seed speed")?
         fracture = .Some(Fracture { tick: whole_of(f, "tick", where, 0)?, seed: whole_of(f, "seed", where, 0)?, speed: above(f, "speed", where, 3.0)? })
     }
