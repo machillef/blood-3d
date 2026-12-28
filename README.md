@@ -236,7 +236,7 @@ Each command adds one line to `$XDG_STATE_HOME/blood-3d/usage.jsonl` (by default
 
 Each picture is the average of many passes. Every pass moves the sun a little across its disc, picks one direction of the sky with its own shadow map, and shifts the camera by part of a pixel. That gives soft shadows, contact shade and clean edges from plain rasterising with 4x MSAA. One pass is the live view.
 
-Native multi-pass renders add the RGB samples in 32-bit floating point before bloom and tone mapping. This keeps long exposures from darkening as small contributions round away. The sums take 12 bytes per pixel (about 95 MiB at 3840×2160). A single pass resolves directly to the final HDR image.
+Native multi-pass renders use a compute shader to add RGB samples in 32-bit floating point before bloom and tone mapping. This keeps long exposures from darkening as small contributions round away. The sums take 12 bytes per pixel (about 95 MiB at 3840×2160). A single pass resolves directly to the final HDR image. Pausing `view` normally uses 24 passes. Above 16,777,216 pixels, the window keeps its full resolution and uses one pass so the sums never exceed the GPU buffer limit.
 
 A point light has a cube of six 512x512 shadow maps. The first pass draws the cubes of all lamps. Each later pass redraws one lamp from another spot inside its bulb, so more lamps do not make a pass slower, and `size` sets how soft their shadows are. Cube sides that nothing in range can reach are skipped. Surfaces that glow let the light through, so a lamp can sit inside its own glass.
 

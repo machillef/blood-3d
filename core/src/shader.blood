@@ -748,18 +748,25 @@ struct Screen { @builtin(position) clip: vec4f, @location(0) at: vec2f }
 @fragment fn sky_fs(p: Screen) -> @location(0) vec4f {
   return passed(sky(normalize(g.ray_x.xyz * p.at.x + g.ray_y.xyz * p.at.y + g.ray_z.xyz)));
 }
-// One fragment per pixel. Repeated half-float blending loses the smaller
-// contributions in long exposures. Keep all three sums in f32 across passes.
-@group(1) @binding(9) var<storage, read_write> sum_rg: array<vec2f>;
-@group(1) @binding(10) var<storage, read_write> sum_b: array<f32>;
-@fragment fn add_fs(p: Screen) -> @location(0) vec4f {
-  let xy = vec2u(p.clip.xy);
-  let i = xy.y * textureDimensions(paint).x + xy.x;
-  var total = textureLoad(paint, vec2i(xy), 0).rgb;
+// One invocation owns each pixel. Keep sums in f32 until the last sample
+// so repeated half-float rounding cannot erase small contributions.
+@group(0) @binding(10) var resolved: texture_2d<f32>;
+@group(0) @binding(11) var average: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(12) var<storage, read_write> sum_rg: array<vec2f>;
+@group(0) @binding(13) var<storage, read_write> sum_b: array<f32>;
+@compute @workgroup_size(8, 8)
+fn add_sample(@builtin(global_invocation_id) at: vec3u) {
+  let size = textureDimensions(resolved);
+  if (any(at.xy >= size)) { return; }
+  let i = at.y * size.x + at.x;
+  var total = textureLoad(resolved, at.xy, 0).rgb;
   if (g.eye.w > 0.) { total += vec3f(sum_rg[i], sum_b[i]); }
-  sum_rg[i] = total.rg;
-  sum_b[i] = total.b;
-  return vec4f(total / g.fog.z, 1.);
+  if (g.eye.w + 1. == g.fog.z) {
+    textureStore(average, at.xy, vec4f(total / g.fog.z, 1.));
+  } else {
+    sum_rg[i] = total.rg;
+    sum_b[i] = total.b;
+  }
 }
 
 // Khronos PBR Neutral: keeps colours as chosen and only rolls off the highlights.

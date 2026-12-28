@@ -389,15 +389,16 @@ class Pictures(Program):
     def test_bright_translucent_panel_averages_lit_and_dark_samples(self):
         # The blue surface covers half the samples over black. Its per-pass
         # value exceeds the old 60000 / passes cap, but its average fits.
-        panel = dict(id="blue", shape=dict(kind="box", size=[2, 1, .1]),
+        panel = dict(id="blue", shape=dict(kind="box", size=[4, 3, .1]),
                      material=dict(color="#000000", glow="#0000ff", strength=2880, opacity=.5, roughness=1))
         self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[panel], floor=dict(show=False),
-            camera=dict(eye=[0, .5, 4], target=[0, .5, 0], ortho=.5), sun=dict(intensity=0),
+            camera=dict(eye=[0, 1.5, 4], target=[0, 1.5, 0], ortho=.5), sun=dict(intensity=0),
             environment=dict(ambient=0, bloom=0, look="neutral", exposure=.000125,
                              zenith="#000000", horizon="#000000", ground="#000000"))))
         # 2880 * .5 * .000125 = .18 linear blue, about 118 in sRGB.
-        row = pixels(self.draw(width=65, height=33, passes=50))[16]
-        for r, g, b in row[12:52]:
+        # The last row and column each need a partial compute workgroup.
+        image = pixels(self.draw(width=65, height=33, passes=50))
+        for r, g, b in image[16] + image[-1]:
             self.assertEqual((r, g), (0, 0))
             self.assertAlmostEqual(b, 118, delta=3)
 
