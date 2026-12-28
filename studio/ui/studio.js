@@ -1,0 +1,1197 @@
+// Blood Studio — 3-pane dark-mode IDE controller (vanilla ES module, 100% offline).
+
+import { createStudioHost, buildSceneJson } from "./studio-host.js";
+
+// Direct numeric bridge keys matching Wasm studio_set_param / studio_trigger.
+export const PARAM = {
+  VIEW: 1,
+  CHECK: 2,
+  MOTION: 3,
+  WALK_IDX: 4,
+  SPEED: 5,
+  ARM_POSTURE: 6,
+  ARM_SPACE: 7,
+  ARM_SWING: 8,
+  PAUSED: 9,
+  SCALE_REF: 10,
+  BACKDROP: 11,
+};
+
+export const CMD = {
+  HIT: 1,
+  RESET_CAMERA: 2,
+  RESET_PARAMS: 3,
+};
+
+const VIEW_KEYS = ["studio_3_4", "in_game_iso", "side", "front"];
+const VIEW_LABELS = ["Studio 3/4", "In-Game Iso", "Side", "Front"];
+
+const CHECK_KEYS = ["color", "values", "silhouette"];
+const CHECK_LABELS = ["Color", "Values", "Silhouette"];
+
+const MOTION_KEYS = ["treadmill", "track"];
+const MOTION_LABELS = ["Treadmill", "Track"];
+
+const WALK_KEYS = ["shuffle", "natural", "heroic", "heavy", "stalk", "idle"];
+const WALK_LABELS = ["Shuffle", "Natural", "Heroic", "Heavy", "Stalk", "Idle"];
+
+const POSTURE_KEYS = ["relaxed", "brute", "zombie", "guard", "native"];
+const POSTURE_LABELS = ["Relaxed", "Brute", "Zombie", "Guard", "Native"];
+
+const BACKDROP_LABELS = ["Mid", "Light", "Dark"];
+
+const BUILTIN_ASSETS = [
+  { id: "builtin:sentinel", name: "Sentinel", project: "Built-in", rig: "humanoid", height_m: 1.85, tris: 6830, clips: [] },
+  { id: "builtin:heavy", name: "Heavy", project: "Built-in", rig: "humanoid", height_m: 1.98, tris: 7420, clips: [] },
+  { id: "builtin:stalker", name: "Stalker", project: "Built-in", rig: "humanoid", height_m: 1.72, tris: 6180, clips: [] },
+];
+
+/**
+ * Pure helper producing the Copy for Agent payload (summary + blood3d.studio_recipe.v1 JSON).
+ * Safe to import and unit-test in Node without DOM globals.
+ */
+export function formatAgentRecipe(state, asset) {
+  const rig = asset?.rig || "static";
+  const isHumanoid = rig === "humanoid";
+  const isCustom = rig === "custom";
+  const name = asset?.name || asset?.id || "Asset";
+  const project = asset?.project || "";
+  const speedNum = Number((state?.speed ?? 1.0).toFixed(2));
+  const walkIdx = Number.isInteger(state?.walk_idx) ? state.walk_idx : 1;
+  const nativeClip = typeof state?.native_clip === "string" && state.native_clip ? state.native_clip : "";
+  const walkKey = isHumanoid
+    ? nativeClip || WALK_KEYS[walkIdx] || "natural"
+    : isCustom
+      ? nativeClip || asset?.clips?.[0] || "clip_0"
+      : null;
+  const walkLabel = isHumanoid
+    ? nativeClip || WALK_LABELS[walkIdx] || "Natural"
+    : isCustom
+      ? nativeClip || asset?.clips?.[0] || "clip_0"
+      : "Static";
+  const motionKey = rig === "static" ? null : MOTION_KEYS[state?.motion ?? 0] || "treadmill";
+  const motionLabel = MOTION_LABELS[state?.motion ?? 0] || "Treadmill";
+  const viewKey = VIEW_KEYS[state?.view ?? 0] || "studio_3_4";
+  const viewLabel = VIEW_LABELS[state?.view ?? 0] || "Studio 3/4";
+  const checkKey = CHECK_KEYS[state?.check ?? 0] || "color";
+  const checkLabel = CHECK_LABELS[state?.check ?? 0] || "Color";
+  const postureKey = POSTURE_KEYS[state?.arm_posture ?? 0] || "relaxed";
+  const postureLabel = POSTURE_LABELS[state?.arm_posture ?? 0] || "Relaxed";
+  const armSpace = Number((state?.arm_space ?? 0.0).toFixed(2));
+  const armSwingPct = Math.round(state?.arm_swing ?? 100);
+  const armSwingNorm = Number((armSwingPct / 100).toFixed(2));
+  const note = String(state?.note ?? "").trim();
+
+  const arms = isHumanoid
+    ? {
+        posture: postureKey,
+        space: armSpace,
+        swing: armSwingNorm,
+      }
+    : null;
+
+  const recipe = {
+    schema: "blood3d.studio_recipe.v1",
+    asset: {
+      id: asset?.id || "builtin:sentinel",
+      name,
+      project,
+      rig,
+    },
+    walk: walkKey,
+    speed: speedNum,
+    motion: motionKey,
+    arms,
+    view: viewKey,
+    check: checkKey,
+    note,
+  };
+
+  const lines = [`Update character look/animation for ${name}${project ? ` (${project})` : ""}:`];
+  if (rig === "static") {
+    lines.push("- Rig: Static mesh (orbit, scale, and lighting check)");
+  } else {
+    lines.push(`- Walk: ${walkLabel} · Speed: ${speedNum.toFixed(2)}× · Motion: ${motionLabel}`);
+  }
+  if (isHumanoid) {
+    const signedSpace = armSpace >= 0 ? `+${armSpace.toFixed(2)}` : armSpace.toFixed(2);
+    lines.push(`- Arms: ${postureLabel} · Space: ${signedSpace} · Swing: ${armSwingPct}%`);
+  }
+  lines.push(`- View: ${viewLabel} · Check: ${checkLabel}`);
+  if (note) {
+    lines.push(`- Note: ${note}`);
+  }
+  lines.push("", "```json", JSON.stringify(recipe, null, 2), "```");
+  return lines.join("\n");
+}
+
+function rigMeta(rig) {
+  if (rig === "humanoid") {
+    return {
+      label: "Humanoid",
+      shortLabel: "Humanoid",
+      cls: "rig-humanoid",
+      icon: `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.5"/><path d="M5 7.25H11M8 6.25V10.5M8 10.5L5.75 13.75M8 10.5L10.25 13.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>`,
+    };
+  }
+  if (rig === "custom") {
+    return {
+      label: "Custom Rig",
+      shortLabel: "Custom",
+      cls: "rig-custom",
+      icon: `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="3.25" r="1.5" stroke="currentColor" stroke-width="1.5"/><circle cx="3.5" cy="12" r="1.5" stroke="currentColor" stroke-width="1.5"/><circle cx="12.5" cy="12" r="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M7.2 4.6L4.3 10.6M8.8 4.6L11.7 10.6M5 12H11" stroke="currentColor" stroke-width="1.3"/></svg>`,
+    };
+  }
+  return {
+    label: "Static",
+    shortLabel: "Static",
+    cls: "rig-static",
+    icon: `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2L13.25 5V11L8 14L2.75 11V5L8 2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 8L13.25 5M8 8V14M8 8L2.75 5" stroke="currentColor" stroke-width="1.3" opacity="0.65"/></svg>`,
+  };
+}
+
+function validateGlbMagic(buffer) {
+  if (!buffer || buffer.byteLength < 12) return { ok: false, error: "File is too small to be a valid GLB." };
+  const view = new DataView(buffer);
+  const magic = view.getUint32(0, true);
+  const version = view.getUint32(4, true);
+  if (magic !== 0x46546c67) return { ok: false, error: "Not a GLB file (missing glTF binary header)." };
+  if (version !== 2) return { ok: false, error: `Unsupported glTF version ${version} (expected 2).` };
+  return { ok: true };
+}
+
+function formatTris(tris) {
+  const n = Number(tris);
+  if (!Number.isFinite(n) || n <= 0) return "— tris";
+  return `${Math.round(n).toLocaleString("en-US")} tris`;
+}
+
+function formatHeight(h) {
+  const n = Number(h);
+  if (!Number.isFinite(n) || n <= 0) return "— m";
+  return `${n.toFixed(2)} m`;
+}
+
+function readTokenFromHash() {
+  const hash = location.hash || "";
+  if (!hash) return "";
+  const params = new URLSearchParams(hash.slice(1));
+  const tok = params.get("token") || "";
+  if (tok) {
+    try {
+      history.replaceState(null, "", location.pathname + location.search);
+    } catch {
+      // Ignore if running in a restricted origin.
+    }
+  }
+  return tok;
+}
+
+function normalizeAsset(raw) {
+  const rigRaw = String(raw?.rig || "static").toLowerCase();
+  const rig = rigRaw === "humanoid" || rigRaw === "custom" ? rigRaw : "static";
+  const clips = Array.isArray(raw?.clips) ? raw.clips.map(String).filter(Boolean) : [];
+  return {
+    id: String(raw?.id || ""),
+    name: String(raw?.name || raw?.id || "Untitled"),
+    project: String(raw?.project || "Uploaded"),
+    rig,
+    height_m: Number(raw?.height_m ?? raw?.height ?? 0) || 0,
+    max_dim: Number(raw?.max_dim ?? 0) || 0,
+    tris: Number(raw?.tris ?? raw?.triangles ?? 0) || 0,
+    clips,
+    thumb: raw?.thumb ? String(raw.thumb) : "",
+    path: raw?.path ? String(raw.path) : "",
+    builtin: Boolean(raw?.builtin || String(raw?.id || "").startsWith("builtin:")),
+  };
+}
+
+function initStudio() {
+  const canvas = document.getElementById("gl");
+  if (!canvas) return;
+
+  const token = readTokenFromHash();
+  const authHeaders = (extra = {}) => (token ? { ...extra, "X-Studio-Token": token } : { ...extra });
+  const thumbUrl = (asset) => {
+    if (asset.builtin) return "";
+    const base = asset.thumb || `/api/thumb/${encodeURIComponent(asset.id)}`;
+    if (!token) return base;
+    return `${base}${base.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
+  };
+
+  const state = {
+    assets: [],
+    projects: [],
+    vaultAvailable: false,
+    filterSearch: "",
+    filterProject: "",
+    filterRig: "all",
+    selectedId: "",
+    view: 0,
+    check: 0,
+    motion: 0,
+    walk_idx: 1,
+    native_clip: "",
+    speed: 1.0,
+    arm_posture: 0,
+    arm_space: 0.0,
+    arm_swing: 100,
+    paused: false,
+    scale_ref: 0,
+    backdrop: 0,
+    note: "",
+    compareA: null,
+    compareB: null,
+    activeSlot: null,
+  };
+
+  let copyResetTimer = 0;
+  let dragDepth = 0;
+
+  // DOM refs
+  const shell = document.getElementById("studio-shell");
+  const topAssetName = document.getElementById("top-asset-name");
+  const topRigBadge = document.getElementById("top-rig-badge");
+  const viewSeg = document.getElementById("view-seg");
+  const checkSeg = document.getElementById("check-seg");
+  const btnScaleRef = document.getElementById("btn-scale-ref");
+  const btnBackdrop = document.getElementById("btn-backdrop");
+  const backdropLabel = document.getElementById("backdrop-label");
+  const btnResetView = document.getElementById("btn-reset-view");
+
+  const searchInput = document.getElementById("asset-search");
+  const projectFilter = document.getElementById("project-filter");
+  const rigFilters = document.getElementById("rig-filters");
+  const assetGrid = document.getElementById("asset-grid");
+
+  const loadingBanner = document.getElementById("viewport-loading");
+  const loadingText = document.getElementById("viewport-loading-text");
+  const errorBanner = document.getElementById("viewport-error");
+  const errorText = document.getElementById("viewport-error-text");
+  const btnDismissError = document.getElementById("btn-dismiss-error");
+  const dropOverlay = document.getElementById("drop-overlay");
+  const btnPlayPause = document.getElementById("btn-play-pause");
+  const iconPause = document.getElementById("icon-pause");
+  const iconPlay = document.getElementById("icon-play");
+  const playPauseLabel = document.getElementById("play-pause-label");
+
+  const humanoidMotionList = document.getElementById("humanoid-motion-list");
+  const nativeClipsWrap = document.getElementById("native-clips-wrap");
+  const nativeClipsList = document.getElementById("native-clips-list");
+  const staticMotionNote = document.getElementById("static-motion-note");
+  const motionModeRow = document.getElementById("motion-mode-row");
+  const motionCaption = document.getElementById("motion-caption");
+  const motionSeg = document.getElementById("motion-seg");
+  const btnHit = document.getElementById("btn-hit");
+
+  const sliderSpeed = document.getElementById("slider-speed");
+  const valSpeed = document.getElementById("val-speed");
+  const fillSpeed = document.getElementById("fill-speed");
+
+  const sectionArms = document.getElementById("section-arms");
+  const armsDisabledCaption = document.getElementById("arms-disabled-caption");
+  const postureSeg = document.getElementById("posture-seg");
+  const postureNative = document.getElementById("posture-native");
+  const sliderArmSpace = document.getElementById("slider-arm-space");
+  const valArmSpace = document.getElementById("val-arm-space");
+  const fillArmSpace = document.getElementById("fill-arm-space");
+  const sliderArmSwing = document.getElementById("slider-arm-swing");
+  const valArmSwing = document.getElementById("val-arm-swing");
+  const fillArmSwing = document.getElementById("fill-arm-swing");
+
+  const btnSaveA = document.getElementById("btn-save-a");
+  const btnSaveB = document.getElementById("btn-save-b");
+  const compareSeg = document.getElementById("compare-seg");
+  const compareStatus = document.getElementById("compare-status");
+  const noteInput = document.getElementById("director-note");
+
+  const btnCopy = document.getElementById("btn-copy-recipe");
+  const iconCopy = document.getElementById("icon-copy");
+  const iconCheck = document.getElementById("icon-check");
+  const copyLabel = document.getElementById("copy-label");
+  const copyFallback = document.getElementById("copy-fallback");
+  const copyFallbackText = document.getElementById("copy-fallback-text");
+
+  const statusAssetId = document.getElementById("status-asset-id");
+  const statusRigBadge = document.getElementById("status-rig-badge");
+  const statusMetrics = document.getElementById("status-metrics");
+
+  function showError(message) {
+    errorText.textContent = message;
+    errorBanner.classList.remove("hidden");
+  }
+
+  function hideError() {
+    errorBanner.classList.add("hidden");
+    errorText.textContent = "";
+  }
+
+  function showLoading(label) {
+    loadingText.textContent = label;
+    loadingBanner.classList.remove("hidden");
+  }
+
+  function hideLoading() {
+    loadingBanner.classList.add("hidden");
+  }
+
+  btnDismissError.addEventListener("click", hideError);
+
+  // Create thin WebGL2/Wasm host bridge.
+  let host = null;
+  try {
+    host = createStudioHost(canvas, {
+      onError: (msg) => showError(msg),
+    });
+  } catch (err) {
+    showError(err?.message || "WebGL2 initialization failed.");
+  }
+
+  // Persist splitter widths in localStorage.
+  const STORAGE_LEFT = "blood-studio.left-w";
+  const STORAGE_RIGHT = "blood-studio.right-w";
+
+  function applySavedSplitters() {
+    try {
+      const lw = Number(localStorage.getItem(STORAGE_LEFT));
+      const rw = Number(localStorage.getItem(STORAGE_RIGHT));
+      if (Number.isFinite(lw) && lw >= 200 && lw <= 520) shell.style.setProperty("--left-w", `${lw}px`);
+      if (Number.isFinite(rw) && rw >= 240 && rw <= 520) shell.style.setProperty("--right-w", `${rw}px`);
+    } catch {
+      // Ignore storage failures.
+    }
+  }
+
+  function bindSplitter(el, side) {
+    const varName = side === "left" ? "--left-w" : "--right-w";
+    const storageKey = side === "left" ? STORAGE_LEFT : STORAGE_RIGHT;
+    const minW = side === "left" ? 210 : 250;
+    const maxW = 500;
+
+    el.addEventListener("dblclick", () => {
+      shell.style.removeProperty(varName);
+      try {
+        localStorage.removeItem(storageKey);
+      } catch {
+        // Ignore.
+      }
+    });
+
+    el.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      el.setPointerCapture(e.pointerId);
+      el.classList.add("dragging");
+      const onMove = (ev) => {
+        const rect = shell.getBoundingClientRect();
+        const raw = side === "left" ? ev.clientX - rect.left : rect.right - ev.clientX;
+        const clamped = Math.max(minW, Math.min(maxW, Math.round(raw)));
+        shell.style.setProperty(varName, `${clamped}px`);
+        try {
+          localStorage.setItem(storageKey, String(clamped));
+        } catch {
+          // Ignore.
+        }
+      };
+      const onUp = () => {
+        el.classList.remove("dragging");
+        el.removeEventListener("pointermove", onMove);
+        el.removeEventListener("pointerup", onUp);
+        el.removeEventListener("pointercancel", onUp);
+      };
+      el.addEventListener("pointermove", onMove);
+      el.addEventListener("pointerup", onUp);
+      el.addEventListener("pointercancel", onUp);
+    });
+  }
+
+  applySavedSplitters();
+  bindSplitter(document.getElementById("split-left"), "left");
+  bindSplitter(document.getElementById("split-right"), "right");
+
+  function currentAsset() {
+    return state.assets.find((a) => a.id === state.selectedId) || null;
+  }
+
+  function filteredAssets() {
+    const q = state.filterSearch.trim().toLowerCase();
+    return state.assets.filter((a) => {
+      if (state.filterProject && a.project !== state.filterProject) return false;
+      if (state.filterRig !== "all" && a.rig !== state.filterRig) return false;
+      if (q) {
+        const hay = `${a.name} ${a.project} ${a.id}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function renderBadge(el, rig, compact = false) {
+    const meta = rigMeta(rig);
+    el.className = `rig-badge ${meta.cls}${compact ? " rig-xs" : ""}`;
+    el.innerHTML = `${meta.icon}<span>${compact ? meta.shortLabel : meta.label}</span>`;
+  }
+
+  function updateProjectDropdown() {
+    const projects = new Set(state.projects);
+    for (const a of state.assets) {
+      if (a.project) projects.add(a.project);
+    }
+    const prev = state.filterProject;
+    projectFilter.innerHTML = `<option value="">All projects</option>`;
+    for (const p of [...projects].sort((a, b) => a.localeCompare(b))) {
+      const opt = document.createElement("option");
+      opt.value = p;
+      opt.textContent = p;
+      projectFilter.appendChild(opt);
+    }
+    projectFilter.value = projects.has(prev) ? prev : "";
+    state.filterProject = projectFilter.value;
+  }
+
+  function updateRigCounts() {
+    const q = state.filterSearch.trim().toLowerCase();
+    const pool = state.assets.filter((a) => {
+      if (state.filterProject && a.project !== state.filterProject) return false;
+      if (q && !`${a.name} ${a.project} ${a.id}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
+    const counts = { all: pool.length, humanoid: 0, custom: 0, static: 0 };
+    for (const a of pool) counts[a.rig] = (counts[a.rig] || 0) + 1;
+    for (const key of ["all", "humanoid", "custom", "static"]) {
+      const el = rigFilters.querySelector(`[data-count="${key}"]`);
+      if (el) el.textContent = String(counts[key]);
+    }
+  }
+
+  function renderAssetGrid() {
+    updateRigCounts();
+    const list = filteredAssets();
+    assetGrid.innerHTML = "";
+    if (!list.length) {
+      const empty = document.createElement("div");
+      empty.className = "asset-empty";
+      empty.textContent = "No matching assets";
+      assetGrid.appendChild(empty);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const asset of list) {
+      const card = document.createElement("button");
+      card.type = "button";
+      card.className = `asset-card${asset.id === state.selectedId ? " selected" : ""}`;
+      card.dataset.id = asset.id;
+      card.setAttribute("role", "option");
+      card.setAttribute("aria-selected", asset.id === state.selectedId ? "true" : "false");
+
+      const wrap = document.createElement("div");
+      wrap.className = "asset-thumb-wrap";
+
+      const meta = rigMeta(asset.rig);
+      const url = thumbUrl(asset);
+      if (url) {
+        const img = document.createElement("img");
+        img.className = "asset-thumb";
+        img.loading = "lazy";
+        img.alt = asset.name;
+        img.src = url;
+        img.addEventListener(
+          "error",
+          () => {
+            const fb = document.createElement("div");
+            fb.className = "asset-thumb-fallback";
+            fb.innerHTML = meta.icon;
+            img.replaceWith(fb);
+          },
+          { once: true }
+        );
+        wrap.appendChild(img);
+      } else {
+        const fb = document.createElement("div");
+        fb.className = "asset-thumb-fallback";
+        fb.innerHTML = meta.icon;
+        wrap.appendChild(fb);
+      }
+
+      const scrim = document.createElement("div");
+      scrim.className = "asset-thumb-scrim";
+      wrap.appendChild(scrim);
+
+      const badge = document.createElement("span");
+      renderBadge(badge, asset.rig, true);
+      wrap.appendChild(badge);
+
+      const info = document.createElement("div");
+      info.className = "asset-meta";
+      const nm = document.createElement("span");
+      nm.className = "asset-name";
+      nm.textContent = asset.name;
+      const proj = document.createElement("span");
+      proj.className = "asset-project";
+      proj.textContent = asset.project || "Local";
+      info.append(nm, proj);
+
+      card.append(wrap, info);
+      card.addEventListener("click", () => {
+        selectAsset(asset.id);
+      });
+      frag.appendChild(card);
+    }
+    assetGrid.appendChild(frag);
+  }
+
+  function updateSeg(container, attr, value) {
+    const strVal = String(value);
+    for (const btn of container.querySelectorAll(`[data-${attr}]`)) {
+      const active = btn.dataset[attr] === strVal;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    }
+  }
+
+  function updateSliderVisuals() {
+    // Speed (0.25 .. 2.00)
+    const sp = Number(state.speed);
+    const spPct = ((sp - 0.25) / (2.0 - 0.25)) * 100;
+    sliderSpeed.value = sp.toFixed(2);
+    valSpeed.textContent = `${sp.toFixed(2)}×`;
+    fillSpeed.style.left = "0%";
+    fillSpeed.style.width = `${Math.max(0, Math.min(100, spPct))}%`;
+
+    // Arm Space (-0.50 .. +0.50, center-zero fill)
+    const as = Number(state.arm_space);
+    sliderArmSpace.value = as.toFixed(2);
+    valArmSpace.textContent = as > 0 ? `+${as.toFixed(2)}` : as.toFixed(2);
+    const asPct = (as / 0.5) * 50;
+    if (asPct >= 0) {
+      fillArmSpace.style.left = "50%";
+      fillArmSpace.style.width = `${Math.min(50, asPct)}%`;
+    } else {
+      fillArmSpace.style.left = `${Math.max(0, 50 + asPct)}%`;
+      fillArmSpace.style.width = `${Math.min(50, -asPct)}%`;
+    }
+
+    // Arm Swing (0 .. 150)
+    const sw = Math.round(state.arm_swing);
+    sliderArmSwing.value = String(sw);
+    valArmSwing.textContent = `${sw}%`;
+    fillArmSwing.style.left = "0%";
+    fillArmSwing.style.width = `${Math.max(0, Math.min(100, (sw / 150) * 100))}%`;
+  }
+
+  function renderNativeClips(asset) {
+    const clips = asset?.clips || [];
+    if (!clips.length) {
+      nativeClipsWrap.classList.add("hidden");
+      nativeClipsList.innerHTML = "";
+      postureNative.classList.add("hidden");
+      if (state.arm_posture === 4) state.arm_posture = 0;
+      return;
+    }
+    nativeClipsWrap.classList.remove("hidden");
+    postureNative.classList.remove("hidden");
+    nativeClipsList.innerHTML = "";
+    for (const clipName of clips) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `pill-option${state.native_clip === clipName ? " active" : ""}`;
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", state.native_clip === clipName ? "true" : "false");
+      btn.textContent = clipName;
+      btn.addEventListener("click", () => {
+        state.native_clip = clipName;
+        state.activeSlot = null;
+        renderInspector();
+        pushAllParams();
+        if (asset && !asset.builtin && host?.isReady()) {
+          reloadAssetWithClip(asset, clipName);
+        }
+      });
+      nativeClipsList.appendChild(btn);
+    }
+  }
+
+  function renderInspector() {
+    const asset = currentAsset();
+    const rig = asset?.rig || "static";
+    const isHumanoid = rig === "humanoid";
+    const isCustom = rig === "custom";
+    const isStatic = rig === "static";
+
+    topAssetName.textContent = asset?.name || "—";
+    renderBadge(topRigBadge, rig, false);
+
+    statusAssetId.textContent = asset?.path || asset?.id || "—";
+    renderBadge(statusRigBadge, rig, true);
+    statusMetrics.textContent = `${formatHeight(asset?.height_m)} · ${formatTris(asset?.tris)}`;
+
+    updateSeg(viewSeg, "view", state.view);
+    updateSeg(checkSeg, "check", state.check);
+
+    btnScaleRef.setAttribute("aria-pressed", state.scale_ref ? "true" : "false");
+    backdropLabel.textContent = BACKDROP_LABELS[state.backdrop] || "Mid";
+    btnBackdrop.disabled = state.check === 2;
+
+    iconPause.classList.toggle("hidden", state.paused);
+    iconPlay.classList.toggle("hidden", !state.paused);
+    playPauseLabel.textContent = state.paused ? "Play" : "Pause";
+    btnPlayPause.setAttribute("aria-pressed", state.paused ? "true" : "false");
+
+    // Motion panel by rig type
+    humanoidMotionList.classList.toggle("hidden", !isHumanoid);
+    staticMotionNote.classList.toggle("hidden", !isStatic);
+    motionModeRow.classList.toggle("hidden", isStatic);
+    motionCaption.textContent = isCustom ? `${asset.clips.length} clip${asset.clips.length === 1 ? "" : "s"}` : "";
+    for (const btn of humanoidMotionList.querySelectorAll("[data-walk]")) {
+      const active = !state.native_clip && Number(btn.dataset.walk) === state.walk_idx;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-checked", active ? "true" : "false");
+    }
+    updateSeg(motionSeg, "motion", state.motion);
+    btnHit.disabled = isStatic;
+    renderNativeClips(asset);
+
+    // Arms panel (dimmed for non-humanoids)
+    sectionArms.classList.toggle("is-disabled", !isHumanoid);
+    armsDisabledCaption.classList.toggle("hidden", isHumanoid);
+    updateSeg(postureSeg, "posture", state.arm_posture);
+    sliderArmSpace.disabled = !isHumanoid;
+    sliderArmSwing.disabled = !isHumanoid;
+    updateSliderVisuals();
+
+    // Compare A / B
+    const btnA = compareSeg.querySelector('[data-slot="A"]');
+    const btnB = compareSeg.querySelector('[data-slot="B"]');
+    btnA.disabled = !state.compareA;
+    btnB.disabled = !state.compareB;
+    btnSaveA.classList.toggle("saved", Boolean(state.compareA));
+    btnSaveB.classList.toggle("saved", Boolean(state.compareB));
+    updateSeg(compareSeg, "slot", state.activeSlot || "");
+    compareStatus.textContent =
+      state.compareA && state.compareB ? "A & B ready" : state.compareA ? "A saved" : state.compareB ? "B saved" : "";
+  }
+
+  function pushAllParams() {
+    if (!host) return;
+    host.setParam(PARAM.VIEW, state.view);
+    host.setParam(PARAM.CHECK, state.check);
+    host.setParam(PARAM.MOTION, state.motion);
+    host.setParam(PARAM.WALK_IDX, state.walk_idx);
+    host.setParam(PARAM.SPEED, state.speed);
+    host.setParam(PARAM.ARM_POSTURE, state.arm_posture);
+    host.setParam(PARAM.ARM_SPACE, state.arm_space);
+    host.setParam(PARAM.ARM_SWING, state.arm_swing / 100);
+    host.setParam(PARAM.PAUSED, state.paused ? 1 : 0);
+    host.setParam(PARAM.SCALE_REF, state.scale_ref ? 1 : 0);
+    host.setParam(PARAM.BACKDROP, state.backdrop);
+  }
+
+  function snapshotCompare() {
+    return {
+      walk_idx: state.walk_idx,
+      motion: state.motion,
+      speed: state.speed,
+      arm_posture: state.arm_posture,
+      arm_space: state.arm_space,
+      arm_swing: state.arm_swing,
+      view: state.view,
+      check: state.check,
+    };
+  }
+
+  function applyCompare(slot) {
+    const snap = slot === "A" ? state.compareA : state.compareB;
+    if (!snap) return;
+    state.walk_idx = snap.walk_idx;
+    state.motion = snap.motion;
+    state.speed = snap.speed;
+    state.arm_posture = snap.arm_posture;
+    state.arm_space = snap.arm_space;
+    state.arm_swing = snap.arm_swing;
+    state.view = snap.view;
+    state.check = snap.check;
+    state.activeSlot = slot;
+    renderInspector();
+    pushAllParams();
+  }
+
+  let activeFetchAbort = null;
+
+  async function reloadAssetWithClip(asset, clipName) {
+    if (!host || !host.isReady()) return;
+    const gen = host.nextLoadGen();
+    showLoading(`Loading ${clipName}…`);
+    try {
+      const resp = await fetch(`/api/asset/${encodeURIComponent(asset.id)}`, {
+        headers: authHeaders(),
+      });
+      if (!host.isCurrentGen(gen)) return;
+      if (!resp.ok) throw new Error(`Failed to fetch asset (${resp.status}).`);
+      const buf = new Uint8Array(await resp.arrayBuffer());
+      if (!host.isCurrentGen(gen)) return;
+      const sceneJson = buildSceneJson(asset, { glbFile: "asset.glb", clip: clipName });
+      const files = new Map([
+        ["asset.glb", buf],
+        ["scene.json", new TextEncoder().encode(JSON.stringify(sceneJson))],
+      ]);
+      const res = await host.loadScene(files, "scene.json");
+      if (res.stale) return;
+      if (!res.ok) showError(res.error || `Could not apply clip ${clipName}.`);
+    } catch (err) {
+      if (host.isCurrentGen(gen)) showError(err?.message || "Failed to load clip.");
+    } finally {
+      if (host.isCurrentGen(gen)) hideLoading();
+    }
+  }
+
+  async function selectAsset(id, { scrollIntoView = false } = {}) {
+    const asset = state.assets.find((a) => a.id === id);
+    if (!asset) return;
+
+    state.selectedId = asset.id;
+    state.native_clip = asset.rig === "custom" ? asset.clips[0] || "" : "";
+    if (asset.rig !== "humanoid" && state.arm_posture === 4) state.arm_posture = 0;
+    hideError();
+
+    // Update selection highlights immediately for snappy UI feedback.
+    for (const card of assetGrid.querySelectorAll(".asset-card")) {
+      const sel = card.dataset.id === asset.id;
+      card.classList.toggle("selected", sel);
+      card.setAttribute("aria-selected", sel ? "true" : "false");
+      if (sel && scrollIntoView) card.scrollIntoView({ block: "nearest" });
+    }
+    renderInspector();
+
+    if (!host || !host.isReady()) return;
+
+    if (activeFetchAbort) activeFetchAbort.abort();
+    const controller = new AbortController();
+    activeFetchAbort = controller;
+    const gen = host.nextLoadGen();
+    showLoading(`Loading ${asset.name}…`);
+
+    try {
+      const files = new Map();
+      if (!asset.builtin) {
+        const resp = await fetch(`/api/asset/${encodeURIComponent(asset.id)}`, {
+          headers: authHeaders(),
+          signal: controller.signal,
+        });
+        if (!resp.ok) throw new Error(`Failed to load ${asset.name} (${resp.status}).`);
+        const hdrRig = resp.headers.get("X-Asset-Rig");
+        const hdrHeight = resp.headers.get("X-Asset-Height");
+        const hdrClips = resp.headers.get("X-Asset-Clips");
+        const prevRig = asset.rig;
+        if (hdrRig) {
+          const r = hdrRig.toLowerCase();
+          if (r === "humanoid" || r === "custom" || r === "static") asset.rig = r;
+        }
+        if (hdrHeight && Number(hdrHeight) > 0) asset.height_m = Number(hdrHeight);
+        if (hdrClips !== null) {
+          const parsedClips = hdrClips
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (parsedClips.length) asset.clips = parsedClips;
+        }
+        if (asset.rig !== prevRig) renderAssetGrid();
+        const glbBytes = new Uint8Array(await resp.arrayBuffer());
+        if (!host.isCurrentGen(gen)) return;
+        const magicCheck = validateGlbMagic(glbBytes.buffer);
+        if (!magicCheck.ok) throw new Error(`${asset.name}: ${magicCheck.error}`);
+        files.set("asset.glb", glbBytes);
+      }
+
+      if (!host.isCurrentGen(gen)) return;
+      const sceneJson = buildSceneJson(asset, {
+        glbFile: "asset.glb",
+        clip: asset.rig === "custom" ? asset.clips[0] || "" : "",
+      });
+      files.set("scene.json", new TextEncoder().encode(JSON.stringify(sceneJson)));
+
+      const result = await host.loadScene(files, "scene.json");
+      if (result.stale) return;
+      if (!result.ok) {
+        showError(result.error || `Failed to load ${asset.name}.`);
+        return;
+      }
+      renderInspector();
+      pushAllParams();
+    } catch (err) {
+      if (err?.name === "AbortError") return;
+      if (host.isCurrentGen(gen)) {
+        showError(err?.message || `Failed to load ${asset.name}.`);
+      }
+    } finally {
+      if (host.isCurrentGen(gen)) hideLoading();
+    }
+  }
+
+  function stepSelection(delta) {
+    const list = filteredAssets();
+    if (!list.length) return;
+    const idx = list.findIndex((a) => a.id === state.selectedId);
+    const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(list.length - 1, idx + delta));
+    if (list[nextIdx] && list[nextIdx].id !== state.selectedId) {
+      selectAsset(list[nextIdx].id, { scrollIntoView: true });
+    }
+  }
+
+  async function handleDroppedFile(file) {
+    if (!file) return;
+    if (!file.name.toLowerCase().endsWith(".glb")) {
+      showError("Only .glb (glTF 2.0 binary) files are supported.");
+      return;
+    }
+    hideError();
+    showLoading(`Uploading ${file.name}…`);
+    try {
+      const buffer = await file.arrayBuffer();
+      const check = validateGlbMagic(buffer);
+      if (!check.ok) {
+        showError(check.error);
+        return;
+      }
+      const resp = await fetch("/api/upload", {
+        method: "POST",
+        headers: authHeaders({
+          "Content-Type": "model/gltf-binary",
+          "X-Filename": file.name,
+        }),
+        body: buffer,
+      });
+      if (!resp.ok) throw new Error(`Upload failed (${resp.status}).`);
+      const uploaded = normalizeAsset(await resp.json());
+      state.assets = [uploaded, ...state.assets.filter((a) => a.id !== uploaded.id)];
+      updateProjectDropdown();
+      renderAssetGrid();
+      await selectAsset(uploaded.id, { scrollIntoView: true });
+    } catch (err) {
+      showError(err?.message || "Failed to upload GLB.");
+    } finally {
+      hideLoading();
+    }
+  }
+
+  async function copyRecipe() {
+    const text = formatAgentRecipe(state, currentAsset());
+    let copied = false;
+    if (navigator.clipboard?.writeText) {
+      try {
+        await navigator.clipboard.writeText(text);
+        copied = true;
+      } catch {
+        copied = false;
+      }
+    }
+    if (copied) {
+      copyFallback.classList.add("hidden");
+      btnCopy.classList.add("copied");
+      iconCopy.classList.add("hidden");
+      iconCheck.classList.remove("hidden");
+      copyLabel.textContent = "Copied recipe!";
+      clearTimeout(copyResetTimer);
+      copyResetTimer = setTimeout(() => {
+        btnCopy.classList.remove("copied");
+        iconCopy.classList.remove("hidden");
+        iconCheck.classList.add("hidden");
+        copyLabel.textContent = "Copy for Agent";
+      }, 2000);
+    } else {
+      copyFallbackText.value = text;
+      copyFallback.classList.remove("hidden");
+      copyFallbackText.focus();
+      copyFallbackText.select();
+    }
+    return text;
+  }
+
+  // Event wiring: Topbar
+  viewSeg.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-view]");
+    if (!btn) return;
+    state.view = Number(btn.dataset.view);
+    state.activeSlot = null;
+    renderInspector();
+    host?.setParam(PARAM.VIEW, state.view);
+  });
+
+  checkSeg.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-check]");
+    if (!btn) return;
+    state.check = Number(btn.dataset.check);
+    state.activeSlot = null;
+    renderInspector();
+    host?.setParam(PARAM.CHECK, state.check);
+  });
+
+  btnScaleRef.addEventListener("click", () => {
+    state.scale_ref = state.scale_ref ? 0 : 1;
+    renderInspector();
+    host?.setParam(PARAM.SCALE_REF, state.scale_ref);
+  });
+
+  btnBackdrop.addEventListener("click", () => {
+    if (btnBackdrop.disabled) return;
+    state.backdrop = (state.backdrop + 1) % BACKDROP_LABELS.length;
+    renderInspector();
+    host?.setParam(PARAM.BACKDROP, state.backdrop);
+  });
+
+  btnResetView.addEventListener("click", () => {
+    host?.trigger(CMD.RESET_CAMERA);
+  });
+
+  // Event wiring: Left Pane
+  searchInput.addEventListener("input", () => {
+    state.filterSearch = searchInput.value;
+    renderAssetGrid();
+  });
+
+  projectFilter.addEventListener("change", () => {
+    state.filterProject = projectFilter.value;
+    renderAssetGrid();
+  });
+
+  rigFilters.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-rig]");
+    if (!btn) return;
+    state.filterRig = btn.dataset.rig;
+    for (const chip of rigFilters.querySelectorAll(".filter-chip")) {
+      const active = chip.dataset.rig === state.filterRig;
+      chip.classList.toggle("active", active);
+      chip.setAttribute("aria-selected", active ? "true" : "false");
+    }
+    renderAssetGrid();
+  });
+
+  // Event wiring: Viewport playback
+  btnPlayPause.addEventListener("click", () => {
+    state.paused = !state.paused;
+    renderInspector();
+    host?.setParam(PARAM.PAUSED, state.paused ? 1 : 0);
+  });
+
+  // Event wiring: Drag & drop (window-wide with depth counter so zero flicker)
+  const hasFiles = (dt) => Boolean(dt && Array.from(dt.types || []).includes("Files"));
+  window.addEventListener("dragenter", (e) => {
+    if (!hasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepth++;
+    dropOverlay.classList.remove("hidden");
+  });
+  window.addEventListener("dragover", (e) => {
+    if (!hasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+  });
+  window.addEventListener("dragleave", (e) => {
+    if (!hasFiles(e.dataTransfer)) return;
+    dragDepth = Math.max(0, dragDepth - 1);
+    if (dragDepth === 0) dropOverlay.classList.add("hidden");
+  });
+  window.addEventListener("drop", (e) => {
+    if (!hasFiles(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepth = 0;
+    dropOverlay.classList.add("hidden");
+    const file = e.dataTransfer.files?.[0];
+    if (file) handleDroppedFile(file);
+  });
+
+  // Event wiring: Right Pane
+  humanoidMotionList.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-walk]");
+    if (!btn) return;
+    state.walk_idx = Number(btn.dataset.walk);
+    state.native_clip = "";
+    state.activeSlot = null;
+    renderInspector();
+    host?.setParam(PARAM.WALK_IDX, state.walk_idx);
+  });
+
+  motionSeg.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-motion]");
+    if (!btn) return;
+    state.motion = Number(btn.dataset.motion);
+    state.activeSlot = null;
+    renderInspector();
+    host?.setParam(PARAM.MOTION, state.motion);
+  });
+
+  btnHit.addEventListener("click", () => {
+    host?.trigger(CMD.HIT);
+  });
+
+  postureSeg.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-posture]");
+    if (!btn || sectionArms.classList.contains("is-disabled")) return;
+    state.arm_posture = Number(btn.dataset.posture);
+    state.activeSlot = null;
+    renderInspector();
+    host?.setParam(PARAM.ARM_POSTURE, state.arm_posture);
+  });
+
+  function bindSlider(input, key, paramId, scale = 1, defaultVal = 0) {
+    input.addEventListener("input", () => {
+      state[key] = Number(input.value);
+      state.activeSlot = null;
+      updateSliderVisuals();
+      host?.setParam(paramId, state[key] * scale);
+    });
+    input.addEventListener("dblclick", () => {
+      state[key] = defaultVal;
+      state.activeSlot = null;
+      updateSliderVisuals();
+      host?.setParam(paramId, state[key] * scale);
+    });
+  }
+
+  bindSlider(sliderSpeed, "speed", PARAM.SPEED, 1, 1.0);
+  bindSlider(sliderArmSpace, "arm_space", PARAM.ARM_SPACE, 1, 0.0);
+  bindSlider(sliderArmSwing, "arm_swing", PARAM.ARM_SWING, 0.01, 100);
+
+  btnSaveA.addEventListener("click", () => {
+    state.compareA = snapshotCompare();
+    state.activeSlot = "A";
+    renderInspector();
+  });
+
+  btnSaveB.addEventListener("click", () => {
+    state.compareB = snapshotCompare();
+    state.activeSlot = "B";
+    renderInspector();
+  });
+
+  compareSeg.addEventListener("click", (e) => {
+    const btn = e.target.closest("[data-slot]");
+    if (!btn || btn.disabled) return;
+    applyCompare(btn.dataset.slot);
+  });
+
+  noteInput.addEventListener("input", () => {
+    state.note = noteInput.value;
+  });
+
+  btnCopy.addEventListener("click", () => {
+    copyRecipe();
+  });
+
+  // Keyboard shortcuts
+  window.addEventListener("keydown", (e) => {
+    const tag = e.target?.tagName;
+    const inText = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.target?.isContentEditable;
+
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      searchInput.focus();
+      searchInput.select();
+      return;
+    }
+
+    if (e.key === "Escape" && inText) {
+      e.target.blur();
+      return;
+    }
+
+    if (inText) return;
+
+    if (e.key === "/") {
+      e.preventDefault();
+      searchInput.focus();
+      return;
+    }
+
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      stepSelection(-1);
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      stepSelection(1);
+      return;
+    }
+    if (e.code === "Space") {
+      e.preventDefault();
+      state.paused = !state.paused;
+      renderInspector();
+      host?.setParam(PARAM.PAUSED, state.paused ? 1 : 0);
+      return;
+    }
+
+    const lower = e.key.toLowerCase();
+    if (lower === "v") {
+      state.view = (state.view + 1) % VIEW_KEYS.length;
+      state.activeSlot = null;
+      renderInspector();
+      host?.setParam(PARAM.VIEW, state.view);
+    } else if (lower === "c") {
+      state.check = (state.check + 1) % CHECK_KEYS.length;
+      state.activeSlot = null;
+      renderInspector();
+      host?.setParam(PARAM.CHECK, state.check);
+    } else if (lower === "h") {
+      host?.trigger(CMD.HIT);
+    } else if (lower === "r") {
+      host?.trigger(CMD.RESET_CAMERA);
+    } else if (e.key >= "1" && e.key <= "5" && currentAsset()?.rig === "humanoid") {
+      state.walk_idx = Number(e.key) - 1;
+      state.native_clip = "";
+      state.activeSlot = null;
+      renderInspector();
+      host?.setParam(PARAM.WALK_IDX, state.walk_idx);
+    }
+  });
+
+  // Expose deterministic debug handle for headless verification.
+  window.__B3D_STUDIO = {
+    getState: () => ({ ...state, asset: currentAsset() }),
+    getAssets: () => state.assets.map((a) => ({ ...a })),
+    selectAsset: (id) => selectAsset(id, { scrollIntoView: true }),
+    setParam: (keyId, val) => host?.setParam(keyId, val) ?? false,
+    trigger: (cmdId) => host?.trigger(cmdId) ?? false,
+    tell: () => host?.tell() ?? null,
+    getRecipe: () => formatAgentRecipe(state, currentAsset()),
+    copyRecipe: () => copyRecipe(),
+  };
+
+  async function loadAssetCatalog() {
+    try {
+      const resp = await fetch("/api/assets", { headers: authHeaders() });
+      if (!resp.ok) throw new Error(`Catalog request failed (${resp.status}).`);
+      const data = await resp.json();
+      const rawAssets = Array.isArray(data?.assets) ? data.assets : [];
+      state.assets = rawAssets.map(normalizeAsset);
+      state.projects = Array.isArray(data?.projects) ? data.projects.map(String) : [];
+      state.vaultAvailable = Boolean(data?.vault_available);
+    } catch {
+      state.assets = BUILTIN_ASSETS.map(normalizeAsset);
+      state.projects = ["Built-in"];
+      state.vaultAvailable = false;
+    }
+    if (!state.assets.length) {
+      state.assets = BUILTIN_ASSETS.map(normalizeAsset);
+    }
+    updateProjectDropdown();
+    renderAssetGrid();
+    state.selectedId = state.assets[0].id;
+    renderInspector();
+  }
+
+  async function boot() {
+    await loadAssetCatalog();
+    if (!host) return;
+    try {
+      await host.initWasm("./studio.wasm");
+      await selectAsset(state.selectedId);
+    } catch (err) {
+      showError(err?.message || "Could not start Blood Studio Wasm runtime.");
+    }
+  }
+
+  boot();
+}
+
+if (typeof document !== "undefined" && document.getElementById("gl")) {
+  initStudio();
+}
