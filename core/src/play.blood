@@ -65,6 +65,21 @@ pub struct Sample {
     pub lost: f32 = 0.0
     /// Give selected actors a distinct marker without changing bar layout.
     pub marked: bool = false
+    /// Optional Node.track of the owner. A lifted meter keeps a short
+    /// leader to its original projection. Zero leaves it unassociated.
+    pub track: u32 = 0
+    /// Portion of the normal width to reserve and draw (0.5 to 1).
+    pub span: f32 = 1.0
+    /// Extend the leader below the bar's anchor by this many world units.
+    pub leader: f32 = 0.0
+}
+
+/// Vertical distance from a tracked bar to its leader tip, in viewport heights.
+pub fn HudBar.lift(b: HudBar, camera: Camera, aspect: f32, uv: math.Vec2) -> f32 {
+    if b.track == 0 { return 0.0 }
+    let tip = b.world.sub(math.Vec3.Y.scale(b.leader.max(0.0)))
+    if project(camera,aspect,tip) is .Some(p) { return (p.y-uv.y).max(0.0) }
+    0.0
 }
 /// World-space projected floating popup label.
 pub struct HudPop {
@@ -122,7 +137,7 @@ pub fn Hud.project_bars(h: Hud, camera: Camera, aspect: f32) -> Vec<(HudBar, mat
     for b in h.bars {
         if project(camera, aspect, b.world) is .Some(p) {
             if p.x < -0.05 || p.x > 1.05 || p.y < -0.05 || p.y > 1.05 { continue }
-            shown.push((b, math.Vec2.new(p.x, p.y)))
+            shown.push((HudBar { span: b.span.max(0.5).min(1.0), ..b }, math.Vec2.new(p.x, p.y)))
             if h.bar_space.x <= 0.0 { continue }
             let at = shown.len() - 1
             while at > 0 && shown[at-1].1.y < p.y {
@@ -137,8 +152,9 @@ pub fn Hud.project_bars(h: Hud, camera: Camera, aspect: f32) -> Vec<(HudBar, mat
     for i in 0..shown.len() {
         let (bar, p) = shown[i]
         for j in 0..i {
-            let q = shown[j].1
-            if (q.x-p.x).abs() < h.bar_space.x { p.y = p.y.min(q.y - h.bar_space.y * aspect) }
+            let (other,q) = shown[j]
+            let width = 0.5*(bar.span + other.span)*h.bar_space.x
+            if (q.x-p.x).abs() < width { p.y = p.y.min(q.y - h.bar_space.y * aspect) }
         }
         shown[i] = (bar,p)
     }
@@ -152,7 +168,7 @@ pub fn Hud.project_pops(h: Hud, camera: Camera, aspect: f32, width: f32, bars: [
     let taken: Vec<(math.Vec2, math.Vec2)> = []
     let i = std.num.min(16u64,h.pops.len())
     if i > 0 && h.bar_space.x > 0.0 {
-        for (_, uv) in bars { taken.push((uv,h.bar_space)) }
+        for (b, uv) in bars { taken.push((uv,math.Vec2.new(h.bar_space.x*b.span,h.bar_space.y))) }
     }
     while i > 0 {
         i -= 1
@@ -213,6 +229,30 @@ test "projected bars only move to clear neighbours and retain their health" {
     assert bars[1].1.y < 0.486 && bars[3].1.y < 0.466
 }
 
+test "tracked bars reserve their actual width and keep a leader on the moving owner" {
+    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let base = HudBar { world: math.Vec3.ZERO, pct: 0.7, track: 0xffffffe1, span: 0.5 }
+    let h = Hud { bars: [
+        HudBar { world: math.Vec3.new(0.09,0.0,0.0), track: 4, ..base },
+        base,
+        HudBar { track: 5, pct: 0.12, marked: true, span: 1.0, ..base }
+    ], bar_space: math.Vec2.new(0.04,0.01) }
+    let a = h.project_bars(cam,2.0)
+    // At 2.25% of the width, two half bars fit; a full one would not.
+    assert a.len() == 3 && a[0].1.y == 0.5 && a[1].1.y == 0.5
+    assert a[1].0.track == 0xffffffe1 && a[2].0.marked && a[2].0.pct == 0.12
+    assert (a[2].0.lift(cam,2.0,a[2].1)-0.02).abs() < 0.00001
+    h.bars[2].world.y = -0.01
+    let b = h.project_bars(cam,2.0)
+    assert b[0].0.track == 5 && b[0].0.lift(cam,2.0,b[0].1) == 0.0
+    assert b[2].0.track == base.track && b[2].0.pct == 0.7
+    assert (b[2].0.lift(cam,2.0,b[2].1)-0.015).abs() < 0.00001
+    h.bars[2].leader = 0.25
+    let c = h.project_bars(cam,2.0)
+    assert c[0].1 == b[0].1
+    assert (c[0].0.lift(cam,2.0,c[0].1)-0.125).abs() < 0.00001
+}
+
 /// The game owns the format. Hosts move one bounded UTF-8 record at a time.
 pub const SAVE_BYTES: u64 = 16384
 
@@ -222,6 +262,8 @@ pub struct Stage {
     pub progress: str = ""
     pub save_pending: bool = false
     pub save_failed: bool = false
+    /// Handle Escape as key 27 instead of closing the desktop game window.
+    pub capture_escape: bool = false
     pub scene: Scene
     pub set: Session
     pub cast: Cast
@@ -404,6 +446,15 @@ pub fn rehearse<G: Game>(path: str, script: str, out: str) -> std.json.Value nee
 /// offsets in a single run and stop at the last, even part way through a
 /// held key. Only the last pose needs a GPU if a picture was requested.
 pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
+    let (state, _) = s.play_script<G>(script, offsets, Input {}.aspect)?
+    if out != "" { s.save_frame(out,1280,720,false)? }
+    state
+}
+
+/// Drive gameplay without a renderer. The host can use the final pointer
+/// position and the same aspect ratio to lay out a replay picture.
+pub fn Stage.play_script<G: Game>(mut s: Stage, script: str, offsets: [u64], aspect: f32) -> (std.json.Value, math.Vec2) fails { Fault } {
+    if !aspect.is_finite() || aspect <= 0.0 { fail bad("expected a positive aspect ratio") }
     let actions = moves(script)?
     let stop: u64 = 0
     for a in actions { stop += a.ticks }
@@ -415,6 +466,7 @@ pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]
     let elapsed: u64 = 0
     let g = G.start(mut s)?
     let before: Vec<u8> = []
+    let mouse = Input {}.mouse
     for a in actions {
         if elapsed == stop { break }
         for t in 0..std.num.min(a.ticks,stop-elapsed) {
@@ -423,23 +475,35 @@ pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]
                 frames.push(s.snapshot(hash, g.tell()).done())
             }
             let click: u8 = if t == 0 { a.click } else { 0 }
-            let i = Input { mouse: a.mouse, clicked: click, buttons: click }
+            mouse = a.mouse
+            let i = Input { mouse, aspect, clicked: click, buttons: click }
             for k in a.keys { i.keys[k.to_u64()] = if t == 0 && !before.contains(k) { 3 } else { 1 } }
             s.tick<G>(mut g, i)
             elapsed += 1
         }
         before = a.keys.clone()
     }
-    let posed = pose(s.scene, s.set.lib, s.cast)
-    if out != "" {
-        let (w, h) = (1280u32, 720u32)
-        let shot = image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8) }
-        draw(s.scene, s.set.lib, posed, boxes(posed, s.set.lib), mut s.set.sent, Shot { w, h, passes: 32, camera: s.scene.camera, marks: s.marks }, mut shot.pixels)?
-        let png = try { image.png_encode(shot)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
-        write_file(out, png)?
-    }
-    let end = s.snapshot(posed.hash, g.tell()).done()
-    if offsets.len() == 0 { return end }
+    let end = s.snapshot(pose(s.scene, s.set.lib, s.cast).hash, g.tell()).done()
+    if offsets.len() == 0 { return (end,mouse) }
     frames.push(move end)
-    list(move frames)
+    (list(move frames),mouse)
+}
+
+pub fn game_picture_size(w: u64, h: u64) -> bool {
+    w >= 64 && h >= 48 && w <= 4096 && h <= 4096 && w*h <= 8388608
+}
+
+/// A live frame uses the window's single-pass renderer. A still picture
+/// uses the replay camera's 32 samples.
+pub fn Stage.save_frame(mut s: Stage, out: str, w: u32, h: u32, live: bool) needs { std.sys.Fs, Gpu } fails { Fault } {
+    if !game_picture_size(w.to_u64(),h.to_u64()) { fail bad("invalid game picture dimensions") }
+    let shot = image.Image { w, h, pixels: Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8) }
+    if live {
+        s.draw_game(w,h,mut shot.pixels)?
+    } else {
+        let posed = pose_frame(s.scene,s.set.lib,s.cast,false)
+        draw(s.scene, s.set.lib, posed, boxes(posed, s.set.lib), mut s.set.sent, Shot { w, h, passes: 32, camera: s.scene.camera, marks: s.marks }, mut shot.pixels)?
+    }
+    let png = try { image.png_encode(shot)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
+    write_file(out, png)?
 }

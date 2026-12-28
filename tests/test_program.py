@@ -221,6 +221,31 @@ def check_silhouette(test, row):
     test.assertLess(wall[0] + wall[1], 6)
 
 
+def priority_wall():
+    actors, scene = behind_wall()
+    # Behind the wall, the red priority actor must win even when it
+    # comes after green. Behind another actor, red must still appear.
+    actors[1]["material"]["silhouette"] = "#00ff00"
+    for i in (2, 4):
+        actors[i]["material"]["silhouette_priority"] = True
+    # Protect a visible priority actor from a second priority actor.
+    actors.append(dict(actors[4], id="front", position=[1.5, 0, 2]))
+    actors.append(dict(actors[4], id="back", position=[1.5, 0, -.5]))
+    return actors, scene
+
+
+def check_priority(test, row):
+    single, pair, through, front = (row[x] for x in (40, 80, 120, 160))
+    test.assertGreater(single[0], 65)
+    for i in range(3):
+        test.assertAlmostEqual(pair[i], single[i], delta=3)
+    test.assertGreater(through[0], 65)
+    test.assertGreater(through[1], 100)
+    test.assertLess(through[2], 6)
+    test.assertGreater(front[1], 120)
+    test.assertLess(front[0] + front[2], 6)
+
+
 def check_glass(test, row):
     # The marked green actor contributes through a blue pane. Neither
     # the glass nor the geometry behind it should add any red tint.
@@ -345,6 +370,34 @@ def check_spot(test, row):
 
 
 class Pictures(Program):
+    def test_opaque_pipelines_preserve_winding_cutouts_and_draw_order(self):
+        # A skinned board faces +Z. Reflecting X reverses its winding
+        # without reversing its front. Turning it around hides that side.
+        glow = dict(emissiveFactor=[.55, 0, 0], pbrMetallicRoughness=dict(metallicFactor=0, baseColorFactor=[0, 0, 0, 1]))
+        board(self.dir / "front.glb", skin=True, **glow)
+        board(self.dir / "both.glb", doubleSided=True, **glow)
+        board(self.dir / "cut.glb", alphaMode="MASK", alphaCutoff=.5, emissiveFactor=[1, 0, 0],
+              pbrMetallicRoughness=dict(metallicFactor=0, baseColorFactor=[0, 0, 0, .25]))
+        nodes = []
+        for i, (name, flip, yaw) in enumerate([("front", 1, 0), ("front", -1, 0), ("front", -1, 180),
+                                               ("both", 1, 180), ("cut", 1, 0), ("front", 1, 0)]):
+            nodes.append(dict(id=f"panel{i}", position=[2*i-5, 0, 0], scale=[flip, 1, 1],
+                              rotation=[0, yaw, 0], shape=dict(kind="model", file=f"{name}.glb")))
+        nodes[-1]["material"] = dict(opacity=0)
+        # Same depth, later submission. Sorting by pipeline would let
+        # the green board win over one of the original red faces.
+        for i, name in [(0, "both"), (3, "front")]:
+            nodes.append(dict(id=f"late{i}", position=nodes[i]["position"], material=dict(glow="#00ff00"),
+                              shape=dict(kind="model", file=f"{name}.glb")))
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=nodes, floor=dict(show=False),
+            camera=dict(eye=[0, 1, 8], target=[0, 1, 0], ortho=1.5), sun=dict(intensity=0),
+            environment=dict(ambient=0, bloom=0, horizon="#000000", zenith="#000000", ground="#000000"))))
+        row = pixels(self.draw(width=240, height=60, passes=1))[30]
+        for i, visible in enumerate([True, True, False, True, False, False]):
+            r, g, b = row[20+40*i]
+            self.assertLess(g+b, 10, i)
+            self.assertTrue(r > 170 if visible else r < 10, (i, r))
+
     def test_an_offscreen_wall_casts_into_an_empty_view(self):
         # At this angle a 3 m wall beyond the right edge shades the
         # centre of the floor. Its part must remain in the sun view.
@@ -363,6 +416,13 @@ class Pictures(Program):
                                               environment=dict(ambient=0, bloom=0), **scene)))
         for passes in (1, 4):
             check_silhouette(self, pixels(self.draw(width=200, height=120, passes=passes))[60])
+
+    def test_priority_silhouette(self):
+        actors, scene = priority_wall()
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=actors, floor=dict(show=False),
+                                              environment=dict(ambient=0, bloom=0), **scene)))
+        for passes in (1, 4):
+            check_priority(self, pixels(self.draw(width=200, height=120, passes=passes))[60])
 
     def test_glass_is_not_an_opaque_silhouette_blocker(self):
         actors, scene = behind_wall()
@@ -964,7 +1024,7 @@ class Doors(Program):
                      "material": {"water": {"filter": "#4795ad", "caustics": 0.38}, "mirror_y": 0.0}}),
             ("add", {"id": "top", "shape": {"kind": "box", "size": [0.3, 0.3, 0.3], "bevel": 0.03}, "on": "rock", "material": {"prism": {"ior": 1.5, "filter": "#cdeeff"}}, "motion": [{"kind": "spin", "amount": 90}]}),
             ("edit", {"changes": [{"do": "transform", "id": "top", "turn": [0, 10, 0]},
-                                  {"do": "update", "id": "rock", "material": {"color": "#667788", "silhouette": "#ff9748"}},
+                                  {"do": "update", "id": "rock", "material": {"color": "#667788", "silhouette": "#ff9748", "silhouette_priority": True}},
                                   BALL, {"do": "transform", "id": "ball", "move": [2, 1, 0]},
                                   {"do": "update", "id": "ball", "material": {"translucency": 0.3, "transmission_color": "#d07744", "clearcoat": 0.8, "coat_roughness": 0.2}}]}),
             ("camera", {"fit": "scene", "azimuth": 40, "aperture": 0.16, "focus": 6}), ("light", {"id": "sun", "elevation": 25, "shadow_center": [1, 0, 0], "shadow_radius": 4}),
@@ -997,7 +1057,9 @@ class Doors(Program):
                         words += [f"--{k}"] if v is True else [f"--{k}", v if isinstance(v, str) else json.dumps(v)]
                     answers.append(cli(*words, ok=name != "add" or args != {"id": "top"}))
             saved = json.loads((home / "s.json").read_text())
-            self.assertEqual(next(n for n in saved["nodes"] if n["id"] == "rock")["material"]["silhouette"], "#ff9748")
+            paint = next(n for n in saved["nodes"] if n["id"] == "rock")["material"]
+            self.assertEqual(paint["silhouette"], "#ff9748")
+            self.assertIs(paint["silhouette_priority"], True)
             for a in answers:
                 a.pop("stats", None)
             sides[door] = json.dumps(answers).replace(str(home), ""), [(home / f).read_bytes() for f in ("s.json", "render.png", "turnaround.png")]
@@ -1010,6 +1072,11 @@ class Doors(Program):
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
         self.assertEqual(len(listed), 22)
+        for name in ("add", "update"):
+            tool = next(t for t in listed if t["name"] == name)
+            self.assertIn("silhouette_priority", tool["description"] if name == "add" else
+                          tool["inputSchema"]["properties"]["material"]["description"])
+            self.assertIn("silhouette_priority", subprocess.check_output([PROGRAM, name, "--help"], text=True))
         sequence = next(t for t in listed if t["name"] == "sequence")["inputSchema"]
         self.assertEqual(sequence["required"], ["report"])
         self.assertEqual(sequence["properties"]["expect"]["type"], "object")

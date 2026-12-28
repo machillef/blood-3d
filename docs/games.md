@@ -88,8 +88,9 @@ s.scene.camera.eye = g.walker.at.add(math.Vec3.new(0.0, 6.0, 7.0))
   choice of effects to the game. Compare both modes at the same ticks;
   reduced-mode snapshots include `reducedMotion: true`.
 - A `b3d.HudButton` produces the same key used by scripts. Give every
-  essential action a keyboard binding. The native window lacks browser
-  HUD and Web Audio. Try `s.tone(1, 440.0, 660.0, 0.2, 0.2, 0.0)` after
+  essential action a keyboard binding. The [native HUD](native-hud.md)
+  uses text and colour. For [native sound](native-sound.md), opt in at
+  the entry point. Try `s.tone(1, 440.0, 660.0, 0.2, 0.2, 0.0)` after
   a click or key press. See [effects and sound banks](../README.md#browser-game-tools).
 - Use `s.checkpoint(value)` with a string. On the next start read
   `s.progress` and handle empty or damaged records. Native replay takes
