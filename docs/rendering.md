@@ -180,6 +180,23 @@ of the initial scene; `ready` includes manual link checks and browser
 input registration. Both precede the requested replay preset and script.
 Neither measures when the monitor finished presenting the image.
 
+### Repeated parts
+
+In the WebGL colour pass, up to eight copies of the same surface can
+share a draw. Transforms and base colours can vary per instance. A
+different surface finish, winding or glow starts a separate group.
+For a rigid mesh with several parts, the next copy often comes after
+other surfaces. The renderer looks ahead up to eight entries past a
+break in the group. A copy can move forward only when its projected
+box misses every intervening box at the current render size. A box
+crossing the eye plane reserves the whole frame. Skins and prisms
+block this reordering. Blended surfaces keep their separate depth sort.
+
+Use `--inspect` to check which surface wins a depth tie. The ownership
+pass follows the colour order. Use a separate `--profile` run to count
+draws and triangles, then measure live intervals without profiling.
+Fewer calls do not guarantee a shorter frame.
+
 ## Compare lighting, materials and poses at a frozen tick
 
 In an offline build at `#manual`, run

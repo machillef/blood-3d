@@ -483,6 +483,53 @@ chromium.launch = options => {
             for channel, level in enumerate(row[k * 40 + 20][:3]):
                 self.assertLess(abs(level - (255 if channel == k % 3 else 0)), 3, (k, channel))
 
+    def test_interleaved_surfaces_keep_coplanar_winners_and_instance_paint(self):
+        # A2 covers B0, not B1. A check against only the most recent
+        # intervening surface would put B0 in front of A2.
+        for i in range(6):
+            for name, y, size in (("a", .6, .8), ("b", -.6, .6)):
+                color = ("#ff0000", "#00ff00") if name == "a" else ("#0000ff", "#ffff00")
+                self.nodes.append(dict(id=f"{name}{i}", shape=dict(kind="box", size=[size, size, .2], bevel=0),
+                                       position=[-2.5, -.6, 0] if (name, i) == ("a", 2) else [i-2.5, y, 0],
+                                       scale=[.5 if i == 1 else -1 if i == 5 else 1, 1, 1],
+                                       material=dict(color=color[i % 2], glow="#ff0000" if name == "a" else "#0000ff",
+                                                     roughness=.8 if i == 3 else .4, clearcoat=.5 if name == "b" else 0)))
+        # Glass is submitted in a later pass. The second pane must stay on top.
+        for i, glow in enumerate(("#ff0000", "#0000ff")):
+            self.nodes.insert(7+i*3, dict(id=f"glass{i}", shape=dict(kind="box", size=[.6, .6, .2], bevel=0),
+                                          position=[-.5, .6, 0], material=dict(glow=glow, opacity=.5)))
+        image = self.picture("240x120", None, inspect="a2,b0", quality="low", sun=dict(intensity=0),
+                             camera=dict(eye=[0, 0, 7], target=[0, 0, 0], ortho=1.5))
+        front, back = json.loads((self.dir / "report.json").read_text())["frames"][0]["coverage"]["subjects"]
+        self.assertEqual(front["visible"], 32*32)
+        self.assertEqual(back["blockedBy"], [dict(node="a2", pixels=24*24)])
+        self.assertGreater(image[72][20][0], image[72][20][2] + 100)
+        self.assertLess(max(image[20][72][:3]), 10)  # scaled A1
+        r, g, b = image[20][100][:3]
+        self.assertGreater(b, r+20)
+        self.assertGreater(r, g+20)
+
+        # Profile separately. A3 and B3 have a different material, and
+        # A5 and B5 reverse winding. Neither may use the preceding group.
+        subprocess.run(["node", "tools/web-frame.mjs", self.dir / "study.html", self.dir,
+                        "--size", "240x120", "--quality", "low", "--views", "albedo,roughness,lit", "--profile", "1"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        base = pixels(self.dir / "albedo-0000.png")
+        for y, expected in ((20, "rg-grg"), (72, "rybyby")):
+            for i, color in enumerate(expected):
+                if color == "-":
+                    continue
+                self.assertEqual(tuple(v > 100 for v in base[y][20+40*i][:3]),
+                                 (color in "ry", color in "gy", color == "b"), (i, y, color))
+        rough = pixels(self.dir / "roughness-0000.png")[72]
+        for i in range(6):
+            self.assertAlmostEqual(rough[20+40*i][0], 255*(.8 if i == 3 else .4), delta=3)
+        calls = json.loads((self.dir / "report.json").read_text())["profile"]["calls"]
+        # Shadow and depth each submit two batches and one mirrored draw.
+        # Colour batches A0/1/4 and B0/1/2/4. A2, the two overrides,
+        # the two mirrored draws and both glass panes stay separate.
+        self.assertEqual((calls["drawElementsInstanced"], calls["drawElements"]), (6, 9))
+
     def test_local_shadows_cross_cube_edges_and_leave_fill_lights_alone(self):
         # A vertical post between the lamp and the wall. View it from the
         # other side, clear of its own shadow. The centre ray is on -X/-Z.
