@@ -1,0 +1,136 @@
+/// Reduce camera-depth and isolated node masks to per-actor measurements.
+namespace b3d
+
+/// The input image is bottom-up RGBA, one-based node indices in RGB.
+/// Spread adjacent ids across the colour cube for the inspection image.
+pub fn mask_rgb(id: u64) -> u32 { ((id * 0x9e3779) & 0xffffff).to_u32() }
+
+priv struct Region {
+    x: u64, y: u64, right: u64 = 0, bottom: u64 = 0, pixels: u64 = 0
+}
+priv fn Region.add(mut r: Region, x: u64, y: u64) {
+    r.pixels += 1
+    r.x = std.num.min(r.x, x)
+    r.y = std.num.min(r.y, y)
+    r.right = std.num.max(r.right, x+1)
+    r.bottom = std.num.max(r.bottom, y+1)
+}
+priv fn Region.rect(r: Region) -> std.json.Value {
+    if r.pixels == 0 { return .Null }
+    list([count(r.x), count(r.y), count(r.right-r.x), count(r.bottom-r.y)])
+}
+
+/// Largest square wholly inside a visible silhouette. The centre of the
+/// bounding box can lie between limbs or behind a different actor.
+@derive(Copy) struct Target {
+    x: u64 = 0, y: u64 = 0, side: u64 = 0
+}
+fn Target.offer(mut t: Target, x: u64, y: u64, side: u64) {
+    if side > t.side { t = Target { x: x+1-side, y: y+1-side, side } }
+}
+fn Target.json(t: Target) -> std.json.Value {
+    if t.side == 0 { .Null } else { list([count(t.x),count(t.y),count(t.side)]) }
+}
+
+/// One row of (owner, square side) pairs, with a blank left margin. A
+/// square extends by one if all three neighbours have the same owner.
+struct Squares { row: Vec<(u32,u64)>, diagonal: (u32,u64) }
+fn Squares.extend(mut s: Squares, x: u64, owner: u32) -> u64 {
+    let (left,up) = (s.row[x],s.row[x+1])
+    let side = if owner == 0 { 0u64 }
+        else if left.0 == owner && up.0 == owner && s.diagonal.0 == owner {
+            1+std.num.min(std.num.min(left.1,up.1),s.diagonal.1)
+        } else { 1 }
+    s.diagonal = up
+    s.row[x+1] = (owner,side)
+    side
+}
+
+/// Conservative readback rectangle in bottom-left framebuffer coordinates.
+/// Project the posed box with the actual camera matrix. When a corner crosses
+/// the eye, the projected corners no longer bound the clipped surface.
+pub fn readback_box(box: math.Aabb, matrix: [f32], w: u64, h: u64) -> [u64; 4] {
+    if !some(box) { return [0; 4] }
+    let rows = [math.Vec4.new(matrix[j],matrix[j+4],matrix[j+8],matrix[j+12]) for j in 0u64..4]
+    let (width,height) = (w.to_f32(),h.to_f32())
+    let lo = math.Vec2.new(width,height)
+    let hi = math.Vec2.ZERO
+    for x in [box.min.x,box.max.x] { for y in [box.min.y,box.max.y] { for z in [box.min.z,box.max.z] {
+        let p = math.Vec4.new(x,y,z,1.0)
+        let depth = rows[3].dot(p)
+        if depth <= 0.01 { return [0,0,w,h] }
+        let u = (0.5 + 0.5 * rows[0].dot(p) / depth) * width
+        let v = (0.5 + 0.5 * rows[1].dot(p) / depth) * height
+        if !u.is_finite() || !v.is_finite() { return [0,0,w,h] }
+        lo.x = lo.x.min(u); lo.y = lo.y.min(v)
+        hi.x = hi.x.max(u); hi.y = hi.y.max(v)
+    } } }
+    let x = (lo.x.floor()-2.0).max(0.0).to_u64()
+    let y = (lo.y.floor()-2.0).max(0.0).to_u64()
+    [x,y,(hi.x.ceil()+2.0).min(width).to_u64()-x,(hi.y.ceil()+2.0).min(height).to_u64()-y]
+}
+
+/// Invert orientation's YXZ order only for inspected actors with angular motion.
+priv fn local_angles(n: Node, tick: u64) -> math.Vec3 {
+    let turning = for m in n.motion { if m.kind != .Bob { break true } } else { false }
+    if !turning { return n.rotation }
+    let (_,turn) = sample_motion(n,tick)
+    let t = math.Transform.from_scale_rotation_translation(math.Vec3.ONE,turn,math.Vec3.ZERO)
+    let z = t.z_axis
+    // At vertical pitch yaw and roll share one axis. Put the turn in yaw.
+    if z.x*z.x + z.z*z.z < 1.0e-12 {
+        let yaw = std.f32.atan2(-t.x_axis.z,t.x_axis.x) * 180.0 / PI
+        return math.Vec3.new(if z.y < 0.0 { 90.0 } else { -90.0 },yaw,0.0)
+    }
+    aim_z(z,std.f32.atan2(t.x_axis.y,t.y_axis.y) * 180.0 / PI)
+}
+
+/// Pixels won at camera depth over the same actor drawn alone. A fully
+/// blocked actor has a positive denominator; a hidden or off-screen one
+/// doesn't. Never extrapolate coverage outside the camera or through glass.
+pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
+                      owners: [u32], alone: [u32], area: [u64; 4], bounds: math.Aabb,
+                      parts: u64, submitted: u64) -> std.json.Value {
+    let counts = Vec.filled(s.scene.nodes.len()+1, 0u64)
+    let full = Region { x: w, y: h }
+    let seen = Region { x: w, y: h }
+    let target = Target {}
+    let squares = Squares { row: Vec.filled(area[2]+1,(0u32,0u64)), diagonal: (0,0) }
+    for j in 0..area[3] {
+        let row = area[1]+area[3]-1-j
+        let y = h-1-row
+        for i in 0..area[2] {
+            let x = area[0]+i
+            if alone[(row-area[1])*area[2]+i] == 0 { let _ = squares.extend(i,0); continue }
+            full.add(x,y)
+            let id = (owners[row*w+x] & 0xffffff).to_u64()
+            let side = squares.extend(i,if id == k+1 { 1 } else { 0 })
+            if id == k+1 { seen.add(x,y); target.offer(x,y,side) }
+            else if id < counts.len() { counts[id] += 1 }
+        }
+    }
+    let blocked: Vec<std.json.Value> = []
+    for id in 0..counts.len() {
+        if counts[id] == 0 { continue }
+        let name = if id == 0 { std.json.Value.Null } else { text(s.scene.nodes[id-1].id) }
+        blocked.push(obj().put("node",name).put("pixels",count(counts[id])).done())
+    }
+    let n = s.scene.nodes[k]
+    let world = posed.worlds[k].translation
+    let anchor = project(s.scene.camera,w.to_f32()/h.to_f32(),world)
+    let state = if !posed.shown[k] { "hidden" } else if parts == 0 { "no_opaque_parts" }
+        else if full.pixels == 0 { "outside_or_empty" } else if submitted == 0 { "not_submitted" }
+        else if seen.pixels == 0 { "occluded" } else { "visible" }
+    obj().put("node",text(n.id)).put("track",count(n.track.to_u64())).put("shown",flag(posed.shown[k]))
+        .put("status",text(state)).put("readPixels",count(alone.len()))
+        .put("bounds",if some(bounds) { obj().put("min",exact3(bounds.min)).put("max",exact3(bounds.max)).done() } else { .Null })
+        .put("opaqueParts",count(parts)).put("submitted",count(submitted))
+        .put("world",exact3(world)).put("rotation",exact3(local_angles(n,s.scene.tick))).put("scale",exact3(n.scale))
+        .put("anchor",if anchor is .Some(p) { exact3(p) } else { .Null })
+        .put("clipTime",if n.clip_time is .Some(t) { exact(t) } else { .Null })
+        .put("rig",s.rig_hash(k)).put("maskColor",hex(mask_rgb(k+1)))
+        .put("isolated",count(full.pixels)).put("isolatedBox",full.rect())
+        .put("visible",count(seen.pixels)).put("visibleBox",seen.rect()).put("target",target.json())
+        .put("fraction",if full.pixels == 0 { .Null } else { about(seen.pixels.to_f32()/full.pixels.to_f32()) })
+        .put("blockedBy",list(blocked)).done()
+}

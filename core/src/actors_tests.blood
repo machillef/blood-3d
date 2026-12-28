@@ -1,0 +1,114 @@
+namespace b3d
+
+test "target squares stay inside one owner even around a hole" {
+    let scan = Squares { row: Vec.filled(7,(0u32,0u64)), diagonal: (0,0) }
+    let targets = [Target {}; 3]
+    let mask = [[1u32,1,1,1,2,2], [1,2,1,1,2,2], [1,1,1,1,1,1], [1,1,1,1,1,1]]
+    for y in 0u64..4 { for x in 0u64..6 {
+        let id = mask[y][x]
+        targets[id.to_u64()].offer(x,y,scan.extend(x,id))
+    } }
+    assert targets[0].json().is_null()
+    assert targets[1].json().encode() == "[2,0,2]"
+    assert targets[2].json().encode() == "[4,0,2]"
+}
+
+test "actor evidence follows identities over pooled meshes, cuts and declared holds" {
+    let mask = image.Image { w: 3, h: 1, pixels: [0,0,0,255, 0,255,0,255, 0,0,0,255] }
+    let lit = image.Image { w: 3, h: 1, pixels: [20,20,10,255, 220,20,30,255, 20,20,10,255] }
+    let filled = image.Image { w: 3, h: 1, pixels: [20,20,10,255, 20,20,10,255, 20,20,10,255] }
+    let r = actor_rules(js(r#"{"min_visible":1,"max_turn":5,"max_step":0.1,"max_scale_step":0.1,"min_edge":20,"max_fx":80,"moving_rig":true}"#))?
+    let row = js(r##"{"node":"a","track":4,"maskColor":"#00ff00","isolated":2,"visible":1,"submitted":1,"world":[0,0,0],"scale":[1,1,1],"rotation":[0,359,0],"rig":"pose1"}"##)
+    for tick in 0u64..6 {
+        let change = match tick {
+            1 => js(r#"{"node":"b","world":[0.08,0,0],"rotation":[0,1,0],"rig":"pose2"}"#)
+            3 => js(r#"{"world":[3,0,0],"scale":[2,1,1],"rotation":[0,43,0]}"#)
+            4 => js(r#"{"track":5,"world":[30,0,0]}"#)
+            5 => js(r#"{"world":[32,0,0],"scale":[3,1,1],"rotation":[20,40,60]}"#)
+            _ => obj().done()
+        }
+        row = merged(row,change)
+        let data = obj().put("width",count(3)).put("height",count(1)).put("subjects",list([row.clone()])).done()
+        let frame = obj().put("coverage",data).put("tick",count(tick)).done()
+        review_actors(mut r,frame,"lit-$tick.png",if tick == 3 { filled } else { lit },mask,.Some(lit.clone()),.None,tick == 5,tick == 2)?
+        if tick == 2 { assert whole(actor_summary(r)?,"errors",1) == 0 }
+    }
+    let result = actor_summary(r)?
+    assert whole(result,"errors",0) == 6 && whole(result,"pairs",0) == 3
+    assert whole(at(result,"largestFxChange"),"tick",0) == 3
+    assert whole(at(result,"weakestEdge"),"tick",0) == 3
+    assert [word(f,"code") for f in items(at(result,"findings"))] == ["weak_edge","fx_change","max_step","max_turn","max_scale_step","rig_hold"]
+}
+
+priv fn actor_stage(nodes: str) -> Stage fails { Fault } {
+    let scene = scene_of(nodes)?
+    let set = Session.new()
+    let .Some(model) = build_shape(scene.nodes[0].shape) else { fail bad("missing actor shape") }
+    set.lib.models.push(model)
+    let cast = Cast { models: Vec.filled(scene.nodes.len(),Option<u64>.None), troubles: [] }
+    cast.models[0] = .Some(0)
+    Stage { scene, set, cast }
+}
+
+// Round-trip the actual inspection row with a one-pixel mask for the first node.
+priv fn inspect_actor(mut r: ActorReview, s: Stage, held: bool) fails { Fault } {
+    let posed = pose(s.scene,s.set.lib,s.cast)
+    let row = s.coverage(posed,0,1,1,[1],[1],[0,0,1,1],nothing(),1,1)
+    let data = obj().put("width",count(1)).put("height",count(1)).put("subjects",list([row])).done()
+    let frame = obj().put("coverage",data).put("tick",count(s.scene.tick)).done()
+    let mask = image.Image { w: 1, h: 1, pixels: [0x9e,0x37,0x79,255] }
+    review_actors(mut r,js(frame.encode()),"lit.png",mask,mask,.None,.None,false,held)?
+}
+
+test "actor turns follow a spin through wrap and hold after a full turn" {
+    let s = actor_stage(r#"{"id":"wheel","shape":{"kind":"box"},"motion":[{"kind":"spin","amount":120,"phase":179}]}"#)?
+    let r = actor_rules(js(r#"{"max_turn":1}"#))?
+    for tick in [0u64,1,181,182] {
+        s.scene.tick = tick
+        inspect_actor(mut r,s,tick >= 181)?
+    }
+    assert [word(f,"code") for f in r.findings] == ["max_turn","hold"]
+    assert [whole(f,"tick",0) for f in r.findings] == [1u64,182]
+    for f in r.findings { assert ((at(f,"observed").as_f64() ?? 0.0)-2.0).abs() < 0.0001 }
+}
+
+test "sway composes in the node's axes before parent rotation and scale" {
+    let s = actor_stage(r#"{"id":"arm","shape":{"kind":"box"},"parent":"base","rotation":[0,0,90],
+        "motion":[{"kind":"sway","axis":[1,0,0],"amount":30,"period":2}]},
+        {"id":"base","rotation":[0,45,0],"scale":[2,1,3]}"#)?
+    let r = actor_rules(js(r#"{"max_turn":0.9}"#))?
+    inspect_actor(mut r,s,false)?
+    s.scene.tick = 30
+    inspect_actor(mut r,s,false)?
+    assert r.last[0].rotation.distance(math.Vec3.new(0.0,30.0,90.0)) < 0.0001
+    assert [word(f,"code") for f in r.findings] == ["max_turn"]
+}
+
+test "combined spin and sway retain yaw at both vertical pitches" {
+    let s = actor_stage(r#"{"id":"head","shape":{"kind":"box"},"motion":[{"kind":"spin","amount":60},
+        {"kind":"sway","axis":[1,0,0],"amount":90,"period":2}]}"#)?
+    let r = actor_rules(obj().done())?
+    for tick in [30u64,90] {
+        s.scene.tick = tick
+        inspect_actor(mut r,s,false)?
+        let pitch = if tick == 30 { 90.0f32 } else { -90.0 }
+        assert r.last[0].rotation.distance(math.Vec3.new(pitch,tick.to_f32(),0.0)) < 0.0001
+    }
+}
+
+test "actor holds and limits retain sub-thousandth steps on both sides of a rounding boundary" {
+    let s = actor_stage(r#"{"id":"block","shape":{"kind":"box"}}"#)?
+    let r = actor_rules(js(r#"{"max_step":0.0003,"max_turn":0.0003,"max_scale_step":0.0003}"#))?
+    let offsets = [0.0f32,0.0004,0.0006,0.001,0.001]
+    for tick in 0u64..5 {
+        s.scene.tick = tick
+        s.scene.nodes[0].position.x = offsets[tick]
+        s.scene.nodes[0].rotation.y = offsets[tick]
+        if tick == 4 { s.scene.nodes[0].rotation.x = 360.0 }
+        s.scene.nodes[0].scale.z = 1.0 + offsets[tick]
+        inspect_actor(mut r,s,tick == 1 || tick == 4)?
+    }
+    assert [word(f,"code") for f in r.findings] == ["hold","hold","hold","max_step","max_turn","max_scale_step"]
+    assert [whole(f,"tick",0) for f in r.findings] == [1u64,1,1,3,3,3]
+    for f in r.findings { assert ((at(f,"observed").as_f64() ?? 0.0)-0.0004).abs() < 0.000001 }
+}

@@ -172,6 +172,18 @@ pace: Measure how fast the scene plays, without a window: frames per second and 
   rays flag Trace reflections too, which the window leaves out while the scene plays.
   width number Defaults to 1280.
   height number Defaults to 720.
+sequence: Check rendered replay PNGs for pops, freezes, exposure and loop continuity. Read errors for failed limits.
+  report text! Path to report.json from web-frame.mjs with at least two lit pictures.
+  region text Name for the area under review.
+  box list [x,y,width,height] in saved PNG pixels, from top left. Defaults to the full picture.
+  tile number Tile side in pixels for local differences, 4 to 8192. Defaults to 32.
+  cuts list Ticks starting new shots. Skip motion comparisons across these cuts.
+  holds list Captured ticks expected to repeat the preceding picture exactly. Excludes these steps from freeze counts.
+  actors object Review --inspect masks, poses and paired pictures. Optional limits: required_tracks, min_visible, min_target (solid square side in scene pixels), min_fraction, max_occlusion (samples), anchor_rect (normalized left/top/right/bottom), foot_y (min/max), max_step, max_turn, max_scale_step, min_edge, max_fx, moving_rig. With --without-actors, use min_contribution for the visible mask or min_target_contribution for the target square (0 to 255). Applies to every selected subject, independent of box.
+  expect object Optional limits: max_pop, max_freeze (repeated samples), min_luma, max_luma, min_contrast, max_join (excess over adjacent motion), max_phase (0 for identical endpoints). Pixel values are 0 to 255.
+  ticks list Require this exact list of replay ticks, in order.
+  html_sha256 text Require this standalone HTML digest in the report.
+  replay_sha256 text Require this digest of the input script in the report. Excludes checkpoint contents.
 usage: How often each command ran on this machine, how long it took and which errors came back, from the local usage log.
   days number Only the last days. Leave it out for everything.
 "
@@ -304,8 +316,15 @@ pub fn fits(v: std.json.Value, t: Tool, skip: str) fails { Fault } {
     }
 }
 
+fn Tool.positional(t: Tool) -> str {
+    if t.args.len() > 0 && (t.args[0].name == "scene" || t.args[0].name == "report") { t.args[0].name.clone() } else { "" }
+}
 pub fn help(t: Tool) -> str {
-    let out = "blood-3d ${t.name}${if t.args.len() == 0 { "" } else if t.args[0].name == "scene" { " SCENE [--argument value ...]" } else { " [--argument value ...]" }}\n\n${t.says}\n"
+    let path = t.positional()
+    let out = "blood-3d ${t.name}"
+    if path != "" { out.push(" ${std.text.ascii_upper_str(path)}") }
+    if t.args.len() > 0 { out.push(" [--argument value ...]") }
+    out.push("\n\n${t.says}\n")
     if t.args.len() > 0 { out.push("\nArguments, ! means required:\n") }
     for a in t.args {
         let head = "  ${a.name} ${a.kind}${if a.needed { "!" } else { "" }}"

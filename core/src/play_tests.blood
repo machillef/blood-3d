@@ -89,6 +89,29 @@ test "a script holds keys down and presses them once" {
     }
 }
 
+test "manual scene time holds a moving world while input and replay offsets advance" {
+    provide { std.sys.MemFs } {
+        let s = hall()?
+        let g = Counter.start(mut s)?
+        s.scene.tick = 19
+        s.manual_scene()
+        let n = s.node("me")?
+        s.scene.nodes[n].position.y = 4.0
+        s.scene.nodes[n].body = .Some(Body { velocity: math.Vec3.Y, gravity: 9.81, bounce: 0.4 })
+        let before = pose(s.scene,s.set.lib,s.cast).hash
+        for _ in 0..8u64 { s.tick<Counter>(mut g,Input {}) }
+        let after = pose(s.scene,s.set.lib,s.cast).hash
+        assert before == after && s.scene.nodes[n].position.y == 4.0
+        let paused = s.snapshot(after, g.tell()).done()
+        assert whole(paused,"tick",0) == 27 && whole(paused,"sceneTick",0) == 19 && g.ticks == 8
+        s.tick<Counter>(mut g,Input {})
+        s.step_scene()
+        s.step_scene()
+        assert s.scene.tick == 21 && s.scene.nodes[n].position.y > 4.0
+        assert whole(s.snapshot("",g.tell()).done(),"tick",0) == 28
+    }
+}
+
 test "a burst shares one voice and carries the louder sample's pan and pitch" {
     provide { std.sys.MemFs } {
         let s = hall()?

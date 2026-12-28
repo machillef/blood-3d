@@ -76,6 +76,9 @@ pub struct Node {
     pub reflection_box: Option<ReflectionBox> = .None
     /// An instance can hold or seek its model clips independently of the global clock.
     pub clip_time: Option<f32> = .None
+    /// Optional game identity for a pooled actor. Runtime inspection only.
+    /// Set this on placement, clear it on retirement. Zero means untracked.
+    pub track: u32 = 0
     pub bone_offsets: Vec<BoneOffset> = []
     pub motion: Vec<Motion> = []
     pub body: Option<Body> = .None
@@ -442,6 +445,33 @@ priv fn paint_json(p: Paint) -> std.json.Value {
     if p.mirror_y is .Some(y) { o = (move o).put("mirror_y", exact(y)) }
     if p.opacity is .Some(x) { o = (move o).put("opacity", exact(x)) }
     (move o).done()
+}
+
+/// Prepare a one-frame comparison without changing the cast or replay.
+/// Keep runtime fields (including the track and game-authored offsets).
+pub fn Scene.trial_nodes(s: Scene, patch: std.json.Value) -> Vec<(u64,Node)> fails { Fault } {
+    let edits: Vec<(u64,Node)> = []
+    for change in list_of(patch, "nodes", "render trial")? {
+        known(change, "render trial node", "id material clip_time position rotation scale hidden")?
+        let id = text_of(change, "id", "render trial node")?
+        let .Some(i) = s.find(id) else { fail wrong("render trial", "no node named \"$id\"") }
+        for (j,_) in edits { if i == j { fail wrong("render trial", "repeated node \"$id\"") } }
+        let n = s.nodes[i].clone()
+        if (try change.get("material")).ok() is .Some(p) {
+            n.paint = read_paint(merged(paint_json(n.paint),p),id)?
+        }
+        if (try change.get("clip_time")).ok().is_some() { n.clip_time = maybe(change,"clip_time",id)? }
+        n.position = triple(change,"position",id,n.position)?
+        n.rotation = triple(change,"rotation",id,n.rotation)?
+        n.scale = triple(change,"scale",id,n.scale)?
+        n.hidden = bool_of(change,"hidden",id,n.hidden)?
+        if !n.position.is_finite() || !n.rotation.is_finite() || !n.scale.is_finite() ||
+           !(n.clip_time ?? 0.0).is_finite() || n.scale.x.abs().min(n.scale.y.abs()).min(n.scale.z.abs()) < 1.0e-6 {
+            fail wrong(id, "use finite transforms and clip time, and a nonzero scale")
+        }
+        edits.push((i,move n))
+    }
+    edits
 }
 
 const WORDS: [(Move, str); 3] = [(Move.Spin, "spin"), (Move.Bob, "bob"), (Move.Sway, "sway")]

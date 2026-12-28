@@ -2,7 +2,7 @@
 namespace b3d_app
 
 /// A checkpoint is opt-in, so the same script always starts fresh unless given --load.
-const OPTIONS: str = "Arguments: --scene FILE, --keys SCRIPT, --at TICK,TICK,..., --out PICTURE, --frames NUMBER, --load FILE, --save FILE"
+const OPTIONS: str = "Arguments: --scene FILE, --keys SCRIPT, --at TICK,TICK,..., --out PICTURE, --frames NUMBER, --load FILE, --save FILE, --motion normal|reduced"
 pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window } {
     let args = std.os.args()
     if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
@@ -10,11 +10,16 @@ pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.
     }
     let offsets: Vec<u64> = []
     let (load, save) = ("", "")
+    let motion = ""
     let (path, script, out, frames) = (scene.clone(), "", "", 0u64)
     let (has_scene, has_keys, has_out, has_frames) = (false, false, false, false)
     for i in 0..args.len() / 2 {
         let value = args[i * 2 + 1].clone()
         match args[i * 2] {
+            a if a == "--motion" => {
+                if motion != "" || (value != "normal" && value != "reduced") { return b3d.sorry("bad_argument", "--motion needs a single normal or reduced", "") }
+                motion = value
+            }
             a if a == "--scene" => { if has_scene { return b3d.sorry("bad_argument", "--scene was given twice", "") }; has_scene = true; path = value }
             a if a == "--load" => {
                 if load != "" || value == "" { return b3d.sorry("bad_argument", "--load needs a single file", "") }
@@ -53,6 +58,7 @@ pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.
     if save != "" && (save == path || save == out) { return b3d.sorry("bad_argument", "--save must be separate from the scene and picture", "") }
     let code = try {
         let s = b3d.Stage.open(path)?
+        s.reduced_motion = motion == "reduced"
         if load != "" {
             s.progress = try { std.sys.Fs.read_text(load)? } catch { _ => fail b3d.Fault { code: "bad_save", says: "cannot read a text checkpoint from $load" } }
             if s.progress.len() > b3d.SAVE_BYTES { fail b3d.Fault { code: "bad_save", says: "checkpoint exceeds ${b3d.SAVE_BYTES} bytes" } }

@@ -31,7 +31,7 @@ const enc = new TextEncoder();
 const qs = new Map();
 const $ = (s) => qs.get(s) ?? qs.set(s, document.querySelector(s)).get(s);
 
-let lightingPatch, patchError;
+let lightingPatch, patchError, inspection, measurement;
 let wasm, handle = 0n, activeProg = 0;
 const progs = [], locs = [], fbos = {}, texs = new Map(), vaosByBase = new Map();
 let outputWidth, outputHeight, autoCanvas;
@@ -130,7 +130,7 @@ function makeFbo(kind, w, h) {
     const rgba = hasFloatColor ? gl.RGBA16F : gl.SRGB8_ALPHA8;
     const format = kind === 17 || kind === 21 || kind === 22 || kind === 25 || kind === 26 || kind === 28 ? rgba :
       kind === 20 ? gl.SRGB8_ALPHA8 : kind === 18 || kind === 29 ? gl.R8 : kind === 19 ? gl.RGBA16F :
-      kind === 16 || kind === 14 ? gl.RGB10_A2 : kind === 13 ? gl.RGBA8 :
+      kind === 16 || kind === 14 ? gl.RGB10_A2 : kind === 13 || kind === 30 ? gl.RGBA8 :
       !hasFloatColor ? gl.SRGB8_ALPHA8 : !fullFloat ? gl.RGBA16F :
       kind === 15 ? gl.R32F : kind === 7 || kind === 8 ? gl.RGBA16F : gl.R11F_G11F_B10F;
     tex = attachment(gl.COLOR_ATTACHMENT0, format, kind === 15 ? gl.NEAREST : gl.LINEAR, w, h, kind === 26 ? 5 : 1);
@@ -139,6 +139,9 @@ function makeFbo(kind, w, h) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.REPEAT);
     }
     if (kind === 2) depth = attachment(gl.DEPTH_STENCIL_ATTACHMENT, gl.DEPTH24_STENCIL8, gl.NEAREST, w, h);
+    // The inspection colour target borrows the final camera depth. Only
+    // the scene owns that texture, including at context loss and resize.
+    if (kind === 30) gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.DEPTH_STENCIL_ATTACHMENT, gl.TEXTURE_2D, fbos[2].depth, 0);
     if (kind === 17 || kind === 26 || kind === 28) depth = attachment(gl.DEPTH_ATTACHMENT, gl.DEPTH_COMPONENT24, gl.NEAREST, w, h);
   }
   gl.bindTexture(gl.TEXTURE_2D, null);
@@ -153,20 +156,24 @@ function makeFbo(kind, w, h) {
 
 // Sampler objects follow the unit, even when a subsequent pass replaces
 // its texture. Restore the texture's own filter and comparison settings.
-const samplers = [];
+const samplers = [], bindings = [];
 function bindTexture(unit, texture, sampler = null) {
-  gl.activeTexture(gl.TEXTURE0 + unit);
   if ((samplers[unit] ?? null) !== sampler) {
     gl.bindSampler(unit, sampler);
     samplers[unit] = sampler;
   }
+  // Uploads and framebuffer allocation bind directly on scratch unit 15.
+  // On other units identical material slots often span hundreds of parts.
+  if (unit !== 15 && bindings[unit] === texture) return;
+  bindings[unit] = texture;
+  gl.activeTexture(gl.TEXTURE0 + unit);
   gl.bindTexture(gl.TEXTURE_2D, texture);
 }
 
 // A restored context invalidates every GL object, including extension handles.
 // Blood sees a new generation and resends the assets on the next draw.
 function createResources() {
-  progs.length = locs.length = samplers.length = 0;
+  progs.length = locs.length = samplers.length = bindings.length = 0;
   for (const key in fbos) delete fbos[key];
   texs.clear();
   vaosByBase.clear();
@@ -447,6 +454,16 @@ const calls = {
   },
   gl_quality: () => quality.selectedIndex,
   gl_view: () => view,
+  gl_study(dest, n) {
+    if (n) u8v(dest, n).set(inspection);
+    return inspection?.length ?? 0;
+  },
+  gl_pixels(x, y, w, h, p, n) {
+    gl.readPixels(x, y, w, h, gl.RGBA, gl.UNSIGNED_BYTE, u8v(p, n*4));
+  },
+  gl_measured(p, n, pixels, count) {
+    measurement = { ...JSON.parse(str(p, n)), rgba: u8v(pixels, count*4).slice() };
+  },
   gl_lighting_patch(dest, n) {
     if (n) u8v(dest, n).set(lightingPatch);
     return lightingPatch?.length ?? 0;
@@ -471,7 +488,7 @@ const calls = {
     }
     gl.bindFramebuffer(gl.FRAMEBUFFER, makeFbo(kind, w, h).fb);
   },
-  gl_mipmap() { gl.generateMipmap(gl.TEXTURE_2D); },
+  gl_mipmap(unit = 0) { gl.activeTexture(gl.TEXTURE0 + unit); gl.generateMipmap(gl.TEXTURE_2D); },
   gl_bind_fbo_tex(unit, kind) {
     if (kind === 24) return bindTexture(unit, fbos[1].tex, casterDepth);
     if (kind === 6) return bindTexture(unit, fbos[2].depth);
@@ -539,6 +556,7 @@ const calls = {
   page_cursor(pointer) { canvas.style.cursor = pointer ? "pointer" : "default"; },
   page_now: () => performance.now(),
   page_debug: () => debug,
+  page_reduced_motion: () => matchMedia("(prefers-reduced-motion: reduce)").matches,
   page_bars(dp, dn, count) {
     const wrap = $("#world-bars");
     const arr = f32v(dp, dn);
@@ -678,6 +696,7 @@ function b64ToBytes(b64) {
 
 // Compile the renderer while the rest of the package is inflating.
 async function loadWasm(bytes) {
+  if (manual) performance.mark("b3d.wasmBytes");
   const mod = await WebAssembly.compile(bytes);
   // A changed vertex layout has a distinct import. Catch a stale Wasm
   // module before any of its bytes reach the GPU.
@@ -694,6 +713,7 @@ async function loadWasm(bytes) {
   if (gl.isContextLost()) await restored();
   handle = wasm.b3d_web_create();
   gl.flush();
+  if (manual) performance.mark("b3d.wasmCreated");
 }
 
 async function loadBundle() {
@@ -737,7 +757,9 @@ async function loadBundle() {
 }
 
 async function boot() {
+  if (manual) performance.mark("b3d.host");
   const bundle = await loadBundle();
+  if (manual) performance.mark("b3d.unpacked");
   bank = bundle.sounds;
   const decoding = decodeBank().catch((err) => console.error("sounds:", err));
   if (bundle.icons) document.documentElement.style.setProperty("--icons", `url("${bundle.icons}")`);
@@ -762,12 +784,14 @@ async function boot() {
   addEventListener("resize", resize);
 
   await decoding;
+  if (manual) performance.mark("b3d.mountedAndDecodedAudio");
   if (gl.isContextLost()) await restored();
   const sp = enc.encode(bundle.scene);
   const spPtr = allocBytes(sp);
   const ok = wasm.b3d_web_start(handle, spPtr, sp.length);
   wasm.blood_free(spPtr, Math.max(1, sp.length));
   if (!ok) return;
+  if (manual) performance.mark("b3d.firstDraw");
   if (manual) for (const p of progs) checkLink(p);
   $("#loading-fill").style.width = "100%";
 
@@ -814,12 +838,27 @@ async function boot() {
     },
     // Let the manual profiler drive the same fixed-step accumulator as live play.
     frame: manual ? now => wasm.b3d_web_frame(handle, now) : undefined,
+    inspect: manual ? (nodes, { quiet = false, omit = [] } = {}) => {
+      if (typeof omit === "string") omit = omit ? [omit] : [];
+      const valid = ids => Array.isArray(ids) && ids.every(n => typeof n === "string" && n);
+      if (view !== 0 || !valid(nodes) || !valid(omit) || omit.length > 64 ||
+          typeof quiet !== "boolean") throw new RangeError("Inspect a node list in lit view; omit at most 64 nodes");
+      inspection = enc.encode(JSON.stringify({ nodes, quiet, omit }));
+      patchError = "";
+      try {
+        wasm.b3d_web_advance(handle, 0, true);
+        if (patchError) throw new RangeError(patchError);
+        if (gl.isContextLost() || (nodes.length && !measurement)) throw new Error("Missing visual measurement");
+        return measurement;
+      } finally { inspection = measurement = null; }
+    } : undefined,
     relight: manual ? patch => {
       lightingPatch = enc.encode(JSON.stringify(patch) ?? "null");
       patchError = "";
       try {
         wasm.b3d_web_advance(handle, 0, true);
         if (patchError) throw new RangeError(patchError);
+        if (gl.isContextLost()) throw new Error("Lost WebGL context during render trial");
       } finally { lightingPatch = null; }
     } : undefined,
     advance: (ticks, draw = true) => wasm.b3d_web_advance(handle, ticks, !!draw),

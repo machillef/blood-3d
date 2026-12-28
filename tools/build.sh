@@ -12,10 +12,13 @@ if [[ ${1:-} == --game ]]; then
   shift 2
   [[ engine -ef $engine ]] || { echo "Use the build script in this workspace's engine directory." >&2; exit 1; }
   targets=("$name:$name")
-  if (( $# > 1 )) && [[ $1 =~ ^(restore|cli|web)$ ]]; then echo "$1 takes no extra arguments" >&2; exit 1; fi
+  if (( $# > 1 )) && [[ $1 =~ ^(restore|cli)$ ]]; then echo "$1 takes no extra arguments" >&2; exit 1; fi
   case ${1:-} in
     cli) targets=(b3d_app:blood-3d); shift ;;
-    web) exec "$engine/tools/build-web.sh" --project "${name}_web" game/scene.json "$name" ;;
+    web)
+      shift
+      if (( $# > 1 )) || [[ $# == 1 && $1 != --repack ]]; then echo "usage: ./build.sh web [--repack]" >&2; exit 1; fi
+      exec "$engine/tools/build-web.sh" --project "$@" "${name}_web" game/scene.json "$name" ;;
     test) shift; set -- test game/ "$@" ;;
   esac
 else

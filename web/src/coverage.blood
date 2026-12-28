@@ -1,0 +1,121 @@
+/// Opt-in replay diagnostics. No probes, allocations or readbacks in live play.
+namespace b3d_web
+
+priv struct Study {
+    nodes: Vec<u64> = []
+    omit: Vec<u64> = []
+    measure: bool = false
+    quiet: bool = false
+}
+
+priv fn read_study(scene: b3d.Scene) -> Study needs { Gl } {
+    let bytes: Vec<u8> = []
+    let size = Gl.study(mut bytes)
+    if size == 0 { return Study {} }
+    bytes = Vec.filled(size.to_u64(),0u8)
+    let _ = Gl.study(mut bytes)
+    let request = (try std.json.Value.parse(std.text.from_utf8_lossy(bytes))).ok() ?? .Null
+    let out = Study { quiet: b3d.at(request,"quiet").as_bool() ?? false }
+    for v in b3d.items(b3d.at(request,"omit")) {
+        let name = v.as_str() ?? ""
+        let .Some(k) = scene.find(name) else { Gl.patch_error("Unknown node to omit: $name"); return Study {} }
+        out.omit.push(k)
+    }
+    for v in b3d.items(b3d.at(request,"nodes")) {
+        out.measure = true
+        let name = v.as_str() ?? ""
+        if name == "@tracked" {
+            for k in 0..scene.nodes.len() {
+                if scene.nodes[k].track != 0 && !out.nodes.contains(k) { out.nodes.push(k) }
+            }
+        } else {
+            let .Some(k) = scene.find(name) else { Gl.patch_error("Unknown node: $name"); return Study {} }
+            if !out.nodes.contains(k) { out.nodes.push(k) }
+        }
+    }
+    if out.nodes.len() > 64 { Gl.patch_error("Inspect at most 64 nodes per frame"); return Study {} }
+    out
+}
+
+priv fn identify(p: b3d.Packed, n: u64, id: u64) needs { Gl } {
+    skip_backs(p,n,false)
+    surface(p,n)
+    Gl.uniform_vec4("u_id",(id&255).to_f64()/255.0,((id>>8)&255).to_f64()/255.0,((id>>16)&255).to_f64()/255.0,1.0)
+    draw_shape(p,[n])
+}
+
+/// Use the actual lit frame's depth, exact skinning, UVs, winding and
+/// cutout shader. Replay the colour order so the last equal-depth face wins.
+priv fn coverage(mut progs: Progs, p: b3d.Packed, stage: b3d.Stage, posed: b3d.Posed,
+                 seen: [u64], nodes: [u64], w: i32, h: i32) needs { Gl } {
+    let pixels = w.to_u64()*h.to_u64()
+    if pixels > 8388608 || stage.scene.nodes.len() > 0xffffff {
+        Gl.patch_error("Inspection requires at most 8 Mi pixels and 24-bit node ids")
+        return
+    }
+    // An actor may be an empty transform with several child meshes. An
+    // overlapping selection cannot be represented by one colour per pixel.
+    let root = [i for i in 0..stage.scene.nodes.len()]
+    for i in 0..root.len() {
+        if stage.scene.nodes[i].parent == "" { continue }
+        for k in nodes {
+            if i == k || !stage.scene.under(i,k) { continue }
+            if for selected in nodes { if selected == i { break true } } else { false } {
+                Gl.patch_error("Inspect a parent and its children in separate captures")
+                return
+            }
+            root[i] = k
+            break
+        }
+    }
+    if progs.owners == 0 {
+        let fs = SHADOW_FS.replace("#version 300 es", "#version 300 es\n#define OWNERSHIP")
+        progs.owners = Gl.program("owners", PART_VS, fs)
+    }
+    target(OWNERS,w,h)
+    Gl.enable(DEPTH_TEST)
+    Gl.depth_func(EQUAL)
+    Gl.depth_mask(false)
+    Gl.disable(BLEND)
+    Gl.clear_color(0.0,0.0,0.0,0.0)
+    Gl.clear(COLOR_BIT)
+    Gl.use_program(progs.owners)
+    Gl.uniform_mat4("u_view_proj",p.globals[0..16])
+    Gl.bind_fbo_tex(6,5)
+    Gl.uniform_int("u_joints",6)
+    Gl.uniform_int("u_albedo",0)
+    let submitted = Vec.filled(stage.scene.nodes.len(),0u64)
+    for n in seen {
+        if p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.BLENDED { continue }
+        let k = root[posed.draws[n].node]
+        identify(p,n,k+1)
+        submitted[k] += 1
+    }
+    let owners = Vec.filled(pixels,0u32)
+    Gl.pixels(0,0,w,h,mut owners)
+    Gl.disable(DEPTH_TEST)
+    let rows: Vec<std.json.Value> = []
+    for k in nodes {
+        Gl.clear(COLOR_BIT)
+        let parts = 0u64
+        let bounds = b3d.nothing()
+        for n in 0..posed.draws.len() {
+            if root[posed.draws[n].node] != k || p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] == b3d.BLENDED { continue }
+            identify(p,n,k+1)
+            bounds = b3d.join(bounds,b3d.box_of(posed.draws[n],posed,stage.set.lib))
+            parts += 1
+        }
+        let a = b3d.readback_box(bounds,p.globals,w.to_u64(),h.to_u64())
+        let alone = Vec.filled(a[2]*a[3],0u32)
+        if alone.len() > 0 { Gl.pixels(a[0].to_i32(),a[1].to_i32(),a[2].to_i32(),a[3].to_i32(),mut alone) }
+        rows.push(stage.coverage(posed,k,w.to_u64(),h.to_u64(),owners,alone,a,bounds,parts,submitted[k]))
+    }
+    Gl.disable(CULL_FACE)
+    Gl.release(OWNERS)
+    for i in 0..owners.len() {
+        let c = b3d.mask_rgb((owners[i]&0xffffff).to_u64())
+        owners[i] = 0xff000000 | ((c&255)<<16) | (c&0xff00) | (c>>16)
+    }
+    let report = b3d.obj().put("width",b3d.count(w.to_u64())).put("height",b3d.count(h.to_u64())).put("subjects",b3d.list(rows))
+    Gl.measured(report.done().encode(),owners)
+}

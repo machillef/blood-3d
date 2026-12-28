@@ -1,0 +1,332 @@
+/// Gameplay evidence from web-frame's camera masks. Read final colours at
+/// the centres of scene pixels: the browser can upscale the scene and draw
+/// a HUD at a different resolution. Never infer recognition from depth.
+namespace b3d
+
+priv struct ActorSample {
+    id: str, node: str, track: u64, tick: u64, image: str, box: std.json.Value
+    position: math.Vec3, rotation: math.Vec3, scale: math.Vec3, rig: str
+    seen: u64 = 0, edges: u64 = 0, contrast: u64 = 0, fx: u64 = 0, contribution: u64 = 0
+    hidden_samples: u64 = 0, since: u64 = 0
+    target: Target = Target {}
+}
+
+priv fn ActorSample.where(a: ActorSample) -> Obj {
+    obj().put("node",text(a.node)).put("track",count(a.track))
+        .put("tick",count(a.tick)).put("image",text(a.image)).put("box",a.box.clone())
+}
+
+priv struct ActorReview {
+    rules: std.json.Value
+    required: Vec<u64> = []
+    bottom: Option<(f32,f32)> = .None
+    area: Option<(f32,f32,f32,f32)> = .None
+    last: Vec<ActorSample> = []
+    samples: u64 = 0, pairs: u64 = 0, rig_pairs: u64 = 0, covered: u64 = 0
+    findings: Vec<std.json.Value> = []
+    errors: u64 = 0
+    lowest: std.json.Value = .Null, strongest: std.json.Value = .Null, weakest: std.json.Value = .Null
+    fraction: f32 = 2.0, change: f32 = -1.0, edge: f32 = 256.0
+    longest: u64 = 0, blocked: std.json.Value = .Null
+    faintest: std.json.Value = .Null, contribution: f32 = 256.0
+    faint_target: std.json.Value = .Null, target_gap: f32 = 256.0
+}
+
+priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
+    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y")?
+    if v is .Object { keys, values } {
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("actors: null or repeated limit ${keys.get(i)}") }
+        }
+    }
+    for key in ["min_visible","min_target","min_fraction","max_occlusion","max_step","max_turn","max_scale_step","max_fx","min_edge","min_contribution","min_target_contribution"] {
+        if at(v,key).is_null() { continue }
+        let x = at(v,key).as_f64() ?? -1.0
+        if !x.to_f32().is_finite() || x < 0.0 || (key == "min_visible" || key == "min_target" || key == "max_occlusion") && at(v,key).as_u64().is_none()
+            || key == "min_fraction" && x > 1.0
+            || (key == "max_fx" || key == "min_edge" || key == "min_contribution" || key == "min_target_contribution") && x > 255.0 { fail bad("actors: invalid $key") }
+    }
+    if !at(v,"moving_rig").is_null() && !at(v,"moving_rig").is_bool() { fail bad("actors: moving_rig must be boolean") }
+    let r = ActorReview { rules: v.clone() }
+    if !at(v,"anchor_rect").is_null() {
+        let rect = at(v,"anchor_rect")
+        let edges = [x.to_f32() for n in items(rect) if n.as_f64() is .Some(x) && x >= 0.0 && x <= 1.0]
+        if rect.len() != 4 || edges.len() != 4 || edges[2] <= edges[0] || edges[3] <= edges[1] {
+            fail bad("actors: anchor_rect needs normalized [left, top, right, bottom]")
+        }
+        r.area = .Some((edges[0],edges[1],edges[2],edges[3]))
+    }
+    if !at(v,"required_tracks").is_null() {
+        let tracks = items(at(v,"required_tracks"))
+        if tracks.len() == 0 || tracks.len() > 64 { fail bad("actors: require between one and 64 track IDs") }
+        for t in tracks {
+            let id = t.as_u64() ?? 0
+            if id == 0 || id > 4294967295 || r.required.contains(id) { fail bad("actors: expected different nonzero u32 track IDs") }
+            r.required.push(id)
+        }
+    }
+    if !at(v,"foot_y").is_null() {
+        let endpoints = [x.to_f32() for n in items(at(v,"foot_y")) if n.as_f64() is .Some(x)]
+        if at(v,"foot_y").len() != 2 || endpoints.len() != 2 || !endpoints[0].is_finite() || !endpoints[1].is_finite()
+            || endpoints[1] < endpoints[0] { fail bad("actors: foot_y needs [lowest, highest] in world metres") }
+        r.bottom = .Some((endpoints[0],endpoints[1]))
+    }
+    r
+}
+
+priv fn ActorReview.found(mut r: ActorReview, a: ActorSample, code: str, expected: str, move observed: std.json.Value, heuristic: bool) {
+    r.errors += 1
+    if r.findings.len() < 32 {
+        r.findings.push(a.where().put("code",text(code)).put("expected",text(expected)).put("observed",move observed)
+            .put("level",text("error")).put("evidence",text(if heuristic { "heuristic" } else { "measured" })).done())
+    }
+}
+
+/// Difference of displayed colours, in 8-bit channel levels. The strongest
+/// channel preserves colour boundaries between similar-luminance surfaces.
+priv fn color_gap(a: image.Image, i: u64, b: image.Image, j: u64) -> u64 {
+    let gap = 0u64
+    for k in 0u64..3 {
+        let (x,y) = (a.pixels[i+k].to_u64(),b.pixels[j+k].to_u64())
+        gap = std.num.max(gap,if x > y { x-y } else { y-x })
+    }
+    gap
+}
+
+priv fn mask_label(mask: image.Image, i: u64) -> u32 {
+    (mask.pixels[i].to_u32()<<16) | (mask.pixels[i+1].to_u32()<<8) | mask.pixels[i+2].to_u32()
+}
+
+priv fn screen_pixel(x: u64, y: u64, mask: image.Image, lit: image.Image) -> u64 {
+    let u = (2*x+1)*lit.w.to_u64()/(2*mask.w.to_u64())
+    let v = (2*y+1)*lit.h.to_u64()/(2*mask.h.to_u64())
+    (v*lit.w.to_u64()+u)*4
+}
+
+/// One pass over the mask, regardless of how many actors are being watched.
+priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit: image.Image,
+                      mask: image.Image, quiet: Option<image.Image>, absent: Option<image.Image>, cut: bool, held: bool) fails { Fault } {
+    let coverage = at(frame,"coverage")
+    let tick = whole(frame,"tick",0)
+    let (w,h) = (mask.w.to_u64(),mask.h.to_u64())
+    if w == 0 || h == 0 || whole(coverage,"width",0) != w || whole(coverage,"height",0) != h
+        || !at(coverage,"subjects").is_array() || at(coverage,"subjects").len() > 64 {
+        fail bad("$file: missing or invalid --inspect coverage")
+    }
+    if quiet is .Some(q) && (q.w != lit.w || q.h != lit.h) { fail bad("$file: --without-fx dimensions changed") }
+    if quiet.is_none() && !at(r.rules,"max_fx").is_null() { fail bad("actors: max_fx requires --without-fx") }
+    if absent.is_none() && (!at(r.rules,"min_contribution").is_null() || !at(r.rules,"min_target_contribution").is_null()) {
+        fail bad("actors: contribution checks require --without-actors")
+    }
+    let rows = items(at(coverage,"subjects"))
+    let actors: Vec<ActorSample> = []
+    let indices = Map.new<u32,u64>()
+    let ids = Set.new<str>()
+    let names = Set.new<str>()
+    for row in rows {
+        let node = word(row,"node")
+        let track = whole(row,"track",std.u64.MAX)
+        let id = if track == 0 { "node:$node" } else { "track:$track" }
+        let color = tint(row,"maskColor",file)? ?? 0
+        if node == "" || track > 4294967295 || color == 0 || indices.lookup(color).is_some()
+            || !ids.insert(id.clone()) || !names.insert(node.clone()) {
+            fail bad("$file: invalid or duplicate actor $id or mask colour")
+        }
+        if at(row,"submitted").as_u64().is_none() || !at(row,"rig").is_null() && at(row,"rig").as_str().is_none() {
+            fail bad("$file: invalid submission or rig evidence for $node")
+        }
+        let values = [triple(row,key,file,math.Vec3.ZERO)? for key in ["world","rotation","scale"] if at(row,key).is_array()]
+        if values.len() != 3 || !values[0].is_finite() || !values[1].is_finite() || !values[2].is_finite() {
+            fail bad("$file: invalid transform for $node")
+        }
+        indices.insert(color,actors.len())
+        actors.push(ActorSample { id, node, track, tick, image: file.clone(), box: at(row,"isolatedBox"),
+            position: values[0], rotation: values[1], scale: values[2], rig: word(row,"rig") })
+    }
+    for track in r.required {
+        if ids.contains("track:$track") { continue }
+        r.errors += 1
+        if r.findings.len() < 32 {
+            r.findings.push(obj().put("tick",count(tick)).put("track",count(track)).put("image",text(file))
+                .put("code",text("missing_track")).put("expected",text("one inspected subject with this ID"))
+                .put("observed",count(0)).put("level",text("error")).put("evidence",text("measured")).done())
+        }
+    }
+    let squares = Squares { row: Vec.filled(w+1,(0u32,0u64)), diagonal: (0,0) }
+    for y in 0..h {
+        for x in 0..w {
+            let c = mask_label(mask,(y*w+x)*4)
+            let side = squares.extend(x,c)
+            let .Some(k) = indices.lookup(c) else { continue }
+            actors[k].target.offer(x,y,side)
+            let i = screen_pixel(x,y,mask,lit)
+            actors[k].seen += 1
+            if quiet is .Some(q) { actors[k].fx += color_gap(lit,i,q,i) }
+            if absent is .Some(bg) { actors[k].contribution += color_gap(lit,i,bg,i) }
+            for (u,v) in [(x+1,y),(x,y+1),(if x > 0 { x-1 } else { w },y),(x,if y > 0 { y-1 } else { h })] {
+                if u >= w || v >= h || mask_label(mask,(v*w+u)*4) == c { continue }
+                actors[k].edges += 1
+                actors[k].contrast += color_gap(lit,i,lit,screen_pixel(u,v,mask,lit))
+            }
+        }
+    }
+    for k in 0..actors.len() {
+        let row = rows[k]
+        let full = whole(row,"isolated",w*h+1)
+        if actors[k].seen == 0 && full > 0 && whole(row,"submitted",0) > 0 {
+            actors[k].since = tick
+            actors[k].hidden_samples = 1
+            if !cut {
+                for b in r.last {
+                    if b.id != actors[k].id || b.hidden_samples == 0 { continue }
+                    actors[k].since = b.since
+                    actors[k].hidden_samples += b.hidden_samples
+                }
+            }
+        }
+        let a = actors[k]
+        if a.seen != whole(row,"visible",w*h+1) || a.seen > full || full > w*h {
+            fail bad("$file: ${a.node} coverage disagrees with the mask")
+        }
+        if row.get_view("target").is_some() && at(row,"target").encode() != a.target.json().encode() {
+            fail bad("$file: ${a.node} target disagrees with the mask")
+        }
+        if a.target.side < whole(r.rules,"min_target",0) {
+            r.found(a,"small_target","an owned square at least ${whole(r.rules,"min_target",0)} pixels wide",a.target.json(),false)
+        }
+        r.samples += 1
+        if full > 0 {
+            let share = a.seen.to_f32()/full.to_f32()
+            if a.seen == 0 { r.covered += 1 }
+            if share < r.fraction {
+                r.fraction = share
+                r.lowest = a.where().put("fraction",about(share)).put("visible",count(a.seen))
+                    .put("isolated",count(full)).put("blockedBy",at(row,"blockedBy")).done()
+            }
+            if whole(row,"submitted",0) == 0 {
+                r.found(a,"not_submitted","at least one opaque draw for the isolated mask",count(0),false)
+            } else if a.hidden_samples > 0 {
+                if a.hidden_samples > r.longest {
+                    r.longest = a.hidden_samples
+                    r.blocked = a.where().put("from",count(a.since)).put("samples",count(r.longest))
+                        .put("blockedBy",at(row,"blockedBy")).done()
+                }
+                if a.hidden_samples-1 == whole(r.rules,"max_occlusion",std.u64.MAX) {
+                    let observed = obj().put("from",count(a.since)).put("samples",count(a.hidden_samples))
+                        .put("blockedBy",at(row,"blockedBy")).done()
+                    r.found(a,"occlusion","at most ${whole(r.rules,"max_occlusion",0)} consecutive fully blocked samples",move observed,false)
+                }
+            }
+        }
+        if at(r.rules,"min_fraction").as_f64() is .Some(limit) && (full == 0 || a.seen.to_f64() / full.to_f64() < limit) {
+            let observed = obj().put("visible",count(a.seen)).put("isolated",count(full)).put("blockedBy",at(row,"blockedBy")).done()
+            r.found(a,"visible_fraction","nonempty isolated mask and visible fraction >= $limit",move observed,false)
+        }
+        if r.area is .Some((left,top,right,bottom)) {
+            let .Some(anchor) = row.get_view("anchor") else { fail bad("$file: missing anchor for ${a.node}") }
+            let p = triple(row,"anchor",file,math.Vec3.ZERO)?
+            if anchor.is_null() || !p.is_finite() || p.x < left || p.x > right || p.y < top || p.y > bottom {
+                r.found(a,"anchor_rect","projected origin inside ${at(r.rules,"anchor_rect").encode()}",at(row,"anchor"),false)
+            }
+        }
+        if r.bottom is .Some((lo,hi)) {
+            let bounds = at(row,"bounds")
+            let .Some(y) = (at(bounds,"min").at(1) ?? .Null).as_f64() else { fail bad("$file: ${a.node} lacks posed bounds for foot_y") }
+            if !y.to_f32().is_finite() { fail bad("$file: invalid posed bounds for ${a.node}") }
+            if y.to_f32() < lo || y.to_f32() > hi {
+                r.found(a,"foot_y","lowest posed vertex in [$lo, $hi] m",exact(y.to_f32()),false)
+            }
+        }
+        if a.seen < whole(r.rules,"min_visible",0) {
+            r.found(a,"visibility","at least ${whole(r.rules,"min_visible",0)} visible scene pixels",count(a.seen),false)
+        }
+        if a.edges > 0 {
+            let edge = a.contrast.to_f32()/a.edges.to_f32()
+            if edge < r.edge { r.edge = edge; r.weakest = a.where().put("meanRgbGap",about(edge)).put("edges",count(a.edges)).done() }
+            if edge < (at(r.rules,"min_edge").as_f64() ?? 0.0).to_f32() {
+                r.found(a,"weak_edge","mean boundary contrast >= ${at(r.rules,"min_edge").encode()}",about(edge),true)
+            }
+        }
+        if quiet.is_some() && a.seen > 0 {
+            let fx = a.fx.to_f32()/a.seen.to_f32()
+            if fx > r.change { r.change = fx; r.strongest = a.where().put("meanRgbGap",about(fx)).put("pixels",count(a.seen)).put("quiet",at(frame,"withoutFx")).done() }
+            if fx > (at(r.rules,"max_fx").as_f64() ?? 255.0).to_f32() {
+                r.found(a,"fx_change","mean effect change <= ${at(r.rules,"max_fx").encode()}",about(fx),true)
+            }
+        }
+        if absent is .Some(bg) && a.seen > 0 {
+            let value = a.contribution.to_f32()/a.seen.to_f32()
+            if value < r.contribution {
+                r.contribution = value
+                r.faintest = a.where().put("meanRgbGap",about(value)).put("pixels",count(a.seen)).put("absent",at(frame,"withoutActors")).done()
+            }
+            if value < (at(r.rules,"min_contribution").as_f64() ?? 0.0).to_f32() {
+                r.found(a,"low_contribution","mean change after removal >= ${at(r.rules,"min_contribution").encode()}",about(value),true)
+            }
+            // The HUD may hide the suggested click but leave the rest of
+            // the body visible. Owned squares of different actors never overlap.
+            let t = a.target
+            let sum = 0u64
+            for y in t.y..t.y+t.side { for x in t.x..t.x+t.side {
+                let i = screen_pixel(x,y,mask,lit)
+                sum += color_gap(lit,i,bg,i)
+            } }
+            let gap = sum.to_f32()/(t.side*t.side).to_f32()
+            if gap < r.target_gap {
+                r.target_gap = gap
+                r.faint_target = a.where().put("meanRgbGap",about(gap)).put("target",t.json()).put("absent",at(frame,"withoutActors")).done()
+            }
+            if at(r.rules,"min_target_contribution").as_f64() is .Some(limit) && gap < limit.to_f32() {
+                let observed = obj().put("meanRgbGap",about(gap)).put("target",t.json()).done()
+                r.found(a,"faint_target","mean change inside the target square >= $limit",move observed,true)
+            }
+        }
+        if cut { continue }
+        for b in r.last {
+            if a.id != b.id { continue }
+            r.pairs += 1
+            let angle = a.rotation.sub(b.rotation)
+            let turn = 0.0f32
+            for axis in [angle.x,angle.y,angle.z] {
+                let d = axis.abs()%360.0
+                turn = turn.max(d.min(360.0-d))
+            }
+            let size = a.scale.sub(b.scale).abs()
+            if tick <= b.tick { fail bad("$file: actor ticks must increase") }
+            let dt = (tick-b.tick).to_f32()
+            for (key,delta) in [("max_step",a.position.distance(b.position)),("max_turn",turn),("max_scale_step",size.x.max(size.y).max(size.z))] {
+                if held && delta > 0.0 { r.found(a,"hold","unchanged $key since tick ${b.tick}",exact(delta),false) }
+                else if at(r.rules,key).as_f64() is .Some(limit) && delta > limit.to_f32()*dt {
+                    r.found(a,key,"at most ${at(r.rules,key).encode()} per tick since ${b.tick}",exact(delta/dt),false)
+                }
+            }
+            if held && a.rig != b.rig { r.found(a,"rig_hold","same bone pose as tick ${b.tick}",text(a.rig),false) }
+            if !held && a.rig != "" && b.rig != "" {
+                r.rig_pairs += 1
+                if a.rig == b.rig && at(r.rules,"moving_rig").as_bool() == .Some(true) {
+                    r.found(a,"rig_hold","new bone pose since tick ${b.tick}",text(a.rig),false)
+                }
+            }
+        }
+    }
+    r.last = move actors
+}
+
+priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
+    if r.samples == 0 { fail bad("actors: no subjects in the capture") }
+    if at(r.rules,"moving_rig").as_bool() == .Some(true) && r.rig_pairs == 0 { fail bad("actors: no comparable animated poses") }
+    if !at(r.rules,"max_fx").is_null() && r.strongest.is_null() || !at(r.rules,"min_edge").is_null() && r.weakest.is_null()
+        || !at(r.rules,"min_contribution").is_null() && r.faintest.is_null()
+        || !at(r.rules,"min_target_contribution").is_null() && r.faint_target.is_null() {
+        fail bad("actors: no visible pixels for the requested comparison")
+    }
+    if r.pairs == 0 && (!at(r.rules,"max_step").is_null() || !at(r.rules,"max_turn").is_null() || !at(r.rules,"max_scale_step").is_null()) {
+        fail bad("actors: no continuous subjects for motion checks")
+    }
+    obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
+        .put("zeroVisible",count(r.covered)).put("leastVisible",r.lowest.clone()).put("largestFxChange",r.strongest.clone())
+        .put("longestOcclusion",r.blocked.clone())
+        .put("leastContribution",r.faintest.clone()).put("leastTargetContribution",r.faint_target.clone())
+        .put("weakestEdge",r.weakest.clone()).put("errors",count(r.errors)).put("findings",list(r.findings.clone())).done()
+}
