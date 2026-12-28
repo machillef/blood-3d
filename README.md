@@ -24,6 +24,12 @@ covers the pinned engine, native Vulkan, assets and replay. See also
 
 ## Scenes
 
+![The Meridian Engine, turned and engraved in Blood](docs/renders/meridian.png)
+
+[Rebuild the instrument](docs/lathe.md) from [one scene file](examples/meridian.json).
+Blood turns profiles around an axis and cuts patterns into the material. The
+scene needs no model files or texture downloads.
+
 ![The little observatory](docs/renders/observatory.png)
 
 <details><summary>The same scene from all sides (<code>blood-3d turnaround</code>)</summary>
