@@ -11,6 +11,7 @@ pub enum Shape {
     Cylinder { radius: f32, top: f32, height: f32, bevel: f32 }
     Capsule { radius: f32, height: f32 }
     Torus { radius: f32, tube: f32 }
+    Lathe { profile: Vec<math.Vec2>, segments: u64, engraving: str, repeats: u64 }
     Plane { size: math.Vec2 }
     Water(Waves)
     Rain(Rain)
@@ -249,7 +250,7 @@ priv fn name_of(v: std.json.Value, where: str) -> str fails { Fault } {
     id
 }
 
-const SHAPES: str = "box, sphere, cylinder, capsule, torus, plane, bolt, tree, rock, crystal, road, terrain, water, rain, model"
+const SHAPES: str = "box, sphere, cylinder, capsule, torus, lathe, plane, bolt, tree, rock, crystal, road, terrain, water, rain, model"
 priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
     if v.is_null() { return .Empty }
     let kind = word(v, "kind")
@@ -260,6 +261,7 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         k if k == "rock" => "kind seed height radius"
         k if k == "crystal" => "kind seed height"
         k if k == "road" => "kind points width steps"
+        k if k == "lathe" => "kind profile segments engraving repeats"
         k if k == "terrain" => "kind seed size height steps island"
         k if k == "bolt" => "kind seed forks width"
         k if k == "box" => "kind size bevel", k if k == "sphere" => "kind radius", k if k == "cylinder" => "kind radius top height bevel",
@@ -276,6 +278,32 @@ priv fn read_shape(v: std.json.Value, where: str) -> Shape fails { Fault } {
         return .Rock { seed, radius, height: above(v, "height", where, radius)? }
     }
     if kind == "crystal" { return .Crystal { seed, height: bounded(v, "height", where, 1.5, 0.001, 1000.0)? } }
+    if kind == "lathe" {
+        let pts = list_of(v, "profile", where)?
+        if pts.len() < 2 || pts.len() > 64 { fail wrong(where, "lathe needs 2 to 64 [radius, height] points") }
+        let profile: Vec<math.Vec2> = []
+        for x in pts {
+            if !x.is_array() || x.len() != 2 { fail wrong(where, "expected [radius, height] in lathe profile") }
+            let r = (x.at(0) ?? .Null).as_f64() ?? -1.0
+            let h = (x.at(1) ?? .Null).as_f64() ?? -1.0
+            let p = math.Vec2.new(r.to_f32(), h.to_f32())
+            if !((r == 0.0 || p.x >= 0.00001) && r <= 1000.0 && h >= 0.0 && h <= 1000.0) {
+                fail wrong(where, "lathe radius must be zero or at least 0.00001; both coordinates must be within 0 to 1000")
+            }
+            if profile.len() > 0 {
+                let q = profile[profile.len() - 1]
+                if p.sub(q).length() < 0.00001 || p.x + q.x == 0.0 { fail wrong(where, "lathe spans need 0.00001 m length and at least one nonzero radius") }
+            }
+            profile.push(p)
+        }
+        let segments = whole_of(v, "segments", where, 96)?
+        if segments < 3 || segments > 256 { fail wrong(where, "lathe segments must be 3 to 256") }
+        let engraving = text_of(v, "engraving", where)?
+        if engraving != "" && engraving != "dial" && engraving != "guilloche" { fail wrong(where, "lathe engraving must be dial or guilloche") }
+        let repeats = whole_of(v, "repeats", where, 12)?
+        if repeats < 1 || repeats > 64 || engraving == "" && !at(v,"repeats").is_null() { fail wrong(where, "lathe repeats need an engraving and must be 1 to 64") }
+        return .Lathe { profile, segments, engraving, repeats }
+    }
     if kind == "road" {
         let steps = whole_of(v, "steps", where, 8)?
         if steps < 1 || steps > 32 { fail wrong(where, "road steps must be 1 to 32 per span") }
@@ -384,6 +412,11 @@ priv fn shape_json(s: Shape) -> std.json.Value {
         }
         .Capsule { radius, height } => obj().put("kind", text("capsule")).put("radius", exact(radius)).put("height", exact(height)).done()
         .Torus { radius, tube } => obj().put("kind", text("torus")).put("radius", exact(radius)).put("tube", exact(tube)).done()
+        .Lathe { profile, segments, engraving, repeats } => {
+            let o = obj().put("kind", text("lathe")).put("profile", list([list([exact(p.x), exact(p.y)]) for p in profile])).put("segments", count(segments))
+            if engraving != "" { o = (move o).put("engraving", text(engraving)).put("repeats", count(repeats)) }
+            (move o).done()
+        }
         .Plane { size } => obj().put("kind", text("plane")).put("size", list([exact(size.x), exact(size.y)])).done()
         .Model { file, clip, speed, blend_clip, blend } => {
             let o = obj().put("kind", text("model")).put("file", text(file))
