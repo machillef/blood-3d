@@ -349,9 +349,9 @@ try {
     if (/[/\\]/.test(values.native)) report.nativeSha256 = createHash("sha256").update(readFileSync(values.native)).digest("hex");
     const native = JSON.parse(execFileSync(values.native, args, { encoding: "utf8", maxBuffer: 16 << 20 }));
     assert.ok(native.every(f => (f.reducedMotion ?? false) === (motion === "reduced")), "Native motion preference differs");
-    const state = ({ tick, sceneTick, hash, game }) => {
+    const state = ({ tick, sceneTick, hash, sprite_hash, game }) => {
       assert.ok(Number.isSafeInteger(tick) && hash && game !== undefined, "Incomplete replay state");
-      return { tick, sceneTick, hash, game };
+      return { tick, sceneTick, hash, sprite_hash, game };
     };
     assert.deepEqual(report.frames.map(state), native.map(state));
     report.nativeMatch = true;

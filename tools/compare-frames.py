@@ -16,7 +16,7 @@ def main():
     args.add_argument("reference", type=Path)
     args.add_argument("candidate", type=Path)
     args.add_argument("--view", default="lit")
-    args.add_argument("--art", action="store_true", help="allow a change of pose hash, e.g. replacing models")
+    args.add_argument("--art", action="store_true", help="allow changes to pose and sprite hashes, e.g. replacing models")
     args.add_argument("--matched", action="store_true", help="require the same replay inputs, browser, renderer and rendering settings")
     args.add_argument("--allow-legacy", action="store_true", help="accept old reports without PNG digests")
     args.add_argument("--limit", type=float, help="exit with failure above this peak channel error (0 to 255)")
@@ -59,6 +59,8 @@ def main():
             args.error(f"frame {i} has a different tick or game state")
         if not opt.art and a["hash"] != b["hash"]:
             args.error(f"frame {i} has a different pose hash")
+        if not opt.art and a.get("sprite_hash") != b.get("sprite_hash"):
+            args.error(f"frame {i} has a different sprite hash")
         if opt.matched and opt.view == "absent":
             # @tracked can resolve to different nodes at each sample.
             if any("subjects" not in f.get("coverage", {}) for f in (a, b)):

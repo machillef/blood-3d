@@ -163,6 +163,8 @@ Run the default build again before sharing or verifying the offline file.
 
 ### Browser game tools
 
+For a 2D game, [draw and pick animated sprites](docs/sprites.md) with `Stage.sprites`. The [Sunfin example](games/sunfin) builds its own reef and fish atlas. Both Vulkan and WebGL2 draw the ordered layer in one batch, with the same picking rules. Run `build/sunfin` or open `dist/sunfin.html` after building.
+
 Use `--save FILE` and `--load FILE` to carry a checkpoint between scripted runs. Browser scripts use a dedicated test slot and start from an empty journal by default.
 
 - **Buttons and menus** (`Hud.stats`, `Hud.buttons`, `Hud.menu`) work in the browser and the [native game window](docs/native-hud.md). A button presses a key, so a script can do all that the mouse does. Assign `HudStat.key` to make a counter clickable. List hints with `Hud.guide` rows (`HudLine`). The browser adds illustrations from `icons.png` beside the scene, a row of squares picked by number. An optional `hud.css` styles both web packages. Use `Hud.menu_style` to give a menu a CSS class, `Hud.menu_caption` and `HudStat.caption` for short labels, and `Input.hover_key` for previews. The native layout uses text and colours.

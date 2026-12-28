@@ -139,12 +139,21 @@ for game in starter lamplighter sunstone tempest; do
   node tests/verify_web.mjs "dist/$game.html" build/web-verify "$game" || exit 1
 done
 python3 tests/verify_renderer.py -v
+tools/build-web.sh sunfin_web games/sunfin/scene.json sunfin Sunfin
+node tests/verify_sprites.mjs dist/sunfin.html build/sunfin-web
 python3 tests/verify_consumer.py --browser
 ```
+
+For changes to sprites, also run the [Sunfin checks](sprites.md#sunfin).
+They cover a standalone 2D canvas and a mixed 3D/sprite frame, including
+the first draw after a WebGL context reset.
 
 - The built-program suite compares CLI and MCP edits, failures, scenes and
   renders. It also exercises validation, asset interchange, Vulkan, replay
   and window behavior.
+- [Sunfin](sprites.md) checks atlas animation, an actual catch and a
+  clipped sprite over 3D on both backends. The browser check also exercises
+  context restoration and reports draw calls, uploads and frame timings.
 - The offline scenarios check real input. Starter checks shader warmup
   and the host mixer with synthetic PCM. Tempest compares a strike with
   native when `build/tempest` is available. The renderer suite uses small
