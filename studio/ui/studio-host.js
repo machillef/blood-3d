@@ -58,9 +58,10 @@ export function computeAssetScale(asset) {
 export function buildSceneJson(asset, { glbFile = "asset.glb", clip = "" } = {}) {
   const id = asset?.id || "builtin:sentinel";
   const builtin = BUILTIN_STYLES[id];
+  const sc = computeAssetScale(asset);
   const node = builtin
     ? {
-        id: "hero",
+        id: "actor",
         position: [0, 0, 0],
         rotation: [0, 0, 0],
         shape: {
@@ -78,10 +79,10 @@ export function buildSceneJson(asset, { glbFile = "asset.glb", clip = "" } = {})
         allow: ["overlap", "floating"],
       }
     : {
-        id: "hero",
+        id: "actor",
         position: [0, 0, 0],
         rotation: [0, 0, 0],
-        scale: computeAssetScale(asset),
+        scale: [sc, sc, sc],
         shape: {
           kind: "model",
           file: glbFile,
@@ -920,8 +921,8 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
     return true;
   }
 
-  async function loadScene(filesMap, scenePath = "scene.json") {
-    const myGen = ++loadGen;
+  async function loadScene(filesMap, scenePath = "scene.json", expectedGen = null) {
+    const myGen = expectedGen !== null ? expectedGen : ++loadGen;
     if (!wasm || !handle) {
       return { ok: false, stale: false, error: "Wasm runtime is not ready yet." };
     }

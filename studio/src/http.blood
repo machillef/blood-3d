@@ -218,9 +218,42 @@ fn read_http_request(fd: std.os.Fd) -> ReadReqResult needs { std.sys.Net } {
 // Response writing
 // ---------------------------------------------------------------------------
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+/// Safely decodes a single URL path segment (e.g. `%3A` -> `:`), rejecting NUL and path separators.
+pub fn decode_path_segment(seg: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(seg.len())
+    let i: u64 = 0
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if b == 37 {
+            if i + 2 >= seg.len() { return .None }
+            let .Some(hi) = hex_nibble(seg.byte(i + 1)) else { return .None }
+            let .Some(lo) = hex_nibble(seg.byte(i + 2)) else { return .None }
+            let dec = (hi << 4) | lo
+            if dec == 0 || dec == 47 || dec == 92 { return .None }
+            out.push_byte(dec)
+            i += 3
+        } else {
+            if b == 0 || b == 47 || b == 92 { return .None }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let s = out.to_str() ?? { return .None }
+    if s == "" || s == "." || s == ".." { return .None }
+    .Some(s)
+}
+
 fn status_reason(code: u16) -> str {
     match code {
         200 => "OK",
+        204 => "No Content",
         400 => "Bad Request",
         401 => "Unauthorized",
         403 => "Forbidden",
@@ -481,6 +514,10 @@ fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest
             serve_static(fd, cfg.wasm_path, "application/wasm", is_head)
             return
         }
+        if req.path == "/favicon.ico" {
+            send_response(fd, 204, "image/x-icon", "public, max-age=86400", [], [], true)
+            return
+        }
     }
 
     // All /api/* routes require valid per-launch token.
@@ -496,8 +533,8 @@ fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest
         }
         if req.path.starts_with("/api/asset/") {
             if !is_get { send_json_error(fd, 405, "method_not_allowed", "", is_head); return }
-            let id = req.path[11..req.path.len()].clone()
-            if id == "" || id.contains("/") {
+            let raw_id = req.path[11..req.path.len()].clone()
+            let .Some(id) = decode_path_segment(raw_id) else {
                 send_json_error(fd, 400, "invalid_id", "", is_head)
                 return
             }
@@ -506,8 +543,8 @@ fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest
         }
         if req.path.starts_with("/api/thumb/") {
             if !is_get { send_json_error(fd, 405, "method_not_allowed", "", is_head); return }
-            let id = req.path[11..req.path.len()].clone()
-            if id == "" || id.contains("/") {
+            let raw_id = req.path[11..req.path.len()].clone()
+            let .Some(id) = decode_path_segment(raw_id) else {
                 send_json_error(fd, 400, "invalid_id", "", is_head)
                 return
             }

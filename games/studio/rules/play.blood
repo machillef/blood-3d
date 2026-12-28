@@ -241,9 +241,9 @@ priv fn make_track_route() -> b3d.Route {
     b3d.Route.through(pts, 24)
 }
 
-priv fn compute_mesh_bounds_y(m: b3d.Model, bind_world: [math.Transform]) -> (bool, f32, f32) {
-    let min_y: f32 = 1.0e30
-    let max_y: f32 = -1.0e30
+priv fn compute_mesh_bounds(m: b3d.Model, bind_world: [math.Transform]) -> (bool, math.Vec3, math.Vec3) {
+    let min_v = math.Vec3.new(1.0e30, 1.0e30, 1.0e30)
+    let max_v = math.Vec3.new(-1.0e30, -1.0e30, -1.0e30)
     let found = false
     let joints_by_skin: Vec<Vec<math.Transform>> = []
     for sk in m.skins {
@@ -265,29 +265,37 @@ priv fn compute_mesh_bounds_y(m: b3d.Model, bind_world: [math.Transform]) -> (bo
                 if sk_opt is .Some(si) && si < joints_by_skin.len() {
                     let draw = b3d.Draw { node: bi, model: 0, mesh: mi, part: pi, world: bind_world[bi], joints: .Some(0) }
                     for v in 0..p.count() {
-                        let y = b3d.spot(draw, p, joints_by_skin[si], v).y
-                        if y < min_y { min_y = y }
-                        if y > max_y { max_y = y }
+                        let pt = b3d.spot(draw, p, joints_by_skin[si], v)
+                        min_v = math.Vec3.new(min_v.x.min(pt.x), min_v.y.min(pt.y), min_v.z.min(pt.z))
+                        max_v = math.Vec3.new(max_v.x.max(pt.x), max_v.y.max(pt.y), max_v.z.max(pt.z))
                         found = true
                     }
                     continue
                 }
             }
             for v in 0..p.count() {
-                let y = bind_world[bi].transform_point3(p.point(v)).y
-                if y < min_y { min_y = y }
-                if y > max_y { max_y = y }
+                let pt = bind_world[bi].transform_point3(p.point(v))
+                min_v = math.Vec3.new(min_v.x.min(pt.x), min_v.y.min(pt.y), min_v.z.min(pt.z))
+                max_v = math.Vec3.new(max_v.x.max(pt.x), max_v.y.max(pt.y), max_v.z.max(pt.z))
                 found = true
             }
         }
     }
-    if found { (true, min_y, max_y) } else { (false, 0.0, 1.85) }
+    if found { (true, min_v, max_v) } else { (false, math.Vec3.ZERO, math.Vec3.new(0.8, 1.85, 0.8)) }
 }
 
-priv fn compute_height_and_sole(m: b3d.Model, bind_world: [math.Transform], scale_y: f32) -> (f32, f32) {
-    let (found, min_y, max_y) = compute_mesh_bounds_y(m, bind_world)
-    if found && max_y > min_y + 0.01 {
-        return (((max_y - min_y) * scale_y).max(0.2).min(20.0), min_y)
+priv fn compute_bounds_metrics(m: b3d.Model, bind_world: [math.Transform], scale: math.Vec3) -> (f32, f32, f32) {
+    let sx = scale.x.abs().max(0.001)
+    let sy = scale.y.abs().max(0.001)
+    let sz = scale.z.abs().max(0.001)
+    let (found, min_v, max_v) = compute_mesh_bounds(m, bind_world)
+    if found && max_v.y > min_v.y + 0.01 {
+        let h = ((max_v.y - min_v.y) * sy).max(0.2).min(20.0)
+        let w = ((max_v.x - min_v.x) * sx).max(0.1).min(20.0)
+        let d = ((max_v.z - min_v.z) * sz).max(0.1).min(20.0)
+        let rad = 0.5 * (w * w + h * h + d * d).sqrt()
+        let span = h.max(rad * 1.70)
+        return (h, min_v.y, span)
     }
     if bind_world.len() > 0 {
         let b_min: f32 = 1.0e30
@@ -298,10 +306,11 @@ priv fn compute_height_and_sole(m: b3d.Model, bind_world: [math.Transform], scal
             if y > b_max { b_max = y }
         }
         if b_max > b_min + 0.05 {
-            return (((b_max - b_min) * scale_y).max(0.4).min(20.0), b_min)
+            let h = ((b_max - b_min) * sy).max(0.4).min(20.0)
+            return (h, b_min, h)
         }
     }
-    (1.85, 0.0)
+    (1.85, 0.0, 1.85)
 }
 
 priv fn calibrated_speed_for(m: b3d.Model, map: b3d.HumanoidMap, is_biped: bool, clip: str) -> f32 {
@@ -405,6 +414,7 @@ pub struct Play {
     pub rig: RigKind = RigKind.Static
     pub asset_name: str = "actor"
     pub height_m: f32 = 1.85
+    pub frame_span: f32 = 1.85
     pub view: ViewPreset = ViewPreset.Studio
     pub check: CheckMode = CheckMode.Color
     pub motion: MotionMode = MotionMode.Treadmill
@@ -422,12 +432,13 @@ pub struct Play {
     pub orbit_az_deg: f32 = 30.0
     pub orbit_el_deg: f32 = 8.0
     pub orbit_dist: f32 = 4.5325
-    pub iso_ortho: f32 = 8.5
+    pub iso_ortho: f32 = 5.2
 
     // Stage nodes & lights
     actor_idx: u64 = 0
     fill_lamp: u64 = 0
     rim_lamp: u64 = 1
+    silh_card: u64 = 0
     grid_z_nodes: Vec<u64> = []
     grid_z_major: Vec<bool> = []
     grid_x_nodes: Vec<u64> = []
@@ -503,24 +514,25 @@ priv fn Play.active_stride_speed(g: Play) -> f32 {
 }
 
 priv fn Play.default_camera_for_view(g: Play, v: ViewPreset) -> (f32, f32, f32, f32, f32) {
-    let h = g.height_m.max(0.2)
+    let span = g.frame_span.max(g.height_m).max(0.2)
     match v {
         // (az_deg, el_deg, dist, fov, target_y_frac)
-        .Studio => (30.0, 8.0, 2.45 * h, 28.0, 0.52)
+        .Studio => (30.0, 8.0, 2.45 * span, 28.0, 0.50)
         .IngameIso => (45.0, 35.264, 18.0, 28.0, 0.50)
-        .Side => (90.0, 5.0, 3.9 * h, 18.0, 0.48)
-        .Front => (0.0, 5.0, 3.9 * h, 18.0, 0.50)
+        .Side => (90.0, 5.0, 3.9 * span, 18.0, 0.48)
+        .Front => (0.0, 5.0, 3.9 * span, 18.0, 0.50)
     }
 }
 
 priv fn Play.snap_camera_defaults(mut g: Play, v: ViewPreset) {
     g.view = v
     let (az, el, dist, _, _) = g.default_camera_for_view(v)
-    g.orbit_az_deg = az
+    let yaw_deg = g.actor_yaw * (180.0 / PI)
+    g.orbit_az_deg = if v == .IngameIso { az } else { yaw_deg + az }
     g.orbit_el_deg = el
     g.orbit_dist = dist
     if v == .IngameIso {
-        g.iso_ortho = 8.5
+        g.iso_ortho = 5.2
     }
 }
 
@@ -537,12 +549,21 @@ priv fn Play.apply_camera(g: Play, mut s: b3d.Stage) {
         aperture: 0.0,
         focus: 0.0,
     }
+    if g.check == .Silhouette && g.silh_card < s.scene.nodes.len() {
+        // Place the unlit light-grey silhouette card behind the actor perpendicular to the camera ray.
+        // Box shapes rest on y = 0..44 locally, so shift down along the camera's local up axis by 22 m.
+        let to_eye = eye.sub(target).try_normalize() ?? math.Vec3.Z
+        let q = math.Quat.from_euler(.Yxz, g.orbit_az_deg * (PI / 180.0), -g.orbit_el_deg * (PI / 180.0), 0.0)
+        let card_up = q.mul_vec3(math.Vec3.Y)
+        s.scene.nodes[g.silh_card].position = target.sub(to_eye.scale(10.0)).sub(card_up.scale(22.0))
+        s.scene.nodes[g.silh_card].rotation = math.Vec3.new(-g.orbit_el_deg, g.orbit_az_deg, 0.0)
+    }
 }
 
 priv fn Play.apply_look_and_stage(g: Play, mut s: b3d.Stage) {
     s.scene.floor.show = true
     s.scene.floor.height = 0.0
-    s.scene.floor.roughness = 0.86
+    s.scene.floor.roughness = 0.98
 
     s.scene.sun.azimuth = 35.0
     s.scene.sun.elevation = 35.0
@@ -557,14 +578,16 @@ priv fn Play.apply_look_and_stage(g: Play, mut s: b3d.Stage) {
     s.scene.air.exposure = 1.0
 
     if g.check == .Silhouette {
+        s.scene.floor.show = false
         s.scene.air.horizon = 0xe6e6e6
         s.scene.air.zenith = 0xe6e6e6
-        s.scene.air.ground = 0xdadada
-        s.scene.air.ambient = 0.05
+        s.scene.air.ground = 0xe6e6e6
+        s.scene.air.ambient = 0.0
         s.scene.air.saturation = 1.0
         s.scene.air.contrast = 1.0
-        s.scene.floor.color = 0xe0e0e0
-        s.scene.sun.intensity = 0.25
+        s.scene.air.contact = 0.0
+        s.scene.air.reflections = false
+        s.scene.sun.intensity = 0.0
         if g.fill_lamp < s.scene.lamps.len() { s.scene.lamps[g.fill_lamp].intensity = 0.0 }
         if g.rim_lamp < s.scene.lamps.len() { s.scene.lamps[g.rim_lamp].intensity = 0.0 }
         s.scene.nodes[g.actor_idx].paint = b3d.Paint {
@@ -577,11 +600,14 @@ priv fn Play.apply_look_and_stage(g: Play, mut s: b3d.Stage) {
         for ni in g.grid_z_nodes { s.scene.nodes[ni].hidden = true }
         for ni in g.grid_x_nodes { s.scene.nodes[ni].hidden = true }
         for ni in g.scale_ref_nodes { s.scene.nodes[ni].hidden = true }
+        if g.silh_card < s.scene.nodes.len() { s.scene.nodes[g.silh_card].hidden = false }
         return
     }
 
+    if g.silh_card < s.scene.nodes.len() { s.scene.nodes[g.silh_card].hidden = true }
+    s.scene.air.reflections = true
     let (hz, zn, gr, fl, maj_c, min_c) = match g.backdrop {
-        .Neutral => (0x767676u32, 0x5e5e5eu32, 0x5c5c5cu32, 0x6b6b6bu32, 0x8e8e8eu32, 0x7a7a7au32)
+        .Neutral => (0x767676u32, 0x626262u32, 0x606060u32, 0x707070u32, 0x909090u32, 0x7e7e7eu32)
         .Light => (0xe6e6e6u32, 0xd2d2d2u32, 0xc8c8c8u32, 0xdadadau32, 0xb6b6b6u32, 0xc8c8c8u32)
         .Dark => (0x1f1f1fu32, 0x141414u32, 0x161616u32, 0x1a1a1au32, 0x3b3b3bu32, 0x2b2b2bu32)
     }
@@ -591,7 +617,7 @@ priv fn Play.apply_look_and_stage(g: Play, mut s: b3d.Stage) {
     s.scene.air.ambient = 0.55
     s.scene.floor.color = fl
     s.scene.sun.intensity = 2.8
-    if g.fill_lamp < s.scene.lamps.len() { s.scene.lamps[g.fill_lamp].intensity = 14.0 }
+    if g.fill_lamp < s.scene.lamps.len() { s.scene.lamps[g.fill_lamp].intensity = 18.0 }
     if g.rim_lamp < s.scene.lamps.len() { s.scene.lamps[g.rim_lamp].intensity = 16.0 }
 
     if g.check == .Values {
@@ -1001,6 +1027,7 @@ pub fn Play.set_param(mut g: Play, mut s: b3d.Stage, key: u32, value: f32) {
                 _ => CheckMode.Silhouette
             }
             g.apply_look_and_stage(mut s)
+            g.apply_camera(mut s)
         }
         3 => {
             let next_m = if idx == 0 { MotionMode.Treadmill } else { MotionMode.Track }
@@ -1137,7 +1164,7 @@ pub impl b3d.Game for Play {
 
         let bp = b3d.bind_local_pose(model)
         let bind_world = b3d.local_to_model(model, bp, [])
-        let (height_m, mesh_sole_y) = compute_height_and_sole(model, bind_world, base_scale_y)
+        let (height_m, mesh_sole_y, frame_span) = compute_bounds_metrics(model, bind_world, base_scale)
         let rd = RigData { is_biped, map: map_opt.clone(), sole_y: mesh_sole_y }
 
         if rig == .Humanoid && map_opt is .Some(map) {
@@ -1174,8 +1201,8 @@ pub impl b3d.Game for Play {
         }
 
         // Ensure calibrated fill & rim lamps exist even on minimal hot-swapped scene.json.
-        let fill_lamp = ensure_lamp(mut s, "fill", math.Vec3.new(-3.5, 1.9, 4.2), 0xf4f7ff, 14.0, 14.0, 0.6)
-        let rim_lamp = ensure_lamp(mut s, "rim", math.Vec3.new(-2.9, 3.6, -2.9), 0xf8fbff, 16.0, 14.0, 0.5)
+        let fill_lamp = ensure_lamp(mut s, "fill", math.Vec3.new(-4.8, 3.6, 5.2), 0xf4f7ff, 18.0, 18.0, 0.8)
+        let rim_lamp = ensure_lamp(mut s, "rim", math.Vec3.new(-3.2, 3.8, -3.2), 0xf8fbff, 16.0, 16.0, 0.6)
 
         // Synthesize subtle world-fixed 5x5m floor grid strips (4 shared box meshes).
         let m_maj_z = add_shared_shape(mut s, b3d.Shape.Box { size: math.Vec3.new(5.2, 0.002, 0.022), bevel: 0.0 })
@@ -1214,13 +1241,24 @@ pub impl b3d.Game for Play {
         let m_tick = add_shared_shape(mut s, b3d.Shape.Cylinder { radius: 0.072, top: 0.072, height: 0.018, bevel: 0.002 })
         let post_paint = b3d.Paint { color: .Some(0x8c929c), roughness: .Some(0.78), metallic: .Some(0.0) }
         let tick_paint = b3d.Paint { color: .Some(0xcbd2db), roughness: .Some(0.65), metallic: .Some(0.0) }
-        let ref_x: f32 = 1.15
-        let ref_z: f32 = -0.35
+        let ref_x: f32 = 1.48
+        let ref_z: f32 = -0.15
         scale_ref_nodes.push(ensure_node_with_model(mut s, "scale_ref", m_post, math.Vec3.new(ref_x, 0.0, ref_z), post_paint, true))
         let tick_ys: [f32; 4] = [0.491, 0.991, 1.491, 1.782]
         for ti in 0u64..4 {
             scale_ref_nodes.push(ensure_node_with_model(mut s, "scale_ref_t$ti", m_tick, math.Vec3.new(ref_x, tick_ys[ti], ref_z), tick_paint, true))
         }
+
+        // Unlit neutral #E2E2E2 backdrop card shown exclusively in Silhouette mode.
+        let m_silh = add_shared_shape(mut s, b3d.Shape.Box { size: math.Vec3.new(44.0, 44.0, 0.05), bevel: 0.0 })
+        let silh_paint = b3d.Paint {
+            color: .Some(0x000000),
+            roughness: .Some(1.0),
+            metallic: .Some(0.0),
+            glow: .Some(0xd8d8d8),
+            strength: 1.0,
+        }
+        let silh_card = ensure_node_with_model(mut s, "studio_silh_card", m_silh, math.Vec3.new(0.0, 1.0, -10.0), silh_paint, true)
 
         let track_route = make_track_route()
         let c0_q = if rd.cape_0 is .Some(b) { bp.turns[b] } else { math.Quat.IDENTITY }
@@ -1232,11 +1270,13 @@ pub impl b3d.Game for Play {
             rig,
             asset_name,
             height_m,
+            frame_span,
             walk_idx: if rig == .Humanoid { 2 } else { 0 },
             native_clips,
             actor_idx,
             fill_lamp,
             rim_lamp,
+            silh_card,
             grid_z_nodes,
             grid_z_major,
             grid_x_nodes,

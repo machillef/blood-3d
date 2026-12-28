@@ -199,13 +199,15 @@ assert.ok(sMd.includes("Static mesh"));
 // 4. Scene builder + auto scale sanity
 const builtinScene = buildSceneJson({{ id: "builtin:heavy", name: "Heavy" }});
 assert.equal(builtinScene.blood3d, 1);
+assert.equal(builtinScene.nodes[0].id, "actor");
 assert.equal(builtinScene.nodes[0].shape.kind, "biped");
 assert.equal(builtinScene.environment.zenith, "#767676");
 
 const glbScene = buildSceneJson({{ id: "u:tiny", name: "Tiny", rig: "static", max_dim: 0.05 }});
+assert.equal(glbScene.nodes[0].id, "actor");
 assert.equal(glbScene.nodes[0].shape.kind, "model");
 assert.equal(glbScene.nodes[0].shape.file, "asset.glb");
-assert.equal(glbScene.nodes[0].scale, 20.0);
+assert.deepEqual(glbScene.nodes[0].scale, [20.0, 20.0, 20.0]);
 assert.equal(computeAssetScale({{ rig: "humanoid", height_m: 3.7 }}), 0.5);
 console.log("OK");
 """

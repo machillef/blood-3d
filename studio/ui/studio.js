@@ -136,7 +136,7 @@ function rigMeta(rig) {
   }
   if (rig === "custom") {
     return {
-      label: "Custom Rig",
+      label: "Custom",
       shortLabel: "Custom",
       cls: "rig-custom",
       icon: `<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="3.25" r="1.5" stroke="currentColor" stroke-width="1.5"/><circle cx="3.5" cy="12" r="1.5" stroke="currentColor" stroke-width="1.5"/><circle cx="12.5" cy="12" r="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M7.2 4.6L4.3 10.6M8.8 4.6L11.7 10.6M5 12H11" stroke="currentColor" stroke-width="1.3"/></svg>`,
@@ -200,9 +200,53 @@ function normalizeAsset(raw) {
     max_dim: Number(raw?.max_dim ?? 0) || 0,
     tris: Number(raw?.tris ?? raw?.triangles ?? 0) || 0,
     clips,
-    thumb: raw?.thumb ? String(raw.thumb) : "",
+    thumb: raw?.thumb_url ? String(raw.thumb_url) : raw?.thumb ? String(raw.thumb) : "",
     path: raw?.path ? String(raw.path) : "",
     builtin: Boolean(raw?.builtin || String(raw?.id || "").startsWith("builtin:")),
+  };
+}
+
+const STANDARD_WALK_CLIPS = new Set([
+  "walk_1_shuffle",
+  "walk_2_bio",
+  "walk_3_iso",
+  "walk_4_heavy",
+  "walk_5_stalk",
+  "idle",
+]);
+
+function visibleNativeClips(asset) {
+  const clips = asset?.clips || [];
+  if (asset?.builtin) return clips.filter((c) => !STANDARD_WALK_CLIPS.has(c));
+  return clips;
+}
+
+function formatDisplayPath(asset) {
+  if (!asset) return "—";
+  const raw = asset.path || asset.id || "—";
+  if (asset.builtin || !raw.includes("/")) return raw;
+  const projMarker = "/projects/";
+  const idx = raw.indexOf(projMarker);
+  if (idx >= 0) return raw.slice(idx + projMarker.length);
+  const parts = raw.split("/").filter(Boolean);
+  return parts.length > 3 ? parts.slice(-3).join("/") : raw;
+}
+
+function defaultAssetState(asset) {
+  const rig = asset?.rig || "static";
+  const clips = visibleNativeClips(asset);
+  return {
+    motion: 0,
+    walk_idx: rig === "humanoid" ? 2 : 0,
+    native_clip: rig === "custom" ? clips[0] || "" : "",
+    speed: 1.0,
+    arm_posture: 0,
+    arm_space: 0.0,
+    arm_swing: 100,
+    note: "",
+    compareA: null,
+    compareB: null,
+    activeSlot: null,
   };
 }
 
@@ -213,7 +257,6 @@ function initStudio() {
   const token = readTokenFromHash();
   const authHeaders = (extra = {}) => (token ? { ...extra, "X-Studio-Token": token } : { ...extra });
   const thumbUrl = (asset) => {
-    if (asset.builtin) return "";
     const base = asset.thumb || `/api/thumb/${encodeURIComponent(asset.id)}`;
     if (!token) return base;
     return `${base}${base.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
@@ -230,7 +273,7 @@ function initStudio() {
     view: 0,
     check: 0,
     motion: 0,
-    walk_idx: 1,
+    walk_idx: 2,
     native_clip: "",
     speed: 1.0,
     arm_posture: 0,
@@ -245,8 +288,42 @@ function initStudio() {
     activeSlot: null,
   };
 
+  const perAssetState = new Map();
   let copyResetTimer = 0;
   let dragDepth = 0;
+
+  function saveCurrentAssetState() {
+    if (!state.selectedId) return;
+    perAssetState.set(state.selectedId, {
+      motion: state.motion,
+      walk_idx: state.walk_idx,
+      native_clip: state.native_clip,
+      speed: state.speed,
+      arm_posture: state.arm_posture,
+      arm_space: state.arm_space,
+      arm_swing: state.arm_swing,
+      note: state.note,
+      compareA: state.compareA,
+      compareB: state.compareB,
+      activeSlot: state.activeSlot,
+    });
+  }
+
+  function restoreAssetState(asset) {
+    const saved = perAssetState.get(asset.id) || defaultAssetState(asset);
+    state.motion = asset.rig === "humanoid" ? saved.motion : 0;
+    state.walk_idx = saved.walk_idx;
+    state.native_clip = saved.native_clip;
+    state.speed = saved.speed;
+    state.arm_posture = saved.arm_posture;
+    state.arm_space = saved.arm_space;
+    state.arm_swing = saved.arm_swing;
+    state.note = saved.note;
+    state.compareA = saved.compareA;
+    state.compareB = saved.compareB;
+    state.activeSlot = saved.activeSlot;
+    noteInput.value = state.note;
+  }
 
   // DOM refs
   const shell = document.getElementById("studio-shell");
@@ -463,7 +540,59 @@ function initStudio() {
     }
   }
 
+  let thumbQueue = [];
+  let thumbInFlight = 0;
+  let thumbsEnabled = false;
+  const THUMB_MAX_CONCURRENT = 2;
+
+  function drainThumbQueue() {
+    if (!thumbsEnabled) return;
+    while (thumbInFlight < THUMB_MAX_CONCURRENT && thumbQueue.length > 0) {
+      const img = thumbQueue.shift();
+      if (!img.isConnected || !img.dataset.src) continue;
+      const src = img.dataset.src;
+      delete img.dataset.src;
+      thumbInFlight++;
+      const done = () => {
+        thumbInFlight = Math.max(0, thumbInFlight - 1);
+        drainThumbQueue();
+      };
+      img.addEventListener("load", done, { once: true });
+      img.addEventListener("error", done, { once: true });
+      img.src = src;
+    }
+  }
+
+  const thumbObserver =
+    typeof IntersectionObserver !== "undefined"
+      ? new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue;
+              const img = entry.target;
+              thumbObserver.unobserve(img);
+              if (img.dataset.src) {
+                thumbQueue.push(img);
+              }
+            }
+            drainThumbQueue();
+          },
+          { root: assetGrid, rootMargin: "160px 0px" }
+        )
+      : null;
+
+  function observeThumb(img) {
+    if (thumbObserver) {
+      thumbObserver.observe(img);
+    } else if (img.dataset.src) {
+      thumbQueue.push(img);
+      drainThumbQueue();
+    }
+  }
+
   function renderAssetGrid() {
+    thumbQueue = [];
+    if (thumbObserver) thumbObserver.disconnect();
     updateRigCounts();
     const list = filteredAssets();
     assetGrid.innerHTML = "";
@@ -492,9 +621,8 @@ function initStudio() {
       if (url) {
         const img = document.createElement("img");
         img.className = "asset-thumb";
-        img.loading = "lazy";
         img.alt = asset.name;
-        img.src = url;
+        img.dataset.src = url;
         img.addEventListener(
           "error",
           () => {
@@ -506,6 +634,7 @@ function initStudio() {
           { once: true }
         );
         wrap.appendChild(img);
+        observeThumb(img);
       } else {
         const fb = document.createElement("div");
         fb.className = "asset-thumb-fallback";
@@ -580,7 +709,7 @@ function initStudio() {
   }
 
   function renderNativeClips(asset) {
-    const clips = asset?.clips || [];
+    const clips = visibleNativeClips(asset);
     if (!clips.length) {
       nativeClipsWrap.classList.add("hidden");
       nativeClipsList.innerHTML = "";
@@ -589,7 +718,7 @@ function initStudio() {
       return;
     }
     nativeClipsWrap.classList.remove("hidden");
-    postureNative.classList.remove("hidden");
+    postureNative.classList.toggle("hidden", asset?.rig !== "humanoid");
     nativeClipsList.innerHTML = "";
     for (const clipName of clips) {
       const btn = document.createElement("button");
@@ -603,9 +732,6 @@ function initStudio() {
         state.activeSlot = null;
         renderInspector();
         pushAllParams();
-        if (asset && !asset.builtin && host?.isReady()) {
-          reloadAssetWithClip(asset, clipName);
-        }
       });
       nativeClipsList.appendChild(btn);
     }
@@ -621,14 +747,16 @@ function initStudio() {
     topAssetName.textContent = asset?.name || "—";
     renderBadge(topRigBadge, rig, false);
 
-    statusAssetId.textContent = asset?.path || asset?.id || "—";
+    statusAssetId.textContent = formatDisplayPath(asset);
+    statusAssetId.title = asset?.path || asset?.id || "";
     renderBadge(statusRigBadge, rig, true);
     statusMetrics.textContent = `${formatHeight(asset?.height_m)} · ${formatTris(asset?.tris)}`;
 
     updateSeg(viewSeg, "view", state.view);
     updateSeg(checkSeg, "check", state.check);
 
-    btnScaleRef.setAttribute("aria-pressed", state.scale_ref ? "true" : "false");
+    btnScaleRef.disabled = state.check === 2;
+    btnScaleRef.setAttribute("aria-pressed", state.scale_ref && state.check !== 2 ? "true" : "false");
     backdropLabel.textContent = BACKDROP_LABELS[state.backdrop] || "Mid";
     btnBackdrop.disabled = state.check === 2;
 
@@ -640,7 +768,7 @@ function initStudio() {
     // Motion panel by rig type
     humanoidMotionList.classList.toggle("hidden", !isHumanoid);
     staticMotionNote.classList.toggle("hidden", !isStatic);
-    motionModeRow.classList.toggle("hidden", isStatic);
+    motionModeRow.classList.toggle("hidden", !isHumanoid);
     motionCaption.textContent = isCustom ? `${asset.clips.length} clip${asset.clips.length === 1 ? "" : "s"}` : "";
     for (const btn of humanoidMotionList.querySelectorAll("[data-walk]")) {
       const active = !state.native_clip && Number(btn.dataset.walk) === state.walk_idx;
@@ -648,7 +776,7 @@ function initStudio() {
       btn.setAttribute("aria-checked", active ? "true" : "false");
     }
     updateSeg(motionSeg, "motion", state.motion);
-    btnHit.disabled = isStatic;
+    btnHit.disabled = !isHumanoid;
     renderNativeClips(asset);
 
     // Arms panel (dimmed for non-humanoids)
@@ -671,12 +799,27 @@ function initStudio() {
       state.compareA && state.compareB ? "A & B ready" : state.compareA ? "A saved" : state.compareB ? "B saved" : "";
   }
 
+  function effectiveWalkIdx(asset) {
+    const rig = asset?.rig || "static";
+    const clips = visibleNativeClips(asset);
+    if (rig === "custom") {
+      const idx = state.native_clip ? clips.indexOf(state.native_clip) : 0;
+      return idx >= 0 ? idx : 0;
+    }
+    if (rig === "humanoid" && state.native_clip) {
+      const idx = clips.indexOf(state.native_clip);
+      if (idx >= 0) return 6 + idx;
+    }
+    return state.walk_idx;
+  }
+
   function pushAllParams() {
     if (!host) return;
+    const asset = currentAsset();
     host.setParam(PARAM.VIEW, state.view);
     host.setParam(PARAM.CHECK, state.check);
     host.setParam(PARAM.MOTION, state.motion);
-    host.setParam(PARAM.WALK_IDX, state.walk_idx);
+    host.setParam(PARAM.WALK_IDX, effectiveWalkIdx(asset));
     host.setParam(PARAM.SPEED, state.speed);
     host.setParam(PARAM.ARM_POSTURE, state.arm_posture);
     host.setParam(PARAM.ARM_SPACE, state.arm_space);
@@ -689,6 +832,7 @@ function initStudio() {
   function snapshotCompare() {
     return {
       walk_idx: state.walk_idx,
+      native_clip: state.native_clip,
       motion: state.motion,
       speed: state.speed,
       arm_posture: state.arm_posture,
@@ -703,6 +847,7 @@ function initStudio() {
     const snap = slot === "A" ? state.compareA : state.compareB;
     if (!snap) return;
     state.walk_idx = snap.walk_idx;
+    state.native_clip = snap.native_clip || "";
     state.motion = snap.motion;
     state.speed = snap.speed;
     state.arm_posture = snap.arm_posture;
@@ -748,8 +893,11 @@ function initStudio() {
     const asset = state.assets.find((a) => a.id === id);
     if (!asset) return;
 
+    if (state.selectedId && state.selectedId !== asset.id) {
+      saveCurrentAssetState();
+    }
     state.selectedId = asset.id;
-    state.native_clip = asset.rig === "custom" ? asset.clips[0] || "" : "";
+    restoreAssetState(asset);
     if (asset.rig !== "humanoid" && state.arm_posture === 4) state.arm_posture = 0;
     hideError();
 
@@ -794,6 +942,9 @@ function initStudio() {
             .filter(Boolean);
           if (parsedClips.length) asset.clips = parsedClips;
         }
+        if (asset.rig === "custom" && !state.native_clip) {
+          state.native_clip = asset.clips[0] || "";
+        }
         if (asset.rig !== prevRig) renderAssetGrid();
         const glbBytes = new Uint8Array(await resp.arrayBuffer());
         if (!host.isCurrentGen(gen)) return;
@@ -809,7 +960,7 @@ function initStudio() {
       });
       files.set("scene.json", new TextEncoder().encode(JSON.stringify(sceneJson)));
 
-      const result = await host.loadScene(files, "scene.json");
+      const result = await host.loadScene(files, "scene.json", gen);
       if (result.stale) return;
       if (!result.ok) {
         showError(result.error || `Failed to load ${asset.name}.`);
@@ -1179,12 +1330,18 @@ function initStudio() {
   }
 
   async function boot() {
-    await loadAssetCatalog();
-    if (!host) return;
+    if (!host) {
+      await loadAssetCatalog();
+      return;
+    }
     try {
-      await host.initWasm("./studio.wasm");
+      await Promise.all([host.initWasm("./studio.wasm"), loadAssetCatalog()]);
       await selectAsset(state.selectedId);
+      thumbsEnabled = true;
+      drainThumbQueue();
     } catch (err) {
+      thumbsEnabled = true;
+      drainThumbQueue();
       showError(err?.message || "Could not start Blood Studio Wasm runtime.");
     }
   }

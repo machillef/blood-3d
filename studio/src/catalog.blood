@@ -10,7 +10,7 @@ pub const MAX_UPLOAD_BYTES: u64 = 67108864   // 64 MiB upload limit
 const VAULT_TIMEOUT_NS: u64 = 15000000000    // 15s
 const DEQUANT_TIMEOUT_NS: u64 = 60000000000  // 60s
 const NPX_TIMEOUT_NS: u64 = 120000000000     // 120s
-const THUMB_SIZE: u32 = 128
+const THUMB_SIZE: u32 = 192
 
 /// One discoverable or uploaded Studio asset.
 pub struct AssetEntry {
@@ -643,141 +643,222 @@ pub fn dequantize_glb_to_cache(mut cat: Catalog, src_path: str, raw_bytes: [u8])
 pub fn builtin_style(style: str) -> b3d.BipedStyle {
     match style {
         "heavy" => b3d.BipedStyle {
-            height: 2.02,
-            armor_color: 0x5c6878,
-            trim_color: 0xc28f3d,
-            cloth_color: 0x6e2424,
-            metal_color: 0x9aa6b4,
-            accent_color: 0xe67e22,
-            bulk: 1.28,
+            height: 1.98,
+            armor_color: 0x8690a0,
+            trim_color: 0xddb25c,
+            cloth_color: 0x8046a6,
+            metal_color: 0x6f7785,
+            accent_color: 0xcf8cff,
+            bulk: 1.24,
             weapon_len: 1.25,
         },
         "stalker" => b3d.BipedStyle {
             height: 1.72,
-            armor_color: 0x3b4859,
-            trim_color: 0x8ea4b8,
-            cloth_color: 0x262938,
-            metal_color: 0x7b8b9e,
-            accent_color: 0x4fd1c5,
-            bulk: 0.84,
-            weapon_len: 0.92,
+            armor_color: 0x8599a8,
+            trim_color: 0xcfd9e2,
+            cloth_color: 0x2a868c,
+            metal_color: 0x687886,
+            accent_color: 0x5ef7e0,
+            bulk: 0.86,
+            weapon_len: 0.96,
         },
         _ => b3d.BipedStyle {
             height: 1.85,
+            armor_color: 0x92a4b8,
+            trim_color: 0xe8c060,
+            cloth_color: 0x289ec2,
+            metal_color: 0x7a8594,
+            accent_color: 0x6ce0ff,
+            bulk: 1.0,
+            weapon_len: 1.05,
         },
     }
-}
-
-fn rgb_of(hex: u32) -> (f32, f32, f32) {
-    let r = ((hex >> 16) & 255).to_f32()
-    let g = ((hex >> 8) & 255).to_f32()
-    let b = (hex & 255).to_f32()
-    (r, g, b)
 }
 
 fn clamp_u8(v: f32) -> u8 {
     if v < 0.0 { 0u8 } else if v > 255.0 { 255u8 } else { v.to_u8() }
 }
 
-fn abs_f(v: f32) -> f32 {
-    if v < 0.0 { -v } else { v }
+fn lin_to_srgb255(v: f32) -> f32 {
+    let c = v.max(0.0).min(1.0)
+    c.sqrt() * 255.0
 }
 
-/// Renders a crisp 128x128 procedural PNG card for a built-in character style.
+fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
+    (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
+}
+
+/// Renders a crisp 192x192 3D z-buffered software-shaded PNG thumbnail directly from
+/// `b3d.build_biped(style)` so built-in Humanoids match external 3D asset cards offline.
 pub fn render_builtin_thumb(style_name: str) -> Vec<u8> {
     let st = builtin_style(style_name)
-    let (ar, ag, ab) = rgb_of(st.armor_color)
-    let (tr, tg, tb) = rgb_of(st.trim_color)
-    let (cr, cg, cb) = rgb_of(st.accent_color)
-
+    let m = b3d.build_biped(st)
     let w = THUMB_SIZE
     let h = THUMB_SIZE
-    let pixels = Vec.with_capacity<u8>((w * h * 4).to_u64())
+    let n_px = (w * h).to_u64()
+    let pixels = Vec.filled<u8>(n_px * 4, 255u8)
+    let zbuf = Vec.filled<f32>(n_px, -1.0e30)
 
-    let cx = (w.to_f32() - 1.0) * 0.5
-    let cy = (h.to_f32() - 1.0) * 0.5
-
+    // Subtle dark-slate studio vignette matching blood-vault 3D previews.
+    let wf = w.to_f32()
+    let hf = h.to_f32()
     for py in 0..h {
-        let ny = (py.to_f32() - cy) / cy // -1..1
-        let y01 = py.to_f32() / (h - 1).to_f32()
+        let y01 = py.to_f32() / (hf - 1.0)
         for px in 0..w {
-            let nx = (px.to_f32() - cx) / cx // -1..1
-            let dx = abs_f(nx)
-            let dy = abs_f(ny)
-            let dist = (nx * nx + ny * ny).sqrt()
+            let x01 = px.to_f32() / (wf - 1.0)
+            let dx = x01 - 0.5
+            let dy = y01 - 0.48
+            let rad = (1.0 - (dx * dx + dy * dy).sqrt() * 0.95).max(0.0)
+            let base = 42.0 + (1.0 - y01) * 14.0 + rad * 18.0
+            let o = ((py * w + px) * 4).to_u64()
+            pixels[o] = clamp_u8(base * 0.96)
+            pixels[o + 1] = clamp_u8(base * 0.98)
+            pixels[o + 2] = clamp_u8(base * 1.04)
+            pixels[o + 3] = 255u8
+        }
+    }
 
-            // Dark studio slate backdrop with subtle armor/accent glow.
-            let radial = (1.0 - dist * 0.72).max(0.0)
-            let r = 16.0 + (1.0 - y01) * 18.0 + ar * 0.14 * radial
-            let g = 19.0 + (1.0 - y01) * 22.0 + ag * 0.14 * radial
-            let b = 26.0 + (1.0 - y01) * 30.0 + ab * 0.18 * radial
+    // 3/4 front-right orthographic camera (az = 26 deg, el = 10 deg).
+    let az: f32 = 0.4538
+    let el: f32 = 0.1745
+    let (saz, caz) = std.f32.sin_cos(az)
+    let (sel, cel) = std.f32.sin_cos(el)
+    let rx = caz
+    let rz = -saz
+    let ux = -saz * sel
+    let uy = cel
+    let uz = -caz * sel
+    let fx = saz * cel
+    let fy = sel
+    let fz = caz * cel
 
-            // Subtle crisp border frame.
-            let border = px == 0 || py == 0 || px == w - 1 || py == h - 1
-            let inner_border = px == 3 || py == 3 || px == w - 4 || py == h - 4
+    // First pass: measure projected 2D bounding box across all vertices.
+    let min_x: f32 = 1.0e30
+    let max_x: f32 = -1.0e30
+    let min_y: f32 = 1.0e30
+    let max_y: f32 = -1.0e30
+    for mesh in m.meshes {
+        for part in mesh.parts {
+            let cnt = part.count()
+            for v in 0..cnt {
+                let pt = part.point(v)
+                let px = pt.x * rx + pt.z * rz
+                let py = pt.x * ux + pt.y * uy + pt.z * uz
+                if px < min_x { min_x = px }
+                if px > max_x { max_x = px }
+                if py < min_y { min_y = py }
+                if py > max_y { max_y = py }
+            }
+        }
+    }
+    if max_x <= min_x || max_y <= min_y {
+        let img = image.Image { w, h, pixels }
+        return (try image.png_encode(img)).ok() ?? []
+    }
+    let span = (max_x - min_x).max(max_y - min_y).max(0.2)
+    let scale = (wf * 0.84) / span
+    let mid_x = (min_x + max_x) * 0.5
+    let mid_y = (min_y + max_y) * 0.5
 
-            // Stylized metallic hexagonal emblem.
-            let hex_d = (dx * 0.866 + dy * 0.5).max(dy)
-            if hex_d < 0.76 {
-                // Rim bevel ring.
-                if hex_d > 0.67 {
-                    let sheen = 0.62 + (1.0 - y01) * 0.55 - dx * 0.18
-                    r = tr * sheen + cr * 0.12
-                    g = tg * sheen + cg * 0.12
-                    b = tb * sheen + cb * 0.12
-                } else {
-                    // Metallic armor plate interior.
-                    let bevel = 0.42 + (1.0 - y01) * 0.52 + (1.0 - hex_d) * 0.22
-                    r = ar * bevel
-                    g = ag * bevel
-                    b = ab * bevel
-                    // Vertical center ridge specular.
-                    if dx < 0.06 {
-                        r += tr * 0.22
-                        g += tg * 0.22
-                        b += tb * 0.22
-                    }
-                    // Stylized sentinel head/shoulder silhouette.
-                    let head_d = ((nx * nx) / (0.14 * 0.14) + ((ny + 0.30) * (ny + 0.30)) / (0.17 * 0.17)).sqrt()
-                    let torso = dx < (0.34 - (ny - 0.10).max(0.0) * 0.36) * st.bulk.min(1.18) && ny > -0.11 && ny < 0.48
-                    let visor = dx < 0.10 && ny > -0.34 && ny < -0.26
-                    if torso || head_d < 1.0 {
-                        let lit = (0.72 + (1.0 - dx) * 0.28 - (ny + 0.4) * 0.22).max(0.25)
-                        r = ar * 0.55 * lit + 22.0
-                        g = ag * 0.55 * lit + 26.0
-                        b = ab * 0.55 * lit + 34.0
-                    }
-                    if visor {
-                        r = cr * 1.15 + 32.0
-                        g = cg * 1.15 + 32.0
-                        b = cb * 1.15 + 32.0
-                    }
-                    // Glowing chest core diamond.
-                    let core_d = dx + abs_f(ny - 0.10)
-                    if core_d < 0.17 {
-                        let glow = (1.0 - core_d / 0.17)
-                        r = r * (1.0 - glow) + (cr + 40.0) * glow
-                        g = g * (1.0 - glow) + (cg + 40.0) * glow
-                        b = b * (1.0 - glow) + (cb + 40.0) * glow
+    // Key light (front-right-top) & subtle cool rim (back-left-top).
+    let kx: f32 = 0.48
+    let ky: f32 = 0.62
+    let kz: f32 = 0.62
+    let rlx: f32 = -0.62
+    let rly: f32 = 0.52
+    let rlz: f32 = -0.58
+
+    // Second pass: z-buffered triangle rasterization with material + vertex color shading.
+    for mesh in m.meshes {
+        for part in mesh.parts {
+            let (mr, mg, mb, gr, gg, gb, met) = if part.material < m.materials.len() {
+                let c = m.materials[part.material].color
+                let g = m.materials[part.material].glow
+                (c.x, c.y, c.z, g.x, g.y, g.z, m.materials[part.material].metallic)
+            } else {
+                (0.75f32, 0.78f32, 0.82f32, 0.0f32, 0.0f32, 0.0f32, 0.2f32)
+            }
+            let tris = part.index.len() / 3
+            for ti in 0..tris {
+                let i0 = part.index[ti * 3].to_u64()
+                let i1 = part.index[ti * 3 + 1].to_u64()
+                let i2 = part.index[ti * 3 + 2].to_u64()
+                let p0 = part.point(i0)
+                let p1 = part.point(i1)
+                let p2 = part.point(i2)
+
+                let sx0 = (p0.x * rx + p0.z * rz - mid_x) * scale + wf * 0.5
+                let sy0 = hf * 0.52 - (p0.x * ux + p0.y * uy + p0.z * uz - mid_y) * scale
+                let sz0 = p0.x * fx + p0.y * fy + p0.z * fz
+
+                let sx1 = (p1.x * rx + p1.z * rz - mid_x) * scale + wf * 0.5
+                let sy1 = hf * 0.52 - (p1.x * ux + p1.y * uy + p1.z * uz - mid_y) * scale
+                let sz1 = p1.x * fx + p1.y * fy + p1.z * fz
+
+                let sx2 = (p2.x * rx + p2.z * rz - mid_x) * scale + wf * 0.5
+                let sy2 = hf * 0.52 - (p2.x * ux + p2.y * uy + p2.z * uz - mid_y) * scale
+                let sz2 = p2.x * fx + p2.y * fy + p2.z * fz
+
+                let area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2)
+                if area > -1.0e-4 && area < 1.0e-4 { continue }
+
+                // Face + averaged vertex normal for crisp stylized shading.
+                let n0 = part.normal(i0)
+                let n1 = part.normal(i1)
+                let n2 = part.normal(i2)
+                let nx = n0.x + n1.x + n2.x
+                let ny = n0.y + n1.y + n2.y
+                let nz = n0.z + n1.z + n2.z
+                let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1.0e-5)
+                nx /= nl; ny /= nl; nz /= nl
+
+                let ndotl = (nx * kx + ny * ky + nz * kz).max(0.0)
+                let hemi = 0.28 + 0.22 * (ny * 0.5 + 0.5)
+                let ndotv = (nx * fx + ny * fy + nz * fz).abs()
+                let rim = ((1.0 - ndotv) * (1.0 - ndotv)) * (nx * rlx + ny * rly + nz * rlz + 0.55).max(0.0) * 0.45
+                let spec_h = (nx * 0.35 + ny * 0.48 + nz * 0.80).max(0.0)
+                let spec = spec_h * spec_h * spec_h * spec_h * (0.12 + met * 0.35)
+                let shade = hemi + ndotl * 0.78
+
+                let c0 = part.verts[i0 * b3d.STRIDE + 8]
+                let c1 = part.verts[i1 * b3d.STRIDE + 8]
+                let c2 = part.verts[i2 * b3d.STRIDE + 8]
+                let vr = (((c0 & 255) + (c1 & 255) + (c2 & 255)).to_f32() / 765.0)
+                let vg = ((((c0 >> 8) & 255) + ((c1 >> 8) & 255) + ((c2 >> 8) & 255)).to_f32() / 765.0)
+                let vb = ((((c0 >> 16) & 255) + ((c1 >> 16) & 255) + ((c2 >> 16) & 255)).to_f32() / 765.0)
+
+                let cr = clamp_u8(lin_to_srgb255(mr * vr * vr * shade + gr * 0.85 + spec + rim * 0.7))
+                let cg = clamp_u8(lin_to_srgb255(mg * vg * vg * shade + gg * 0.85 + spec + rim * 0.8))
+                let cb = clamp_u8(lin_to_srgb255(mb * vb * vb * shade + gb * 0.85 + spec + rim * 0.95))
+
+                let x0 = sx0.min(sx1).min(sx2).floor().max(0.0).to_u32()
+                let x1 = sx0.max(sx1).max(sx2).ceil().min(wf - 1.0).to_u32()
+                let y0 = sy0.min(sy1).min(sy2).floor().max(0.0).to_u32()
+                let y1 = sy0.max(sy1).max(sy2).ceil().min(hf - 1.0).to_u32()
+                let inv_area = 1.0 / area
+
+                for py in y0..(y1 + 1) {
+                    let fy_p = py.to_f32() + 0.5
+                    for px in x0..(x1 + 1) {
+                        let fx_p = px.to_f32() + 0.5
+                        let w0 = edge_fn(sx1, sy1, sx2, sy2, fx_p, fy_p) * inv_area
+                        let w1 = edge_fn(sx2, sy2, sx0, sy0, fx_p, fy_p) * inv_area
+                        let w2 = 1.0 - w0 - w1
+                        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                            let z = w0 * sz0 + w1 * sz1 + w2 * sz2
+                            let idx = (py * w + px).to_u64()
+                            if z > zbuf[idx] {
+                                zbuf[idx] = z
+                                let o = idx * 4
+                                pixels[o] = cr
+                                pixels[o + 1] = cg
+                                pixels[o + 2] = cb
+                                pixels[o + 3] = 255u8
+                            }
+                        }
                     }
                 }
             }
-
-            if inner_border {
-                r = r * 0.55 + tr * 0.35
-                g = g * 0.55 + tg * 0.35
-                b = b * 0.55 + tb * 0.35
-            }
-            if border {
-                r = tr * 0.65
-                g = tg * 0.65
-                b = tb * 0.65
-            }
-
-            pixels.push(clamp_u8(r))
-            pixels.push(clamp_u8(g))
-            pixels.push(clamp_u8(b))
-            pixels.push(255u8)
         }
     }
 
