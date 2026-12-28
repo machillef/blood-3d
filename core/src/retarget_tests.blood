@@ -575,3 +575,125 @@ test "matrix-based Bone.fixed root matches equivalent TRS root in retarget_pose 
         assert rt_quat_diff_angle(w_arm_trs.rots[i], w_arm_fix.rots[i]) < 1.0e-3
     }
 }
+
+test "apply_arm_posture_ex parity, arm_space monotonicity, arm_swing scaling, and clamping" {
+    let rigs: [Model; 2] = [build_biped(BipedStyle {}), rt_make_ue5_apose_rig(1.0, 40.0)]
+    let all_postures: [ArmPosture; 4] = [.Relaxed, .Brute, .Zombie, .Guard]
+    let open_postures: [ArmPosture; 3] = [.Relaxed, .Brute, .Zombie]
+
+    for m in rigs {
+        let .Some(map) = detect_humanoid_map(m) else { assert false; return }
+        let bind = bind_local_pose(m)
+        let bind_st = rt_world_state(m, bind)
+        let fwd = map.forward
+        let out_l = math.Vec3.Y.cross(fwd).try_normalize() ?? math.Vec3.X
+        let out_r = fwd.cross(math.Vec3.Y).try_normalize() ?? math.Vec3.NEG_X
+        let .Some(lu) = map.l_upperarm else { assert false; return }
+        let .Some(lf) = map.l_forearm else { assert false; return }
+        let .Some(ru) = map.r_upperarm else { assert false; return }
+        let .Some(rf) = map.r_forearm else { assert false; return }
+
+        // 1. Parity: apply_arm_posture_ex(..., 0.0, 1.0) matches apply_arm_posture(...) within 1e-6.
+        for posture in all_postures {
+            for phase in [0.0f32, 0.25, 0.5, 0.75] {
+                for speed_norm in [0.0f32, 0.5, 1.0] {
+                    let p_base = bind.clone()
+                    let p_ex = bind.clone()
+                    apply_arm_posture(m, mut p_base, map, posture, phase, speed_norm)
+                    apply_arm_posture_ex(m, mut p_ex, map, posture, phase, speed_norm, 0.0, 1.0)
+                    for i in 0..m.bones.len() {
+                        assert (p_base.turns[i].x - p_ex.turns[i].x).abs() <= 1.0e-6
+                        assert (p_base.turns[i].y - p_ex.turns[i].y).abs() <= 1.0e-6
+                        assert (p_base.turns[i].z - p_ex.turns[i].z).abs() <= 1.0e-6
+                        assert (p_base.turns[i].w - p_ex.turns[i].w).abs() <= 1.0e-6
+                    }
+                }
+            }
+        }
+
+        // 2. arm_space monotonicity across Relaxed, Brute, Zombie without crossing midline.
+        for posture in open_postures {
+            let p_neg = bind.clone()
+            let p_mid = bind.clone()
+            let p_pos = bind.clone()
+            apply_arm_posture_ex(m, mut p_neg, map, posture, 0.25, 1.0, -0.4, 1.0)
+            apply_arm_posture_ex(m, mut p_mid, map, posture, 0.25, 1.0, 0.0, 1.0)
+            apply_arm_posture_ex(m, mut p_pos, map, posture, 0.25, 1.0, 0.4, 1.0)
+            let (ln_sh, ln_el, ln_ha, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_neg), map, true)
+            let (lm_sh, lm_el, lm_ha, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_mid), map, true)
+            let (lp_sh, lp_el, lp_ha, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_pos), map, true)
+            let (rn_sh, rn_el, rn_ha, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_neg), map, false)
+            let (rm_sh, rm_el, rm_ha, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_mid), map, false)
+            let (rp_sh, rp_el, rp_ha, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_pos), map, false)
+
+            let ln_el_out = ln_el.sub(ln_sh).dot(out_l)
+            let lm_el_out = lm_el.sub(lm_sh).dot(out_l)
+            let lp_el_out = lp_el.sub(lp_sh).dot(out_l)
+            let ln_ha_out = ln_ha.sub(ln_sh).dot(out_l)
+            let lm_ha_out = lm_ha.sub(lm_sh).dot(out_l)
+            let lp_ha_out = lp_ha.sub(lp_sh).dot(out_l)
+            assert ln_el_out >= 0.0 && ln_el_out < lm_el_out && lm_el_out < lp_el_out
+            assert ln_ha_out >= 0.0 && ln_ha_out < lm_ha_out && lm_ha_out < lp_ha_out
+
+            let rn_el_out = rn_el.sub(rn_sh).dot(out_r)
+            let rm_el_out = rm_el.sub(rm_sh).dot(out_r)
+            let rp_el_out = rp_el.sub(rp_sh).dot(out_r)
+            let rn_ha_out = rn_ha.sub(rn_sh).dot(out_r)
+            let rm_ha_out = rm_ha.sub(rm_sh).dot(out_r)
+            let rp_ha_out = rp_ha.sub(rp_sh).dot(out_r)
+            assert rn_el_out >= 0.0 && rn_el_out < rm_el_out && rm_el_out < rp_el_out
+            assert rn_ha_out >= 0.0 && rn_ha_out < rm_ha_out && rm_ha_out < rp_ha_out
+        }
+
+        // Guard keeps cross-chest left shield pose across arm_space adjustments.
+        for sp_val in [-0.4f32, 0.0, 0.4] {
+            let p_g = bind.clone()
+            apply_arm_posture_ex(m, mut p_g, map, .Guard, 0.25, 1.0, sp_val, 1.0)
+            let wg = rt_world_state(m, p_g)
+            let (gl_sh, _, gl_ha, _) = rt_arm_points(m, bind_st, wg, map, true)
+            let (gr_sh, _, gr_ha, _) = rt_arm_points(m, bind_st, wg, map, false)
+            assert gl_ha.sub(gl_sh).dot(out_l) < 0.0
+            assert gr_ha.sub(gr_sh).dot(out_r) > 0.0
+            assert rt_is_finite_unit_quat(p_g.turns[lu]) && rt_is_finite_unit_quat(p_g.turns[lf])
+            assert rt_is_finite_unit_quat(p_g.turns[ru]) && rt_is_finite_unit_quat(p_g.turns[rf])
+        }
+
+        // 3. arm_swing: 0.0 holds arms steady; 1.4 exceeds 1.0 forward/back hand swing amplitude.
+        let p_z0 = bind.clone(); apply_arm_posture_ex(m, mut p_z0, map, .Relaxed, 0.0, 1.0, 0.0, 0.0)
+        let p_z5 = bind.clone(); apply_arm_posture_ex(m, mut p_z5, map, .Relaxed, 0.5, 1.0, 0.0, 0.0)
+        assert p_z0.turns[lu].dot(p_z5.turns[lu]).abs() > 0.9999
+        assert p_z0.turns[ru].dot(p_z5.turns[ru]).abs() > 0.9999
+
+        let p_zz0 = bind.clone(); apply_arm_posture_ex(m, mut p_zz0, map, .Zombie, 0.0, 1.0, 0.0, 0.0)
+        let p_zz5 = bind.clone(); apply_arm_posture_ex(m, mut p_zz5, map, .Zombie, 0.25, 1.0, 0.0, 0.0)
+        assert p_zz0.turns[lu].dot(p_zz5.turns[lu]).abs() > 0.9999
+        assert p_zz0.turns[ru].dot(p_zz5.turns[ru]).abs() > 0.9999
+
+        let p_s1_0 = bind.clone(); apply_arm_posture_ex(m, mut p_s1_0, map, .Relaxed, 0.0, 1.0, 0.0, 1.0)
+        let p_s1_5 = bind.clone(); apply_arm_posture_ex(m, mut p_s1_5, map, .Relaxed, 0.5, 1.0, 0.0, 1.0)
+        let p_s14_0 = bind.clone(); apply_arm_posture_ex(m, mut p_s14_0, map, .Relaxed, 0.0, 1.0, 0.0, 1.4)
+        let p_s14_5 = bind.clone(); apply_arm_posture_ex(m, mut p_s14_5, map, .Relaxed, 0.5, 1.0, 0.0, 1.4)
+        let (_, _, l1_0, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_s1_0), map, true)
+        let (_, _, l1_5, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_s1_5), map, true)
+        let (_, _, l14_0, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_s14_0), map, true)
+        let (_, _, l14_5, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_s14_5), map, true)
+        let (_, _, r1_0, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_s1_0), map, false)
+        let (_, _, r1_5, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_s1_5), map, false)
+        let (_, _, r14_0, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_s14_0), map, false)
+        let (_, _, r14_5, _) = rt_arm_points(m, bind_st, rt_world_state(m, p_s14_5), map, false)
+        let amp_l_1 = (l1_0.dot(fwd) - l1_5.dot(fwd)).abs()
+        let amp_l_14 = (l14_0.dot(fwd) - l14_5.dot(fwd)).abs()
+        let amp_r_1 = (r1_0.dot(fwd) - r1_5.dot(fwd)).abs()
+        let amp_r_14 = (r14_0.dot(fwd) - r14_5.dot(fwd)).abs()
+        assert amp_l_14 > amp_l_1 + 0.02
+        assert amp_r_14 > amp_r_1 + 0.02
+
+        // 4. Out-of-range inputs clamp to [-0.5, 0.5] and [0.0, 1.5].
+        let p_c_hi = bind.clone(); apply_arm_posture_ex(m, mut p_c_hi, map, .Brute, 0.0, 1.0, 0.5, 1.5)
+        let p_o_hi = bind.clone(); apply_arm_posture_ex(m, mut p_o_hi, map, .Brute, 0.0, 1.0, 2.0, 5.0)
+        let p_c_lo = bind.clone(); apply_arm_posture_ex(m, mut p_c_lo, map, .Brute, 0.0, 1.0, -0.5, 0.0)
+        let p_o_lo = bind.clone(); apply_arm_posture_ex(m, mut p_o_lo, map, .Brute, 0.0, 1.0, -2.0, -1.0)
+        assert rt_quat_diff_angle(p_c_hi.turns[lu], p_o_hi.turns[lu]) < 1.0e-6
+        assert rt_quat_diff_angle(p_c_lo.turns[lu], p_o_lo.turns[lu]) < 1.0e-6
+    }
+}

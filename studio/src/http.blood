@@ -1,0 +1,767 @@
+/// Pure-Blood loopback-only HTTP/1.1 server for the Animation & Lookdev Studio.
+/// Enforces 127.0.0.1 bind, strict Host/Origin checks, per-launch secret token auth,
+/// allowlisted static serving, X-Content-Type-Options: nosniff, and Connection: close.
+namespace b3d_studio
+
+pub const MAX_HEADER_BYTES: u64 = 65536 // 64 KiB header cap
+
+pub struct ServerConfig {
+    pub port: u16
+    pub token: str
+    pub ui_dir: str
+    pub wasm_path: str
+}
+
+pub struct HttpRequest {
+    pub method: str
+    pub path: str
+    pub query: str
+    pub headers: Vec<(str, str)>
+    pub body: Vec<u8>
+}
+
+pub enum ReadReqResult {
+    Ok { req: HttpRequest }
+    BadRequest
+    PayloadTooLarge
+    Closed
+}
+
+// ---------------------------------------------------------------------------
+// Security & HTTP helpers
+// ---------------------------------------------------------------------------
+
+pub fn generate_token() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw = std.sys.Random.bytes(16)?
+    hex_encode(raw)
+}
+
+pub fn tokens_equal(a: str, b: str) -> bool {
+    if a.len() == 0 || a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0
+}
+
+pub fn is_valid_host(host: str, port: u16) -> bool {
+    let h = ascii_lower(host.trim())
+    h == "127.0.0.1:$port" || h == "localhost:$port"
+}
+
+pub fn is_valid_origin(origin: str, port: u16) -> bool {
+    let o = ascii_lower(origin.trim())
+    o == "http://127.0.0.1:$port" || o == "http://localhost:$port"
+}
+
+pub fn header_value(req: HttpRequest, lower_name: str) -> Option<str> {
+    for (k, v) in req.headers {
+        if k == lower_name { return .Some(v.clone()) }
+    }
+    .None
+}
+
+pub fn query_param(query: str, name: str) -> Option<str> {
+    if query == "" { return .None }
+    let parts = query.split("&")
+    for p in parts {
+        if p == "" { continue }
+        let eq = try p.find("=")
+        if eq is .Ok(idx) {
+            let k = p[0..idx].clone()
+            if k == name {
+                return .Some(p[idx + 1..p.len()].clone())
+            }
+        }
+    }
+    .None
+}
+
+pub fn request_has_valid_token(req: HttpRequest, expected: str) -> bool {
+    if header_value(req, "x-studio-token") is .Some(tok) {
+        if tokens_equal(tok.trim(), expected) { return true }
+    }
+    if query_param(req.query, "token") is .Some(tok) {
+        if tokens_equal(tok.trim(), expected) { return true }
+    }
+    false
+}
+
+/// Strips CR/LF and non-printable ASCII bytes to prevent HTTP header injection.
+pub fn sanitize_header_value(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 32 && b <= 126 { out.push_byte(b) }
+    }
+    out.to_str() ?? ""
+}
+
+fn find_header_end(buf: [u8]) -> Option<u64> {
+    if buf.len() < 4 { return .None }
+    for i in 0..(buf.len() - 3) {
+        if buf[i] == 13 && buf[i + 1] == 10 && buf[i + 2] == 13 && buf[i + 3] == 10 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn parse_strict_u64(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t == "" { return .None }
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b < 48 || b > 57 { return .None }
+    }
+    (try std.num.parse_u64(t)).ok()
+}
+
+pub fn parse_http_head(raw: [u8]) -> Result<(str, str, str, Vec<(str, str)>), ()> {
+    let text = (try std.text.from_utf8_slice(raw)).ok() ?? { return .Err(()) }
+    let lines = text.split("\r\n")
+    if lines.len() == 0 { return .Err(()) }
+    let req_line = lines[0]
+    let parts = req_line.split(" ")
+    if parts.len() != 3 { return .Err(()) }
+    let method = parts[0].clone()
+    let target = parts[1].clone()
+    let version = parts[2].clone()
+    if method == "" || !target.starts_with("/") || !version.starts_with("HTTP/1.") {
+        return .Err(())
+    }
+
+    let path = target.clone()
+    let query = ""
+    if (try target.find("?")) is .Ok(qidx) {
+        path = target[0..qidx].clone()
+        query = target[qidx + 1..target.len()].clone()
+    }
+
+    let headers: Vec<(str, str)> = []
+    for i in 1..lines.len() {
+        let line = lines[i]
+        if line == "" { continue }
+        let .Ok(colon) = try line.find(":") else { return .Err(()) }
+        if colon == 0 { return .Err(()) }
+        let name = ascii_lower(line[0..colon].trim())
+        let val = line[colon + 1..line.len()].trim()
+        headers.push((name, val))
+    }
+    .Ok((method, path, query, headers))
+}
+
+fn read_http_request(fd: std.os.Fd) -> ReadReqResult needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end_opt: Option<u64> = .None
+
+    while hdr_end_opt.is_none() {
+        if buf.len() >= MAX_HEADER_BYTES { return .BadRequest }
+        let want = MAX_HEADER_BYTES - buf.len()
+        let got = (try std.sys.Net.recv_upto(fd, mut buf, std.num.min(want, 8192))).ok() ?? { return .Closed }
+        if got == 0 { return .Closed }
+        hdr_end_opt = find_header_end(buf.view_of())
+    }
+
+    let .Some(hdr_end) = hdr_end_opt else { return .BadRequest }
+    let all = std.bytes.Bytes.into_vec(move buf)
+    let .Ok((method, path, query, headers)) = parse_http_head(all[0..hdr_end]) else {
+        return .BadRequest
+    }
+
+    // Reject chunked transfer encoding cleanly.
+    for (k, v) in headers {
+        if k == "transfer-encoding" && ascii_lower(v).contains("chunked") {
+            return .BadRequest
+        }
+    }
+
+    let content_len: u64 = 0
+    for (k, v) in headers {
+        if k == "content-length" {
+            let .Some(n) = parse_strict_u64(v) else { return .BadRequest }
+            content_len = n
+        }
+    }
+    if content_len > MAX_UPLOAD_BYTES {
+        return .PayloadTooLarge
+    }
+
+    let body_start = hdr_end + 4
+    let body_buf = std.bytes.Bytes.with_capacity(content_len)
+    if body_start < all.len() {
+        let already = all.len() - body_start
+        let take = std.num.min(already, content_len)
+        body_buf.push_bytes(all[body_start..body_start + take])
+    }
+
+    while body_buf.len() < content_len {
+        let rem = content_len - body_buf.len()
+        let chunk_max = std.num.min(rem, 65536)
+        let got = (try std.sys.Net.recv_upto(fd, mut body_buf, chunk_max)).ok() ?? { return .Closed }
+        if got == 0 { return .BadRequest }
+    }
+
+    .Ok {
+        req: HttpRequest {
+            method,
+            path,
+            query,
+            headers,
+            body: std.bytes.Bytes.into_vec(move body_buf),
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Response writing
+// ---------------------------------------------------------------------------
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= 48 && b <= 57 { return .Some(b - 48) }
+    if b >= 65 && b <= 70 { return .Some(b - 55) }
+    if b >= 97 && b <= 102 { return .Some(b - 87) }
+    .None
+}
+
+/// Safely decodes a single URL path segment (e.g. `%3A` -> `:`), rejecting NUL and path separators.
+pub fn decode_path_segment(seg: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(seg.len())
+    let i: u64 = 0
+    while i < seg.len() {
+        let b = seg.byte(i)
+        if b == 37 {
+            if i + 2 >= seg.len() { return .None }
+            let .Some(hi) = hex_nibble(seg.byte(i + 1)) else { return .None }
+            let .Some(lo) = hex_nibble(seg.byte(i + 2)) else { return .None }
+            let dec = (hi << 4) | lo
+            if dec == 0 || dec == 47 || dec == 92 { return .None }
+            out.push_byte(dec)
+            i += 3
+        } else {
+            if b == 0 || b == 47 || b == 92 { return .None }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let s = out.to_str() ?? { return .None }
+    if s == "" || s == "." || s == ".." { return .None }
+    .Some(s)
+}
+
+fn status_reason(code: u16) -> str {
+    match code {
+        200 => "OK",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        500 => "Internal Server Error",
+        _ => "Error",
+    }
+}
+
+fn send_response(
+    fd: std.os.Fd,
+    code: u16,
+    content_type: str,
+    cache_control: str,
+    extra_headers: [(str, str)],
+    body: [u8],
+    is_head: bool,
+) needs { std.sys.Net } {
+    let hdr = std.bytes.Bytes.with_capacity(256)
+    hdr.push_str("HTTP/1.1 $code ${status_reason(code)}\r\n")
+    hdr.push_str("Content-Type: $content_type\r\n")
+    hdr.push_str("Content-Length: ${body.len()}\r\n")
+    hdr.push_str("Cache-Control: $cache_control\r\n")
+    hdr.push_str("X-Content-Type-Options: nosniff\r\n")
+    for (k, v) in extra_headers {
+        let sk = sanitize_header_value(k)
+        let sv = sanitize_header_value(v)
+        if sk != "" { hdr.push_str("$sk: $sv\r\n") }
+    }
+    hdr.push_str("Connection: close\r\n\r\n")
+    if (try std.sys.Net.send(fd, hdr.view_of())) is .Err(_) { return }
+    if !is_head && body.len() > 0 {
+        if (try std.sys.Net.send(fd, body)) is .Err(_) {}
+    }
+}
+
+fn send_json_error(fd: std.os.Fd, code: u16, err: str, hint: str, is_head: bool) needs { std.sys.Net } {
+    let o = b3d.obj().put("error", b3d.text(err))
+    if hint != "" { o = (move o).put("hint", b3d.text(hint)) }
+    let body = std.bytes.of_str((move o).done().encode())
+    send_response(fd, code, "application/json; charset=utf-8", "no-store", [], body, is_head)
+}
+
+fn send_json_ok(fd: std.os.Fd, val: std.json.Value, cache_control: str, is_head: bool) needs { std.sys.Net } {
+    let body = std.bytes.of_str(val.encode())
+    send_response(fd, 200, "application/json; charset=utf-8", cache_control, [], body, is_head)
+}
+
+// ---------------------------------------------------------------------------
+// Route handlers
+// ---------------------------------------------------------------------------
+
+fn serve_static(fd: std.os.Fd, file_path: str, content_type: str, is_head: bool) needs { std.sys.Fs, std.sys.Net } {
+    let .Ok(bytes) = try std.sys.Fs.read(file_path) else {
+        send_json_error(fd, 404, "not_found", "", is_head)
+        return
+    }
+    send_response(fd, 200, content_type, "no-cache", [], bytes, is_head)
+}
+
+fn handle_get_asset(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+    if id.starts_with("builtin:") {
+        send_json_error(fd, 400, "builtin_asset", "Built-in characters are generated inside studio.wasm.", is_head)
+        return
+    }
+    let .Some(idx) = find_asset_index(cat, id) else {
+        send_json_error(fd, 404, "not_found", "", is_head)
+        return
+    }
+    let src_path = cat.assets[idx].path.clone()
+    let is_compressed = cat.assets[idx].compressed
+    let .Ok(raw_bytes) = try std.sys.Fs.read(src_path) else {
+        send_json_error(fd, 404, "file_missing", "", is_head)
+        return
+    }
+
+    let served_bytes = raw_bytes.clone()
+    if is_compressed {
+        match dequantize_glb_to_cache(mut cat, src_path, raw_bytes) {
+            .Ready { bytes, .. } => { served_bytes = bytes }
+            .MissingTool => {
+                send_json_error(fd, 422, "meshopt_compressed", "Install @gltf-transform/cli to auto-decompress meshopt/quantized GLBs", is_head)
+                return
+            }
+            .Failed { message } => {
+                send_json_error(fd, 422, "dequantize_failed", message, is_head)
+                return
+            }
+        }
+    }
+
+    match try analyze_glb_bytes(served_bytes) {
+        .Ok(info) => { update_asset_analysis(mut cat, idx, info) }
+        .Err(f) => {
+            send_json_error(fd, 422, f.code, f.says, is_head)
+            return
+        }
+    }
+
+    let asset = cat.assets[idx]
+    let etag = "\"${blake3_hex(served_bytes)}\""
+    let clips_hdr = std.text.join(asset.clips, ",")
+    let h_str = std.json.encode<f32>(asset.height_m)
+    let tri_str = std.text.show(asset.triangles)
+    let extras: Vec<(str, str)> = [
+        ("ETag", etag),
+        ("X-Asset-Rig", asset.rig.clone()),
+        ("X-Asset-Height", h_str),
+        ("X-Asset-Triangles", tri_str),
+        ("X-Asset-Clips", clips_hdr),
+    ]
+    send_response(fd, 200, "model/gltf-binary", "no-cache", extras, served_bytes, is_head)
+}
+
+fn handle_get_thumb(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let .Some(idx) = find_asset_index(cat, id) else {
+        send_json_error(fd, 404, "not_found", "", is_head)
+        return
+    }
+    if cat.assets[idx].builtin {
+        let style_name = cat.assets[idx].style.clone()
+        let png = get_or_render_builtin_thumb(mut cat, id, style_name)
+        if png.len() == 0 {
+            send_json_error(fd, 404, "thumb_unavailable", "", is_head)
+            return
+        }
+        send_response(fd, 200, "image/png", "public, max-age=31536000, immutable", [], png, is_head)
+        return
+    }
+    let .Some(png) = get_or_render_file_thumb(mut cat, idx) else {
+        send_json_error(fd, 404, "thumb_unavailable", "", is_head)
+        return
+    }
+    send_response(fd, 200, "image/png", "public, max-age=31536000, immutable", [], png, is_head)
+}
+
+fn handle_upload(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+    if !has_glb_v2_magic(req.body) {
+        send_json_error(fd, 400, "invalid_glb", "Expected a binary glTF v2 (.glb) payload.", false)
+        return
+    }
+    let raw_name = header_value(req, "x-filename") ?? "upload.glb"
+    let clean_name = sanitize_filename(raw_name)
+    let stem = strip_ext_glb(clean_name)
+    if stem == "" { stem = "upload" }
+
+    let content_hash = blake3_hex(req.body)
+    let saved_path = std.path.join(cat.cache_dir, "upload_${content_hash}.glb")
+    cat.next_tmp_id += 1
+    let pid = std.sys.Process.pid()
+    if (try atomic_write_file(cat.cache_dir, saved_path, req.body, "up_${pid}_${cat.next_tmp_id}")) is .Err(_) {
+        send_json_error(fd, 500, "write_failed", "Could not persist uploaded GLB in cache.", false)
+        return
+    }
+
+    let hdr_opt = inspect_glb_header_bytes(req.body, 0.0)
+    let is_compressed = if hdr_opt is .Some(hi) { hi.compressed } else { false }
+    let ready_bytes = req.body.clone()
+    let ready_path = saved_path.clone()
+
+    if is_compressed {
+        match dequantize_glb_to_cache(mut cat, saved_path, req.body) {
+            .Ready { bytes, path } => {
+                ready_bytes = bytes
+                ready_path = path
+            }
+            .MissingTool => {
+                send_json_error(fd, 422, "meshopt_compressed", "Install @gltf-transform/cli to auto-decompress meshopt/quantized GLBs", false)
+                return
+            }
+            .Failed { message } => {
+                send_json_error(fd, 422, "dequantize_failed", message, false)
+                return
+            }
+        }
+    }
+
+    let info = match try analyze_glb_bytes(ready_bytes) {
+        .Ok(i) => i,
+        .Err(f) => {
+            send_json_error(fd, 422, f.code, f.says, false)
+            return
+        }
+    }
+
+    cat.next_upload_id += 1
+    let id = format_seq_id("u", cat.next_upload_id)
+    let up_ver = if content_hash.len() >= 12 { content_hash[0..12].clone() } else { content_hash.clone() }
+    let entry = AssetEntry {
+        id: id.clone(),
+        name: stem,
+        project: "Uploads",
+        category: "uploads",
+        rig: info.rig,
+        builtin: false,
+        style: "",
+        path: ready_path,
+        triangles: info.triangles,
+        bones: info.bones,
+        height_m: info.height_m,
+        clips: info.clips,
+        thumb_url: "/api/thumb/$id?v=$up_ver",
+        compressed: false,
+        uploaded: true,
+        cache_key: content_hash,
+        file_size: ready_bytes.len(),
+    }
+    cat.assets.push(entry)
+    let json = asset_to_json(cat.assets[cat.assets.len() - 1])
+    send_json_ok(fd, json, "no-store", false)
+}
+
+const PICKER_TIMEOUT_NS: u64 = 120000000000 // 120s
+
+/// Decodes a URL query value (allowing `/` and mapping `+` to space), rejecting NUL.
+pub fn decode_query_value(val: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(val.len())
+    let i: u64 = 0
+    while i < val.len() {
+        let b = val.byte(i)
+        if b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37 {
+            if i + 2 >= val.len() { return .None }
+            let .Some(hi) = hex_nibble(val.byte(i + 1)) else { return .None }
+            let .Some(lo) = hex_nibble(val.byte(i + 2)) else { return .None }
+            let dec = (hi << 4) | lo
+            if dec == 0 { return .None }
+            out.push_byte(dec)
+            i += 3
+        } else {
+            if b == 0 { return .None }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let s = out.to_str() ?? { return .None }
+    .Some(s)
+}
+
+fn parse_folder_path_body(body: [u8]) -> Option<str> {
+    if body.len() == 0 { return .None }
+    let doc = (try std.json.Doc.parse_bytes(body)).ok() ?? { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(pv) = root.get("path") else { return .None }
+    pv.as_str()
+}
+
+fn handle_add_folder(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let .Some(raw_path) = parse_folder_path_body(req.body) else {
+        send_json_error(fd, 400, "invalid_body", "Expected JSON body {\"path\":\"...\"}.", false)
+        return
+    }
+    match add_saved_folder(mut cat, raw_path) {
+        .Ok(()) => send_json_ok(fd, catalog_to_json(cat), "no-store", false),
+        .Err((code, err, hint)) => send_json_error(fd, code, err, hint, false),
+    }
+}
+
+fn handle_remove_folder(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let raw_opt = parse_folder_path_body(req.body)
+    if raw_opt.is_none() {
+        if query_param(req.query, "path") is .Some(qp) {
+            raw_opt = decode_query_value(qp)
+        }
+    }
+    let .Some(raw_path) = raw_opt else {
+        send_json_error(fd, 400, "invalid_path", "Expected JSON body {\"path\":\"...\"} or query param ?path=...", false)
+        return
+    }
+    match remove_saved_folder(mut cat, raw_path) {
+        .Ok(()) => send_json_ok(fd, catalog_to_json(cat), "no-store", false),
+        .Err((code, err, hint)) => send_json_error(fd, code, err, hint, false),
+    }
+}
+
+fn run_picker_cmd(program: str, args: [str]) -> Result<Option<str>, ()> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    cmd.timeout_ns = PICKER_TIMEOUT_NS
+    match try std.sys.Process.run_status(cmd) {
+        .Err(e) => if e.kind == .NotFound { .Err(()) } else { .Ok(.None) },
+        .Ok(res) => {
+            match res.status {
+                .Code { code } => {
+                    if code == 0 {
+                        let picked = res.stdout.trim()
+                        if picked != "" { .Ok(.Some(picked)) } else { .Ok(.None) }
+                    } else {
+                        .Ok(.None)
+                    }
+                }
+                _ => .Ok(.None),
+            }
+        }
+    }
+}
+
+fn handle_pick_folder(fd: std.os.Fd, cat: Catalog) needs { std.sys.Process, std.sys.Net } {
+    if !cat.picker_supported {
+        let j = b3d.obj()
+            .put("supported", b3d.flag(false))
+            .put("cancelled", b3d.flag(false))
+            .put("path", b3d.text(""))
+            .done()
+        send_json_ok(fd, j, "no-store", false)
+        return
+    }
+    let title = "Add Asset Folder — Blood Studio"
+    let z_args: Vec<str> = ["--file-selection", "--directory", "--title=$title"]
+    let outcome = run_picker_cmd("zenity", z_args)
+    if outcome is .Err(()) {
+        let k_args: Vec<str> = ["--getexistingdirectory", "", "--title", title]
+        outcome = run_picker_cmd("kdialog", k_args)
+    }
+    match outcome {
+        .Err(()) => {
+            let j = b3d.obj()
+                .put("supported", b3d.flag(false))
+                .put("cancelled", b3d.flag(false))
+                .put("path", b3d.text(""))
+                .done()
+            send_json_ok(fd, j, "no-store", false)
+        }
+        .Ok(.Some(path)) => {
+            let j = b3d.obj()
+                .put("supported", b3d.flag(true))
+                .put("cancelled", b3d.flag(false))
+                .put("path", b3d.text(path))
+                .done()
+            send_json_ok(fd, j, "no-store", false)
+        }
+        .Ok(.None) => {
+            let j = b3d.obj()
+                .put("supported", b3d.flag(true))
+                .put("cancelled", b3d.flag(true))
+                .put("path", b3d.text(""))
+                .done()
+            send_json_ok(fd, j, "no-store", false)
+        }
+    }
+}
+
+fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let is_head = req.method == "HEAD"
+    let is_get = req.method == "GET" || is_head
+    let is_post = req.method == "POST"
+    let is_delete = req.method == "DELETE"
+
+    if !is_get && !is_post && !is_delete {
+        send_json_error(fd, 405, "method_not_allowed", "", is_head)
+        return
+    }
+
+    // Strict DNS-rebinding & CSRF checks on every request.
+    let .Some(host) = header_value(req, "host") else {
+        send_json_error(fd, 403, "forbidden_host", "Missing Host header.", is_head)
+        return
+    }
+    if !is_valid_host(host, cfg.port) {
+        send_json_error(fd, 403, "forbidden_host", "Host must be 127.0.0.1:${cfg.port} or localhost:${cfg.port}.", is_head)
+        return
+    }
+    if header_value(req, "origin") is .Some(origin) {
+        if !is_valid_origin(origin, cfg.port) {
+            send_json_error(fd, 403, "forbidden_origin", "Cross-origin requests are forbidden.", is_head)
+            return
+        }
+    }
+
+    // Static allowlist (NO token required, zero arbitrary file reads).
+    if is_get {
+        if req.path == "/" {
+            serve_static(fd, std.path.join(cfg.ui_dir, "index.html"), "text/html; charset=utf-8", is_head)
+            return
+        }
+        if req.path == "/studio.css" {
+            serve_static(fd, std.path.join(cfg.ui_dir, "studio.css"), "text/css; charset=utf-8", is_head)
+            return
+        }
+        if req.path == "/studio.js" {
+            serve_static(fd, std.path.join(cfg.ui_dir, "studio.js"), "text/javascript; charset=utf-8", is_head)
+            return
+        }
+        if req.path == "/studio-host.js" {
+            serve_static(fd, std.path.join(cfg.ui_dir, "studio-host.js"), "text/javascript; charset=utf-8", is_head)
+            return
+        }
+        if req.path == "/studio.wasm" {
+            serve_static(fd, cfg.wasm_path, "application/wasm", is_head)
+            return
+        }
+        if req.path == "/favicon.ico" {
+            send_response(fd, 204, "image/x-icon", "public, max-age=86400", [], [], true)
+            return
+        }
+    }
+
+    // All /api/* routes require valid per-launch token.
+    if req.path.starts_with("/api/") {
+        if !request_has_valid_token(req, cfg.token) {
+            send_json_error(fd, 401, "unauthorized", "Missing or invalid Studio token.", is_head)
+            return
+        }
+        if req.path == "/api/assets" {
+            if !is_get { send_json_error(fd, 405, "method_not_allowed", "", is_head); return }
+            send_json_ok(fd, catalog_to_json(cat), "no-cache", is_head)
+            return
+        }
+        if req.path.starts_with("/api/asset/") {
+            if !is_get { send_json_error(fd, 405, "method_not_allowed", "", is_head); return }
+            let raw_id = req.path[11..req.path.len()].clone()
+            let .Some(id) = decode_path_segment(raw_id) else {
+                send_json_error(fd, 400, "invalid_id", "", is_head)
+                return
+            }
+            handle_get_asset(fd, mut cat, id, is_head)
+            return
+        }
+        if req.path.starts_with("/api/thumb/") {
+            if !is_get { send_json_error(fd, 405, "method_not_allowed", "", is_head); return }
+            let raw_id = req.path[11..req.path.len()].clone()
+            let .Some(id) = decode_path_segment(raw_id) else {
+                send_json_error(fd, 400, "invalid_id", "", is_head)
+                return
+            }
+            handle_get_thumb(fd, mut cat, id, is_head)
+            return
+        }
+        if req.path == "/api/upload" {
+            if !is_post { send_json_error(fd, 405, "method_not_allowed", "", is_head); return }
+            handle_upload(fd, mut cat, req)
+            return
+        }
+        if req.path == "/api/folders" {
+            if is_get {
+                send_json_ok(fd, folders_to_json(cat), "no-store", is_head)
+                return
+            }
+            if is_post {
+                handle_add_folder(fd, mut cat, req)
+                return
+            }
+            if is_delete {
+                handle_remove_folder(fd, mut cat, req)
+                return
+            }
+            send_json_error(fd, 405, "method_not_allowed", "", is_head)
+            return
+        }
+        if req.path == "/api/refresh" {
+            if !is_post { send_json_error(fd, 405, "method_not_allowed", "", is_head); return }
+            rescan_catalog(mut cat)
+            send_json_ok(fd, catalog_to_json(cat), "no-store", false)
+            return
+        }
+        if req.path == "/api/pick-folder" {
+            if !is_post { send_json_error(fd, 405, "method_not_allowed", "", is_head); return }
+            handle_pick_folder(fd, cat)
+            return
+        }
+        send_json_error(fd, 404, "not_found", "", is_head)
+        return
+    }
+
+    send_json_error(fd, 404, "not_found", "", is_head)
+}
+
+/// Handles a single accepted TCP connection and always closes `conn`.
+pub fn handle_connection(move conn: std.os.Fd, mut cat: Catalog, cfg: ServerConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    match read_http_request(conn) {
+        .Ok { req } => dispatch(conn, mut cat, cfg, req),
+        .BadRequest => send_json_error(conn, 400, "bad_request", "", false),
+        .PayloadTooLarge => send_json_error(conn, 413, "payload_too_large", "Maximum upload size is 64 MiB.", false),
+        .Closed => {}
+    }
+    if (try std.sys.Net.shutdown_write(conn)) is .Err(_) {}
+    if (try std.sys.Net.close(move conn)) is .Err(_) {}
+}
+
+/// Linear holder for a bound loopback listener and its OS-assigned port.
+pub linear struct BoundListener {
+    pub fd: std.os.Fd
+    pub port: u16
+}
+
+/// Binds strictly to 127.0.0.1:<port> and returns the listener and actual port.
+pub fn bind_loopback(port: u16) -> BoundListener needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = .V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port }
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    match try std.sys.Net.local_port(listener) {
+        .Ok(actual_port) => BoundListener { fd: move listener, port: actual_port },
+        .Err(e) => {
+            if (try std.sys.Net.close(move listener)) is .Err(_) {}
+            fail e
+        }
+    }
+}
+
+/// Accepts and serves connections on `listener` indefinitely.
+pub fn serve_loop(listener: std.os.Fd, mut cat: Catalog, cfg: ServerConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    while true {
+        let .Ok(conn) = try std.sys.Net.accept(listener) else { continue }
+        handle_connection(move conn, mut cat, cfg)
+    }
+}

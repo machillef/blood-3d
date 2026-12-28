@@ -50,6 +50,11 @@ def changed_checks(base):
             checks.add("template")
         elif path == "tests/test_program.py":
             checks.update(("replay", "smoke"))
+        elif path.startswith("studio/") or path in {
+                "tools/blood-studio.sh", "tools/anim-studio.sh",
+                "tests/test_studio_ui.py", "tests/test_anim_studio.py",
+                "tests/verify_studio_smoke.mjs"}:
+            checks.add("studio")
         else:
             # Core is shared by both hosts. Be conservative for unknown inputs too.
             checks.update(("blood", "model", "replay", "selection", "smoke", "template"))
@@ -64,6 +69,7 @@ mode.add_argument("--changed", nargs="?", const="origin/main", metavar="BASE", h
 parser.add_argument("--plan", action="store_true", help="print the --changed selection without running it")
 mode.add_argument("--replay", action="store_true", help="build the CLI and check sequence reports through CLI and MCP")
 mode.add_argument("--smoke", action="store_true", help="build Starter and run short WebGL checks")
+mode.add_argument("--studio", action="store_true", help="run Blood Studio unit tests and shell syntax check")
 mode.add_argument("--fast", nargs="+", metavar="TARGET", help="Blood test files or directories")
 mode.add_argument("--model", action="store_true", help="run the isolated FrameBudget model")
 mode.add_argument("--pre-pr", action="store_true", help="headless CI checks on a clean commit")
@@ -79,7 +85,7 @@ if args.lint:
 os.chdir(Path(__file__).resolve().parent.parent)
 
 if args.lint is not None:
-    run = subprocess.run(["tools/build.sh", "lint", "--json", "core/", "app/", "web/", "pack/", "games/"],
+    run = subprocess.run(["tools/build.sh", "lint", "--json", "core/", "app/", "web/", "pack/", "games/", "studio/"],
                          stdout=subprocess.PIPE, text=True)
     try:
         report = json.loads(run.stdout)
@@ -117,7 +123,7 @@ if args.changed is not None:
     if args.plan or not checks:
         sys.exit(0)
 elif args.pre_pr:
-    checks = {"blood", "model", "selection", "template"}
+    checks = {"blood", "model", "selection", "studio", "template"}
     if args.browser:
         checks.add("smoke")
     if subprocess.check_output(["git", "status", "--porcelain"]):
@@ -125,7 +131,7 @@ elif args.pre_pr:
     subprocess.run(["git", "rev-parse", "HEAD"], check=True)
     subprocess.run(["tools/build.sh", "check"], check=True)
 else:
-    checks = {name for name in ("fast", "model", "smoke", "replay") if getattr(args, name)}
+    checks = {name for name in ("fast", "model", "smoke", "replay", "studio") if getattr(args, name)}
 
 
 def blood_tests(folder, targets):
@@ -168,6 +174,12 @@ if "model" in checks:
 
 if "template" in checks:
     subprocess.run([sys.executable, "tests/test_new_game.py"], check=True)
+if "studio" in checks:
+    if "blood" not in checks:
+        blood_tests(".", ["studio/"])
+    subprocess.run([sys.executable, "-m", "unittest",
+                    "tests/test_studio_ui.py", "tests/test_anim_studio.py"], check=True)
+    subprocess.run(["bash", "-n", "tools/blood-studio.sh"], check=True)
 if "replay" in checks:
     subprocess.run(["tools/build.sh"], env={**os.environ, "B3D_TARGET": "blood-3d"}, check=True)
     os.environ.pop("B3D", None)
