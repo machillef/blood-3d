@@ -432,7 +432,7 @@ pub struct Play {
     pub orbit_az_deg: f32 = 30.0
     pub orbit_el_deg: f32 = 8.0
     pub orbit_dist: f32 = 4.5325
-    pub iso_ortho: f32 = 5.2
+    pub iso_ortho: f32 = 4.2
 
     // Stage nodes & lights
     actor_idx: u64 = 0
@@ -532,7 +532,7 @@ priv fn Play.snap_camera_defaults(mut g: Play, v: ViewPreset) {
     g.orbit_el_deg = el
     g.orbit_dist = dist
     if v == .IngameIso {
-        g.iso_ortho = 5.2
+        g.iso_ortho = 4.2
     }
 }
 
@@ -557,6 +557,23 @@ priv fn Play.apply_camera(g: Play, mut s: b3d.Stage) {
         let card_up = q.mul_vec3(math.Vec3.Y)
         s.scene.nodes[g.silh_card].position = target.sub(to_eye.scale(10.0)).sub(card_up.scale(22.0))
         s.scene.nodes[g.silh_card].rotation = math.Vec3.new(-g.orbit_el_deg, g.orbit_az_deg, 0.0)
+    } else if g.check != .Silhouette {
+        // Keep the 3-point studio light rig anchored to the character's facing so Track turns
+        // never drop the front of the actor into harsh backlight during Values/Color review.
+        let yaw_deg = g.actor_yaw * (180.0 / PI)
+        s.scene.sun.azimuth = yaw_deg + 35.0
+        s.scene.sun.shadow_center = math.Vec3.new(g.actor_pos.x, g.height_m * 0.5, g.actor_pos.z)
+        let (sy, cy) = std.f32.sin_cos(g.actor_yaw)
+        if g.fill_lamp < s.scene.lamps.len() {
+            let fx = -4.8f32
+            let fz = 5.2f32
+            s.scene.lamps[g.fill_lamp].position = math.Vec3.new(g.actor_pos.x + fx * cy + fz * sy, 3.6, g.actor_pos.z - fx * sy + fz * cy)
+        }
+        if g.rim_lamp < s.scene.lamps.len() {
+            let rx = -3.2f32
+            let rz = -3.2f32
+            s.scene.lamps[g.rim_lamp].position = math.Vec3.new(g.actor_pos.x + rx * cy + rz * sy, 3.8, g.actor_pos.z - rx * sy + rz * cy)
+        }
     }
 }
 

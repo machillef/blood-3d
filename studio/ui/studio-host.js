@@ -33,11 +33,11 @@ export const BUILTIN_STYLES = {
     height: 1.72,
     bulk: 0.86,
     weapon_len: 0.96,
-    cloth_color: "#2a868c",
-    accent_color: "#5ef7e0",
-    armor_color: "#8599a8",
-    trim_color: "#cfd9e2",
-    metal_color: "#687886",
+    cloth_color: "#1d6b52",
+    accent_color: "#4ef5b8",
+    armor_color: "#3b4858",
+    trim_color: "#9cb4c4",
+    metal_color: "#526274",
   },
 };
 
