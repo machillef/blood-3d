@@ -1,6 +1,8 @@
 # blood-3d
 
-Pure-[Blood](https://github.com/anomalyco/blood) 3D scene runtime, headless CLI and MCP renderer (22 shared commands on one core), WebGL2 browser game engine (zero Three.js), and local 3D Animation & Lookdev Studio. Scenes are single JSON files; game rules run the same Blood code on native Vulkan, headless replays, and WebAssembly WebGL2.
+Go from an idea to a playable 3D browser prototype in [Blood](https://github.com/anomalyco/blood) without Three.js: rules run the same Blood code in headless replays, native Vulkan, and offline WebGL2 WebAssembly, so coding agents can play scripted inputs, replay failures deterministically, and check fixes automatically.
+
+Small web games can stay here. For larger games, use `blood-3d` as a fast prototype before a separate port to Unreal or Unity—it exports rigged glTF/manifests for asset handoff, not automatic game conversion, and does not aim to replace a full production engine.
 
 > Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
 
@@ -20,31 +22,31 @@ Pure-[Blood](https://github.com/anomalyco/blood) 3D scene runtime, headless CLI 
 ## Quick Start
 
 <a id="browser-game-tools"></a>
-### Start a browser game
+### Build, test, and play a browser prototype
 
-Create an isolated game repo pinned to this engine commit, run its headless rules test, and pack a self-contained offline WebGL2 HTML file:
+Create a standalone game repo pinned to this engine commit, run its headless rules test, and pack one offline WebGL2 HTML file:
 
 ```sh
 tools/new-game.sh --external ../moonrunner moonrunner "Moon Runner"
 cd ../moonrunner
-./build.sh test
-./build.sh web    # writes dist/moonrunner.html (open in a desktop WebGL2 browser)
+./build.sh test   # headless deterministic rules test (no GPU needed)
+./build.sh web    # writes dist/moonrunner.html — open in a desktop WebGL2 browser
 ```
 
-WASD moves, R restarts. Edit `game/rules/play.blood` and `game/scene.json`. Native/browser games share `Stage.fx` (particles, decals, shields), `Stage.sound` / `Stage.music` (manifest WAV/Opus via Web Audio or opt-in ALSA), `Stage.sprites`, `Walker`, and `Hud`. See [docs/games.md](docs/games.md) for the pinned engine workflow, native Vulkan, assets, and replay.
+WASD moves, R restarts. Edit `game/rules/play.blood` and `game/scene.json`. Native runs (`./build.sh`) also accept `--keys "40 w, 1 e, 60" --out end.png` so agents can replay inputs headlessly and inspect frames with [sequence](docs/sequence.md). Native and browser builds share `Stage.fx`, `Stage.sound` / `Stage.music`, `Stage.sprites`, `Walker`, and `Hud`. See [docs/games.md](docs/games.md) for the full pinned-engine workflow, repacking, and replay checks.
 
-### Inspect & animate models (Blood Studio)
+### Preview and tweak models (Blood Studio)
 
-Blood Studio works standalone with any local folder of `.glb` files—no `blood-vault` or Three.js required. It pairs a 3-pane asset browser with a pure-Blood WebGL2 stage, humanoid walk/arm retargeting, camera/shading checks, and a `Copy for Agent` JSON recipe.
+Pick any local `.glb` (or open a project folder—no `blood-vault` required), preview and tweak humanoid walk/arm motion, speed, cameras, and shading checks in WebGL2, then click **Copy for Agent** to hand a structured JSON recipe to your coding agent:
 
 ```sh
-tools/blood-studio.sh /path/to/art          # desktop app window (--app) on Linux; add --browser for browser tab
+tools/blood-studio.sh /path/to/art          # standalone desktop window (--app) on Linux; --browser for a browser tab
 tools/blood-studio.sh --install-desktop     # optional Linux app launcher entry
 ```
 
-### Headless CLI & MCP
+### Headless Scene CLI & MCP
 
-Both interfaces read the same command table in `core/src/tools.blood` and call the same functions; tests compare outputs byte for byte. `blood-3d COMMAND --help` lists every flag.
+Scenes are single JSON files. The CLI and MCP server share the same 22 commands in `core/src/tools.blood` and produce byte-identical outputs (`blood-3d COMMAND --help` lists every flag):
 
 ```sh
 blood-3d guide && blood-3d open room.json --new
@@ -61,21 +63,23 @@ MCP server config:
 { "mcpServers": { "blood-3d": { "command": "/path/to/build/blood-3d", "args": ["mcp"] } } }
 ```
 
-See [docs/SKILL.md](docs/SKILL.md) for the full agent workflow, batch `edit`, Blender export loop (`tools/blender_export.py`), and usage log (`BLOOD_3D_NO_LOG=1`).
+See [docs/SKILL.md](docs/SKILL.md) for the agent scene workflow, batch `edit`, Blender export loop (`tools/blender_export.py`), and usage log (`BLOOD_3D_NO_LOG=1`).
 
-## Build
+## Build & Verification
 
+<a id="build"></a>
 Prerequisites: Linux, Vulkan driver, Blood 0.0.25, clang, X11 dev headers, `curl`, `unzip`; `wasm-ld` for web builds. The first build fetches the pinned `wgpu-native` release (SHA-256 checked) and Blood packages.
 
 ```sh
-tools/build.sh                                                          # build/blood-3d and all games (B3D_DEV=1 for fast iteration)
-tools/build.sh test                                                     # unit tests, no GPU needed
-tools/verify --changed                                                  # run checks matching your git diff (--plan to preview)
-tools/build-web.sh sunstone_web games/sunstone/scene.json sunstone      # writes dist/sunstone/ and dist/sunstone.html (B3D_DIR_ONLY=1 skips HTML)
-python3 tools/bench.py                                                  # native Vulkan render timings (--allow-software for CPU driver)
+tools/build.sh                                                      # build/blood-3d and all games (B3D_DEV=1 for fast iteration)
+tools/build.sh test                                                 # unit tests, no GPU needed
+tools/verify --changed --plan && tools/verify --changed             # select and run checks matching your git diff
+tools/verify --studio                                               # Studio server, UI, and launcher tests
+tools/verify --pre-pr                                               # full headless pre-PR suite (including external consumer build)
+tools/build-web.sh sunstone_web games/sunstone/scene.json sunstone  # writes dist/sunstone/ and dist/sunstone.html
 ```
 
-Useful env vars: `BLOOD_ENV=file`, `BLOOD_MEMORY` (compiler cap, default 6G), `BLENDER=path`, `B3D_SOFTWARE=1` (software Vulkan). See [docs/verification.md](docs/verification.md) for CI/local suites and [docs/rendering.md#native-multi-pass-renderer-and-benchmarks](docs/rendering.md#native-multi-pass-renderer-and-benchmarks) for renderer internals and Intel UHD 630 timings.
+Useful env vars: `BLOOD_ENV=file`, `BLOOD_MEMORY` (compiler cap, default 6G), `BLENDER=path`, `B3D_SOFTWARE=1` (software Vulkan). All repository checks and CI suites are documented in [docs/verification.md](docs/verification.md) so any agent can run them directly. See [docs/rendering.md#native-multi-pass-renderer-and-benchmarks](docs/rendering.md#native-multi-pass-renderer-and-benchmarks) for renderer internals and `tools/bench.py` timings.
 
 ## Repo Layout
 
@@ -87,9 +91,9 @@ Useful env vars: `BLOOD_ENV=file`, `BLOOD_MEMORY` (compiler cap, default 6G), `B
 | `pack/` | Package `b3d_pack`: web bundler emitting `dist/<name>/` and standalone `dist/<name>.html`. |
 | `studio/` | Package `b3d_studio`: local HTTP server and 3-pane UI for Blood Studio (`tools/blood-studio.sh`). |
 | `games/` | Playable examples (`lamplighter`, `sunstone`, `tempest`, `sunfin`, `starter`, `anim_sandbox`, `studio`). |
-| `tools/` | Build, web packing, Studio launcher, Blender export, verification, and benchmark scripts (`tools/cc` sets rpath). |
+| `tools/` | Build, web packing, Studio launcher, Blender export, verification (`tools/verify`), and benchmark scripts. |
 | `examples/` | Standalone JSON/Blender showcases (`meridian.json`, `crystal.json`, `observatory/`, `yard/`). |
-| `tests/` | Python integration, Playwright WebGL2, and lifecycle tests. |
+| `tests/` | Python integration, WebGL2 smoke (`verify_renderer.py`, `verify_studio_smoke.mjs`), and lifecycle tests. |
 
 ## Docs
 
