@@ -1,8 +1,18 @@
 # blood-3d
 
-A 3D scene runtime and renderer for agents, written in [Blood](https://github.com/anomalyco/blood). A scene is one JSON file. The same 22 commands edit, check, audit, export and draw it from the **command line** and over **MCP**, without a window. Use [sequence](docs/sequence.md) to check the frames of a rendered replay.
+> **Project status: Maintenance mode**
+>
+> Blood-3D is a personal experiment in agent-driven 3D rendering, game prototyping and verification, written in [Blood](https://github.com/anomalyco/blood).
+>
+> The existing runtime, renderer, CLI and MCP tools remain available. Development is currently focused on building games. Fixes and improvements may be introduced as real projects require them.
 
-> Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
+External pull requests and issues are disabled. Support is not guaranteed.
+
+## Getting started
+
+- [Build the tools](#build) and [edit or render a JSON scene](#use) headlessly. The CLI and MCP share the same commands.
+- [Inspect models and export scenes](docs/asset-audit.md) or [check rendered replay frames](docs/sequence.md).
+- [Start a game](#start-a-game-in-its-own-repository) or [run the examples](#games).
 
 ## Start a game in its own repository
 
@@ -30,16 +40,18 @@ covers the pinned engine, native Vulkan, assets and replay. See also
 Blood turns profiles around an axis and cuts patterns into the material. The
 scene needs no model files or texture downloads.
 
+<details><summary>More scenes: the observatory and the lamplighter's yard</summary>
+
 ![The little observatory](docs/renders/observatory.png)
 
-<details><summary>The same scene from all sides (<code>blood-3d turnaround</code>)</summary>
+The same scene from all sides with `blood-3d turnaround`:
 
 ![Four views](docs/renders/observatory-sheet.png)
-</details>
 
 ![The lamplighter's yard](docs/renders/yard.png)
 
 Every surface has normal, roughness-metallic and occlusion maps, painted by the scripts that build the models. The puddles mirror the lantern and the window, and the glowing things bloom.
+</details>
 
 ## Build
 
