@@ -6,15 +6,20 @@ Small web games can stay here. For larger games, use `blood-3d` as a fast protot
 
 > Personal experiment — no support or maintenance commitment; external PRs and issues are disabled.
 
-![The Meridian Engine, turned and engraved in Blood](docs/renders/meridian.png)
+![The Blood Engine — 100% pure-Blood procedural gyroscopic core, titanium/bronze engravings and prism shards](docs/renders/blood-engine.png)
+![Chronos Nocturne — 100% pure-Blood procedural horology, engraved brass dials and ruby prism core](docs/renders/chronos-nocturne.png)
+![Crimson Vault — 100% pure-Blood procedural clearcoat lacquer, guilloche collars and refractive glass](docs/renders/crimson-vault.png)
+
+<details><summary>More pure-Blood renders (Meridian Engine, Eclipse, dioramas &amp; WebGL2)</summary>
+
+![The Meridian Engine — engraved brass macro](docs/renders/meridian-detail.png)
+![Eclipse — refractive armillary close-up](docs/renders/eclipse.png)
+![The Meridian Engine — wide view](docs/renders/meridian.png)
 ![The little observatory](docs/renders/observatory.png)
-![Sunstone Citadel — 2.5D Isometric WebGL2 in pure Blood](docs/renders/web-sunstone-25d.png)
-
-<details><summary>More renders (turnaround, WebGL2 &amp; filmstrip)</summary>
-
 ![Observatory turnaround sheet](docs/renders/observatory-sheet.png)
 ![The lamplighter's yard](docs/renders/yard.png)
 ![The Lamplighter — native Vulkan](docs/renders/lamplighter.png)
+![Sunstone Citadel — 2.5D Isometric WebGL2 in pure Blood](docs/renders/web-sunstone-25d.png)
 ![Sunstone Citadel — 3D Perspective Orbit](docs/renders/web-sunstone-3d.png)
 ![Sunstone Citadel animation filmstrip](docs/renders/sunstone-filmstrip.png)
 </details>
@@ -92,7 +97,7 @@ Useful env vars: `BLOOD_ENV=file`, `BLOOD_MEMORY` (compiler cap, default 6G), `B
 | `studio/` | Package `b3d_studio`: local HTTP server and 3-pane UI for Blood Studio (`tools/blood-studio.sh`). |
 | `games/` | Playable examples (`lamplighter`, `sunstone`, `tempest`, `sunfin`, `starter`, `anim_sandbox`, `studio`). |
 | `tools/` | Build, web packing, Studio launcher, Blender export, verification (`tools/verify`), and benchmark scripts. |
-| `examples/` | Standalone JSON/Blender showcases (`meridian.json`, `crystal.json`, `observatory/`, `yard/`). |
+| `examples/` | Standalone JSON/Blender showcases (`blood-engine.json`, `chronos-nocturne.json`, `crimson-vault.json`, `meridian.json`, `crystal.json`, `observatory/`, `yard/`). |
 | `tests/` | Python integration, WebGL2 smoke (`verify_renderer.py`, `verify_studio_smoke.mjs`), and lifecycle tests. |
 
 ## Docs
