@@ -65,6 +65,15 @@ pub fn App.mount<G: b3d.Game>(mut a: App<G>, path: [u8], bytes: [u8]) {
     a.files.push(MountedFile { path: p, bytes: bytes.to_vec() })
 }
 
+/// Discards any staged mounted files (e.g., if a hot-swap fetch was cancelled).
+pub fn App.clear_mounts<G: b3d.Game>(mut a: App<G>) { a.files.clear() }
+
+/// Runs a mutable closure against the active Stage and Game (for direct low-latency host controls).
+pub fn App.with_game<G: b3d.Game, R>(mut a: App<G>, f: |mut b3d.Stage, mut G| -> R from { f }) -> Option<R> {
+    if a.stages.len() == 0 || a.games.len() == 0 { return .None }
+    .Some(f(mut a.stages[0], mut a.games[0]))
+}
+
 /// Opens the mounted scene, starts the game, and renders the first frame.
 pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl, Page, Audio } {
     let sp = std.text.from_utf8_lossy(scene_path)
@@ -85,6 +94,12 @@ pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl
             if size > 0 { s.progress = std.text.from_utf8_lossy(bytes[0..size.to_u64()]) }
             s.save_failed = size < 0
             let g = G.start(mut s)?
+            if a.stages.len() > 0 {
+                Gl.reset_resources()
+                a.last_ms = -1.0
+                a.accum = 0.0
+                a.active_pops = 0
+            }
             a.stages.clear()
             a.games.clear()
             a.stages.push(move s)

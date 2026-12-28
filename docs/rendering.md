@@ -850,3 +850,74 @@ all at once.
 The glow feeds bloom. To illuminate objects, use a lamp or bake the light
 from a fixed source. Neither the particles nor their distortion affect
 the simulation. The native renderer omits both.
+
+## Native multi-pass renderer and benchmarks
+
+Each native still averages multiple rasterised passes at 4x MSAA. Each pass
+jitters the sun across its disc, picks one sky direction with its own shadow
+map, and offsets the camera by a fraction of a pixel. One pass is the live
+view.
+
+- **HDR accumulation:** Multi-pass renders add RGB samples in 32-bit float
+  with a compute shader before bloom and tone mapping. Sums take 12 bytes
+  per pixel (about 95 MiB at 3840x2160). A single pass resolves directly to
+  the HDR image. Pausing `view` uses 24 passes by default. Above
+  16,777,216 pixels, `view` keeps full resolution and runs one pass to stay
+  within the GPU buffer limit.
+- **Point light shadows:** Each point light uses six 512x512 cube shadow
+  maps. Pass 1 draws cubes for all lamps; each later pass redraws one lamp
+  from a new point inside its bulb, so extra lamps do not slow later passes.
+  `size` sets shadow softness. Faces with nothing in range are skipped, and
+  emissive casings let light pass through.
+- **Occlusion, bloom and look:** Occlusion maps dim only ambient light
+  (sky, ground, reflections); direct sun and lamps use shadows.
+  `environment --bloom 0` turns bloom off. `environment --look filmic`
+  switches neutral colours to softer AgX-style highlights.
+- **Software ray-traced reflections:** Surfaces with roughness below 0.5
+  trace rays over scene triangles with no ray-tracing hardware. Rougher
+  surfaces scatter slightly per pass. Each model builds one search tree;
+  each frame builds an instance tree plus new trees for skinned models.
+  Renders of 64+ passes trace rays on every fifth pass, and 32+ passes on
+  every third, weighted accordingly. Hit points shade sun, sky and lamp
+  shadows with textures capped at 256x256 and mirror only the sky (one
+  bounce). Scenes without smooth surfaces skip tree construction and keep
+  the base shaders. Scenes over 1,000,000 triangles or 128 MB of search
+  trees mirror only the sky. `environment --reflections false` disables
+  reflections.
+
+Measured with `tools/bench.py` on an Intel UHD Graphics 630 with the
+155,000-triangle observatory (two lamps) unless noted:
+
+| Workload | Median |
+| --- | --- |
+| Program binary | 2.5 MB |
+| `libwgpu_native.so` | 9.3 MB |
+| First picture (empty shader cache), 1 pass, whole process | 1301 ms |
+| 1280x720, 1 pass, whole process | 759 ms, 222 MB peak |
+| 1280x720, 128 passes, whole process | 6272 ms, 248 MB peak |
+| Observatory with reflections, 1280x720, 64 passes, whole process | 3438 ms, 248 MB peak |
+| Observatory without reflections, 1280x720, 64 passes, whole process | 2644 ms, 248 MB peak |
+| Yard with reflections, 1280x720, 64 passes, whole process | 2519 ms, 230 MB peak |
+| Yard without reflections, 1280x720, 64 passes, whole process | 2182 ms, 230 MB peak |
+| 4 views at 640x480, 64 passes, whole process | 8035 ms, 251 MB peak |
+| `validate`, whole process | 176 ms |
+| 1280x720, 1 pass, running MCP session | 142 ms |
+| 1280x720, 64 passes, running MCP session | 2812 ms |
+
+At 64 passes, reflections add 0.8 s on the observatory (+30%) and 0.3 s on
+the yard (+15%), or 0.17 s on a single-pass observatory frame. Scenes
+without point lights skip lamp shadow passes.
+
+`tools/bench.py` prints the GPU adapter after the first sample and stops
+on known software drivers. Pass `--allow-software` or set `B3D_SOFTWARE=1`
+to run on a CPU fallback.
+
+### Local usage log
+
+Every CLI/MCP command appends one line to
+`$XDG_STATE_HOME/blood-3d/usage.jsonl` (default
+`~/.local/state/blood-3d/usage.jsonl`) with only timestamp, tool, surface,
+command name, duration, status and error code—no paths, arguments or scene
+names. Unknown commands log as `unknown`. Folder mode is `0700`, file mode
+`0600`. `BLOOD_3D_NO_LOG=1` disables logging and `BLOOD_3D_LOG_FILE=path`
+moves the file. `blood-3d usage --days 7` reads the newest 16 MB.
