@@ -52,6 +52,15 @@ pub struct BipedStyle {
     pub weapon_len: f32 = 1.05
 }
 
+/// Normalized [0, 1) left/right stance contact windows for a named gait clip.
+@derive(Copy)
+pub struct GaitContactTiming {
+    pub l_strike: f32 = 0.0
+    pub l_stance: f32 = 0.50
+    pub r_strike: f32 = 0.50
+    pub r_stance: f32 = 0.50
+}
+
 /// Quantitative gait QA metrics measured directly from deformed sole vertices and bone poses.
 pub struct GaitMetrics {
     pub clip: str
@@ -138,6 +147,13 @@ priv fn bp_ease_out_cubic(t: f32) -> f32 {
 }
 
 priv fn bp_lerp(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+priv fn bp_wrap01(u: f32) -> f32 { u - u.floor() }
+
+priv fn bp_foot_stance_frac(sp: BpGaitSpec, is_right: bool) -> f32 {
+    let asym = if is_right { sp.asymmetry } else { 0.0 }
+    (sp.stance_frac * (1.0 - asym * 0.18)).max(0.42).min(0.76)
+}
 
 priv fn bp_ring(center: math.Vec3, rx: f32, rz: f32, j0: u64, j1: u64, w1: f32) -> BpRing {
     BpRing { center, rx, rz, j0: j0.to_u32(), j1: j1.to_u32(), w1, twist_z: 0.0, ridge_amp: 0.0, ridge_freq: 0.0 }
@@ -636,7 +652,8 @@ priv fn bp_pauldron(mut part: Part, shoulder: math.Vec3, side: f32, s: f32, bulk
 }
 
 /// Emits a rigid beveled curved armor plate with proportional UVs and watertight perimeter skirt.
-priv fn bp_plate_res(mut part: Part, center: math.Vec3, right: math.Vec3, up: math.Vec3, fwd: math.Vec3, hw: f32, hh: f32, thick: f32, curve: f32, taper_bot: f32, height: f32, bone: u64, cols: u64, rows: u64) {
+priv fn bp_plate_res(mut part: Part, center: math.Vec3, right_in: math.Vec3, up: math.Vec3, fwd: math.Vec3, hw: f32, hh: f32, thick: f32, curve: f32, taper_bot: f32, height: f32, bone: u64, cols: u64, rows: u64) {
+    let right = if right_in.cross(up).dot(fwd) < 0.0 { right_in.scale(-1.0) } else { right_in }
     let (jw, ww) = bp_w_rigid(bone)
     let stride = cols + 1
     let front_base = part.count()
@@ -779,7 +796,7 @@ priv fn bp_boot(mut leather: Part, mut armor: Part, mut trim: Part, hip_x: f32, 
             let b = a + 1
             let c = a + stride
             let d = c + 1
-            for tri in [[a, c, b], [b, c, d]] {
+            for tri in [[a, b, c], [b, d, c]] {
                 let fn_v = pts[tri[1]].sub(pts[tri[0]]).cross(pts[tri[2]].sub(pts[tri[0]]))
                 for idx in tri { norms[idx] = norms[idx].add(fn_v) }
                 tris.push((base + tri[0]).to_u32())
@@ -815,7 +832,7 @@ priv fn bp_boot(mut leather: Part, mut armor: Part, mut trim: Part, hip_x: f32, 
     }
     for k in 0..segs {
         let kn = (k + 1) % segs
-        leather.index.push(heel_pole); leather.index.push(hb + k.to_u32()); leather.index.push(hb + kn.to_u32())
+        leather.index.push(heel_pole); leather.index.push(hb + kn.to_u32()); leather.index.push(hb + k.to_u32())
     }
     let (tjw, tww) = bp_w_rigid(toe_b)
     let toe_base = (slices.len() - 1) * stride
@@ -829,7 +846,7 @@ priv fn bp_boot(mut leather: Part, mut armor: Part, mut trim: Part, hip_x: f32, 
     }
     for k in 0..segs {
         let kn = (k + 1) % segs
-        leather.index.push(toe_pole); leather.index.push(tb + kn.to_u32()); leather.index.push(tb + k.to_u32())
+        leather.index.push(toe_pole); leather.index.push(tb + k.to_u32()); leather.index.push(tb + kn.to_u32())
     }
 
     // Armored toe cap & heel guard (strictly above sole y = 0.0!)
@@ -917,12 +934,12 @@ priv fn bp_halberd_head(mut blade: Part, mut trim: Part, mut shaft: Part, mut ac
             math.Vec3.new(sx - 0.022 * s, top_y + yb * wlen, sz + zb * wlen),
         ]
         let nrm_x: [math.Vec3; 6] = [
-            math.Vec3.new(0.95, 0.0, 0.22),
+            math.Vec3.new(0.95, 0.0, -0.22),
             math.Vec3.new(0.94, 0.0, 0.32),
             math.Vec3.new(0.84, 0.0, 0.54),
             math.Vec3.new(0.0, 0.0, 1.0),
             math.Vec3.new(-0.84, 0.0, 0.54),
-            math.Vec3.new(-0.95, 0.0, 0.22),
+            math.Vec3.new(-0.95, 0.0, -0.22),
         ]
         for c in 0u64..6 {
             bp_emit_v(mut blade, pts_x[c], nrm_x[c], c.to_f32() / 5.0, t_v, height, jw, ww)
@@ -933,7 +950,7 @@ priv fn bp_halberd_head(mut blade: Part, mut trim: Part, mut shaft: Part, mut ac
         let b = a + 6
         for c in 0u32..6 {
             let cn = (c + 1) % 6
-            for x in [a + c, a + cn, b + cn, a + c, b + cn, b + c] { blade.index.push(x) }
+            for x in [a + c, b + cn, a + cn, a + c, b + c, b + cn] { blade.index.push(x) }
         }
     }
 
@@ -971,18 +988,29 @@ pub fn biped_bone_index(m: Model, name: str) -> Option<u64> {
     .None
 }
 
+/// Returns the shared normalized [0, 1) stance contact timing for a named gait clip.
+pub fn biped_gait_timing(clip_name: str) -> GaitContactTiming {
+    if clip_name == "walk_naive" {
+        return GaitContactTiming {}
+    }
+    match bp_gait_spec(clip_name, 1.0, 0.92) {
+        .Some(sp) => GaitContactTiming {
+            l_strike: 0.0,
+            l_stance: bp_foot_stance_frac(sp, false),
+            r_strike: bp_wrap01(1.0 - sp.r_phase_off),
+            r_stance: bp_foot_stance_frac(sp, true),
+        }
+        .None => GaitContactTiming {}
+    }
+}
+
 /// Normalized [0, 1) foot contact event timestamps for a named gait clip.
 pub fn biped_foot_events(clip_name: str) -> Vec<(f32, str)> {
-    match clip_name {
-        n if n == "walk_naive" => [(0.0, "foot_l"), (0.5, "foot_r")]
-        n if n == "walk_1_shuffle" => [(0.0, "foot_l"), (0.46, "foot_r")]
-        n if n == "walk_bio" || n == "walk_2_bio" => [(0.0, "foot_l"), (0.5, "foot_r")]
-        n if n == "walk_iso" || n == "walk_3_iso" => [(0.0, "foot_l"), (0.5, "foot_r")]
-        n if n == "walk_iso_heavy" || n == "walk_4_heavy" => [(0.0, "foot_l"), (0.5, "foot_r")]
-        n if n == "walk_iso_stalk" || n == "walk_5_stalk" => [(0.0, "foot_l"), (0.5, "foot_r")]
-        n if n == "limp" => [(0.0, "foot_l"), (0.42, "foot_r")]
-        _ => []
+    if clip_name != "walk_naive" && bp_gait_spec(clip_name, 1.0, 0.92).is_none() {
+        return []
     }
+    let timing = biped_gait_timing(clip_name)
+    [(timing.l_strike, "foot_l"), (timing.r_strike, "foot_r")]
 }
 
 // ---------------------------------------------------------------------------
@@ -1032,58 +1060,57 @@ priv fn bp_build_leg_geom(bones: [Bone], s: f32) -> BpLegGeom {
     }
 }
 
-priv fn bp_spec_shuffle(base_pelvis_y: f32, s: f32) -> BpGaitSpec {
-    BpGaitSpec {
-        duration: 1.18, half_stride: 0.230 * s, stance_frac: 0.70, stance_x: 0.132 * s,
-        y_mid: base_pelvis_y - 0.048 * s, com_drop: 0.008 * s, shock_drop: 0.004 * s,
-        lat_shift: 0.028 * s, pelvis_yaw: 0.055, pelvis_drop: 0.042, thorax_yaw: 0.080,
-        torso_lean: 0.285, clearance: 0.050 * s, heel_pitch: -0.07, toe_pitch: 0.14,
-        arm_swing: 0.18, arm_out: 0.05, elbow_bend: -0.48, fore_lag: 0.06,
-        cape_base: 0.12, cape_wave: 0.04, iso_snap: 0.0, weapon_sway: 0.10, asymmetry: 0.26, r_phase_off: 0.46,
-    }
-}
-
-priv fn bp_spec_bio(base_pelvis_y: f32, s: f32) -> BpGaitSpec {
-    BpGaitSpec {
-        duration: 0.90, half_stride: 0.320 * s, stance_frac: 0.60, stance_x: 0.114 * s,
-        y_mid: base_pelvis_y - 0.054 * s, com_drop: 0.026 * s, shock_drop: 0.010 * s,
-        lat_shift: 0.038 * s, pelvis_yaw: 0.090, pelvis_drop: 0.068, thorax_yaw: 0.205,
-        torso_lean: 0.062, clearance: 0.112 * s, heel_pitch: -0.22, toe_pitch: 0.40,
-        arm_swing: 0.42, arm_out: 0.05, elbow_bend: -0.36, fore_lag: 0.16,
-        cape_base: 0.15, cape_wave: 0.09, iso_snap: 0.0, weapon_sway: 0.16, asymmetry: 0.0, r_phase_off: 0.50,
-    }
-}
-
-priv fn bp_spec_iso(base_pelvis_y: f32, s: f32) -> BpGaitSpec {
-    BpGaitSpec {
-        duration: 0.78, half_stride: 0.340 * s, stance_frac: 0.58, stance_x: 0.132 * s,
-        y_mid: base_pelvis_y - 0.058 * s, com_drop: 0.030 * s, shock_drop: 0.012 * s,
-        lat_shift: 0.046 * s, pelvis_yaw: 0.130, pelvis_drop: 0.078, thorax_yaw: 0.295,
-        torso_lean: 0.095, clearance: 0.148 * s, heel_pitch: -0.26, toe_pitch: 0.48,
-        arm_swing: 0.56, arm_out: 0.06, elbow_bend: -0.45, fore_lag: 0.20,
-        cape_base: 0.17, cape_wave: 0.12, iso_snap: 0.68, weapon_sway: 0.28, asymmetry: 0.0, r_phase_off: 0.50,
-    }
-}
-
-priv fn bp_spec_heavy(base_pelvis_y: f32, s: f32) -> BpGaitSpec {
-    BpGaitSpec {
-        duration: 1.06, half_stride: 0.300 * s, stance_frac: 0.65, stance_x: 0.175 * s,
-        y_mid: base_pelvis_y - 0.068 * s, com_drop: 0.038 * s, shock_drop: 0.022 * s,
-        lat_shift: 0.068 * s, pelvis_yaw: 0.125, pelvis_drop: 0.115, thorax_yaw: 0.260,
-        torso_lean: 0.165, clearance: 0.120 * s, heel_pitch: -0.18, toe_pitch: 0.32,
-        arm_swing: 0.38, arm_out: 0.08, elbow_bend: -0.52, fore_lag: 0.14,
-        cape_base: 0.18, cape_wave: 0.13, iso_snap: 0.55, weapon_sway: 0.24, asymmetry: 0.0, r_phase_off: 0.50,
-    }
-}
-
-priv fn bp_spec_stalk(base_pelvis_y: f32, s: f32) -> BpGaitSpec {
-    BpGaitSpec {
-        duration: 0.60, half_stride: 0.360 * s, stance_frac: 0.53, stance_x: 0.115 * s,
-        y_mid: base_pelvis_y - 0.092 * s, com_drop: 0.020 * s, shock_drop: 0.014 * s,
-        lat_shift: 0.032 * s, pelvis_yaw: 0.160, pelvis_drop: 0.062, thorax_yaw: 0.340,
-        torso_lean: 0.300, clearance: 0.150 * s, heel_pitch: -0.24, toe_pitch: 0.50,
-        arm_swing: 0.72, arm_out: 0.05, elbow_bend: -0.55, fore_lag: 0.24,
-        cape_base: 0.28, cape_wave: 0.16, iso_snap: 0.72, weapon_sway: 0.36, asymmetry: 0.0, r_phase_off: 0.50,
+priv fn bp_gait_spec(clip_name: str, s: f32, y_mid: f32) -> Option<BpGaitSpec> {
+    match clip_name {
+        n if n == "walk_1_shuffle" => .Some(BpGaitSpec {
+            duration: 1.18, half_stride: 0.230 * s, stance_frac: 0.70, stance_x: 0.132 * s,
+            y_mid: y_mid - 0.048 * s, com_drop: 0.008 * s, shock_drop: 0.004 * s,
+            lat_shift: 0.028 * s, pelvis_yaw: 0.055, pelvis_drop: 0.042, thorax_yaw: 0.080,
+            torso_lean: 0.285, clearance: 0.050 * s, heel_pitch: -0.07, toe_pitch: 0.14,
+            arm_swing: 0.18, arm_out: 0.05, elbow_bend: -0.48, fore_lag: 0.06,
+            cape_base: 0.12, cape_wave: 0.04, iso_snap: 0.0, weapon_sway: 0.10, asymmetry: 0.26, r_phase_off: 0.46,
+        })
+        n if n == "walk_bio" || n == "walk_2_bio" => .Some(BpGaitSpec {
+            duration: 0.90, half_stride: 0.320 * s, stance_frac: 0.60, stance_x: 0.114 * s,
+            y_mid: y_mid - 0.054 * s, com_drop: 0.026 * s, shock_drop: 0.010 * s,
+            lat_shift: 0.038 * s, pelvis_yaw: 0.090, pelvis_drop: 0.068, thorax_yaw: 0.205,
+            torso_lean: 0.062, clearance: 0.112 * s, heel_pitch: -0.22, toe_pitch: 0.40,
+            arm_swing: 0.42, arm_out: 0.05, elbow_bend: -0.36, fore_lag: 0.16,
+            cape_base: 0.15, cape_wave: 0.09, iso_snap: 0.0, weapon_sway: 0.16, asymmetry: 0.0, r_phase_off: 0.50,
+        })
+        n if n == "walk_iso" || n == "walk_3_iso" => .Some(BpGaitSpec {
+            duration: 0.78, half_stride: 0.340 * s, stance_frac: 0.58, stance_x: 0.132 * s,
+            y_mid: y_mid - 0.058 * s, com_drop: 0.030 * s, shock_drop: 0.012 * s,
+            lat_shift: 0.046 * s, pelvis_yaw: 0.130, pelvis_drop: 0.078, thorax_yaw: 0.295,
+            torso_lean: 0.095, clearance: 0.148 * s, heel_pitch: -0.26, toe_pitch: 0.48,
+            arm_swing: 0.56, arm_out: 0.06, elbow_bend: -0.45, fore_lag: 0.20,
+            cape_base: 0.17, cape_wave: 0.12, iso_snap: 0.68, weapon_sway: 0.28, asymmetry: 0.0, r_phase_off: 0.50,
+        })
+        n if n == "walk_iso_heavy" || n == "walk_4_heavy" => .Some(BpGaitSpec {
+            duration: 1.06, half_stride: 0.300 * s, stance_frac: 0.65, stance_x: 0.175 * s,
+            y_mid: y_mid - 0.068 * s, com_drop: 0.038 * s, shock_drop: 0.022 * s,
+            lat_shift: 0.068 * s, pelvis_yaw: 0.125, pelvis_drop: 0.115, thorax_yaw: 0.260,
+            torso_lean: 0.165, clearance: 0.120 * s, heel_pitch: -0.18, toe_pitch: 0.32,
+            arm_swing: 0.38, arm_out: 0.08, elbow_bend: -0.52, fore_lag: 0.14,
+            cape_base: 0.18, cape_wave: 0.13, iso_snap: 0.55, weapon_sway: 0.24, asymmetry: 0.0, r_phase_off: 0.50,
+        })
+        n if n == "walk_iso_stalk" || n == "walk_5_stalk" => .Some(BpGaitSpec {
+            duration: 0.60, half_stride: 0.360 * s, stance_frac: 0.53, stance_x: 0.115 * s,
+            y_mid: y_mid - 0.092 * s, com_drop: 0.020 * s, shock_drop: 0.014 * s,
+            lat_shift: 0.032 * s, pelvis_yaw: 0.160, pelvis_drop: 0.062, thorax_yaw: 0.340,
+            torso_lean: 0.300, clearance: 0.150 * s, heel_pitch: -0.24, toe_pitch: 0.50,
+            arm_swing: 0.72, arm_out: 0.05, elbow_bend: -0.55, fore_lag: 0.24,
+            cape_base: 0.28, cape_wave: 0.16, iso_snap: 0.72, weapon_sway: 0.36, asymmetry: 0.0, r_phase_off: 0.50,
+        })
+        n if n == "limp" => .Some(BpGaitSpec {
+            duration: 1.00, half_stride: 0.275 * s, stance_frac: 0.62, stance_x: 0.135 * s,
+            y_mid: y_mid - 0.048 * s, com_drop: 0.026 * s, shock_drop: 0.014 * s,
+            lat_shift: 0.052 * s, pelvis_yaw: 0.110, pelvis_drop: 0.095, thorax_yaw: 0.180,
+            torso_lean: 0.220, clearance: 0.100 * s, heel_pitch: -0.18, toe_pitch: 0.30,
+            arm_swing: 0.30, arm_out: 0.06, elbow_bend: -0.45, fore_lag: 0.12,
+            cape_base: 0.14, cape_wave: 0.08, iso_snap: 0.20, weapon_sway: 0.16, asymmetry: 0.38, r_phase_off: 0.42,
+        })
+        _ => .None
     }
 }
 
@@ -1147,12 +1174,13 @@ pub fn build_biped(style: BipedStyle) -> Model {
 
     // Ornate chest core bezel + protruding glowing arcane crystal cluster
     let core_c = math.Vec3.new(0.0, 1.32 * s, 0.205 * s * bk)
-    let bezel: Vec<BpRing> = [
-        bp_ring(core_c.sub(math.Vec3.new(0.0, 0.0, 0.018 * s)), 0.068 * s, 0.024 * s, BP_CHEST, BP_CHEST, 0.0),
-        bp_ring_r(core_c, 0.072 * s, 0.026 * s, BP_CHEST, BP_CHEST, 0.0, 0.14, 6.0),
-        bp_ring(core_c.add(math.Vec3.new(0.0, 0.0, 0.020 * s)), 0.056 * s, 0.018 * s, BP_CHEST, BP_CHEST, 0.0),
+    let bezel_c: [math.Vec3; 3] = [
+        core_c.sub(math.Vec3.new(0.0, 0.0, 0.018 * s)),
+        core_c,
+        core_c.add(math.Vec3.new(0.0, 0.0, 0.020 * s)),
     ]
-    bp_loft(mut trim, bezel, 12, h, false, true, 0.0, 0.0)
+    let bezel_r: [f32; 3] = [0.068 * s, 0.072 * s, 0.056 * s]
+    bp_sweep_tube(mut trim, bezel_c, bezel_r, 12, h, BP_CHEST, false, true)
     bp_crystal_shard(mut accent, core_c, math.Vec3.new(0.0, 0.20, 0.98), 0.095 * s, 0.036 * s, 6, h, BP_CHEST)
     bp_crystal_shard(mut accent, core_c.add(math.Vec3.new(0.034 * s, 0.01 * s, 0.0)), math.Vec3.new(0.45, 0.30, 0.84), 0.072 * s, 0.020 * s, 5, h, BP_CHEST)
     bp_crystal_shard(mut accent, core_c.add(math.Vec3.new(-0.034 * s, 0.01 * s, 0.0)), math.Vec3.new(-0.45, 0.30, 0.84), 0.072 * s, 0.020 * s, 5, h, BP_CHEST)
@@ -1494,34 +1522,20 @@ pub fn build_biped(style: BipedStyle) -> Model {
     let leg_g = bp_build_leg_geom(model.bones, s)
     let base_pelvis_y = model.bones[BP_PELVIS].move_by.y
 
-    let sp_shuffle = bp_spec_shuffle(base_pelvis_y, s)
-    let sp_bio = bp_spec_bio(base_pelvis_y, s)
-    let sp_iso = bp_spec_iso(base_pelvis_y, s)
-    let sp_heavy = bp_spec_heavy(base_pelvis_y, s)
-    let sp_stalk = bp_spec_stalk(base_pelvis_y, s)
-
-    // Bake all 8 legacy clips + 5 numbered studio walk presets at 60 Hz
+    // Bake all 8 legacy clips + 5 numbered studio walk presets at 60 Hz from shared gait specs
     model.clips.push(bp_bake_walk_naive(model.bones, leg_g, s))
-    model.clips.push(bp_bake_gait("walk_bio", model.bones, leg_g, s, sp_bio))
-    model.clips.push(bp_bake_gait("walk_iso", model.bones, leg_g, s, sp_iso))
-    model.clips.push(bp_bake_gait("walk_iso_heavy", model.bones, leg_g, s, sp_heavy))
-    model.clips.push(bp_bake_gait("walk_iso_stalk", model.bones, leg_g, s, sp_stalk))
-    model.clips.push(bp_bake_gait("limp", model.bones, leg_g, s, BpGaitSpec {
-        duration: 1.00, half_stride: 0.275 * s, stance_frac: 0.62, stance_x: 0.135 * s,
-        y_mid: base_pelvis_y - 0.048 * s, com_drop: 0.026 * s, shock_drop: 0.014 * s,
-        lat_shift: 0.052 * s, pelvis_yaw: 0.110, pelvis_drop: 0.095, thorax_yaw: 0.180,
-        torso_lean: 0.220, clearance: 0.100 * s, heel_pitch: -0.18, toe_pitch: 0.30,
-        arm_swing: 0.30, arm_out: 0.06, elbow_bend: -0.45, fore_lag: 0.12,
-        cape_base: 0.14, cape_wave: 0.08, iso_snap: 0.20, weapon_sway: 0.16, asymmetry: 0.38, r_phase_off: 0.42,
-    }))
+    for name in ["walk_bio", "walk_iso", "walk_iso_heavy", "walk_iso_stalk", "limp"] {
+        if bp_gait_spec(name, s, base_pelvis_y) is .Some(sp) {
+            model.clips.push(bp_bake_gait(name, model.bones, leg_g, s, sp))
+        }
+    }
     model.clips.push(bp_bake_hit(model.bones))
     model.clips.push(bp_bake_attack(model.bones))
-
-    model.clips.push(bp_bake_gait("walk_1_shuffle", model.bones, leg_g, s, sp_shuffle))
-    model.clips.push(bp_bake_gait("walk_2_bio", model.bones, leg_g, s, sp_bio))
-    model.clips.push(bp_bake_gait("walk_3_iso", model.bones, leg_g, s, sp_iso))
-    model.clips.push(bp_bake_gait("walk_4_heavy", model.bones, leg_g, s, sp_heavy))
-    model.clips.push(bp_bake_gait("walk_5_stalk", model.bones, leg_g, s, sp_stalk))
+    for name in biped_walk_presets() {
+        if bp_gait_spec(name, s, base_pelvis_y) is .Some(sp) {
+            model.clips.push(bp_bake_gait(name, model.bones, leg_g, s, sp))
+        }
+    }
     model
 }
 
@@ -1566,9 +1580,9 @@ priv fn bp_solve_leg_3d(g: BpLegGeom, pq: math.Quat, dx: f32, dy: f32, dz: f32, 
 }
 
 priv fn bp_foot_target(u_raw: f32, sp: BpGaitSpec, s: f32, is_right: bool) -> (f32, f32, f32, f32) {
-    let u = u_raw - u_raw.floor()
+    let u = bp_wrap01(u_raw)
     let asym = if is_right { sp.asymmetry } else { 0.0 }
-    let stance = (sp.stance_frac * (1.0 - asym * 0.18)).max(0.42).min(0.76)
+    let stance = bp_foot_stance_frac(sp, is_right)
     let stride = sp.half_stride * (1.0 - asym * 0.25)
     let clear = sp.clearance * (1.0 - asym * 0.35)
     let rocker_in = 0.065

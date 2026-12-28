@@ -148,21 +148,6 @@ priv struct StudioModelChoice {
     unit_idx: u64
 }
 
-priv fn clip_stance_frac(clip_name: str) -> f32 {
-    if clip_name == "walk_1_shuffle" { return 0.70 }
-    if clip_name == "walk_bio" || clip_name == "walk_2_bio" { return 0.60 }
-    if clip_name == "walk_iso" || clip_name == "walk_3_iso" { return 0.58 }
-    if clip_name == "walk_iso_heavy" || clip_name == "walk_4_heavy" { return 0.65 }
-    if clip_name == "walk_iso_stalk" || clip_name == "walk_5_stalk" { return 0.53 }
-    if clip_name == "limp" { return 0.62 }
-    0.50
-}
-
-priv fn clip_r_strike(clip_name: str) -> f32 {
-    if clip_name == "walk_1_shuffle" { return 0.46 }
-    if clip_name == "limp" { 0.42 } else { 0.50 }
-}
-
 priv fn wrap01(p: f32) -> f32 {
     let x = p % 1.0
     if x < 0.0 { x + 1.0 } else { x }
@@ -224,12 +209,46 @@ priv fn quat_to_euler_yxz_deg(q: math.Quat) -> math.Vec3 {
     math.Vec3.new(x * RAD2DEG, y * RAD2DEG, z * RAD2DEG)
 }
 
+priv fn mat_rot_quat(mat: math.Transform) -> math.Quat {
+    let x = mat.x_axis.try_normalize() ?? math.Vec3.X
+    let y_orth = mat.y_axis.sub(x.scale(mat.y_axis.dot(x)))
+    let y = y_orth.try_normalize() ?? (
+        if x.y.abs() < 0.9 { math.Vec3.Y.sub(x.scale(x.y)).normalize_or_zero() }
+        else { math.Vec3.Z.sub(x.scale(x.z)).normalize_or_zero() }
+    )
+    let z = x.cross(y).try_normalize() ?? math.Vec3.Z
+    let (m00, m10, m20) = (x.x, x.y, x.z)
+    let (m01, m11, m21) = (y.x, y.y, y.z)
+    let (m02, m12, m22) = (z.x, z.y, z.z)
+    let trace = m00 + m11 + m22
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0
+        math.Quat.from_xyzw((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s).normalize_or_identity()
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0
+        math.Quat.from_xyzw(0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s).normalize_or_identity()
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0
+        math.Quat.from_xyzw((m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s).normalize_or_identity()
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0
+        math.Quat.from_xyzw((m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s).normalize_or_identity()
+    }
+}
+
+priv fn bone_local_rot(b: b3d.Bone, turns: [math.Quat], idx: u64) -> math.Quat {
+    match b.fixed {
+        .Some(mat) => mat_rot_quat(mat)
+        .None => turns[idx].normalize_or_identity()
+    }
+}
+
 priv fn bone_model_rot(m: b3d.Model, turns: [math.Quat], idx: u64) -> math.Quat {
-    let q = turns[idx].normalize_or_identity()
+    let q = bone_local_rot(m.bones[idx], turns, idx)
     let cur = m.bones[idx].parent
     for _ in 0..m.bones.len() {
         let .Some(p) = cur else { break }
-        q = turns[p].normalize_or_identity().mul(q).normalize_or_identity()
+        q = bone_local_rot(m.bones[p], turns, p).mul(q).normalize_or_identity()
         cur = m.bones[p].parent
     }
     q
@@ -483,7 +502,7 @@ priv fn Play.configure_mode(mut g: Play, mut s: b3d.Stage, m: Mode) {
             hit_dur,
             stride_speed,
             limp_stride_speed: limp_stride,
-            stance_frac: clip_stance_frac(gait),
+            stance_frac: b3d.biped_gait_timing(gait).l_stance,
             ankle_h,
             toe_h,
             phase: start_phase,
@@ -992,8 +1011,7 @@ priv fn step_unit(
     let active_clip_name = if want_limp { "limp" } else { u.gait.clone() }
     let active_dur = if want_limp { u.limp_dur } else { u.dur }
     let active_stride = if want_limp { u.limp_stride_speed } else { u.stride_speed }
-    let stance_frac = clip_stance_frac(active_clip_name)
-    let r_strike = clip_r_strike(active_clip_name)
+    let timing = b3d.biped_gait_timing(active_clip_name)
 
     let playrate: f32 = 1.0
     let stride_scale: f32 = 1.0
@@ -1113,9 +1131,9 @@ priv fn step_unit(
         }
     }
 
-    // Contact phase truth from clip spec.
-    let l_contact = speed_xz > 0.02 && in_contact(u.phase, 0.0, stance_frac)
-    let r_contact = speed_xz > 0.02 && in_contact(u.phase, r_strike, stance_frac)
+    // Contact phase truth from shared clip timing spec.
+    let l_contact = speed_xz > 0.02 && in_contact(u.phase, timing.l_strike, timing.l_stance)
+    let r_contact = speed_xz > 0.02 && in_contact(u.phase, timing.r_strike, timing.r_stance)
     let total_scale = u.base_scale * u.agent.scale_mul
     let render_pos = math.Vec3.new(u.pos.x, FLOOR_Y - map.sole_y * total_scale, u.pos.z)
     let node_rot = unit_model_rot(u.yaw, u.bank, rig.yaw_offset)

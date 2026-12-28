@@ -323,3 +323,107 @@ test "Studio Picker cycles walk, arms, tier, speed, model, wraps continuously, a
     }
 }
 
+test "Limp and walk_1_shuffle contact and dust events align with shared biped_gait_timing" {
+    provide { std.sys.SystemFs } {
+        let t_limp = b3d.biped_gait_timing("limp")
+        let ev_limp = events_for_clip("limp")
+        assert ev_limp.len() == 2
+        assert near_f(ev_limp[0].time, t_limp.l_strike, 1.0e-5) && ev_limp[0].name == "foot_l"
+        assert near_f(ev_limp[1].time, t_limp.r_strike, 1.0e-5) && ev_limp[1].name == "foot_r"
+        assert near_f(t_limp.r_strike, 0.58, 1.0e-4) && t_limp.r_stance < t_limp.l_stance
+
+        let t_shuf = b3d.biped_gait_timing("walk_1_shuffle")
+        let ev_shuf = events_for_clip("walk_1_shuffle")
+        assert ev_shuf.len() == 2
+        assert near_f(ev_shuf[0].time, t_shuf.l_strike, 1.0e-5) && ev_shuf[0].name == "foot_l"
+        assert near_f(ev_shuf[1].time, t_shuf.r_strike, 1.0e-5) && ev_shuf[1].name == "foot_r"
+        assert near_f(t_shuf.r_strike, 0.54, 1.0e-4) && t_shuf.r_stance < t_shuf.l_stance
+
+        let s = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g = Play.start(mut s)?
+        let idle = b3d.Input {}
+
+        // Studio L3 limp: confirm right-foot dust fires at r_strike (~0.58) and slide stays low.
+        s.tick<Play>(mut g, key_press(115))
+        s.tick<Play>(mut g, key_press(116)) // tier 2 -> 3
+        s.tick<Play>(mut g, key_press(108)) // manual limp ON
+        let ui = g.studio_unit_idx()
+        let right_limp_dust: u64 = 0
+        for _ in 0..360u64 {
+            let before = g.units[ui].dust_events
+            s.tick<Play>(mut g, idle)
+            let after = g.units[ui].dust_events
+            if after > before {
+                let d_r = wrap01(g.units[ui].phase - t_limp.r_strike)
+                if d_r < 0.15 { right_limp_dust += 1 }
+            }
+        }
+        let r_limp = g.units[ui].meter.report()
+        dbg("limp_l3 slide=${r_limp.slide_mm_per_m} fsr=${r_limp.fsr} dust=${g.units[ui].dust_events} r_dust=${right_limp_dust}")
+        assert g.units[ui].dust_events > 0 && right_limp_dust > 0
+        assert r_limp.slide_mm_per_m < 80.0
+
+        // Studio walk_1_shuffle on L2 and L3: confirm right-foot dust at ~0.54 and low slide.
+        let s2 = b3d.Stage.open("games/anim_sandbox/scene.json")?
+        let g2 = Play.start(mut s2)?
+        s2.tick<Play>(mut g2, key_press(115)) // Studio (walk 3, tier 2)
+        for _ in 0..3u64 { s2.tick<Play>(mut g2, key_press(119)) } // 3 -> 4 -> 5 -> 1 (walk_1_shuffle)
+        let ui2 = g2.studio_unit_idx()
+        assert g2.units[ui2].gait == "walk_1_shuffle"
+        assert near_f(g2.units[ui2].stance_frac, t_shuf.l_stance, 1.0e-5)
+        for _ in 0..300u64 { s2.tick<Play>(mut g2, idle) }
+        let r_shuf_l2 = g2.units[ui2].meter.report()
+
+        s2.tick<Play>(mut g2, key_press(116)) // tier 2 -> 3
+        let right_shuf_dust: u64 = 0
+        for _ in 0..360u64 {
+            let before = g2.units[ui2].dust_events
+            s2.tick<Play>(mut g2, idle)
+            let after = g2.units[ui2].dust_events
+            if after > before {
+                let d_r = wrap01(g2.units[ui2].phase - t_shuf.r_strike)
+                if d_r < 0.15 { right_shuf_dust += 1 }
+            }
+        }
+        let r_shuf_l3 = g2.units[ui2].meter.report()
+        dbg("shuffle slide_l2=${r_shuf_l2.slide_mm_per_m} slide_l3=${r_shuf_l3.slide_mm_per_m} dust=${g2.units[ui2].dust_events} r_dust=${right_shuf_dust}")
+        assert g2.units[ui2].dust_events > 0 && right_shuf_dust > 0
+        assert r_shuf_l2.slide_mm_per_m < 80.0
+        assert r_shuf_l3.slide_mm_per_m < 80.0
+    }
+}
+
+test "bone_model_rot extracts rotation from Bone.fixed matrix-only bones" {
+    let m = make_synthetic_ue5_x_model()
+    let q_root = math.Quat.from_rotation_y(PI * 0.5)
+    m.bones[1].turn = math.Quat.IDENTITY
+    m.bones[1].fixed = .Some(math.Transform.from_scale_rotation_translation(
+        math.Vec3.new(1.0, 2.0, 1.0),
+        q_root,
+        math.Vec3.new(1.0, 0.0, -2.0),
+    ))
+    let bp = b3d.bind_local_pose(m)
+    let turns = bp.turns.clone()
+    let pel_before = bone_model_rot(m, turns, 2)
+    let sp_before = bone_model_rot(m, turns, 3)
+    let exp_pel = q_root.mul(m.bones[2].turn).normalize_or_identity()
+    assert pel_before.dot(exp_pel).abs() > 0.9999
+
+    apply_model_yaw(m, mut turns, 2, 0.35)
+    apply_model_yaw(m, mut turns, 3, -0.35)
+    let pel_after = bone_model_rot(m, turns, 2)
+    let sp_after = bone_model_rot(m, turns, 3)
+    assert pel_after.dot(math.Quat.from_rotation_y(0.35).mul(pel_before).normalize_or_identity()).abs() > 0.9999
+    assert sp_after.dot(sp_before).abs() > 0.9999
+
+    // Also exercise negative-trace 180-degree rotation branch in Shepperd's method.
+    for q_test in [
+        math.Quat.from_rotation_x(PI),
+        math.Quat.from_rotation_y(PI),
+        math.Quat.from_rotation_z(PI),
+    ] {
+        let mat = math.Transform.from_scale_rotation_translation(math.Vec3.new(2.0, 3.0, 0.5), q_test, math.Vec3.ZERO)
+        assert mat_rot_quat(mat).dot(q_test).abs() > 0.9999
+    }
+}
+
