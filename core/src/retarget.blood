@@ -547,6 +547,8 @@ priv fn rt_posture_targets(
     abduct_rad: f32,
     phase: f32,
     speed_norm: f32,
+    arm_space: f32,
+    arm_swing: f32,
 ) -> (math.Vec3, math.Vec3) {
     let sp = speed_norm.max(0.0).min(1.0)
     let ph = (phase - phase.floor()) * RT_TAU
@@ -556,45 +558,48 @@ priv fn rt_posture_targets(
     let breath = sn * (1.0 - sp)
     // Keep slight shoulder/torso clearance on wide A-pose models without leaving arms splayed.
     let clr = ((abduct_rad - 0.14).max(0.0) * 0.18).min(0.10)
+    let u_sp = arm_space * 0.70
+    let f_sp = arm_space * 0.55
 
     match posture {
         .Relaxed => {
-            let swing = 0.03 + 0.34 * sp
+            let swing = (0.03 + 0.34 * sp) * arm_swing
             let u_fwd = side_sw * swing
-            let u_out = 0.14 + clr * 0.6 + 0.025 * breath
+            let u_out_base = 0.14 + clr * 0.6 + 0.025 * breath
+            let u_out = (u_out_base + u_sp).max(0.02)
             let u_down = 0.98
-            let f_fwd = u_fwd + 0.32 + 0.10 * side_sw.max(0.0) * sp
-            let f_out = u_out - 0.03
+            let f_fwd = u_fwd + 0.32 + 0.10 * side_sw.max(0.0) * sp * arm_swing
+            let f_out = (u_out_base - 0.03 + f_sp).max(0.0)
             let f_down = 0.94
             (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
         }
         .Brute => {
-            let swing = 0.04 + 0.26 * sp
+            let swing = (0.04 + 0.26 * sp) * arm_swing
             let u_fwd = 0.16 + side_sw * swing
-            let u_out = 0.44 + clr * 0.8 + 0.035 * breath
+            let u_out = (0.44 + clr * 0.8 + 0.035 * breath + u_sp).max(0.02)
             let u_down = 0.88
-            let f_fwd = u_fwd + 0.56 + 0.08 * side_sw.max(0.0) * sp
-            let f_out = 0.22 + clr * 0.5
+            let f_fwd = u_fwd + 0.56 + 0.08 * side_sw.max(0.0) * sp * arm_swing
+            let f_out = (0.22 + clr * 0.5 + f_sp).max(0.0)
             let f_down = 0.72
             (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
         }
         .Zombie => {
-            let swing = 0.05 + 0.16 * sp
-            let sway_k = 0.4 + 0.6 * sp
+            let swing = (0.05 + 0.16 * sp) * arm_swing
+            let sway_k = (0.4 + 0.6 * sp) * arm_swing
             if is_left {
                 let u_fwd = 0.86 + (-cs) * swing
-                let u_out = 0.08 + clr * 0.45 + 0.04 * sn * sway_k
+                let u_out = (0.08 + clr * 0.45 + 0.04 * sn * sway_k + u_sp).max(0.02)
                 let u_down = 0.46 + 0.08 * sn * sway_k
                 let f_fwd = 0.82 + 0.06 * sn * sway_k
-                let f_out = 0.02
+                let f_out = (0.02 + f_sp).max(0.0)
                 let f_down = 0.58 + 0.08 * cs * sway_k
                 (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
             } else {
                 let u_fwd = 0.82 + cs * swing * 0.85
-                let u_out = 0.12 + clr * 0.45 - 0.03 * cs * sway_k
+                let u_out = (0.12 + clr * 0.45 - 0.03 * cs * sway_k + u_sp).max(0.02)
                 let u_down = 0.54 + 0.07 * cs * sway_k
                 let f_fwd = 0.76 - 0.05 * cs * sway_k
-                let f_out = 0.04
+                let f_out = (0.04 + f_sp).max(0.0)
                 let f_down = 0.66 - 0.06 * sn * sway_k
                 (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
             }
@@ -602,20 +607,20 @@ priv fn rt_posture_targets(
         .Guard => {
             if is_left {
                 // Shield / cross-chest guard (~79 deg elbow bend, tucked across midline).
-                let u_fwd = 0.26 + (-cs) * (0.04 + 0.10 * sp)
-                let u_out = 0.14 + clr * 0.5
+                let u_fwd = 0.26 + (-cs) * (0.04 + 0.10 * sp) * arm_swing
+                let u_out = (0.14 + clr * 0.5 + u_sp).max(0.02)
                 let u_down = 0.94
-                let f_fwd = 0.68 + (-cs) * (0.04 + 0.08 * sp)
-                let f_out = -0.72
+                let f_fwd = 0.68 + (-cs) * (0.04 + 0.08 * sp) * arm_swing
+                let f_out = -0.72 + f_sp * 0.35
                 let f_down = 0.12 + 0.05 * breath
                 (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
             } else {
                 // Weapon-ready poised at side (~56 deg elbow bend, clear forward thrust line).
-                let u_fwd = -0.04 + cs * (0.04 + 0.16 * sp)
-                let u_out = 0.28 + clr * 0.6
+                let u_fwd = -0.04 + cs * (0.04 + 0.16 * sp) * arm_swing
+                let u_out = (0.28 + clr * 0.6 + u_sp).max(0.02)
                 let u_down = 0.95
-                let f_fwd = 0.80 + cs * (0.04 + 0.12 * sp)
-                let f_out = 0.20 + clr * 0.4
+                let f_fwd = 0.80 + cs * (0.04 + 0.12 * sp) * arm_swing
+                let f_out = (0.20 + clr * 0.4 + f_sp).max(0.0)
                 let f_down = 0.56
                 (rt_dir(fwd, out, u_fwd, u_out, u_down), rt_dir(fwd, out, f_fwd, f_out, f_down))
             }
@@ -623,18 +628,22 @@ priv fn rt_posture_targets(
     }
 }
 
-/// Applies an upper-body `ArmPosture` preset in model world space, completely independent
-/// of rig local bone rolls or bind-pose A-pose abduction. Only `upperarm` and `forearm`
-/// rotations are modified; all other bones remain untouched.
-pub fn apply_arm_posture(
+/// Applies an upper-body `ArmPosture` preset in model world space with lateral clearance
+/// (`arm_space`, clamped to `[-0.5, 0.5]`) and cyclic swing scale (`arm_swing`, clamped to
+/// `[0.0, 1.5]`). Only `upperarm` and `forearm` rotations are modified.
+pub fn apply_arm_posture_ex(
     m: Model,
     mut pose: LocalPose,
     map: HumanoidMap,
     posture: ArmPosture,
     phase: f32,
     speed_norm: f32,
+    arm_space: f32,
+    arm_swing: f32,
 ) {
     if m.bones.len() == 0 { return }
+    let space = arm_space.max(-0.5).min(0.5)
+    let swing = arm_swing.max(0.0).min(1.5)
     let bind = rt_world_state(m, bind_local_pose(m))
     let cur = rt_world_state(m, pose)
 
@@ -652,13 +661,27 @@ pub fn apply_arm_posture(
     let out_r = fwd.cross(math.Vec3.Y).try_normalize() ?? math.Vec3.NEG_X
 
     if map.l_upperarm is .Some(lu) && map.l_forearm is .Some(lf) {
-        let (tu, tf) = rt_posture_targets(posture, true, fwd, out_l, map.l_arm_abduct_rad, phase, speed_norm)
+        let (tu, tf) = rt_posture_targets(posture, true, fwd, out_l, map.l_arm_abduct_rad, phase, speed_norm, space, swing)
         rt_aim_arm(m, mut pose, bind, cur, lu, lf, tu, tf)
     }
     if map.r_upperarm is .Some(ru) && map.r_forearm is .Some(rf) {
-        let (tu, tf) = rt_posture_targets(posture, false, fwd, out_r, map.r_arm_abduct_rad, phase, speed_norm)
+        let (tu, tf) = rt_posture_targets(posture, false, fwd, out_r, map.r_arm_abduct_rad, phase, speed_norm, space, swing)
         rt_aim_arm(m, mut pose, bind, cur, ru, rf, tu, tf)
     }
+}
+
+/// Applies an upper-body `ArmPosture` preset in model world space, completely independent
+/// of rig local bone rolls or bind-pose A-pose abduction. Only `upperarm` and `forearm`
+/// rotations are modified; all other bones remain untouched.
+pub fn apply_arm_posture(
+    m: Model,
+    mut pose: LocalPose,
+    map: HumanoidMap,
+    posture: ArmPosture,
+    phase: f32,
+    speed_norm: f32,
+) {
+    apply_arm_posture_ex(m, mut pose, map, posture, phase, speed_norm, 0.0, 1.0)
 }
 
 /// Y-axis rotation (radians) needed to turn a model's bind-pose `forward` onto canonical `+Z`.
