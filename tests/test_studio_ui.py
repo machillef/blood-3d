@@ -110,9 +110,32 @@ class StudioUiTests(unittest.TestCase):
             "btn-copy-recipe",
             "split-left",
             "split-right",
+            "btn-folders",
+            "btn-refresh",
+            "folder-panel",
+            "folder-path-input",
+            "btn-add-folder",
+            "btn-browse-folder",
+            "shortcut-bar",
         ]
         for dom_id in required_ids:
             self.assertIn(f'id="{dom_id}"', html, f"Missing element id={dom_id!r} in index.html")
+
+    def test_perf_optimizations_and_dead_code_removal(self):
+        css = (UI_DIR / "studio.css").read_text(encoding="utf-8")
+        host_src = (UI_DIR / "studio-host.js").read_text(encoding="utf-8")
+        studio_src = (UI_DIR / "studio.js").read_text(encoding="utf-8")
+
+        self.assertIn("content-visibility: auto", css)
+        self.assertIn("transform-origin: left center", css)
+        self.assertIn("prefers-reduced-motion: reduce", css)
+        self.assertIn("compileStreaming", host_src)
+        self.assertNotIn("reloadAssetWithClip", studio_src)
+        self.assertIn("MAX_GLB_CACHE = 16", studio_src)
+        self.assertIn("TEXT_ENCODER", studio_src)
+        self.assertIn("assetFetchInFlight", studio_src)
+        for hook in ("getFolders", "refreshCatalog", "addFolder", "removeFolder", "getCacheStats"):
+            self.assertIn(f"{hook}:", studio_src)
 
     def test_all_ffi_imports_implemented_in_studio_host(self):
         imports = extract_ffi_imports()

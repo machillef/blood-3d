@@ -899,8 +899,20 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
   async function initWasm(wasmUrl = "./studio.wasm") {
     const resp = await fetch(wasmUrl);
     if (!resp.ok) throw new Error(`Failed to fetch Wasm module (${resp.status}).`);
-    const bytes = await resp.arrayBuffer();
-    const mod = await WebAssembly.compile(bytes);
+    let mod;
+    if (typeof WebAssembly.compileStreaming === "function") {
+      const fallbackResp = resp.clone();
+      try {
+        mod = await WebAssembly.compileStreaming(resp);
+        fallbackResp.body?.cancel().catch(() => {});
+      } catch {
+        const bytes = await fallbackResp.arrayBuffer();
+        mod = await WebAssembly.compile(bytes);
+      }
+    } else {
+      const bytes = await resp.arrayBuffer();
+      mod = await WebAssembly.compile(bytes);
+    }
     const env = {};
     for (const { name } of WebAssembly.Module.imports(mod)) {
       const op = name.slice(3);

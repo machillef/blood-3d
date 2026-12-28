@@ -40,6 +40,10 @@ const POSTURE_LABELS = ["Relaxed", "Brute", "Zombie", "Guard", "Native"];
 
 const BACKDROP_LABELS = ["Mid", "Light", "Dark"];
 
+const TEXT_ENCODER = new TextEncoder();
+const MAX_GLB_CACHE = 16;
+const MAX_DROP_FILES = 64;
+
 const BUILTIN_ASSETS = [
   { id: "builtin:sentinel", name: "Sentinel", project: "Built-in", rig: "humanoid", height_m: 1.85, tris: 6830, clips: [] },
   { id: "builtin:heavy", name: "Heavy", project: "Built-in", rig: "humanoid", height_m: 1.98, tris: 7420, clips: [] },
@@ -232,6 +236,108 @@ function formatDisplayPath(asset) {
   return parts.length > 3 ? parts.slice(-3).join("/") : raw;
 }
 
+function normalizeFolder(raw) {
+  const sourceRaw = String(raw?.source || "auto").toLowerCase();
+  const source = sourceRaw === "saved" || sourceRaw === "cli" ? sourceRaw : "auto";
+  return {
+    path: String(raw?.path || ""),
+    source,
+    count: Math.max(0, Number(raw?.count) || 0),
+  };
+}
+
+function folderBasename(rawPath) {
+  const clean = String(rawPath || "").replace(/[\\/]+$/, "");
+  if (!clean) return rawPath || "Folder";
+  const parts = clean.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || clean;
+}
+
+function truncatePath(rawPath, maxLen = 34) {
+  const s = String(rawPath || "");
+  if (s.length <= maxLen) return s;
+  const parts = s.split(/[\\/]/).filter(Boolean);
+  if (parts.length >= 2) {
+    const tail = parts.slice(-2).join("/");
+    if (tail.length + 2 <= maxLen) return `…/${tail}`;
+  }
+  return `…${s.slice(-(maxLen - 1))}`;
+}
+
+function readEntryAsync(entry) {
+  return new Promise((resolve, reject) => {
+    entry.file(resolve, reject);
+  });
+}
+
+function readAllDirEntries(dirEntry) {
+  return new Promise((resolve, reject) => {
+    const reader = dirEntry.createReader();
+    const collected = [];
+    const readBatch = () => {
+      reader.readEntries(
+        (batch) => {
+          if (!batch.length) {
+            resolve(collected);
+            return;
+          }
+          collected.push(...batch);
+          readBatch();
+        },
+        reject
+      );
+    };
+    readBatch();
+  });
+}
+
+async function walkDroppedEntry(entry, out) {
+  if (!entry || out.length >= MAX_DROP_FILES) return;
+  if (entry.isFile) {
+    if (!entry.name.toLowerCase().endsWith(".glb")) return;
+    try {
+      const file = await readEntryAsync(entry);
+      if (file && out.length < MAX_DROP_FILES) out.push(file);
+    } catch {
+      // Skip unreadable entries.
+    }
+    return;
+  }
+  if (entry.isDirectory) {
+    try {
+      const children = await readAllDirEntries(entry);
+      for (const child of children) {
+        if (out.length >= MAX_DROP_FILES) break;
+        await walkDroppedEntry(child, out);
+      }
+    } catch {
+      // Skip unreadable directories.
+    }
+  }
+}
+
+async function collectDroppedGlbFiles(dataTransfer) {
+  const items = Array.from(dataTransfer?.items || []);
+  const supportsEntries = items.some((item) => typeof item.webkitGetAsEntry === "function");
+  if (supportsEntries) {
+    const found = [];
+    let sawEntry = false;
+    let totalFilesSeen = 0;
+    for (const item of items) {
+      if (found.length >= MAX_DROP_FILES) break;
+      const entry = typeof item.webkitGetAsEntry === "function" ? item.webkitGetAsEntry() : null;
+      if (!entry) continue;
+      sawEntry = true;
+      if (entry.isFile) totalFilesSeen++;
+      await walkDroppedEntry(entry, found);
+    }
+    if (sawEntry) return { files: found.slice(0, MAX_DROP_FILES), sawNonGlbOnly: found.length === 0 && totalFilesSeen > 0 };
+  }
+  const rawFiles = Array.from(dataTransfer?.files || []);
+  const glbs = rawFiles.filter((f) => f.name.toLowerCase().endsWith(".glb")).slice(0, MAX_DROP_FILES);
+  return { files: glbs, sawNonGlbOnly: glbs.length === 0 && rawFiles.length > 0 };
+}
+
 function defaultAssetState(asset) {
   const rig = asset?.rig || "static";
   const clips = visibleNativeClips(asset);
@@ -265,7 +371,9 @@ function initStudio() {
   const state = {
     assets: [],
     projects: [],
+    folders: [],
     vaultAvailable: false,
+    pickerSupported: false,
     filterSearch: "",
     filterProject: "",
     filterRig: "all",
@@ -289,8 +397,34 @@ function initStudio() {
   };
 
   const perAssetState = new Map();
+  const glbCache = new Map();
+  let glbCacheHits = 0;
+  let glbCacheMisses = 0;
+  let assetFetchInFlight = 0;
   let copyResetTimer = 0;
   let dragDepth = 0;
+
+  function getCachedGlb(id) {
+    const entry = glbCache.get(id);
+    if (!entry) return null;
+    glbCache.delete(id);
+    glbCache.set(id, entry);
+    glbCacheHits++;
+    return entry;
+  }
+
+  function setCachedGlb(id, entry) {
+    if (glbCache.has(id)) glbCache.delete(id);
+    glbCache.set(id, entry);
+    while (glbCache.size > MAX_GLB_CACHE) {
+      const oldestKey = glbCache.keys().next().value;
+      glbCache.delete(oldestKey);
+    }
+  }
+
+  function clearGlbCache() {
+    glbCache.clear();
+  }
 
   function saveCurrentAssetState() {
     if (!state.selectedId) return;
@@ -338,6 +472,16 @@ function initStudio() {
 
   const searchInput = document.getElementById("asset-search");
   const projectFilter = document.getElementById("project-filter");
+  const btnFolders = document.getElementById("btn-folders");
+  const folderCount = document.getElementById("folder-count");
+  const btnRefresh = document.getElementById("btn-refresh");
+  const folderPanel = document.getElementById("folder-panel");
+  const folderList = document.getElementById("folder-list");
+  const folderEmpty = document.getElementById("folder-empty");
+  const folderError = document.getElementById("folder-error");
+  const folderPathInput = document.getElementById("folder-path-input");
+  const btnAddFolder = document.getElementById("btn-add-folder");
+  const btnBrowseFolder = document.getElementById("btn-browse-folder");
   const rigFilters = document.getElementById("rig-filters");
   const assetGrid = document.getElementById("asset-grid");
 
@@ -392,6 +536,7 @@ function initStudio() {
   const statusAssetId = document.getElementById("status-asset-id");
   const statusRigBadge = document.getElementById("status-rig-badge");
   const statusMetrics = document.getElementById("status-metrics");
+  const shortcutBar = document.getElementById("shortcut-bar");
 
   function showError(message) {
     errorText.textContent = message;
@@ -545,8 +690,73 @@ function initStudio() {
   let thumbsEnabled = false;
   const THUMB_MAX_CONCURRENT = 2;
 
+  function showFolderError(message, hint = "") {
+    const text = hint ? `${message} — ${hint}` : message;
+    folderError.textContent = text;
+    folderError.classList.remove("hidden");
+  }
+
+  function hideFolderError() {
+    folderError.classList.add("hidden");
+    folderError.textContent = "";
+  }
+
+  function renderFolders() {
+    const count = state.folders.length;
+    folderCount.textContent = String(count);
+    folderCount.classList.toggle("hidden", count === 0);
+    btnBrowseFolder.classList.toggle("hidden", !state.pickerSupported);
+    folderEmpty.classList.toggle("hidden", count > 0 || state.vaultAvailable);
+
+    folderList.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    for (const folder of state.folders) {
+      const item = document.createElement("div");
+      item.className = "folder-item";
+
+      const meta = document.createElement("div");
+      meta.className = "folder-item-meta";
+      const nm = document.createElement("span");
+      nm.className = "folder-name";
+      nm.textContent = folderBasename(folder.path);
+      nm.title = folder.path;
+      const pth = document.createElement("span");
+      pth.className = "folder-path";
+      pth.textContent = truncatePath(folder.path);
+      pth.title = folder.path;
+      meta.append(nm, pth);
+
+      const cnt = document.createElement("span");
+      cnt.className = "folder-item-count";
+      cnt.textContent = String(folder.count);
+
+      item.append(meta, cnt);
+
+      if (folder.source === "saved") {
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "folder-remove-btn";
+        rm.textContent = "×";
+        rm.title = `Remove ${folder.path}`;
+        rm.setAttribute("aria-label", `Remove ${folderBasename(folder.path)}`);
+        rm.addEventListener("click", () => {
+          removeFolder(folder.path);
+        });
+        item.appendChild(rm);
+      } else {
+        const pill = document.createElement("span");
+        pill.className = "folder-source-pill";
+        pill.textContent = folder.source === "cli" ? "CLI" : "Auto";
+        item.appendChild(pill);
+      }
+
+      frag.appendChild(item);
+    }
+    folderList.appendChild(frag);
+  }
+
   function drainThumbQueue() {
-    if (!thumbsEnabled) return;
+    if (!thumbsEnabled || assetFetchInFlight > 0) return;
     while (thumbInFlight < THUMB_MAX_CONCURRENT && thumbQueue.length > 0) {
       const img = thumbQueue.shift();
       if (!img.isConnected || !img.dataset.src) continue;
@@ -678,34 +888,33 @@ function initStudio() {
     }
   }
 
-  function updateSliderVisuals() {
-    // Speed (0.25 .. 2.00)
+  function updateSpeedSlider() {
     const sp = Number(state.speed);
-    const spPct = ((sp - 0.25) / (2.0 - 0.25)) * 100;
+    const scale = Math.max(0, Math.min(1, (sp - 0.25) / (2.0 - 0.25)));
     sliderSpeed.value = sp.toFixed(2);
     valSpeed.textContent = `${sp.toFixed(2)}×`;
-    fillSpeed.style.left = "0%";
-    fillSpeed.style.width = `${Math.max(0, Math.min(100, spPct))}%`;
+    fillSpeed.style.transform = `translateX(0%) scaleX(${scale})`;
+  }
 
-    // Arm Space (-0.50 .. +0.50, center-zero fill)
+  function updateArmSpaceSlider() {
     const as = Number(state.arm_space);
     sliderArmSpace.value = as.toFixed(2);
     valArmSpace.textContent = as > 0 ? `+${as.toFixed(2)}` : as.toFixed(2);
-    const asPct = (as / 0.5) * 50;
-    if (asPct >= 0) {
-      fillArmSpace.style.left = "50%";
-      fillArmSpace.style.width = `${Math.min(50, asPct)}%`;
+    const frac = (as / 0.5) * 0.5;
+    if (frac >= 0) {
+      fillArmSpace.style.transform = `translateX(50%) scaleX(${Math.min(0.5, frac)})`;
     } else {
-      fillArmSpace.style.left = `${Math.max(0, 50 + asPct)}%`;
-      fillArmSpace.style.width = `${Math.min(50, -asPct)}%`;
+      const scale = Math.min(0.5, -frac);
+      fillArmSpace.style.transform = `translateX(${(0.5 - scale) * 100}%) scaleX(${scale})`;
     }
+  }
 
-    // Arm Swing (0 .. 150)
+  function updateArmSwingSlider() {
     const sw = Math.round(state.arm_swing);
+    const scale = Math.max(0, Math.min(1, sw / 150));
     sliderArmSwing.value = String(sw);
     valArmSwing.textContent = `${sw}%`;
-    fillArmSwing.style.left = "0%";
-    fillArmSwing.style.width = `${Math.max(0, Math.min(100, (sw / 150) * 100))}%`;
+    fillArmSwing.style.transform = `translateX(0%) scaleX(${scale})`;
   }
 
   function renderNativeClips(asset) {
@@ -785,7 +994,13 @@ function initStudio() {
     updateSeg(postureSeg, "posture", state.arm_posture);
     sliderArmSpace.disabled = !isHumanoid;
     sliderArmSwing.disabled = !isHumanoid;
-    updateSliderVisuals();
+    updateSpeedSlider();
+    updateArmSpaceSlider();
+    updateArmSwingSlider();
+
+    shortcutBar.textContent = isHumanoid
+      ? "↑↓ Switch · Space Pause · V View · C Check · H Hit"
+      : "↑↓ Switch · Space Pause · V View · C Check";
 
     // Compare A / B
     const btnA = compareSeg.querySelector('[data-slot="A"]');
@@ -862,33 +1077,6 @@ function initStudio() {
 
   let activeFetchAbort = null;
 
-  async function reloadAssetWithClip(asset, clipName) {
-    if (!host || !host.isReady()) return;
-    const gen = host.nextLoadGen();
-    showLoading(`Loading ${clipName}…`);
-    try {
-      const resp = await fetch(`/api/asset/${encodeURIComponent(asset.id)}`, {
-        headers: authHeaders(),
-      });
-      if (!host.isCurrentGen(gen)) return;
-      if (!resp.ok) throw new Error(`Failed to fetch asset (${resp.status}).`);
-      const buf = new Uint8Array(await resp.arrayBuffer());
-      if (!host.isCurrentGen(gen)) return;
-      const sceneJson = buildSceneJson(asset, { glbFile: "asset.glb", clip: clipName });
-      const files = new Map([
-        ["asset.glb", buf],
-        ["scene.json", new TextEncoder().encode(JSON.stringify(sceneJson))],
-      ]);
-      const res = await host.loadScene(files, "scene.json");
-      if (res.stale) return;
-      if (!res.ok) showError(res.error || `Could not apply clip ${clipName}.`);
-    } catch (err) {
-      if (host.isCurrentGen(gen)) showError(err?.message || "Failed to load clip.");
-    } finally {
-      if (host.isCurrentGen(gen)) hideLoading();
-    }
-  }
-
   async function selectAsset(id, { scrollIntoView = false } = {}) {
     const asset = state.assets.find((a) => a.id === id);
     if (!asset) return;
@@ -916,41 +1104,76 @@ function initStudio() {
     const controller = new AbortController();
     activeFetchAbort = controller;
     const gen = host.nextLoadGen();
-    showLoading(`Loading ${asset.name}…`);
+
+    const cached = !asset.builtin ? getCachedGlb(asset.id) : null;
+    const needsFetch = !asset.builtin && !cached;
+    let countedFetch = false;
+
+    if (needsFetch) {
+      glbCacheMisses++;
+      showLoading(`Loading ${asset.name}…`);
+    } else {
+      hideLoading();
+    }
 
     try {
       const files = new Map();
-      if (!asset.builtin) {
-        const resp = await fetch(`/api/asset/${encodeURIComponent(asset.id)}`, {
-          headers: authHeaders(),
-          signal: controller.signal,
-        });
-        if (!resp.ok) throw new Error(`Failed to load ${asset.name} (${resp.status}).`);
-        const hdrRig = resp.headers.get("X-Asset-Rig");
-        const hdrHeight = resp.headers.get("X-Asset-Height");
-        const hdrClips = resp.headers.get("X-Asset-Clips");
+      if (cached) {
         const prevRig = asset.rig;
-        if (hdrRig) {
-          const r = hdrRig.toLowerCase();
-          if (r === "humanoid" || r === "custom" || r === "static") asset.rig = r;
-        }
-        if (hdrHeight && Number(hdrHeight) > 0) asset.height_m = Number(hdrHeight);
-        if (hdrClips !== null) {
-          const parsedClips = hdrClips
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean);
-          if (parsedClips.length) asset.clips = parsedClips;
-        }
+        if (cached.rig) asset.rig = cached.rig;
+        if (cached.height_m > 0) asset.height_m = cached.height_m;
+        if (Array.isArray(cached.clips) && cached.clips.length) asset.clips = [...cached.clips];
         if (asset.rig === "custom" && !state.native_clip) {
           state.native_clip = asset.clips[0] || "";
         }
         if (asset.rig !== prevRig) renderAssetGrid();
-        const glbBytes = new Uint8Array(await resp.arrayBuffer());
-        if (!host.isCurrentGen(gen)) return;
-        const magicCheck = validateGlbMagic(glbBytes.buffer);
-        if (!magicCheck.ok) throw new Error(`${asset.name}: ${magicCheck.error}`);
-        files.set("asset.glb", glbBytes);
+        files.set("asset.glb", cached.bytes);
+      } else if (needsFetch) {
+        countedFetch = true;
+        assetFetchInFlight++;
+        try {
+          const resp = await fetch(`/api/asset/${encodeURIComponent(asset.id)}`, {
+            headers: authHeaders(),
+            signal: controller.signal,
+          });
+          if (!resp.ok) throw new Error(`Failed to load ${asset.name} (${resp.status}).`);
+          const hdrRig = resp.headers.get("X-Asset-Rig");
+          const hdrHeight = resp.headers.get("X-Asset-Height");
+          const hdrClips = resp.headers.get("X-Asset-Clips");
+          const prevRig = asset.rig;
+          if (hdrRig) {
+            const r = hdrRig.toLowerCase();
+            if (r === "humanoid" || r === "custom" || r === "static") asset.rig = r;
+          }
+          if (hdrHeight && Number(hdrHeight) > 0) asset.height_m = Number(hdrHeight);
+          if (hdrClips !== null) {
+            const parsedClips = hdrClips
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean);
+            if (parsedClips.length) asset.clips = parsedClips;
+          }
+          if (asset.rig === "custom" && !state.native_clip) {
+            state.native_clip = asset.clips[0] || "";
+          }
+          if (asset.rig !== prevRig) renderAssetGrid();
+          const glbBytes = new Uint8Array(await resp.arrayBuffer());
+          if (!host.isCurrentGen(gen)) return;
+          const magicCheck = validateGlbMagic(glbBytes.buffer);
+          if (!magicCheck.ok) throw new Error(`${asset.name}: ${magicCheck.error}`);
+          setCachedGlb(asset.id, {
+            bytes: glbBytes,
+            rig: asset.rig,
+            height_m: asset.height_m,
+            clips: [...asset.clips],
+          });
+          files.set("asset.glb", glbBytes);
+        } finally {
+          if (countedFetch) {
+            assetFetchInFlight = Math.max(0, assetFetchInFlight - 1);
+            drainThumbQueue();
+          }
+        }
       }
 
       if (!host.isCurrentGen(gen)) return;
@@ -958,7 +1181,7 @@ function initStudio() {
         glbFile: "asset.glb",
         clip: asset.rig === "custom" ? asset.clips[0] || "" : "",
       });
-      files.set("scene.json", new TextEncoder().encode(JSON.stringify(sceneJson)));
+      files.set("scene.json", TEXT_ENCODER.encode(JSON.stringify(sceneJson)));
 
       const result = await host.loadScene(files, "scene.json", gen);
       if (result.stale) return;
@@ -974,7 +1197,7 @@ function initStudio() {
         showError(err?.message || `Failed to load ${asset.name}.`);
       }
     } finally {
-      if (host.isCurrentGen(gen)) hideLoading();
+      if (needsFetch && host.isCurrentGen(gen)) hideLoading();
     }
   }
 
@@ -988,37 +1211,67 @@ function initStudio() {
     }
   }
 
-  async function handleDroppedFile(file) {
-    if (!file) return;
-    if (!file.name.toLowerCase().endsWith(".glb")) {
-      showError("Only .glb (glTF 2.0 binary) files are supported.");
+  async function handleDroppedFiles(dataTransfer) {
+    const { files, sawNonGlbOnly } = await collectDroppedGlbFiles(dataTransfer);
+    if (!files.length) {
+      if (sawNonGlbOnly) {
+        showError("Only .glb (glTF 2.0 binary) files are supported.");
+      } else {
+        showError("No .glb files found in dropped folder.");
+      }
       return;
     }
+
     hideError();
-    showLoading(`Uploading ${file.name}…`);
+    const uploadedAssets = [];
+    const errors = [];
+    let firstUploadedId = "";
+
     try {
-      const buffer = await file.arrayBuffer();
-      const check = validateGlbMagic(buffer);
-      if (!check.ok) {
-        showError(check.error);
-        return;
+      for (let i = 0; i < files.length; i++) {
+        const file = files[i];
+        showLoading(files.length > 1 ? `Uploading ${i + 1}/${files.length}…` : `Uploading ${file.name}…`);
+        try {
+          const buffer = await file.arrayBuffer();
+          const check = validateGlbMagic(buffer);
+          if (!check.ok) {
+            errors.push(`${file.name}: ${check.error}`);
+            continue;
+          }
+          const resp = await fetch("/api/upload", {
+            method: "POST",
+            headers: authHeaders({
+              "Content-Type": "model/gltf-binary",
+              "X-Filename": file.name,
+            }),
+            body: buffer,
+          });
+          if (!resp.ok) {
+            errors.push(`${file.name}: Upload failed (${resp.status}).`);
+            continue;
+          }
+          const uploaded = normalizeAsset(await resp.json());
+          glbCache.delete(uploaded.id);
+          uploadedAssets.push(uploaded);
+          if (!firstUploadedId) firstUploadedId = uploaded.id;
+        } catch (err) {
+          errors.push(`${file.name}: ${err?.message || "Failed to upload GLB."}`);
+        }
       }
-      const resp = await fetch("/api/upload", {
-        method: "POST",
-        headers: authHeaders({
-          "Content-Type": "model/gltf-binary",
-          "X-Filename": file.name,
-        }),
-        body: buffer,
-      });
-      if (!resp.ok) throw new Error(`Upload failed (${resp.status}).`);
-      const uploaded = normalizeAsset(await resp.json());
-      state.assets = [uploaded, ...state.assets.filter((a) => a.id !== uploaded.id)];
-      updateProjectDropdown();
-      renderAssetGrid();
-      await selectAsset(uploaded.id, { scrollIntoView: true });
-    } catch (err) {
-      showError(err?.message || "Failed to upload GLB.");
+
+      if (uploadedAssets.length > 0) {
+        const uploadedIds = new Set(uploadedAssets.map((a) => a.id));
+        state.assets = [...uploadedAssets, ...state.assets.filter((a) => !uploadedIds.has(a.id))];
+        updateProjectDropdown();
+        renderAssetGrid();
+        await refreshCatalog({ silent: true, preserveFallback: true });
+        const targetId = state.assets.some((a) => a.id === firstUploadedId) ? firstUploadedId : state.assets[0]?.id;
+        if (targetId) await selectAsset(targetId, { scrollIntoView: true });
+      }
+
+      if (errors.length > 0) {
+        showError(errors.length === 1 ? errors[0] : `${errors.length} file(s) skipped: ${errors[0]}`);
+      }
     } finally {
       hideLoading();
     }
@@ -1104,6 +1357,57 @@ function initStudio() {
     renderAssetGrid();
   });
 
+  btnFolders.addEventListener("click", () => {
+    const opening = folderPanel.classList.contains("hidden");
+    folderPanel.classList.toggle("hidden", !opening);
+    btnFolders.setAttribute("aria-expanded", opening ? "true" : "false");
+    if (opening) folderPathInput.focus();
+  });
+
+  btnRefresh.addEventListener("click", () => {
+    refreshCatalog();
+  });
+
+  btnAddFolder.addEventListener("click", () => {
+    addFolder(folderPathInput.value);
+  });
+
+  folderPathInput.addEventListener("input", () => {
+    if (!folderError.classList.contains("hidden")) hideFolderError();
+  });
+
+  folderPathInput.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      addFolder(folderPathInput.value);
+    }
+  });
+
+  btnBrowseFolder.addEventListener("click", async () => {
+    btnBrowseFolder.disabled = true;
+    hideFolderError();
+    try {
+      const resp = await fetch("/api/pick-folder", {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      if (!resp.ok) throw new Error(`Folder picker failed (${resp.status}).`);
+      const data = await resp.json();
+      if (!data?.supported) {
+        state.pickerSupported = false;
+        renderFolders();
+        return;
+      }
+      if (!data.cancelled && data.path) {
+        await addFolder(data.path);
+      }
+    } catch (err) {
+      showFolderError(err?.message || "Could not open folder picker.");
+    } finally {
+      btnBrowseFolder.disabled = false;
+    }
+  });
+
   rigFilters.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-rig]");
     if (!btn) return;
@@ -1145,8 +1449,7 @@ function initStudio() {
     e.preventDefault();
     dragDepth = 0;
     dropOverlay.classList.add("hidden");
-    const file = e.dataTransfer.files?.[0];
-    if (file) handleDroppedFile(file);
+    handleDroppedFiles(e.dataTransfer);
   });
 
   // Event wiring: Right Pane
@@ -1182,24 +1485,24 @@ function initStudio() {
     host?.setParam(PARAM.ARM_POSTURE, state.arm_posture);
   });
 
-  function bindSlider(input, key, paramId, scale = 1, defaultVal = 0) {
+  function bindSlider(input, key, paramId, updateFn, scale = 1, defaultVal = 0) {
     input.addEventListener("input", () => {
       state[key] = Number(input.value);
       state.activeSlot = null;
-      updateSliderVisuals();
+      updateFn();
       host?.setParam(paramId, state[key] * scale);
     });
     input.addEventListener("dblclick", () => {
       state[key] = defaultVal;
       state.activeSlot = null;
-      updateSliderVisuals();
+      updateFn();
       host?.setParam(paramId, state[key] * scale);
     });
   }
 
-  bindSlider(sliderSpeed, "speed", PARAM.SPEED, 1, 1.0);
-  bindSlider(sliderArmSpace, "arm_space", PARAM.ARM_SPACE, 1, 0.0);
-  bindSlider(sliderArmSwing, "arm_swing", PARAM.ARM_SWING, 0.01, 100);
+  bindSlider(sliderSpeed, "speed", PARAM.SPEED, updateSpeedSlider, 1, 1.0);
+  bindSlider(sliderArmSpace, "arm_space", PARAM.ARM_SPACE, updateArmSpaceSlider, 1, 0.0);
+  bindSlider(sliderArmSwing, "arm_swing", PARAM.ARM_SWING, updateArmSwingSlider, 0.01, 100);
 
   btnSaveA.addEventListener("click", () => {
     state.compareA = snapshotCompare();
@@ -1294,10 +1597,139 @@ function initStudio() {
     }
   });
 
+  function applyCatalogData(data, { fallbackToBuiltin = false } = {}) {
+    const rawAssets = Array.isArray(data?.assets) ? data.assets : [];
+    state.assets = rawAssets.map(normalizeAsset);
+    state.projects = Array.isArray(data?.projects) ? data.projects.map(String) : [];
+    state.folders = Array.isArray(data?.folders) ? data.folders.map(normalizeFolder) : [];
+    state.vaultAvailable = Boolean(data?.vault_available);
+    state.pickerSupported = Boolean(data?.picker_supported);
+    if (fallbackToBuiltin && !state.assets.length) {
+      state.assets = BUILTIN_ASSETS.map(normalizeAsset);
+    }
+    updateProjectDropdown();
+    renderFolders();
+    renderAssetGrid();
+  }
+
+  async function refreshCatalog({ silent = false, preserveFallback = false } = {}) {
+    if (!silent) {
+      btnRefresh.classList.add("is-spinning");
+      btnRefresh.disabled = true;
+    }
+    try {
+      const resp = await fetch("/api/refresh", {
+        method: "POST",
+        headers: authHeaders(),
+      });
+      if (!resp.ok) throw new Error(`Refresh failed (${resp.status}).`);
+      const data = await resp.json();
+      clearGlbCache();
+      const prevId = state.selectedId;
+      applyCatalogData(data, { fallbackToBuiltin: !preserveFallback });
+      if (!state.assets.some((a) => a.id === prevId)) {
+        state.selectedId = state.assets[0]?.id || "";
+        renderInspector();
+        if (state.selectedId) await selectAsset(state.selectedId);
+      } else {
+        renderInspector();
+      }
+      if (thumbsEnabled) drainThumbQueue();
+      return { ok: true, count: state.assets.length };
+    } catch (err) {
+      if (!silent) showError(err?.message || "Failed to refresh folders.");
+      return { ok: false, error: err?.message || "Failed to refresh folders." };
+    } finally {
+      if (!silent) {
+        btnRefresh.classList.remove("is-spinning");
+        btnRefresh.disabled = false;
+      }
+    }
+  }
+
+  async function addFolder(rawPath) {
+    const path = String(rawPath || "").trim();
+    if (!path) {
+      showFolderError("Enter a folder path to connect.");
+      folderPathInput.focus();
+      return { ok: false, error: "Enter a folder path to connect." };
+    }
+    hideFolderError();
+    btnAddFolder.disabled = true;
+    try {
+      const resp = await fetch("/api/folders", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ path }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = data?.error || `Could not add folder (${resp.status}).`;
+        showFolderError(msg, data?.hint || "");
+        return { ok: false, error: msg, hint: data?.hint || "" };
+      }
+      folderPathInput.value = "";
+      clearGlbCache();
+      const prevId = state.selectedId;
+      applyCatalogData(data, { fallbackToBuiltin: true });
+      if (!state.assets.some((a) => a.id === prevId)) {
+        state.selectedId = state.assets[0]?.id || "";
+        renderInspector();
+        if (state.selectedId) await selectAsset(state.selectedId);
+      }
+      if (thumbsEnabled) drainThumbQueue();
+      return { ok: true, folders: state.folders.map((f) => ({ ...f })) };
+    } catch (err) {
+      const msg = err?.message || "Failed to add folder.";
+      showFolderError(msg);
+      return { ok: false, error: msg };
+    } finally {
+      btnAddFolder.disabled = false;
+    }
+  }
+
+  async function removeFolder(rawPath) {
+    const path = String(rawPath || "").trim();
+    if (!path) return { ok: false, error: "Missing folder path." };
+    hideFolderError();
+    try {
+      const resp = await fetch("/api/folders", {
+        method: "DELETE",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ path }),
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const msg = data?.error || `Could not remove folder (${resp.status}).`;
+        showFolderError(msg, data?.hint || "");
+        return { ok: false, error: msg };
+      }
+      clearGlbCache();
+      const prevId = state.selectedId;
+      applyCatalogData(data, { fallbackToBuiltin: true });
+      if (!state.assets.some((a) => a.id === prevId)) {
+        state.selectedId = state.assets[0]?.id || "";
+        renderInspector();
+        if (state.selectedId) await selectAsset(state.selectedId);
+      }
+      if (thumbsEnabled) drainThumbQueue();
+      return { ok: true, folders: state.folders.map((f) => ({ ...f })) };
+    } catch (err) {
+      const msg = err?.message || "Failed to remove folder.";
+      showFolderError(msg);
+      return { ok: false, error: msg };
+    }
+  }
+
   // Expose deterministic debug handle for headless verification.
   window.__B3D_STUDIO = {
     getState: () => ({ ...state, asset: currentAsset() }),
     getAssets: () => state.assets.map((a) => ({ ...a })),
+    getFolders: () => state.folders.map((f) => ({ ...f })),
+    refreshCatalog: () => refreshCatalog(),
+    addFolder: (p) => addFolder(p),
+    removeFolder: (p) => removeFolder(p),
+    getCacheStats: () => ({ size: glbCache.size, hits: glbCacheHits, misses: glbCacheMisses }),
     selectAsset: (id) => selectAsset(id, { scrollIntoView: true }),
     setParam: (keyId, val) => host?.setParam(keyId, val) ?? false,
     trigger: (cmdId) => host?.trigger(cmdId) ?? false,
@@ -1311,21 +1743,14 @@ function initStudio() {
       const resp = await fetch("/api/assets", { headers: authHeaders() });
       if (!resp.ok) throw new Error(`Catalog request failed (${resp.status}).`);
       const data = await resp.json();
-      const rawAssets = Array.isArray(data?.assets) ? data.assets : [];
-      state.assets = rawAssets.map(normalizeAsset);
-      state.projects = Array.isArray(data?.projects) ? data.projects.map(String) : [];
-      state.vaultAvailable = Boolean(data?.vault_available);
+      applyCatalogData(data, { fallbackToBuiltin: true });
     } catch {
-      state.assets = BUILTIN_ASSETS.map(normalizeAsset);
-      state.projects = ["Built-in"];
-      state.vaultAvailable = false;
+      applyCatalogData(
+        { assets: BUILTIN_ASSETS, projects: ["Built-in"], folders: [], vault_available: false, picker_supported: false },
+        { fallbackToBuiltin: true }
+      );
     }
-    if (!state.assets.length) {
-      state.assets = BUILTIN_ASSETS.map(normalizeAsset);
-    }
-    updateProjectDropdown();
-    renderAssetGrid();
-    state.selectedId = state.assets[0].id;
+    state.selectedId = state.assets[0]?.id || "";
     renderInspector();
   }
 
