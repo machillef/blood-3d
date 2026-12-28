@@ -28,7 +28,7 @@ build/blood-3d audit examples/observatory/art/bench.glb --preset web
 
 ## Build
 
-Use Linux, Blood 0.0.25, Clang, X11 development headers, `curl` and `unzip`.
+Use Linux, Blood 0.0.26, Clang, X11 development headers, `curl` and `unzip`.
 Drawing requires a Vulkan driver. Web builds and Studio also need `wasm-ld`.
 The first build fetches Blood packages and checks the pinned `wgpu-native` download.
 

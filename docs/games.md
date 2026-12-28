@@ -2,7 +2,7 @@
 
 ## From an empty directory
 
-Use Linux, Git, Bash, Blood 0.0.25, clang, LLD (`wasm-ld`), curl,
+Use Linux, Git, Bash, Blood 0.0.26, clang, LLD (`wasm-ld`), curl,
 unzip and X11 development headers. A native window also needs X11
 and a Vulkan driver. Scripted play without pictures needs neither a
 display nor a GPU. The first dependency fetch needs network access.
@@ -173,7 +173,7 @@ node engine/tools/web-frame.mjs dist/moonrunner.html build/replay --native build
 
 ## Try an engine change
 
-Blood 0.0.25 can fetch individual Git packages. The complete hosts also
+Blood 0.0.26 can fetch individual Git packages. The complete hosts also
 use the native SDK, the browser template and the packer. The game pins
 the whole repository once and lists just `engine/core`, `engine/app`,
 `engine/web` and `engine/pack` as workspace members alongside its own

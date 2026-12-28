@@ -3,17 +3,17 @@ namespace b3d_app
 
 /// A checkpoint is opt-in, so the same script always starts fresh unless given --load.
 const OPTIONS: str = "Arguments: --scene FILE, --keys SCRIPT, --at TICK,TICK,..., --out PICTURE [--hud WIDTHxHEIGHT], --frames NUMBER, --load FILE, --save FILE, --motion normal|reduced"
-pub fn play<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window } {
+pub fn play<G: b3d.Game + std.Storable>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window } {
     provide { Muted } { play_game<G>(scene, title) }
 }
 
 /// Opt in at the game's entry point. Scripted replay never opens an audio stream.
-pub fn play_with_sound<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window, SoundOutput } {
+pub fn play_with_sound<G: b3d.Game + std.Storable>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window, SoundOutput } {
     if std.sys.Env.var("B3D_MUTE") == .Some("1") { return play<G>(scene,title) }
     provide { Alsa } { play_game<G>(scene, title) }
 }
 
-priv fn play_game<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window, Speaker } {
+priv fn play_game<G: b3d.Game + std.Storable>(scene: str, title: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, Card, Window, Speaker } {
     let args = std.os.args()
     if args.len() > 0 && (args[0] == "--help" || args[0] == "-h") {
         return b3d.say("$title\n\n$OPTIONS\n", 0)
@@ -109,8 +109,8 @@ priv fn play_game<G: b3d.Game>(scene: str, title: str) -> u8 needs { std.sys.Env
     code
 }
 
-priv fn run<G: b3d.Game>(mut s: b3d.Stage, frames: u64, save: str, path: str) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Card, Window, Speaker } fails { b3d.Fault } {
-    let g = G.start(mut s)?
+priv fn run<G: b3d.Game + std.Storable>(mut s: b3d.Stage, frames: u64, save: str, path: str) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Card, Window, Speaker } fails { b3d.Fault } {
+    let g = b3d.Game.start<G>(mut s)?
     // The first overlay upload needs a surface before Stage.present.
     let _ = b3d.Gpu.open(if s.sprites.clear.is_some() { "" } else { b3d.SHADER })?
     let sound = start_sound(path)
