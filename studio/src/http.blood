@@ -360,13 +360,15 @@ fn handle_get_asset(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) nee
     let etag = "\"${blake3_hex(served_bytes)}\""
     let clips_hdr = std.text.join(asset.clips, ",")
     let h_str = std.json.encode<f32>(asset.height_m)
+    let tri_str = std.text.show(asset.triangles)
     let extras: Vec<(str, str)> = [
         ("ETag", etag),
         ("X-Asset-Rig", asset.rig.clone()),
         ("X-Asset-Height", h_str),
+        ("X-Asset-Triangles", tri_str),
         ("X-Asset-Clips", clips_hdr),
     ]
-    send_response(fd, 200, "model/gltf-binary", "public, max-age=31536000, immutable", extras, served_bytes, is_head)
+    send_response(fd, 200, "model/gltf-binary", "no-cache", extras, served_bytes, is_head)
 }
 
 fn handle_get_thumb(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
@@ -442,6 +444,7 @@ fn handle_upload(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.
 
     cat.next_upload_id += 1
     let id = format_seq_id("u", cat.next_upload_id)
+    let up_ver = if content_hash.len() >= 12 { content_hash[0..12].clone() } else { content_hash.clone() }
     let entry = AssetEntry {
         id: id.clone(),
         name: stem,
@@ -455,7 +458,7 @@ fn handle_upload(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.
         bones: info.bones,
         height_m: info.height_m,
         clips: info.clips,
-        thumb_url: "/api/thumb/$id",
+        thumb_url: "/api/thumb/$id?v=$up_ver",
         compressed: false,
         uploaded: true,
         cache_key: content_hash,

@@ -52,7 +52,7 @@ SVG
 Type=Application
 Name=Blood Studio
 Comment=Pure-Blood 3D Animation & Lookdev Studio
-Exec="$engine/tools/blood-studio.sh" --app %F
+Exec="$engine/tools/blood-studio.sh" --port 0 --app %F
 Icon=blood-studio
 Terminal=false
 Categories=Graphics;3DGraphics;Development;
@@ -327,6 +327,7 @@ if (( no_open == 0 )) && [[ -n "$url" ]] && [[ -n ${DISPLAY:-} || -n ${WAYLAND_D
     app_profile="$xdg_cache/blood-3d/studio-app-profile"
     mkdir -p "$app_profile"
     chmod 700 "$app_profile" 2>/dev/null || true
+    app_start=$SECONDS
     "$browser" \
       --app="$url" \
       --class=blood-studio \
@@ -336,7 +337,10 @@ if (( no_open == 0 )) && [[ -n "$url" ]] && [[ -n ${DISPLAY:-} || -n ${WAYLAND_D
       >/dev/null 2>&1 &
     app_pid=$!
     wait "$app_pid" || true
-    exit 0
+    app_pid=""
+    if (( SECONDS - app_start >= 2 )); then
+      exit 0
+    fi
   elif command -v xdg-open >/dev/null 2>&1; then
     nohup xdg-open "$url" >/dev/null 2>&1 &
   fi

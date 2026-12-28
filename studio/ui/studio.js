@@ -1122,6 +1122,7 @@ function initStudio() {
         const prevRig = asset.rig;
         if (cached.rig) asset.rig = cached.rig;
         if (cached.height_m > 0) asset.height_m = cached.height_m;
+        if (cached.tris > 0) asset.tris = cached.tris;
         if (Array.isArray(cached.clips) && cached.clips.length) asset.clips = [...cached.clips];
         if (asset.rig === "custom" && !state.native_clip) {
           state.native_clip = asset.clips[0] || "";
@@ -1139,6 +1140,7 @@ function initStudio() {
           if (!resp.ok) throw new Error(`Failed to load ${asset.name} (${resp.status}).`);
           const hdrRig = resp.headers.get("X-Asset-Rig");
           const hdrHeight = resp.headers.get("X-Asset-Height");
+          const hdrTris = resp.headers.get("X-Asset-Triangles");
           const hdrClips = resp.headers.get("X-Asset-Clips");
           const prevRig = asset.rig;
           if (hdrRig) {
@@ -1146,6 +1148,7 @@ function initStudio() {
             if (r === "humanoid" || r === "custom" || r === "static") asset.rig = r;
           }
           if (hdrHeight && Number(hdrHeight) > 0) asset.height_m = Number(hdrHeight);
+          if (hdrTris && Number(hdrTris) > 0) asset.tris = Number(hdrTris);
           if (hdrClips !== null) {
             const parsedClips = hdrClips
               .split(",")
@@ -1165,6 +1168,7 @@ function initStudio() {
             bytes: glbBytes,
             rig: asset.rig,
             height_m: asset.height_m,
+            tris: asset.tris,
             clips: [...asset.clips],
           });
           files.set("asset.glb", glbBytes);
