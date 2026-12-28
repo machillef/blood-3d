@@ -466,12 +466,146 @@ fn handle_upload(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.
     send_json_ok(fd, json, "no-store", false)
 }
 
-fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+const PICKER_TIMEOUT_NS: u64 = 120000000000 // 120s
+
+/// Decodes a URL query value (allowing `/` and mapping `+` to space), rejecting NUL.
+pub fn decode_query_value(val: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(val.len())
+    let i: u64 = 0
+    while i < val.len() {
+        let b = val.byte(i)
+        if b == 43 {
+            out.push_byte(32)
+            i += 1
+        } else if b == 37 {
+            if i + 2 >= val.len() { return .None }
+            let .Some(hi) = hex_nibble(val.byte(i + 1)) else { return .None }
+            let .Some(lo) = hex_nibble(val.byte(i + 2)) else { return .None }
+            let dec = (hi << 4) | lo
+            if dec == 0 { return .None }
+            out.push_byte(dec)
+            i += 3
+        } else {
+            if b == 0 { return .None }
+            out.push_byte(b)
+            i += 1
+        }
+    }
+    let s = out.to_str() ?? { return .None }
+    .Some(s)
+}
+
+fn parse_folder_path_body(body: [u8]) -> Option<str> {
+    if body.len() == 0 { return .None }
+    let doc = (try std.json.Doc.parse_bytes(body)).ok() ?? { return .None }
+    let root = doc.root()
+    if !root.is_object() { return .None }
+    let .Some(pv) = root.get("path") else { return .None }
+    pv.as_str()
+}
+
+fn handle_add_folder(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let .Some(raw_path) = parse_folder_path_body(req.body) else {
+        send_json_error(fd, 400, "invalid_body", "Expected JSON body {\"path\":\"...\"}.", false)
+        return
+    }
+    match add_saved_folder(mut cat, raw_path) {
+        .Ok(()) => send_json_ok(fd, catalog_to_json(cat), "no-store", false),
+        .Err((code, err, hint)) => send_json_error(fd, code, err, hint, false),
+    }
+}
+
+fn handle_remove_folder(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let raw_opt = parse_folder_path_body(req.body)
+    if raw_opt.is_none() {
+        if query_param(req.query, "path") is .Some(qp) {
+            raw_opt = decode_query_value(qp)
+        }
+    }
+    let .Some(raw_path) = raw_opt else {
+        send_json_error(fd, 400, "invalid_path", "Expected JSON body {\"path\":\"...\"} or query param ?path=...", false)
+        return
+    }
+    match remove_saved_folder(mut cat, raw_path) {
+        .Ok(()) => send_json_ok(fd, catalog_to_json(cat), "no-store", false),
+        .Err((code, err, hint)) => send_json_error(fd, code, err, hint, false),
+    }
+}
+
+fn run_picker_cmd(program: str, args: [str]) -> Result<Option<str>, ()> needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    cmd.timeout_ns = PICKER_TIMEOUT_NS
+    match try std.sys.Process.run_status(cmd) {
+        .Err(e) => if e.kind == .NotFound { .Err(()) } else { .Ok(.None) },
+        .Ok(res) => {
+            match res.status {
+                .Code { code } => {
+                    if code == 0 {
+                        let picked = res.stdout.trim()
+                        if picked != "" { .Ok(.Some(picked)) } else { .Ok(.None) }
+                    } else {
+                        .Ok(.None)
+                    }
+                }
+                _ => .Ok(.None),
+            }
+        }
+    }
+}
+
+fn handle_pick_folder(fd: std.os.Fd, cat: Catalog) needs { std.sys.Process, std.sys.Net } {
+    if !cat.picker_supported {
+        let j = b3d.obj()
+            .put("supported", b3d.flag(false))
+            .put("cancelled", b3d.flag(false))
+            .put("path", b3d.text(""))
+            .done()
+        send_json_ok(fd, j, "no-store", false)
+        return
+    }
+    let title = "Add Asset Folder — Blood Studio"
+    let z_args: Vec<str> = ["--file-selection", "--directory", "--title=$title"]
+    let outcome = run_picker_cmd("zenity", z_args)
+    if outcome is .Err(()) {
+        let k_args: Vec<str> = ["--getexistingdirectory", "", "--title", title]
+        outcome = run_picker_cmd("kdialog", k_args)
+    }
+    match outcome {
+        .Err(()) => {
+            let j = b3d.obj()
+                .put("supported", b3d.flag(false))
+                .put("cancelled", b3d.flag(false))
+                .put("path", b3d.text(""))
+                .done()
+            send_json_ok(fd, j, "no-store", false)
+        }
+        .Ok(.Some(path)) => {
+            let j = b3d.obj()
+                .put("supported", b3d.flag(true))
+                .put("cancelled", b3d.flag(false))
+                .put("path", b3d.text(path))
+                .done()
+            send_json_ok(fd, j, "no-store", false)
+        }
+        .Ok(.None) => {
+            let j = b3d.obj()
+                .put("supported", b3d.flag(true))
+                .put("cancelled", b3d.flag(true))
+                .put("path", b3d.text(""))
+                .done()
+            send_json_ok(fd, j, "no-store", false)
+        }
+    }
+}
+
+fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
     let is_head = req.method == "HEAD"
     let is_get = req.method == "GET" || is_head
     let is_post = req.method == "POST"
+    let is_delete = req.method == "DELETE"
 
-    if !is_get && !is_post {
+    if !is_get && !is_post && !is_delete {
         send_json_error(fd, 405, "method_not_allowed", "", is_head)
         return
     }
@@ -556,6 +690,33 @@ fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest
             handle_upload(fd, mut cat, req)
             return
         }
+        if req.path == "/api/folders" {
+            if is_get {
+                send_json_ok(fd, folders_to_json(cat), "no-store", is_head)
+                return
+            }
+            if is_post {
+                handle_add_folder(fd, mut cat, req)
+                return
+            }
+            if is_delete {
+                handle_remove_folder(fd, mut cat, req)
+                return
+            }
+            send_json_error(fd, 405, "method_not_allowed", "", is_head)
+            return
+        }
+        if req.path == "/api/refresh" {
+            if !is_post { send_json_error(fd, 405, "method_not_allowed", "", is_head); return }
+            rescan_catalog(mut cat)
+            send_json_ok(fd, catalog_to_json(cat), "no-store", false)
+            return
+        }
+        if req.path == "/api/pick-folder" {
+            if !is_post { send_json_error(fd, 405, "method_not_allowed", "", is_head); return }
+            handle_pick_folder(fd, cat)
+            return
+        }
         send_json_error(fd, 404, "not_found", "", is_head)
         return
     }
@@ -564,7 +725,7 @@ fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest
 }
 
 /// Handles a single accepted TCP connection and always closes `conn`.
-pub fn handle_connection(move conn: std.os.Fd, mut cat: Catalog, cfg: ServerConfig) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+pub fn handle_connection(move conn: std.os.Fd, mut cat: Catalog, cfg: ServerConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
     match read_http_request(conn) {
         .Ok { req } => dispatch(conn, mut cat, cfg, req),
         .BadRequest => send_json_error(conn, 400, "bad_request", "", false),
@@ -595,7 +756,7 @@ pub fn bind_loopback(port: u16) -> BoundListener needs { std.sys.Net } fails { s
 }
 
 /// Accepts and serves connections on `listener` indefinitely.
-pub fn serve_loop(listener: std.os.Fd, mut cat: Catalog, cfg: ServerConfig) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
+pub fn serve_loop(listener: std.os.Fd, mut cat: Catalog, cfg: ServerConfig) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
     while true {
         let .Ok(conn) = try std.sys.Net.accept(listener) else { continue }
         handle_connection(move conn, mut cat, cfg)

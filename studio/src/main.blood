@@ -12,14 +12,15 @@ struct CliOptions {
 }
 
 fn usage() -> str {
-    "Usage: b3d-studio [OPTIONS]
+    "Usage: b3d-studio [OPTIONS] [PATH...]
   --port PORT       Loopback port to bind on 127.0.0.1 (default: 4173; 0 = ephemeral)
   --dir PATH        Scan folder recursively for .glb files or add a single .glb (repeatable)
   --no-vault        Skip querying blood-vault
   --ui-dir PATH     Directory containing index.html, studio.css, studio.js, studio-host.js (default: studio/ui)
   --wasm PATH       Path to studio.wasm (default: build/studio.wasm)
   --print-url       Emit startup URL JSON line to stdout and flush
-  -h, --help        Show this help"
+  -h, --help        Show this help
+  PATH...           Positional folder or .glb paths (same as --dir PATH)"
 }
 
 fn parse_port(s: str) -> Result<u16, str> {
@@ -66,6 +67,8 @@ fn parse_args(args: [str]) -> Result<CliOptions, str> {
             opts.wasm_path = args[i].clone()
         } else if a.starts_with("--wasm=") {
             opts.wasm_path = a[7..a.len()].clone()
+        } else if !a.starts_with("-") {
+            opts.dirs.push(a.clone())
         } else {
             return .Err("unknown option '$a' (try --help)")
         }
@@ -108,7 +111,8 @@ pub fn main() {
         let actual_port = bound.port
 
         let cache_dir = default_cache_dir()
-        let cat = build_catalog(opts.dirs, opts.no_vault, cache_dir)
+        let config_path = default_config_path()
+        let cat = build_catalog_ex(opts.dirs, opts.no_vault, cache_dir, config_path)
         let cfg = ServerConfig {
             port: actual_port,
             token: token.clone(),

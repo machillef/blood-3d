@@ -62,7 +62,13 @@ pub enum DequantResult {
 pub struct Catalog {
     pub assets: Vec<AssetEntry>
     pub vault_available: bool
+    pub no_vault: bool
     pub cache_dir: str
+    pub config_path: str
+    pub cli_dirs: Vec<str>
+    pub saved_dirs: Vec<str>
+    pub auto_dirs: Vec<str>
+    pub picker_supported: bool
     pub next_model_id: u64
     pub next_upload_id: u64
     pub next_tmp_id: u64
@@ -540,6 +546,88 @@ pub fn default_cache_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     cache_dir
 }
 
+pub fn default_config_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let xdg = (std.sys.Env.var("XDG_CONFIG_HOME") ?? "").trim()
+    let home = (std.sys.Env.var("HOME") ?? "").trim()
+    let base = if xdg != "" {
+        xdg
+    } else if home != "" {
+        std.path.join(home, ".config")
+    } else {
+        "/tmp/blood-3d-config"
+    }
+    let app_dir = std.path.join(base, "blood-3d")
+    if (try std.sys.Fs.make_dir_all(base)) is .Err(_) {}
+    ensure_private_dir(app_dir)
+    std.path.join(app_dir, "studio-folders.json")
+}
+
+fn expand_tilde(raw: str) -> str needs { std.sys.Env } {
+    let t = raw.trim()
+    if t == "~" {
+        let home = (std.sys.Env.var("HOME") ?? "").trim()
+        return if home != "" { home } else { t }
+    }
+    if t.starts_with("~/") {
+        let home = (std.sys.Env.var("HOME") ?? "").trim()
+        if home != "" {
+            return std.path.join(home, t[2..t.len()].clone())
+        }
+    }
+    t
+}
+
+fn is_executable_on_path(bin: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? ""
+    if path_env == "" { return false }
+    for dir in path_env.split(":") {
+        if dir == "" { continue }
+        let cand = std.path.join(dir, bin)
+        if (try std.sys.Fs.stat(cand)) is .Ok(st) {
+            if st.kind == .File { return true }
+        }
+    }
+    false
+}
+
+/// Checks whether a graphical folder picker (`zenity` or `kdialog`) is usable
+/// without spawning any GUI process.
+pub fn detect_picker_supported() -> bool needs { std.sys.Env, std.sys.Fs } {
+    let disp = (std.sys.Env.var("DISPLAY") ?? "").trim()
+    let wdisp = (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").trim()
+    if disp == "" && wdisp == "" { return false }
+    is_executable_on_path("zenity") || is_executable_on_path("kdialog")
+}
+
+fn load_saved_folders(config_path: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if config_path == "" { return out }
+    let .Ok(bytes) = try std.sys.Fs.read(config_path) else { return out }
+    let doc = (try std.json.Doc.parse_bytes(bytes)).ok() ?? { return out }
+    let root = doc.root()
+    let .Some(arr) = root.get("folders") else { return out }
+    if !arr.is_array() { return out }
+    let seen: Set<str> = Set.new()
+    for i in 0..arr.len() {
+        let .Some(item) = arr.at(i) else { continue }
+        let p = (item.as_str() ?? "").trim()
+        if p == "" || seen.contains(p) { continue }
+        let _ = seen.insert(p.clone())
+        out.push(p)
+    }
+    out
+}
+
+fn save_saved_folders(config_path: str, folders: [str], tmp_tag: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if config_path == "" { return }
+    let parent = std.path.parent(config_path) ?? "."
+    if (try std.sys.Fs.make_dir_all(parent)) is .Err(_) {}
+    ensure_private_dir(parent)
+    let vals: Vec<std.json.Value> = [b3d.text(f) for f in folders]
+    let json = b3d.obj().put("folders", b3d.list(vals)).done().encode()
+    atomic_write_file(parent, config_path, std.bytes.of_str(json), tmp_tag)?
+}
+
 pub fn atomic_write_file(cache_dir: str, dst_path: str, bytes: [u8], tmp_tag: str) needs { std.sys.Fs } fails { std.sys.IoError } {
     let tmp = std.path.join(cache_dir, ".tmp_$tmp_tag")
     let fd = std.sys.Fs.open(tmp, .ReadWriteCreateTrunc)?
@@ -688,11 +776,20 @@ fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32) -> f32 {
     (cx - ax) * (by - ay) - (cy - ay) * (bx - ax)
 }
 
-/// Renders a crisp 192x192 3D z-buffered software-shaded PNG thumbnail directly from
-/// `b3d.build_biped(style)` so built-in Humanoids match external 3D asset cards offline.
-pub fn render_builtin_thumb(style_name: str) -> Vec<u8> {
-    let st = builtin_style(style_name)
-    let m = b3d.build_biped(st)
+fn is_valid_png(bytes: [u8]) -> bool {
+    bytes.len() >= 8 && bytes[0] == 137 && bytes[1] == 80 && bytes[2] == 78 && bytes[3] == 71
+}
+
+struct ThumbPart {
+    mi: u64
+    pi: u64
+    pos: Vec<math.Vec3>
+    nrm: Vec<math.Vec3>
+}
+
+/// Renders a crisp 192x192 3D z-buffered software-shaded PNG thumbnail from any
+/// posed `b3d.Model` (rigid or skinned, textured or untextured).
+pub fn render_model_thumb(m: b3d.Model) -> Vec<u8> {
     let w = THUMB_SIZE
     let h = THUMB_SIZE
     let n_px = (w * h).to_u64()
@@ -718,8 +815,17 @@ pub fn render_builtin_thumb(style_name: str) -> Vec<u8> {
         }
     }
 
-    // 3/4 front-right orthographic camera (az = 26 deg, el = 10 deg).
-    let az: f32 = 0.4538
+    // Orient 3/4 camera relative to humanoid forward direction when detected so
+    // both +X-facing (UE5/Tripo) and +Z-facing rigs show front-right 3/4 views.
+    let base_yaw: f32 = 0.0
+    if b3d.detect_humanoid_map(m) is .Some(hmap) {
+        let hfx = hmap.forward.x
+        let hfz = hmap.forward.z
+        if hfx * hfx + hfz * hfz > 1.0e-4 {
+            base_yaw = std.f32.atan2(hfx, hfz)
+        }
+    }
+    let az: f32 = base_yaw + 0.4538
     let el: f32 = 0.1745
     let (saz, caz) = std.f32.sin_cos(az)
     let (sel, cel) = std.f32.sin_cos(el)
@@ -732,23 +838,76 @@ pub fn render_builtin_thumb(style_name: str) -> Vec<u8> {
     let fy = sel
     let fz = caz * cel
 
-    // First pass: measure projected 2D bounding box across all vertices.
+    // Compute posed bind transforms and skin joint matrices.
+    let bind = m.pose(.None, 0.0)
+    let joints_by_skin: Vec<Vec<math.Transform>> = []
+    for sk in m.skins {
+        let js: Vec<math.Transform> = []
+        for j in 0..sk.joints.len() {
+            let bi = sk.joints[j]
+            let bt = if bi < bind.len() { bind[bi] } else { math.Transform.IDENTITY }
+            js.push(bt.mul(sk.inverse[j]))
+        }
+        joints_by_skin.push(js)
+    }
+    let empty_joints: Vec<math.Transform> = []
+
+    // First pass: skin/transform vertices & normals into model space and measure 2D bounds.
+    let posed_parts: Vec<ThumbPart> = []
     let min_x: f32 = 1.0e30
     let max_x: f32 = -1.0e30
     let min_y: f32 = 1.0e30
     let max_y: f32 = -1.0e30
-    for mesh in m.meshes {
-        for part in mesh.parts {
+    for bi in 0..m.bones.len() {
+        let .Some(mi) = m.bones[bi].mesh else { continue }
+        if mi >= m.meshes.len() || bi >= bind.len() { continue }
+        let sk_opt = m.bones[bi].skin
+        let world_t = bind[bi]
+        for pi in 0..m.meshes[mi].parts.len() {
+            let part = m.meshes[mi].parts[pi]
             let cnt = part.count()
-            for v in 0..cnt {
-                let pt = part.point(v)
-                let px = pt.x * rx + pt.z * rz
-                let py = pt.x * ux + pt.y * uy + pt.z * uz
-                if px < min_x { min_x = px }
-                if px > max_x { max_x = px }
-                if py < min_y { min_y = py }
-                if py > max_y { max_y = py }
+            if cnt == 0 || part.index.len() < 3 { continue }
+            let use_skin = false
+            let si: u64 = 0
+            if part.skinned {
+                if sk_opt is .Some(s) && s < joints_by_skin.len() {
+                    use_skin = true
+                    si = s
+                }
             }
+            let draw = b3d.Draw {
+                node: bi,
+                model: 0,
+                mesh: mi,
+                part: pi,
+                world: world_t,
+                joints: if use_skin { .Some(0) } else { .None },
+            }
+            let pos: Vec<math.Vec3> = []
+            let nrm: Vec<math.Vec3> = []
+            for v in 0..cnt {
+                let pt = if use_skin {
+                    b3d.spot(draw, part, joints_by_skin[si], v)
+                } else {
+                    b3d.spot(draw, part, empty_joints, v)
+                }
+                let nv = if use_skin {
+                    b3d.facing(draw, part, joints_by_skin[si], v)
+                } else {
+                    b3d.facing(draw, part, empty_joints, v)
+                }
+                pos.push(pt)
+                nrm.push(nv)
+                if pt.x.is_finite() && pt.y.is_finite() && pt.z.is_finite() {
+                    let px = pt.x * rx + pt.z * rz
+                    let py = pt.x * ux + pt.y * uy + pt.z * uz
+                    if px < min_x { min_x = px }
+                    if px > max_x { max_x = px }
+                    if py < min_y { min_y = py }
+                    if py > max_y { max_y = py }
+                }
+            }
+            posed_parts.push(ThumbPart { mi, pi, pos, nrm })
         }
     }
     if max_x <= min_x || max_y <= min_y {
@@ -756,105 +915,202 @@ pub fn render_builtin_thumb(style_name: str) -> Vec<u8> {
         return (try image.png_encode(img)).ok() ?? []
     }
     let span = (max_x - min_x).max(max_y - min_y).max(0.2)
-    let scale = (wf * 0.84) / span
+    let scale = (wf * 0.78) / span
     let mid_x = (min_x + max_x) * 0.5
     let mid_y = (min_y + max_y) * 0.5
+    let cx_off = wf * 0.52
+    let cy_off = hf * 0.55
 
-    // Key light (front-right-top) & subtle cool rim (back-left-top).
-    let kx: f32 = 0.48
-    let ky: f32 = 0.62
-    let kz: f32 = 0.62
-    let rlx: f32 = -0.62
-    let rly: f32 = 0.52
-    let rlz: f32 = -0.58
-
-    // Second pass: z-buffered triangle rasterization with material + vertex color shading.
-    for mesh in m.meshes {
-        for part in mesh.parts {
-            let (mr, mg, mb, gr, gg, gb, met) = if part.material < m.materials.len() {
-                let c = m.materials[part.material].color
-                let g = m.materials[part.material].glow
-                (c.x, c.y, c.z, g.x, g.y, g.z, m.materials[part.material].metallic)
-            } else {
-                (0.75f32, 0.78f32, 0.82f32, 0.0f32, 0.0f32, 0.0f32, 0.2f32)
+    // Soft elliptical ground contact shadow under the character's feet.
+    let foot_sy = cy_off - (min_y - mid_y) * scale
+    let sh_cx = cx_off
+    let sh_cy = (foot_sy - 2.0).min(hf - 4.0).max(cy_off)
+    let sh_rx = ((max_x - min_x) * scale * 0.46).max(wf * 0.16).min(wf * 0.36)
+    let sh_ry = (sh_rx * 0.24).max(5.0).min(hf * 0.09)
+    let sh_x0 = (sh_cx - sh_rx).floor().max(0.0).to_u32()
+    let sh_x1 = (sh_cx + sh_rx).ceil().min(wf - 1.0).to_u32()
+    let sh_y0 = (sh_cy - sh_ry).floor().max(0.0).to_u32()
+    let sh_y1 = (sh_cy + sh_ry).ceil().min(hf - 1.0).to_u32()
+    for py in sh_y0..(sh_y1 + 1) {
+        let edy = (py.to_f32() + 0.5 - sh_cy) / sh_ry
+        for px in sh_x0..(sh_x1 + 1) {
+            let edx = (px.to_f32() + 0.5 - sh_cx) / sh_rx
+            let d2 = edx * edx + edy * edy
+            if d2 < 1.0 {
+                let fall = 1.0 - d2
+                let keep = 1.0 - fall * fall * 0.42
+                let o = ((py * w + px) * 4).to_u64()
+                pixels[o] = clamp_u8(pixels[o].to_f32() * keep)
+                pixels[o + 1] = clamp_u8(pixels[o + 1].to_f32() * keep)
+                pixels[o + 2] = clamp_u8(pixels[o + 2].to_f32() * keep)
             }
-            let tris = part.index.len() / 3
-            for ti in 0..tris {
-                let i0 = part.index[ti * 3].to_u64()
-                let i1 = part.index[ti * 3 + 1].to_u64()
-                let i2 = part.index[ti * 3 + 2].to_u64()
-                let p0 = part.point(i0)
-                let p1 = part.point(i1)
-                let p2 = part.point(i2)
+        }
+    }
 
-                let sx0 = (p0.x * rx + p0.z * rz - mid_x) * scale + wf * 0.5
-                let sy0 = hf * 0.52 - (p0.x * ux + p0.y * uy + p0.z * uz - mid_y) * scale
-                let sz0 = p0.x * fx + p0.y * fy + p0.z * fz
+    // Rotate canonical studio lighting by base_yaw so lighting stays front-right-top.
+    let (sby, cby) = std.f32.sin_cos(base_yaw)
+    let kx: f32 = cby * 0.48 + sby * 0.62
+    let ky: f32 = 0.62
+    let kz: f32 = -sby * 0.48 + cby * 0.62
+    let rlx: f32 = cby * (-0.62) + sby * (-0.58)
+    let rly: f32 = 0.52
+    let rlz: f32 = -sby * (-0.62) + cby * (-0.58)
+    let shx: f32 = cby * 0.35 + sby * 0.80
+    let shy: f32 = 0.48
+    let shz: f32 = -sby * 0.35 + cby * 0.80
 
-                let sx1 = (p1.x * rx + p1.z * rz - mid_x) * scale + wf * 0.5
-                let sy1 = hf * 0.52 - (p1.x * ux + p1.y * uy + p1.z * uz - mid_y) * scale
-                let sz1 = p1.x * fx + p1.y * fy + p1.z * fz
+    // Second pass: z-buffered triangle rasterization with material, vertex color, and optional color texture.
+    for tp in posed_parts {
+        let part = m.meshes[tp.mi].parts[tp.pi]
+        let (mr, mg, mb, gr, gg, gb, met, cutoff, img_opt) = if part.material < m.materials.len() {
+            let mat = m.materials[part.material]
+            (mat.color.x, mat.color.y, mat.color.z, mat.glow.x, mat.glow.y, mat.glow.z, mat.metallic, mat.cutoff, mat.image)
+        } else {
+            let no_img: Option<u64> = .None
+            (0.75f32, 0.78f32, 0.82f32, 0.0f32, 0.0f32, 0.0f32, 0.2f32, 0.0f32, no_img)
+        }
+        let has_tex = false
+        let tex_idx: u64 = 0
+        let tex_w: u32 = 0
+        let tex_h: u32 = 0
+        if img_opt is .Some(ii) && ii < m.images.len() {
+            let iw = m.images[ii].w
+            let ih = m.images[ii].h
+            if iw > 0 && ih > 0 && m.images[ii].pixels.len() >= iw.to_u64() * ih.to_u64() * 4 {
+                has_tex = true
+                tex_idx = ii
+                tex_w = iw
+                tex_h = ih
+            }
+        }
+        let tex_wf = tex_w.to_f32()
+        let tex_hf = tex_h.to_f32()
+        let cutoff_u8 = (cutoff.max(0.0).min(1.0) * 255.0).to_u8()
+        let vcnt = tp.pos.len()
 
-                let sx2 = (p2.x * rx + p2.z * rz - mid_x) * scale + wf * 0.5
-                let sy2 = hf * 0.52 - (p2.x * ux + p2.y * uy + p2.z * uz - mid_y) * scale
-                let sz2 = p2.x * fx + p2.y * fy + p2.z * fz
+        let tris = part.index.len() / 3
+        for ti in 0..tris {
+            let i0 = part.index[ti * 3].to_u64()
+            let i1 = part.index[ti * 3 + 1].to_u64()
+            let i2 = part.index[ti * 3 + 2].to_u64()
+            if i0 >= vcnt || i1 >= vcnt || i2 >= vcnt { continue }
+            let p0 = tp.pos[i0]
+            let p1 = tp.pos[i1]
+            let p2 = tp.pos[i2]
 
-                let area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2)
-                if area > -1.0e-4 && area < 1.0e-4 { continue }
+            let sx0 = (p0.x * rx + p0.z * rz - mid_x) * scale + cx_off
+            let sy0 = cy_off - (p0.x * ux + p0.y * uy + p0.z * uz - mid_y) * scale
+            let sz0 = p0.x * fx + p0.y * fy + p0.z * fz
 
-                // Face + averaged vertex normal for crisp stylized shading.
-                let n0 = part.normal(i0)
-                let n1 = part.normal(i1)
-                let n2 = part.normal(i2)
-                let nx = n0.x + n1.x + n2.x
-                let ny = n0.y + n1.y + n2.y
-                let nz = n0.z + n1.z + n2.z
-                let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1.0e-5)
-                nx /= nl; ny /= nl; nz /= nl
+            let sx1 = (p1.x * rx + p1.z * rz - mid_x) * scale + cx_off
+            let sy1 = cy_off - (p1.x * ux + p1.y * uy + p1.z * uz - mid_y) * scale
+            let sz1 = p1.x * fx + p1.y * fy + p1.z * fz
 
-                let ndotl = (nx * kx + ny * ky + nz * kz).max(0.0)
-                let hemi = 0.28 + 0.22 * (ny * 0.5 + 0.5)
-                let ndotv = (nx * fx + ny * fy + nz * fz).abs()
-                let rim = ((1.0 - ndotv) * (1.0 - ndotv)) * (nx * rlx + ny * rly + nz * rlz + 0.55).max(0.0) * 0.45
-                let spec_h = (nx * 0.35 + ny * 0.48 + nz * 0.80).max(0.0)
-                let spec = spec_h * spec_h * spec_h * spec_h * (0.12 + met * 0.35)
-                let shade = hemi + ndotl * 0.78
+            let sx2 = (p2.x * rx + p2.z * rz - mid_x) * scale + cx_off
+            let sy2 = cy_off - (p2.x * ux + p2.y * uy + p2.z * uz - mid_y) * scale
+            let sz2 = p2.x * fx + p2.y * fy + p2.z * fz
 
-                let c0 = part.verts[i0 * b3d.STRIDE + 8]
-                let c1 = part.verts[i1 * b3d.STRIDE + 8]
-                let c2 = part.verts[i2 * b3d.STRIDE + 8]
-                let vr = (((c0 & 255) + (c1 & 255) + (c2 & 255)).to_f32() / 765.0)
-                let vg = ((((c0 >> 8) & 255) + ((c1 >> 8) & 255) + ((c2 >> 8) & 255)).to_f32() / 765.0)
-                let vb = ((((c0 >> 16) & 255) + ((c1 >> 16) & 255) + ((c2 >> 16) & 255)).to_f32() / 765.0)
+            let area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2)
+            if area > -1.0e-4 && area < 1.0e-4 { continue }
 
-                let cr = clamp_u8(lin_to_srgb255(mr * vr * vr * shade + gr * 0.85 + spec + rim * 0.7))
-                let cg = clamp_u8(lin_to_srgb255(mg * vg * vg * shade + gg * 0.85 + spec + rim * 0.8))
-                let cb = clamp_u8(lin_to_srgb255(mb * vb * vb * shade + gb * 0.85 + spec + rim * 0.95))
+            // Face + averaged posed vertex normal with geometric fallback and two-sided flip.
+            let n0 = tp.nrm[i0]
+            let n1 = tp.nrm[i1]
+            let n2 = tp.nrm[i2]
+            let nx = n0.x + n1.x + n2.x
+            let ny = n0.y + n1.y + n2.y
+            let nz = n0.z + n1.z + n2.z
+            let nlen2 = nx * nx + ny * ny + nz * nz
+            if nlen2 < 1.0e-8 {
+                let gn = p1.sub(p0).cross(p2.sub(p0))
+                nx = gn.x; ny = gn.y; nz = gn.z
+                nlen2 = nx * nx + ny * ny + nz * nz
+            }
+            let nl = nlen2.sqrt().max(1.0e-5)
+            nx /= nl; ny /= nl; nz /= nl
+            if nx * fx + ny * fy + nz * fz < 0.0 {
+                nx = -nx; ny = -ny; nz = -nz
+            }
 
-                let x0 = sx0.min(sx1).min(sx2).floor().max(0.0).to_u32()
-                let x1 = sx0.max(sx1).max(sx2).ceil().min(wf - 1.0).to_u32()
-                let y0 = sy0.min(sy1).min(sy2).floor().max(0.0).to_u32()
-                let y1 = sy0.max(sy1).max(sy2).ceil().min(hf - 1.0).to_u32()
-                let inv_area = 1.0 / area
+            let ndotl = (nx * kx + ny * ky + nz * kz).max(0.0)
+            let hemi = 0.28 + 0.22 * (ny * 0.5 + 0.5)
+            let ndotv = (nx * fx + ny * fy + nz * fz).abs()
+            let rim = ((1.0 - ndotv) * (1.0 - ndotv)) * (nx * rlx + ny * rly + nz * rlz + 0.55).max(0.0) * 0.45
+            let spec_h = (nx * shx + ny * shy + nz * shz).max(0.0)
+            let spec = spec_h * spec_h * spec_h * spec_h * (0.12 + met * 0.35)
+            let shade = hemi + ndotl * 0.78
 
-                for py in y0..(y1 + 1) {
-                    let fy_p = py.to_f32() + 0.5
-                    for px in x0..(x1 + 1) {
-                        let fx_p = px.to_f32() + 0.5
-                        let w0 = edge_fn(sx1, sy1, sx2, sy2, fx_p, fy_p) * inv_area
-                        let w1 = edge_fn(sx2, sy2, sx0, sy0, fx_p, fy_p) * inv_area
-                        let w2 = 1.0 - w0 - w1
-                        if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
-                            let z = w0 * sz0 + w1 * sz1 + w2 * sz2
-                            let idx = (py * w + px).to_u64()
-                            if z > zbuf[idx] {
-                                zbuf[idx] = z
-                                let o = idx * 4
-                                pixels[o] = cr
-                                pixels[o + 1] = cg
-                                pixels[o + 2] = cb
-                                pixels[o + 3] = 255u8
+            let c0 = part.verts[i0 * b3d.STRIDE + 8]
+            let c1 = part.verts[i1 * b3d.STRIDE + 8]
+            let c2 = part.verts[i2 * b3d.STRIDE + 8]
+            let vr = (((c0 & 255) + (c1 & 255) + (c2 & 255)).to_f32() / 765.0)
+            let vg = ((((c0 >> 8) & 255) + ((c1 >> 8) & 255) + ((c2 >> 8) & 255)).to_f32() / 765.0)
+            let vb = ((((c0 >> 16) & 255) + ((c1 >> 16) & 255) + ((c2 >> 16) & 255)).to_f32() / 765.0)
+
+            let ar = mr * vr * vr
+            let ag = mg * vg * vg
+            let ab = mb * vb * vb
+            let add_r = gr * 0.85 + spec + rim * 0.7
+            let add_g = gg * 0.85 + spec + rim * 0.8
+            let add_b = gb * 0.85 + spec + rim * 0.95
+
+            let flat_r = clamp_u8(lin_to_srgb255(ar * shade + add_r))
+            let flat_g = clamp_u8(lin_to_srgb255(ag * shade + add_g))
+            let flat_b = clamp_u8(lin_to_srgb255(ab * shade + add_b))
+
+            let u0 = std.f32.from_bits(part.verts[i0 * b3d.STRIDE + 6])
+            let v0 = std.f32.from_bits(part.verts[i0 * b3d.STRIDE + 7])
+            let u1 = std.f32.from_bits(part.verts[i1 * b3d.STRIDE + 6])
+            let v1 = std.f32.from_bits(part.verts[i1 * b3d.STRIDE + 7])
+            let u2 = std.f32.from_bits(part.verts[i2 * b3d.STRIDE + 6])
+            let v2 = std.f32.from_bits(part.verts[i2 * b3d.STRIDE + 7])
+
+            let x0 = sx0.min(sx1).min(sx2).floor().max(0.0).to_u32()
+            let x1 = sx0.max(sx1).max(sx2).ceil().min(wf - 1.0).to_u32()
+            let y0 = sy0.min(sy1).min(sy2).floor().max(0.0).to_u32()
+            let y1 = sy0.max(sy1).max(sy2).ceil().min(hf - 1.0).to_u32()
+            let inv_area = 1.0 / area
+
+            for py in y0..(y1 + 1) {
+                let fy_p = py.to_f32() + 0.5
+                for px in x0..(x1 + 1) {
+                    let fx_p = px.to_f32() + 0.5
+                    let w0 = edge_fn(sx1, sy1, sx2, sy2, fx_p, fy_p) * inv_area
+                    let w1 = edge_fn(sx2, sy2, sx0, sy0, fx_p, fy_p) * inv_area
+                    let w2 = 1.0 - w0 - w1
+                    if w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0 {
+                        let z = w0 * sz0 + w1 * sz1 + w2 * sz2
+                        let idx = (py * w + px).to_u64()
+                        if z > zbuf[idx] {
+                            let cr = flat_r
+                            let cg = flat_g
+                            let cb = flat_b
+                            if has_tex {
+                                let uu = w0 * u0 + w1 * u1 + w2 * u2
+                                let vv = w0 * v0 + w1 * v1 + w2 * v2
+                                if !uu.is_finite() { uu = 0.0 }
+                                if !vv.is_finite() { vv = 0.0 }
+                                let fu = uu - uu.floor()
+                                let fv = vv - vv.floor()
+                                let tx = (fu * tex_wf).to_u32() % tex_w
+                                let ty = (fv * tex_hf).to_u32() % tex_h
+                                let to = ((ty * tex_w + tx) * 4).to_u64()
+                                if cutoff_u8 > 0u8 && m.images[tex_idx].pixels[to + 3] < cutoff_u8 {
+                                    continue
+                                }
+                                let tr = m.images[tex_idx].pixels[to].to_f32() / 255.0
+                                let tg = m.images[tex_idx].pixels[to + 1].to_f32() / 255.0
+                                let tb = m.images[tex_idx].pixels[to + 2].to_f32() / 255.0
+                                cr = clamp_u8(lin_to_srgb255(ar * (tr * tr) * shade + add_r))
+                                cg = clamp_u8(lin_to_srgb255(ag * (tg * tg) * shade + add_g))
+                                cb = clamp_u8(lin_to_srgb255(ab * (tb * tb) * shade + add_b))
                             }
+                            zbuf[idx] = z
+                            let o = idx * 4
+                            pixels[o] = cr
+                            pixels[o + 1] = cg
+                            pixels[o + 2] = cb
+                            pixels[o + 3] = 255u8
                         }
                     }
                 }
@@ -864,6 +1120,12 @@ pub fn render_builtin_thumb(style_name: str) -> Vec<u8> {
 
     let img = image.Image { w, h, pixels }
     (try image.png_encode(img)).ok() ?? []
+}
+
+/// Renders a crisp 192x192 3D z-buffered software-shaded PNG thumbnail directly from
+/// `b3d.build_biped(style)` so built-in Humanoids match external 3D asset cards offline.
+pub fn render_builtin_thumb(style_name: str) -> Vec<u8> {
+    render_model_thumb(b3d.build_biped(builtin_style(style_name)))
 }
 
 // ---------------------------------------------------------------------------
@@ -1000,43 +1262,78 @@ fn register_file_asset(mut cat: Catalog, item: DiscoveredFile, mut seen: Set<str
     })
 }
 
-/// Builds the full Studio catalog (3 built-ins, optional blood-vault, and `--dir` paths).
-pub fn build_catalog(extra_dirs: [str], no_vault: bool, cache_dir: str) -> Catalog needs { std.sys.Fs, std.sys.Process } {
-    let cat = Catalog {
-        assets: [],
-        vault_available: false,
-        cache_dir: cache_dir.clone(),
-        next_model_id: 0,
-        next_upload_id: 0,
-        next_tmp_id: 0,
-        thumb_mem: Map.new(),
+fn dir_has_glb(dir: str) -> bool needs { std.sys.Fs } {
+    let entries = (try std.sys.Fs.list(dir)).ok() ?? { return false }
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") { continue }
+        let full = std.path.join(dir, e.name)
+        match e.kind {
+            .File => { if ends_with_glb(e.name) { return true } }
+            .Dir => { if dir_has_glb(full) { return true } }
+            _ => {}
+        }
     }
+    false
+}
+
+fn scan_path_into(p: str, mut discovered: Vec<DiscoveredFile>) needs { std.sys.Fs } {
+    let st = (try std.sys.Fs.stat(p)).ok() ?? { return }
+    match st.kind {
+        .Dir => {
+            let found: Vec<str> = []
+            scan_dir_recursive(p, mut found)
+            for f in move found {
+                discovered.push(DiscoveredFile { path: f, hint_triangles: 0, hint_height_m: 0.0 })
+            }
+        }
+        .File => {
+            if ends_with_glb(p) {
+                discovered.push(DiscoveredFile { path: p.clone(), hint_triangles: 0, hint_height_m: 0.0 })
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Re-discovers built-ins, blood-vault (when enabled), CLI folders, saved folders,
+/// and `./games` / `./examples` auto-fallback while preserving uploaded assets and `thumb_mem`.
+pub fn rescan_catalog(mut cat: Catalog) needs { std.sys.Fs, std.sys.Process } {
+    let kept_uploads: Vec<AssetEntry> = []
+    for a in cat.assets {
+        if a.uploaded {
+            kept_uploads.push(a.clone())
+        }
+    }
+    cat.assets = []
+    cat.next_model_id = 0
+    cat.auto_dirs = []
+    cat.vault_available = false
 
     add_builtin(mut cat, "builtin:sentinel", "HD Sentinel", "sentinel", 1.85)
     add_builtin(mut cat, "builtin:heavy", "Heavy Sentinel", "heavy", 2.02)
     add_builtin(mut cat, "builtin:stalker", "Stalker", "stalker", 1.72)
 
     let discovered: Vec<DiscoveredFile> = []
-    if !no_vault {
+    if !cat.no_vault {
         cat.vault_available = discover_via_vault(mut discovered)
     }
 
-    for p in extra_dirs {
-        let st = (try std.sys.Fs.stat(p)).ok() ?? { continue }
-        match st.kind {
-            .Dir => {
-                let found: Vec<str> = []
-                scan_dir_recursive(p, mut found)
-                for f in move found {
-                    discovered.push(DiscoveredFile { path: f, hint_triangles: 0, hint_height_m: 0.0 })
+    for p in cat.cli_dirs {
+        scan_path_into(p, mut discovered)
+    }
+    for p in cat.saved_dirs {
+        scan_path_into(p, mut discovered)
+    }
+
+    if !cat.vault_available && cat.cli_dirs.len() == 0 && cat.saved_dirs.len() == 0 {
+        for cand in ["./games", "./examples"] {
+            if (try std.sys.Fs.stat(cand)) is .Ok(st) {
+                if st.kind == .Dir && dir_has_glb(cand) {
+                    let canon = canonical_path(cand)
+                    cat.auto_dirs.push(canon.clone())
+                    scan_path_into(canon, mut discovered)
                 }
             }
-            .File => {
-                if ends_with_glb(p) {
-                    discovered.push(DiscoveredFile { path: p.clone(), hint_triangles: 0, hint_height_m: 0.0 })
-                }
-            }
-            _ => {}
         }
     }
 
@@ -1044,7 +1341,116 @@ pub fn build_catalog(extra_dirs: [str], no_vault: bool, cache_dir: str) -> Catal
     for item in discovered {
         register_file_asset(mut cat, item, mut seen)
     }
+    for up in kept_uploads {
+        cat.assets.push(up.clone())
+    }
+}
+
+/// Builds the full Studio catalog with injectable `config_path` for saved folders.
+pub fn build_catalog_ex(extra_dirs: [str], no_vault: bool, cache_dir: str, config_path: str) -> Catalog needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let cli_dirs: Vec<str> = []
+    for d in extra_dirs {
+        cli_dirs.push(canonical_path(d))
+    }
+    let saved_dirs = load_saved_folders(config_path)
+    let cat = Catalog {
+        assets: [],
+        vault_available: false,
+        no_vault,
+        cache_dir: cache_dir.clone(),
+        config_path: config_path.clone(),
+        cli_dirs,
+        saved_dirs,
+        auto_dirs: [],
+        picker_supported: detect_picker_supported(),
+        next_model_id: 0,
+        next_upload_id: 0,
+        next_tmp_id: 0,
+        thumb_mem: Map.new(),
+    }
+    rescan_catalog(mut cat)
     cat
+}
+
+/// Builds the full Studio catalog (3 built-ins, optional blood-vault, and `--dir` paths).
+pub fn build_catalog(extra_dirs: [str], no_vault: bool, cache_dir: str) -> Catalog needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    build_catalog_ex(extra_dirs, no_vault, cache_dir, "")
+}
+
+/// Validates, persists, and rescans a newly added saved asset folder.
+pub fn add_saved_folder(mut cat: Catalog, raw_path: str) -> Result<(), (u16, str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let expanded = expand_tilde(raw_path)
+    if expanded == "" {
+        return .Err((400, "invalid_path", "Folder path is required."))
+    }
+    let .Ok(st) = try std.sys.Fs.stat(expanded) else {
+        return .Err((404, "folder_not_found", "Folder does not exist."))
+    }
+    if st.kind != .Dir {
+        return .Err((422, "not_a_directory", "Path must be a directory."))
+    }
+    let canon = canonical_path(expanded)
+    let exists = for d in cat.saved_dirs {
+        if d == canon { break true }
+    } else {
+        false
+    }
+    if !exists {
+        cat.saved_dirs.push(canon)
+        cat.next_tmp_id += 1
+        let pid = std.sys.Process.pid()
+        if (try save_saved_folders(cat.config_path, cat.saved_dirs, "cfg_${pid}_${cat.next_tmp_id}")) is .Err(_) {
+            return .Err((500, "write_failed", "Could not persist studio-folders.json."))
+        }
+    }
+    rescan_catalog(mut cat)
+    .Ok(())
+}
+
+/// Removes a saved asset folder by raw or canonical path, persists, and rescans.
+pub fn remove_saved_folder(mut cat: Catalog, raw_path: str) -> Result<(), (u16, str, str)> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let trimmed = raw_path.trim()
+    if trimmed == "" {
+        return .Err((400, "invalid_path", "Folder path is required."))
+    }
+    let expanded = expand_tilde(trimmed)
+    let canon = canonical_path(expanded)
+    let kept: Vec<str> = []
+    let removed = false
+    for d in cat.saved_dirs {
+        if d == trimmed || d == expanded || d == canon {
+            removed = true
+        } else {
+            kept.push(d.clone())
+        }
+    }
+    if !removed {
+        return .Err((404, "folder_not_found", "Folder is not in saved folders."))
+    }
+    cat.saved_dirs = kept
+    cat.next_tmp_id += 1
+    let pid = std.sys.Process.pid()
+    if (try save_saved_folders(cat.config_path, cat.saved_dirs, "cfg_${pid}_${cat.next_tmp_id}")) is .Err(_) {
+        return .Err((500, "write_failed", "Could not persist studio-folders.json."))
+    }
+    rescan_catalog(mut cat)
+    .Ok(())
+}
+
+fn asset_count_in_folder(cat: Catalog, folder: str) -> u64 {
+    let f = folder.clone()
+    while f.len() > 1 && f.ends_with("/") {
+        f = f[0..f.len() - 1].clone()
+    }
+    let prefix = if f == "/" { "/" } else { "$f/" }
+    let count: u64 = 0
+    for a in cat.assets {
+        if a.builtin { continue }
+        if a.path == f || a.path.starts_with(prefix) {
+            count += 1
+        }
+    }
+    count
 }
 
 /// Looks up the asset index by opaque ID.
@@ -1067,58 +1473,89 @@ pub fn update_asset_analysis(mut cat: Catalog, idx: u64, info: ModelAnalysis) {
     cat.assets[idx].clips = info.clips.clone()
 }
 
-/// Returns cached PNG bytes for a built-in asset, rendering once on first request.
-pub fn get_or_render_builtin_thumb(mut cat: Catalog, id: str, style_name: str) -> Vec<u8> {
+/// Returns cached PNG bytes for a built-in asset, checking memory and disk cache before rendering.
+pub fn get_or_render_builtin_thumb(mut cat: Catalog, id: str, style_name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
     if cat.thumb_mem.lookup(id) is .Some(cached) {
         return cached
     }
+    let dst = std.path.join(cat.cache_dir, "thumb_v2_builtin_${style_name}.png")
+    if (try std.sys.Fs.read(dst)) is .Ok(cached) {
+        if is_valid_png(cached) {
+            cat.thumb_mem.insert(id.clone(), cached.clone())
+            return cached
+        }
+    }
     let png = render_builtin_thumb(style_name)
-    if png.len() > 0 {
+    if is_valid_png(png) {
+        cat.next_tmp_id += 1
+        let pid = std.sys.Process.pid()
+        if (try atomic_write_file(cat.cache_dir, dst, png, "bth_${pid}_${cat.next_tmp_id}")) is .Err(_) {}
         cat.thumb_mem.insert(id.clone(), png.clone())
     }
     png
 }
 
-/// Returns PNG thumbnail bytes for a disk GLB via cache or `blood-vault preview`.
+/// Returns PNG thumbnail bytes for a disk or uploaded GLB via memory cache, disk cache,
+/// optional `blood-vault preview`, or universal pure-Blood `render_model_thumb`.
 pub fn get_or_render_file_thumb(mut cat: Catalog, idx: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process } {
     if idx >= cat.assets.len() { return .None }
     let asset = cat.assets[idx]
-    let dst = std.path.join(cat.cache_dir, "thumb_${asset.cache_key}.png")
-
+    let cache_key = asset.cache_key.clone()
+    if cat.thumb_mem.lookup(cache_key) is .Some(cached) {
+        return .Some(cached)
+    }
+    let dst = std.path.join(cat.cache_dir, "thumb_v2_${cache_key}.png")
     if (try std.sys.Fs.read(dst)) is .Ok(cached) {
-        if cached.len() >= 8 && cached[0] == 137 && cached[1] == 80 && cached[2] == 78 && cached[3] == 71 {
+        if is_valid_png(cached) {
+            cat.thumb_mem.insert(cache_key, cached.clone())
             return .Some(cached)
         }
     }
-    if !cat.vault_available || asset.uploaded { return .None }
 
+    // Try blood-vault preview first for indexed disk assets when available.
+    if cat.vault_available && !asset.uploaded {
+        cat.next_tmp_id += 1
+        let pid = std.sys.Process.pid()
+        let tmp = std.path.join(cat.cache_dir, ".thumb_${pid}_${cat.next_tmp_id}.png")
+        let cmd = std.sys.command("blood-vault")
+        cmd.args = ["preview", asset.path.clone(), "--size", "256", "--out", tmp.clone()]
+        cmd.timeout_ns = VAULT_TIMEOUT_NS
+        if (try std.sys.Process.run_status(cmd)) is .Ok(res) {
+            let ok = match res.status {
+                .Code { code } => code == 0,
+                _ => false,
+            }
+            if ok {
+                if (try std.sys.Fs.read(tmp)) is .Ok(png) {
+                    if is_valid_png(png) {
+                        if (try std.sys.Fs.rename(tmp, dst)) is .Err(_) {
+                            if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
+                        }
+                        cat.thumb_mem.insert(cache_key, png.clone())
+                        return .Some(png)
+                    }
+                }
+            }
+        }
+        if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
+    }
+
+    // Universal fallback: render directly from the GLB bytes in pure Blood.
+    let .Ok(raw_bytes) = try std.sys.Fs.read(asset.path) else { return .None }
+    let ready_bytes = raw_bytes.clone()
+    if asset.compressed {
+        match dequantize_glb_to_cache(mut cat, asset.path, raw_bytes) {
+            .Ready { bytes, .. } => { ready_bytes = bytes }
+            _ => { return .None }
+        }
+    }
+    let .Ok(model) = try b3d.read_glb(ready_bytes) else { return .None }
+    let png = render_model_thumb(model)
+    if !is_valid_png(png) { return .None }
     cat.next_tmp_id += 1
     let pid = std.sys.Process.pid()
-    let tmp = std.path.join(cat.cache_dir, ".thumb_${pid}_${cat.next_tmp_id}.png")
-    let cmd = std.sys.command("blood-vault")
-    cmd.args = ["preview", asset.path.clone(), "--size", "256", "--out", tmp.clone()]
-    cmd.timeout_ns = VAULT_TIMEOUT_NS
-    let res = (try std.sys.Process.run_status(cmd)).ok() ?? {
-        if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
-        return .None
-    }
-    let ok = match res.status {
-        .Code { code } => code == 0,
-        _ => false,
-    }
-    if !ok {
-        if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
-        return .None
-    }
-    let png = (try std.sys.Fs.read(tmp)).ok() ?? {
-        if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
-        return .None
-    }
-    if png.len() < 8 || png[0] != 137 || png[1] != 80 || png[2] != 78 || png[3] != 71 {
-        if (try std.sys.Fs.remove(tmp)) is .Err(_) {}
-        return .None
-    }
-    if (try std.sys.Fs.rename(tmp, dst)) is .Err(_) {}
+    if (try atomic_write_file(cat.cache_dir, dst, png, "fth_${pid}_${cat.next_tmp_id}")) is .Err(_) {}
+    cat.thumb_mem.insert(cache_key, png.clone())
     .Some(png)
 }
 
@@ -1145,6 +1582,46 @@ pub fn asset_to_json(a: AssetEntry) -> std.json.Value {
         .done()
 }
 
+fn folder_entries_json(cat: Catalog) -> std.json.Value {
+    let items: Vec<std.json.Value> = []
+    for p in cat.cli_dirs {
+        items.push(
+            b3d.obj()
+                .put("path", b3d.text(p))
+                .put("source", b3d.text("cli"))
+                .put("count", b3d.count(asset_count_in_folder(cat, p)))
+                .done()
+        )
+    }
+    for p in cat.saved_dirs {
+        items.push(
+            b3d.obj()
+                .put("path", b3d.text(p))
+                .put("source", b3d.text("saved"))
+                .put("count", b3d.count(asset_count_in_folder(cat, p)))
+                .done()
+        )
+    }
+    for p in cat.auto_dirs {
+        items.push(
+            b3d.obj()
+                .put("path", b3d.text(p))
+                .put("source", b3d.text("auto"))
+                .put("count", b3d.count(asset_count_in_folder(cat, p)))
+                .done()
+        )
+    }
+    b3d.list(items)
+}
+
+pub fn folders_to_json(cat: Catalog) -> std.json.Value {
+    b3d.obj()
+        .put("folders", folder_entries_json(cat))
+        .put("vault_available", b3d.flag(cat.vault_available))
+        .put("picker_supported", b3d.flag(cat.picker_supported))
+        .done()
+}
+
 pub fn catalog_to_json(cat: Catalog) -> std.json.Value {
     let assets_v: Vec<std.json.Value> = []
     let projects: Vec<str> = ["Built-in"]
@@ -1163,5 +1640,7 @@ pub fn catalog_to_json(cat: Catalog) -> std.json.Value {
         .put("assets", b3d.list(assets_v))
         .put("projects", b3d.list(proj_v))
         .put("vault_available", b3d.flag(cat.vault_available))
+        .put("folders", folder_entries_json(cat))
+        .put("picker_supported", b3d.flag(cat.picker_supported))
         .done()
 }
