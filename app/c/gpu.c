@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 2752, SLOTS = 4096, MAPS = 8, DRAW = MAPS + 5, HALVES = 7, SKY_SAMPLED = 63, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
+enum { SHADOW = 2048, LAMP_SHADOW = 512, GLOBALS = 2752, SLOTS = 4096, MAPS = 8, DRAW = MAPS + 5, HALVES = 7, SKY_SAMPLED = 63, PASS_COUNT = 90, ROOM = 134217728 };  // ROOM: the most bytes of a storage buffer that every card can bind
 #define STR(s) (WGPUStringView){s, WGPU_STRLEN}
 #define HDR WGPUTextureFormat_RGBA16Float
 #define DEPTH WGPUTextureFormat_Depth32Float
@@ -20,12 +20,12 @@ static WGPUTextureFormat screen_format;
 static WGPUBuffer globals, verts, indices, parts, joints, still, moving;
 static uint64_t parts_size, joints_size, moving_size;
 static WGPUTexture target;
-static WGPUTextureView color, depth, hdr, sum, maps[2], tiles[SLOTS], swatches, halves[HALVES], lamp_maps, lamp_sides[48];
+static WGPUTextureView color, depth, hdr, average, maps[2], tiles[SLOTS], swatches, halves[HALVES], lamp_maps, lamp_sides[48];
 static uint32_t lamp_count;
 static uint8_t lamp_empty[48];
 static WGPUSampler smooth, compare;
-static WGPUBindGroupLayout light_layout, scene_layout, paint_layout;
-static WGPUBindGroup light_group, scene_group, plain_group, hdr_group, sum_group, half_groups[HALVES], bloom_group;
+static WGPUBindGroupLayout light_layout, scene_layout, paint_layout, add_layout;
+static WGPUBindGroup light_group, scene_group, plain_group, add_group, average_group, half_groups[HALVES], bloom_group;
 // The textures of one material: colour, normals, roughness, glow, occlusion,
 // clearcoat weight, clearcoat roughness and clearcoat normals.
 static struct { uint32_t slots[MAPS]; WGPUBindGroup group; } *looks;
@@ -189,7 +189,13 @@ uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, siz
     wgpuPipelineLayoutRelease(lights);
     floor_pipe = pipeline((Pipe){"floor_vs", "floor_fs", HDR, CAMERA_DEPTH, 4, .layout = scene});
     sky_pipe = pipeline((Pipe){"screen_vs", "sky_fs", HDR, CAMERA_DEPTH, 4, .no_write = 1, .layout = scene});
-    add_pipe = pipeline((Pipe){"screen_vs", "add_fs", HDR, 0, 1, .add = 1, .layout = scene});
+    WGPUBindGroupLayoutEntry sums[] = {t[0],
+        {.binding = 9, .visibility = WGPUShaderStage_Fragment, .buffer.type = WGPUBufferBindingType_Storage},
+        {.binding = 10, .visibility = WGPUShaderStage_Fragment, .buffer.type = WGPUBufferBindingType_Storage}};
+    add_layout = wgpuDeviceCreateBindGroupLayout(device, &(WGPUBindGroupLayoutDescriptor){.entryCount = 3, .entries = sums});
+    WGPUPipelineLayout add = wgpuDeviceCreatePipelineLayout(device, &(WGPUPipelineLayoutDescriptor){.bindGroupLayoutCount = 2, .bindGroupLayouts = (WGPUBindGroupLayout[]){scene_layout, add_layout}});
+    add_pipe = pipeline((Pipe){"screen_vs", "add_fs", HDR, 0, 1, .layout = add});
+    wgpuPipelineLayoutRelease(add);
     finish_pipe = pipeline((Pipe){"screen_vs", "finish_fs", screen_format, 0, 1, .layout = scene});
     bright_pipe = pipeline((Pipe){"screen_vs", "bright_fs", HDR, 0, 1, .layout = scene});
     down_pipe = pipeline((Pipe){"screen_vs", "down_fs", HDR, 0, 1, .layout = scene});
@@ -280,11 +286,11 @@ static void resize(uint32_t w, uint32_t h, int with_scene) {
     }
   } else if (!with_scene || color) return;
   if (color) {
-    WGPUTextureView old[] = {color, depth, hdr, sum};
-    for (int i = 0; i < 4; i++) wgpuTextureViewRelease(old[i]);
-    wgpuBindGroupRelease(hdr_group), wgpuBindGroupRelease(sum_group);
-    color = depth = hdr = sum = NULL;
-    hdr_group = sum_group = NULL;
+    wgpuTextureViewRelease(color), wgpuTextureViewRelease(depth), wgpuTextureViewRelease(average);
+    wgpuBindGroupRelease(average_group);
+    if (add_group) wgpuBindGroupRelease(add_group), wgpuTextureViewRelease(hdr);
+    color = depth = hdr = average = NULL;
+    add_group = average_group = NULL;
     if (bloom_group) wgpuBindGroupRelease(bloom_group);
     bloom_group = NULL;
     for (int i = 0; i < HALVES; i++) {
@@ -295,9 +301,26 @@ static void resize(uint32_t w, uint32_t h, int with_scene) {
   if (!with_scene) return;
   color = view_of(texture(w, h, HDR, 4, 1, drawn));
   depth = view_of(texture(w, h, CAMERA_DEPTH, 4, 1, drawn));
-  hdr = view_of(texture(w, h, HDR, 1, 1, drawn | WGPUTextureUsage_TextureBinding));
-  sum = view_of(texture(w, h, HDR, 1, 1, drawn | WGPUTextureUsage_TextureBinding));
-  hdr_group = tile_group(hdr), sum_group = tile_group(sum);
+  average = view_of(texture(w, h, HDR, 1, 1, drawn | WGPUTextureUsage_TextureBinding));
+  average_group = tile_group(average);
+}
+
+// Only multi-pass pictures need running sums. Splitting RG and B keeps
+// each binding within 128 MiB even for the largest 4096 x 4096 picture.
+static int bind_sums(void) {
+  uint64_t bytes = (uint64_t)width * height * sizeof(float);
+  if (bytes * 2 > ROOM) return fail("too many pixels for multi-pass rendering");
+  hdr = view_of(texture(width, height, HDR, 1, 1, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding));
+  WGPUBuffer rg = buffer(bytes * 2, WGPUBufferUsage_Storage), blue = buffer(bytes, WGPUBufferUsage_Storage);
+  WGPUBindGroupEntry e[] = {{.binding = 0, .textureView = hdr},
+      {.binding = 9, .buffer = rg, .size = WGPU_WHOLE_SIZE}, {.binding = 10, .buffer = blue, .size = WGPU_WHOLE_SIZE}};
+  add_group = wgpuDeviceCreateBindGroup(device, &(WGPUBindGroupDescriptor){.layout = add_layout, .entryCount = 3, .entries = e});
+  wgpuBufferRelease(rg), wgpuBufferRelease(blue);
+  if (add_group && !error[0]) return 1;
+  if (add_group) wgpuBindGroupRelease(add_group);
+  wgpuTextureViewRelease(hdr);
+  add_group = NULL, hdr = NULL;
+  return fail("cannot allocate multi-pass buffers");
 }
 
 // Six square depth pictures around each lamp. Without lamps a tiny one fills the place.
@@ -417,6 +440,8 @@ static void draw_screen(WGPURenderPassEncoder p, WGPURenderPipeline pipe, WGPUBi
 uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *camera, size_t seen,
                    const uint32_t *sun, size_t lit, const uint32_t *casts, size_t nc) {
   if (n * 4 != GLOBALS) return fail("the shader expects other globals");
+  int many = g[PASS_COUNT] > 1;
+  if (many && !add_group && !bind_sums()) return 0;
   wgpuQueueWriteBuffer(queue, globals, 0, g, GLOBALS);
   WGPUCommandEncoder enc = wgpuDeviceCreateCommandEncoder(device, NULL);
   // A picture of one pass takes the average light of the sky and reads no shadows from it.
@@ -434,7 +459,7 @@ uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *came
     draw_parts(p, lamp_pipe, light_group, casts + i + 2, casts[i + 1], casts[i], ALL);
     end(p);
   }
-  WGPURenderPassEncoder p = pass(enc, color, hdr, depth, 1, 0);
+  WGPURenderPassEncoder p = pass(enc, color, many ? hdr : average, depth, 1, 0);
   draw_screen(p, sky_pipe, plain_group, 3);
   draw_parts(p, NULL, scene_group, camera, seen, 0, rays ? DULL : ALL);
   // Draw reflective parts after their dull occluders to save rays.
@@ -453,9 +478,11 @@ uint32_t b3d_shade(uint32_t rays, const float *g, size_t n, const uint32_t *came
     }
   }
   end(p);
-  p = pass(enc, sum, NULL, NULL, 1, passes > 0);
-  draw_screen(p, add_pipe, hdr_group, 3);
-  end(p);
+  if (many) {
+    p = pass(enc, average, NULL, NULL, 1, 0);
+    draw_screen(p, add_pipe, add_group, 3);
+    end(p);
+  }
   send(enc);
   // Waiting now and then keeps the queue short, so other programs still get their turn.
   if (++passes % 16 == 0) wgpuDevicePoll(device, 1, NULL);
@@ -559,12 +586,12 @@ static void bloom(WGPUCommandEncoder enc) {
       halves[i] = view_of(texture(w, h, HDR, 1, 1, WGPUTextureUsage_RenderAttachment | WGPUTextureUsage_TextureBinding));
       half_groups[i] = tile_group(halves[i]);
     }
-    bloom_group = paint_group(sum, halves[0], NULL);
+    bloom_group = paint_group(average, halves[0], NULL);
   }
   for (int i = 0; i < HALVES * 2 - 1; i++) {
     int up = i >= HALVES, to = up ? HALVES * 2 - 2 - i : i;
     WGPURenderPassEncoder p = pass(enc, halves[to], NULL, NULL, 1, up);
-    draw_screen(p, up ? up_pipe : i ? down_pipe : bright_pipe, up ? half_groups[to + 1] : i ? half_groups[i - 1] : sum_group, 3);
+    draw_screen(p, up ? up_pipe : i ? down_pipe : bright_pipe, up ? half_groups[to + 1] : i ? half_groups[i - 1] : average_group, 3);
     end(p);
   }
 }
@@ -592,7 +619,7 @@ uint32_t b3d_finish(uint32_t glowing, uint8_t *out, size_t n) {
   if (glowing) bloom(enc);
   WGPURenderPassColorAttachment ca = {.view = v, .depthSlice = WGPU_DEPTH_SLICE_UNDEFINED, .loadOp = WGPULoadOp_Clear, .clearValue = clear, .storeOp = WGPUStoreOp_Store};
   WGPURenderPassEncoder p = wgpuCommandEncoderBeginRenderPass(enc, &(WGPURenderPassDescriptor){.colorAttachmentCount = 1, .colorAttachments = &ca});
-  if (!clear.a) draw_screen(p, finish_pipe, glowing ? bloom_group : sum_group, 3);
+  if (!clear.a) draw_screen(p, finish_pipe, glowing ? bloom_group : average_group, 3);
   draw_batch(p, sheet, sprite_group);
   draw_batch(p, hud, NULL);
   end(p);
@@ -637,6 +664,9 @@ void b3d_close(void) {
     if (sprites.rows) wgpuBufferRelease(sprites.rows);
     if (overlay.pipe) wgpuRenderPipelineRelease(overlay.pipe);
     if (overlay.rows) wgpuBufferRelease(overlay.rows);
+    if (add_group) wgpuBindGroupRelease(add_group), wgpuTextureViewRelease(hdr);
+    if (add_pipe) wgpuRenderPipelineRelease(add_pipe);
+    if (add_layout) wgpuBindGroupLayoutRelease(add_layout);
     if (target) wgpuTextureRelease(target);
     sprite_group = NULL, sprite_view = NULL;
     sprites = overlay = (Batch){0};
@@ -653,11 +683,11 @@ void b3d_close(void) {
   globals = verts = indices = parts = joints = still = moving = NULL;
   parts_size = joints_size = moving_size = 0;
   target = NULL;
-  color = depth = hdr = sum = maps[0] = maps[1] = swatches = lamp_maps = NULL;
+  color = depth = hdr = average = maps[0] = maps[1] = swatches = lamp_maps = NULL;
   memset(tiles, 0, sizeof tiles), memset(halves, 0, sizeof halves), memset(lamp_sides, 0, sizeof lamp_sides), memset(lamp_empty, 0, sizeof lamp_empty);
   smooth = compare = NULL;
-  light_layout = scene_layout = paint_layout = NULL;
-  light_group = scene_group = plain_group = hdr_group = sum_group = bloom_group = NULL;
+  light_layout = scene_layout = paint_layout = add_layout = NULL;
+  light_group = scene_group = plain_group = add_group = average_group = bloom_group = NULL;
   memset(half_groups, 0, sizeof half_groups);
   looks = NULL, look_count = 0;
   shadow_pipes[0] = shadow_pipes[1] = lamp_pipe = silhouette_pipe = floor_pipe = sky_pipe = add_pipe = finish_pipe = mirror_pipe = mirror_floor_pipe = bright_pipe = down_pipe = up_pipe = NULL;
