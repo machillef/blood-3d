@@ -133,7 +133,7 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
   let activeProg = 0;
   let tellBuf = 0;
   let loadGen = 0;
-  let lastScene = null;
+  let hasLoadedScene = false;
   let rafId = 0;
   let running = false;
   let pendingW = 0;
@@ -952,7 +952,7 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
       if (!ok) {
         return { ok: false, stale: false, error: "Failed to open scene in Blood runtime." };
       }
-      lastScene = { filesMap, scenePath };
+      hasLoadedScene = true;
       return { ok: true, stale: false };
     } catch (err) {
       if (myGen !== loadGen) return { ok: false, stale: true };
@@ -1006,7 +1006,7 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
     tell,
     buildSceneJson,
     isReady: () => Boolean(wasm && handle),
-    hasLastScene: () => Boolean(lastScene),
+    hasLastScene: () => hasLoadedScene,
     dispose,
   };
 }

@@ -98,10 +98,6 @@ pub fn blake3_hex(bytes: [u8]) -> str {
     hex_encode(raw)
 }
 
-fn read_u32_le(b: [u8], at: u64) -> u32 {
-    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
-}
-
 fn ascii_lower(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
@@ -112,43 +108,25 @@ fn ascii_lower(s: str) -> str {
 }
 
 pub fn ends_with_glb(path: str) -> bool {
-    if path.len() < 4 { return false }
     let n = path.len()
-    let b0 = path.byte(n - 4)
-    let b1 = path.byte(n - 3)
-    let b2 = path.byte(n - 2)
-    let b3 = path.byte(n - 1)
-    let l0 = if b0 >= 65 && b0 <= 90 { b0 + 32 } else { b0 }
-    let l1 = if b1 >= 65 && b1 <= 90 { b1 + 32 } else { b1 }
-    let l2 = if b2 >= 65 && b2 <= 90 { b2 + 32 } else { b2 }
-    let l3 = if b3 >= 65 && b3 <= 90 { b3 + 32 } else { b3 }
-    l0 == 46 && l1 == 103 && l2 == 108 && l3 == 98 // ".glb"
+    if n < 4 || path.byte(n - 4) != 46 { return false }
+    let g = path.byte(n - 3)
+    let l = path.byte(n - 2)
+    let b = path.byte(n - 1)
+    (g == 103 || g == 71) && (l == 108 || l == 76) && (b == 98 || b == 66)
 }
 
 fn path_basename(path: str) -> str {
-    let last_sep: Option<u64> = .None
+    let start: u64 = 0
     for i in 0..path.len() {
         let b = path.byte(i)
-        if b == 47 || b == 92 { last_sep = .Some(i) }
+        if b == 47 || b == 92 { start = i + 1 }
     }
-    if last_sep is .Some(idx) {
-        if idx + 1 >= path.len() { return "" }
-        let out = std.bytes.Bytes.with_capacity(path.len() - idx - 1)
-        for i in (idx + 1)..path.len() { out.push_byte(path.byte(i)) }
-        out.to_str() ?? ""
-    } else {
-        path.clone()
-    }
+    path[start..path.len()].clone()
 }
 
 fn strip_ext_glb(name: str) -> str {
-    if ends_with_glb(name) {
-        let out = std.bytes.Bytes.with_capacity(name.len() - 4)
-        for i in 0..(name.len() - 4) { out.push_byte(name.byte(i)) }
-        out.to_str() ?? name.clone()
-    } else {
-        name.clone()
-    }
+    if ends_with_glb(name) { name[0..name.len() - 4].clone() } else { name.clone() }
 }
 
 pub fn format_seq_id(prefix: str, n: u64) -> str {
@@ -169,11 +147,7 @@ pub fn sanitize_filename(raw: str) -> str {
     }
     let cleaned = (out.to_str() ?? "").trim()
     if cleaned == "" || cleaned == "." || cleaned == ".." { return "upload.glb" }
-    if cleaned.len() > 96 {
-        let cut = std.bytes.Bytes.with_capacity(96)
-        for i in 0..96u64 { cut.push_byte(cleaned.byte(i)) }
-        return (cut.to_str() ?? "upload").trim()
-    }
+    if cleaned.len() > 96 { return cleaned[0..96].trim() }
     cleaned
 }
 
@@ -274,7 +248,7 @@ fn is_humanoid_node_set(names: Set<str>) -> bool {
 
 pub fn has_glb_v2_magic(bytes: [u8]) -> bool {
     if bytes.len() < 12 { return false }
-    read_u32_le(bytes, 0) == GLB_MAGIC && read_u32_le(bytes, 4) == 2
+    std.bytes.load_u32_le(bytes, 0) == GLB_MAGIC && std.bytes.load_u32_le(bytes, 4) == 2
 }
 
 fn doc_has_compressed_ext(root: std.json.DocNode, key: str) -> bool {
@@ -390,13 +364,17 @@ pub fn inspect_glb_json_bytes(json_bytes: [u8], hint_height_m: f32) -> Option<Gl
     .Some(GlbHeaderInfo { rig, bones, height_m, clips, compressed })
 }
 
+fn glb_json_length(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 20 || !has_glb_v2_magic(bytes) { return .None }
+    if std.bytes.load_u32_le(bytes, 16) != GLB_JSON_CHUNK { return .None }
+    let n = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if n == 0 || n > MAX_GLB_JSON_BYTES { return .None }
+    .Some(n)
+}
+
 /// Inspects a GLB byte slice in memory (reads only the JSON chunk).
 pub fn inspect_glb_header_bytes(bytes: [u8], hint_height_m: f32) -> Option<GlbHeaderInfo> {
-    if bytes.len() < 20 { return .None }
-    if !has_glb_v2_magic(bytes) { return .None }
-    let chunk_len = read_u32_le(bytes, 12).to_u64()
-    let chunk_type = read_u32_le(bytes, 16)
-    if chunk_type != GLB_JSON_CHUNK || chunk_len == 0 || chunk_len > MAX_GLB_JSON_BYTES { return .None }
+    let .Some(chunk_len) = glb_json_length(bytes) else { return .None }
     if 20 + chunk_len > bytes.len() { return .None }
     inspect_glb_json_bytes(bytes[20..20 + chunk_len], hint_height_m)
 }
@@ -414,22 +392,11 @@ fn read_exact_from_fd(fd: std.os.Fd, count: u64) -> Option<Vec<u8>> needs { std.
 /// Fast on-disk GLB inspection: reads ONLY bytes `0..20+json_len` with zero vertex decoding.
 pub fn inspect_glb_header_file(path: str, hint_height_m: f32) -> Option<GlbHeaderInfo> needs { std.sys.Fs } {
     let fd = (try std.sys.Fs.open(path, .Read)).ok() ?? { return .None }
-    let hdr_opt = read_exact_from_fd(fd, 20)
-    let .Some(hdr) = hdr_opt else {
-        if (try std.sys.Fs.close(move fd)) is .Err(_) {}
-        return .None
+    let json_opt: Option<Vec<u8>> = if read_exact_from_fd(fd, 20) is .Some(hdr) && glb_json_length(hdr) is .Some(n) {
+        read_exact_from_fd(fd, n)
+    } else {
+        .None
     }
-    if !has_glb_v2_magic(hdr) {
-        if (try std.sys.Fs.close(move fd)) is .Err(_) {}
-        return .None
-    }
-    let chunk_len = read_u32_le(hdr, 12).to_u64()
-    let chunk_type = read_u32_le(hdr, 16)
-    if chunk_type != GLB_JSON_CHUNK || chunk_len == 0 || chunk_len > MAX_GLB_JSON_BYTES {
-        if (try std.sys.Fs.close(move fd)) is .Err(_) {}
-        return .None
-    }
-    let json_opt = read_exact_from_fd(fd, chunk_len)
     if (try std.sys.Fs.close(move fd)) is .Err(_) {}
     let .Some(json_bytes) = json_opt else { return .None }
     inspect_glb_json_bytes(json_bytes, hint_height_m)
@@ -1169,7 +1136,7 @@ fn canonical_path(path: str) -> str needs { std.sys.Fs } {
     (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
 }
 
-fn scan_dir_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
+fn scan_dir_recursive(dir: str, mut out: Vec<DiscoveredFile>) needs { std.sys.Fs } {
     let entries = (try std.sys.Fs.list(dir)).ok() ?? { return }
     for e in entries {
         if e.hidden || e.name.starts_with(".") { continue }
@@ -1178,7 +1145,7 @@ fn scan_dir_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
             .Dir => scan_dir_recursive(full, mut out),
             .File => {
                 if ends_with_glb(e.name) {
-                    out.push(full)
+                    out.push(DiscoveredFile { path: full })
                 }
             }
             _ => {}
@@ -1188,8 +1155,8 @@ fn scan_dir_recursive(dir: str, mut out: Vec<str>) needs { std.sys.Fs } {
 
 struct DiscoveredFile {
     path: str
-    hint_triangles: u64
-    hint_height_m: f32
+    hint_triangles: u64 = 0
+    hint_height_m: f32 = 0.0
 }
 
 fn discover_via_vault(mut out: Vec<DiscoveredFile>) -> bool needs { std.sys.Process } {
@@ -1263,33 +1230,13 @@ fn register_file_asset(mut cat: Catalog, item: DiscoveredFile, mut seen: Set<str
     })
 }
 
-fn dir_has_glb(dir: str) -> bool needs { std.sys.Fs } {
-    let entries = (try std.sys.Fs.list(dir)).ok() ?? { return false }
-    for e in entries {
-        if e.hidden || e.name.starts_with(".") { continue }
-        let full = std.path.join(dir, e.name)
-        match e.kind {
-            .File => { if ends_with_glb(e.name) { return true } }
-            .Dir => { if dir_has_glb(full) { return true } }
-            _ => {}
-        }
-    }
-    false
-}
-
 fn scan_path_into(p: str, mut discovered: Vec<DiscoveredFile>) needs { std.sys.Fs } {
     let st = (try std.sys.Fs.stat(p)).ok() ?? { return }
     match st.kind {
-        .Dir => {
-            let found: Vec<str> = []
-            scan_dir_recursive(p, mut found)
-            for f in move found {
-                discovered.push(DiscoveredFile { path: f, hint_triangles: 0, hint_height_m: 0.0 })
-            }
-        }
+        .Dir => scan_dir_recursive(p, mut discovered),
         .File => {
             if ends_with_glb(p) {
-                discovered.push(DiscoveredFile { path: p.clone(), hint_triangles: 0, hint_height_m: 0.0 })
+                discovered.push(DiscoveredFile { path: p.clone() })
             }
         }
         _ => {}
@@ -1328,13 +1275,9 @@ pub fn rescan_catalog(mut cat: Catalog) needs { std.sys.Fs, std.sys.Process } {
 
     if !cat.vault_available && cat.cli_dirs.len() == 0 && cat.saved_dirs.len() == 0 {
         for cand in ["./games", "./examples"] {
-            if (try std.sys.Fs.stat(cand)) is .Ok(st) {
-                if st.kind == .Dir && dir_has_glb(cand) {
-                    let canon = canonical_path(cand)
-                    cat.auto_dirs.push(canon.clone())
-                    scan_path_into(canon, mut discovered)
-                }
-            }
+            let before = discovered.len()
+            scan_dir_recursive(cand, mut discovered)
+            if discovered.len() > before { cat.auto_dirs.push(canonical_path(cand)) }
         }
     }
 
@@ -1583,35 +1526,19 @@ pub fn asset_to_json(a: AssetEntry) -> std.json.Value {
         .done()
 }
 
+fn folder_entry(cat: Catalog, path: str, source: str) -> std.json.Value {
+    b3d.obj()
+        .put("path", b3d.text(path))
+        .put("source", b3d.text(source))
+        .put("count", b3d.count(asset_count_in_folder(cat, path)))
+        .done()
+}
+
 fn folder_entries_json(cat: Catalog) -> std.json.Value {
     let items: Vec<std.json.Value> = []
-    for p in cat.cli_dirs {
-        items.push(
-            b3d.obj()
-                .put("path", b3d.text(p))
-                .put("source", b3d.text("cli"))
-                .put("count", b3d.count(asset_count_in_folder(cat, p)))
-                .done()
-        )
-    }
-    for p in cat.saved_dirs {
-        items.push(
-            b3d.obj()
-                .put("path", b3d.text(p))
-                .put("source", b3d.text("saved"))
-                .put("count", b3d.count(asset_count_in_folder(cat, p)))
-                .done()
-        )
-    }
-    for p in cat.auto_dirs {
-        items.push(
-            b3d.obj()
-                .put("path", b3d.text(p))
-                .put("source", b3d.text("auto"))
-                .put("count", b3d.count(asset_count_in_folder(cat, p)))
-                .done()
-        )
-    }
+    for p in cat.cli_dirs { items.push(folder_entry(cat, p, "cli")) }
+    for p in cat.saved_dirs { items.push(folder_entry(cat, p, "saved")) }
+    for p in cat.auto_dirs { items.push(folder_entry(cat, p, "auto")) }
     b3d.list(items)
 }
 
@@ -1625,21 +1552,17 @@ pub fn folders_to_json(cat: Catalog) -> std.json.Value {
 
 pub fn catalog_to_json(cat: Catalog) -> std.json.Value {
     let assets_v: Vec<std.json.Value> = []
-    let projects: Vec<str> = ["Built-in"]
+    let projects: Vec<std.json.Value> = [b3d.text("Built-in")]
     let seen_proj: Set<str> = Set.new()
     let _ = seen_proj.insert("Built-in")
 
     for a in cat.assets {
         assets_v.push(asset_to_json(a))
-        if !seen_proj.contains(a.project) {
-            let _ = seen_proj.insert(a.project.clone())
-            projects.push(a.project.clone())
-        }
+        if seen_proj.insert(a.project.clone()) { projects.push(b3d.text(a.project)) }
     }
-    let proj_v: Vec<std.json.Value> = [b3d.text(p) for p in projects]
     b3d.obj()
         .put("assets", b3d.list(assets_v))
-        .put("projects", b3d.list(proj_v))
+        .put("projects", b3d.list(projects))
         .put("vault_available", b3d.flag(cat.vault_available))
         .put("folders", folder_entries_json(cat))
         .put("picker_supported", b3d.flag(cat.picker_supported))

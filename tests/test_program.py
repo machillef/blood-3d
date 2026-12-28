@@ -1101,10 +1101,16 @@ class Doors(Program):
 
     def test_help_names_every_tool(self):
         text = subprocess.run([PROGRAM, "--help"], capture_output=True, text=True).stdout
+        for example in ("inspect actor.glb", "render scene.json", "sequence report.json"):
+            self.assertIn(f"blood-3d {example}", text)
         listed = json.loads(subprocess.run([PROGRAM, "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True).stdout)["result"]["tools"]
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
         self.assertEqual(len(listed), 22)
+        transform = next(t for t in listed if t["name"] == "transform")["inputSchema"]["properties"]
+        triple = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
+        self.assertEqual(transform["grow"]["anyOf"], [triple, {"type": "number"}])
+        self.assertEqual({k: transform["move"][k] for k in triple}, triple)
         for name in ("add", "update"):
             tool = next(t for t in listed if t["name"] == name)
             self.assertIn("silhouette_priority", tool["description"] if name == "add" else

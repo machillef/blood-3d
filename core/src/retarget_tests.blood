@@ -174,9 +174,10 @@ priv fn rt_make_ue5_apose_rig(height_scale: f32, abduct_deg: f32) -> Model {
 priv fn rt_arm_points(m: Model, bind_st: RtWorldState, anim_st: RtWorldState, map: HumanoidMap, is_left: bool) -> (math.Vec3, math.Vec3, math.Vec3, f32) {
     let u = (if is_left { map.l_upperarm } else { map.r_upperarm }) ?? 0
     let f = (if is_left { map.l_forearm } else { map.r_forearm }) ?? 0
-    let sh = anim_st.pos[u]
-    let el = anim_st.pos[f]
-    let upper_len = bind_st.pos[f].distance(bind_st.pos[u])
+    let sh = anim_st.world[u].translation
+    let el = anim_st.world[f].translation
+    let upper_bind = bind_st.world[f].translation.sub(bind_st.world[u].translation)
+    let upper_len = upper_bind.length()
     let hand_opt: Option<u64> = .None
     for i in 0..m.bones.len() {
         if m.bones[i].parent == .Some(f) && (m.bones[i].name == "hand_l" || m.bones[i].name == "hand_r") {
@@ -185,9 +186,9 @@ priv fn rt_arm_points(m: Model, bind_st: RtWorldState, anim_st: RtWorldState, ma
         }
     }
     let ha = if hand_opt is .Some(hi) {
-        anim_st.pos[hi]
+        anim_st.world[hi].translation
     } else {
-        let u_dir_bind = bind_st.pos[f].sub(bind_st.pos[u]).try_normalize() ?? math.Vec3.NEG_Y
+        let u_dir_bind = upper_bind.try_normalize() ?? math.Vec3.NEG_Y
         let f_rot_delta = anim_st.rots[f].mul(bind_st.rots[f].inverse()).normalize_or_identity()
         el.add(f_rot_delta.mul_vec3(u_dir_bind.scale(upper_len)))
     }
@@ -540,9 +541,9 @@ test "matrix-based Bone.fixed root matches equivalent TRS root in retarget_pose 
     assert dm_trs.forward.distance(dm_fix.forward) < 1.0e-3
     assert rt_near(dm_trs.hip_height, dm_fix.hip_height, 1.0e-3)
 
-    // Verify rt_decompose_rs recovers signed scale and proper rotation for negative determinant.
+    // Recover signed scale and proper rotation for a negative determinant.
     let refl_mat = math.Transform.from_scale_rotation_translation(math.Vec3.new(-2.0, 1.5, 3.0), root_rot, root_pos)
-    let (rs, rq) = rt_decompose_rs(refl_mat)
+    let (rs, rq) = bone_scale_rotation(refl_mat)
     assert rt_near(rs.x, -2.0, 1.0e-4) && rt_near(rs.y, 1.5, 1.0e-4) && rt_near(rs.z, 3.0, 1.0e-4)
     assert rt_quat_diff_angle(rq, root_rot) < 1.0e-4
 
@@ -556,7 +557,7 @@ test "matrix-based Bone.fixed root matches equivalent TRS root in retarget_pose 
     let w_ret_trs = rt_world_state(m_trs, ret_trs)
     let w_ret_fix = rt_world_state(m_fix, ret_fix)
     for i in 0..m_trs.bones.len() {
-        assert w_ret_trs.pos[i].distance(w_ret_fix.pos[i]) < 1.0e-3
+        assert w_ret_trs.world[i].translation.distance(w_ret_fix.world[i].translation) < 1.0e-3
         assert rt_quat_diff_angle(w_ret_trs.rots[i], w_ret_fix.rots[i]) < 1.0e-3
     }
     // Fixed root's local turn/move must remain untouched.
@@ -571,7 +572,7 @@ test "matrix-based Bone.fixed root matches equivalent TRS root in retarget_pose 
     let w_arm_trs = rt_world_state(m_trs, p_trs)
     let w_arm_fix = rt_world_state(m_fix, p_fix)
     for i in 0..m_trs.bones.len() {
-        assert w_arm_trs.pos[i].distance(w_arm_fix.pos[i]) < 1.0e-3
+        assert w_arm_trs.world[i].translation.distance(w_arm_fix.world[i].translation) < 1.0e-3
         assert rt_quat_diff_angle(w_arm_trs.rots[i], w_arm_fix.rots[i]) < 1.0e-3
     }
 }
