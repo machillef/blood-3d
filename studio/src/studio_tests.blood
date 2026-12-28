@@ -206,6 +206,23 @@ test "procedural builtin thumbnail produces valid PNG signature" {
     assert is_valid_png(png)
 }
 
+test "GLB inspection requires a complete v2 header and a bounded first JSON chunk" {
+    let glb = (try export_single_model_glb(make_textured_quad_model(false), "quad.glb", false)).ok() ?? { assert false; return }
+    assert inspect_glb_header_bytes(glb, 0.0).is_some()
+    assert inspect_glb_header_bytes(glb[0..19], 0.0).is_none()
+    assert inspect_glb_header_bytes(glb[0..20], 0.0).is_none()
+    glb[4] = 1
+    assert inspect_glb_header_bytes(glb, 0.0).is_none()
+    glb[4] = 2
+    let first_type_byte = glb[16]
+    glb[16] = 0
+    assert inspect_glb_header_bytes(glb, 0.0).is_none()
+    glb[16] = first_type_byte
+    assert glb_json_length(glb).is_some()
+    glb[15] = 2 // Add 32 MiB to the declared length.
+    assert glb_json_length(glb).is_none()
+}
+
 test "render_model_thumb renders skinned humanoid GLB and textured static GLB without blood-vault" {
     // 1. Exported skinned humanoid GLB round-trips through b3d.read_glb into a valid PNG.
     let biped_glb = (try make_minimal_biped_glb()).ok() ?? { assert false; return }

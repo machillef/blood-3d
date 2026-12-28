@@ -94,10 +94,8 @@ priv struct BpLegGeom {
     hip_local: math.Vec3
     shin_local: math.Vec3
     foot_local: math.Vec3
-    toe_local: math.Vec3
     l_thigh: f32
     l_shin: f32
-    rest_knee_z: f32
     ankle_h: f32
 }
 
@@ -1048,10 +1046,8 @@ priv fn bp_build_leg_geom(bones: [Bone], s: f32) -> BpLegGeom {
         hip_local: bones[BP_L_THIGH].move_by,
         shin_local: tl,
         foot_local: sl,
-        toe_local: bones[BP_L_TOE].move_by,
         l_thigh: tl.length(),
         l_shin: sl.length(),
-        rest_knee_z: tl.z,
         ankle_h: 0.09 * s,
     }
 }
@@ -1519,17 +1515,17 @@ pub fn build_biped(style: BipedStyle) -> Model {
     let base_pelvis_y = model.bones[BP_PELVIS].move_by.y
 
     // Bake all 8 legacy clips + 5 numbered studio walk presets at 60 Hz from shared gait specs
-    model.clips.push(bp_bake_walk_naive(model.bones, leg_g, s))
+    model.clips.push(bp_bake_walk_naive(model.bones, s))
     for name in ["walk_bio", "walk_iso", "walk_iso_heavy", "walk_iso_stalk", "limp"] {
         if bp_gait_spec(name, s, base_pelvis_y) is .Some(sp) {
-            model.clips.push(bp_bake_gait(name, model.bones, leg_g, s, sp))
+            model.clips.push(bp_bake_gait(name, leg_g, s, sp))
         }
     }
-    model.clips.push(bp_bake_hit(model.bones))
-    model.clips.push(bp_bake_attack(model.bones))
+    model.clips.push(bp_bake_hit())
+    model.clips.push(bp_bake_attack())
     for name in biped_walk_presets() {
         if bp_gait_spec(name, s, base_pelvis_y) is .Some(sp) {
-            model.clips.push(bp_bake_gait(name, model.bones, leg_g, s, sp))
+            model.clips.push(bp_bake_gait(name, leg_g, s, sp))
         }
     }
     model
@@ -1635,7 +1631,7 @@ priv fn bp_add_move_track(mut tracks: Vec<Track>, bone: u64, times: [f32], pts: 
 
 /// Gait A (Baseline): rigid pendulum leg swing, flat constant-height pelvis, no lateral shift,
 /// no counter-rotation, no foot rocker. Intentionally exhibits baseline faults vs Biomechanical gaits.
-priv fn bp_bake_walk_naive(bones: [Bone], _g: BpLegGeom, s: f32) -> Clip {
+priv fn bp_bake_walk_naive(bones: [Bone], s: f32) -> Clip {
     let dur = 1.00f32
     let n: u64 = (dur * BP_FPS).round().to_u64()
     let times: Vec<f32> = [dur * i.to_f32() / n.to_f32() for i in 0..=n]
@@ -1675,7 +1671,7 @@ priv fn bp_bake_walk_naive(bones: [Bone], _g: BpLegGeom, s: f32) -> Clip {
 
 /// Bakes a biomechanically grounded cyclic gait using exact planted-foot 2-bone IK
 /// and natural opposite-phase forearm lag.
-priv fn bp_bake_gait(name: str, _bones: [Bone], g: BpLegGeom, s: f32, sp: BpGaitSpec) -> Clip {
+priv fn bp_bake_gait(name: str, g: BpLegGeom, s: f32, sp: BpGaitSpec) -> Clip {
     let n: u64 = (sp.duration * BP_FPS).round().to_u64()
     let times: Vec<f32> = [sp.duration * i.to_f32() / n.to_f32() for i in 0..=n]
 
@@ -1781,7 +1777,7 @@ priv fn bp_bake_gait(name: str, _bones: [Bone], g: BpLegGeom, s: f32, sp: BpGait
 }
 
 /// Short 0.35 s one-shot upper-body recoil/flinch clip (minimal leg disturbance).
-priv fn bp_bake_hit(_bones: [Bone]) -> Clip {
+priv fn bp_bake_hit() -> Clip {
     let dur = 0.35f32
     let n: u64 = 21
     let times: Vec<f32> = [dur * i.to_f32() / n.to_f32() for i in 0..=n]
@@ -1809,7 +1805,7 @@ priv fn bp_bake_hit(_bones: [Bone]) -> Clip {
 }
 
 /// Snappy 0.55 s one-shot windup -> strike -> contact hold -> recovery clip.
-priv fn bp_bake_attack(_bones: [Bone]) -> Clip {
+priv fn bp_bake_attack() -> Clip {
     let dur = 0.55f32
     let n: u64 = 33
     let times: Vec<f32> = [dur * i.to_f32() / n.to_f32() for i in 0..=n]

@@ -98,10 +98,6 @@ pub fn blake3_hex(bytes: [u8]) -> str {
     hex_encode(raw)
 }
 
-fn read_u32_le(b: [u8], at: u64) -> u32 {
-    b[at].to_u32() | (b[at + 1].to_u32() << 8) | (b[at + 2].to_u32() << 16) | (b[at + 3].to_u32() << 24)
-}
-
 fn ascii_lower(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     for i in 0..s.len() {
@@ -252,7 +248,7 @@ fn is_humanoid_node_set(names: Set<str>) -> bool {
 
 pub fn has_glb_v2_magic(bytes: [u8]) -> bool {
     if bytes.len() < 12 { return false }
-    read_u32_le(bytes, 0) == GLB_MAGIC && read_u32_le(bytes, 4) == 2
+    std.bytes.load_u32_le(bytes, 0) == GLB_MAGIC && std.bytes.load_u32_le(bytes, 4) == 2
 }
 
 fn doc_has_compressed_ext(root: std.json.DocNode, key: str) -> bool {
@@ -368,13 +364,17 @@ pub fn inspect_glb_json_bytes(json_bytes: [u8], hint_height_m: f32) -> Option<Gl
     .Some(GlbHeaderInfo { rig, bones, height_m, clips, compressed })
 }
 
+fn glb_json_length(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 20 || !has_glb_v2_magic(bytes) { return .None }
+    if std.bytes.load_u32_le(bytes, 16) != GLB_JSON_CHUNK { return .None }
+    let n = std.bytes.load_u32_le(bytes, 12).to_u64()
+    if n == 0 || n > MAX_GLB_JSON_BYTES { return .None }
+    .Some(n)
+}
+
 /// Inspects a GLB byte slice in memory (reads only the JSON chunk).
 pub fn inspect_glb_header_bytes(bytes: [u8], hint_height_m: f32) -> Option<GlbHeaderInfo> {
-    if bytes.len() < 20 { return .None }
-    if !has_glb_v2_magic(bytes) { return .None }
-    let chunk_len = read_u32_le(bytes, 12).to_u64()
-    let chunk_type = read_u32_le(bytes, 16)
-    if chunk_type != GLB_JSON_CHUNK || chunk_len == 0 || chunk_len > MAX_GLB_JSON_BYTES { return .None }
+    let .Some(chunk_len) = glb_json_length(bytes) else { return .None }
     if 20 + chunk_len > bytes.len() { return .None }
     inspect_glb_json_bytes(bytes[20..20 + chunk_len], hint_height_m)
 }
@@ -392,22 +392,11 @@ fn read_exact_from_fd(fd: std.os.Fd, count: u64) -> Option<Vec<u8>> needs { std.
 /// Fast on-disk GLB inspection: reads ONLY bytes `0..20+json_len` with zero vertex decoding.
 pub fn inspect_glb_header_file(path: str, hint_height_m: f32) -> Option<GlbHeaderInfo> needs { std.sys.Fs } {
     let fd = (try std.sys.Fs.open(path, .Read)).ok() ?? { return .None }
-    let hdr_opt = read_exact_from_fd(fd, 20)
-    let .Some(hdr) = hdr_opt else {
-        if (try std.sys.Fs.close(move fd)) is .Err(_) {}
-        return .None
+    let json_opt: Option<Vec<u8>> = if read_exact_from_fd(fd, 20) is .Some(hdr) && glb_json_length(hdr) is .Some(n) {
+        read_exact_from_fd(fd, n)
+    } else {
+        .None
     }
-    if !has_glb_v2_magic(hdr) {
-        if (try std.sys.Fs.close(move fd)) is .Err(_) {}
-        return .None
-    }
-    let chunk_len = read_u32_le(hdr, 12).to_u64()
-    let chunk_type = read_u32_le(hdr, 16)
-    if chunk_type != GLB_JSON_CHUNK || chunk_len == 0 || chunk_len > MAX_GLB_JSON_BYTES {
-        if (try std.sys.Fs.close(move fd)) is .Err(_) {}
-        return .None
-    }
-    let json_opt = read_exact_from_fd(fd, chunk_len)
     if (try std.sys.Fs.close(move fd)) is .Err(_) {}
     let .Some(json_bytes) = json_opt else { return .None }
     inspect_glb_json_bytes(json_bytes, hint_height_m)
