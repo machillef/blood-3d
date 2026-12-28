@@ -54,9 +54,9 @@ pub enum ArmPosture {
 priv struct RtWorldState {
     world: Vec<math.Transform>
     rots: Vec<math.Quat>
-    pos: Vec<math.Vec3>
-    scl: Vec<math.Vec3>
 }
+
+priv fn RtWorldState.pos(s: RtWorldState, i: u64) -> math.Vec3 { s.world[i].translation }
 
 @derive(Copy)
 priv struct RtSoleRef {
@@ -120,7 +120,8 @@ priv fn rt_is_ancestor(m: Model, anc: u64, node: u64) -> bool {
     false
 }
 
-priv fn rt_decompose_rs(t: math.Transform) -> (math.Vec3, math.Quat) {
+// IK and retargeting both assign reflections to the X scale, keeping rotation proper.
+fn bone_scale_rotation(t: math.Transform) -> (math.Vec3, math.Quat) {
     let sx = t.x_axis.length()
     let sy = t.y_axis.length()
     let sz = t.z_axis.length()
@@ -171,28 +172,19 @@ priv fn rt_world_state(m: Model, pose: LocalPose) -> RtWorldState {
     let n = m.bones.len()
     let world: Vec<math.Transform> = []
     let rots: Vec<math.Quat> = []
-    let pos: Vec<math.Vec3> = []
-    let scl: Vec<math.Vec3> = []
     for i in 0..n {
         let b = m.bones[i]
         let mv = if i < pose.moves.len() { pose.moves[i] } else { b.move_by }
         let tr = (if i < pose.turns.len() { pose.turns[i] } else { b.turn }).normalize_or_identity()
         let sc = if i < pose.scales.len() { pose.scales[i] } else { b.scale }
         let own = b.fixed ?? math.Transform.from_scale_rotation_translation(sc, tr, mv)
-        let (local_scl, local_rot) = if b.fixed is .Some(mat) {
-            rt_decompose_rs(mat)
-        } else {
-            (sc, tr)
-        }
+        let local_rot = if b.fixed is .Some(mat) { bone_scale_rotation(mat).1 } else { tr }
         let w = if b.parent is .Some(p) && p < i { world[p].mul(own) } else { own }
         let r = if b.parent is .Some(p) && p < i { rots[p].mul(local_rot).normalize_or_identity() } else { local_rot }
-        let s = if b.parent is .Some(p) && p < i { scl[p].mul(local_scl) } else { local_scl }
         world.push(w)
         rots.push(r)
-        pos.push(w.translation)
-        scl.push(s)
     }
-    RtWorldState { world, rots, pos, scl }
+    RtWorldState { world, rots }
 }
 
 priv fn rt_compute_joints_by_skin(m: Model, bones: [math.Transform]) -> Vec<Vec<math.Transform>> {
@@ -383,7 +375,7 @@ pub fn detect_humanoid_map(m: Model) -> Option<HumanoidMap> {
 
     let bind = rt_world_state(m, bind_local_pose(m))
     // Right-handed Y-up: anatomical right is (forward x up), so forward = up x (r_thigh - l_thigh).
-    let l_to_r = bind.pos[r_thigh].sub(bind.pos[l_thigh])
+    let l_to_r = bind.pos(r_thigh).sub(bind.pos(l_thigh))
     let l_to_r_flat = math.Vec3.new(l_to_r.x, 0.0, l_to_r.z)
     let fwd_raw = math.Vec3.Y.cross(l_to_r_flat)
     let forward = fwd_raw.try_normalize() ?? math.Vec3.Z
@@ -391,13 +383,13 @@ pub fn detect_humanoid_map(m: Model) -> Option<HumanoidMap> {
     let align_from_z = math.Quat.from_rotation_y(yaw).normalize_or_identity()
 
     let sole_y = rt_compute_sole_y(m, bind.world)
-    let hip_height = (bind.pos[pelvis].y - sole_y).max(0.0)
-    let ankle_avg_y = (bind.pos[l_foot].y + bind.pos[r_foot].y) * 0.5
+    let hip_height = (bind.pos(pelvis).y - sole_y).max(0.0)
+    let ankle_avg_y = (bind.pos(l_foot).y + bind.pos(r_foot).y) * 0.5
     let ankle_height = (ankle_avg_y - sole_y).max(0.0)
     let out_l = math.Vec3.Y.cross(forward).try_normalize() ?? math.Vec3.X
     let out_r = forward.cross(math.Vec3.Y).try_normalize() ?? math.Vec3.NEG_X
-    let l_arm_abduct_rad = rt_measure_arm_abduct(bind.pos, l_upperarm, l_forearm, out_l)
-    let r_arm_abduct_rad = rt_measure_arm_abduct(bind.pos, r_upperarm, r_forearm, out_r)
+    let l_arm_abduct_rad = rt_measure_arm_abduct(bind, l_upperarm, l_forearm, out_l)
+    let r_arm_abduct_rad = rt_measure_arm_abduct(bind, r_upperarm, r_forearm, out_r)
 
     .Some(HumanoidMap {
         root,
@@ -431,15 +423,15 @@ pub fn detect_humanoid_map(m: Model) -> Option<HumanoidMap> {
 /// Measures bind-pose arm abduction angle (radians) outward from straight down (-Y)
 /// in the lateral/vertical plane spanned by `out_dir` and `-Y`.
 priv fn rt_measure_arm_abduct(
-    bind_pos: [math.Vec3],
+    bind: RtWorldState,
     upper_opt: Option<u64>,
     fore_opt: Option<u64>,
     out_dir: math.Vec3,
 ) -> f32 {
     let .Some(u) = upper_opt else { return 0.0 }
     let .Some(f) = fore_opt else { return 0.0 }
-    if u >= bind_pos.len() || f >= bind_pos.len() { return 0.0 }
-    let d = bind_pos[f].sub(bind_pos[u])
+    if u >= bind.world.len() || f >= bind.world.len() { return 0.0 }
+    let d = bind.pos(f).sub(bind.pos(u))
     let lat = d.dot(out_dir)
     let down = -d.y
     if lat * lat + down * down <= 1.0e-8 { return 0.0 }
@@ -471,13 +463,13 @@ priv fn rt_dir(fwd: math.Vec3, out: math.Vec3, c_fwd: f32, c_out: f32, c_down: f
 }
 
 priv fn rt_forearm_bind_dir(m: Model, bind: RtWorldState, u_idx: u64, f_idx: u64) -> math.Vec3 {
-    let f_pos = bind.pos[f_idx]
-    let u_dir = f_pos.sub(bind.pos[u_idx]).try_normalize() ?? math.Vec3.NEG_Y
+    let f_pos = bind.pos(f_idx)
+    let u_dir = f_pos.sub(bind.pos(u_idx)).try_normalize() ?? math.Vec3.NEG_Y
     for i in 0..m.bones.len() {
         if m.bones[i].parent == .Some(f_idx) {
             let nm = rt_normalize_name(m.bones[i].name)
             if nm.contains("hand") || nm.contains("wrist") {
-                if bind.pos[i].sub(f_pos).try_normalize() is .Some(d) {
+                if bind.pos(i).sub(f_pos).try_normalize() is .Some(d) {
                     return d
                 }
             }
@@ -498,7 +490,7 @@ priv fn rt_aim_arm(
 ) {
     if u_idx >= m.bones.len() || f_idx >= m.bones.len() { return }
     if u_idx >= pose.turns.len() || f_idx >= pose.turns.len() { return }
-    let u_bind_dir = bind.pos[f_idx].sub(bind.pos[u_idx]).try_normalize() ?? math.Vec3.NEG_Y
+    let u_bind_dir = bind.pos(f_idx).sub(bind.pos(u_idx)).try_normalize() ?? math.Vec3.NEG_Y
     let f_bind_dir = rt_forearm_bind_dir(m, bind, u_idx, f_idx)
 
     let u_fixed = m.bones[u_idx].fixed.is_some()
@@ -733,7 +725,7 @@ pub fn retarget_pose(
         let p_rot = if b.parent is .Some(p) && p < i { dst_world_rot[p] } else { math.Quat.IDENTITY }
         let p_scl = if b.parent is .Some(p) && p < i { dst_world_scl[p] } else { math.Vec3.ONE }
         if b.fixed is .Some(mat) {
-            let (f_scl, f_rot) = rt_decompose_rs(mat)
+            let (f_scl, f_rot) = bone_scale_rotation(mat)
             dst_world_rot[i] = p_rot.mul(f_rot).normalize_or_identity()
             dst_world_scl[i] = p_scl.mul(f_scl)
             continue
@@ -752,7 +744,7 @@ pub fn retarget_pose(
             out.turns[i] = p_rot.inverse().mul(desired_w).normalize_or_identity()
         }
         if i == dst_map.pelvis && src_map.pelvis < src_model.bones.len() {
-            let d_src = src_anim.pos[src_map.pelvis].sub(src_bind.pos[src_map.pelvis])
+            let d_src = src_anim.pos(src_map.pelvis).sub(src_bind.pos(src_map.pelvis))
             let d_dst_w = r_align.mul_vec3(d_src.scale(scale_r))
             let unrot = p_rot.inverse().mul_vec3(d_dst_w)
             let sx = if p_scl.x.abs() > 1.0e-5 { p_scl.x } else { 1.0 }

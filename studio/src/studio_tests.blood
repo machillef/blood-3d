@@ -122,6 +122,10 @@ test "host, origin, token and filename security checks" {
 }
 
 test "derive_project_and_category extracts project and category cleanly" {
+    assert strip_ext_glb(path_basename("art\\models/κάστρο.GlB")) == "κάστρο"
+    assert path_basename("nested\\file.glb") == "file.glb"
+    assert path_basename("empty/") == ""
+    assert !ends_with_glb("éabc") && !ends_with_glb("a") && !ends_with_glb("a.glb.bak")
     let (p1, c1) = derive_project_and_category("/tmp/projects/arcane-td/art/enemies/goblin.glb")
     assert p1 == "arcane-td"
     assert c1 == "enemies"
@@ -404,13 +408,17 @@ fn run_loopback_scenarios(tmp_dir_path: str, cache_dir: str, port: u16, listener
     assert (try std.sys.Fs.stat(std.path.join(cache_dir, "thumb_v2_${crate_key}.png"))) is .Ok(_)
 
     // 10. POST /api/refresh picks up a newly written GLB while preserving u0001
-    let pack_glb2 = std.path.join(pack_dir, "banner_tex.glb")
+    let nested = std.path.join(pack_dir, "props")
+    std.sys.Fs.make_dir_all(nested)?
+    let pack_glb2 = std.path.join(nested, "banner_tex.GLB")
     atomic_write_file(cache_dir, pack_glb2, tex_glb, "test_pack2")?
+    atomic_write_file(cache_dir, std.path.join(nested, ".hidden.glb"), tex_glb, "test_hidden")?
     let ref_req = std.bytes.of_str("POST /api/refresh HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\n\r\n")
     let (h10, b10) = split_http_response(send_and_recv(port, ref_req, mut cat, cfg, listener)?)
     assert h10.starts_with("HTTP/1.1 200")
     let j10 = std.text.from_utf8(b10)?
     assert j10.contains("\"name\":\"banner_tex\"")
+    assert !j10.contains(".hidden")
     assert j10.contains("\"count\":2")
     assert j10.contains("\"id\":\"u0001\"")
 

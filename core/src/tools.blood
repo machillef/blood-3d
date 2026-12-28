@@ -7,19 +7,19 @@ pub struct Tool { pub name: str, pub says: str, pub args: Vec<Arg> }
 /// A command starts at the margin. Its arguments follow: name, type, text. "!" marks a required one.
 /// The commands from add to environment are also the changes that edit takes, named by "do".
 const TOOLS: str = "
-guide: How scenes work, with an example. Read it once before the first scene.
-open: Open a scene file, or start a new one. Returns the camera, light, nodes and findings.
+guide: Scene units, layout and an example edit.
+open: Read a scene or create one with new.
   scene text! Path of the scene file, such as scenes/yard.json.
   new flag Start a new scene at this path. It refuses to replace a file.
   name text Name of a new scene.
-inspect: The nodes of a scene, or the inside of a GLB file: hierarchy, sizes, triangles, materials, clips and what is not drawn.
+inspect: Inspect scene nodes or GLB geometry, materials and clips.
   scene text! Path of a scene file or of a .glb file.
   node text Only this node of the scene and what is below it.
-edit: Do several changes at once. They all land, or none does. Returns the new and the fixed findings.
+edit: Apply changes atomically and report new and resolved findings.
   scene text! Path of the scene file.
   changes list! Changes in order: [{'do': 'add', 'id': 'post', 'shape': {'kind': 'box', 'size': [0.2, 2, 0.2]}}, {'do': 'transform', 'id': 'post', 'move': [1, 0, 0]}, ...]. Do is add, update, remove, transform, camera, light or environment, with the arguments of that command.
   dry flag Try it and report, but leave the file as it was.
-add: Add a node. To highlight it through other marked actors, give its material a silhouette colour and set silhouette_priority to true.
+add: Add a node. Use silhouette_priority for overlapping highlights.
   scene text! Path of the scene file.
   id text! A new name for it.
   parent text The node it moves with. Its place is then relative to that node.
@@ -37,7 +37,7 @@ add: Add a node. To highlight it through other marked actors, give its material 
   hidden flag Leave it and everything below it out of the picture.
   allow list Findings to accept for it: overlap, floating, below_floor.
   on text Rest it on 'floor' or on another node, straight below its position.
-update: Change some fields of a node. Objects merge, null takes a field away.
+update: Merge node fields. Use null to remove a field.
   scene text! Path of the scene file.
   id text! The node.
   parent text As in add.
@@ -65,7 +65,7 @@ transform: Move, turn or grow a node from where it is now.
   turn vec Degrees to add to its rotation.
   grow vec Factors to multiply its scale with, or one number.
   on text Then rest it on 'floor' or on another node.
-camera: Aim the camera. Give eye and target, or let it fit the scene or a node from an angle.
+camera: Aim at a target or fit the scene or a node.
   scene text! Path of the scene file.
   eye vec Where it stands.
   intro object Fly to this camera from tick 0. {'from':{'eye':[2,1,6]},'via':[[4,3,6]],'ticks':180,'ease':'smooth'}. Ease can be linear, in, out, smooth or hold. {} clears the move.
@@ -78,7 +78,7 @@ camera: Aim the camera. Give eye and target, or let it fit the scene or a node f
   azimuth number Angle for fit: 0 looks from +z, 90 from +x. Without fit, it circles around the target.
   elevation number Angle for fit above the horizon.
   distance number Without fit: how far to stand from the target.
-light: Set the sun, or add or change a point light or spotlight. Take one away with remove.
+light: Set the sun, a point light or a spotlight.
   scene text! Path of the scene file.
   id text! 'sun', or the name of a local light.
   azimuth number Sun: where it stands. 0 is +z, 90 is +x.
@@ -93,7 +93,7 @@ light: Set the sun, or add or change a point light or spotlight. Take one away w
   shadows flag Local light: allocate a shadow cube on Vulkan and High or Ultra WebGL. Defaults to true. 24 slots, up to 8 with shadows. Hidden fills release their slots.
   color text Colour such as '#ffd9a0'.
   intensity number The sun defaults to 3, a point light to 10.
-environment: Set the sky, the fill light, the fog, the look of the picture and the floor.
+environment: Set sky, fill light, fog, colour grading and floor.
   scene text! Path of the scene file.
   zenith text Colour of the sky overhead.
   horizon text Colour of the sky at the horizon, of the background and of the fog.
@@ -114,10 +114,10 @@ environment: Set the sky, the fill light, the fog, the look of the picture and t
   clouds number Maximum fraction of direct sunlight blocked by moving clouds on WebGL. 0 to 1, default 0.
   reflections flag Whether metal, water and other surfaces with a roughness below 0.5 mirror the scene. Defaults to true. false is faster and leaves them the sky.
   floor object {'show': true, 'height': 0, 'color': '#b9b4aa', 'roughness': 0.9}.
-step: Move the scene on by ticks of 1/60 second and save it. The same scene and ticks always give the same hash.
+step: Advance by 1/60-second ticks and save the scene.
   scene text! Path of the scene file.
   ticks number! How many ticks, up to 100000.
-validate: Find broken numbers and files, things that float, sink or run into each other, and a camera that sees nothing.
+validate: Check scene data, files, placement, collisions and framing.
   scene text! Path of the scene file.
 render: Draw the scene as a PNG without a window.
   scene text! Path of the scene file.
@@ -140,7 +140,7 @@ turnaround: Draw the scene from all around on one sheet.
   node text Only look at this node.
   azimuth number Angle of the first view. Defaults to 30.
   elevation number Defaults to 20.
-filmstrip: Draw a contact sheet of frames across time or an animation clip, for a scene or a standalone .glb file.
+filmstrip: Preview a scene or GLB animation as a sheet of frames.
   scene text! Path of a scene file or a .glb file.
   out text Where to save the PNG. The CLI defaults to the file's name with -strip.
   frames number How many frames across the span, 2 to 16. Defaults to 8.
@@ -154,25 +154,25 @@ filmstrip: Draw a contact sheet of frames across time or an animation clip, for 
   node text Only look at this node.
   azimuth number Look from this angle and fit everything in.
   elevation number Above the horizon. Defaults to 20.
-audit: Run game-engine asset and rig QA checks (budgets, pivots, scale, skeletons, weights, clips, textures) on a .glb or a scene.
+audit: Check GLB or scene budgets, scale, rigs, clips and textures.
   scene text! Path of a .glb file or a scene file.
   preset text Target engine profile: 'general', 'unreal', or 'web'. Defaults to 'general'.
 save: Write the scene to another file. Paths to GLB files still lead to the same files.
   scene text! Path of the scene file.
   to text! The new file. It is replaced if it exists.
-export: Write the scene as one glTF 2.0 GLB file (with camera and KHR_lights_punctual lights) for Blender, Unreal Engine 5, or Three.js.
+export: Write a scene to GLB with its camera and lights.
   scene text! Path of the scene file.
   out text! The .glb file.
   rig flag Keep live skeletons, skins, model animation clips, and node motion tracks instead of baking one static pose.
   preset text Engine handoff preset: 'unreal' or 'three' (enables rig, camera, lights, and writes a sibling .manifest.json).
   manifest text Optional path for the engine handoff manifest JSON (hierarchy, colliders, lights, environment, clips).
-pace: Measure how fast the scene plays, without a window: frames per second and where the time of a frame goes. It never writes to the scene. Run alone for useful timings.
+pace: Measure frame time and FPS headlessly. Run alone.
   scene text! Path of the scene file.
   frames number How many frames to measure, one tick each. Defaults to 120.
   rays flag Trace reflections too, which the window leaves out while the scene plays.
   width number Defaults to 1280.
   height number Defaults to 720.
-sequence: Check rendered replay PNGs for pops, freezes, exposure and loop continuity. Read errors for failed limits.
+sequence: Check replay frames. Read errors for failed limits.
   report text! Path to report.json from web-frame.mjs with at least two lit pictures.
   region text Name for the area under review.
   box list [x,y,width,height] in saved PNG pixels, from top left. Defaults to the full picture.
@@ -184,7 +184,7 @@ sequence: Check rendered replay PNGs for pops, freezes, exposure and loop contin
   ticks list Require this exact list of replay ticks, in order.
   html_sha256 text Require this standalone HTML digest in the report.
   replay_sha256 text Require this digest of the input script in the report. Excludes checkpoint contents.
-usage: How often each command ran on this machine, how long it took and which errors came back, from the local usage log.
+usage: Summarize local command counts, timing and errors.
   days number Only the last days. Leave it out for everything.
 "
 /// The two commands that stay open belong to the CLI. watch also takes every argument of render.
@@ -282,8 +282,10 @@ pub fn schema(t: Tool) -> std.json.Value {
         let o = obj()
         match a.kind {
             k if k == "vec" => {
-                let three = obj().put("type", text("array")).put("items", number.clone()).put("minItems", count(3)).put("maxItems", count(3)).done()
-                o = if a.name == "scale" || a.name == "grow" { (move o).put("anyOf", list([three, number])) } else { obj().put("type", text("array")).put("items", number).put("minItems", count(3)).put("maxItems", count(3)) }
+                o = (move o).put("type", text("array")).put("items", number.clone()).put("minItems", count(3)).put("maxItems", count(3))
+                if a.name == "scale" || a.name == "grow" {
+                    o = obj().put("anyOf", list([(move o).done(), number]))
+                }
             }
             k if k == "text" => { o = (move o).put("type", text("string")) }
             k if k == "flag" => { o = (move o).put("type", text("boolean")) }
