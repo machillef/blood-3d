@@ -139,8 +139,8 @@ fn finite(c: vec3f, top: f32) -> vec3f {
   let past = select(vec3f(0), vec3f(top), bits == vec3u(0x7f800000u));
   return select(clamp(c, vec3f(0), vec3f(top)), past, bits >= vec3u(0x7f800000u));
 }
-// A colour of this pass. The sum of all must stay below 65504, the most its texture can hold.
-fn passed(c: vec3f) -> vec4f { return vec4f(finite(c, 6e4 / g.fog.z), 1.); }
+// Only the sample and the final average must fit in the half-float textures.
+fn passed(c: vec3f) -> vec4f { return vec4f(finite(c, 6e4), 1.); }
 
 // A single-level image may be a tightly packed light atlas. Implicit
 // derivatives can still reach into a neighbouring chart through anisotropy.
@@ -748,7 +748,26 @@ struct Screen { @builtin(position) clip: vec4f, @location(0) at: vec2f }
 @fragment fn sky_fs(p: Screen) -> @location(0) vec4f {
   return passed(sky(normalize(g.ray_x.xyz * p.at.x + g.ray_y.xyz * p.at.y + g.ray_z.xyz)));
 }
-@fragment fn add_fs(p: Screen) -> @location(0) vec4f { return textureLoad(paint, vec2i(p.clip.xy), 0); }
+// One invocation owns each pixel. Keep sums in f32 until the last sample
+// so repeated half-float rounding cannot erase small contributions.
+@group(0) @binding(10) var resolved: texture_2d<f32>;
+@group(0) @binding(11) var average: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(12) var<storage, read_write> sum_rg: array<vec2f>;
+@group(0) @binding(13) var<storage, read_write> sum_b: array<f32>;
+@compute @workgroup_size(8, 8)
+fn add_sample(@builtin(global_invocation_id) at: vec3u) {
+  let size = textureDimensions(resolved);
+  if (any(at.xy >= size)) { return; }
+  let i = at.y * size.x + at.x;
+  var total = textureLoad(resolved, at.xy, 0).rgb;
+  if (g.eye.w > 0.) { total += vec3f(sum_rg[i], sum_b[i]); }
+  if (g.eye.w + 1. == g.fog.z) {
+    textureStore(average, at.xy, vec4f(total / g.fog.z, 1.));
+  } else {
+    sum_rg[i] = total.rg;
+    sum_b[i] = total.b;
+  }
+}
 
 // Khronos PBR Neutral: keeps colours as chosen and only rolls off the highlights.
 fn develop(light: vec3f) -> vec3f {
@@ -786,7 +805,7 @@ fn dabs(p: Screen, wide: f32) -> vec3f {
   return (dab(uv + o) + dab(uv - o) + dab(uv + vec2f(o.x, -o.y)) + dab(uv + vec2f(-o.x, o.y))) * .25;
 }
 @fragment fn bright_fs(p: Screen) -> @location(0) vec4f {
-  let c = finite(dabs(p, .5), 65504.) / g.fog.z * g.ground.w;
+  let c = finite(dabs(p, .5), 65504.) * g.ground.w;
   let peak = max(c.r, max(c.g, c.b));
   let knee = max(g.grade.w * .45, .001);
   let extra = max(peak - g.grade.w, 0.);
@@ -799,7 +818,7 @@ fn dabs(p: Screen, wide: f32) -> vec3f {
 }
 
 @fragment fn finish_fs(p: Screen) -> @location(0) vec4f {
-  var light = textureLoad(paint, vec2i(p.clip.xy), 0).rgb / g.fog.z * g.ground.w;
+  var light = textureLoad(paint, vec2i(p.clip.xy), 0).rgb * g.ground.w;
   if (g.sky_color.w > 0.) {
     let edge = .5 / vec2f(textureDimensions(normal_map));
     light += textureSampleLevel(normal_map, smooth_repeat, clamp(p.at * vec2f(.5, -.5) + .5, edge, 1. - edge), 0.).rgb * g.sky_color.w * .14;

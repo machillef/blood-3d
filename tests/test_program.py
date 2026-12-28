@@ -370,6 +370,38 @@ def check_spot(test, row):
 
 
 class Pictures(Program):
+    def test_more_passes_preserve_constant_radiance(self):
+        # 0.25 adds exactly in half precision. Repeatedly rounding the
+        # neighboring 0.18 panel darkened it by 15 codes after 1024 passes.
+        nodes = [dict(id=f"panel{i}", position=[i-.5, 0, 0],
+                      shape=dict(kind="box", size=[1, 1, .1]),
+                      material=dict(color="#000000", glow="#ffffff", strength=value, roughness=1))
+                 for i, value in enumerate((.25, .18))]
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=nodes, floor=dict(show=False),
+            camera=dict(eye=[0, .5, 4], target=[0, .5, 0], ortho=.5),
+            sun=dict(intensity=0), environment=dict(ambient=0, bloom=0, look="neutral", exposure=1))))
+        for passes in (1, 1024):
+            row = pixels(self.draw(width=64, height=32, passes=passes))[16]
+            for x, expected in ((16, 126), (48, 105)):
+                for channel in row[x][:3]:
+                    self.assertAlmostEqual(channel, expected, delta=1, msg=(passes, x, row[x]))
+
+    def test_bright_translucent_panel_averages_lit_and_dark_samples(self):
+        # The blue surface covers half the samples over black. Its per-pass
+        # value exceeds the old 60000 / passes cap, but its average fits.
+        panel = dict(id="blue", shape=dict(kind="box", size=[4, 3, .1]),
+                     material=dict(color="#000000", glow="#0000ff", strength=2880, opacity=.5, roughness=1))
+        self.scene.write_text(json.dumps(dict(blood3d=1, nodes=[panel], floor=dict(show=False),
+            camera=dict(eye=[0, 1.5, 4], target=[0, 1.5, 0], ortho=.5), sun=dict(intensity=0),
+            environment=dict(ambient=0, bloom=0, look="neutral", exposure=.000125,
+                             zenith="#000000", horizon="#000000", ground="#000000"))))
+        # 2880 * .5 * .000125 = .18 linear blue, about 118 in sRGB.
+        # The last row and column each need a partial compute workgroup.
+        image = pixels(self.draw(width=65, height=33, passes=50))
+        for r, g, b in image[16] + image[-1]:
+            self.assertEqual((r, g), (0, 0))
+            self.assertAlmostEqual(b, 118, delta=3)
+
     def test_opaque_pipelines_preserve_winding_cutouts_and_draw_order(self):
         # A skinned board faces +Z. Reflecting X reverses its winding
         # without reversing its front. Turning it around hides that side.
@@ -947,11 +979,12 @@ class Pictures(Program):
         rich = self.dir / "rich.json"
         cli("open", rich, "--new")
         cli("edit", rich, "--changes", "-", input=json.dumps([{"do": "add", "id": "p", "shape": {"kind": "model", "file": "plinth.glb"}}, {"do": "camera", "fit": "p"}]))
-        size = {"width": 96, "height": 64, "passes": 4}
-        order = [rich, self.scene, rich]
-        mcp([("render", {"scene": str(s), "out": str(self.dir / f"m{i}.png"), **size}) for i, s in enumerate(order)])
-        for i, s in enumerate(order):
-            cli("render", s, "--out", self.dir / "alone.png", *[x for k, v in size.items() for x in (f"--{k}", v)])
+        # Reuse the sums across scenes, bypass them for one pass, then resize.
+        order = [(rich, 96, 4), (self.scene, 96, 4), (rich, 96, 4), (rich, 96, 1), (self.scene, 95, 3)]
+        mcp([("render", dict(scene=str(s), out=str(self.dir / f"m{i}.png"), width=w, height=64, passes=n))
+             for i, (s, w, n) in enumerate(order)])
+        for i, (s, w, n) in enumerate(order):
+            cli("render", s, "--out", self.dir / "alone.png", "--width", w, "--height", 64, "--passes", n)
             self.assertEqual((self.dir / f"m{i}.png").read_bytes(), (self.dir / "alone.png").read_bytes(), i)
 
     def test_a_falling_body_is_shown_at_the_tick_asked_for(self):

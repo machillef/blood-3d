@@ -31,6 +31,20 @@ pub fn view(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
     }
 }
 
+// X11 windows can exceed the still-picture limit. A paused view can use
+// 24 passes only while its pair of f32 red/green sums fits one 128 MiB binding.
+priv fn view_passes(w: u32, h: u32, playing: bool) -> u32 {
+    if playing || w.to_u64() * h.to_u64() > 16777216 { 1 } else { 24 }
+}
+
+test "a paused viewer keeps drawing beyond the multi-pass pixel limit" (seed: u64, mut t: std.Tape) {
+    assert view_passes(4096,4096,false) == 24
+    assert view_passes(4097,4096,false) == 1
+    assert view_passes(7680,4320,false) == 1
+    assert view_passes(5120,1440,false) == 24
+    assert view_passes(5120,1440,true) == 1
+}
+
 priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, b3d.Gpu, Window } fails { b3d.Fault } {
     let s = b3d.Session.new()
     let scene = b3d.load(path)?
@@ -87,7 +101,8 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
         if input[0] != 0.0 || input[1] != 0.0 || input[2] != 0.0 || input[3] != 0.0 || input[4] != 0.0 { scene.intro = .None; camera = steer(camera, input); still = 0 }
         scene.camera = camera
         if input[6] != wide || input[7] != tall { wide = input[6]; tall = input[7]; still = 0 }
-        let shot = b3d.Shot { w: input[6].to_u32(), h: input[7].to_u32(), passes: if playing { 1 } else { 24 }, camera, quick: playing }
+        let (w,h) = (input[6].to_u32(),input[7].to_u32())
+        let shot = b3d.Shot { w, h, passes: view_passes(w,h,playing), camera, quick: playing }
         // A picture that stands still is drawn once, in better quality.
         still = if playing || key != 0 { 0 } else { still + 1 }
         if still < 3 {
