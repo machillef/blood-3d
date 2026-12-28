@@ -511,6 +511,7 @@ class AnimStudioTests(unittest.TestCase):
         stub_blood.chmod(stub_blood.stat().st_mode | stat.S_IXUSR)
 
         env = os.environ.copy()
+        env.pop("BLOOD_ENV", None)
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
 
         # Make artifact strictly newer than all sources -> no rebuild.
@@ -576,6 +577,7 @@ class AnimStudioTests(unittest.TestCase):
         os.utime(packer, (1_600_000_000, 1_600_000_000))
 
         env = os.environ.copy()
+        env.pop("BLOOD_ENV", None)
         env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
 
         out = self.tmp / "web_out"
