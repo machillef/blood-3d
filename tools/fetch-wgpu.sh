@@ -1,5 +1,6 @@
 #!/bin/bash
 # Fetch the pinned wgpu-native release (headers and shared library) into app/wgpu/, checked by SHA-256.
+# The verified archive stays in the user cache, so other checkouts and worktrees skip the download.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 version=v29.0.1.1
@@ -11,9 +12,18 @@ esac
 [[ -f app/wgpu/$version ]] && exit 0
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fsSL -o "$tmp/wgpu.zip" "https://github.com/gfx-rs/wgpu-native/releases/download/$version/wgpu-linux-$arch-release.zip"
-echo "$sum  $tmp/wgpu.zip" | sha256sum -c --quiet -
-unzip -q "$tmp/wgpu.zip" -d "$tmp/sdk"
+cache=${XDG_CACHE_HOME:-$HOME/.cache}/blood-3d/wgpu
+zip=$cache/$version-$arch.zip
+if ! echo "$sum  $zip" | sha256sum -c --status - 2>/dev/null; then
+  curl -fsSL -o "$tmp/wgpu.zip" "https://github.com/gfx-rs/wgpu-native/releases/download/$version/wgpu-linux-$arch-release.zip"
+  echo "$sum  $tmp/wgpu.zip" | sha256sum -c --quiet -
+  mkdir -p "$cache"
+  # Rename within the cache so a parallel build never reads half an archive.
+  part=$(mktemp "$cache/.part-XXXXXX")
+  mv "$tmp/wgpu.zip" "$part"
+  mv "$part" "$zip"
+fi
+unzip -q "$zip" -d "$tmp/sdk"
 rm -rf app/wgpu
 mkdir -p app/wgpu
 find "$tmp/sdk" -name '*.h' -exec cp {} app/wgpu/ \;
