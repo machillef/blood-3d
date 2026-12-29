@@ -1,9 +1,31 @@
-"""Exercise the real diff selector without compiling or launching a browser."""
+"""Check repository scope and the diff selector without compiling."""
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
 import unittest
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class Scope(unittest.TestCase):
+    def test_engine_and_example_packages(self):
+        # New games normally live in external workspaces. See AGENTS.md for exceptions.
+        games = "starter lamplighter sunstone sunfin tempest studio anim_sandbox".split()
+        packages = {"core", "app", "cli", "web", "pack", "studio"}
+        packages.update(f"games/{game}{part}" for game in games for part in ("", "/rules", "/web"))
+        workspace = (ROOT / "workspace.blood").read_text()
+        self.assertCountEqual(re.findall(r'"([^"]+)"', workspace.split("members:", 1)[1]), packages)
+        # The native build also discovers games outside the member list.
+        self.assertCountEqual((p.parent.name for p in ROOT.glob("games/*/package.blood")), games)
+
+    def test_toolchain_pins_agree(self):
+        pin = re.search(r'toolchain: "([^"]+)"', (ROOT / "workspace.blood").read_text())[1]
+        self.assertIn(f'toolchain: "{pin}"', (ROOT / "tests/quality/workspace.blood").read_text())
+        for name in ("ci", "release"):
+            self.assertIn(f"  BLOOD: {pin}", (ROOT / f".github/workflows/{name}.yml").read_text().splitlines())
 
 
 class Selection(unittest.TestCase):
@@ -13,7 +35,7 @@ class Selection(unittest.TestCase):
         self.root = Path(folder.name)
         for name in ("tools", "app", "web", "games/starter", "docs"):
             (self.root / name).mkdir(parents=True)
-        shutil.copy(Path(__file__).resolve().parents[1] / "tools/verify", self.root / "tools")
+        shutil.copy(ROOT / "tools/verify", self.root / "tools")
         (self.root / "app/main.blood").touch()
         (self.root / "web/host.js").touch()
         self.git("init", "-q", "-b", "main")

@@ -7,6 +7,8 @@ description: Inspect GLB models, check rigs and clips, edit or render a scene, a
 
 Choose the task below. Use MCP if connected, otherwise run `blood-3d COMMAND --help` for arguments. CLI file paths are positional. MCP uses `scene` for a model or scene and `report` for a replay.
 
+For a local MCP server, set `command` to the absolute path of `build/blood-3d` and `args` to `["mcp"]`.
+
 ## Check a GLB
 
 Start with the original `.glb`. No scene setup is required.

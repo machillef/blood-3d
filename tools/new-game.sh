@@ -60,9 +60,11 @@ if [[ -n $dest ]]; then
   git submodule absorbgitdirs engine
   game=game
   starter=engine/games/starter
-  cat > workspace.blood <<'EOF'
+  # Use the pinned engine's compiler, even if the source checkout has local edits.
+  pin=$(grep -E '^ +toolchain: "[0-9]+\.[0-9]+\.[0-9]+"$' engine/workspace.blood)
+  cat > workspace.blood <<EOF
 Workspace {
-    toolchain: "0.0.26"
+$pin
     members: [
         "engine/core", "engine/app", "engine/cli", "engine/web", "engine/pack"
         "game", "game/rules", "game/web"

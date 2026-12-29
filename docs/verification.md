@@ -2,7 +2,9 @@
 
 Use Linux with [the build prerequisites](../README.md#build). Run from the
 engine checkout. Keep the compiler at the version in `workspace.blood`.
-Use a new output directory for each baseline.
+Use a new output directory for each baseline. `tests/test_verify.py` checks
+workspace membership, game targets and Blood pins. The core tool table test
+checks the shared CLI/MCP command names. See [scope rules](../AGENTS.md).
 
 ## Focused feedback
 
@@ -80,7 +82,7 @@ nonzero. To compare with a base, save its report outside both checkouts:
 
 ```sh
 # On the base revision; Blood exits 1 when it reports warnings.
-tools/build.sh lint --json core/ app/ web/ pack/ games/ > ../base-lint.json
+tools/build.sh lint --json core/ app/ cli/ web/ pack/ games/ studio/ > ../base-lint.json
 # In the candidate checkout, supply the path to that report.
 tools/verify --lint ../base-lint.json
 ```
@@ -105,6 +107,8 @@ tools/build.sh check
 python3 tests/test_verify.py
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test
 tools/verify --model
+python3 -m unittest tests/test_studio_ui.py tests/test_anim_studio.py
+bash -n tools/blood-studio.sh
 python3 tests/test_new_game.py
 python3 tests/verify_consumer.py
 ```
@@ -135,7 +139,7 @@ dev=/sys/class/drm/renderD128/device
 vendor=$(cat "$dev/vendor")
 device=$(cat "$dev/device")
 B3D_GPU="${vendor#0x}:${device#0x}" node tools/web-frame.mjs dist/starter.html \
-  build/gpu --keys '12 d' --quality high --profile 30 --live --passes
+  build/gpu --keys '12 d' --quality ultra --profile 30 --live --passes
 ```
 
 Headless hardware mode requests EGL. For a desktop run use `B3D_HEADED=1`.

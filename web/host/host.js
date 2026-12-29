@@ -1,6 +1,4 @@
-// Ultra-thin WebGL2 / WebAudio / DOM bridge for pure-Blood b3d_web games.
-// Zero Three.js, zero JS game logic, zero JS shaders, zero JS GLB parsing:
-// 100% of scene loading, GLB parsing, animation, collision, PBR shaders, shadows, bloom & game rules live in Blood Wasm.
+// WebGL2, WebAudio and DOM bindings for Blood games.
 const canvas = document.getElementById("gl");
 const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: false });
 if (!gl) {
@@ -20,7 +18,7 @@ const persist = !manual || options.has("save");
 const saveKey = (p, n) => manual ? "blood-3d.test" : "blood-3d.save." + str(p, n);
 if (manual) document.body.classList.add("manual");
 const quality = document.querySelector("#quality");
-if (manual) quality.value = "medium";
+if (manual) quality.value = "ultra";
 else try { const q = localStorage.getItem("blood-3d.quality"); if ([...quality.options].some(o => o.value === q)) quality.value = q; } catch {}
 quality.addEventListener("change", () => {
   if (!manual) try { localStorage.setItem("blood-3d.quality", quality.value); } catch {}
@@ -832,9 +830,9 @@ async function boot() {
     const key = +e.target.closest("button[data-key]:enabled")?.dataset.key;
     if (key) { e.preventDefault(); wasm.b3d_web_key_down(handle, key, false); wasm.b3d_web_key_up(handle, key); }
   };
-  $("#hud").addEventListener("pointerdown", (e) => { if (e.button === 0) press(e); });
+  hud.addEventListener("pointerdown", (e) => { if (e.button === 0) press(e); });
   // A click without a pointer comes from the keyboard.
-  $("#hud").addEventListener("click", (e) => { if (e.detail === 0) press(e); });
+  hud.addEventListener("click", (e) => { if (e.detail === 0) press(e); });
   addEventListener("pointercancel", () => wasm.b3d_web_blur(handle));
   canvas.addEventListener("wheel", (e) => { e.preventDefault(); wasm.b3d_web_wheel(handle, e.deltaY); }, { passive: false });
   addEventListener("contextmenu", (e) => e.preventDefault());

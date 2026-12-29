@@ -1,32 +1,15 @@
-# blood-3d Agent Instructions
+# blood-3d
 
-## Project Goal
+This hobby engine grows through browser games. Start games with `tools/new-game.sh --external`.
+Keep their rules, models and expected outcomes in the game repository.
 
-Build a clean, reusable, agent-native 3D scene runtime and renderer in Blood with **both MCP and CLI on one shared core**.
+- Fetch `origin`, check `git status -sb` and `git rev-parse HEAD origin/main`, and fast-forward a clean primary `main` before starting a branch at `origin/main`.
+- Change the engine for a reproducible game or Studio need, a fix or a stable Blood upgrade. For a new package, example or command, name the consumer and get owner approval before changing the scope tests. Keep experiments outside the workspace.
+- Keep logic in Blood and host bindings thin. CLI and MCP scene operations share one implementation and schema. Preserve headless replay.
+- Follow [verification](docs/verification.md), including a fresh external game. Keep CI independent of downstream games. Missing scenarios, empty test selections and stale pages are gaps.
+- Review visuals on Ultra. Keep lower presets for explicit comparisons. Use build machines for correctness checks; measure FPS on the target gaming desktop with verified hardware and no competing game.
+- For each Blood release, update the engine and quality workspace together. Verify a downstream upgrade with the matching engine commit, compiler and lock before moving its pin.
 
-## Sync with Latest Main (Required)
+## Public repository
 
-- Before auditing, planning, or starting work in this repository, always run `git fetch origin` and check `git status -sb` / `git rev-parse HEAD origin/main`.
-- Ensure your local `main` is fast-forwarded to `origin/main` (and any new feature branch starts from the latest `origin/main`) before reading code or running tests, so work never runs against stale commits or an outdated toolchain lock.
-
-## Architecture Rules
-
-- Keep product logic in Blood; keep any C/FFI surface (`wgpu-native`, windowing, PNG/image encoding) as thin, well-isolated wrappers.
-- Expose **both MCP and CLI** over the exact same Blood core operations and schema — never duplicate behavior between CLI and MCP.
-- Every scene mutation and render check must be reproducible and scriptable headlessly so tests and visual audits run without a human in the loop.
-- Keep tests fast, deterministic, and verifiable by rerunning from a clean checkout.
-
-## Engine verification
-
-- Run the checks in [the verification guide](docs/verification.md). Keep engine CI independent of downstream games.
-- Exercise external workspaces through `tools/new-game.sh --external`. Treat an empty selection, stale offline page or missing browser scenario as a verification gap.
-- Keep gameplay rules and their models in each consuming project. Use small, original fixtures here for input, rendering, audio and replay.
-
-## Public Repository Hygiene (Strict)
-
-This is a **public** GitHub repository:
-- **Never commit** personal emails, usernames/home paths, LAN IPs, private hostnames, secrets, API tokens, or private notes.
-- Keep repo-local `git config user.email` set to a GitHub noreply address (`13318164+machillef@users.noreply.github.com`).
-- Commit **only** original, procedural, or clearly documented CC0/redistributable test assets (document any third-party CC0 credits in `CREDITS.md`). Keep binary test fixtures small.
-- Never add self-hosted GitHub Actions runners or unsafe `pull_request_target` workflows.
-- Never commit `.claude/`, `.agents/`, scratchpads, or temporary renders.
+Use a GitHub noreply email. Exclude credentials, personal paths, machine names, LAN addresses, private notes, agent directories and temporary renders. Use small original or documented redistributable fixtures; record third-party credits in `CREDITS.md`. Use GitHub-hosted runners and avoid `pull_request_target`.
