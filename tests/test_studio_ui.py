@@ -14,6 +14,7 @@ REQUIRED_FILES = [
     UI_DIR / "index.html",
     UI_DIR / "studio.css",
     UI_DIR / "studio-host.js",
+    UI_DIR / "studio-f3d.js",
     UI_DIR / "studio.js",
 ]
 
@@ -93,9 +94,16 @@ class StudioUiTests(unittest.TestCase):
             "btn-reset-view",
             "asset-search",
             "project-filter",
+            "category-filter",
+            "tag-filter",
             "rig-filters",
             "asset-grid",
             "btn-play-pause",
+            "renderer",
+            "timeline",
+            "previous-frame",
+            "next-frame",
+            "decision",
             "humanoid-motion-list",
             "motion-seg",
             "btn-hit",
@@ -153,7 +161,7 @@ class StudioUiTests(unittest.TestCase):
 
     @unittest.skipUnless(NODE is not None, "node is required for ES module syntax checks")
     def test_node_es_module_syntax(self):
-        for js_name in ("studio-host.js", "studio.js"):
+        for js_name in ("studio-host.js", "studio.js", "studio-f3d.js"):
             js_path = UI_DIR / js_name
             res = subprocess.run(
                 [NODE, "--check", str(js_path)],
@@ -169,7 +177,7 @@ class StudioUiTests(unittest.TestCase):
         host_url = (UI_DIR / "studio-host.js").as_uri()
         script = f"""
 import assert from "node:assert/strict";
-import {{ formatAgentRecipe }} from {json.dumps(studio_url)};
+import {{ formatAgentRecipe, glbFacts }} from {json.dumps(studio_url)};
 import {{ buildSceneJson, computeAssetScale }} from {json.dumps(host_url)};
 
 const extractJson = (md) => {{
@@ -219,14 +227,32 @@ assert.equal(sJson.arms, null);
 assert.equal(sJson.view, "front");
 assert.ok(sMd.includes("Static mesh"));
 
-// 4. Scene builder + auto scale sanity
-const builtinScene = buildSceneJson({{ id: "builtin:heavy", name: "Heavy" }});
-assert.equal(builtinScene.blood3d, 1);
-assert.equal(builtinScene.nodes[0].id, "actor");
-assert.equal(builtinScene.nodes[0].shape.kind, "biped");
-assert.equal(builtinScene.environment.zenith, "#767676");
+// Export metadata is not evidence of modeling, animation or execution method.
+const metadata = new TextEncoder().encode(JSON.stringify({{
+  asset: {{generator:"Blender exporter", extras:{{bloodStudio:{{animation:"Hand keyed"}}}}}}
+}}));
+const bytes = new Uint8Array(metadata.length + 20);
+new DataView(bytes.buffer).setUint32(12, metadata.length, true);
+bytes.set(metadata, 20);
+const facts = glbFacts(bytes);
+assert.deepEqual(facts.provenance, {{modeling:"Unknown", animation:"Hand keyed", execution:"Unknown", exporter:"Blender exporter"}});
+const rigid = extractJson(formatAgentRecipe(
+  {{native_clip:"Spin", native_index:0, renderer:"F3D", decision:"Keep", note:"Test"}},
+  {{...facts, name:"Rotor", rig:"rigid", clips:["Spin"], filename:"rotor.glb"}},
+  {{time:0.25, duration:1, paused:true, loop:false, walk:"Spin"}}
+));
+assert.equal(rigid.walk,"Spin");
+assert.equal(rigid.motion,null);
+assert.equal(rigid.asset.filename,"rotor.glb");
+assert.equal(rigid.renderer,"F3D");
+assert.equal(rigid.decision,"Keep");
+assert.equal(rigid.animation.time,0.25);
+assert.equal(rigid.animation.source,"embedded");
 
+// 4. Scene builder + auto scale sanity
 const glbScene = buildSceneJson({{ id: "u:tiny", name: "Tiny", rig: "static", max_dim: 0.05 }});
+assert.equal(glbScene.blood3d, 1);
+assert.equal(glbScene.environment.zenith, "#767676");
 assert.equal(glbScene.nodes[0].id, "actor");
 assert.equal(glbScene.nodes[0].shape.kind, "model");
 assert.equal(glbScene.nodes[0].shape.file, "asset.glb");

@@ -318,10 +318,6 @@ fn serve_static(fd: std.os.Fd, file_path: str, content_type: str, is_head: bool)
 }
 
 fn handle_get_asset(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
-    if id.starts_with("builtin:") {
-        send_json_error(fd, 400, "builtin_asset", "Built-in characters are generated inside studio.wasm.", is_head)
-        return
-    }
     let .Some(idx) = find_asset_index(cat, id) else {
         send_json_error(fd, 404, "not_found", "", is_head)
         return
@@ -374,16 +370,6 @@ fn handle_get_asset(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) nee
 fn handle_get_thumb(fd: std.os.Fd, mut cat: Catalog, id: str, is_head: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Net } {
     let .Some(idx) = find_asset_index(cat, id) else {
         send_json_error(fd, 404, "not_found", "", is_head)
-        return
-    }
-    if cat.assets[idx].builtin {
-        let style_name = cat.assets[idx].style.clone()
-        let png = get_or_render_builtin_thumb(mut cat, id, style_name)
-        if png.len() == 0 {
-            send_json_error(fd, 404, "thumb_unavailable", "", is_head)
-            return
-        }
-        send_response(fd, 200, "image/png", "public, max-age=31536000, immutable", [], png, is_head)
         return
     }
     let .Some(png) = get_or_render_file_thumb(mut cat, idx) else {
@@ -444,15 +430,15 @@ fn handle_upload(fd: std.os.Fd, mut cat: Catalog, req: HttpRequest) needs { std.
 
     cat.next_upload_id += 1
     let id = format_seq_id("u", cat.next_upload_id)
+    let files = if inspect_glb_header_bytes(ready_bytes,0.0) is .Some(h) { h.action_files } else { [] }
     let up_ver = if content_hash.len() >= 12 { content_hash[0..12].clone() } else { content_hash.clone() }
     let entry = AssetEntry {
         id: id.clone(),
         name: stem,
         project: "Uploads",
-        category: "uploads",
+        category: if files.len() > 0 { "Actions" } else { "uploads" },
+        action_files: files,
         rig: info.rig,
-        builtin: false,
-        style: "",
         path: ready_path,
         triangles: info.triangles,
         bones: info.bones,
@@ -645,6 +631,18 @@ fn dispatch(fd: std.os.Fd, mut cat: Catalog, cfg: ServerConfig, req: HttpRequest
         }
         if req.path == "/studio-host.js" {
             serve_static(fd, std.path.join(cfg.ui_dir, "studio-host.js"), "text/javascript; charset=utf-8", is_head)
+            return
+        }
+        if req.path == "/studio-f3d.js" {
+            serve_static(fd, std.path.join(cfg.ui_dir, "studio-f3d.js"), "text/javascript; charset=utf-8", is_head)
+            return
+        }
+        // Optional local npm install. No directory serving or network fallback.
+        if req.path == "/f3d.js" || req.path == "/f3d.wasm" {
+            let wasm = req.path == "/f3d.wasm"
+            let file = if wasm { "node_modules/f3d/dist/f3d.wasm" } else { "node_modules/f3d/dist/f3d.js" }
+            let mime = if wasm { "application/wasm" } else { "text/javascript; charset=utf-8" }
+            serve_static(fd, std.path.join(cfg.ui_dir, file), mime, is_head)
             return
         }
         if req.path == "/studio.wasm" {

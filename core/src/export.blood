@@ -258,6 +258,13 @@ priv fn lamp_frame(z: math.Vec3, position: math.Vec3) -> math.Transform {
 /// Writes a full glTF 2.0 GLB scene with optional live skeletons/skins, animation clips, procedural motion tracks,
 /// scene camera, and KHR_lights_punctual directional, point and spot lights.
 pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: ExportOptions) -> Vec<u8> fails { Fault } {
+    encode_glb(s,lib,cast,posed,opt,StudioAction { name: "" })?
+}
+
+/// Write the same mesh/skin layout for authored clips and recorded actions.
+fn encode_glb(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: ExportOptions, action: StudioAction) -> Vec<u8> fails { Fault } {
+    let recording = action.frames > 0
+    let bases: Vec<u64> = []
     let w = Writer3 { bin: std.bytes.Bytes.new(), views: [], accessors: [], images: [], textures: [], places: Map.new<str, u64>() }
     let (nodes, meshes, materials): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [])
     let (skins, animations, cameras, lights): (Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>, Vec<std.json.Value>) = ([], [], [], [])
@@ -270,7 +277,7 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     let live_rig: Vec<bool> = []
     let animated_models: u64 = 0
     for i in 0..s.nodes.len() {
-        let keep = opt.rig && posed.shown[i] && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false })
+        let keep = recording || (opt.rig && posed.shown[i] && (if cast.models[i] is .Some(mi) { lib.models[mi].skins.len() > 0 || lib.models[mi].clips.len() > 0 } else { false }))
         live_rig.push(keep)
         if keep { animated_models += 1 }
     }
@@ -303,6 +310,7 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
         let .Some(mi) = cast.models[i] else { continue }
         let m = lib.models[mi]
         let base_node = s.nodes.len() + extra_nodes.len()
+        if recording { bases.push(base_node) }
         // Pre-build glTF meshes for each model mesh (preserving all primitives & skinning attributes).
         let mesh_ids: Vec<u64> = []
         for mesh_i in 0..m.meshes.len() {
@@ -348,7 +356,9 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
         for b in 0..m.bones.len() {
             let bone = m.bones[b]
             let o = obj().put("name", text(if bone.name != "" { bone.name.clone() } else { "${s.nodes[i].id}_bone_$b" }))
-            if bone.fixed is .Some(mat) {
+            if recording {
+                o = action_trs(move o,action.parts[i].poses[action.parts[i].first][b+1])
+            } else if bone.fixed is .Some(mat) {
                 o = (move o).put("matrix", matrix_json(mat))
             } else {
                 if bone.move_by != math.Vec3.ZERO { o = (move o).put("translation", exact3(bone.move_by)) }
@@ -366,6 +376,7 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
             else { extra_nodes.push((move o).done()) }
         }
         for o in move adjusted { extra_nodes.push(o) }
+        if recording { continue }
         // Export every animation clip of the model
         for clip in m.clips {
             let (channels, samplers): (Vec<std.json.Value>, Vec<std.json.Value>) = ([], [])
@@ -392,7 +403,7 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     }
 
     // 3. Export procedural node motions (Spin/Bob/Sway) as glTF keyframe animations when opt.rig is on.
-    let trs_node: Vec<bool> = [opt.rig && posed.shown[i] && s.nodes[i].motion.len() > 0 for i in 0..s.nodes.len()]
+    let trs_node: Vec<bool> = [!recording && opt.rig && posed.shown[i] && s.nodes[i].motion.len() > 0 for i in 0..s.nodes.len()]
     for i in 0..s.nodes.len() {
         if !trs_node[i] { continue }
         let n = s.nodes[i]
@@ -514,7 +525,9 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     for i in 0..s.nodes.len() {
         let n = s.nodes[i]
         let o = obj().put("name", text(n.id))
-        if trs_node[i] {
+        if recording {
+            o = action_trs(move o,action.parts[i].poses[action.parts[i].first][0])
+        } else if trs_node[i] {
             let e = n.rotation.scale(PI / 180.0)
             let q = math.Quat.from_euler(.Yxz, e.y, e.x, e.z)
             if n.position != math.Vec3.ZERO { o = (move o).put("translation", exact3(n.position)) }
@@ -529,13 +542,21 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     }
     for p in move extra_nodes { nodes.push(p) }
     if meshes.len() == 0 { fail Fault { code: "empty", says: "there is nothing to export" } }
+    let asset = obj().put("version", text("2.0")).put("generator", text("blood-3d"))
+    if recording {
+        animations.push(w.action_clip(action,bases))
+        let parts = [obj().put("role",text(p.role)).put("file",text(p.file)).done() for p in action.parts]
+        let take = obj().put("version",count(1)).put("parts",list(parts)).put("events",list(action.events.clone())).done()
+        let info = obj().put("animation",text("Recorded action at 60 Hz")).put("execution",text("Blood")).put("action",move take).done()
+        asset = (move asset).put("extras",obj().put("bloodStudio",move info).done())
+    }
     while w.bin.len() % 4 != 0 { w.bin.push_byte(0) }
 
     let exts_used: Vec<std.json.Value> = [text("KHR_materials_emissive_strength")]
     if w.coats { exts_used.push(text("KHR_materials_clearcoat")) }
     if w.transmits { exts_used.push(text("KHR_materials_diffuse_transmission")) }
     if lights.len() > 0 { exts_used.push(text("KHR_lights_punctual")) }
-    let o = obj().put("asset", obj().put("version", text("2.0")).put("generator", text("blood-3d")).done()).put("scene", count(0)).put("scenes", list([obj().put("nodes", list([count(r) for r in roots])).done()]))
+    let o = obj().put("asset", (move asset).done()).put("scene", count(0)).put("scenes", list([obj().put("nodes", list([count(r) for r in roots])).done()]))
         .put("extensionsUsed", list(exts_used)).put("nodes", list(nodes)).put("meshes", list(meshes)).put("materials", list(materials))
     if skins.len() > 0 { o = (move o).put("skins", list(skins)) }
     if animations.len() > 0 { o = (move o).put("animations", list(animations)) }
@@ -546,6 +567,45 @@ pub fn write_glb_ex(s: Scene, lib: Library, cast: Cast, posed: Posed, opt: Expor
     let size = w.bin.len()
     let json = (move o).put("buffers", list([obj().put("byteLength", count(size)).done()])).put("bufferViews", list(w.views)).put("accessors", list(w.accessors)).done()
     pack_glb(json.encode(), w.bin)
+}
+
+priv fn action_trs(move o: Obj, k: ActionKey) -> Obj {
+    (move o).put("translation",exact3(k.at)).put("rotation",quat_json(k.turn)).put("scale",exact3(k.scale))
+}
+
+priv fn Writer3.action_clip(mut w: Writer3, a: StudioAction, bases: [u64]) -> std.json.Value {
+    let times = w.scalars([i.to_f32()/60.0 for i in 0..a.frames])
+    let (channels,samplers): (Vec<std.json.Value>,Vec<std.json.Value>) = ([],[])
+    for i in 0..a.parts.len() {
+        let part = a.parts[i]
+        for b in 0..part.poses[part.first].len() {
+            let node = if b == 0 { i } else { bases[i]+b-1 }
+            let initial = part.poses[part.first][b]
+            for path in ["translation","rotation","scale"] {
+                let data = std.bytes.Bytes.new()
+                // Keep one clock even for a completely stationary take.
+                let changed = i == 0 && b == 0 && path == "translation"
+                for pose in part.poses {
+                    let k = if pose.len() == 0 { initial } else { pose[b] }
+                    // STEP avoids ghost motion between pool retirement and reuse.
+                    if b == 0 && pose.len() == 0 { k.scale = math.Vec3.ZERO }
+                    if path == "rotation" {
+                        changed = changed || k.turn != initial.turn
+                        for x in [k.turn.x,k.turn.y,k.turn.z,k.turn.w] { data.push_u32_le(x.to_bits()) }
+                    } else {
+                        let v = if path == "scale" { k.scale } else { k.at }
+                        changed = changed || v != (if path == "scale" { initial.scale } else { initial.at })
+                        for x in [v.x,v.y,v.z] { data.push_u32_le(x.to_bits()) }
+                    }
+                }
+                if !changed { continue }
+                let values = w.numbers(data,a.frames,5126,if path == "rotation" { "VEC4" } else { "VEC3" },.None)
+                channels.push(obj().put("sampler",count(samplers.len())).put("target",obj().put("node",count(node)).put("path",text(path)).done()).done())
+                samplers.push(obj().put("input",count(times)).put("output",count(values)).put("interpolation",text("STEP")).done())
+            }
+        }
+    }
+    obj().put("name",text(a.name)).put("channels",list(channels)).put("samplers",list(samplers)).done()
 }
 
 /// Builds an engine handoff manifest JSON alongside an exported GLB (for Unreal Engine 5 Interchange, Three.js, etc.).

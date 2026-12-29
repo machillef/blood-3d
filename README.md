@@ -26,11 +26,34 @@ and check what appeared on screen.
 <a href="games/lamplighter"><img src="docs/renders/web-lamplighter.png" alt="Lamplighter in the browser" width="49%"></a>
 <a href="games/sunstone"><img src="docs/renders/web-sunstone-3d.png" alt="Sunstone in the browser" width="49%"></a>
 
+## Open Blood Studio
+
+On Linux, use a WebGL2 browser and the [build tools above](#build).
+From the engine checkout, open the sample models:
+
+```sh
+tools/blood-studio.sh --port 0 --app examples/observatory
+```
+
+The first launch builds Studio. Select a model in the library, drag in a
+`.glb` file or replace `examples/observatory` with your own folder.
+Use `--browser` instead of `--app` to open a browser tab.
+
+To add **Blood Studio** to your application menu, run this once and keep
+the checkout in place:
+
+```sh
+tools/blood-studio.sh --install-desktop
+```
+
+**Already have the standalone Linux bundle?** Extract it to a permanent
+folder. From that folder, run `./blood-studio --app` to open Studio or
+`./blood-studio --install-desktop` to add the menu entry. The bundle includes
+Blood and F3D. See the [Studio guide](docs/studio.md) for animation controls,
+recorded actions and [F3D setup from source](docs/studio.md#compare-with-f3d).
+
 ## Explore a scene
 
-From the engine checkout:
-
-- **Preview animations** in Blood Studio: `tools/blood-studio.sh examples/observatory`.
 - **Inspect a model** or [check its textures and rig](docs/asset-audit.md) with the [CLI or MCP](docs/SKILL.md).
 - **Compare frames** with the [replay checks](docs/sequence.md) or explore [lighting and materials](docs/rendering.md).
 

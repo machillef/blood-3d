@@ -323,9 +323,10 @@ priv fn App.sync_hud<G: b3d.Game>(mut a: App<G>) needs { Page } {
     a.active_pops = count
 }
 
-/// One browser animation frame.
-pub fn App.frame<G: b3d.Game>(mut a: App<G>, now_ms: f64) needs { Gl, Page, Audio } {
-    if !a.ready_ok { return }
+/// Advance the live frame clock even when another renderer draws the scene.
+/// Returns elapsed seconds, or zero before the game is ready.
+pub fn App.advance_to<G: b3d.Game>(mut a: App<G>, now_ms: f64) -> f64 needs { Gl, Page, Audio } {
+    if !a.ready_ok { return 0.0 }
     let dt = if a.last_ms < 0.0 { DT } else { ((now_ms - a.last_ms) / 1000.0).max(0.001).min(0.1) }
     if Gl.quality() == 4 {
         if a.last_ms >= 0.0 { a.pace.observe(now_ms-a.last_ms) }
@@ -340,6 +341,13 @@ pub fn App.frame<G: b3d.Game>(mut a: App<G>, now_ms: f64) needs { Gl, Page, Audi
     }
     // A slow machine plays slower. It must not owe ticks and rush through them later.
     a.accum = a.accum.min(DT)
+    dt
+}
+
+/// One browser animation frame.
+pub fn App.frame<G: b3d.Game>(mut a: App<G>, now_ms: f64) needs { Gl, Page, Audio } {
+    let dt = a.advance_to(now_ms)
+    if dt == 0.0 { return }
     a.draw_now()
     a.sync_hud()
 

@@ -19,7 +19,7 @@
           <span class="brand-title">Blood Studio</span>
         </div>
         <span class="topbar-sep" aria-hidden="true"></span>
-        <span id="top-asset-name" class="top-asset-name">Sentinel</span>
+        <span id="top-asset-name" class="top-asset-name">—</span>
         <span id="top-rig-badge" class="rig-badge rig-humanoid" title="Rig type"></span>
       </div>
 
@@ -28,7 +28,7 @@
           <span class="seg-label">View</span>
           <div id="view-seg" class="seg-rail" role="radiogroup" aria-label="Camera view">
             <button type="button" class="seg-item active" data-view="0" role="radio" aria-checked="true">Studio 3/4</button>
-            <button type="button" class="seg-item" data-view="1" role="radio" aria-checked="false">In-Game Iso</button>
+            <button type="button" class="seg-item" data-view="1" role="radio" aria-checked="false">Isometric</button>
             <button type="button" class="seg-item" data-view="2" role="radio" aria-checked="false">Side</button>
             <button type="button" class="seg-item" data-view="3" role="radio" aria-checked="false">Front</button>
           </div>
@@ -76,10 +76,11 @@
             <circle cx="7" cy="7" r="4.25" stroke="currentColor" stroke-width="1.5"/>
             <path d="M10.2 10.2L13.25 13.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
           </svg>
-          <input id="asset-search" class="text-input search-input" type="search" placeholder="Search assets…" aria-label="Search assets" autocomplete="off" spellcheck="false">
+          <input id="asset-search" class="text-input search-input" type="search" placeholder="Search names, categories, tags…" aria-label="Search assets" autocomplete="off" spellcheck="false">
           <kbd class="kbd search-kbd">/</kbd>
         </div>
 
+        <label class="filter-label" for="project-filter">Project</label>
         <div class="browser-source-row">
           <div class="select-wrap">
             <select id="project-filter" class="select-input" aria-label="Filter by project">
@@ -115,15 +116,14 @@
           <button type="button" id="btn-browse-folder" class="secondary-btn folder-browse-btn hidden">Browse local folder…</button>
         </div>
 
-        <div id="rig-filters" class="chip-row" role="tablist" aria-label="Filter by rig type">
-          <button type="button" class="filter-chip active" data-rig="all" role="tab" aria-selected="true">All <span class="chip-count" data-count="all">0</span></button>
-          <button type="button" class="filter-chip" data-rig="humanoid" role="tab" aria-selected="false">Humanoid <span class="chip-count" data-count="humanoid">0</span></button>
-          <button type="button" class="filter-chip" data-rig="custom" role="tab" aria-selected="false">Custom <span class="chip-count" data-count="custom">0</span></button>
-          <button type="button" class="filter-chip" data-rig="static" role="tab" aria-selected="false">Static <span class="chip-count" data-count="static">0</span></button>
+        <div class="library-filters">
+          <label>Category<select id="category-filter" class="select-input"></select></label>
+          <label>Tag<select id="tag-filter" class="select-input"></select></label>
+          <label>Rig<select id="rig-filters" class="select-input"></select></label>
         </div>
       </div>
 
-      <div id="asset-grid" class="asset-grid" role="listbox" aria-label="Assets"></div>
+      <div id="asset-grid" class="asset-grid" role="region" aria-label="Assets"></div>
 
       <div class="drop-hint" id="drop-hint">
         <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -139,7 +139,18 @@
 
     <!-- Center Pane: WebGL2 Viewport -->
     <main class="pane-center" id="viewport-pane">
-      <canvas id="gl" aria-label="3D Studio viewport"></canvas>
+      <div class="stage">
+        <span id="empty-library" class="hidden">Add a folder or drop GLB files to begin.</span>
+        <canvas id="gl" aria-label="3D Studio viewport"></canvas>
+        <canvas id="f3d" class="hidden" aria-label="F3D viewport"></canvas>
+        <div class="renderer">
+          <select id="renderer" aria-label="Renderer">
+            <option value="Blood">Blood</option>
+            <option value="F3D">F3D</option>
+          </select>
+          <button id="depth" class="pill-btn hidden" aria-pressed="false">Depth</button>
+        </div>
+      </div>
 
       <div id="viewport-loading" class="viewport-loading hidden" role="status" aria-live="polite">
         <span class="spinner" aria-hidden="true"></span>
@@ -170,7 +181,15 @@
         </div>
       </div>
 
-      <div class="playback-pill">
+      <div class="transport" id="transport">
+        <div class="timeline-row">
+          <output id="elapsed" for="timeline">0.000</output>
+          <input id="timeline" type="range" min="0" max="1" step="any" value="0" aria-label="Clip time in seconds">
+          <output id="duration" for="timeline">0.000 s</output>
+        </div>
+        <div class="playback-row">
+        <button class="pill-btn" id="restart" title="Restart from the beginning">Restart</button>
+        <button class="pill-btn" id="previous-frame" aria-label="Previous frame" title="Back 1/60 second">−1f</button>
         <button type="button" id="btn-play-pause" class="pill-btn" aria-pressed="false" title="Pause or resume playback (Space)">
           <svg id="icon-pause" width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
             <path d="M5.75 3.75V12.25M10.25 3.75V12.25" stroke="currentColor" stroke-width="1.75" stroke-linecap="round"/>
@@ -180,6 +199,9 @@
           </svg>
           <span id="play-pause-label">Pause</span>
         </button>
+        <button class="pill-btn" id="next-frame" aria-label="Next frame" title="Forward 1/60 second">+1f</button>
+        <button class="pill-btn" id="loop" aria-pressed="true">Loop</button>
+        </div>
       </div>
     </main>
 
@@ -189,6 +211,23 @@
     <!-- Right Pane: Art Director Controls -->
     <aside class="pane-right" aria-label="Art director controls">
       <div class="inspector-scroll">
+        <section class="ctrl-section">
+          <div class="section-head">
+            <h2 class="section-title">Asset</h2>
+            <span id="asset-project" class="section-caption"></span>
+          </div>
+          <strong id="source-file"></strong>
+          <div id="geometry"></div>
+          <details id="asset-info">
+            <summary>Technical details &amp; provenance</summary>
+            <dl id="facts"></dl>
+          </details>
+        </section>
+        <section class="ctrl-section hidden" id="section-actions">
+          <h2 class="section-title" id="action-title">Actions</h2>
+          <div id="action-links" class="native-clip-grid"></div>
+          <div id="action-events" class="native-clip-grid"></div>
+        </section>
         <!-- 1. Motion -->
         <section class="ctrl-section" id="section-motion">
           <div class="section-head">
@@ -196,6 +235,7 @@
             <span id="motion-caption" class="section-caption"></span>
           </div>
 
+          <div id="preset-source" class="sub-label"></div>
           <div id="humanoid-motion-list" class="motion-grid" role="radiogroup" aria-label="Walk cycle">
             <button type="button" class="pill-option" data-walk="0" role="radio" aria-checked="false"><span class="opt-num">1</span>Shuffle</button>
             <button type="button" class="pill-option active" data-walk="1" role="radio" aria-checked="true"><span class="opt-num">2</span>Natural</button>
@@ -216,8 +256,8 @@
 
           <div id="motion-mode-row" class="motion-mode-row">
             <div id="motion-seg" class="seg-rail seg-fill" role="radiogroup" aria-label="Motion mode">
-              <button type="button" class="seg-item active" data-motion="0" role="radio" aria-checked="true">Treadmill</button>
-              <button type="button" class="seg-item" data-motion="1" role="radio" aria-checked="false">Track</button>
+              <button type="button" class="seg-item active" data-motion="0" role="radio" aria-checked="true">In place</button>
+              <button type="button" class="seg-item" data-motion="1" role="radio" aria-checked="false">Travel</button>
             </div>
             <button type="button" id="btn-hit" class="action-btn" title="Trigger hit reaction (H)">
               <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -227,6 +267,8 @@
               <kbd class="kbd">H</kbd>
             </button>
           </div>
+          <label id="ground-row">Ground speed <input type="number" id="ground-speed" min="0" max="20" step="0.1" value="0"> m/s</label>
+          <div class="section-caption" id="preview-note"></div>
         </section>
 
         <!-- 2. Speed -->
@@ -297,14 +339,24 @@
               <button type="button" class="seg-item" data-slot="B" role="radio" aria-checked="false" disabled>B</button>
             </div>
           </div>
+          <div id="slot-names" class="section-caption"></div>
+          <label id="match-row" class="hidden"><input type="checkbox" id="match-a"> Match A’s camera, light &amp; phase</label>
         </section>
 
         <!-- 5. Note -->
         <section class="ctrl-section" id="section-note">
+          <select id="decision" class="select-input" aria-label="Review decision">
+            <option value="">Choose a decision…</option>
+            <option>Keep</option>
+            <option>Improve animation</option>
+            <option>Remodel</option>
+            <option>Replace completely</option>
+          </select>
           <label class="ctrl-label" for="director-note">Note <span class="label-muted">(optional)</span></label>
           <textarea id="director-note" class="note-textarea" rows="2" placeholder="e.g. arms slightly tighter, 1.25x brisk…"></textarea>
         </section>
 
+      </div>
         <!-- 6. Primary Action -->
         <section class="ctrl-section ctrl-actions">
           <button type="button" id="btn-copy-recipe" class="primary-btn">
@@ -322,13 +374,12 @@
             <textarea id="copy-fallback-text" class="recipe-textarea" readonly rows="5" aria-label="Agent recipe payload"></textarea>
           </div>
         </section>
-      </div>
     </aside>
 
     <!-- Statusbar (24px) -->
     <footer class="statusbar" role="contentinfo">
       <div class="status-left">
-        <span id="status-asset-id" class="status-path">builtin:sentinel</span>
+        <span id="status-asset-id" class="status-path">—</span>
         <span id="status-rig-badge" class="rig-badge rig-humanoid rig-xs"></span>
         <span id="status-metrics" class="status-metrics">1.85 m · — tris</span>
       </div>

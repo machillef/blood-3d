@@ -177,17 +177,24 @@ pub fn Stage.rig_hash(s: Stage, node: u64) -> std.json.Value {
 /// Read once for a fixed set, or resample a moving rig after changing it.
 pub fn Stage.sockets(s: Stage, node: u64, prefix: str) -> Vec<math.Transform> {
     let .Some(k) = s.cast.models[node] else { return [] }
+    let (world, _) = s.node_world(node)
+    let m = s.set.lib.models[k]
+    let (bones, _) = m.sample_pose(s.scene.nodes[node],s.scene.tick)
+    [world.mul(bones[i]) for i in 0..bones.len() if m.bones[i].name.starts_with(prefix)]
+}
+
+fn Stage.node_world(s: Stage, node: u64) -> (math.Transform, bool) {
     let at = node
     let world = local(s.scene.nodes[at],s.scene.tick)
+    let visible = !s.scene.nodes[at].hidden
     for _ in 0..s.scene.nodes.len() {
         if s.scene.nodes[at].parent == "" { break }
         let .Some(p) = s.scene.find(s.scene.nodes[at].parent) else { break }
         world = local(s.scene.nodes[p],s.scene.tick).mul(world)
+        visible = visible && !s.scene.nodes[p].hidden
         at = p
     }
-    let m = s.set.lib.models[k]
-    let (bones, _) = m.sample_pose(s.scene.nodes[node],s.scene.tick)
-    [world.mul(bones[i]) for i in 0..bones.len() if m.bones[i].name.starts_with(prefix)]
+    (world,visible)
 }
 
 /// Everything at the scene's tick. The hash covers the tick, every node and bone, and every body.

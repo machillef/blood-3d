@@ -2,45 +2,6 @@
 // Implements every gl_*, page_*, and audio_* import declared in web/src/ffi.blood.
 // Pure Blood rendering and GLB parsing; zero JS scene engines.
 
-export const BUILTIN_STYLES = {
-  "builtin:sentinel": {
-    name: "Sentinel",
-    clip: "walk_iso",
-    height: 1.85,
-    bulk: 1.0,
-    weapon_len: 1.05,
-    cloth_color: "#289ec2",
-    accent_color: "#6ce0ff",
-    armor_color: "#92a4b8",
-    trim_color: "#e8c060",
-    metal_color: "#7a8594",
-  },
-  "builtin:heavy": {
-    name: "Heavy",
-    clip: "walk_iso_heavy",
-    height: 1.98,
-    bulk: 1.24,
-    weapon_len: 1.25,
-    cloth_color: "#8046a6",
-    accent_color: "#cf8cff",
-    armor_color: "#8690a0",
-    trim_color: "#ddb25c",
-    metal_color: "#6f7785",
-  },
-  "builtin:stalker": {
-    name: "Stalker",
-    clip: "walk_iso_stalk",
-    height: 1.72,
-    bulk: 0.86,
-    weapon_len: 0.96,
-    cloth_color: "#1d6b52",
-    accent_color: "#4ef5b8",
-    armor_color: "#3b4858",
-    trim_color: "#9cb4c4",
-    metal_color: "#526274",
-  },
-};
-
 function clampScale(val) {
   if (!Number.isFinite(val) || val <= 0) return 1.0;
   return Math.max(0.1, Math.min(20.0, val));
@@ -56,40 +17,15 @@ export function computeAssetScale(asset) {
 }
 
 export function buildSceneJson(asset, { glbFile = "asset.glb", clip = "" } = {}) {
-  const id = asset?.id || "builtin:sentinel";
-  const builtin = BUILTIN_STYLES[id];
   const sc = computeAssetScale(asset);
-  const node = builtin
-    ? {
-        id: "actor",
-        position: [0, 0, 0],
-        rotation: [0, 0, 0],
-        shape: {
-          kind: "biped",
-          clip: clip || builtin.clip,
-          height: builtin.height,
-          bulk: builtin.bulk,
-          weapon_len: builtin.weapon_len,
-          cloth_color: builtin.cloth_color,
-          accent_color: builtin.accent_color,
-          armor_color: builtin.armor_color,
-          trim_color: builtin.trim_color,
-          metal_color: builtin.metal_color,
-        },
-        allow: ["overlap", "floating"],
-      }
-    : {
-        id: "actor",
-        position: [0, 0, 0],
-        rotation: [0, 0, 0],
-        scale: [sc, sc, sc],
-        shape: {
-          kind: "model",
-          file: glbFile,
-          ...(clip ? { clip } : {}),
-        },
-        allow: ["overlap", "floating"],
-      };
+  const node = {
+    id: "actor",
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [sc, sc, sc],
+    shape: { kind: "model", file: glbFile, ...(clip ? { clip } : {}) },
+    allow: ["overlap", "floating"],
+  };
 
   return {
     blood3d: 1,
@@ -112,7 +48,7 @@ export function buildSceneJson(asset, { glbFile = "asset.glb", clip = "" } = {})
   };
 }
 
-export function createStudioHost(canvas, { onError = null, onReady = null } = {}) {
+export function createStudioHost(canvas, { onError = null, onReady = null, onFrame = null } = {}) {
   const gl = canvas.getContext("webgl2", {
     antialias: false,
     alpha: false,
@@ -879,6 +815,8 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
     }
   }
 
+  let preview = null;
+  let lastUpdate = 0;
   function startLoop() {
     if (running) return;
     running = true;
@@ -887,7 +825,24 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
       if (wasm && handle && !gl.isContextLost()) {
         applyPendingResize();
         if (appliedW > 0 && appliedH > 0) {
-          wasm.b3d_web_frame(handle, now);
+          // Both paths advance the same Blood clock and fractional tick.
+          if (preview) wasm.studio_advance_to(handle, now);
+          else wasm.b3d_web_frame(handle, now);
+          if (hasLoadedScene && (preview || now - lastUpdate >= 50)) {
+            lastUpdate = now;
+            wasm.studio_preview(handle, tellBuf, 10);
+            const [time, duration, paused, x, y, z, tx, ty, tz, fov] = f32v(tellBuf, 10);
+            onFrame?.({ time, duration, paused: Boolean(paused) });
+            if (preview) {
+              try {
+                const camera = { eye: [x, y, z], target: [tx, ty, tz], fov };
+                preview({ time, duration, camera }, appliedW, appliedH);
+              } catch (error) {
+                preview = null;
+                reportError(error);
+              }
+            }
+          }
         }
       }
       rafId = requestAnimationFrame(tick);
@@ -924,7 +879,7 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
     wasm.__wasm_call_ctors?.();
     if (gl.isContextLost()) await restored();
     handle = wasm.b3d_web_create();
-    tellBuf = wasm.blood_alloc(8192, 8) >>> 0;
+    tellBuf = wasm.blood_alloc(131072, 8) >>> 0;
     gl.flush();
     applyPendingResize();
     startLoop();
@@ -980,7 +935,7 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
   function tell() {
     if (!wasm || !handle || !tellBuf) return null;
     try {
-      const n = wasm.b3d_web_tell(handle, tellBuf, 8192);
+      const n = wasm.b3d_web_tell(handle, tellBuf, 131072);
       if (!n) return null;
       return JSON.parse(str(tellBuf, n));
     } catch {
@@ -1000,6 +955,10 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
     loadScene,
     nextLoadGen: () => ++loadGen,
     isCurrentGen: (g) => g === loadGen,
+    setPreview(draw) {
+      preview = draw;
+    },
+    memoryBytes: () => wasm?.memory.buffer.byteLength,
     setParam,
     trigger,
     tell,
