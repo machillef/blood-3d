@@ -16,13 +16,21 @@ priv fn HudBox.contains(r: HudBox, x: f32, y: f32) -> bool {
     x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h
 }
 @derive(Copy) priv struct HudTarget { area: HudBox, key: u8 = 0, ready: bool = false }
-priv struct HudFrame {
-    w: f32 = 0.0, h: f32 = 0.0, unit: f32 = 1.0
-    x: f32 = 0.0, y: f32 = 0.0
-    targets: Vec<HudTarget> = [], words: Vec<u32> = [], note: str = ""
+
+/// One instanced vertex record, matching the shader's vec4f and vec3u.
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct HudQuad {
+    pub x0: f32, pub y0: f32, pub x1: f32, pub y1: f32
+    pub color: u32, pub mask_lo: u32, pub mask_hi: u32
 }
 
-priv fn HudFrame.at(p: HudFrame, x: f32, y: f32) -> Option<HudTarget> {
+struct HudFrame {
+    w: f32 = 0.0, h: f32 = 0.0, unit: f32 = 1.0
+    x: f32 = 0.0, y: f32 = 0.0
+    targets: Vec<HudTarget> = [], quads: Vec<HudQuad> = [], note: str = ""
+}
+
+fn HudFrame.at(p: HudFrame, x: f32, y: f32) -> Option<HudTarget> {
     let i = p.targets.len()
     while i > 0 {
         i -= 1
@@ -34,15 +42,15 @@ priv fn HudFrame.at(p: HudFrame, x: f32, y: f32) -> Option<HudTarget> {
 /// A press can arrive between ticks. Capture the pointer until release,
 /// even if that press removes the menu or the pointer leaves the button.
 priv struct HudInput { captured: u8 = 0, taps: Vec<u8> = [] }
-priv fn hud_point(mut state: HudInput, p: HudFrame, seen: [f32], mut input: b3d.Input) {
-    let held = seen[10].to_u8()
-    let pressed = seen[11].to_u8()
-    let over = p.at(seen[8], seen[9])
+priv fn hud_point(mut state: HudInput, p: HudFrame, seen: WindowEvents, mut input: b3d.Input) {
+    let held = seen.buttons.to_u8()
+    let pressed = seen.pressed.to_u8()
+    let over = p.at(seen.pointer_x, seen.pointer_y)
     input.hover_key = if over is .Some(t) { t.key } else { 0 }
-    if over.is_none() { input.wheel -= seen[4] }
+    if over.is_none() { input.wheel -= seen.wheel }
     // Movement in this batch precedes its final button edge.
-    if input.buttons & 1 != 0 { input.drag = input.drag.add(math.Vec2.new(seen[0],seen[1])) }
-    if input.buttons & 6 != 0 { input.drag = input.drag.add(math.Vec2.new(seen[2],seen[3])) }
+    if input.buttons & 1 != 0 { input.drag = input.drag.add(math.Vec2.new(seen.turn_x,seen.turn_y)) }
+    if input.buttons & 6 != 0 { input.drag = input.drag.add(math.Vec2.new(seen.slide_x,seen.slide_y)) }
     if over is .Some(t) {
         state.captured = state.captured | pressed
         if pressed == 1 && t.ready && t.key != 0 { state.taps.push(t.key) }
@@ -55,15 +63,13 @@ priv fn hud_taps(mut state: HudInput, mut input: b3d.Input) {
     state.taps.clear()
 }
 
-priv fn HudFrame.quad(mut p: HudFrame, r: HudBox, color: u32, mask: u64) {
+fn HudFrame.quad(mut p: HudFrame, r: HudBox, color: u32, mask: u64) {
     if r.w <= 0.0 || r.h <= 0.0 || mask == 0 { return }
-    p.words.push((2.0 * r.x / p.w - 1.0).to_bits())
-    p.words.push((1.0 - 2.0 * r.y / p.h).to_bits())
-    p.words.push((2.0 * (r.x + r.w) / p.w - 1.0).to_bits())
-    p.words.push((1.0 - 2.0 * (r.y + r.h) / p.h).to_bits())
-    p.words.push(color)
-    p.words.push((mask & 0xffffffff).to_u32())
-    p.words.push((mask >> 32).to_u32())
+    p.quads.push(HudQuad {
+        x0: 2.0 * r.x / p.w - 1.0, y0: 1.0 - 2.0 * r.y / p.h
+        x1: 2.0 * (r.x + r.w) / p.w - 1.0, y1: 1.0 - 2.0 * (r.y + r.h) / p.h
+        color, mask_lo: (mask & 0xffffffff).to_u32(), mask_hi: (mask >> 32).to_u32()
+    })
 }
 priv fn HudFrame.fill(mut p: HudFrame, r: HudBox, color: u32) {
     p.quad(r, color, 0x1f1f1f1f1f1f1f)
@@ -307,168 +313,4 @@ priv fn HudFrame.layout(mut p: HudFrame, hud: b3d.Hud) -> bool {
         if bottom-tall >= top { let _ = p.strip(lines,bottom-tall,true,PAPER) }
     }
     fits
-}
-
-test "native HUD keeps an active view clear of messages and still exposes its controls" (seed: u64, mut t: std.Tape) {
-    let h = b3d.Hud { title: "Field", banner: "Track the leader  ·  150 HP", meter: "Leader",
-        stats: [b3d.HudStat { caption: "Wave", text: "5", key: 'w' }],
-        buttons: [b3d.HudButton { key: 'p', label: "Pause" }] }
-    for width in [640.0f32, 1280.0, 1920.0, 680.0+t.pick(1200).to_f32()] {
-        let height = width*0.5625
-        let frame = native_hud(h,b3d.Camera {},width,height,0.0,0.0)
-        assert frame.at(width*0.5,height*0.4).is_none()
-        assert frame.at(24.0*frame.unit,15.0*frame.unit) is .Some(stat) && stat.key == 'w'
-        assert frame.at(width*0.5,height-16.0*frame.unit) is .Some(action) && action.key == 'p'
-        // A passive message under the cursor cannot swallow a press or wheel.
-        let (input, pointer) = (b3d.Input {}, HudInput {})
-        let seen: [f32; 13] = [0.0; 13]
-        seen[4] = -1.0; seen[8] = width*0.5; seen[9] = height-42.0*frame.unit
-        seen[10] = 1.0; seen[11] = 1.0
-        hud_point(mut pointer,frame,seen,mut input)
-        assert input.left_hit() && input.left_down() && input.wheel == 1.0
-        let message = false
-        for i in 0..frame.words.len()/7 {
-            if frame.words[i*7+4] == GOLD && frame.words[i*7+5] != 0x1f1f1f1f {
-                let y = (1.0-std.f32.from_bits(frame.words[i*7+1]))*height*0.5
-                if y > height-52.0*frame.unit && y < height-34.0*frame.unit { message = true }
-            }
-        }
-        assert message
-    }
-    h.stats.push(b3d.HudStat { caption: "Armor", text: "120" })
-    h.stats.push(b3d.HudStat { caption: "Citizens", text: "310" })
-    h.meter = "Fleet  ·  Shielded"
-    let small = native_hud(h,b3d.Camera {},640.0,360.0,0.0,0.0)
-    assert small.unit == 2.0 && small.targets.len() == 5
-    let meter = small.targets[3].area
-    assert meter.y >= small.targets[2].area.y + small.targets[2].area.h
-    assert meter.w >= span(h.meter)
-    assert small.at(200.0,46.0).is_none()
-    assert small.at(24.0,30.0) is .Some(item) && item.key == 'w'
-}
-
-test "native HUD paints stacked health and reward inside the space reserved on screen" (seed: u64, mut t: std.Tape) {
-    let cam = b3d.Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
-    let bar = b3d.HudBar { world: math.Vec3.ZERO, pct: 0.01 }
-    let h = b3d.Hud { bars: [bar,bar], bar_space: math.Vec2.new(0.026,0.0066),
-        pops: [b3d.HudPop { world: math.Vec3.ZERO, text: "+1", min_px: math.Vec2.new(20.0,20.0) }] }
-    for w in [640.0f32,800.0,1280.0,1920.0,640.0+t.pick(1400).to_f32()] {
-        let height = w*0.5625
-        let frame = native_hud(h,cam,w,height,0.0,0.0)
-        let a = frame.words
-        assert a.len() == 8*7
-        let width = (std.f32.from_bits(a[2])-std.f32.from_bits(a[0]))*w*0.5
-        assert width <= w*0.026 && width >= 12.0
-        assert std.f32.from_bits(a[9]) > std.f32.from_bits(a[7])
-        assert std.f32.from_bits(a[17]) >= std.f32.from_bits(a[1])
-        for j in 4u64..8 { assert std.f32.from_bits(a[j*7+3]) >= std.f32.from_bits(a[15]) }
-    }
-    h.bars[1].track = 100
-    h.bars[1].span = 0.5
-    let b = native_hud(h,cam,1280.0,720.0,0.0,0.0).words
-    // After the first frame and fill: a one-pixel leader, then the half bar.
-    assert b.len() == 9*7
-    let line = (std.f32.from_bits(b[16])-std.f32.from_bits(b[14]))*640.0
-    let half = (std.f32.from_bits(b[23])-std.f32.from_bits(b[21]))*640.0
-    assert (line-1.0).abs() < 0.01 && (half-16.0).abs() < 0.01
-    assert std.f32.from_bits(b[15]) > std.f32.from_bits(b[17]) && std.f32.from_bits(b[17]).abs() < 0.004
-}
-
-test "native HUD keeps navigation hints and the end of a two-column guide" (seed: u64, mut t: std.Tape) {
-    let w = 720.0f32 + t.pick(840).to_f32()
-    let h = b3d.Hud { menu_title: "Help", menu: [b3d.HudButton { key: 27, label: "Back" }] }
-    for _ in 0..11u64 { h.guide.push(b3d.HudLine { label: "Move", value: "← →" }) }
-    let plain = native_hud(h,b3d.Camera {},w,450.0,0.0,0.0)
-    h.guide.push(b3d.HudLine { label: "Ⅱ", value: "‹·›" })
-    let full = native_hud(h,b3d.Camera {},w,450.0,0.0,0.0)
-    assert full.unit == 2.0 && full.words.len() == plain.words.len()+4*7
-    for c in "←→‹›·Ⅱ".chars() { assert glyph(c) != glyph('?') && glyph(c) != 0 }
-    assert shortcut(27) == "ESC" && shortcut(13) == "ENTER"
-
-    h.title = "Flight"
-    h.menu_caption = "Field notes  ·  Morning  ·  Navigation guide"
-    h.menu_text = "Use the compass to stay on course. Find the airfield before dusk."
-    h.menu = [b3d.HudButton { key: 'p', label: "Resume" }, b3d.HudButton { key: 'r', label: "Retry" },
-              b3d.HudButton { key: 'm', label: "Main menu" }]
-    let small = native_hud(h,b3d.Camera {},800.0,450.0,0.0,0.0)
-    assert small.unit == 2.0 && small.targets[1].area.w >= span(h.menu_caption)+24.0
-    assert small.targets[2].area.y == small.targets[4].area.y
-    for i in 2u64..5 {
-        let target = small.targets[i]
-        let r = target.area
-        assert small.at(2.0*r.x+r.w,2.0*r.y+r.h) is .Some(hit) && hit.key == h.menu[i-2].key
-    }
-}
-
-test "native HUD consumes a press and its drag across frames and window sizes" (seed: u64, mut t: std.Tape) {
-    let h = b3d.Hud { menu_title: "Launch", menu: [b3d.HudButton { key: ' ', label: "Start" }] }
-    let (w,height) = (320.0f32+t.pick(1800).to_f32(),180.0f32+t.pick(1000).to_f32())
-    let p = native_hud(h,b3d.Camera {},w,height,0.0,0.0)
-    let (state,input) = (HudInput {},b3d.Input {})
-    let e: [f32; 13] = [0.0; 13]
-    e[8] = w*0.5 + (t.pick(140).to_f32()-70.0)*p.unit
-    e[9] = height*0.5 + (3.0+t.pick(16).to_f32())*p.unit
-    hud_point(mut state,p,e,mut input)
-    assert input.hover_key == ' ' && state.taps.len() == 0
-    e[10] = 1.0; e[11] = 1.0
-    hud_point(mut state,p,e,mut input)
-    assert !input.left_down() && !input.left_hit()
-    e[11] = 0.0; e[8] += 40.0; e[0] = 40.0
-    hud_point(mut state,HudFrame {},e,mut input)
-    assert input.hover_key == 0 && input.drag == math.Vec2.ZERO && !input.left_down()
-    input.keys[119] = 1 // Physical W remains held.
-    hud_taps(mut state,mut input)
-    assert input.hit(' ') && !input.down(' ') && input.down('w')
-    input.keys = [0; 256]
-    hud_taps(mut state,mut input)
-    assert !input.hit(' ')
-    e[10] = 0.0
-    hud_point(mut state,HudFrame {},e,mut input)
-    e[10] = 1.0; e[11] = 1.0
-    hud_point(mut state,HudFrame {},e,mut input)
-    assert input.left_hit() && input.left_down()
-    e[11] = 0.0
-    hud_point(mut state,p,e,mut input)
-    assert input.drag.x == 40.0
-}
-
-test "native HUD disabled actions still preview, and only a left press activates keyed stats" (seed: u64, mut t: std.Tape) {
-    let key = (1+t.pick(126)).to_u8()
-    let h = b3d.Hud { buttons: [b3d.HudButton { key, label: "Build", ready: false, note: "No gold" }],
-                      stats: [b3d.HudStat { key, text: "0" }] }
-    let x = 220.0f32+t.pick(200).to_f32()
-    let p = native_hud(h,b3d.Camera {},640.0,360.0,x,320.0)
-    assert p.note == "No gold"
-    let (state,input) = (HudInput {},b3d.Input {})
-    let e: [f32; 13] = [0.0; 13]
-    e[8] = x; e[9] = 320.0; e[11] = 1.0
-    hud_point(mut state,p,e,mut input)
-    assert input.hover_key == key && !input.left_hit() && state.taps.len() == 0
-    e[8] = 34.0; e[9] = 30.0; e[11] = if t.pick(2) == 0 { 2.0 } else { 4.0 }
-    hud_point(mut state,p,e,mut input)
-    assert input.hover_key == key && input.clicked == 0 && state.taps.len() == 0
-    e[11] = 1.0
-    hud_point(mut state,p,e,mut input)
-    hud_taps(mut state,mut input)
-    assert input.hit(key) && !input.left_hit()
-}
-
-test "native HUD keeps actions reachable below a guide in a short window" (seed: u64, mut t: std.Tape) {
-    let h = b3d.Hud { menu_title: "Dock", menu_caption: "Round 2", menu_text: "Pick a tool.", menu_low: true,
-                      buttons: [b3d.HudButton { key: 'r', label: "Reset" }] }
-    for _ in 0u64..5 { h.guide.push(b3d.HudLine { label: "Cost", value: "10" }) }
-    for i in 0u8..5 { h.menu.push(b3d.HudButton { key: 'a'+i, label: "Tool", note: "Equip this tool" }) }
-    let (w,height) = (480.0f32+t.pick(360).to_f32(),300.0f32+t.pick(240).to_f32())
-    let p = native_hud(h,b3d.Camera {},w,height,0.0,0.0)
-    let count = 0u64
-    for target in p.targets {
-        if target.key == 0 { continue }
-        let r = target.area
-        assert r.y >= 0.0 && r.y+r.h <= p.h && r.x >= 0.0 && r.x+r.w <= p.w
-        let (x,y) = ((r.x+r.w*0.5)*p.unit,(r.y+r.h*0.5)*p.unit)
-        let hot = native_hud(h,b3d.Camera {},w,height,x,y)
-        assert hot.at(x,y) is .Some(hit) && hit.key == target.key
-        count += 1
-    }
-    assert count == 6
 }

@@ -40,6 +40,7 @@ static WGPUBuffer sprite_view;
 static WGPUBindGroup sprite_group;
 static WGPUColor sprite_clear;
 static WGPUPipelineLayout scene;
+static size_t draws_cap, draw_looks_cap;
 static uint32_t width, height, *draws, *draw_looks, draw_count, passes, smooth_floor, silhouettes, blended;
 enum { MARKED = 1, BLENDED = 2, PRIORITY_MARK = 4 };  // DEPTH_CLASS in frame.blood
 static int rebind;
@@ -345,6 +346,18 @@ static int light_lamps(uint32_t n) {
   return 1;
 }
 
+// b3d_begin bounds both counts by the shader's part limit before growing.
+static int reserve_draw_words(uint32_t **words, size_t *capacity, size_t need) {
+  if (need <= *capacity) return 1;
+  size_t cap = *capacity ? *capacity * 2 : 256;
+  if (cap < need) cap = need;
+  uint32_t *next = realloc(*words, cap * sizeof *next);
+  if (!next) return 0;
+  *words = next;
+  *capacity = cap;
+  return 1;
+}
+
 uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const float *p, size_t np, const float *j, size_t nj, const uint32_t *d, size_t nd, const uint32_t *tree, size_t nt) {
   if (!w || !h) return fail("picture size must be at least 1x1");
   if (lamps > 8) return fail("too many lamps");
@@ -369,14 +382,10 @@ uint32_t b3d_begin(uint32_t w, uint32_t h, uint32_t lamps, uint32_t floor, const
   smooth_floor = floor;
   if (np) wgpuQueueWriteBuffer(queue, parts, 0, p, np * 4);
   if (nj) wgpuQueueWriteBuffer(queue, joints, 0, j, nj * 4);
-  void *next_draws = realloc(draws, nd * 4 + 4);
-  if (!next_draws) return fail("out of memory");
-  draws = next_draws;
-  memcpy(draws, d, nd * 4);
+  if (!reserve_draw_words(&draws, &draws_cap, nd) ||
+      !reserve_draw_words(&draw_looks, &draw_looks_cap, nd / DRAW)) return fail("out of memory");
+  if (nd) memcpy(draws, d, nd * sizeof *draws);
   draw_count = nd / DRAW;
-  void *next_looks = realloc(draw_looks, draw_count * 4 + 4);
-  if (!next_looks) return fail("out of memory");
-  draw_looks = next_looks;
   silhouettes = blended = 0;
   for (uint32_t i = 0; i < draw_count; i++) {
     draw_looks[i] = look_of(draws + i * DRAW + 3);
@@ -505,7 +514,7 @@ static void mapped(WGPUMapAsyncStatus s, WGPUStringView m, void *x, void *y) { *
 // HUD glyphs use straight alpha. Neither uses the scene bindings.
 static int batch(Batch *b, const char *wgsl, size_t len, const void *words, size_t n) {
   int image = b == &sprites;
-  uint32_t stride = image ? 12 : 7;
+  uint32_t stride = image ? 12 : sizeof(HudQuad) / sizeof(uint32_t);
   b->count = 0;
   if (!device || n % stride || n > ROOM / 4) return fail("invalid screen batch");
   if (!n) return 1;
@@ -538,8 +547,12 @@ static int batch(Batch *b, const char *wgsl, size_t len, const void *words, size
   return !error[0];
 }
 
-uint32_t b3d_overlay(const char *wgsl, size_t len, const uint32_t *words, size_t n) {
-  return batch(&overlay, wgsl, len, words, n);
+uint32_t b3d_overlay(const char *wgsl, size_t len, const HudQuad *quads, size_t count) {
+  if (count > ROOM / sizeof *quads) {
+    overlay.count = 0;
+    return fail("invalid screen batch");
+  }
+  return batch(&overlay, wgsl, len, quads, count * sizeof *quads / sizeof(uint32_t));
 }
 
 // Two vec4s for the shader, then an optional opaque clear colour. The bind
@@ -703,6 +716,7 @@ void b3d_close(void) {
   add_pipe = NULL;
   module = NULL, scene = NULL;
   draws = draw_looks = NULL;
+  draws_cap = draw_looks_cap = 0;
   width = height = draw_count = lamp_count = passes = smooth_floor = 0;
   rebind = 0;
 }

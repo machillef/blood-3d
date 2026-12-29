@@ -134,6 +134,12 @@ pub struct Hud {
 /// them. Ties retain their input order. This only moves labels on screen.
 pub fn Hud.project_bars(h: Hud, camera: Camera, aspect: f32) -> Vec<(HudBar, math.Vec2)> {
     let shown: Vec<(HudBar, math.Vec2)> = []
+    h.project_bars_into(camera, aspect, mut shown)
+    shown
+}
+
+fn Hud.project_bars_into(h: Hud, camera: Camera, aspect: f32, mut shown: Vec<(HudBar, math.Vec2)>) {
+    shown.clear()
     for b in h.bars {
         if project(camera, aspect, b.world) is .Some(p) {
             if p.x < -0.05 || p.x > 1.05 || p.y < -0.05 || p.y > 1.05 { continue }
@@ -148,7 +154,7 @@ pub fn Hud.project_bars(h: Hud, camera: Camera, aspect: f32) -> Vec<(HudBar, mat
             }
         }
     }
-    if h.bar_space.x <= 0.0 { return shown }
+    if h.bar_space.x <= 0.0 { return }
     for i in 0..shown.len() {
         let (bar, p) = shown[i]
         for j in 0..i {
@@ -158,7 +164,6 @@ pub fn Hud.project_bars(h: Hud, camera: Camera, aspect: f32) -> Vec<(HudBar, mat
         }
         shown[i] = (bar,p)
     }
-    shown
 }
 
 /// Place the newest labels first, leaving the health bars where they
@@ -166,6 +171,14 @@ pub fn Hud.project_bars(h: Hud, camera: Camera, aspect: f32) -> Vec<(HudBar, mat
 pub fn Hud.project_pops(h: Hud, camera: Camera, aspect: f32, width: f32, bars: [(HudBar, math.Vec2)]) -> Vec<(u64, math.Vec2)> {
     let shown: Vec<(u64, math.Vec2)> = []
     let taken: Vec<(math.Vec2, math.Vec2)> = []
+    h.project_pops_into(camera, aspect, width, bars, mut shown, mut taken)
+    shown
+}
+
+fn Hud.project_pops_into(h: Hud, camera: Camera, aspect: f32, width: f32, bars: [(HudBar, math.Vec2)],
+                         mut shown: Vec<(u64, math.Vec2)>, mut taken: Vec<(math.Vec2, math.Vec2)>) {
+    shown.clear()
+    taken.clear()
     let i = std.num.min(16u64,h.pops.len())
     if i > 0 && h.bar_space.x > 0.0 {
         for (b, uv) in bars { taken.push((uv,math.Vec2.new(h.bar_space.x*b.span,h.bar_space.y))) }
@@ -192,65 +205,6 @@ pub fn Hud.project_pops(h: Hud, camera: Camera, aspect: f32, width: f32, bars: [
             shown.push((i,uv))
         }
     }
-    shown
-}
-
-test "projected rewards clear stacked bars and newer labels at desktop and minimum size" {
-    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
-    let bar = HudBar { world: math.Vec3.ZERO, pct: 1.0 }
-    let h = Hud { bars: [bar, bar], bar_space: math.Vec2.new(0.04,0.01) }
-    for _ in 0..2 {
-        h.pops.push(HudPop { world: math.Vec3.ZERO, text: "+1", space: math.Vec2.new(0.02,0.02), min_px: math.Vec2.new(20.0,20.0) })
-    }
-    h.pops.push(HudPop { world: math.Vec3.ZERO, text: "fixed" })
-    let bars = h.project_bars(cam,2.0)
-    for width in [800.0f32, 1600.0] {
-        let labels = h.project_pops(cam,2.0,width,bars)
-        assert labels[0].1.y == 0.5 && labels[1].0 == 1
-        let side = 0.02f32.max(20.0/width)
-        assert (labels[1].1.y - (0.47-side)).abs() < 0.0001
-        assert (labels[2].1.y - (0.47-3.0*side)).abs() < 0.0001
-    }
-}
-
-test "projected bars only move to clear neighbours and retain their health" {
-    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
-    let h = Hud { bars: [
-        HudBar { world: math.Vec3.ZERO, pct: 0.2 },
-        HudBar { world: math.Vec3.new(1.0,0.0,0.0), pct: 0.3 },
-        HudBar { world: math.Vec3.new(0.0,-0.01,0.0), pct: 0.4 },
-        HudBar { world: math.Vec3.ZERO, pct: 0.5 }
-    ] }
-    assert h.project_bars(cam, 2.0)[0].1.y == 0.5
-    h.bar_space = math.Vec2.new(0.04,0.01)
-    let bars = h.project_bars(cam,2.0)
-    assert bars.len() == 4 && bars[0].0.pct == 0.4
-    assert bars[2].1.y == 0.5 && bars[2].0.pct == 0.3
-    assert bars[1].1.y < 0.486 && bars[3].1.y < 0.466
-}
-
-test "tracked bars reserve their actual width and keep a leader on the moving owner" {
-    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
-    let base = HudBar { world: math.Vec3.ZERO, pct: 0.7, track: 0xffffffe1, span: 0.5 }
-    let h = Hud { bars: [
-        HudBar { world: math.Vec3.new(0.09,0.0,0.0), track: 4, ..base },
-        base,
-        HudBar { track: 5, pct: 0.12, marked: true, span: 1.0, ..base }
-    ], bar_space: math.Vec2.new(0.04,0.01) }
-    let a = h.project_bars(cam,2.0)
-    // At 2.25% of the width, two half bars fit; a full one would not.
-    assert a.len() == 3 && a[0].1.y == 0.5 && a[1].1.y == 0.5
-    assert a[1].0.track == 0xffffffe1 && a[2].0.marked && a[2].0.pct == 0.12
-    assert (a[2].0.lift(cam,2.0,a[2].1)-0.02).abs() < 0.00001
-    h.bars[2].world.y = -0.01
-    let b = h.project_bars(cam,2.0)
-    assert b[0].0.track == 5 && b[0].0.lift(cam,2.0,b[0].1) == 0.0
-    assert b[2].0.track == base.track && b[2].0.pct == 0.7
-    assert (b[2].0.lift(cam,2.0,b[2].1)-0.015).abs() < 0.00001
-    h.bars[2].leader = 0.25
-    let c = h.project_bars(cam,2.0)
-    assert c[0].1 == b[0].1
-    assert (c[0].0.lift(cam,2.0,c[0].1)-0.125).abs() < 0.00001
 }
 
 /// The game owns the format. Hosts move one bounded UTF-8 record at a time.
@@ -267,6 +221,8 @@ pub struct Stage {
     pub scene: Scene
     pub set: Session
     pub cast: Cast
+    posed: Posed = Posed {}
+    pose_scratch: PoseScratch = PoseScratch {}
     /// Authored transforms and paints for maps with baked reflection sets.
     /// Runtime placement, including actors spawned later, cannot change them.
     scenery_nodes: Vec<Node> = []

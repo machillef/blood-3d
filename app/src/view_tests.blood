@@ -1,0 +1,48 @@
+namespace b3d_app
+
+test "a paused viewer keeps drawing beyond the multi-pass pixel limit" (seed: u64, mut t: std.Tape) {
+    assert view_passes(4096,4096,false) == 24
+    assert view_passes(4097,4096,false) == 1
+    assert view_passes(7680,4320,false) == 1
+    assert view_passes(5120,1440,false) == 24
+    assert view_passes(5120,1440,true) == 1
+}
+
+test "WindowEvents matches the native ABI" (seed: u64, mut t: std.Tape) {
+    assert abi.C.c_decl(Option<WindowEvents>.None) == r#"typedef struct WindowEvents {
+    float turn_x;
+    float turn_y;
+    float slide_x;
+    float slide_y;
+    float wheel;
+    uint32_t last_key;
+    float width;
+    float height;
+    float pointer_x;
+    float pointer_y;
+    uint32_t buttons;
+    uint32_t pressed;
+    int32_t edge;
+} WindowEvents;
+_Static_assert(sizeof(WindowEvents) == 52, "WindowEvents: size");
+_Static_assert(_Alignof(WindowEvents) == 4, "WindowEvents: align");
+_Static_assert(offsetof(WindowEvents, turn_x) == 0, "WindowEvents.turn_x: offset");
+_Static_assert(offsetof(WindowEvents, turn_y) == 4, "WindowEvents.turn_y: offset");
+_Static_assert(offsetof(WindowEvents, slide_x) == 8, "WindowEvents.slide_x: offset");
+_Static_assert(offsetof(WindowEvents, slide_y) == 12, "WindowEvents.slide_y: offset");
+_Static_assert(offsetof(WindowEvents, wheel) == 16, "WindowEvents.wheel: offset");
+_Static_assert(offsetof(WindowEvents, last_key) == 20, "WindowEvents.last_key: offset");
+_Static_assert(offsetof(WindowEvents, width) == 24, "WindowEvents.width: offset");
+_Static_assert(offsetof(WindowEvents, height) == 28, "WindowEvents.height: offset");
+_Static_assert(offsetof(WindowEvents, pointer_x) == 32, "WindowEvents.pointer_x: offset");
+_Static_assert(offsetof(WindowEvents, pointer_y) == 36, "WindowEvents.pointer_y: offset");
+_Static_assert(offsetof(WindowEvents, buttons) == 40, "WindowEvents.buttons: offset");
+_Static_assert(offsetof(WindowEvents, pressed) == 44, "WindowEvents.pressed: offset");
+_Static_assert(offsetof(WindowEvents, edge) == 48, "WindowEvents.edge: offset");
+"#
+    assert std.mem.size_of<WindowEvents>() == 52
+    let drag = 1.0f32 + t.pick(100).to_f32()
+    let cam = b3d.Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let moved = steer(cam, WindowEvents { slide_x: drag, height: 200.0 })
+    assert (moved.target.x + drag * 0.01).abs() < 0.00001 && moved.target.y == 0.0
+}

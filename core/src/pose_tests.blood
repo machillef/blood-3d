@@ -1,0 +1,51 @@
+namespace b3d
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn steady_pose(scene: Scene, lib: Library, cast: Cast, mut out: Posed, mut scratch: PoseScratch) {
+    pose_frame_into(scene,lib,cast,false,mut out,mut scratch)
+}
+
+test "live posing reuses the parent walk, blended skin and rigid draw buffers" {
+    let lib = Library.new()
+    lib.models.push(read_glb(bending_strip())?)
+    let .Some(cube) = build_shape(.Box { size: math.Vec3.ONE, bevel: 0.0 }) else { assert false; return }
+    lib.models.push(move cube)
+    let rain = Rain { size: math.Vec3.ONE, drops: 1, splash: 0.1 }
+    let .Some(drops) = build_shape(.Rain(rain)) else { assert false; return }
+    lib.models.push(move drops)
+    let cast = Cast { models: [.Some(0), .Some(1), .Some(2)], troubles: [] }
+    let s = Scene { name: "reuse", nodes: [
+        Node { id: "strip", parent: "box", shape: .Model { file: "strip.glb", clip: "Bend", blend_clip: "Bend", blend: 0.25 } }
+        Node { id: "box", position: math.Vec3.X, shape: .Box { size: math.Vec3.ONE, bevel: 0.0 } }
+        Node { id: "rain", parent: "box", shape: .Rain(rain) }
+    ] }
+    let (out, scratch) = (Posed {}, PoseScratch {})
+    pose_frame_into(s,lib,cast,true,mut out,mut scratch)
+    assert out.hash != "" && out.draws.len() == 3 && out.joints.len() == 3
+    let first = out.joints[1].x_axis
+    s.tick = 30
+    s.nodes[1].position = math.Vec3.Y
+    steady_pose(s,lib,cast,mut out,mut scratch)
+    assert out.hash == "" && out.worlds[0].translation == math.Vec3.Y
+    assert out.draws.len() == 3 && out.joints.len() == 3 && first.distance(out.joints[1].x_axis) > 1.0
+    assert out.draws[0].joints == .Some(0) && out.draws[1].joints.is_none()
+    pose_frame_into(s,lib,cast,true,mut out,mut scratch)
+    let fresh = pose(s,lib,cast)
+    assert out.hash == fresh.hash && out.shown == fresh.shown && out.worlds == fresh.worlds
+    assert out.joints == fresh.joints && out.shower == .Some(2) && out.shower == fresh.shower
+    assert out.draws.len() == fresh.draws.len()
+    for i in 0..fresh.draws.len() {
+        let (a,b) = (out.draws[i],fresh.draws[i])
+        assert a.node == b.node && a.model == b.model && a.mesh == b.mesh && a.part == b.part
+        assert a.world == b.world && a.joints == b.joints
+    }
+
+    let small = Scene { name: "box only", nodes: [s.nodes[1].clone()] }
+    steady_pose(small,lib,Cast { models: [.Some(1)], troubles: [] },mut out,mut scratch)
+    assert out.hash == "" && out.shown == [true] && out.worlds == [math.Transform.from_translation(math.Vec3.Y)]
+    assert out.draws.len() == 1 && out.draws[0].node == 0 && out.draws[0].model == 1
+    assert out.joints.len() == 0 && out.shower.is_none()
+    s.nodes[1].hidden = true
+    steady_pose(s,lib,cast,mut out,mut scratch)
+    assert !out.shown[0] && out.draws.len() == 0 && out.joints.len() == 0
+}

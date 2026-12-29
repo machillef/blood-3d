@@ -1,0 +1,96 @@
+/// Reusable buffers for the browser's tab-separated HUD rows and projected labels.
+namespace b3d
+
+pub struct HudBuffers {
+    pub stats: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub buttons: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub menu: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub guide: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub style: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub colors: std.bytes.Bytes = std.bytes.Bytes.new()
+    pub bar_data: Vec<f32> = []
+    pub bars: Vec<(HudBar, math.Vec2)> = []
+    pub labels: Vec<(u64, math.Vec2)> = []
+    taken: Vec<(math.Vec2, math.Vec2)> = []
+}
+
+priv fn format_hex_into(mut out: std.bytes.Bytes, color: u32) {
+    out.push_byte('#')
+    out.push_hex((color & 0xffffff).to_u64(), 6, .Lower)
+}
+
+priv fn format_buttons_into(mut out: std.bytes.Bytes, buttons: [HudButton]) {
+    out.clear()
+    for b in buttons {
+        out.push_u64(b.key.to_u64())
+        out.push_str("\t"); out.push_str(b.label)
+        out.push_str("\t"); out.push_str(b.price)
+        out.push_str("\t"); out.push_str(b.note)
+        out.push_str("\t"); out.push_u64(b.icon.to_u64())
+        out.push_str(if b.ready { "\t1\n" } else { "\t0\n" })
+    }
+}
+
+priv fn format_stats_into(mut out: std.bytes.Bytes, stats: [HudStat]) {
+    out.clear()
+    for t in stats {
+        out.push_u64(t.key.to_u64())
+        out.push_str("\t"); out.push_str(t.text)
+        out.push_str("\t\t"); out.push_str(t.caption)
+        out.push_str("\t"); out.push_u64(t.icon.to_u64())
+        out.push_str("\t1\t")
+        format_hex_into(mut out, t.color)
+        out.push_str("\n")
+    }
+}
+
+priv fn format_guide_into(mut out: std.bytes.Bytes, guide: [HudLine]) {
+    out.clear()
+    for line in guide {
+        out.push_str("0\t"); out.push_str(line.label)
+        out.push_str("\t"); out.push_str(line.value)
+        out.push_str("\t"); out.push_str(line.note)
+        out.push_str("\t"); out.push_u64(line.icon.to_u64())
+        out.push_str("\t\n")
+    }
+}
+
+priv fn pack_bars_into(mut out: Vec<f32>, bars: [(HudBar, math.Vec2)], camera: Camera, aspect: f32) {
+    out.clear()
+    for (b, uv) in bars {
+        out.push(uv.x); out.push(uv.y); out.push(b.pct.max(0.0).min(1.0))
+        out.push(((b.color >> 16) & 255).to_f32() / 255.0)
+        out.push(((b.color >> 8) & 255).to_f32() / 255.0)
+        out.push((b.color & 255).to_f32() / 255.0)
+        out.push(if b.lost > 0.0 { (b.pct + b.lost).max(0.0).min(1.0) } else { 0.0 })
+        out.push(if b.marked { 1.0 } else { 0.0 })
+        // Split the identifier so both halves survive the f32 transfer.
+        out.push((b.track & 65535).to_f32()); out.push((b.track >> 16).to_f32())
+        out.push(b.span); out.push(b.lift(camera, aspect, uv))
+    }
+}
+
+pub fn HudBuffers.pack(mut buf: HudBuffers, hud: Hud, camera: Camera, aspect: f32, width: f32) {
+    format_stats_into(mut buf.stats, hud.stats)
+    format_buttons_into(mut buf.buttons, hud.buttons)
+    buf.style.clear()
+    if hud.menu_title != "" || hud.menu.len() > 0 {
+        format_buttons_into(mut buf.menu, hud.menu)
+        format_guide_into(mut buf.guide, hud.guide)
+        buf.style.push_str(if hud.menu_low { "low" } else { "middle" })
+        if hud.menu_style != "" { buf.style.push_str(" "); buf.style.push_str(hud.menu_style) }
+    } else {
+        buf.menu.clear()
+        buf.guide.clear()
+    }
+
+    hud.project_bars_into(camera, aspect, mut buf.bars)
+    pack_bars_into(mut buf.bar_data, buf.bars, camera, aspect)
+    hud.project_pops_into(camera, aspect, width, buf.bars, mut buf.labels, mut buf.taken)
+    // Place newest first, then paint oldest first. Each #rrggbb occupies seven bytes.
+    buf.labels.reverse()
+    buf.colors.clear()
+    for (index, _) in buf.labels {
+        format_hex_into(mut buf.colors, hud.pops[index].color)
+    }
+}
