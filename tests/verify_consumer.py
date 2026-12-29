@@ -35,6 +35,8 @@ if args.browser:
 
 with tempfile.TemporaryDirectory() as folder:
     project = Path(folder) / "New game"
+    # Blood keeps a store per workspace path. Delete this one with its workspace.
+    os.environ["BLOOD_DB"] = str(Path(folder) / "store")
     subprocess.run([ROOT / "tools/new-game.sh", "--external", project, "probe", "Probe"], check=True)
     os.chdir(project)
 
