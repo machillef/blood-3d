@@ -58,7 +58,19 @@ pub fn Library.cast(mut lib: Library, s: Scene, dir: str) -> Cast needs { std.sy
 /// One mesh part to draw. `joints` is where its skin starts in the list of joints.
 @derive(Copy)
 pub struct Draw { pub node: u64, pub model: u64, pub mesh: u64, pub part: u64, pub world: math.Transform, pub joints: Option<u64> }
-pub struct Posed { pub shown: Vec<bool>, pub worlds: Vec<math.Transform>, pub draws: Vec<Draw>, pub joints: Vec<math.Transform>, pub hash: str, pub shower: Option<u64> = .None }
+pub struct Posed {
+    pub shown: Vec<bool> = [], pub worlds: Vec<math.Transform> = []
+    pub draws: Vec<Draw> = [], pub joints: Vec<math.Transform> = []
+    pub hash: str = "", pub shower: Option<u64> = .None
+}
+
+/// Reuse the parent walk and the two local poses needed for crossfades.
+pub struct PoseScratch {
+    ready: Vec<bool> = [], chain: Vec<u64> = []
+    a: LocalPose = LocalPose { moves: [], turns: [], scales: [] }
+    b: LocalPose = LocalPose { moves: [], turns: [], scales: [] }
+    bones: Vec<math.Transform> = []
+}
 
 fn orientation(degrees: math.Vec3) -> math.Quat {
     let e = degrees.scale(PI / 180.0)
@@ -119,23 +131,34 @@ priv fn Model.clip_at(m: Model, name: str, now: f64) -> (Option<u64>, f32) {
 /// Instance clip timing, blending and local offsets are shared by mesh
 /// placement and attachment points. The flag marks an animated pose.
 fn Model.sample_pose(m: Model, n: Node, tick: u64) -> (Vec<math.Transform>, bool) {
+    let scratch = PoseScratch {}
+    let animated = m.sample_pose_into(n, tick, mut scratch)
+    (move scratch.bones, animated)
+}
+
+priv fn Model.sample_pose_into(m: Model, n: Node, tick: u64, mut scratch: PoseScratch) -> bool {
     if n.bone_poses.len() == m.bones.len() && m.bones.len() > 0 {
-        return (n.bone_poses.clone(), true)
+        scratch.bones.clear()
+        for bone in n.bone_poses { scratch.bones.push(bone) }
+        return true
     }
     let offset = n.bone_offsets.len() > 0
     if n.shape is .Model { clip, speed, blend_clip, blend, .. } {
         let now = if n.clip_time is .Some(t) { t.to_f64() } else { tick.to_f64() / TICKS * speed.to_f64() }
         let (a,t) = m.clip_at(clip,now)
         let (b,u) = if blend > 0.0 { m.clip_at(blend_clip,now) } else { (Option<u64>.None,0.0f32) }
-        return (m.placed(a,t,b,u,blend,n.bone_offsets), a.is_some() || b.is_some() || offset)
+        m.placed(a,t,b,u,blend,n.bone_offsets,mut scratch)
+        return a.is_some() || b.is_some() || offset
     }
     if n.shape is .Biped { clip, speed, blend_clip, blend, .. } {
         let now = if n.clip_time is .Some(t) { t.to_f64() } else { tick.to_f64() / TICKS * speed.to_f64() }
         let (a,t) = m.clip_at(clip,now)
         let (b,u) = if blend > 0.0 { m.clip_at(blend_clip,now) } else { (Option<u64>.None,0.0f32) }
-        return (m.placed(a,t,b,u,blend,n.bone_offsets), a.is_some() || b.is_some() || offset)
+        m.placed(a,t,b,u,blend,n.bone_offsets,mut scratch)
+        return a.is_some() || b.is_some() || offset
     }
-    (m.placed(.None,0.0,.None,0.0,0.0,n.bone_offsets), offset)
+    m.placed(.None,0.0,.None,0.0,0.0,n.bone_offsets,mut scratch)
+    offset
 }
 
 /// Detect a frozen rig even when its root keeps moving across the screen.
@@ -173,23 +196,38 @@ pub fn pose(s: Scene, lib: Library, cast: Cast) -> Posed { pose_frame(s, lib, ca
 /// A render that does not need a digest can skip sampling hidden rigs.
 /// All world transforms remain available for sockets, lights and children.
 pub fn pose_frame(s: Scene, lib: Library, cast: Cast, digest: bool) -> Posed {
-    let out = Posed { shown: [true for _ in s.nodes], worlds: [], draws: [], joints: [], hash: "" }
+    let (out, scratch) = (Posed {}, PoseScratch {})
+    pose_frame_into(s, lib, cast, digest, mut out, mut scratch)
+    out
+}
+
+/// Refill caller-owned buffers. Live frames omit the allocating digest string.
+pub fn pose_frame_into(s: Scene, lib: Library, cast: Cast, digest: bool, mut out: Posed, mut scratch: PoseScratch) {
+    out.shown.clear()
+    out.worlds.clear()
+    out.draws.clear()
+    out.joints.clear()
+    out.shower = .None
+    scratch.ready.clear()
+    for _ in s.nodes {
+        scratch.ready.push(false)
+        out.shown.push(true)
+        out.worlds.push(math.Transform.IDENTITY)
+    }
     let d = Digest {}
     d.word(s.tick)
-    let ready: Vec<bool> = [false for _ in s.nodes]
-    out.worlds = [math.Transform.IDENTITY for _ in s.nodes]
     // Nodes may come in any order in the file, so walk up from each one to the first that is done.
     for i in 0..s.nodes.len() {
-        let chain: Vec<u64> = []
+        scratch.chain.clear()
         let at: Option<u64> = .Some(i)
-        while at is .Some(k) && !ready[k] { chain.push(k); at = if s.nodes[k].parent == "" { .None } else { s.find(s.nodes[k].parent) } }
-        chain.reverse()
-        for k in chain {
+        while at is .Some(k) && !scratch.ready[k] { scratch.chain.push(k); at = if s.nodes[k].parent == "" { .None } else { s.find(s.nodes[k].parent) } }
+        scratch.chain.reverse()
+        for k in scratch.chain {
             let own = local(s.nodes[k], s.tick)
             let up = if s.nodes[k].parent == "" { Option<u64>.None } else { s.find(s.nodes[k].parent) }
             out.worlds[k] = if up is .Some(p) { out.worlds[p].mul(own) } else { own }
             out.shown[k] = !s.nodes[k].hidden && (if up is .Some(p) { out.shown[p] } else { true })
-            ready[k] = true
+            scratch.ready[k] = true
         }
     }
     for i in 0..s.nodes.len() {
@@ -200,7 +238,8 @@ pub fn pose_frame(s: Scene, lib: Library, cast: Cast, digest: bool) -> Posed {
         } else if !out.shown[i] { continue }
         let .Some(k) = cast.models[i] else { continue }
         let m = lib.models[k]
-        let (bones, animated) = m.sample_pose(s.nodes[i],s.tick)
+        let animated = m.sample_pose_into(s.nodes[i],s.tick,mut scratch)
+        let bones = scratch.bones
         if digest && animated { for b in bones { d.place(b) } }
         if !out.shown[i] { continue }
         for b in 0..bones.len() {
@@ -228,9 +267,7 @@ pub fn pose_frame(s: Scene, lib: Library, cast: Cast, digest: bool) -> Posed {
             }
         }
     }
-    if !digest { return out }
-    out.hash = d.hex()
-    out
+    out.hash = if digest { d.hex() } else { "" }
 }
 
 /// A box that grows. It starts empty.

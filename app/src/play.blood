@@ -92,7 +92,7 @@ priv fn play_game<G: b3d.Game + std.Storable>(scene: str, title: str) -> u8 need
                 let (result,mouse) = s.play_script<G>(script,offsets,w/h)?
                 let hud = native_hud(s.hud,s.scene.camera,w,h,mouse.x*w,mouse.y*h)
                 let _ = b3d.Gpu.open(if s.sprites.clear.is_some() { "" } else { b3d.SHADER })?
-                good(Card.overlay(HUD_SHADER,hud.words))?
+                good(Card.overlay(HUD_SHADER,hud.quads))?
                 s.save_frame(out,width.to_u32(),height.to_u32(),true)?
                 result
             }
@@ -116,27 +116,27 @@ priv fn run<G: b3d.Game + std.Storable>(mut s: b3d.Stage, frames: u64, save: str
     let sound = start_sound(path)
     defer Speaker.close()
     if sound.active { trigger(mut sound, s.cues, s.samples) }
-    let seen: [f32; 13] = [0.0; 13]
+    let seen = WindowEvents {}
     let hud = HudFrame {}
     let pointer = HudInput {}
     let (before, debt, shown) = (std.perf.now_ns(), 0u64, 0u64)
     let input = b3d.Input {}
     let quit = false
-    while !quit && Window.events(mut seen) != 0 {
-        if seen[12] < 0.0 {
+    while !quit && Window.events(mut seen, 1) != 0 {
+        if seen.edge < 0 {
             pointer = HudInput {}
             input = b3d.Input {}
             continue
         }
-        if seen[6] >= 1.0 && seen[7] >= 1.0 {
-            input.mouse = math.Vec2.new(seen[8] / seen[6], seen[9] / seen[7])
-            input.aspect = seen[6] / seen[7]
-            if seen[6] != hud.w * hud.unit || seen[7] != hud.h * hud.unit {
-                hud = native_hud(s.hud, s.scene.camera, seen[6], seen[7], seen[8], seen[9])
+        if seen.width >= 1.0 && seen.height >= 1.0 {
+            input.mouse = math.Vec2.new(seen.pointer_x / seen.width, seen.pointer_y / seen.height)
+            input.aspect = seen.width / seen.height
+            if seen.width != hud.w * hud.unit || seen.height != hud.h * hud.unit {
+                hud = native_hud(s.hud, s.scene.camera, seen.width, seen.height, seen.pointer_x, seen.pointer_y)
             }
         }
         hud_point(mut pointer, hud, seen, mut input)
-        if seen[12] > 0.0 { continue }
+        if seen.edge > 0 { continue }
         let now = std.perf.now_ns()
         // A long stop does not turn into a leap.
         debt = std.num.min(debt + (now - before), 100000000)
@@ -156,10 +156,10 @@ priv fn run<G: b3d.Game + std.Storable>(mut s: b3d.Stage, frames: u64, save: str
             b3d.write_file(save, s.progress)?
             s.save_pending = false
         }
-        if quit || seen[6] < 1.0 || seen[7] < 1.0 { continue }
-        hud = native_hud(s.hud, s.scene.camera, seen[6], seen[7], seen[8], seen[9])
-        good(Card.overlay(HUD_SHADER, hud.words))?
-        s.present(seen[6].to_u32(),seen[7].to_u32())?
+        if quit || seen.width < 1.0 || seen.height < 1.0 { continue }
+        hud = native_hud(s.hud, s.scene.camera, seen.width, seen.height, seen.pointer_x, seen.pointer_y)
+        good(Card.overlay(HUD_SHADER, hud.quads))?
+        s.present(seen.width.to_u32(),seen.height.to_u32())?
         shown += 1
         if shown == frames { break }
     }

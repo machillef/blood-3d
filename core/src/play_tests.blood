@@ -158,3 +158,102 @@ test "replay samples held keys once, including the initial and partial final pos
         assert frames[3].encode() == rehearse<Counter>("/hall.json", "10 e, 2, 2 _", "")?.encode()
     }
 }
+
+test "projected rewards clear stacked bars and newer labels at desktop and minimum size" {
+    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let bar = HudBar { world: math.Vec3.ZERO, pct: 1.0 }
+    let h = Hud { bars: [bar, bar], bar_space: math.Vec2.new(0.04,0.01) }
+    for _ in 0..2 {
+        h.pops.push(HudPop { world: math.Vec3.ZERO, text: "+1", space: math.Vec2.new(0.02,0.02), min_px: math.Vec2.new(20.0,20.0) })
+    }
+    h.pops.push(HudPop { world: math.Vec3.ZERO, text: "fixed" })
+    let bars = h.project_bars(cam,2.0)
+    for width in [800.0f32, 1600.0] {
+        let labels = h.project_pops(cam,2.0,width,bars)
+        assert labels[0].1.y == 0.5 && labels[1].0 == 1
+        let side = 0.02f32.max(20.0/width)
+        assert (labels[1].1.y - (0.47-side)).abs() < 0.0001
+        assert (labels[2].1.y - (0.47-3.0*side)).abs() < 0.0001
+    }
+}
+
+test "projected bars only move to clear neighbours and retain their health" {
+    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let h = Hud { bars: [
+        HudBar { world: math.Vec3.ZERO, pct: 0.2 },
+        HudBar { world: math.Vec3.new(1.0,0.0,0.0), pct: 0.3 },
+        HudBar { world: math.Vec3.new(0.0,-0.01,0.0), pct: 0.4 },
+        HudBar { world: math.Vec3.ZERO, pct: 0.5 }
+    ] }
+    assert h.project_bars(cam, 2.0)[0].1.y == 0.5
+    h.bar_space = math.Vec2.new(0.04,0.01)
+    let bars = h.project_bars(cam,2.0)
+    assert bars.len() == 4 && bars[0].0.pct == 0.4
+    assert bars[2].1.y == 0.5 && bars[2].0.pct == 0.3
+    assert bars[1].1.y < 0.486 && bars[3].1.y < 0.466
+}
+
+test "tracked bars reserve their actual width and keep a leader on the moving owner" {
+    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let base = HudBar { world: math.Vec3.ZERO, pct: 0.7, track: 0xffffffe1, span: 0.5 }
+    let h = Hud { bars: [
+        HudBar { world: math.Vec3.new(0.09,0.0,0.0), track: 4, ..base },
+        base,
+        HudBar { track: 5, pct: 0.12, marked: true, span: 1.0, ..base }
+    ], bar_space: math.Vec2.new(0.04,0.01) }
+    let a = h.project_bars(cam,2.0)
+    // At 2.25% of the width, two half bars fit; a full one would not.
+    assert a.len() == 3 && a[0].1.y == 0.5 && a[1].1.y == 0.5
+    assert a[1].0.track == 0xffffffe1 && a[2].0.marked && a[2].0.pct == 0.12
+    assert (a[2].0.lift(cam,2.0,a[2].1)-0.02).abs() < 0.00001
+    h.bars[2].world.y = -0.01
+    let b = h.project_bars(cam,2.0)
+    assert b[0].0.track == 5 && b[0].0.lift(cam,2.0,b[0].1) == 0.0
+    assert b[2].0.track == base.track && b[2].0.pct == 0.7
+    assert (b[2].0.lift(cam,2.0,b[2].1)-0.015).abs() < 0.00001
+    h.bars[2].leader = 0.25
+    let c = h.project_bars(cam,2.0)
+    assert c[0].1 == b[0].1
+    assert (c[0].0.lift(cam,2.0,c[0].1)-0.125).abs() < 0.00001
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn steady_hud(mut buffers: HudBuffers, hud: Hud, camera: Camera) {
+    buffers.pack(hud, camera, 1.0, 640.0)
+}
+
+test "browser HUD reuses its rows and projected bar and popup buffers" {
+    let cam = Camera { eye: math.Vec3.new(0.0,0.0,4.0), target: math.Vec3.ZERO, ortho: 1.0 }
+    let h = Hud {
+        stats: [HudStat { key: 'g', caption: "Gold", text: "20", icon: 255, color: 0xfe00abcd }]
+        buttons: [HudButton { key: 13, label: "Go" }, HudButton { key: 0, label: "Buy", price: "40", note: "Wait", icon: 3, ready: false }]
+        menu: [HudButton { key: 27, label: "Back" }], menu_low: true, menu_style: "wide"
+        guide: [HudLine { label: "Move", value: "← →", icon: 7 }]
+        bars: [HudBar { world: math.Vec3.ZERO, pct: 0.75, lost: 0.5, color: 0xff00ff, track: 0xfffe0003, marked: true, span: 0.5 }]
+        bar_space: math.Vec2.new(0.1,0.02)
+        pops: [HudPop { world: math.Vec3.ZERO, text: "A", color: 0x1, space: math.Vec2.new(0.1,0.1) },
+               HudPop { world: math.Vec3.ZERO, text: "B", color: 0xfedcba }]
+    }
+    let b = HudBuffers {}
+    b.pack(h,cam,1.0,640.0)
+    h.stats[0].text = "21"
+    steady_hud(mut b,h,cam)
+    assert b.stats.to_str()? == "103\t21\t\tGold\t255\t1\t#00abcd\n"
+    assert b.buttons.to_str()? == "13\tGo\t\t\t0\t1\n0\tBuy\t40\tWait\t3\t0\n"
+    assert b.menu.to_str()? == "27\tBack\t\t\t0\t1\n" && b.style.to_str()? == "low wide"
+    assert b.guide.to_str()? == "0\tMove\t← →\t\t7\t\n"
+    assert b.bar_data == [0.5f32,0.5,0.75,1.0,0.0,1.0,1.0,1.0,3.0,65534.0,0.5,0.0]
+    assert b.labels.len() == 2 && b.labels[0].0 == 0 && b.labels[0].1.y < 0.5 && b.colors.to_str()? == "#000001#fedcba"
+
+    let menu = std.mem.take(mut h.menu)
+    steady_hud(mut b,h,cam)
+    assert h.guide.len() == 1 && b.menu.is_empty() && b.guide.is_empty() && b.style.is_empty()
+    h.menu = move menu
+    steady_hud(mut b,h,cam)
+    assert b.menu.to_str()? == "27\tBack\t\t\t0\t1\n" && b.style.to_str()? == "low wide"
+    assert b.guide.to_str()? == "0\tMove\t← →\t\t7\t\n"
+
+    steady_hud(mut b,Hud {},cam)
+    assert b.bar_data.len() == 0 && b.labels.len() == 0 && b.colors.is_empty()
+    assert b.buttons.is_empty() && b.stats.is_empty() && b.menu.is_empty() && b.guide.is_empty()
+}

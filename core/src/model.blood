@@ -217,30 +217,42 @@ priv fn Track.sample(t: Track, time: f32) -> [f32; 4] {
 priv fn quat_at(v: [f32], i: u64) -> math.Quat { math.Quat.from_xyzw(v[i], v[i + 1], v[i + 2], v[i + 3]).normalize_or_identity() }
 
 priv fn sample_local(m: Model, clip: Option<u64>, time: f32) -> (Vec<math.Vec3>, Vec<math.Quat>, Vec<math.Vec3>) {
-    let moves = [b.move_by for b in m.bones]
-    let turns = [b.turn for b in m.bones]
-    let scales = [b.scale for b in m.bones]
+    let pose = LocalPose { moves: [], turns: [], scales: [] }
+    sample_local_into(m, clip, time, mut pose)
+    (move pose.moves, move pose.turns, move pose.scales)
+}
+
+priv fn sample_local_into(m: Model, clip: Option<u64>, time: f32, mut pose: LocalPose) {
+    pose.moves.clear()
+    pose.turns.clear()
+    pose.scales.clear()
+    for b in m.bones {
+        pose.moves.push(b.move_by)
+        pose.turns.push(b.turn)
+        pose.scales.push(b.scale)
+    }
     if clip is .Some(c) {
         for t in m.clips[c].tracks {
             let v = t.sample(time)
             match t.channel {
-                .Move => { moves[t.bone] = math.Vec3.new(v[0], v[1], v[2]) }
-                .Scale => { scales[t.bone] = math.Vec3.new(v[0], v[1], v[2]) }
-                .Turn => { turns[t.bone] = math.Quat.from_xyzw(v[0], v[1], v[2], v[3]).normalize_or_identity() }
+                .Move => { pose.moves[t.bone] = math.Vec3.new(v[0], v[1], v[2]) }
+                .Scale => { pose.scales[t.bone] = math.Vec3.new(v[0], v[1], v[2]) }
+                .Turn => { pose.turns[t.bone] = math.Quat.from_xyzw(v[0], v[1], v[2], v[3]).normalize_or_identity() }
             }
         }
     }
-    (moves, turns, scales)
 }
 
 /// Where every bone is, `time` seconds into a clip, in the model's own space.
 pub fn Model.pose(m: Model, clip: Option<u64>, time: f32) -> Vec<math.Transform> {
-    m.placed(clip, time, .None, 0.0, 0.0, [])
+    m.pose_blend(clip, time, .None, 0.0, 0.0)
 }
 
 /// Crossfade with shortest-arc slerp. A weight of 0 selects A, 1 selects B.
 pub fn Model.pose_blend(m: Model, clip_a: Option<u64>, time_a: f32, clip_b: Option<u64>, time_b: f32, weight: f32) -> Vec<math.Transform> {
-    m.placed(clip_a, time_a, clip_b, time_b, weight, [])
+    let scratch = PoseScratch {}
+    m.placed(clip_a, time_a, clip_b, time_b, weight, [], mut scratch)
+    scratch.bones
 }
 
 fn Bone.offset(b: Bone, offsets: [BoneOffset]) -> Option<math.Transform> {
@@ -255,24 +267,25 @@ fn Bone.offset(b: Bone, offsets: [BoneOffset]) -> Option<math.Transform> {
 /// Apply local, instance-specific offsets between clip sampling and parenting.
 /// A sight attached to an animated arm follows the arm and takes its children
 /// with it. The source clips, bind matrices and other instances stay untouched.
-fn Model.placed(m: Model, clip_a: Option<u64>, time_a: f32, clip_b: Option<u64>, time_b: f32, weight: f32, offsets: [BoneOffset]) -> Vec<math.Transform> {
+fn Model.placed(m: Model, clip_a: Option<u64>, time_a: f32, clip_b: Option<u64>, time_b: f32, weight: f32, offsets: [BoneOffset], mut scratch: PoseScratch) {
     let w = if clip_b.is_some() { weight.max(0.0).min(1.0) } else { 0.0 }
-    let (moves, turns, scales) = if w == 1.0 { sample_local(m,clip_b,time_b) } else { sample_local(m,clip_a,time_a) }
+    if w == 1.0 { sample_local_into(m,clip_b,time_b,mut scratch.a) }
+    else { sample_local_into(m,clip_a,time_a,mut scratch.a) }
     if w > 0.0 && w < 1.0 {
-        let (mb, tb, sb) = sample_local(m,clip_b,time_b)
+        sample_local_into(m,clip_b,time_b,mut scratch.b)
         for i in 0..m.bones.len() {
-            moves[i] = moves[i].lerp(mb[i], w)
-            let qa = turns[i]
-            let qb = if qa.dot(tb[i]) < 0.0 { math.Quat.from_xyzw(-tb[i].x, -tb[i].y, -tb[i].z, -tb[i].w) } else { tb[i] }
-            turns[i] = qa.slerp(qb, w).normalize_or_identity()
-            scales[i] = scales[i].lerp(sb[i], w)
+            scratch.a.moves[i] = scratch.a.moves[i].lerp(scratch.b.moves[i], w)
+            let (qa, qb) = (scratch.a.turns[i], scratch.b.turns[i])
+            if qa.dot(qb) < 0.0 { qb = math.Quat.from_xyzw(-qb.x, -qb.y, -qb.z, -qb.w) }
+            scratch.a.turns[i] = qa.slerp(qb, w).normalize_or_identity()
+            scratch.a.scales[i] = scratch.a.scales[i].lerp(scratch.b.scales[i], w)
         }
     }
-    let out: Vec<math.Transform> = []
+    scratch.bones.clear()
     for i in 0..m.bones.len() {
-        let own = m.bones[i].fixed ?? math.Transform.from_scale_rotation_translation(scales[i], turns[i], moves[i])
+        let own = m.bones[i].fixed ?? math.Transform.from_scale_rotation_translation(scratch.a.scales[i], scratch.a.turns[i], scratch.a.moves[i])
         if m.bones[i].offset(offsets) is .Some(delta) { own = own.mul(delta) }
-        out.push(if m.bones[i].parent is .Some(p) { out[p].mul(own) } else { own })
+        let world = if m.bones[i].parent is .Some(p) { scratch.bones[p].mul(own) } else { own }
+        scratch.bones.push(world)
     }
-    out
 }

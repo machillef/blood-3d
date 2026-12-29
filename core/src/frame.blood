@@ -289,43 +289,6 @@ priv fn shrunk(img: image.Image, colour: bool, cut: u32, table: Transfers) -> (u
     (levels, out)
 }
 
-test "colour mips average linear light while data and alpha stay linear" {
-    let img = image.Image { w: 2, h: 1, pixels: [0, 0, 0, 0, 255, 255, 255, 255] }
-    let table = srgb_table()
-    let (levels, colour) = shrunk(img, true, 0, table)
-    let (_, data) = shrunk(img, false, 0, table)
-    assert levels == 2 && colour[8] == 188 && colour[11] == 128
-    assert data[8] == 128 && data[11] == 128
-    for n in 0u64..256 { assert table.code[table.light[n].to_u64()] == n.to_u8() }
-}
-
-test "odd mips include both borders and split the centre texel by area" {
-    let table = srgb_table()
-    let pixels = [0u8 for i in 0u64..60]
-    pixels[4*7] = 150
-    pixels[4*14+1] = 255
-    let (_, data) = shrunk(image.Image { w: 5, h: 3, pixels }, false, 0, table)
-    assert data[60] == 10 && data[64] == 10 && data[68] == 10
-    assert data[61] == 0 && data[65] == 34 && data[69] == 17
-    let leaf = image.Image { w: 1, h: 3, pixels: [0,0,0,0, 0,0,0,0, 255,0,0,255] }
-    let (_, glass) = shrunk(leaf, true, 0, table)
-    let (_, masked) = shrunk(leaf, true, 128, table)
-    assert glass[12] == 156 && glass[15] == 85 && masked[12] == 255
-    let pad = image.Image { w: 5, h: 1, pixels: [255,0,0,0, 255,0,0,0, 255,0,0,0, 255,0,0,255, 255,0,0,255] }
-    let (_, padded) = shrunk(pad, true, 128, table)
-    assert padded[20] == 255 && padded[23] == 0
-}
-
-test "a cutout keeps its tint and coverage as it recedes" {
-    let img = image.Image { w: 4, h: 2, pixels: [
-        255, 0, 0, 191, 255, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 0
-        0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0
-    ] }
-    let (_, pixels) = shrunk(img, true, 128, srgb_table())
-    assert pixels[32] == 255 && pixels[36] == 255
-    assert pixels[35] >= 128 && pixels[39] < 128
-}
-
 fn put3(mut out: Vec<f32>, v: math.Vec3, w: f32) { out.push(v.x); out.push(v.y); out.push(v.z); out.push(w) }
 priv fn put_rows(mut out: Vec<f32>, t: math.Transform) {
     put3(mut out, math.Vec3.new(t.x_axis.x, t.y_axis.x, t.z_axis.x), t.translation.x)
@@ -452,18 +415,6 @@ priv fn solid_mode(k: Material, mirrored: bool) -> u32 {
     if k.cutoff > 0.0 || k.blend { return 0 }
     if k.double_sided { return 1 }
     if mirrored { 3 } else { 2 }
-}
-
-test "native opaque draws keep both windings and honour instance opacity" {
-    let wall = Material { double_sided: false }
-    let sheet = Material { double_sided: true }
-    assert solid_mode(wall,false) == 2 && solid_mode(wall,true) == 3
-    for flipped in [false,true] {
-        assert solid_mode(sheet,flipped) == 1
-        assert solid_mode(Material { cutoff: 0.5, double_sided: false },flipped) == 0
-        assert solid_mode(Material { blend: true, double_sided: true },flipped) == 0
-        assert solid_mode(painted(wall,Paint { opacity: .Some(0.44) }),flipped) == 0
-    }
 }
 
 /// A single material layout for Vulkan and WebGL. A live frame does not need
@@ -609,7 +560,8 @@ pub fn Stage.present(mut s: Stage, w: u32, h: u32) needs { Gpu } fails { Fault }
 fn Stage.draw_game(mut s: Stage, w: u32, h: u32, live: bool, mut pixels: [u8]) needs { Gpu } fails { Fault } {
     let clear = s.sprites.clear.is_some()
     if clear { let _ = Gpu.open("")? } else {
-        let posed = pose_frame(s.scene,s.set.lib,s.cast,false)
+        pose_frame_into(s.scene, s.set.lib, s.cast, false, mut s.posed, mut s.pose_scratch)
+        let posed = s.posed
         let all = if live { s.set.sent.bounds(posed,s.set.lib,true) } else { boxes(posed,s.set.lib) }
         let shot = Shot { w, h, passes: if live { 1 } else { 32 }, camera: s.scene.camera, quick: live, resident: live, marks: s.marks }
         let _ = shade_scene(s.scene,s.set.lib,posed,all,mut s.set.sent,shot)?
@@ -638,8 +590,7 @@ priv fn shade_scene(s: Scene, lib: Library, posed: Posed, all: [math.Aabb], mut 
     let cubes = [k for k in 0..s.lamps.len() if s.lamps[k].shadows]
     Gpu.begin(shot.w, shot.h, cubes.len().to_u32(), if tree.len() > 0 && s.floor.show && s.floor.roughness < SMOOTH { 1 } else { 0 }, parts, joints, draws, tree)?
     // After a failure nobody knows what the cubes hold, so they count as unknown until the picture is done.
-    let lit = sent.lit.clone()
-    sent.lit = []
+    let lit = std.mem.take(mut sent.lit)
     if lit.len() != cubes.len() { lit = [0u64 for _ in cubes] }
     let step = ray_step(shot.passes)
     for i in 0..shot.passes {

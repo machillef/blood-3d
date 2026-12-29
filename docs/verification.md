@@ -22,7 +22,7 @@ only the hardware capture below needs a gaming desktop.
 ```sh
 tools/verify --changed --plan
 tools/verify --changed
-tools/verify --fast core/src/pace.blood
+tools/verify --fast core/src/pace_tests.blood
 tools/verify --model
 tools/verify --lint
 ```

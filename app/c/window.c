@@ -32,15 +32,12 @@ WGPUSurface b3d_surface(WGPUInstance instance) {
   WGPUSurfaceSourceXlibWindow x = {.chain.sType = WGPUSType_SurfaceSourceXlibWindow, .display = display, .window = window};
   return wgpuInstanceCreateSurface(instance, &(WGPUSurfaceDescriptor){.nextInChain = &x.chain});
 }
-// Fills in: turn x, turn y, slide x, slide y (pixels dragged with the left and the right button), wheel steps, last key, width, height,
-// pointer x, pointer y, buttons held, buttons pressed since the last call (1 left, 2 right, 4 middle).
-// Games request a 13th value: return at each button edge (1) or focus loss (-1).
-// Drain again before ticking. A later move in the queue cannot retarget a press.
-uint32_t b3d_events(float *out, size_t n) {
+// Buttons: 1 left, 2 right, 4 middle. Games drain again after each edge
+// so a later move in the queue cannot retarget a press.
+uint32_t b3d_events(WindowEvents *out, uint32_t game_mode) {
   static int x, y, buttons;
-  if (n < 12) return 0;
-  int pressed = 0;
-  memset(out, 0, n * 4);
+  if (!out || !display) return 0;
+  *out = (WindowEvents){0};
   while (XPending(display)) {
     XEvent e;
     XNextEvent(display, &e);
@@ -48,35 +45,44 @@ uint32_t b3d_events(float *out, size_t n) {
     if (e.type == ConfigureNotify) width = e.xconfigure.width, height = e.xconfigure.height;
     if (e.type == KeyPress || e.type == KeyRelease) {
       KeySym k = XLookupKeysym(&e.xkey, 0);
-      if (e.type == KeyPress && k == XK_Escape && n == 12) return 0;  // Scene viewer.
+      if (e.type == KeyPress && k == XK_Escape && !game_mode) return 0;  // Scene viewer.
       if (k == XK_Escape) k = 27;
       if (k == XK_Return || k == XK_KP_Enter) k = 13;
-      if (e.type == KeyPress && k < 256) out[5] = k;
+      if (e.type == KeyPress && k < 256) out->last_key = k;
       // The numbers of play.blood.
       k = k == XK_Left ? 1 : k == XK_Right ? 2 : k == XK_Up ? 3 : k == XK_Down ? 4 : k == XK_Shift_L || k == XK_Shift_R ? 5 : k;
       if (k < 256) held[k] = e.type == KeyRelease ? held[k] & 2 : held[k] & 1 ? held[k] : 3;
     }
     // The release goes to another window, so nothing would ever let go.
     if (e.type == FocusOut) memset(held, 0, sizeof held), buttons = 0;
-    if (n > 12 && (e.type == EnterNotify || e.type == LeaveNotify)) x = e.xcrossing.x, y = e.xcrossing.y;
+    if (game_mode && (e.type == EnterNotify || e.type == LeaveNotify)) x = e.xcrossing.x, y = e.xcrossing.y;
     if ((e.type == ButtonPress || e.type == ButtonRelease) && e.xbutton.button <= 3) {
       int bit = e.xbutton.button == 1 ? 1 : e.xbutton.button == 3 ? 2 : 4;
-      if (e.type == ButtonPress) buttons |= bit, pressed |= bit, x = e.xbutton.x, y = e.xbutton.y;
+      if (e.type == ButtonPress) buttons |= bit, out->pressed |= bit, x = e.xbutton.x, y = e.xbutton.y;
       else buttons &= ~bit;
     }
-    if (e.type == ButtonPress && (e.xbutton.button == 4 || e.xbutton.button == 5)) out[4] += e.xbutton.button == 4 ? 1 : -1;
+    if (e.type == ButtonPress && (e.xbutton.button == 4 || e.xbutton.button == 5)) out->wheel += e.xbutton.button == 4 ? 1 : -1;
     if (e.type == MotionNotify) {
-      int slide = e.xmotion.state & (Button2Mask | Button3Mask);
-      if (e.xmotion.state & (Button1Mask | Button2Mask | Button3Mask)) out[slide ? 2 : 0] += e.xmotion.x - x, out[slide ? 3 : 1] += e.xmotion.y - y;
+      if (e.xmotion.state & (Button2Mask | Button3Mask)) {
+        out->slide_x += e.xmotion.x - x;
+        out->slide_y += e.xmotion.y - y;
+      } else if (e.xmotion.state & Button1Mask) {
+        out->turn_x += e.xmotion.x - x;
+        out->turn_y += e.xmotion.y - y;
+      }
       x = e.xmotion.x, y = e.xmotion.y;
     }
-    if (n > 12 && e.type == FocusOut) { out[12] = -1; break; }
-    if (n > 12 && (e.type == ButtonPress || e.type == ButtonRelease)) {
-      x = e.xbutton.x, y = e.xbutton.y, out[12] = 1;
+    if (game_mode && e.type == FocusOut) { out->edge = -1; break; }
+    if (game_mode && (e.type == ButtonPress || e.type == ButtonRelease)) {
+      x = e.xbutton.x, y = e.xbutton.y, out->edge = 1;
       break;
     }
   }
-  out[6] = width, out[7] = height, out[8] = x, out[9] = y, out[10] = buttons, out[11] = pressed;
+  out->width = width;
+  out->height = height;
+  out->pointer_x = x;
+  out->pointer_y = y;
+  out->buttons = buttons;
   return 1;
 }
 void b3d_keys(uint8_t *out, size_t n) {

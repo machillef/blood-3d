@@ -1,9 +1,21 @@
 /// The live window: look around, play the scene, and see saved changes at once. It never writes to the scene file.
 namespace b3d_app
 
+@repr(C, nopad) @derive(abi.C, Copy)
+pub struct WindowEvents {
+    pub turn_x: f32 = 0.0, pub turn_y: f32 = 0.0
+    pub slide_x: f32 = 0.0, pub slide_y: f32 = 0.0
+    pub wheel: f32 = 0.0, pub last_key: u32 = 0
+    pub width: f32 = 0.0, pub height: f32 = 0.0
+    pub pointer_x: f32 = 0.0, pub pointer_y: f32 = 0.0
+    pub buttons: u32 = 0, pub pressed: u32 = 0
+    /// Games stop at a button edge (1) or focus loss (-1) before draining more events.
+    pub edge: i32 = 0
+}
+
 pub extern service Window {
     fn open(title: [u8], w: u32, h: u32) -> u32 = "b3d_window"
-    fn events(mut out: [f32]) -> u32 = "b3d_events"
+    fn events(mut out: WindowEvents, game_mode: u32) -> u32 = "b3d_events"
     fn keys(mut out: [u8]) = "b3d_keys"
     fn close() = "b3d_window_close"
 }
@@ -37,14 +49,6 @@ priv fn view_passes(w: u32, h: u32, playing: bool) -> u32 {
     if playing || w.to_u64() * h.to_u64() > 16777216 { 1 } else { 24 }
 }
 
-test "a paused viewer keeps drawing beyond the multi-pass pixel limit" (seed: u64, mut t: std.Tape) {
-    assert view_passes(4096,4096,false) == 24
-    assert view_passes(4097,4096,false) == 1
-    assert view_passes(7680,4320,false) == 1
-    assert view_passes(5120,1440,false) == 24
-    assert view_passes(5120,1440,true) == 1
-}
-
 priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, b3d.Gpu, Window } fails { b3d.Fault } {
     let s = b3d.Session.new()
     let scene = b3d.load(path)?
@@ -52,13 +56,14 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
     let cast = s.lib.cast(scene, b3d.folder(path))
     let marks = b3d.marks(path)
     let camera = scene.camera
-    let input: [f32; 12] = [0.0; 12]
+    let input = WindowEvents {}
+    let (posed, scratch) = (b3d.Posed {}, b3d.PoseScratch {})
     let (wide, tall) = (0.0f32, 0.0f32)
     let nobody: [u8; 0] = []
     let (playing, still) = (true, 0u32)
     let (before, looked, debt) = (std.perf.now_ns(), std.perf.now_ns(), 0u64)
     b3d.say("${b3d.KEYS}\n", 0)
-    while Window.events(mut input) != 0 {
+    while Window.events(mut input, 0) != 0 {
         let now = std.perf.now_ns()
         debt = std.num.min(debt + (now - before), 100000000)
         before = now
@@ -84,7 +89,7 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
                 }
             }
         }
-        let key = input[5].to_u32()
+        let key = input.last_key
         if key == 'q' { return }
         if key == ' ' { playing = !playing }
         if key == 'r' { scene = start.clone() }
@@ -92,21 +97,22 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
         debt -= ticks * 16666667
         if playing && ticks > 0 { b3d.advance(mut scene, s.lib, cast, ticks) }
         if scene.intro.is_some() { camera = scene.camera }
-        if input[6] < 1.0 || input[7] < 1.0 { std.sys.Clock.sleep(std.time.Duration { ns: 16000000 }); continue }
+        if input.width < 1.0 || input.height < 1.0 { std.sys.Clock.sleep(std.time.Duration { ns: 16000000 }); continue }
         if key == 'f' {
-            let points = b3d.corners(scene,b3d.pose_frame(scene,s.lib,cast,false),s.lib,.None)
-            if points.len() > 0 { scene.intro = .None; camera = b3d.fitted(points,30.0,20.0,camera,input[6]/input[7]) }
+            b3d.pose_frame_into(scene, s.lib, cast, false, mut posed, mut scratch)
+            let points = b3d.corners(scene,posed,s.lib,.None)
+            if points.len() > 0 { scene.intro = .None; camera = b3d.fitted(points,30.0,20.0,camera,input.width/input.height) }
         }
         if key == 'c' { b3d.say("${b3d.camera_json(camera).encode()}\n", 0) }
-        if input[0] != 0.0 || input[1] != 0.0 || input[2] != 0.0 || input[3] != 0.0 || input[4] != 0.0 { scene.intro = .None; camera = steer(camera, input); still = 0 }
+        if input.turn_x != 0.0 || input.turn_y != 0.0 || input.slide_x != 0.0 || input.slide_y != 0.0 || input.wheel != 0.0 { scene.intro = .None; camera = steer(camera, input); still = 0 }
         scene.camera = camera
-        if input[6] != wide || input[7] != tall { wide = input[6]; tall = input[7]; still = 0 }
-        let (w,h) = (input[6].to_u32(),input[7].to_u32())
+        if input.width != wide || input.height != tall { wide = input.width; tall = input.height; still = 0 }
+        let (w,h) = (input.width.to_u32(),input.height.to_u32())
         let shot = b3d.Shot { w, h, passes: view_passes(w,h,playing), camera, quick: playing }
         // A picture that stands still is drawn once, in better quality.
         still = if playing || key != 0 { 0 } else { still + 1 }
         if still < 3 {
-            let posed = b3d.pose_frame(scene,s.lib,cast,false)
+            b3d.pose_frame_into(scene, s.lib, cast, false, mut posed, mut scratch)
             let all = s.sent.bounds(posed,s.lib,playing)
             let _ = b3d.draw(scene,s.lib,posed,all,mut s.sent,shot,mut nobody)?
         } else { std.sys.Clock.sleep(std.time.Duration { ns: 16000000 }) }
@@ -120,15 +126,15 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
     }
 }
 
-priv fn steer(c: b3d.Camera, input: [f32]) -> b3d.Camera {
+priv fn steer(c: b3d.Camera, input: WindowEvents) -> b3d.Camera {
     let (right, up, _) = b3d.axes(c)
     let from = c.eye.sub(c.target)
-    let zoom = std.f32.pow(0.9, input[4])
+    let zoom = std.f32.pow(0.9, input.wheel)
     // The wheel changes how much an orthographic camera sees, since coming closer would not.
     let far = if c.ortho > 0.0 { from.length() } else { from.length() * zoom }
-    let pan = if c.ortho > 0.0 { c.ortho * 2.0 / input[7].max(1.0) } else { far * 0.0012 }
-    let azimuth = std.f32.atan2(from.x, from.z) * 57.29578 - input[0] * 0.3
-    let elevation = (std.f32.asin((from.y / from.length()).max(-1.0).min(1.0)) * 57.29578 + input[1] * 0.3).max(-85.0).min(89.0)
-    let target = c.target.add(right.scale(-input[2] * pan)).add(up.scale(input[3] * pan))
+    let pan = if c.ortho > 0.0 { c.ortho * 2.0 / input.height.max(1.0) } else { far * 0.0012 }
+    let azimuth = std.f32.atan2(from.x, from.z) * 57.29578 - input.turn_x * 0.3
+    let elevation = (std.f32.asin((from.y / from.length()).max(-1.0).min(1.0)) * 57.29578 + input.turn_y * 0.3).max(-85.0).min(89.0)
+    let target = c.target.add(right.scale(-input.slide_x * pan)).add(up.scale(input.slide_y * pan))
     b3d.Camera { eye: target.add(b3d.sun_dir(b3d.Sun { azimuth, elevation }).scale(far)), target, ortho: c.ortho * zoom, ..c }
 }

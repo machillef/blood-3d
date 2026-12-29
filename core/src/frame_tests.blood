@@ -1,0 +1,50 @@
+namespace b3d
+
+test "colour mips average linear light while data and alpha stay linear" {
+    let img = image.Image { w: 2, h: 1, pixels: [0, 0, 0, 0, 255, 255, 255, 255] }
+    let table = srgb_table()
+    let (levels, colour) = shrunk(img, true, 0, table)
+    let (_, data) = shrunk(img, false, 0, table)
+    assert levels == 2 && colour[8] == 188 && colour[11] == 128
+    assert data[8] == 128 && data[11] == 128
+    for n in 0u64..256 { assert table.code[table.light[n].to_u64()] == n.to_u8() }
+}
+
+test "odd mips include both borders and split the centre texel by area" {
+    let table = srgb_table()
+    let pixels = [0u8 for i in 0u64..60]
+    pixels[4*7] = 150
+    pixels[4*14+1] = 255
+    let (_, data) = shrunk(image.Image { w: 5, h: 3, pixels }, false, 0, table)
+    assert data[60] == 10 && data[64] == 10 && data[68] == 10
+    assert data[61] == 0 && data[65] == 34 && data[69] == 17
+    let leaf = image.Image { w: 1, h: 3, pixels: [0,0,0,0, 0,0,0,0, 255,0,0,255] }
+    let (_, glass) = shrunk(leaf, true, 0, table)
+    let (_, masked) = shrunk(leaf, true, 128, table)
+    assert glass[12] == 156 && glass[15] == 85 && masked[12] == 255
+    let pad = image.Image { w: 5, h: 1, pixels: [255,0,0,0, 255,0,0,0, 255,0,0,0, 255,0,0,255, 255,0,0,255] }
+    let (_, padded) = shrunk(pad, true, 128, table)
+    assert padded[20] == 255 && padded[23] == 0
+}
+
+test "a cutout keeps its tint and coverage as it recedes" {
+    let img = image.Image { w: 4, h: 2, pixels: [
+        255, 0, 0, 191, 255, 0, 0, 192, 0, 0, 0, 0, 0, 0, 0, 0
+        0, 0, 0, 0, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0
+    ] }
+    let (_, pixels) = shrunk(img, true, 128, srgb_table())
+    assert pixels[32] == 255 && pixels[36] == 255
+    assert pixels[35] >= 128 && pixels[39] < 128
+}
+
+test "native opaque draws keep both windings and honour instance opacity" {
+    let wall = Material { double_sided: false }
+    let sheet = Material { double_sided: true }
+    assert solid_mode(wall,false) == 2 && solid_mode(wall,true) == 3
+    for flipped in [false,true] {
+        assert solid_mode(sheet,flipped) == 1
+        assert solid_mode(Material { cutoff: 0.5, double_sided: false },flipped) == 0
+        assert solid_mode(Material { blend: true, double_sided: true },flipped) == 0
+        assert solid_mode(painted(wall,Paint { opacity: .Some(0.44) }),flipped) == 0
+    }
+}
