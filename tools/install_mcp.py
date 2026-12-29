@@ -34,6 +34,8 @@ def require(ok, message):
 
 def read(client):
     path = ROOT / CLIENTS[client]
+    require(not path.is_symlink() and not (path.parent.is_symlink() and path.parent != ROOT),
+            f"{CLIENTS[client]} is a link to other settings. Resolve it manually.")
     return path.read_bytes().decode() if path.exists() else ""
 
 
@@ -131,7 +133,6 @@ def settings(client, command):
 
 
 def write(path, text):
-    path = path.resolve()
     if not text.strip():
         path.unlink(missing_ok=True)
         return

@@ -37,6 +37,14 @@ def verify_installer(project):
     assert "Existing" in install(*clients, ok=False)
     assert codex.read_bytes() == original and not oc.exists()
     install(*clients, "--dry-run", ok=False)
+    # Shared settings behind a link are not this project's to change.
+    shared = Path("shared.json")
+    shared.write_text("{}")
+    claude.unlink()
+    claude.symlink_to(shared)
+    assert "link" in install(*clients, ok=False) and shared.read_text() == "{}" and not oc.exists()
+    claude.unlink()
+    shared.unlink()
     # The sandbox launcher of the previous version is ours to replace. Keep the other settings.
     launcher = ["/usr/bin/python3", "-I", "/old/install_mcp.py", "--serve"]
     claude.write_text(json.dumps({"mcpServers": {"other": {"command": "x"},
