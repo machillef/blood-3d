@@ -751,8 +751,12 @@ priv fn Play.step_simulation(mut g: Play, mut s: b3d.Stage, dt: f32) {
         if advance_time {
             let delta = if g.looping { dt * g.speed } else { (dt * g.speed).min(g.duration - g.custom_time) }
             g.advance_clock(delta)
-            g.grid_scroll = wrap_span(g.grid_scroll + delta * g.ground_speed, GRID_Z_SPAN)
+            if g.motion == .Track {
+                g.grid_scroll = wrap_span(g.grid_scroll + delta * g.ground_speed, GRID_Z_SPAN)
+            }
         }
+        // Match animated materials to the pose, including after a paused seek.
+        s.scene.tick = (g.custom_time * 60.0 + 0.5).to_u64()
         // A straight +Z preview, with a following camera and a repeating grid.
         g.actor_pos = if g.motion == .Track { math.Vec3.new(0.0, 0.0, g.grid_scroll) } else { math.Vec3.ZERO }
         g.actor_yaw = 0.0
@@ -1078,6 +1082,7 @@ pub fn Play.set_param(mut g: Play, mut s: b3d.Stage, key: u32, value: f32) {
             let next_m = if idx == 0 { MotionMode.Treadmill } else { MotionMode.Track }
             if next_m != g.motion {
                 g.motion = next_m
+                g.grid_scroll = 0.0
                 g.reset_motion_origin()
                 g.update_grid_positions(mut s)
                 g.apply_camera(mut s)
@@ -1129,7 +1134,9 @@ pub fn Play.set_param(mut g: Play, mut s: b3d.Stage, key: u32, value: f32) {
             g.db = b3d.DeadBlendState.new(g.model.bones.len())
             g.has_prev_pose = false
             g.reset_motion_origin()
-            let speed = if g.rig == .Humanoid && g.walk_idx <= WALK_IDLE_IDX { g.active_stride_speed() } else { g.ground_speed }
+            let speed = if g.rig == .Humanoid && g.walk_idx <= WALK_IDLE_IDX {
+                g.active_stride_speed()
+            } else if g.motion == .Track { g.ground_speed } else { 0.0 }
             g.grid_scroll = wrap_span(g.custom_time * speed, GRID_Z_SPAN)
         }
         13 => { g.looping = value >= 0.5; return }
@@ -1414,7 +1421,7 @@ pub impl b3d.Game for Play {
             .put("time", b3d.exact(g.custom_time))
             .put("duration", b3d.exact(g.duration))
             .put("loop", b3d.flag(g.looping))
-            .put("ground_speed", b3d.exact(g.ground_speed))
+            .put("ground_speed", b3d.exact(if g.motion == .Track { g.ground_speed } else { 0.0 }))
             .put("grid_scroll", b3d.exact(g.grid_scroll))
             .put("position", b3d.exact3(g.actor_pos))
             .put("scale", b3d.exact(g.base_scale_y))

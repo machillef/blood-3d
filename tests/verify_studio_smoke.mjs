@@ -409,9 +409,10 @@ async function main() {
   }
 
   const { outDir } = parseArgs(process.argv.slice(2));
-  const studioBin = path.join(REPO_ROOT, "build", "b3d-studio");
-  const wasmFile = path.join(REPO_ROOT, "build", "studio.wasm");
-  const uiDir = path.join(REPO_ROOT, "studio", "ui");
+  const bundle = process.env.B3D_STUDIO_BUNDLE;
+  const studioBin = path.join(bundle || path.join(REPO_ROOT, "build"), "b3d-studio");
+  const wasmFile = path.join(bundle || path.join(REPO_ROOT, "build"), "studio.wasm");
+  const uiDir = path.join(bundle || path.join(REPO_ROOT, "studio"), "ui");
   const exampleFolder = path.join(REPO_ROOT, "examples", "observatory");
 
   assert(
@@ -802,6 +803,14 @@ async function main() {
     // 6. Check the presented mesh, independently of the Wasm clock and pose hash.
     const fixtures = makeTemp("studio-clips-");
     const cases = [["static",0], ["rigid",1], ["custom",1], ["custom",2], ["humanoid",1]];
+    const project = path.basename(fixtures);
+    fs.writeFileSync(path.join(xdgConfig, "blood-3d", "studio-library.json"), JSON.stringify({
+      [project]: {
+        "rigid1.glb": { category: "Machines", tags: ["brass", "pennant"] },
+        "custom1.glb": { category: "Machines", tags: ["brass"] },
+        "custom2.glb": { category: "Creatures", tags: ["winged"] },
+      },
+    }));
     for (const [rig, count] of cases) {
       fs.writeFileSync(path.join(fixtures, `${rig}${count}.glb`), fixture(rig, count));
     }
@@ -817,11 +826,43 @@ async function main() {
       };
       ${code}
     })()`);
+    report.steps.library = await ui(`
+      const change = (id, value) => {
+        const el = document.getElementById(id);
+        el.value = value;
+        el.dispatchEvent(new Event(id === 'asset-search' ? 'input' : 'change'));
+      };
+      const names = () => [...document.querySelectorAll('details[open] .asset-name')].map(el => el.textContent);
+      change('project-filter', ${JSON.stringify(project)});
+      const group = [...document.querySelectorAll('#asset-grid summary')].find(el => el.textContent === 'Machines2');
+      if (!group || names().length !== 5) throw new Error('Project or category grouping failed');
+      group.click();
+      if (names().length !== 3) throw new Error('Category collapse failed');
+      change('category-filter', 'Creatures');
+      if (names().join() !== 'custom2' || document.querySelector('#tag-filter option[value="brass"]')) {
+        throw new Error('Category leaked unrelated assets or tags');
+      }
+      change('category-filter', '');
+      change('tag-filter', 'brass');
+      if (names().join() !== 'custom1,rigid1') throw new Error('Tag filter failed');
+      change('rig-filters', 'rigid');
+      if (names().join() !== 'rigid1') throw new Error('Rig intersection failed');
+      change('rig-filters', 'all');
+      change('asset-search', 'pennant MACHINES');
+      if (names().join() !== 'rigid1') throw new Error('Combined search failed');
+      change('asset-search', '');
+      change('project-filter', 'Built-in');
+      if (names().length !== 3 || document.getElementById('tag-filter').value) throw new Error('Stale project filters');
+      change('project-filter', '');
+      return { projectCount: 5, brass: 2, brassRigid: 1 };`);
     await ui(`if (!s.tell().game.paused) click('#btn-play-pause'); click('[data-view="3"]')`);
     async function frame(label) {
       await ui(`for (let i=0;i<3;i++) await new Promise(requestAnimationFrame)`);
-      const clip = await ui(`const {x,y,width,height} = document.querySelector('#gl').getBoundingClientRect();
-        return {x,y,width,height,scale:1}`);
+      // Compare the rendered scene below the overlaid native renderer select.
+      // Chrome can dither the control differently when it becomes enabled.
+      const clip = await ui(`const {x,width,bottom} = document.querySelector('#gl').getBoundingClientRect();
+        const y = Math.ceil(document.querySelector('.renderer').getBoundingClientRect().bottom) + 1;
+        return {x,y,width,height:bottom-y,scale:1}`);
       const { data } = await cdp.send("Page.captureScreenshot", { format: "png", clip });
       if (outDir) fs.writeFileSync(path.join(outDir, `${label}.png`), Buffer.from(data, "base64"));
       return data;
@@ -851,7 +892,7 @@ async function main() {
     await ui("seek(0)");
     assert(initial === await frame("procedural-return"), "Procedural seek changed the start pose");
     await ui(`click('[data-check="0"]')`);
-    const checkF3D = process.env.B3D_STUDIO_F3D === "1";
+    const checkF3D = Boolean(bundle) || process.env.B3D_STUDIO_F3D === "1";
     const switchRenderer = async value => {
       await ui(`const r = document.querySelector('#renderer'); r.value = '${value}'; r.dispatchEvent(new Event('change'))`);
       await waitForCondition(cdp, `${value} viewport`, `window.__B3D_STUDIO.getState().renderer === '${value}'`);
@@ -863,6 +904,19 @@ async function main() {
           document.querySelector('#transport').classList.contains('hidden'), s.getState().ready]`);
       assert(JSON.stringify(result) === JSON.stringify([rig,count,!count,true]), `${name}: ${result}`);
       const start = await center(`${name}-start`);
+      if (rig === "rigid") {
+        await ui("seek(.25)");
+        const fixed = await frame("fixed-grid");
+        await ui(`click('[data-motion="1"]'); seek(.25)`);
+        assert(fixed !== await frame("moving-grid"), "Travel did not change the grid");
+        await ui(`click('[data-motion="0"]')`);
+        assert(fixed === await frame("restored-grid"), "In place left the stage displaced");
+        const stopped = await ui(`seek(.5); const g = s.tell().game;
+          return !g.grid_scroll && !g.position[2] && g.ground_speed === 0 &&
+            document.querySelector('#ground-row').classList.contains('hidden') &&
+            s.getRecipe().includes('"ground_m_s": 0')`);
+        assert(stopped, "In place resumed travel after seek");
+      }
       if (!count) {
         if (checkF3D) {
           await switchRenderer("F3D");

@@ -94,6 +94,8 @@ class StudioUiTests(unittest.TestCase):
             "btn-reset-view",
             "asset-search",
             "project-filter",
+            "category-filter",
+            "tag-filter",
             "rig-filters",
             "asset-grid",
             "btn-play-pause",

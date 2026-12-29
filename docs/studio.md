@@ -1,6 +1,13 @@
 # Inspect a model in Blood Studio
 
-Run from the engine root with the [build prerequisites](../README.md#build)
+**Linux x86_64 download:** extract the `blood-studio-…-linux-x86_64.tar.gz`
+archive and run `./blood-studio --port 0 --no-vault path/to/models` inside
+its directory. Keep `ui/` alongside the launcher. The archive includes both
+renderers and their local runtime files. You need a WebGL2 browser. No Blood
+compiler, npm, system F3D installation or runtime download is required to
+inspect self-contained, uncompressed GLBs.
+
+**From source:** run from the engine root with the [build prerequisites](../README.md#build)
 and a WebGL2 browser. Supply a GLB, a folder, or several paths. With no
 paths Studio includes examples. `--no-vault` skips vault discovery.
 
@@ -13,7 +20,9 @@ on the same machine. Keep the URL private: its fragment carries the launch
 token. The server binds to loopback. Dropped files go to Studio's local cache.
 Folder connections persist. Review notes and comparison slots live in the tab.
 
-1. Search by project or model, or filter by rig. Select **Rigid** for animated
+1. Select a project and expand a category. Filter by tag and rig, or enter
+   a few words from the name, project, rig, category and tags. Matching
+   categories expand automatically. Select **Rigid** for animated
    nodes without a skin. **Custom** accepts non-humanoid skeletons. Static
    meshes retain the camera and lighting tools without a transport.
 2. Pick an embedded clip. Studio samples its original channels by index.
@@ -24,10 +33,11 @@ Folder connections persist. Review notes and comparison slots live in the tab.
    Space pauses. Scrubbing pauses too; drag to either end to inspect the
    first and last keys. Steps are 1/60 s of clip time, independent of speed.
    Restart returns to zero. Disable Loop to hold the last pose.
-4. Blood's grid spacing is 0.5 stage meters. For embedded clips, zero ground
-   speed adds no displacement. A positive speed scrolls the grid in place
-   or moves the actor along +Z with a following camera in Travel (6 m repeat).
-   Authored root motion remains in the clip. Blood gait presets use a
+4. Blood's grid spacing is 0.5 stage meters. For embedded clips, **In place**
+   fixes the grid and plays the original clip, including authored root motion.
+   **Travel** moves the actor along +Z with a following camera (6 m repeat).
+   Set ground speed in Travel. Returning to In place stops the added travel
+   immediately and remembers the speed for next time. Blood gait presets use a
    calibrated treadmill or a curved path with foot locking. Seeking resets
    path and blend history; it does not replay past hits, springs or contacts.
    Validate attacks, navigation, timing and effects inside the owning game.
@@ -38,6 +48,28 @@ Folder connections persist. Review notes and comparison slots live in the tab.
    Rescanning invalidates slots. Choose a decision and add a note, then
    **Copy for Agent** for Markdown and `blood3d.studio_recipe.v1` JSON.
    The digest identifies the served GLB, after any local decompression.
+
+## Organize a local library
+
+Studio groups files by project and containing folder. To label files in a
+flat directory, create `~/.config/blood-3d/studio-library.json` (or use
+`$XDG_CONFIG_HOME` instead of `~/.config`). For example:
+
+```json
+{
+  "observatory": {
+    "tower.glb": { "category": "Buildings", "tags": ["Landmark", "Stone"] },
+    "bench.glb": { "category": "Props", "tags": ["Wood"] }
+  }
+}
+```
+
+Use the project name shown in Studio and the exact filename. An absolute
+canonical file path takes precedence over a filename within that project.
+Click **Rescan folders** after edits. Labels only apply to discovered files;
+the file cannot add new models. It is limited to 4 MiB, 32 tags per entry
+and 80 bytes per label. Missing or malformed JSON leaves the folder groups
+intact. Labels are local to this configuration and included in Copy for Agent.
 
 ## Evidence for asset history
 
@@ -68,11 +100,12 @@ MCP or other workflows only where known. Missing fields display **Unknown**.
 `asset.generator` supplies the exporter alone. Keep asset histories in the
 project. Re-exporters may strip extras.
 
-## Optional F3D
+## Compare with F3D
 
-Install once in the checkout (requires npm and registry access). Studio
-never downloads the renderer itself. The package stays in ignored
-`node_modules`; Blood works without npm or F3D.
+The standalone archive already includes F3D. For **source checkouts only**,
+install the optional renderer once (requires npm and registry access).
+Studio never downloads the renderer at runtime. The package stays in ignored
+`node_modules`; the source launcher works with Blood alone.
 
 ```sh
 npm install --prefix studio/ui --ignore-scripts --no-save --no-package-lock f3d@4.0.1
@@ -98,9 +131,9 @@ Wasm heap sizes, excluding GPU, browser and Blood memory.
 
 Tested on Linux Chromium with WebAssembly and WebGL2. Other browsers are
 unverified. The [F3D JavaScript package](https://f3d.app/docs/libf3d/LANGUAGE_BINDINGS/#javascript)
-is BSD-3-Clause and about 44 MB unpacked. See its
-[license and third-party notices](https://github.com/f3d-app/f3d/tree/v4.0.1)
-before redistribution. No upstream binaries are included here.
+is BSD-3-Clause and about 44 MB unpacked. See `CREDITS.md` and the notices
+in the archive's `licenses/` directory. The staging script verifies the
+archive and notice checksums. Upstream binaries stay out of Git.
 
 ## Reproduce the inspection checks
 
@@ -111,6 +144,8 @@ tools/verify --fast games/studio/rules/play_tests.blood studio/src/studio_tests.
 node tests/verify_studio_smoke.mjs --out build/studio-smoke
 # With the optional package installed:
 B3D_STUDIO_F3D=1 node tests/verify_studio_smoke.mjs --out build/studio-f3d
+# Exercise the standalone distribution with both renderers:
+B3D_STUDIO_BUNDLE=/path/to/extracted-studio node tests/verify_studio_smoke.mjs
 ```
 
 The smoke test uses temporary original GLBs. Look for the red pennant

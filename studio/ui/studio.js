@@ -81,7 +81,7 @@ export function formatAgentRecipe(state, asset, game = {}) {
       ? nativeClip || asset?.clips?.[0] || "clip_0"
       : "Static";
   const motionKey = !walkKey || state.renderer === "F3D" ? null : MOTION_KEYS[state?.motion ?? 0] || "treadmill";
-  const motionLabel = MOTION_LABELS[state?.motion ?? 0] || "Treadmill";
+  const motionLabel = !nativeClip && isHumanoid && !state.motion ? "Treadmill" : MOTION_LABELS[state?.motion ?? 0];
   const viewKey = VIEW_KEYS[state?.view ?? 0] || "studio_3_4";
   const viewLabel = VIEW_LABELS[state?.view ?? 0] || "Studio 3/4";
   const checkKey = CHECK_KEYS[state?.check ?? 0] || "color";
@@ -107,6 +107,8 @@ export function formatAgentRecipe(state, asset, game = {}) {
       id: asset?.id || "builtin:sentinel",
       name,
       project,
+      category: asset.category,
+      tags: asset.tags,
       rig,
       filename: asset.filename || null,
       digest: asset.digest || null,
@@ -255,6 +257,8 @@ function normalizeAsset(raw) {
     name: String(raw?.name || raw?.id || "Untitled"),
     filename: raw.filename || "",
     project: String(raw?.project || "Uploaded"),
+    category: String(raw?.category || (raw?.builtin ? "Characters" : "Models")),
+    tags: [...new Set(raw?.tags || [])],
     rig,
     height_m: Number(raw?.height_m ?? raw?.height ?? 0) || 0,
     max_dim: Number(raw?.max_dim ?? 0) || 0,
@@ -421,6 +425,8 @@ function initStudio() {
     pickerSupported: false,
     filterSearch: "",
     filterProject: "",
+    filterCategory: "",
+    filterTag: "",
     filterRig: "all",
     selectedId: "",
     view: 0,
@@ -525,6 +531,8 @@ function initStudio() {
   const btnAddFolder = document.getElementById("btn-add-folder");
   const btnBrowseFolder = document.getElementById("btn-browse-folder");
   const rigFilters = document.getElementById("rig-filters");
+  const tagFilter = document.getElementById("tag-filter");
+  const categoryFilter = document.getElementById("category-filter");
   const assetGrid = document.getElementById("asset-grid");
 
   const loadingBanner = document.getElementById("viewport-loading");
@@ -687,55 +695,51 @@ function initStudio() {
     return state.assets.find((a) => a.id === state.selectedId) || null;
   }
 
-  function filteredAssets() {
-    const q = state.filterSearch.trim().toLowerCase();
-    return state.assets.filter((a) => {
-      if (state.filterProject && a.project !== state.filterProject) return false;
-      if (state.filterRig !== "all" && a.rig !== state.filterRig) return false;
-      if (q) {
-        const hay = `${a.name} ${a.project} ${a.id}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
-      return true;
-    });
-  }
-
   function renderBadge(el, rig, compact = false) {
     const meta = rigMeta(rig);
     el.className = `rig-badge ${meta.cls}${compact ? " rig-xs" : ""}`;
     el.innerHTML = `${meta.icon}<span>${compact ? meta.shortLabel : meta.label}</span>`;
   }
 
-  function updateProjectDropdown() {
-    const projects = new Set(state.projects);
-    for (const a of state.assets) {
-      if (a.project) projects.add(a.project);
+  function fillFilter(select, items, label, current) {
+    const counts = new Map();
+    for (const item of items) {
+      counts.set(item, (counts.get(item) || 0) + 1);
     }
-    const prev = state.filterProject;
-    projectFilter.innerHTML = `<option value="">All projects</option>`;
-    for (const p of [...projects].sort((a, b) => a.localeCompare(b))) {
-      const opt = document.createElement("option");
-      opt.value = p;
-      opt.textContent = p;
-      projectFilter.appendChild(opt);
+    select.replaceChildren(new Option(label, ""));
+    for (const [name, count] of [...counts].sort(([a], [b]) => a.localeCompare(b))) {
+      select.add(new Option(`${name} (${count})`, name));
     }
-    projectFilter.value = projects.has(prev) ? prev : "";
-    state.filterProject = projectFilter.value;
+    select.disabled = !counts.size;
+    select.value = counts.has(current) ? current : "";
+    select.classList.toggle("filtered", Boolean(select.value));
+    return select.value;
   }
 
-  function updateRigCounts() {
-    const q = state.filterSearch.trim().toLowerCase();
-    const pool = state.assets.filter((a) => {
-      if (state.filterProject && a.project !== state.filterProject) return false;
-      if (q && !`${a.name} ${a.project} ${a.id}`.toLowerCase().includes(q)) return false;
-      return true;
+  function filteredAssets() {
+    state.filterProject = fillFilter(projectFilter, state.assets.map(a => a.project),
+      `All projects (${state.assets.length})`, state.filterProject);
+    const project = state.assets.filter(a => !state.filterProject || a.project === state.filterProject);
+    state.filterCategory = fillFilter(categoryFilter, project.map(a => a.category),
+      `All categories (${project.length})`, state.filterCategory);
+    const category = project.filter(a => !state.filterCategory || a.category === state.filterCategory);
+    state.filterTag = fillFilter(tagFilter, category.flatMap(a => a.tags), "All tags", state.filterTag);
+    const words = state.filterSearch.toLowerCase().trim().split(/\s+/);
+    const pool = category.filter(a => {
+      if (state.filterTag && !a.tags.includes(state.filterTag)) return false;
+      const hay = [a.name, a.project, a.category, a.rig, a.id, ...a.tags].join(" ").toLowerCase();
+      return words.every(w => hay.includes(w));
     });
-    const counts = { all: pool.length, humanoid: 0, custom: 0, static: 0 };
-    for (const a of pool) counts[a.rig] = (counts[a.rig] || 0) + 1;
-    for (const key of ["all", "humanoid", "custom", "rigid", "static"]) {
-      const el = rigFilters.querySelector(`[data-count="${key}"]`);
-      if (el) el.textContent = String(counts[key]);
+    rigFilters.replaceChildren(new Option(`All rigs (${pool.length})`, "all"));
+    for (const key of ["humanoid", "custom", "rigid", "static"]) {
+      const count = pool.filter(a => a.rig === key).length;
+      rigFilters.add(new Option(`${rigMeta(key).shortLabel} (${count})`, key));
     }
+    rigFilters.value = state.filterRig;
+    rigFilters.classList.toggle("filtered", state.filterRig !== "all");
+    return pool.filter(a => state.filterRig === "all" || a.rig === state.filterRig)
+      .sort((a, b) => Number(a.builtin) - Number(b.builtin) || a.project.localeCompare(b.project)
+        || a.category.localeCompare(b.category) || a.name.localeCompare(b.name, undefined, { numeric: true }));
   }
 
   let thumbQueue = [];
@@ -853,10 +857,10 @@ function initStudio() {
     }
   }
 
+  const expanded = new Map();
   function renderAssetGrid() {
     thumbQueue = [];
     if (thumbObserver) thumbObserver.disconnect();
-    updateRigCounts();
     const list = filteredAssets();
     assetGrid.innerHTML = "";
     if (!list.length) {
@@ -868,7 +872,32 @@ function initStudio() {
     }
 
     const frag = document.createDocumentFragment();
+    let project, category, group;
+    const filtered = state.filterSearch.trim() || state.filterCategory || state.filterTag || state.filterRig !== "all";
     for (const asset of list) {
+      if (asset.project !== project || asset.category !== category) {
+        if (asset.project !== project && !state.filterProject) {
+          const heading = document.createElement("h3");
+          heading.className = "library-project";
+          heading.textContent = asset.project;
+          frag.append(heading);
+        }
+        project = asset.project;
+        category = asset.category;
+        const key = JSON.stringify([project, category]);
+        const details = document.createElement("details");
+        const summary = document.createElement("summary");
+        summary.textContent = category;
+        summary.append(document.createElement("span"));
+        group = document.createElement("div");
+        group.className = "asset-group";
+        group.setAttribute("role", "listbox");
+        group.setAttribute("aria-label", `${project}: ${category}`);
+        details.open = Boolean(filtered || (expanded.get(key) ?? (asset.builtin || list.length <= 12)));
+        if (!filtered) details.ontoggle = () => expanded.set(key, details.open);
+        details.append(summary, group);
+        frag.append(details);
+      }
       const card = document.createElement("button");
       card.type = "button";
       card.className = `asset-card${asset.id === state.selectedId ? " selected" : ""}`;
@@ -918,17 +947,23 @@ function initStudio() {
       const nm = document.createElement("span");
       nm.className = "asset-name";
       nm.textContent = asset.name;
-      const proj = document.createElement("span");
-      proj.className = "asset-project";
-      proj.textContent = asset.project || "Local";
       info.append(nm);
-      if (!state.filterProject) info.append(proj);
+      if (asset.tags.length) {
+        const tags = document.createElement("span");
+        tags.className = "asset-tags";
+        tags.textContent = asset.tags.join(" · ");
+        info.append(tags);
+      }
+      card.title = [asset.project, asset.category, asset.name, ...asset.tags].join(" · ");
 
       card.append(wrap, info);
       card.addEventListener("click", () => {
         selectAsset(asset.id);
       });
-      frag.appendChild(card);
+      group.appendChild(card);
+    }
+    for (const el of frag.querySelectorAll(".asset-group")) {
+      el.previousElementSibling.lastElementChild.textContent = el.childElementCount;
     }
     assetGrid.appendChild(frag);
   }
@@ -1162,12 +1197,13 @@ function initStudio() {
     staticMotionNote.classList.toggle("hidden", !isStatic);
     motionModeRow.classList.toggle("hidden", external || !playable);
     motionCaption.textContent = state.native_clip ? "Embedded GLB" : "";
-    byId("ground-row").classList.toggle("hidden", !state.native_clip || external || !playable);
+    motionSeg.querySelector('[data-motion="0"]').textContent = procedural ? "Treadmill" : "In place";
+    byId("ground-row").classList.toggle("hidden", !state.native_clip || !state.motion || external || !playable);
     ground.value = state.ground;
     byId("preview-note").textContent = asset?.morph ? "Morph targets unsupported in Blood." :
       external ? "F3D · Source GLB only. No gameplay or Studio grid." :
       isStatic ? "" : !playable ? "No playable transform tracks." :
-      `${procedural ? "Calibrated gait" : "Set speed above zero for travel"} · 0.5 m grid. Studio preview only; gameplay excluded.`;
+      `${procedural ? "Calibrated gait" : state.motion ? "Travel with following camera" : "Fixed grid · Original clip"} · 0.5 m grid. Studio preview only; gameplay excluded.`;
     for (const btn of humanoidMotionList.querySelectorAll("[data-walk]")) {
       const active = !state.native_clip && Number(btn.dataset.walk) === state.walk_idx;
       btn.classList.toggle("active", active);
@@ -1300,7 +1336,10 @@ function initStudio() {
       const sel = card.dataset.id === asset.id;
       card.classList.toggle("selected", sel);
       card.setAttribute("aria-selected", sel ? "true" : "false");
-      if (sel && scrollIntoView) card.scrollIntoView({ block: "nearest" });
+      if (sel && scrollIntoView) {
+        card.closest("details").open = true;
+        card.scrollIntoView({ block: "nearest" });
+      }
     }
     renderInspector();
 
@@ -1407,12 +1446,12 @@ function initStudio() {
   }
 
   function stepSelection(delta) {
-    const list = filteredAssets();
+    const list = [...assetGrid.querySelectorAll("details[open] .asset-card")];
     if (!list.length) return;
-    const idx = list.findIndex((a) => a.id === state.selectedId);
+    const idx = list.findIndex(card => card.dataset.id === state.selectedId);
     const nextIdx = idx < 0 ? 0 : Math.max(0, Math.min(list.length - 1, idx + delta));
-    if (list[nextIdx] && list[nextIdx].id !== state.selectedId) {
-      selectAsset(list[nextIdx].id, { scrollIntoView: true });
+    if (list[nextIdx].dataset.id !== state.selectedId) {
+      selectAsset(list[nextIdx].dataset.id, { scrollIntoView: true });
     }
   }
 
@@ -1467,7 +1506,6 @@ function initStudio() {
       if (uploadedAssets.length > 0) {
         const uploadedIds = new Set(uploadedAssets.map((a) => a.id));
         state.assets = [...uploadedAssets, ...state.assets.filter((a) => !uploadedIds.has(a.id))];
-        updateProjectDropdown();
         renderAssetGrid();
         await refreshCatalog({ silent: true, preserveFallback: true });
         const targetId = state.assets.some((a) => a.id === firstUploadedId) ? firstUploadedId : state.assets[0]?.id;
@@ -1564,6 +1602,21 @@ function initStudio() {
 
   projectFilter.addEventListener("change", () => {
     state.filterProject = projectFilter.value;
+    state.filterCategory = "";
+    state.filterTag = "";
+    state.filterRig = "all";
+    renderAssetGrid();
+  });
+
+  categoryFilter.addEventListener("change", () => {
+    state.filterCategory = categoryFilter.value;
+    state.filterTag = "";
+    state.filterRig = "all";
+    renderAssetGrid();
+  });
+
+  tagFilter.addEventListener("change", () => {
+    state.filterTag = tagFilter.value;
     renderAssetGrid();
   });
 
@@ -1618,15 +1671,8 @@ function initStudio() {
     }
   });
 
-  rigFilters.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-rig]");
-    if (!btn) return;
-    state.filterRig = btn.dataset.rig;
-    for (const chip of rigFilters.querySelectorAll(".filter-chip")) {
-      const active = chip.dataset.rig === state.filterRig;
-      chip.classList.toggle("active", active);
-      chip.setAttribute("aria-selected", active ? "true" : "false");
-    }
+  rigFilters.addEventListener("change", () => {
+    state.filterRig = rigFilters.value;
     renderAssetGrid();
   });
 
@@ -1838,7 +1884,6 @@ function initStudio() {
     if (fallbackToBuiltin && !state.assets.length) {
       state.assets = BUILTIN_ASSETS.map(normalizeAsset);
     }
-    updateProjectDropdown();
     renderFolders();
     renderAssetGrid();
   }
