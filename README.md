@@ -23,6 +23,9 @@ Move with WASD or the arrow keys. Press R to restart.
 The [game guide](docs/games.md) shows how to change the rules, replay a win
 and check what appeared on screen.
 
+<a href="games/lamplighter"><img src="docs/renders/web-lamplighter.png" alt="Lamplighter in the browser" width="49%"></a>
+<a href="games/sunstone"><img src="docs/renders/web-sunstone-3d.png" alt="Sunstone in the browser" width="49%"></a>
+
 ## Explore a scene
 
 From the engine checkout:

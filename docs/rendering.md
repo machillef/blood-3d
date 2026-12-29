@@ -242,7 +242,7 @@ trial also leaves the game intact.
 
 ## Choosing a WebGL preset
 
-For art review, `#manual` starts on Ultra. Use `--quality ultra` with
+Blood Studio and `#manual` start on Ultra. Use `--quality ultra` with
 `web-frame.mjs` to request it explicitly, including on older builds.
 Normal play starts on Auto or the player's saved preset. Use the selector
 or call `__B3D.quality("ultra")` before the next draw.
