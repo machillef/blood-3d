@@ -52,10 +52,16 @@ cases through both CLI and MCP, including swapped images, stale reports,
 occlusion and freeze detection. CI reuses the CLI built by the standalone
 consumer for these checks.
 
-`tools/verify --smoke` builds a fresh offline Starter and runs three
+`tools/verify --smoke` builds a fresh offline Starter and runs six
 [renderer tests](../tests/verify_renderer.py): one missing draw at tick 11
 with unchanged pose, matching the omitted actor across captures, and
-refusing a stale frame on failed relighting. See [browser setup](#native-and-browser).
+refusing a stale frame on failed relighting, checking one application
+of GLB vertex colour, checking a blocked solar
+reflection in a black world and sampling a generated display cube through
+view and grade changes. The cube encodes grid coordinates so a flipped
+axis or second sRGB conversion fails without shipping a reference image.
+For an actual Blender comparison see [AgX](rendering.md#compare-with-blender-agx-in-webgl).
+See [browser setup](#native-and-browser).
 CI runs these on SwiftShader in parallel with the headless checks.
 On failure the `starter-smoke` artifact keeps the available PNGs and
 `report.json` files for one day. To retain captures locally, set

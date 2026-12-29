@@ -22,7 +22,7 @@ priv fn basename(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
-priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override: str, dir_only: bool, compress: bool) needs { std.sys.Fs } fails { b3d.Fault } {
+priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override: str, dir_only: bool, compress: bool) needs { std.sys.Fs, std.sys.Env } fails { b3d.Fault } {
     let scene = b3d.load(scene_path)?
     let scene_dir = b3d.folder(scene_path)
     let title = if title_override != "" { title_override } else if scene.name != "" { scene.name.clone() } else { "blood-3d game" }
@@ -42,6 +42,17 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
     let copied_src: Vec<str> = []
     let copied_mount: Vec<str> = []
     let copied_bytes: Vec<Vec<u8>> = []
+    // Opt in independently of the initial view, e.g. for manual relighting.
+    let atlas = std.sys.Env.var("B3D_AGX") ?? ""
+    if atlas != "" {
+        let raw = try { std.sys.Fs.read(atlas)? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read B3D_AGX atlas" } }
+        let _ = b3d.agx_pixels(raw)?
+        copied_src.push(atlas.clone())
+        copied_mount.push("art/agx-srgb.png")
+        copied_bytes.push(move raw)
+    } else if scene.air.look == .Agx {
+        fail b3d.Fault { code: "no_file", says: "set B3D_AGX to the Blender display atlas before packing" }
+    }
     for i in 0..scene.nodes.len() {
         if scene.nodes[i].shape is .Model { file, clip, speed, blend_clip, blend } {
             let full = b3d.beside(scene_dir, file)

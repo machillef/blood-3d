@@ -13,6 +13,7 @@ pub struct App<G: b3d.Game> {
     stages: Vec<b3d.Stage> = []
     games: Vec<G> = []
     progs: Progs = Progs {}
+    agx: Vec<u8> = []
     width: u32 = 1280
     height: u32 = 720
     /// Live input accumulated between 60 Hz ticks.
@@ -82,7 +83,9 @@ pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl
     let sp = std.text.from_utf8_lossy(scene_path)
     let ok = provide { std.sys.MemFs } {
         try {
+            let agx: Vec<u8> = []
             for f in a.files {
+                if f.path == "art/agx-srgb.png" { agx = b3d.agx_pixels(f.bytes)?; continue }
                 let dir = b3d.folder(f.path)
                 if dir != "" { std.sys.Fs.make_dir_all(dir)? }
                 std.sys.Fs.write(f.path, f.bytes)?
@@ -97,6 +100,11 @@ pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl
             if size > 0 { s.progress = std.text.from_utf8_lossy(bytes[0..size.to_u64()]) }
             s.save_failed = size < 0
             let g = G.start(mut s)?
+            if s.scene.air.look == .Agx && agx.len() == 0 {
+                fail b3d.Fault { code: "no_file", says: "AgX requires a bundle packed with B3D_AGX" }
+            }
+            a.agx = move agx
+            a.progs.baked = .Neutral
             if a.stages.len() > 0 {
                 Gl.reset_resources()
                 a.last_ms = -1.0
@@ -236,7 +244,7 @@ priv fn App.step_one<G: b3d.Game>(mut a: App<G>) needs { Page, Audio } {
 }
 
 priv fn draw_stage(mut progs: Progs, mut s: b3d.Stage, mut posed: b3d.Posed, mut scratch: b3d.PoseScratch,
-                   w: u32, h: u32, pace: b3d.FrameBudget) needs { Gl } {
+                   w: u32, h: u32, pace: b3d.FrameBudget, agx: [u8]) needs { Gl } {
     if s.sprites.clear.is_some() {
         draw_sprites(mut progs, mut s.sprites, w.to_f32()/h.to_f32(), w.to_i32(), h.to_i32())
         return
@@ -249,7 +257,7 @@ priv fn draw_stage(mut progs: Progs, mut s: b3d.Stage, mut posed: b3d.Posed, mut
     } catch {
         b3d.Fault { says, .. } => { Gl.patch_error(says); return }
     }
-    render_packed(mut progs, packed, mut s, posed, pace)
+    render_with_atlas(mut progs, packed, mut s, posed, pace, agx)
 }
 
 priv fn App.draw_now<G: b3d.Game>(mut a: App<G>) needs { Gl } {
@@ -260,7 +268,7 @@ priv fn App.draw_now<G: b3d.Game>(mut a: App<G>) needs { Gl } {
         a.stages[0].set.sent = b3d.Sent.new()
         a.last_ms = -1.0
     }
-    draw_stage(mut a.progs, mut a.stages[0], mut a.posed, mut a.pose_scratch, a.width, a.height, a.pace)
+    draw_stage(mut a.progs, mut a.stages[0], mut a.posed, mut a.pose_scratch, a.width, a.height, a.pace, a.agx)
 }
 
 priv fn hex_rgb(c: u32) -> (f32, f32, f32) {
@@ -388,6 +396,9 @@ pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { G
                 }
                 if (try patch.get("environment")).ok() is .Some(p) {
                     a.stages[0].scene.air = b3d.read_air(b3d.merged(b3d.air_json(air), p))?
+                    if a.stages[0].scene.air.look == .Agx && a.agx.len() == 0 {
+                        fail b3d.Fault { code: "no_file", says: "AgX requires a bundle packed with B3D_AGX" }
+                    }
                 }
                 let old: Vec<(u64,b3d.Node)> = []
                 while (try edits.pop()).ok() is .Some((i,n)) {

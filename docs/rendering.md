@@ -240,6 +240,64 @@ already in flight do not move with a trial. Use this to compare a look,
 then edit the source and replay to verify the whole interaction. A rejected
 trial also leaves the game intact.
 
+## Compare with Blender AgX in WebGL
+
+`environment.look` defaults to `neutral`. `filmic` keeps its existing curve.
+To try `agx`, pack a locally sampled Blender display atlas. No atlas ships
+with the engine. Use an absolute path and keep the generated file outside
+the checkout. Check redistribution rights before distributing a bundle.
+
+In an isolated Blender session, run this with Blender MCP, setting `path`
+to a new PNG. The reference is Blender 5.2.4, linear Rec.709 to sRGB, AgX,
+Look None, 0 EV, gamma 1, no dither. Recheck the colours if the Blender
+version or OCIO configuration changes.
+
+```python
+import bpy, numpy as np
+path = "/path/to/agx-srgb.png"
+scene = bpy.data.scenes.new("Display samples")
+image = bpy.data.images.new("Cube", width=512, height=512, float_buffer=True, alpha=True)
+try:
+    scene.display_settings.display_device = "sRGB"
+    view = scene.view_settings
+    view.view_transform, view.look = "AgX", "None"
+    view.exposure, view.gamma = 0, 1
+    scene.render.dither_intensity = 0
+    fmt = scene.render.image_settings
+    fmt.file_format, fmt.color_mode, fmt.color_depth = "PNG", "RGB", "8"
+    image.colorspace_settings.name = "Linear Rec.709"
+    y, x = np.mgrid[:512, :512]
+    t = (np.stack([x % 64, y % 64, x // 64 + 8 * (y // 64)], axis=-1) / 63.)**2
+    rgb = 1.9 * t / np.maximum(1 - t, .008)
+    image.pixels.foreach_set(np.dstack([rgb, np.ones_like(x)]).astype(np.float32).ravel())
+    image.update()
+    image.save_render(filepath=path, scene=scene)
+finally:
+    bpy.data.images.remove(image)
+    bpy.data.scenes.remove(scene)
+```
+
+```sh
+B3D_AGX=/path/to/agx-srgb.png tools/build-web.sh starter_web games/starter/scene.json starter
+```
+
+Packing makes the view available in both bundles. Select it in the scene
+or pass `[{"environment":{"look":"agx"}}]` to `web-frame.mjs --relight`
+as a trials file. A missing atlas fails an AgX pack or trial. Native,
+standalone `render_packed` and game code switching to AgX mid-play without
+an atlas fall back to `filmic`. Low and fixed-point WebGL still use the
+atlas when provided, subject to their scene buffer's highlight range.
+
+The 64³ cube starts at the bottom left, with red across, green up and
+blue advancing through eight tiles per row. Its bytes are display codes.
+The grade pass decodes them only for contrast and saturation adjustments.
+Exposure (2 for +1 EV) and warmth act before lookup. For calibration use
+exposure, contrast and saturation 1, warmth and bloom 0. A display cube
+cannot recover clipped radiance or reproduce a different light setup.
+Reimport the exported GLB for comparison: `COLOR_0` multiplies base
+colour once. Match the camera, clip times, blend and world Background
+node explicitly; `world.color` alone can leave node lighting active.
+
 ## Choosing a WebGL preset
 
 Blood Studio and `#manual` start on Ultra. Use `--quality ultra` with
@@ -482,7 +540,9 @@ above. The default is 0 for existing scenes. Values between these blend
 with the analytical hemisphere model. The sky has six roughness slices,
 a cosine-weighted irradiance slice and a split-sum BRDF table. Precomputing
 weights for the zenith, horizon and ground lets the colours change without
-reintegrating the sky. The sun stays separate.
+reintegrating the sky. The sun stays separate. In WebGL the broad glow
+around the reflected sun is bounded by the sky contribution in each
+channel. A black environment leaves only the direct, shadowed highlight.
 
 ### Local reflections
 

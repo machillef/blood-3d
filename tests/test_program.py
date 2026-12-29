@@ -76,7 +76,7 @@ def png(w, h, pixel):
     return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b"")
 
 
-def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, atlas=False, min_filter=None, **material):
+def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=False, more=0, atlas=False, min_filter=None, vertex_color=None, **material):
     """A GLB with one upright board of 2 x 2 metres that faces +z, with one picture over all of it.
 
     `more` adds that many times 96,000 triangles without any size."""
@@ -85,6 +85,8 @@ def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=Fa
     if atlas:
         coords = (1, 1, 0, 1, 0, 0, 1, 0) if atlas is True else atlas
         parts.append(struct.pack("<8f", *coords))
+    if vertex_color:
+        parts.append(struct.pack("<12f", *(vertex_color * 4)))
     views, blob = [], b""
     for p in parts:
         views.append({"buffer": 0, "byteOffset": len(blob), "byteLength": len(p)})
@@ -102,7 +104,10 @@ def board(path, images=(), tangent=None, normal=(0, 0, 1), joints=False, skin=Fa
     }
     if atlas:
         parts["TEXCOORD_1"] = len(doc["accessors"])
-        doc["accessors"].append(form(len(views) - 1, "VEC2", 4))
+        doc["accessors"].append(form(rest + 3, "VEC2", 4))
+    if vertex_color:
+        parts["COLOR_0"] = len(doc["accessors"])
+        doc["accessors"].append(form(len(views) - 1, "VEC3", 4))
     if min_filter is not None:
         doc["samplers"] = [{"minFilter": min_filter}]
         for t in doc["textures"]:
@@ -929,6 +934,9 @@ class Pictures(Program):
         p = pixels(filmic)
         self.assertNotEqual(plain, filmic.read_bytes())
         self.assertTrue(p[48][80][0] > 1.5 * p[48][80][1], "red stays red")
+        cli("environment", self.scene, "--look", "agx")
+        self.assertEqual(json.loads(self.scene.read_text())["environment"]["look"], "agx")
+        self.assertEqual(pixels(self.draw()), p)  # Native fallback without a web atlas.
         cli("environment", self.scene, "--look", "neutral")
         self.assertEqual((before, plain), (self.scene.read_text(), self.draw().read_bytes()))
         self.assertIn("neutral", cli("environment", self.scene, "--look", "noir", ok=False)["error"]["says"])
