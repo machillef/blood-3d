@@ -187,6 +187,9 @@ git -C engine fetch origin "$REV"
 git -C engine switch --detach FETCH_HEAD
 ```
 
+If a build says a dependency has no locked entry, the engine gained a package.
+Run `blood pkg lock` and commit `package.lock` with the new engine.
+
 For a Blood upgrade, match the toolchain in `engine/workspace.blood`.
 When upgrading from 0.0.25, add `"engine/cli"` next to `"engine/app"` in
 your game's `workspace.blood` members. Run `blood pkg lock` after editing

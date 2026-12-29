@@ -6,7 +6,7 @@ and the `game`, `model` and `scene` skills. No account or network listener.
 ## Install
 
 [Build blood-3d](../README.md#build), or unpack a [release](https://github.com/machillef/blood-3d/releases)
-for Linux x86-64. Setup needs Python 3.11 or later. In your project:
+for Linux x86-64. In your project:
 
 ```sh
 /path/to/blood-3d install-mcp

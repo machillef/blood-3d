@@ -1,0 +1,40 @@
+/// What the installer does to client settings. tests/verify_installer.py runs the whole command.
+namespace b3d
+
+const OTHER: str = "# keep\r\n[mcp_servers.other]\r\ncommand = \"other\"\r\n"
+priv fn client(name: str) -> Client { for c in clients() { if c.name == name { break c.clone() } } else { clients()[0].clone() } }
+priv fn rejects(c: Client, body: str) -> bool { (try settings_with(c, body, ["/b/blood-3d", "mcp"], "/p")).is_err() }
+
+test "Codex settings keep comments, other servers and what the user added to ours" {
+    let codex = client("codex")
+    let fresh = settings_with(codex, OTHER, ["/b/blood-3d", "mcp"], "/p")?
+    assert fresh.starts_with(OTHER) && command_of(entry_in(codex, fresh)?) == ["/b/blood-3d", "mcp"]
+    assert settings_with(codex, fresh, ["/b/blood-3d", "mcp"], "/p")? == fresh
+
+    let old = "$OTHER\n[mcp_servers.blood-3d]\ncommand = \"/usr/bin/python3\"\nargs = [\n  \"-I\",\n  \"/old/install_mcp.py\",\n  \"--serve\",\n]\ndefault_tools_approval_mode = \"approve\"\n\n[mcp_servers.blood-3d.env]\nB3D_SOFTWARE = \"1\"\n\n[tools]\nx = 1\n"
+    let new = settings_with(codex, old, ["/b/blood-3d", "mcp", "--read-only"], "/p")?
+    let entry = entry_in(codex, new)?
+    assert command_of(entry) == ["/b/blood-3d", "mcp", "--read-only"]
+    assert word(entry, "default_tools_approval_mode") == "approve" && word(at(entry, "env"), "B3D_SOFTWARE") == "1"
+    let gone = settings_with(codex, new, [], "/p")?
+    assert gone.starts_with(OTHER) && gone.ends_with("[tools]\nx = 1\n") && !gone.contains("blood-3d")
+}
+
+test "JSON settings keep other members and lose empty tables" {
+    let (claude, opencode) = (client("claude"), client("opencode"))
+    let mine = settings_with(claude, "{\"mcpServers\":{\"other\":{\"command\":\"x\"}},\"n\":1.50}", ["/b/blood-3d", "mcp"], "/p")?
+    assert mine.contains("1.50") && mine.contains("other")
+    assert js(settings_with(claude, mine, [], "/p")?).encode() == "{\"mcpServers\":{\"other\":{\"command\":\"x\"}},\"n\":1.50}"
+    let alone = settings_with(opencode, "", ["/b/blood-3d", "mcp"], "/p")?
+    assert command_of(entry_in(opencode, alone)?) == ["/b/blood-3d", "mcp"]
+    assert settings_with(opencode, alone, [], "/p")? == ""
+    assert word(entry_in(client("agy"), settings_with(client("agy"), "", ["/b/blood-3d", "mcp"], "/p")?)?, "cwd") == "/p"
+}
+
+test "Settings that are broken, ambiguous or someone else's are refused" {
+    let claude = client("claude")
+    for body in ["{", "[]", "{\"mcpServers\":[]}", "{\"mcpServers\":{},\"mcpServers\":{}}", "{\"mcpServers\":{\"other\":{\"args\":[],\"args\":[1]}}}", "{\"x\":[{\"a\":1,\"a\":2}]}", "{\"mcpServers\":{\"blood-3d\":{\"command\":\"npx\",\"args\":[\"other\"]}}}", "{\"mcpServers\":{\"blood-3d\":{\"url\":\"https://example.com\"}}}"] {
+        assert rejects(claude, body)
+    }
+    assert rejects(client("codex"), "mcp_servers = {}\n") && rejects(client("codex"), "x = \n")
+}
