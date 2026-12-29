@@ -95,7 +95,7 @@ def verify_installer(project):
     install(*clients)
 
     install("--uninstall")
-    assert codex.read_bytes() == original + b"\n[tools]\nx = 1\n"
+    assert codex.read_bytes() == original + b"[tools]\nx = 1\n"
     assert json.loads(claude.read_text()) == {"mcpServers": {"other": {"command": "x"}}}
     assert not agy.exists() and not oc.exists()
     install("--check", ok=False)

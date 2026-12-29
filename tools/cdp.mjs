@@ -47,7 +47,7 @@ export async function launch({ headless = true, args = [] } = {}) {
     child.once("exit", (code, signal) => { fail(new Error(`Browser exited (${signal ?? code}). ${log.trim()}`)); done(); });
   });
   stderr.setEncoding("utf8").on("data", s => { log = (log + s).slice(-4096); });
-  input.on("error", fail);
+  input.on("error", () => {}); // The exit event says why.
   output.setEncoding("utf8").on("data", chunk => {
     for (let end; (end = chunk.indexOf("\0")) >= 0; chunk = chunk.slice(end + 1)) {
       const message = JSON.parse(parts.join("") + chunk.slice(0, end));
