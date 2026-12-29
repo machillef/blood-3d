@@ -169,10 +169,14 @@ an incomplete report. A startup failure is inconclusive.
 
 Build before running the external tests. Use a desktop Vulkan driver or
 `B3D_SOFTWARE=1` with an installed CPU driver. Window tests require Xvfb.
-Read skip reasons for tools such as Blender separately.
+Read skip reasons for tools such as Blender separately. Without
+`B3D_TARGET`, `tools/build.sh` builds only the CLI. `B3D_TARGET=all`
+adds every example game.
 
 ```sh
-tools/build.sh
+for target in blood-3d lamplighter sunfin tempest; do
+  B3D_TARGET="$target" tools/build.sh || exit 1
+done
 python3 -m unittest discover -s tests -v
 ```
 

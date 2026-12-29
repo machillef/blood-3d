@@ -1,6 +1,6 @@
 """Runs the built program from outside: pictures, both doors, live reload, the window and Blender.
 
-    python3 -m unittest discover -s tests          (after tools/build.sh)
+    python3 -m unittest discover -s tests          (after building the targets in docs/verification.md)
 
 B3D names another binary. Tests that need a graphics card, Xvfb or Blender say so when they skip.
 """

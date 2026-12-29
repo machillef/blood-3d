@@ -35,6 +35,6 @@ From the engine checkout:
 - **Compare frames** with the [replay checks](docs/sequence.md) or explore [lighting and materials](docs/rendering.md).
 
 For the native tools, add X11 development headers, `curl` and `unzip`.
-Native rendering uses Vulkan. Build the CLI with `B3D_TARGET=blood-3d tools/build.sh`.
+Native rendering uses Vulkan. Build the CLI with `tools/build.sh`.
 
 [Verification](docs/verification.md) · [MIT license](LICENSE) · Personal project. External PRs and issues are closed.
