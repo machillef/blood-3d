@@ -1,7 +1,12 @@
 /// The MCP server: JSON-RPC on stdin and stdout, one message on each line.
 namespace b3d
 
-const WELCOME: str = "Call guide with topic project to discover a game, play it and check the capture with sequence. For JSON scenes call guide without arguments, then open, edit, render and validate. step only advances scenes."
+const WELCOME: str = "Use the game skill for Blood 3D browser games, model for GLB assets and scene for JSON scenes. For games call guide with topic project, then play when enabled and check the capture with sequence. For scenes call guide without arguments. step only advances scenes."
+const MCP_REVISION: str = "2026-07-28"
+
+priv fn catalog() -> Obj {
+    obj().put("resultType",text("complete")).put("ttlMs",count(0)).put("cacheScope",text("public"))
+}
 
 pub fn serve() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
     let session = Session.here()
@@ -30,14 +35,49 @@ pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> need
     if at(v, "method").as_str().is_none() { return refusal(id, -32600, "missing or invalid \"method\"") }
     if !has_id { return .None }
     let params = at(v, "params")
-    let result = match word(v, "method") {
-        m if m == "initialize" => {
+    let method = word(v, "method")
+    let meta = at(params, "_meta")
+    let version = word(meta, "io.modelcontextprotocol/protocolVersion")
+    if version != "" && version != MCP_REVISION {
+        let data = obj().put("requested",text(version)).put("supported",list([text(MCP_REVISION)])).done()
+        let error = obj().put("code",std.json.Value.from_i64(-32022)).put("message",text("Unsupported protocol version")).put("data",data).done()
+        return .Some(obj().put("jsonrpc",text("2.0")).put("id",id).put("error",error).done())
+    }
+    if version != "" && !at(meta,"io.modelcontextprotocol/clientCapabilities").is_object() {
+        return refusal(id,-32602,"Missing client capabilities")
+    }
+    let result = match method {
+        m if m == "initialize" || m == "server/discover" => {
+            let caps = obj().put("tools",obj().done()).put("resources",obj().done())
+                .put("extensions",obj().put("io.modelcontextprotocol/skills",obj().done()).done()).done()
+            let info = obj().put("name", text("blood-3d")).put("version", text(VERSION)).done()
             let asked = word(params, "protocolVersion")
             let proto = if asked == "2024-11-05" || asked == "2025-03-26" || asked == "2025-06-18" || asked == "2025-11-25" { asked } else { "2025-06-18" }
-            obj().put("protocolVersion", text(proto)).put("capabilities", obj().put("tools", obj().done()).done())
-                .put("serverInfo", obj().put("name", text("blood-3d")).put("version", text(VERSION)).done()).put("instructions", text(WELCOME)).done()
+            let hello = if m == "initialize" { obj().put("protocolVersion",text(proto)).put("serverInfo",info) }
+                else { catalog().put("supportedVersions",list([text(MCP_REVISION)])).put("_meta",obj().put("io.modelcontextprotocol/serverInfo",info).done()) }
+            (move hello).put("capabilities",caps).put("instructions",text(WELCOME)).done()
         }
-        m if m == "ping" => obj().done()
+        m if m == "ping" => obj().put("resultType",text("complete")).done()
+        m if m == "skills/list" => catalog().put("skills",list([skill.entry() for skill in skills()])).done()
+        m if m == "resources/list" => {
+            let files = Vec.new<std.json.Value>()
+            for skill in skills() {
+                files.push(obj().put("uri",text(skill.uri())).put("name",text(skill.name))
+                    .put("description",text(skill.description)).put("mimeType",text("text/markdown")).done())
+            }
+            catalog().put("resources",list(files)).done()
+        }
+        m if m == "resources/templates/list" => catalog().put("resourceTemplates",list([])).done()
+        m if m == "skills/get" || m == "resources/read" => {
+            let uri = word(params,"uri")
+            let skill = for item in skills() { if item.uri() == uri { break item.clone() } }
+                else { return refusal(id,-32602,"Unknown skill URI") }
+            if m == "skills/get" { catalog().put("skill",skill.entry()).done() }
+            else {
+                let file = obj().put("uri",text(uri)).put("mimeType",text("text/markdown")).put("text",text(skill.markdown())).done()
+                catalog().put("contents",list([file])).done()
+            }
+        }
         m if m == "tools/list" => {
             let all: Vec<std.json.Value> = []
             for t in tools() {
@@ -46,7 +86,7 @@ pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> need
                 all.push(obj().put("name", text(t.name)).put("description", text(t.says)).put("inputSchema", schema(t))
                     .put("annotations", obj().put("readOnlyHint", flag(reads)).put("destructiveHint", flag(destructive)).put("openWorldHint", flag(t.name == "play")).done()).done())
             }
-            obj().put("tools", list(all)).done()
+            catalog().put("tools", list(all)).done()
         }
         m if m == "tools/call" => {
             let args = at(params, "arguments")
@@ -68,8 +108,8 @@ priv fn call(mut s: Session, name: str, args: std.json.Value) -> std.json.Value 
             let small = try { image.jpeg_encode(shot, 88)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
             blocks.push(obj().put("type", text("image")).put("data", text(std.enc.base64_str(small, std.enc.Base64.Standard))).put("mimeType", text("image/jpeg")).done())
         }
-        obj().put("content", list(blocks)).done()
-    } catch { Fault { code, says, hint } => { err = code.clone(); obj().put("content", list([words(problem(code, says, hint).encode())])).put("isError", flag(true)).done() } }
+        obj().put("resultType",text("complete")).put("content", list(blocks)).done()
+    } catch { Fault { code, says, hint } => { err = code.clone(); obj().put("resultType",text("complete")).put("content", list([words(problem(code, says, hint).encode())])).put("isError", flag(true)).done() } }
     s.log.note("mcp", name, began, err)
     answer
 }

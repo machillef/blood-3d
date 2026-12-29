@@ -58,6 +58,56 @@ with tempfile.TemporaryDirectory() as folder:
     program.PROGRAM = "build/blood-3d"
     trusted = dict(os.environ, B3D_PLAY_ROOT=os.getcwd())
 
+    # A new client can load the workflows from the binary without installing
+    # skill files or trusting the current directory for code execution.
+    def rpc(*requests):
+        meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                "io.modelcontextprotocol/clientCapabilities": {}}
+        lines = [json.dumps({"jsonrpc": "2.0", "id": i, "method": method,
+                             "params": {"_meta": meta, **params}})
+                 for i, (method, params) in enumerate(requests)]
+        result = subprocess.check_output([program.PROGRAM, "mcp"], text=True, timeout=15,
+                                         input="\n".join(lines) + "\n", env=dict(os.environ, B3D_PLAY_ROOT=""))
+        answers = [json.loads(line) for line in result.splitlines()]
+        assert [a["id"] for a in answers] == list(range(len(requests)))
+        return answers
+
+    discover, listing, files, tools, disabled = [a["result"] for a in rpc(
+        ("server/discover", {}), ("skills/list", {}), ("resources/list", {}), ("tools/list", {}),
+        ("tools/call", {"name": "guide", "arguments": {"topic": "project"}}))]
+    assert "2026-07-28" in discover["supportedVersions"]
+    assert "resources" in discover["capabilities"]
+    assert discover["capabilities"]["extensions"]["io.modelcontextprotocol/skills"] == {}
+    assert all(r["resultType"] == "complete" and r["cacheScope"] == "public" and r["ttlMs"] >= 0
+               for r in (discover, listing, files, tools))
+    assert disabled["resultType"] == "complete" and not json.loads(disabled["content"][0]["text"])["playEnabled"]
+    names = {item["name"] for item in tools["tools"]}
+    workflows = {"game": ("guide", "play", "sequence"), "model": ("inspect", "audit", "filmstrip"),
+                 "scene": ("edit", "validate", "render")}
+    assert sorted(s["frontmatter"]["name"] for s in listing["skills"]) == sorted(workflows)
+    assert {f["uri"] for f in files["resources"]} == {s["uri"] for s in listing["skills"]}
+    for entry in listing["skills"]:
+        name = entry["frontmatter"]["name"]
+        uri = entry["uri"]
+        assert uri == f"skill://blood-3d/{name}/SKILL.md"
+        get, read = rpc(("skills/get", {"uri": uri}), ("resources/read", {"uri": uri}))
+        assert get["result"]["skill"] == entry
+        content, = read["result"]["contents"]
+        assert content["uri"] == uri and content["mimeType"] == "text/markdown"
+        body = content["text"]
+        assert body.startswith(f"---\nname: {name}\ndescription: {entry['frontmatter']['description']}\n---\n")
+        assert all(tool in names and f"`{tool}`" in body for tool in workflows[name])
+        raw = body.encode()
+        assert entry["resources"] == [{"uri": uri, "size": len(raw), "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}]
+    for error in rpc(("skills/get", {"uri": "skill://blood-3d/unknown/SKILL.md"}),
+                     ("resources/read", {"uri": Path("package.lock").resolve().as_uri()}),
+                     ("resources/read", {"uri": "skill://blood-3d/game/../scene/SKILL.md"})):
+        assert error["error"]["code"] == -32602
+    unsupported, incomplete = rpc(
+        ("server/discover", {"_meta": {"io.modelcontextprotocol/protocolVersion": "2099-01-01"}}),
+        ("skills/list", {"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}))
+    assert unsupported["error"]["code"] == -32022 and incomplete["error"]["code"] == -32602
+
     def call(name, **params):
         result, = program.mcp([(name, params)], env=trusted)
         assert not result.get("isError"), result
