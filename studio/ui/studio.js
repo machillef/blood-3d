@@ -15,6 +15,13 @@ export const PARAM = {
   PAUSED: 9,
   SCALE_REF: 10,
   BACKDROP: 11,
+  SEEK: 12,
+  LOOP: 13,
+  GROUND: 14,
+  AZIMUTH: 15,
+  ELEVATION: 16,
+  DISTANCE: 17,
+  ORTHO: 18,
 };
 
 export const CMD = {
@@ -24,13 +31,13 @@ export const CMD = {
 };
 
 const VIEW_KEYS = ["studio_3_4", "in_game_iso", "side", "front"];
-const VIEW_LABELS = ["Studio 3/4", "In-Game Iso", "Side", "Front"];
+const VIEW_LABELS = ["Studio 3/4", "Isometric", "Side", "Front"];
 
 const CHECK_KEYS = ["color", "values", "silhouette"];
 const CHECK_LABELS = ["Color", "Values", "Silhouette"];
 
 const MOTION_KEYS = ["treadmill", "track"];
-const MOTION_LABELS = ["Treadmill", "Track"];
+const MOTION_LABELS = ["In place", "Travel preview"];
 
 const WALK_KEYS = ["shuffle", "natural", "heroic", "heavy", "stalk", "idle"];
 const WALK_LABELS = ["Shuffle", "Natural", "Heroic", "Heavy", "Stalk", "Idle"];
@@ -54,10 +61,10 @@ const BUILTIN_ASSETS = [
  * Pure helper producing the Copy for Agent payload (summary + blood3d.studio_recipe.v1 JSON).
  * Safe to import and unit-test in Node without DOM globals.
  */
-export function formatAgentRecipe(state, asset) {
+export function formatAgentRecipe(state, asset, game = {}) {
   const rig = asset?.rig || "static";
   const isHumanoid = rig === "humanoid";
-  const isCustom = rig === "custom";
+  const isCustom = (rig === "custom" || rig === "rigid") && asset.clips?.length > 0;
   const name = asset?.name || asset?.id || "Asset";
   const project = asset?.project || "";
   const speedNum = Number((state?.speed ?? 1.0).toFixed(2));
@@ -66,14 +73,14 @@ export function formatAgentRecipe(state, asset) {
   const walkKey = isHumanoid
     ? nativeClip || WALK_KEYS[walkIdx] || "natural"
     : isCustom
-      ? nativeClip || asset?.clips?.[0] || "clip_0"
+      ? nativeClip || asset.clips[0]
       : null;
   const walkLabel = isHumanoid
     ? nativeClip || WALK_LABELS[walkIdx] || "Natural"
     : isCustom
       ? nativeClip || asset?.clips?.[0] || "clip_0"
       : "Static";
-  const motionKey = rig === "static" ? null : MOTION_KEYS[state?.motion ?? 0] || "treadmill";
+  const motionKey = !walkKey || state.renderer === "F3D" ? null : MOTION_KEYS[state?.motion ?? 0] || "treadmill";
   const motionLabel = MOTION_LABELS[state?.motion ?? 0] || "Treadmill";
   const viewKey = VIEW_KEYS[state?.view ?? 0] || "studio_3_4";
   const viewLabel = VIEW_LABELS[state?.view ?? 0] || "Studio 3/4";
@@ -86,7 +93,7 @@ export function formatAgentRecipe(state, asset) {
   const armSwingNorm = Number((armSwingPct / 100).toFixed(2));
   const note = String(state?.note ?? "").trim();
 
-  const arms = isHumanoid
+  const arms = isHumanoid && !nativeClip
     ? {
         posture: postureKey,
         space: armSpace,
@@ -101,6 +108,9 @@ export function formatAgentRecipe(state, asset) {
       name,
       project,
       rig,
+      filename: asset.filename || null,
+      digest: asset.digest || null,
+      provenance: asset.provenance,
     },
     walk: walkKey,
     speed: speedNum,
@@ -109,19 +119,43 @@ export function formatAgentRecipe(state, asset) {
     view: viewKey,
     check: checkKey,
     note,
+    decision: state.decision || null,
+    renderer: state.renderer || "Blood",
+    depth: Boolean(state.depth),
+    camera: game.camera,
+    scale: game.scale,
+    backdrop: game.backdrop,
+    scale_ref: Boolean(game.scale_ref && state.check !== 2 && state.renderer !== "F3D"),
+    animation: walkKey ? {
+      source: nativeClip || isCustom ? "embedded" : asset.builtin ? "procedural" : "retargeted",
+      clip: game.walk || walkKey,
+      index: state.native_index ?? null,
+      time: game.time, duration: game.duration, paused: game.paused, loop: game.loop,
+      ground_m_s: motionKey && nativeClip ? game.ground_speed : null,
+      position: motionKey ? game.position : null, grid_scroll: motionKey ? game.grid_scroll : null,
+    } : null,
   };
 
   const lines = [`Update character look/animation for ${name}${project ? ` (${project})` : ""}:`];
-  if (rig === "static") {
+  if (recipe.decision) lines[0] = `${recipe.decision}: ${name} (${project})`;
+  if (asset.filename) lines.push(`- File: ${asset.filename}`);
+  lines.push(`- Renderer: ${recipe.renderer}${recipe.depth ? " · Depth" : ""} · Scale: ${game.scale ?? 1}×`);
+  if (!walkKey) {
     lines.push("- Rig: Static mesh (orbit, scale, and lighting check)");
   } else {
-    lines.push(`- Walk: ${walkLabel} · Speed: ${speedNum.toFixed(2)}× · Motion: ${motionLabel}`);
+    lines.push(`- ${recipe.animation.source}: ${walkLabel} · Speed: ${speedNum.toFixed(2)}×`);
+    if (game.duration != null) lines.push(`- ${game.time.toFixed(3)} / ${game.duration.toFixed(3)} s · ${game.paused ? "Paused" : "Playing"} · ${game.loop ? "Loop" : "Once"}`);
+    if (motionKey) lines.push(`- Studio preview: ${motionLabel}${nativeClip ? ` · ${game.ground_speed} m/s` : ""} (gameplay excluded)`);
   }
-  if (isHumanoid) {
+  if (arms) {
     const signedSpace = armSpace >= 0 ? `+${armSpace.toFixed(2)}` : armSpace.toFixed(2);
     lines.push(`- Arms: ${postureLabel} · Space: ${signedSpace} · Swing: ${armSwingPct}%`);
   }
-  lines.push(`- View: ${viewLabel} · Check: ${checkLabel}`);
+  lines.push(`- View: ${viewLabel} · Check: ${recipe.depth ? "Depth" : checkLabel}`);
+  if (game.camera) lines.push(`- Camera: ${game.camera.azimuth.toFixed(1)}° azimuth, ${game.camera.elevation.toFixed(1)}° elevation, ${game.camera.distance.toFixed(3)} m`);
+  for (const [key, value] of Object.entries(asset.provenance || {})) {
+    if (value !== "Unknown") lines.push(`- ${key}: ${value}`);
+  }
   if (note) {
     lines.push(`- Note: ${note}`);
   }
@@ -130,6 +164,7 @@ export function formatAgentRecipe(state, asset) {
 }
 
 function rigMeta(rig) {
+  if (rig === "rigid") return { ...rigMeta("static"), label: "Rigid", shortLabel: "Rigid", cls: "rig-rigid" };
   if (rig === "humanoid") {
     return {
       label: "Humanoid",
@@ -191,13 +226,34 @@ function readTokenFromHash() {
   return tok;
 }
 
+// Only explicit project declarations describe the origin. The generator field
+// identifies the exporter, even when it mentions a modeling application.
+export function glbFacts(bytes) {
+  const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(12, true);
+  const doc = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + n)));
+  const declared = doc.asset?.extras?.bloodStudio;
+  const field = (s) => typeof s === "string" && s.trim() ? s.trim() : "Unknown";
+  return {
+    provenance: {
+      modeling: field(declared?.modeling), animation: field(declared?.animation),
+      execution: field(declared?.execution), exporter: field(doc.asset?.generator),
+    },
+    materials: (doc.materials || []).map((m, i) => m.name || `Material ${i + 1}`),
+    textures: doc.textures?.length || 0,
+    images: doc.images?.length || 0,
+    external: [...(doc.images || []), ...(doc.buffers || [])].some(x => x.uri && !x.uri.startsWith("data:")),
+    morph: doc.animations?.some(a => a.channels.some(c => c.target.path === "weights")),
+  };
+}
+
 function normalizeAsset(raw) {
   const rigRaw = String(raw?.rig || "static").toLowerCase();
-  const rig = rigRaw === "humanoid" || rigRaw === "custom" ? rigRaw : "static";
+  const rig = ["humanoid", "custom", "rigid"].includes(rigRaw) ? rigRaw : "static";
   const clips = Array.isArray(raw?.clips) ? raw.clips.map(String).filter(Boolean) : [];
   return {
     id: String(raw?.id || ""),
     name: String(raw?.name || raw?.id || "Untitled"),
+    filename: raw.filename || "",
     project: String(raw?.project || "Uploaded"),
     rig,
     height_m: Number(raw?.height_m ?? raw?.height ?? 0) || 0,
@@ -210,19 +266,8 @@ function normalizeAsset(raw) {
   };
 }
 
-const STANDARD_WALK_CLIPS = new Set([
-  "walk_1_shuffle",
-  "walk_2_bio",
-  "walk_3_iso",
-  "walk_4_heavy",
-  "walk_5_stalk",
-  "idle",
-]);
-
 function visibleNativeClips(asset) {
-  const clips = asset?.clips || [];
-  if (asset?.builtin) return clips.filter((c) => !STANDARD_WALK_CLIPS.has(c));
-  return clips;
+  return asset?.builtin ? [] : asset?.clips || [];
 }
 
 function formatDisplayPath(asset) {
@@ -344,15 +389,15 @@ function defaultAssetState(asset) {
   return {
     motion: 0,
     walk_idx: rig === "humanoid" ? 2 : 0,
-    native_clip: rig === "custom" ? clips[0] || "" : "",
+    native_clip: clips[0] || "",
+    native_index: clips.length ? 0 : null,
     speed: 1.0,
     arm_posture: 0,
     arm_space: 0.0,
     arm_swing: 100,
     note: "",
-    compareA: null,
-    compareB: null,
-    activeSlot: null,
+    decision: "",
+    ground: 0,
   };
 }
 
@@ -388,6 +433,11 @@ function initStudio() {
     arm_space: 0.0,
     arm_swing: 100,
     paused: false,
+    loop: true,
+    ready: false,
+    ground: 0,
+    renderer: "Blood",
+    depth: false,
     scale_ref: 0,
     backdrop: 0,
     note: "",
@@ -428,35 +478,27 @@ function initStudio() {
 
   function saveCurrentAssetState() {
     if (!state.selectedId) return;
-    perAssetState.set(state.selectedId, {
+    perAssetState.set(currentAsset().path || state.selectedId, {
       motion: state.motion,
       walk_idx: state.walk_idx,
       native_clip: state.native_clip,
+      native_index: state.native_index,
       speed: state.speed,
       arm_posture: state.arm_posture,
       arm_space: state.arm_space,
       arm_swing: state.arm_swing,
       note: state.note,
-      compareA: state.compareA,
-      compareB: state.compareB,
-      activeSlot: state.activeSlot,
+      decision: state.decision,
+      ground: state.ground,
     });
   }
 
   function restoreAssetState(asset) {
-    const saved = perAssetState.get(asset.id) || defaultAssetState(asset);
-    state.motion = asset.rig === "humanoid" ? saved.motion : 0;
-    state.walk_idx = saved.walk_idx;
-    state.native_clip = saved.native_clip;
-    state.speed = saved.speed;
-    state.arm_posture = saved.arm_posture;
-    state.arm_space = saved.arm_space;
-    state.arm_swing = saved.arm_swing;
-    state.note = saved.note;
-    state.compareA = saved.compareA;
-    state.compareB = saved.compareB;
-    state.activeSlot = saved.activeSlot;
+    const saved = perAssetState.get(asset.path || asset.id);
+    Object.assign(state, saved || defaultAssetState(asset));
+    state.activeSlot = null;
     noteInput.value = state.note;
+    decision.value = state.decision;
   }
 
   // DOM refs
@@ -495,6 +537,13 @@ function initStudio() {
   const iconPause = document.getElementById("icon-pause");
   const iconPlay = document.getElementById("icon-play");
   const playPauseLabel = document.getElementById("play-pause-label");
+  const byId = (id) => document.getElementById(id);
+  const timeline = byId("timeline");
+  const renderer = byId("renderer");
+  const decision = byId("decision");
+  const ground = byId("ground-speed");
+  const depth = byId("depth");
+  const fcanvas = byId("f3d");
 
   const humanoidMotionList = document.getElementById("humanoid-motion-list");
   const nativeClipsWrap = document.getElementById("native-clips-wrap");
@@ -563,7 +612,11 @@ function initStudio() {
   let host = null;
   try {
     host = createStudioHost(canvas, {
-      onError: (msg) => showError(msg),
+      onFrame: updateClock,
+      onError: (msg) => {
+        if (state.renderer === "F3D") useBlood();
+        showError(msg);
+      },
     });
   } catch (err) {
     showError(err?.message || "WebGL2 initialization failed.");
@@ -679,7 +732,7 @@ function initStudio() {
     });
     const counts = { all: pool.length, humanoid: 0, custom: 0, static: 0 };
     for (const a of pool) counts[a.rig] = (counts[a.rig] || 0) + 1;
-    for (const key of ["all", "humanoid", "custom", "static"]) {
+    for (const key of ["all", "humanoid", "custom", "rigid", "static"]) {
       const el = rigFilters.querySelector(`[data-count="${key}"]`);
       if (el) el.textContent = String(counts[key]);
     }
@@ -868,7 +921,8 @@ function initStudio() {
       const proj = document.createElement("span");
       proj.className = "asset-project";
       proj.textContent = asset.project || "Local";
-      info.append(nm, proj);
+      info.append(nm);
+      if (!state.filterProject) info.append(proj);
 
       card.append(wrap, info);
       card.addEventListener("click", () => {
@@ -917,6 +971,122 @@ function initStudio() {
     fillArmSwing.style.transform = `translateX(0%) scaleX(${scale})`;
   }
 
+  let f3d;
+  let switching = 0;
+  let bloodSettings;
+  function useBlood() {
+    switching++;
+    host.setPreview(null);
+    fcanvas.classList.add("hidden");
+    state.renderer = "Blood";
+    state.depth = false;
+    if (bloodSettings) {
+      Object.assign(state, bloodSettings);
+      bloodSettings = null;
+      if (state.ready) {
+        host.setParam(PARAM.MOTION, state.motion);
+        host.setParam(PARAM.GROUND, state.ground);
+        host.setParam(PARAM.CHECK, state.check);
+        host.setParam(PARAM.SCALE_REF, Number(state.scale_ref));
+      }
+    }
+    renderInspector();
+  }
+
+  async function useF3D() {
+    const asset = currentAsset();
+    const request = ++switching;
+    hideError();
+    renderer.disabled = true;
+    showLoading("Opening F3D…");
+    try {
+      f3d ??= import("./studio-f3d.js").then(m => m.createF3D(fcanvas));
+      const viewer = await f3d;
+      if (request !== switching) return;
+      viewer.load(asset, glbCache.get(asset.id).bytes, state.native_index ?? -1);
+      const { motion, ground, check, scale_ref } = state;
+      bloodSettings ??= { motion, ground, check, scale_ref };
+      state.renderer = "F3D";
+      state.motion = 0;
+      state.ground = 0;
+      state.check = 0;
+      state.scale_ref = 0;
+      host.setParam(PARAM.MOTION, 0);
+      host.setParam(PARAM.GROUND, 0);
+      host.setParam(PARAM.CHECK, 0);
+      host.setParam(PARAM.SCALE_REF, 0);
+      const { scale, sole } = asset.info;
+      host.setPreview((frame, w, h) => viewer.draw({ ...frame, scale, sole, backdrop: state.backdrop }, w, h, state.depth));
+      fcanvas.classList.remove("hidden");
+      renderInspector();
+    } catch (err) {
+      if (request !== switching) return;
+      useBlood();
+      showError(`F3D unavailable: ${err.message || err}. Check the local f3d@4.0.1 installation. Using Blood.`);
+    } finally {
+      if (asset === currentAsset()) hideLoading();
+    }
+  }
+
+  renderer.addEventListener("change", () => {
+    state.activeSlot = null;
+    if (renderer.value === "F3D") useF3D();
+    else useBlood();
+  });
+  depth.addEventListener("click", () => {
+    state.depth = !state.depth;
+    depth.setAttribute("aria-pressed", String(state.depth));
+  });
+
+  function renderFacts(asset) {
+    byId("asset-project").textContent = asset?.project || "";
+    byId("source-file").textContent = asset?.filename || asset?.name || "";
+    byId("geometry").textContent = "";
+    const facts = byId("facts");
+    facts.replaceChildren();
+    if (!state.ready) return;
+    const g = asset.info;
+    byId("geometry").textContent = `${formatTris(g.triangles)} · ${g.vertices.toLocaleString("en-US")} vertices · ${g.joints} joints`;
+    const fields = {
+      "Size (m)": g.dimensions.map(n => n.toFixed(3)).join(" × "),
+      "Stage scale": `${g.scale.toFixed(3)}×`,
+      Skeleton: g.joints ? `${asset.rig} · ${g.joints} joints` : "None",
+      Materials: asset.materials ? `${asset.materials.length} · ${asset.materials.join(", ") || "None"}` : g.materials,
+      Textures: `${asset.textures || 0} · ${asset.images || 0} images`,
+      ...asset.provenance,
+    };
+    for (const [title, value] of Object.entries(fields)) {
+      const label = document.createElement("dt");
+      const detail = document.createElement("dd");
+      label.textContent = title[0].toUpperCase() + title.slice(1);
+      detail.textContent = value;
+      facts.append(label, detail);
+    }
+  }
+
+  function updateClock(game) {
+    if (!state.ready) return;
+    if (state.paused !== game.paused) {
+      state.paused = game.paused;
+      renderInspector();
+    }
+    timeline.max = game.duration;
+    timeline.value = game.time;
+    byId("elapsed").textContent = game.time.toFixed(3);
+    byId("duration").textContent = `${game.duration.toFixed(3)} s`;
+  }
+
+  function chooseClip(index, preset = state.walk_idx) {
+    if (!state.ready) return;
+    state.walk_idx = preset;
+    state.native_index = index;
+    state.native_clip = index == null ? "" : currentAsset().clips[index];
+    state.activeSlot = null;
+    host.setParam(PARAM.WALK_IDX, effectiveWalkIdx(currentAsset()));
+    if (state.renderer === "F3D") useF3D();
+    renderInspector();
+  }
+
   function renderNativeClips(asset) {
     const clips = visibleNativeClips(asset);
     if (!clips.length) {
@@ -929,19 +1099,15 @@ function initStudio() {
     nativeClipsWrap.classList.remove("hidden");
     postureNative.classList.toggle("hidden", asset?.rig !== "humanoid");
     nativeClipsList.innerHTML = "";
-    for (const clipName of clips) {
+    for (const [i, clipName] of clips.entries()) {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = `pill-option${state.native_clip === clipName ? " active" : ""}`;
+      btn.className = `pill-option${state.native_index === i ? " active" : ""}`;
       btn.setAttribute("role", "radio");
-      btn.setAttribute("aria-checked", state.native_clip === clipName ? "true" : "false");
-      btn.textContent = clipName;
-      btn.addEventListener("click", () => {
-        state.native_clip = clipName;
-        state.activeSlot = null;
-        renderInspector();
-        pushAllParams();
-      });
+      btn.setAttribute("aria-checked", String(state.native_index === i));
+      const duration = asset.info?.durations[i];
+      btn.textContent = `${clipName}${duration == null ? "" : ` · ${duration.toFixed(3)} s`}`;
+      btn.addEventListener("click", () => chooseClip(i));
       nativeClipsList.appendChild(btn);
     }
   }
@@ -950,8 +1116,23 @@ function initStudio() {
     const asset = currentAsset();
     const rig = asset?.rig || "static";
     const isHumanoid = rig === "humanoid";
-    const isCustom = rig === "custom";
-    const isStatic = rig === "static";
+    const isStatic = !isHumanoid && !asset?.clips.length;
+    const external = state.renderer === "F3D";
+    const procedural = isHumanoid && !state.native_clip;
+    const playable = state.ready && !isStatic && (procedural || asset.info.durations[state.native_index] > 0);
+    renderFacts(asset);
+    renderer.value = state.renderer;
+    renderer.disabled = !state.ready || asset.builtin || procedural || state.view === 1;
+    renderer.title = renderer.disabled ? "F3D requires a GLB in perspective view with no retargeting" : "Compare renderers";
+    depth.classList.toggle("hidden", !external);
+    depth.setAttribute("aria-pressed", String(state.depth));
+    viewSeg.querySelector('[data-view="1"]').disabled = external;
+    for (const btn of checkSeg.querySelectorAll("button")) btn.disabled = external;
+    byId("transport").classList.toggle("hidden", !playable);
+    byId("section-speed").classList.toggle("hidden", !playable);
+    byId("loop").setAttribute("aria-pressed", String(state.loop));
+    btnPlayPause.disabled = !playable;
+    btnSaveA.disabled = btnSaveB.disabled = btnCopy.disabled = !state.ready;
 
     topAssetName.textContent = asset?.name || "—";
     renderBadge(topRigBadge, rig, false);
@@ -964,7 +1145,7 @@ function initStudio() {
     updateSeg(viewSeg, "view", state.view);
     updateSeg(checkSeg, "check", state.check);
 
-    btnScaleRef.disabled = state.check === 2;
+    btnScaleRef.disabled = state.check === 2 || external;
     btnScaleRef.setAttribute("aria-pressed", state.scale_ref && state.check !== 2 ? "true" : "false");
     backdropLabel.textContent = BACKDROP_LABELS[state.backdrop] || "Mid";
     btnBackdrop.disabled = state.check === 2;
@@ -975,21 +1156,30 @@ function initStudio() {
     btnPlayPause.setAttribute("aria-pressed", state.paused ? "true" : "false");
 
     // Motion panel by rig type
-    humanoidMotionList.classList.toggle("hidden", !isHumanoid);
+    humanoidMotionList.classList.toggle("hidden", !isHumanoid || external);
+    byId("preset-source").classList.toggle("hidden", !isHumanoid || external);
+    byId("preset-source").textContent = asset?.builtin ? "Procedural Blood" : "Retargeted humanoid";
     staticMotionNote.classList.toggle("hidden", !isStatic);
-    motionModeRow.classList.toggle("hidden", !isHumanoid);
-    motionCaption.textContent = isCustom ? `${asset.clips.length} clip${asset.clips.length === 1 ? "" : "s"}` : "";
+    motionModeRow.classList.toggle("hidden", external || !playable);
+    motionCaption.textContent = state.native_clip ? "Embedded GLB" : "";
+    byId("ground-row").classList.toggle("hidden", !state.native_clip || external || !playable);
+    ground.value = state.ground;
+    byId("preview-note").textContent = asset?.morph ? "Morph targets unsupported in Blood." :
+      external ? "F3D · Source GLB only. No gameplay or Studio grid." :
+      isStatic ? "" : !playable ? "No playable transform tracks." :
+      `${procedural ? "Calibrated gait" : "Set speed above zero for travel"} · 0.5 m grid. Studio preview only; gameplay excluded.`;
     for (const btn of humanoidMotionList.querySelectorAll("[data-walk]")) {
       const active = !state.native_clip && Number(btn.dataset.walk) === state.walk_idx;
       btn.classList.toggle("active", active);
       btn.setAttribute("aria-checked", active ? "true" : "false");
     }
     updateSeg(motionSeg, "motion", state.motion);
-    btnHit.disabled = !isHumanoid;
+    btnHit.disabled = !procedural;
+    btnHit.classList.toggle("hidden", !procedural);
     renderNativeClips(asset);
 
     // Arms panel (dimmed for non-humanoids)
-    sectionArms.classList.toggle("is-disabled", !isHumanoid);
+    sectionArms.classList.toggle("hidden", !procedural);
     armsDisabledCaption.classList.toggle("hidden", isHumanoid);
     updateSeg(postureSeg, "posture", state.arm_posture);
     sliderArmSpace.disabled = !isHumanoid;
@@ -998,9 +1188,7 @@ function initStudio() {
     updateArmSpaceSlider();
     updateArmSwingSlider();
 
-    shortcutBar.textContent = isHumanoid
-      ? "↑↓ Switch · Space Pause · V View · C Check · H Hit"
-      : "↑↓ Switch · Space Pause · V View · C Check";
+    shortcutBar.textContent = `↑↓ Switch${playable ? " · Space Pause" : ""} · V View${external ? "" : " · C Check"}${procedural ? " · H Hit" : ""}`;
 
     // Compare A / B
     const btnA = compareSeg.querySelector('[data-slot="A"]');
@@ -1010,21 +1198,20 @@ function initStudio() {
     btnSaveA.classList.toggle("saved", Boolean(state.compareA));
     btnSaveB.classList.toggle("saved", Boolean(state.compareB));
     updateSeg(compareSeg, "slot", state.activeSlot || "");
-    compareStatus.textContent =
+    compareStatus.textContent = state.activeSlot ? `Viewing ${state.activeSlot}` :
       state.compareA && state.compareB ? "A & B ready" : state.compareA ? "A saved" : state.compareB ? "B saved" : "";
+    const comparable = state.compareA && state.compareB && state.compareA.renderer === state.compareB.renderer;
+    byId("match-row").classList.toggle("hidden", !comparable);
+    if (!comparable) byId("match-a").checked = false;
+    byId("slot-names").textContent = ["A", "B"].flatMap(slot => {
+      const s = state[`compare${slot}`];
+      return s ? [`${slot}  ${s.name} · ${s.clip || "Static"} · ${s.time.toFixed(3)} s · ${s.renderer}`] : [];
+    }).join("\n");
   }
 
   function effectiveWalkIdx(asset) {
     const rig = asset?.rig || "static";
-    const clips = visibleNativeClips(asset);
-    if (rig === "custom") {
-      const idx = state.native_clip ? clips.indexOf(state.native_clip) : 0;
-      return idx >= 0 ? idx : 0;
-    }
-    if (rig === "humanoid" && state.native_clip) {
-      const idx = clips.indexOf(state.native_clip);
-      if (idx >= 0) return 6 + idx;
-    }
+    if (state.native_index != null) return (rig === "humanoid" ? 6 : 0) + state.native_index;
     return state.walk_idx;
   }
 
@@ -1042,10 +1229,17 @@ function initStudio() {
     host.setParam(PARAM.PAUSED, state.paused ? 1 : 0);
     host.setParam(PARAM.SCALE_REF, state.scale_ref ? 1 : 0);
     host.setParam(PARAM.BACKDROP, state.backdrop);
+    host.setParam(PARAM.LOOP, Number(state.loop));
+    host.setParam(PARAM.GROUND, state.ground);
   }
 
   function snapshotCompare() {
+    const game = host.tell().game;
     return {
+      id: state.selectedId, name: currentAsset().name, clip: game.walk,
+      time: game.time, duration: game.duration, scale: game.scale, camera: game.camera, renderer: state.renderer, depth: state.depth,
+      ground: state.ground, loop: state.loop, scale_ref: state.scale_ref, backdrop: state.backdrop,
+      native_index: state.native_index,
       walk_idx: state.walk_idx,
       native_clip: state.native_clip,
       motion: state.motion,
@@ -1058,21 +1252,30 @@ function initStudio() {
     };
   }
 
-  function applyCompare(slot) {
+  async function applyCompare(slot) {
     const snap = slot === "A" ? state.compareA : state.compareB;
     if (!snap) return;
-    state.walk_idx = snap.walk_idx;
-    state.native_clip = snap.native_clip || "";
-    state.motion = snap.motion;
-    state.speed = snap.speed;
-    state.arm_posture = snap.arm_posture;
-    state.arm_space = snap.arm_space;
-    state.arm_swing = snap.arm_swing;
-    state.view = snap.view;
-    state.check = snap.check;
+    if (state.selectedId !== snap.id || !state.ready) await selectAsset(snap.id, { scrollIntoView: true });
+    if (!state.ready || state.selectedId !== snap.id) return;
+    useBlood();
+    const { id, name, clip, time, duration, scale, camera, renderer, ...settings } = snap;
+    const reference = slot === "B" && byId("match-a").checked ? state.compareA : null;
+    if (reference) {
+      for (const key of ["view", "check", "backdrop", "depth", "scale_ref"]) settings[key] = reference[key];
+    }
+    Object.assign(state, settings, { paused: true });
     state.activeSlot = slot;
-    renderInspector();
     pushAllParams();
+    const pose = reference?.duration ? duration * reference.time / reference.duration : time;
+    const view = reference?.camera || camera;
+    const zoom = reference ? scale / reference.scale : 1;
+    host.setParam(PARAM.SEEK, pose);
+    host.setParam(PARAM.AZIMUTH, view.azimuth);
+    host.setParam(PARAM.ELEVATION, view.elevation);
+    host.setParam(PARAM.DISTANCE, view.distance * zoom);
+    if (view.ortho) host.setParam(PARAM.ORTHO, view.ortho * zoom);
+    if (renderer === "F3D") await useF3D();
+    renderInspector();
   }
 
   let activeFetchAbort = null;
@@ -1081,9 +1284,12 @@ function initStudio() {
     const asset = state.assets.find((a) => a.id === id);
     if (!asset) return;
 
-    if (state.selectedId && state.selectedId !== asset.id) {
-      saveCurrentAssetState();
-    }
+    const reopen = state.renderer === "F3D";
+    if (host) useBlood();
+    if (state.ready) saveCurrentAssetState();
+    state.ready = false;
+    canvas.style.visibility = "hidden";
+    copyFallback.classList.add("hidden");
     state.selectedId = asset.id;
     restoreAssetState(asset);
     if (asset.rig !== "humanoid" && state.arm_posture === 4) state.arm_posture = 0;
@@ -1119,15 +1325,6 @@ function initStudio() {
     try {
       const files = new Map();
       if (cached) {
-        const prevRig = asset.rig;
-        if (cached.rig) asset.rig = cached.rig;
-        if (cached.height_m > 0) asset.height_m = cached.height_m;
-        if (cached.tris > 0) asset.tris = cached.tris;
-        if (Array.isArray(cached.clips) && cached.clips.length) asset.clips = [...cached.clips];
-        if (asset.rig === "custom" && !state.native_clip) {
-          state.native_clip = asset.clips[0] || "";
-        }
-        if (asset.rig !== prevRig) renderAssetGrid();
         files.set("asset.glb", cached.bytes);
       } else if (needsFetch) {
         countedFetch = true;
@@ -1137,40 +1334,29 @@ function initStudio() {
             headers: authHeaders(),
             signal: controller.signal,
           });
-          if (!resp.ok) throw new Error(`Failed to load ${asset.name} (${resp.status}).`);
+          if (!resp.ok) {
+            const detail = await resp.json().catch(() => ({}));
+            throw new Error(`${asset.name}: ${detail.hint || detail.error || `HTTP ${resp.status}`}`);
+          }
+          if (!host.isCurrentGen(gen)) return;
           const hdrRig = resp.headers.get("X-Asset-Rig");
           const hdrHeight = resp.headers.get("X-Asset-Height");
           const hdrTris = resp.headers.get("X-Asset-Triangles");
-          const hdrClips = resp.headers.get("X-Asset-Clips");
           const prevRig = asset.rig;
           if (hdrRig) {
             const r = hdrRig.toLowerCase();
-            if (r === "humanoid" || r === "custom" || r === "static") asset.rig = r;
+            if (["humanoid", "custom", "static", "rigid"].includes(r)) asset.rig = r;
           }
           if (hdrHeight && Number(hdrHeight) > 0) asset.height_m = Number(hdrHeight);
           if (hdrTris && Number(hdrTris) > 0) asset.tris = Number(hdrTris);
-          if (hdrClips !== null) {
-            const parsedClips = hdrClips
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean);
-            if (parsedClips.length) asset.clips = parsedClips;
-          }
-          if (asset.rig === "custom" && !state.native_clip) {
-            state.native_clip = asset.clips[0] || "";
-          }
           if (asset.rig !== prevRig) renderAssetGrid();
           const glbBytes = new Uint8Array(await resp.arrayBuffer());
           if (!host.isCurrentGen(gen)) return;
           const magicCheck = validateGlbMagic(glbBytes.buffer);
           if (!magicCheck.ok) throw new Error(`${asset.name}: ${magicCheck.error}`);
-          setCachedGlb(asset.id, {
-            bytes: glbBytes,
-            rig: asset.rig,
-            height_m: asset.height_m,
-            tris: asset.tris,
-            clips: [...asset.clips],
-          });
+          asset.digest = resp.headers.get("ETag")?.replaceAll('"', "");
+          Object.assign(asset, glbFacts(glbBytes));
+          setCachedGlb(asset.id, { bytes: glbBytes });
           files.set("asset.glb", glbBytes);
         } finally {
           if (countedFetch) {
@@ -1181,20 +1367,35 @@ function initStudio() {
       }
 
       if (!host.isCurrentGen(gen)) return;
-      const sceneJson = buildSceneJson(asset, {
-        glbFile: "asset.glb",
-        clip: asset.rig === "custom" ? asset.clips[0] || "" : "",
-      });
+      const sceneJson = buildSceneJson(asset);
       files.set("scene.json", TEXT_ENCODER.encode(JSON.stringify(sceneJson)));
 
       const result = await host.loadScene(files, "scene.json", gen);
-      if (result.stale) return;
+      if (result.stale || !host.isCurrentGen(gen)) return;
       if (!result.ok) {
         showError(result.error || `Failed to load ${asset.name}.`);
         return;
       }
-      renderInspector();
+      const game = host.tell()?.game;
+      if (!game?.camera) throw new Error("Studio inspection state unavailable. Rebuild Studio.");
+      asset.info = game;
+      asset.tris = game.triangles;
+      asset.rig = game.rig;
+      if (asset.builtin) {
+        asset.provenance = { modeling: "Blood procedural geometry", animation: "Blood procedural", execution: "Studio runtime", exporter: "Not applicable" };
+      } else {
+        asset.clips = game.native_clips;
+        if (state.native_index >= asset.clips.length || (asset.rig !== "humanoid" && state.native_index == null)) {
+          state.native_index = asset.clips.length ? 0 : null;
+        }
+        state.native_clip = asset.clips[state.native_index] || "";
+      }
       pushAllParams();
+      state.ready = true;
+      canvas.style.visibility = "";
+      renderInspector();
+      updateClock(host.tell().game);
+      if (reopen && !renderer.disabled) await useF3D();
     } catch (err) {
       if (err?.name === "AbortError") return;
       if (host.isCurrentGen(gen)) {
@@ -1281,8 +1482,13 @@ function initStudio() {
     }
   }
 
+  function recipe() {
+    return state.ready ? formatAgentRecipe(state, currentAsset(), host.tell().game) : "";
+  }
+
   async function copyRecipe() {
-    const text = formatAgentRecipe(state, currentAsset());
+    const text = recipe();
+    if (!text) return "";
     let copied = false;
     if (navigator.clipboard?.writeText) {
       try {
@@ -1317,7 +1523,7 @@ function initStudio() {
   // Event wiring: Topbar
   viewSeg.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-view]");
-    if (!btn) return;
+    if (!btn || btn.disabled) return;
     state.view = Number(btn.dataset.view);
     state.activeSlot = null;
     renderInspector();
@@ -1425,7 +1631,32 @@ function initStudio() {
   });
 
   // Event wiring: Viewport playback
+  function seek(time, paused = true) {
+    state.paused = paused;
+    state.activeSlot = null;
+    host.setParam(PARAM.PAUSED, Number(paused));
+    host.setParam(PARAM.SEEK, time);
+    updateClock(host.tell().game);
+    renderInspector();
+  }
+  timeline.addEventListener("input", () => seek(Number(timeline.value)));
+  byId("previous-frame").onclick = () => seek(host.tell().game.time - 1 / 60);
+  byId("next-frame").onclick = () => seek(host.tell().game.time + 1 / 60);
+  byId("restart").onclick = () => seek(0, state.paused);
+  byId("loop").onclick = () => {
+    state.loop = !state.loop;
+    host.setParam(PARAM.LOOP, Number(state.loop));
+    renderInspector();
+  };
+  ground.onchange = () => {
+    state.ground = Math.max(0, Math.min(20, Number(ground.value)));
+    host.setParam(PARAM.GROUND, state.ground);
+    renderInspector();
+  };
+  decision.onchange = () => { state.decision = decision.value; };
   btnPlayPause.addEventListener("click", () => {
+    const game = host.tell().game;
+    if (state.paused && game.time >= game.duration) return seek(0, false);
     state.paused = !state.paused;
     renderInspector();
     host?.setParam(PARAM.PAUSED, state.paused ? 1 : 0);
@@ -1460,17 +1691,17 @@ function initStudio() {
   humanoidMotionList.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-walk]");
     if (!btn) return;
-    state.walk_idx = Number(btn.dataset.walk);
-    state.native_clip = "";
-    state.activeSlot = null;
-    renderInspector();
-    host?.setParam(PARAM.WALK_IDX, state.walk_idx);
+    chooseClip(null, Number(btn.dataset.walk));
   });
 
   motionSeg.addEventListener("click", (e) => {
     const btn = e.target.closest("[data-motion]");
     if (!btn) return;
     state.motion = Number(btn.dataset.motion);
+    if (state.motion && state.native_clip && !state.ground) {
+      state.ground = 1;
+      host.setParam(PARAM.GROUND, state.ground);
+    }
     state.activeSlot = null;
     renderInspector();
     host?.setParam(PARAM.MOTION, state.motion);
@@ -1525,6 +1756,7 @@ function initStudio() {
     if (!btn || btn.disabled) return;
     applyCompare(btn.dataset.slot);
   });
+  byId("match-a").onchange = () => applyCompare("B");
 
   noteInput.addEventListener("input", () => {
     state.note = noteInput.value;
@@ -1571,33 +1803,28 @@ function initStudio() {
     }
     if (e.code === "Space") {
       e.preventDefault();
-      state.paused = !state.paused;
-      renderInspector();
-      host?.setParam(PARAM.PAUSED, state.paused ? 1 : 0);
+      btnPlayPause.click();
       return;
     }
 
     const lower = e.key.toLowerCase();
     if (lower === "v") {
       state.view = (state.view + 1) % VIEW_KEYS.length;
+      if (state.renderer === "F3D" && state.view === 1) state.view = 2;
       state.activeSlot = null;
       renderInspector();
       host?.setParam(PARAM.VIEW, state.view);
-    } else if (lower === "c") {
+    } else if (lower === "c" && state.renderer === "Blood") {
       state.check = (state.check + 1) % CHECK_KEYS.length;
       state.activeSlot = null;
       renderInspector();
       host?.setParam(PARAM.CHECK, state.check);
-    } else if (lower === "h") {
+    } else if (lower === "h" && !btnHit.disabled) {
       host?.trigger(CMD.HIT);
     } else if (lower === "r") {
       host?.trigger(CMD.RESET_CAMERA);
-    } else if (e.key >= "1" && e.key <= "5" && currentAsset()?.rig === "humanoid") {
-      state.walk_idx = Number(e.key) - 1;
-      state.native_clip = "";
-      state.activeSlot = null;
-      renderInspector();
-      host?.setParam(PARAM.WALK_IDX, state.walk_idx);
+    } else if (e.key >= "1" && e.key <= "5" && currentAsset()?.rig === "humanoid" && state.renderer === "Blood") {
+      chooseClip(null, Number(e.key) - 1);
     }
   });
 
@@ -1616,6 +1843,19 @@ function initStudio() {
     renderAssetGrid();
   }
 
+  async function replaceCatalog(data, fallbackToBuiltin = true) {
+    const previous = currentAsset()?.path;
+    if (state.renderer === "F3D") useBlood();
+    saveCurrentAssetState();
+    clearGlbCache();
+    state.ready = false;
+    state.compareA = state.compareB = null;
+    applyCatalogData(data, { fallbackToBuiltin });
+    state.selectedId = state.assets.find(a => a.path === previous)?.id || state.assets[0]?.id || "";
+    if (state.selectedId) await selectAsset(state.selectedId);
+    if (thumbsEnabled) drainThumbQueue();
+  }
+
   async function refreshCatalog({ silent = false, preserveFallback = false } = {}) {
     if (!silent) {
       btnRefresh.classList.add("is-spinning");
@@ -1628,17 +1868,7 @@ function initStudio() {
       });
       if (!resp.ok) throw new Error(`Refresh failed (${resp.status}).`);
       const data = await resp.json();
-      clearGlbCache();
-      const prevId = state.selectedId;
-      applyCatalogData(data, { fallbackToBuiltin: !preserveFallback });
-      if (!state.assets.some((a) => a.id === prevId)) {
-        state.selectedId = state.assets[0]?.id || "";
-        renderInspector();
-        if (state.selectedId) await selectAsset(state.selectedId);
-      } else {
-        renderInspector();
-      }
-      if (thumbsEnabled) drainThumbQueue();
+      await replaceCatalog(data, !preserveFallback);
       return { ok: true, count: state.assets.length };
     } catch (err) {
       if (!silent) showError(err?.message || "Failed to refresh folders.");
@@ -1673,15 +1903,7 @@ function initStudio() {
         return { ok: false, error: msg, hint: data?.hint || "" };
       }
       folderPathInput.value = "";
-      clearGlbCache();
-      const prevId = state.selectedId;
-      applyCatalogData(data, { fallbackToBuiltin: true });
-      if (!state.assets.some((a) => a.id === prevId)) {
-        state.selectedId = state.assets[0]?.id || "";
-        renderInspector();
-        if (state.selectedId) await selectAsset(state.selectedId);
-      }
-      if (thumbsEnabled) drainThumbQueue();
+      await replaceCatalog(data);
       return { ok: true, folders: state.folders.map((f) => ({ ...f })) };
     } catch (err) {
       const msg = err?.message || "Failed to add folder.";
@@ -1708,15 +1930,7 @@ function initStudio() {
         showFolderError(msg, data?.hint || "");
         return { ok: false, error: msg };
       }
-      clearGlbCache();
-      const prevId = state.selectedId;
-      applyCatalogData(data, { fallbackToBuiltin: true });
-      if (!state.assets.some((a) => a.id === prevId)) {
-        state.selectedId = state.assets[0]?.id || "";
-        renderInspector();
-        if (state.selectedId) await selectAsset(state.selectedId);
-      }
-      if (thumbsEnabled) drainThumbQueue();
+      await replaceCatalog(data);
       return { ok: true, folders: state.folders.map((f) => ({ ...f })) };
     } catch (err) {
       const msg = err?.message || "Failed to remove folder.";
@@ -1733,12 +1947,12 @@ function initStudio() {
     refreshCatalog: () => refreshCatalog(),
     addFolder: (p) => addFolder(p),
     removeFolder: (p) => removeFolder(p),
-    getCacheStats: () => ({ size: glbCache.size, hits: glbCacheHits, misses: glbCacheMisses }),
+    getCacheStats: () => ({ size: glbCache.size, hits: glbCacheHits, misses: glbCacheMisses, wasmBytes: host?.memoryBytes() }),
     selectAsset: (id) => selectAsset(id, { scrollIntoView: true }),
     setParam: (keyId, val) => host?.setParam(keyId, val) ?? false,
     trigger: (cmdId) => host?.trigger(cmdId) ?? false,
     tell: () => host?.tell() ?? null,
-    getRecipe: () => formatAgentRecipe(state, currentAsset()),
+    getRecipe: recipe,
     copyRecipe: () => copyRecipe(),
   };
 

@@ -18,7 +18,7 @@ const WALK_PRESET_COUNT: u64 = 5
 const WALK_IDLE_IDX: u64 = 5
 
 @derive(Copy, Eq)
-pub enum RigKind { Humanoid, Custom, Static }
+pub enum RigKind { Humanoid, Custom, Rigid, Static }
 
 @derive(Copy, Eq)
 pub enum ViewPreset { Studio, IngameIso, Side, Front }
@@ -36,6 +36,7 @@ priv fn rig_name(r: RigKind) -> str {
     match r {
         .Humanoid => "humanoid"
         .Custom => "custom"
+        .Rigid => "rigid"
         .Static => "static"
     }
 }
@@ -284,18 +285,18 @@ priv fn compute_mesh_bounds(m: b3d.Model, bind_world: [math.Transform]) -> (bool
     if found { (true, min_v, max_v) } else { (false, math.Vec3.ZERO, math.Vec3.new(0.8, 1.85, 0.8)) }
 }
 
-priv fn compute_bounds_metrics(m: b3d.Model, bind_world: [math.Transform], scale: math.Vec3) -> (f32, f32, f32) {
+priv fn compute_bounds_metrics(m: b3d.Model, bind_world: [math.Transform], scale: math.Vec3) -> (f32, f32, f32, math.Vec3) {
     let sx = scale.x.abs().max(0.001)
     let sy = scale.y.abs().max(0.001)
     let sz = scale.z.abs().max(0.001)
     let (found, min_v, max_v) = compute_mesh_bounds(m, bind_world)
-    if found && max_v.y > min_v.y + 0.01 {
+    if found {
         let h = ((max_v.y - min_v.y) * sy).max(0.2).min(20.0)
         let w = ((max_v.x - min_v.x) * sx).max(0.1).min(20.0)
         let d = ((max_v.z - min_v.z) * sz).max(0.1).min(20.0)
         let rad = 0.5 * (w * w + h * h + d * d).sqrt()
         let span = h.max(rad * 1.70)
-        return (h, min_v.y, span)
+        return (h, min_v.y, span, max_v.sub(min_v))
     }
     if bind_world.len() > 0 {
         let b_min: f32 = 1.0e30
@@ -307,10 +308,10 @@ priv fn compute_bounds_metrics(m: b3d.Model, bind_world: [math.Transform], scale
         }
         if b_max > b_min + 0.05 {
             let h = ((b_max - b_min) * sy).max(0.4).min(20.0)
-            return (h, b_min, h)
+            return (h, b_min, h, math.Vec3.ZERO)
         }
     }
-    (1.85, 0.0, 1.85)
+    (1.85, 0.0, 1.85, math.Vec3.ZERO)
 }
 
 priv fn calibrated_speed_for(m: b3d.Model, map: b3d.HumanoidMap, is_biped: bool, clip: str) -> f32 {
@@ -458,10 +459,13 @@ pub struct Play {
     pub actor_bank: f32 = 0.0
     pub phase: f32 = 0.0
     pub custom_time: f32 = 0.0
+    pub duration: f32 = 0.0
+    pub looping: bool = true
+    pub ground_speed: f32 = 0.0
+    dimensions: math.Vec3 = math.Vec3.ZERO
     pub grid_scroll: f32 = 0.0
     pub hit_timer: f32 = 0.0
     pub hit_count: u64 = 0
-    pub idle_time: f32 = 0.0
     has_prev_pose: bool = false
     prev_pose: b3d.LocalPose = b3d.LocalPose { moves: [], turns: [], scales: [] }
     prev_prev_pose: b3d.LocalPose = b3d.LocalPose { moves: [], turns: [], scales: [] }
@@ -489,7 +493,7 @@ pub fn Play.active_walk_name(g: Play) -> str {
                 if ni < g.native_clips.len() { g.native_clips[ni].clone() } else { "idle" }
             }
         }
-        .Custom => {
+        .Custom | .Rigid => {
             if g.native_clips.len() == 0 {
                 ""
             } else {
@@ -508,8 +512,7 @@ priv fn Play.active_stride_speed(g: Play) -> f32 {
     if g.walk_idx == WALK_IDLE_IDX {
         return 0.0
     }
-    // Native clip on a humanoid rig: approximate walking ground speed.
-    1.2 * g.base_scale_y
+    0.0
 }
 
 priv fn Play.default_camera_for_view(g: Play, v: ViewPreset) -> (f32, f32, f32, f32, f32) {
@@ -535,12 +538,12 @@ priv fn Play.snap_camera_defaults(mut g: Play, v: ViewPreset) {
     }
 }
 
-priv fn Play.apply_camera(g: Play, mut s: b3d.Stage) {
+priv fn Play.camera(g: Play) -> b3d.Camera {
     let (_, _, _, fov, y_frac) = g.default_camera_for_view(g.view)
     let target = math.Vec3.new(g.actor_pos.x, y_frac * g.height_m.max(0.2), g.actor_pos.z)
     let eye = orbit_eye(target, g.orbit_az_deg, g.orbit_el_deg, g.orbit_dist)
     let ortho = if g.view == .IngameIso { g.iso_ortho } else { 0.0 }
-    s.scene.camera = b3d.Camera {
+    b3d.Camera {
         eye,
         target,
         fov,
@@ -548,6 +551,12 @@ priv fn Play.apply_camera(g: Play, mut s: b3d.Stage) {
         aperture: 0.0,
         focus: 0.0,
     }
+}
+
+priv fn Play.apply_camera(g: Play, mut s: b3d.Stage) {
+    s.scene.camera = g.camera()
+    let eye = s.scene.camera.eye
+    let target = s.scene.camera.target
     if g.check == .Silhouette && g.silh_card < s.scene.nodes.len() {
         // Place the unlit light-grey silhouette card behind the actor perpendicular to the camera ray.
         // Box shapes rest on y = 0..44 locally, so shift down along the camera's local up axis by 22 m.
@@ -663,13 +672,16 @@ priv fn Play.apply_look_and_stage(g: Play, mut s: b3d.Stage) {
 }
 
 priv fn Play.update_grid_positions(g: Play, mut s: b3d.Stage) {
-    let scroll = if g.motion == .Treadmill { g.grid_scroll } else { 0.0 }
+    let straight = g.motion == .Track && (g.rig != .Humanoid || g.walk_idx > WALK_IDLE_IDX)
+    let scroll = if g.motion == .Treadmill || straight { g.grid_scroll } else { 0.0 }
+    let offset = if straight { g.actor_pos.z } else { 0.0 }
     for k in 0..g.grid_z_nodes.len() {
         let ni = g.grid_z_nodes[k]
         let base_z = k.to_f32() * GRID_SPACING
         let z = -3.0 + wrap_span(base_z - scroll, GRID_Z_SPAN)
-        s.scene.nodes[ni].position = math.Vec3.new(0.0, GRID_Y, z)
+        s.scene.nodes[ni].position = math.Vec3.new(0.0, GRID_Y, z + offset)
     }
+    for ni in g.grid_x_nodes { s.scene.nodes[ni].position.z = offset }
 }
 
 priv fn Play.reset_motion_origin(mut g: Play) {
@@ -701,17 +713,24 @@ priv fn Play.reset_motion_origin(mut g: Play) {
     g.meter = b3d.LocomotionMeter.new()
 }
 
-priv fn Play.trigger_dead_blend(mut g: Play) {
-    if g.rig == .Humanoid && g.has_prev_pose {
-        g.db.trigger(g.prev_pose, g.prev_prev_pose, DT, 0.22, 0.08)
+priv fn Play.advance_clock(mut g: Play, delta: f32) {
+    if g.duration <= 0.0 { return }
+    g.custom_time += delta
+    if g.custom_time >= g.duration {
+        if g.looping {
+            g.custom_time %= g.duration
+        } else {
+            g.custom_time = g.duration
+            g.paused = true
+        }
     }
+    g.phase = g.custom_time / g.duration
 }
 
 priv fn Play.step_simulation(mut g: Play, mut s: b3d.Stage, dt: f32) {
     let advance_time = !g.paused && dt > 0.0
     if advance_time {
         s.scene.tick += 1
-        g.idle_time += dt
     }
 
     if g.rig == .Static {
@@ -723,19 +742,27 @@ priv fn Play.step_simulation(mut g: Play, mut s: b3d.Stage, dt: f32) {
         return
     }
 
-    if g.rig == .Custom {
-        let clip_name = g.active_walk_name()
-        let clip_opt = b3d.find_clip(g.model, clip_name)
-        let dur = b3d.clip_duration(g.model, clip_opt)
-        if advance_time && dur > 0.0 {
-            g.custom_time = (g.custom_time + dt * g.speed) % dur
+    // Embedded clips use their source index, including duplicate names. Never
+    // retarget, override arms or apply procedural IK to an authored pose.
+    if g.rig != .Humanoid || g.walk_idx > WALK_IDLE_IDX {
+        let index = if g.rig == .Humanoid { g.walk_idx - WALK_IDLE_IDX - 1 } else { g.walk_idx }
+        let clip_opt = if index < g.native_clips.len() { Option<u64>.Some(index) } else { Option<u64>.None }
+        g.duration = b3d.clip_duration(g.model, clip_opt)
+        if advance_time {
+            let delta = if g.looping { dt * g.speed } else { (dt * g.speed).min(g.duration - g.custom_time) }
+            g.advance_clock(delta)
+            g.grid_scroll = wrap_span(g.grid_scroll + delta * g.ground_speed, GRID_Z_SPAN)
         }
+        // A straight +Z preview, with a following camera and a repeating grid.
+        g.actor_pos = if g.motion == .Track { math.Vec3.new(0.0, 0.0, g.grid_scroll) } else { math.Vec3.ZERO }
+        g.actor_yaw = 0.0
+        g.update_grid_positions(mut s)
         let render_pos = math.Vec3.new(g.actor_pos.x, -g.rd.sole_y * g.base_scale_y, g.actor_pos.z)
         s.scene.nodes[g.actor_idx].position = render_pos
         s.scene.nodes[g.actor_idx].rotation = math.Vec3.ZERO
         s.scene.nodes[g.actor_idx].scale = g.base_scale
         s.scene.nodes[g.actor_idx].clip_time = .Some(g.custom_time)
-        let lp = b3d.sample_clip_local(g.model, clip_opt, g.custom_time, true)
+        let lp = b3d.sample_clip_local(g.model, clip_opt, g.custom_time, false)
         s.scene.nodes[g.actor_idx].bone_poses = b3d.local_to_model(g.model, lp, [])
         g.active_sole_y = 0.0
         return
@@ -804,9 +831,8 @@ priv fn Play.step_simulation(mut g: Play, mut s: b3d.Stage, dt: f32) {
         g.actor_bank = 0.0
     }
 
-    if advance_time {
-        g.phase = wrap01(g.phase + (playrate * dt) / dur)
-    }
+    g.duration = dur
+    if advance_time { g.advance_clock(playrate * dt) }
 
     let hit_active = g.hit_timer > 0.0
     let hit_elapsed = (g.rd.hit_dur - g.hit_timer).max(0.0)
@@ -816,9 +842,9 @@ priv fn Play.step_simulation(mut g: Play, mut s: b3d.Stage, dt: f32) {
 
     // 1. Sample active pose (idle procedural breathing or clip sample).
     let lp = if is_idle_clip {
-        make_idle_pose(g.bind_pose, map, g.idle_time / dur)
+        make_idle_pose(g.bind_pose, map, g.phase)
     } else {
-        b3d.sample_clip_local(g.model, clip_opt, g.phase * dur, true)
+        b3d.sample_clip_local(g.model, clip_opt, g.custom_time, false)
     }
 
     // 2. Smooth DeadBlend transition across walk changes.
@@ -1021,7 +1047,8 @@ priv fn Play.step_simulation(mut g: Play, mut s: b3d.Stage, dt: f32) {
 
 /// Low-latency parameter update exposed to both native callers and `studio_set_param` Wasm export.
 /// Keys: 1=view, 2=check, 3=motion, 4=walk_idx, 5=speed, 6=arm_posture,
-///       7=arm_space, 8=arm_swing, 9=paused, 10=scale_ref, 11=backdrop.
+///       7=arm_space, 8=arm_swing, 9=paused, 10=scale_ref, 11=backdrop,
+///       12=seek seconds, 13=loop, 14=ground m/s, 15..18=orbit and ortho.
 pub fn Play.set_param(mut g: Play, mut s: b3d.Stage, key: u32, value: f32) {
     if !value.is_finite() { return }
     let idx = value.round().max(0.0).to_u64()
@@ -1035,6 +1062,7 @@ pub fn Play.set_param(mut g: Play, mut s: b3d.Stage, key: u32, value: f32) {
             }
             g.snap_camera_defaults(v)
             g.apply_camera(mut s)
+            return
         }
         2 => {
             g.check = match idx {
@@ -1044,6 +1072,7 @@ pub fn Play.set_param(mut g: Play, mut s: b3d.Stage, key: u32, value: f32) {
             }
             g.apply_look_and_stage(mut s)
             g.apply_camera(mut s)
+            return
         }
         3 => {
             let next_m = if idx == 0 { MotionMode.Treadmill } else { MotionMode.Track }
@@ -1057,23 +1086,30 @@ pub fn Play.set_param(mut g: Play, mut s: b3d.Stage, key: u32, value: f32) {
         4 => {
             let max_idx: u64 = match g.rig {
                 .Humanoid => WALK_PRESET_COUNT + g.native_clips.len()
-                .Custom => if g.native_clips.len() > 0 { g.native_clips.len() - 1 } else { 0 }
+                .Custom | .Rigid => if g.native_clips.len() > 0 { g.native_clips.len() - 1 } else { 0 }
                 .Static => 0
             }
             let clamped = if idx > max_idx { max_idx } else { idx }
             if clamped != g.walk_idx {
-                g.trigger_dead_blend()
+                if g.rig == .Humanoid && g.has_prev_pose && !g.paused && clamped <= WALK_IDLE_IDX && g.walk_idx <= WALK_IDLE_IDX {
+                    g.db.trigger(g.prev_pose, g.prev_prev_pose, DT, 0.22, 0.08)
+                } else {
+                    g.db = b3d.DeadBlendState.new(g.model.bones.len())
+                    g.has_prev_pose = false
+                }
                 g.walk_idx = clamped
                 g.custom_time = 0.0
-                g.l_lock = b3d.FootLockState {}
-                g.r_lock = b3d.FootLockState {}
+                g.phase = 0.0
+                g.grid_scroll = 0.0
+                g.hit_timer = 0.0
+                g.reset_motion_origin()
             }
         }
         5 => { g.speed = clamp(value, 0.25, 2.0) }
         6 => { g.arm_posture = if idx > 4 { 4 } else { idx.to_u32() } }
         7 => { g.arm_space = clamp(value, -0.5, 0.5) }
         8 => { g.arm_swing = clamp(value, 0.0, 1.5) }
-        9 => { g.paused = value >= 0.5 }
+        9 => { g.paused = value >= 0.5; return }
         10 => {
             g.scale_ref = value >= 0.5
             g.apply_look_and_stage(mut s)
@@ -1086,9 +1122,28 @@ pub fn Play.set_param(mut g: Play, mut s: b3d.Stage, key: u32, value: f32) {
             }
             g.apply_look_and_stage(mut s)
         }
+        12 => {
+            g.custom_time = clamp(value, 0.0, g.duration)
+            g.phase = if g.duration > 0.0 { g.custom_time / g.duration } else { 0.0 }
+            g.hit_timer = 0.0
+            g.db = b3d.DeadBlendState.new(g.model.bones.len())
+            g.has_prev_pose = false
+            g.reset_motion_origin()
+            let speed = if g.rig == .Humanoid && g.walk_idx <= WALK_IDLE_IDX { g.active_stride_speed() } else { g.ground_speed }
+            g.grid_scroll = wrap_span(g.custom_time * speed, GRID_Z_SPAN)
+        }
+        13 => { g.looping = value >= 0.5; return }
+        14 => { g.ground_speed = clamp(value, 0.0, 20.0) }
+        15 => { g.orbit_az_deg = value }
+        16 => { g.orbit_el_deg = clamp(value, 2.0, 45.0) }
+        17 => { g.orbit_dist = value.max(0.01) }
+        18 => { g.iso_ortho = value.max(0.01) }
         _ => {}
     }
-    g.step_simulation(mut s, 0.0)
+    if key == 3 || key == 4 || (key >= 6 && key <= 8) || key == 12 {
+        g.step_simulation(mut s, 0.0)
+    }
+    g.apply_camera(mut s)
 }
 
 /// Immediate trigger command exposed to both native callers and `studio_trigger` Wasm export.
@@ -1112,6 +1167,10 @@ pub fn Play.trigger(mut g: Play, mut s: b3d.Stage, cmd: u32) {
             g.backdrop = BackdropMode.Neutral
             g.walk_idx = if g.rig == .Humanoid { 2 } else { 0 }
             g.speed = 1.0
+            g.phase = 0.0
+            g.custom_time = 0.0
+            g.looping = true
+            g.ground_speed = 0.0
             g.arm_posture = 0
             g.arm_space = 0.0
             g.arm_swing = 1.0
@@ -1157,30 +1216,26 @@ pub impl b3d.Game for Play {
         if is_biped {
             rig = RigKind.Humanoid
             map_opt = b3d.detect_humanoid_map(model)
-        } else if s.scene.nodes[actor_idx].shape is .Model { .. } {
-            if b3d.detect_humanoid_map(model).is_some() {
+        } else {
+            for i in 0..model.clips.len() {
+                let name = model.clips[i].name.clone()
+                native_clips.push(if name.trim() == "" { "clip_$i" } else { name })
+                // Reserve internal preset names for the generated suite.
+                model.clips[i].name = "studio_embedded_$i"
+            }
+            if model.skins.len() > 0 && b3d.detect_humanoid_map(model).is_some() {
                 rig = RigKind.Humanoid
-                // Save native GLB clips BEFORE retarget_biped_clips appends the standard suite.
-                for c in model.clips {
-                    if c.name != "" { native_clips.push(c.name.clone()) }
-                }
                 map_opt = b3d.retarget_biped_clips(mut model)
             } else if model.skins.len() > 0 {
                 rig = RigKind.Custom
-                for c in model.clips {
-                    if c.name != "" { native_clips.push(c.name.clone()) }
-                }
-            }
-        } else if model.skins.len() > 0 {
-            rig = RigKind.Custom
-            for c in model.clips {
-                if c.name != "" { native_clips.push(c.name.clone()) }
+            } else if native_clips.len() > 0 {
+                rig = RigKind.Rigid
             }
         }
 
         let bp = b3d.bind_local_pose(model)
         let bind_world = b3d.local_to_model(model, bp, [])
-        let (height_m, mesh_sole_y, frame_span) = compute_bounds_metrics(model, bind_world, base_scale)
+        let (height_m, mesh_sole_y, frame_span, dimensions) = compute_bounds_metrics(model, bind_world, base_scale)
         let rd = RigData { is_biped, map: map_opt.clone(), sole_y: mesh_sole_y }
 
         if rig == .Humanoid && map_opt is .Some(map) {
@@ -1287,6 +1342,7 @@ pub impl b3d.Game for Play {
             asset_name,
             height_m,
             frame_span,
+            dimensions,
             walk_idx: if rig == .Humanoid { 2 } else { 0 },
             native_clips,
             actor_idx,
@@ -1343,14 +1399,36 @@ pub impl b3d.Game for Play {
             }
         }
 
-        g.step_simulation(mut s, DT)
+        if !g.paused { g.step_simulation(mut s, DT) }
         s.scene.sun.shadow_center = math.Vec3.new(g.actor_pos.x, g.height_m * 0.5, g.actor_pos.z)
         g.apply_camera(mut s)
     }
 
     fn tell(g: Play) -> std.json.Value {
         let clips_json: Vec<std.json.Value> = [b3d.text(c) for c in g.native_clips]
+        let durations = [b3d.exact(g.model.clips[i].length) for i in 0..g.native_clips.len()]
+        let camera = g.camera()
+        let joints: Set<u64> = Set.new()
+        for skin in g.model.skins { for j in skin.joints { let _ = joints.insert(j) } }
         b3d.obj()
+            .put("time", b3d.exact(g.custom_time))
+            .put("duration", b3d.exact(g.duration))
+            .put("loop", b3d.flag(g.looping))
+            .put("ground_speed", b3d.exact(g.ground_speed))
+            .put("grid_scroll", b3d.exact(g.grid_scroll))
+            .put("position", b3d.exact3(g.actor_pos))
+            .put("scale", b3d.exact(g.base_scale_y))
+            .put("sole", b3d.exact(g.rd.sole_y))
+            .put("camera", b3d.obj().put("eye", b3d.exact3(camera.eye)).put("target", b3d.exact3(camera.target))
+                .put("azimuth", b3d.exact(g.orbit_az_deg)).put("elevation", b3d.exact(g.orbit_el_deg))
+                .put("distance", b3d.exact(g.orbit_dist)).put("fov", b3d.exact(camera.fov))
+                .put("ortho", b3d.exact(camera.ortho)).done())
+            .put("durations", b3d.list(durations))
+            .put("dimensions", b3d.about3(g.dimensions))
+            .put("vertices", b3d.count(g.model.vertices()))
+            .put("triangles", b3d.count(g.model.triangles()))
+            .put("joints", b3d.count(joints.len()))
+            .put("materials", b3d.count(g.model.materials.len()))
             .put("rig", b3d.text(rig_name(g.rig)))
             .put("asset_name", b3d.text(g.asset_name))
             .put("height_m", b3d.about(g.height_m))

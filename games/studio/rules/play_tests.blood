@@ -40,7 +40,34 @@ priv fn make_synthetic_ue5_x_model() -> b3d.Model {
             },
         ],
     }
-    b3d.Model { bones, clips: [clip] }
+    b3d.Model { bones, skins: [b3d.Skin { joints: [2], inverse: [math.Transform.IDENTITY] }], clips: [clip] }
+}
+
+test "Rigid nodes hold the authored end, step, loop and travel without a skin" {
+    let model = make_synthetic_custom_rig_model()
+    model.skins.clear()
+    model.clips[0].tracks[0].channel = .Move
+    model.clips[0].tracks[0].values = [0.0,0.0,0.0, 0.5,0.0,0.0, 1.0,0.0,0.0]
+    let s = make_minimal_stage(b3d.Shape.Model { file: "arm.glb" }, .Some(model))
+    let g = Play.start(mut s)?
+    assert g.rig == .Rigid && g.duration == 1.0
+    g.set_param(mut s, 13, 0.0)
+    g.set_param(mut s, 12, 0.999)
+    s.tick<Play>(mut g, b3d.Input {})
+    assert g.paused && g.custom_time == 1.0
+    assert near_f(s.scene.nodes[0].bone_poses[1].translation.x, 1.0, 0.0001)
+    g.set_param(mut s, 12, 1.0 - DT)
+    assert near_f(s.scene.nodes[0].bone_poses[1].translation.x, 1.0 - DT, 0.0001)
+    g.set_param(mut s, 13, 1.0)
+    g.set_param(mut s, 9, 0.0)
+    g.set_param(mut s, 5, 2.0)
+    g.set_param(mut s, 14, 1.5)
+    g.set_param(mut s, 3, 1.0)
+    s.tick<Play>(mut g, b3d.Input {})
+    assert near_f(g.custom_time, DT, 0.0001) && near_f(g.actor_pos.z, 0.05, 0.0001)
+    assert near_f(s.scene.nodes[0].bone_poses[1].translation.x, DT, 0.0001)
+    g.set_param(mut s, 4, 1.0)
+    assert g.duration == 0.8 && g.custom_time == 0.0
 }
 
 priv fn make_synthetic_custom_rig_model() -> b3d.Model {

@@ -112,7 +112,7 @@ export function buildSceneJson(asset, { glbFile = "asset.glb", clip = "" } = {})
   };
 }
 
-export function createStudioHost(canvas, { onError = null, onReady = null } = {}) {
+export function createStudioHost(canvas, { onError = null, onReady = null, onFrame = null } = {}) {
   const gl = canvas.getContext("webgl2", {
     antialias: false,
     alpha: false,
@@ -879,6 +879,9 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
     }
   }
 
+  let preview = null;
+  let lastPreview = 0;
+  let lastUpdate = 0;
   function startLoop() {
     if (running) return;
     running = true;
@@ -887,7 +890,31 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
       if (wasm && handle && !gl.isContextLost()) {
         applyPendingResize();
         if (appliedW > 0 && appliedH > 0) {
-          wasm.b3d_web_frame(handle, now);
+          if (preview) {
+            // Keep the Studio simulation and input, skip the Blood draw.
+            const ticks = Math.min(4, Math.floor((now - lastPreview) * 0.06));
+            if (ticks > 0) {
+              lastPreview = Math.max(lastPreview + ticks / 0.06, now - 16);
+              wasm.b3d_web_advance(handle, ticks, false);
+            }
+          } else {
+            wasm.b3d_web_frame(handle, now);
+          }
+          if (hasLoadedScene && (preview || now - lastUpdate >= 50)) {
+            lastUpdate = now;
+            wasm.studio_preview(handle, tellBuf, 10);
+            const [time, duration, paused, x, y, z, tx, ty, tz, fov] = f32v(tellBuf, 10);
+            onFrame?.({ time, duration, paused: Boolean(paused) });
+            if (preview) {
+              try {
+                const camera = { eye: [x, y, z], target: [tx, ty, tz], fov };
+                preview({ time, duration, camera }, appliedW, appliedH);
+              } catch (error) {
+                preview = null;
+                reportError(error);
+              }
+            }
+          }
         }
       }
       rafId = requestAnimationFrame(tick);
@@ -924,7 +951,7 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
     wasm.__wasm_call_ctors?.();
     if (gl.isContextLost()) await restored();
     handle = wasm.b3d_web_create();
-    tellBuf = wasm.blood_alloc(8192, 8) >>> 0;
+    tellBuf = wasm.blood_alloc(131072, 8) >>> 0;
     gl.flush();
     applyPendingResize();
     startLoop();
@@ -980,7 +1007,7 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
   function tell() {
     if (!wasm || !handle || !tellBuf) return null;
     try {
-      const n = wasm.b3d_web_tell(handle, tellBuf, 8192);
+      const n = wasm.b3d_web_tell(handle, tellBuf, 131072);
       if (!n) return null;
       return JSON.parse(str(tellBuf, n));
     } catch {
@@ -1000,6 +1027,11 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
     loadScene,
     nextLoadGen: () => ++loadGen,
     isCurrentGen: (g) => g === loadGen,
+    setPreview(draw) {
+      preview = draw;
+      lastPreview = performance.now();
+    },
+    memoryBytes: () => wasm?.memory.buffer.byteLength,
     setParam,
     trigger,
     tell,

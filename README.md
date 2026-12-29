@@ -30,7 +30,7 @@ and check what appeared on screen.
 
 From the engine checkout:
 
-- **Preview animations** in Blood Studio: `tools/blood-studio.sh examples/observatory`.
+- **Inspect assets and animations** in [Blood Studio](docs/studio.md): `tools/blood-studio.sh examples/observatory`.
 - **Inspect a model** or [check its textures and rig](docs/asset-audit.md) with the [CLI or MCP](docs/SKILL.md).
 - **Compare frames** with the [replay checks](docs/sequence.md) or explore [lighting and materials](docs/rendering.md).
 

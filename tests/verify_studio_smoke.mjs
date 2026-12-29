@@ -63,6 +63,61 @@ function assert(cond, msg) {
   if (!cond) throw new Error(msg);
 }
 
+// Original red pennant. The embedded tracks translate the mesh or its single
+// weighted joint, with opposite end poses and no matching procedural motion.
+function fixture(rig, clips) {
+  const skin = rig === "custom" || rig === "humanoid";
+  const nodes = [{ mesh: 0 }];
+  const attributes = {};
+  const doc = {
+    asset: { version: "2.0", generator: "Test exporter", extras: { bloodStudio: { modeling: "Hand built" } } },
+    scene: 0, scenes: [{ nodes: [0] }], nodes, bufferViews: [], accessors: [],
+    meshes: [{ primitives: [{ attributes, material: 0 }] }],
+    materials: [{ doubleSided: true, pbrMetallicRoughness: { baseColorFactor: [1,0,0,1], metallicFactor: 0 } }],
+  };
+  const data = [];
+  let bytes = 0;
+  function add(type, values, bounds = {}, joints = false) {
+    const buf = Buffer.from(joints ? new Uint8Array(values).buffer : new Float32Array(values).buffer);
+    data.push(buf);
+    const bufferView = doc.bufferViews.push({ buffer: 0, byteOffset: bytes, byteLength: buf.length }) - 1;
+    bytes += buf.length;
+    const count = values.length / ({ SCALAR: 1, VEC3: 3, VEC4: 4 })[type];
+    return doc.accessors.push({ bufferView, componentType: joints ? 5121 : 5126, type, count, ...bounds }) - 1;
+  }
+  attributes.POSITION = add("VEC3", [-.2,0,0, .2,0,0, 0,1,0], { min: [-.2,0,0], max: [.2,1,0] });
+  attributes.NORMAL = add("VEC3", [0,0,1, 0,0,1, 0,0,1]);
+  if (skin) {
+    nodes[0].skin = 0;
+    nodes.push({ name: rig === "humanoid" ? "pelvis" : "hinge" });
+    doc.scenes[0].nodes.push(1);
+    if (rig === "humanoid") {
+      nodes[1].children = [2,5];
+      for (const [side, x] of [["l", .1], ["r", -.1]]) {
+        nodes.push({ name: `${side}_thigh`, translation: [x,-.05,0], children: [nodes.length+1] });
+        nodes.push({ name: `${side}_shin`, translation: [0,-.4,0], children: [nodes.length+1] });
+        nodes.push({ name: `${side}_foot`, translation: [0,-.4,0] });
+      }
+    }
+    doc.skins = [{ joints: nodes.slice(1).map((_, i) => i+1) }];
+    attributes.JOINTS_0 = add("VEC4", Array(12).fill(0), {}, true);
+    attributes.WEIGHTS_0 = add("VEC4", [1,0,0,0, 1,0,0,0, 1,0,0,0]);
+  }
+  if (clips) {
+    const input = add("SCALAR", [0,1], { min: [0], max: [1] });
+    doc.animations = ["Right, slow", "Left"].slice(0, clips).map((name, i) => ({
+      name, channels: [{ sampler: 0, target: { node: skin ? 1 : 0, path: "translation" } }],
+      samplers: [{ input, output: add("VEC3", [0,0,0, i ? -.32 : .32,0,0]) }],
+    }));
+  }
+  doc.buffers = [{ byteLength: bytes }];
+  const raw = JSON.stringify(doc);
+  const json = Buffer.from(raw.padEnd(Math.ceil(raw.length / 4) * 4));
+  const words = (...values) => Buffer.from(new Uint32Array(values).buffer);
+  return Buffer.concat([words(0x46546c67, 2, 28+json.length+bytes, json.length, 0x4e4f534a),
+    json, words(bytes, 0x004e4942), ...data]);
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -731,7 +786,131 @@ async function main() {
     );
     report.steps.canvas = canvasCheck;
 
-    // 6. Strict error assertions.
+    // 6. Check the presented mesh, independently of the Wasm clock and pose hash.
+    const fixtures = makeTemp("studio-clips-");
+    const cases = [["static",0], ["rigid",1], ["custom",1], ["custom",2], ["humanoid",1]];
+    for (const [rig, count] of cases) {
+      fs.writeFileSync(path.join(fixtures, `${rig}${count}.glb`), fixture(rig, count));
+    }
+    const added = await cdp.evalJs(`window.__B3D_STUDIO.addFolder(${JSON.stringify(fixtures)})`);
+    assert(added.ok, "Cannot mount clip fixtures");
+    const ui = (code) => cdp.evalJs(`(async () => {
+      const s = window.__B3D_STUDIO;
+      const click = selector => document.querySelector(selector).click();
+      const seek = t => {
+        const input = document.querySelector('#timeline');
+        input.value = t;
+        input.dispatchEvent(new Event('input'));
+      };
+      ${code}
+    })()`);
+    await ui(`if (!s.tell().game.paused) click('#btn-play-pause'); click('[data-view="3"]')`);
+    async function frame(label) {
+      await ui(`for (let i=0;i<3;i++) await new Promise(requestAnimationFrame)`);
+      const clip = await ui(`const {x,y,width,height} = document.querySelector('#gl').getBoundingClientRect();
+        return {x,y,width,height,scale:1}`);
+      const { data } = await cdp.send("Page.captureScreenshot", { format: "png", clip });
+      if (outDir) fs.writeFileSync(path.join(outDir, `${label}.png`), Buffer.from(data, "base64"));
+      return data;
+    }
+    async function center(label) {
+      const data = await frame(label);
+      const x = await ui(`const img = new Image(); img.src = 'data:image/png;base64,${data}'; await img.decode();
+        const canvas = document.createElement('canvas');
+        canvas.width = img.width; canvas.height = img.height;
+        const ctx = canvas.getContext('2d'); ctx.drawImage(img,0,0);
+        const rgba = ctx.getImageData(0,0,img.width,img.height).data;
+        let n=0, sum=0;
+        for (let i=0;i<rgba.length;i+=4) {
+          if (rgba[i]>100 && rgba[i]>rgba[i+1]+50 && rgba[i]>rgba[i+2]+50) {
+            n++; sum+=(i/4)%img.width;
+          }
+        }
+        return n>500 ? sum/n : null;`);
+      assert(x !== null, `${label}: red mesh missing`);
+      return x;
+    }
+    report.steps.motion = {};
+    await ui(`await s.selectAsset("builtin:sentinel"); click('[data-check="2"]'); seek(0)`);
+    const initial = await frame("procedural-start");
+    await ui("seek(s.tell().game.duration * .33)");
+    assert(initial !== await frame("procedural-stride"), "Procedural silhouette stayed still");
+    await ui("seek(0)");
+    assert(initial === await frame("procedural-return"), "Procedural seek changed the start pose");
+    await ui(`click('[data-check="0"]')`);
+    const checkF3D = process.env.B3D_STUDIO_F3D === "1";
+    const switchRenderer = async value => {
+      await ui(`const r = document.querySelector('#renderer'); r.value = '${value}'; r.dispatchEvent(new Event('change'))`);
+      await waitForCondition(cdp, `${value} viewport`, `window.__B3D_STUDIO.getState().renderer === '${value}'`);
+    };
+    for (const [rig, count] of cases) {
+      const name = rig + count;
+      const result = await ui(`await s.selectAsset(s.getAssets().find(a=>a.name==='${name}').id);
+        return [s.tell().game.rig, s.tell().game.native_clips.length,
+          document.querySelector('#transport').classList.contains('hidden'), s.getState().ready]`);
+      assert(JSON.stringify(result) === JSON.stringify([rig,count,!count,true]), `${name}: ${result}`);
+      const start = await center(`${name}-start`);
+      if (!count) {
+        if (checkF3D) {
+          await switchRenderer("F3D");
+          await center("static-f3d");
+          await switchRenderer("Blood");
+        }
+        continue;
+      }
+      await ui("seek(1)");
+      const end = await center(`${name}-end`);
+      assert(end > start + 50, `${name} end pose: ${start} -> ${end}`);
+      report.steps.motion[name] = { start, end };
+      if (rig === "rigid") {
+        await ui("click('#loop'); seek(.99); click('#btn-play-pause')");
+        await waitForCondition(cdp, "hold final key", "window.__B3D_STUDIO.tell().game.paused");
+        assert(Math.abs(await center("once") - end) < .25, "Playback missed the last key");
+        await ui(`click('#loop'); seek(.99); click('#btn-play-pause');
+          for (let i=0; i<20 && s.tell().game.time>.9; i++) await new Promise(requestAnimationFrame);
+          click('#btn-play-pause')`);
+        assert(await center("wrapped") < start + (end - start) * .5, "Loop did not return to the first half");
+        await ui("seek(1)");
+      }
+      if (checkF3D) {
+        await switchRenderer("F3D");
+        const fEnd = await center(`${name}-f3d-end`);
+        await ui("seek(0)");
+        const fStart = await center(`${name}-f3d-start`);
+        assert(fEnd > fStart + 50, `F3D ${name}: ${fStart} -> ${fEnd}`);
+        report.steps.motion[name].f3d = { start: fStart, end: fEnd };
+        if (count === 2) {
+          await ui("click('#native-clips-list button:last-child'); seek(1)");
+          assert(await center("f3d-other") < fStart - 50, "F3D did not switch clips");
+          await ui("click('#native-clips-list button:first-child')");
+        }
+        await ui("seek(1)");
+        await switchRenderer("Blood");
+      }
+      if (rig === "humanoid") {
+        const retargeted = await ui(`click('[data-walk="1"]');
+          return document.querySelector('#renderer').disabled && s.getRecipe().includes('"source": "retargeted"')`);
+        assert(retargeted && await center("retarget") < end - 50, "Retargeting left the authored pose active");
+      }
+      if (count !== 2) continue;
+      await ui("click('#previous-frame')");
+      const back = await center("back");
+      assert(back < end - 1 && back > end - 6, `One step back: ${back} vs ${end}`);
+      assert(Math.abs(await center("hold") - back) < .25, "Paused mesh drifted");
+      await ui("click('#next-frame')");
+      assert(Math.abs(await center("forward") - end) < .25, "Forward step lost the end pose");
+      await ui(`seek(0); seek(1); click('#btn-save-a'); click('#native-clips-list button:last-child'); seek(1)`);
+      assert(await center("other") < start - 50, "Second clip did not move left");
+      await ui(`click('[data-slot="A"]')`);
+      assert(Math.abs(await center("recall") - end) < .25, "A did not restore the pose");
+      const payload = await ui("return s.getRecipe()");
+      const copy = JSON.parse(payload.split("```json\n")[1].split("\n```")[0]);
+      assert(copy.walk === "Right, slow" && copy.animation.index === 0 && copy.animation.time === 1 &&
+        copy.asset.provenance.modeling === "Hand built" && copy.asset.provenance.execution === "Unknown",
+        "Handoff lost the authored clip, time or provenance");
+    }
+
+    // 7. Strict error assertions.
     assert(report.consoleErrors.length === 0, `Console errors detected: ${JSON.stringify(report.consoleErrors)}`);
     assert(report.jsExceptions.length === 0, `Uncaught JS exceptions detected: ${JSON.stringify(report.jsExceptions)}`);
     assert(report.httpErrors.length === 0, `HTTP >=400 errors detected: ${JSON.stringify(report.httpErrors)}`);

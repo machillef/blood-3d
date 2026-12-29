@@ -159,7 +159,7 @@ fn is_generic_dir(name: str) -> bool {
     l == "mesh" || l == "data" || l == "res" || l == "resources" || l == "static" ||
     l == "exports" || l == "export" || l == "out" || l == "dist" || l == "build" ||
     l == "units" || l == "unit" || l == "env" || l == "environment" || l == "world" ||
-    l == "src" || l == "examples" || l == "fixtures"
+    l == "src" || l == "game" || l == "examples" || l == "fixtures"
 }
 
 /// Derives `(project, category)` cleanly from a filesystem path.
@@ -360,6 +360,7 @@ pub fn inspect_glb_json_bytes(json_bytes: [u8], hint_height_m: f32) -> Option<Gl
         }
     }
 
+    if !has_skins && clips.len() > 0 { rig = "rigid" }
     let height_m = if hint_height_m > 1.0e-4 { hint_height_m } else { quick_height_from_doc(root) }
     .Some(GlbHeaderInfo { rig, bones, height_m, clips, compressed })
 }
@@ -459,11 +460,13 @@ fn compute_model_height(m: b3d.Model) -> f32 {
 /// Parses a GLB in-process using `b3d.read_glb` and computes exact rig, height, clips, triangles, bones.
 pub fn analyze_glb_bytes(bytes: [u8]) -> ModelAnalysis fails { b3d.Fault } {
     let model = b3d.read_glb(bytes)?
-    let is_hum = b3d.detect_humanoid_map(model).is_some()
+    let is_hum = model.skins.len() > 0 && b3d.detect_humanoid_map(model).is_some()
     let rig = if is_hum {
         "humanoid"
     } else if model.skins.len() > 0 {
         "custom"
+    } else if model.clips.len() > 0 {
+        "rigid"
     } else {
         "static"
     }
@@ -1511,6 +1514,7 @@ pub fn asset_to_json(a: AssetEntry) -> std.json.Value {
         .put("category", b3d.text(a.category))
         .put("rig", b3d.text(a.rig))
         .put("builtin", b3d.flag(a.builtin))
+        .put("filename", b3d.text(if a.uploaded { "${a.name}.glb" } else if a.builtin { "" } else { path_basename(a.path) }))
         .put("style", b3d.text(a.style))
         .put("path", b3d.text(a.path))
         .put("triangles", b3d.count(a.triangles))
