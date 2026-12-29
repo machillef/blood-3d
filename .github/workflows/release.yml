@@ -14,6 +14,8 @@ jobs:
     timeout-minutes: 25
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -27,14 +29,15 @@ jobs:
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
       - name: Ensure build dependencies
         run: |
-          if ! command -v wasm-ld || ! test -f /usr/include/X11/Xlib.h; then
+          if ! command -v bwrap || ! command -v wasm-ld || ! test -f /usr/include/X11/Xlib.h; then
             sudo apt-get update -qq
-            sudo apt-get install -y lld libx11-dev
+            sudo apt-get install -y bubblewrap lld libx11-dev
           fi
       - name: Resolve release tag
         run: |
           if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/* ]]; then
             tag="$GITHUB_REF_NAME"
+            [[ "$tag" =~ ^v[0-9][0-9a-zA-Z.+_-]*$ ]] || exit 1
           else
             tag="dev-${GITHUB_SHA::7}"
           fi
@@ -52,9 +55,9 @@ jobs:
         run: |
           rm -rf dist-release
           mkdir -p "dist-release/blood-3d-${TAG}/docs"
-          cp build/blood-3d build/libwgpu_native.so "dist-release/blood-3d-${TAG}/"
+          cp build/blood-3d build/libwgpu_native.so build/install_mcp.py "dist-release/blood-3d-${TAG}/"
           cp README.md LICENSE "dist-release/blood-3d-${TAG}/"
-          cp docs/SKILL.md "dist-release/blood-3d-${TAG}/docs/"
+          cp docs/SKILL.md docs/mcp.md "dist-release/blood-3d-${TAG}/docs/"
           chmod 755 "dist-release/blood-3d-${TAG}/blood-3d"
 
           studio_dir="dist-release/blood-studio-${TAG}"
@@ -324,9 +327,22 @@ jobs:
           tar -xzf "dist-release/blood-3d-${TAG}-linux-x86_64.tar.gz" -C "$tmp_dir"
           tar -xzf "dist-release/blood-studio-${TAG}-linux-x86_64.tar.gz" -C "$tmp_dir"
           env -i PATH=/usr/bin:/bin HOME="$tmp_home" "$tmp_dir/blood-3d-${TAG}/blood-3d" guide >/dev/null
+          (
+            mkdir "$tmp_dir/test project"
+            cd "$tmp_dir/test project"
+            setup=(env -i PATH=/usr/bin:/bin HOME="$tmp_home" "$tmp_dir/blood-3d-${TAG}/blood-3d" install-mcp)
+            "${setup[@]}" --clients codex claude agy opencode --yes
+            "${setup[@]}" --check
+            "${setup[@]}" --uninstall --yes
+          )
           env -i PATH=/usr/bin:/bin HOME="$tmp_home" "$tmp_dir/blood-studio-${TAG}/b3d-studio" --help >/dev/null
           env -i PATH=/usr/bin:/bin HOME="$tmp_home" "$tmp_dir/blood-studio-${TAG}/blood-studio" --help >/dev/null
           B3D_STUDIO_BUNDLE="$tmp_dir/blood-studio-${TAG}" node tests/verify_studio_smoke.mjs
+      - name: Attest tagged Linux bundles
+        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist-release/*.tar.gz
       - name: Upload release artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

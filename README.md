@@ -28,17 +28,25 @@ and check what appeared on screen.
 The local MCP server includes three skills: **game**, **model** and **scene**.
 They travel with the executable. No agent files need to be copied into a game.
 
+Choose Codex, Claude Code, Antigravity CLI or OpenCode v2. The installer
+starts with **Inspect**. You can separately approve scene writes in one
+directory and game execution in a trusted, disposable checkout.
+
 On Linux, add X11 development headers, `curl` and `unzip` to the build
-requirements above. In the engine checkout, for example with OpenCode:
+requirements above. Project setup needs Python 3.11+ and Bubblewrap with
+user namespaces and `--bind-fd`. From a trusted engine checkout:
 
 ```sh
 tools/build.sh
-opencode mcp add blood-3d -- "$(pwd -P)/build/blood-3d" mcp
+build/blood-3d install-mcp
+build/blood-3d install-mcp --check
 ```
 
-Open this folder in OpenCode and try “Inspect `examples/blood-engine.json`.”
-For other clients or to **enable playtesting in a trusted game**, see
-[MCP setup](docs/SKILL.md#connect-a-client). Game execution is off by default.
+Open this folder in the selected client and try “Inspect
+`examples/blood-engine.json`.” To register a different project, run the
+same executable from that project's root. Keep generated settings local.
+See [installation, permissions and removal](docs/mcp.md) and
+[example tool calls](docs/SKILL.md).
 
 <a href="games/lamplighter"><img src="docs/renders/web-lamplighter.png" alt="Lamplighter in the browser" width="49%"></a>
 <a href="games/sunstone"><img src="docs/renders/web-sunstone-3d.png" alt="Sunstone in the browser" width="49%"></a>

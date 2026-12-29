@@ -3,7 +3,10 @@ namespace b3d
 
 /// What stays in memory between calls: models and what the graphics card holds. Scene files are read fresh each time.
 /// A new one writes no usage log. The doors give it one.
-pub struct Session { pub lib: Library, pub sent: Sent, pub log: Log, trusted_game: bool = false }
+pub struct Session {
+    pub lib: Library, pub sent: Sent, pub log: Log, trusted_game: bool = false
+    grant: str = "", write_dir: str = "", rules_only: bool = false
+}
 pub fn Session.new() -> Session { Session { lib: Library.new(), sent: Sent.new(), log: Log {} } }
 
 fn Session.here() -> Session needs { std.sys.Env, std.sys.Fs } {
@@ -54,7 +57,7 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
     fits(args, tool(name)?, "")?
     let path = word(args, "scene")
     if name == "guide" {
-        if word(args,"topic") == "project" { return Reply { data: project_guide(s.trusted_game) } }
+        if word(args,"topic") == "project" { return Reply { data: project_guide(s.trusted_game, s.rules_only) } }
         if args.get_view("topic").is_some() { fail bad("guide: use topic project or omit topic for scene help") }
         return Reply { data: obj().put("guide", text(guide())).done() }
     }
@@ -79,6 +82,7 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
     }
     if name == "edit" { return change(mut s, path, scene, items(at(args, "changes")), at(args, "dry").as_bool() ?? false)? }
     let cast = s.lib.cast(scene, dir)
+    for t in cast.troubles { if t.fault.code == "permission_denied" { fail t.fault.clone() } }
     match name {
         n if n == "open" => Reply { data: summary(path, scene, s.lib, cast) }
         n if n == "inspect" => Reply { data: inside_scene(scene, s.lib, cast, word(args, "node"))? }
@@ -227,6 +231,7 @@ priv fn change(mut s: Session, path: str, move scene: Scene, changes: [std.json.
         try { one_change(mut s, mut scene, dir, changes[i])? } catch { Fault { code, says, hint } => fail Fault { code, says: if changes.len() > 1 { "change ${i + 1} of ${changes.len()}: $says. Nothing was changed" } else { says }, hint } }
     }
     let cast = s.lib.cast(scene, dir)
+    for t in cast.troubles { if t.fault.code == "permission_denied" { fail t.fault.clone() } }
     let found = check(scene, s.lib, cast, WIDE)
     let now = [f.json().encode() for f in found]
     if !dry { store(path, scene)? }
