@@ -1,13 +1,13 @@
 # Inspect a model in Blood Studio
 
-**Linux x86_64 download:** extract the `blood-studio-…-linux-x86_64.tar.gz`
-archive and run `./blood-studio --port 0 --no-vault path/to/models` inside
+**Linux x86_64 download:** extract
+[blood-studio-linux-x86_64.tar.gz](https://github.com/machillef/blood-3d/releases/latest/download/blood-studio-linux-x86_64.tar.gz) and run `./blood-studio --port 0 --no-vault path/to/models` inside
 its directory. Keep `ui/` alongside the launcher. The archive includes both
 renderers and their local runtime files. You need a WebGL2 browser. No Blood
 compiler, npm, system F3D installation or runtime download is required to
 inspect self-contained, uncompressed GLBs.
 
-**From source:** run from the engine root with the [build prerequisites](../README.md#build)
+**From source:** run from the engine root with the [build prerequisites](../README.md#build-from-source)
 and a WebGL2 browser. Supply a GLB, a folder, or several paths. With no
 paths Studio scans `games/` and `examples/` when available and no other
 library is connected. An empty library accepts folders or dropped GLBs.

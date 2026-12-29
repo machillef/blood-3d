@@ -578,6 +578,9 @@ async function main() {
     await cdp.send("Page.enable");
     await cdp.send("Network.enable");
 
+    // Software WebGL spends minutes on Ultra. These checks compare motion and state, not finish.
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: "window.B3D_QUALITY = 0" });
+
     // 1. Navigate and wait for Studio ready state.
     await cdp.send("Page.navigate", { url: startup.url });
     await waitForCondition(

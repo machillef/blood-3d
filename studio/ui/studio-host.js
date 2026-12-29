@@ -527,7 +527,7 @@ export function createStudioHost(canvas, { onError = null, onReady = null, onFra
       autoCanvas = automatic;
       canvas.style.transform = canvas.width === w && canvas.height === h ? "" : `scale(${canvas.width / w},${canvas.height / h})`;
     },
-    gl_quality: () => 3, // Ultra
+    gl_quality: () => window.B3D_QUALITY ?? 3, // Ultra, except in the software smoke test
     gl_view: () => viewMode,
     gl_study(dest, n) {
       if (n) u8v(dest, n).set(inspection);

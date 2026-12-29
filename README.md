@@ -5,7 +5,19 @@ Play in a browser and replay the same moves from a terminal.
 
 The local MCP server lets Codex, Claude Code, Antigravity CLI or OpenCode v2 build scenes, check 3D models and playtest your game.
 
-## Build
+## Install
+
+On Linux x86-64 with glibc 2.39 or later (such as Ubuntu 24.04), X11 libraries and a Vulkan driver:
+
+```sh
+mkdir -p ~/.local/share
+curl -fsSL https://github.com/machillef/blood-3d/releases/latest/download/blood-3d-linux-x86_64.tar.gz | tar xz -C ~/.local/share
+```
+
+Run the same command again to update, then reconnect your agent.
+This is enough for models and scenes. To make a game or change the engine, build from source.
+
+## Build from source
 
 On Linux, install Blood 0.0.26, Git, Clang, LLD (`wasm-ld`), X11 development headers, `curl`, and `unzip`.
 
@@ -18,8 +30,10 @@ tools/build.sh
 In your project:
 
 ```sh
-/path/to/blood-3d/build/blood-3d install-mcp
+~/.local/share/blood-3d/blood-3d install-mcp
 ```
+
+From source, run `/path/to/blood-3d/build/blood-3d install-mcp` instead.
 
 Reconnect your agent and ask: “Playtest the opening of this game.”
 
