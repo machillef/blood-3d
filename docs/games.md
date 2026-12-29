@@ -91,7 +91,7 @@ s.scene.camera.eye = g.walker.at.add(math.Vec3.new(0.0, 6.0, 7.0))
   essential action a keyboard binding. The [native HUD](native-hud.md)
   uses text and colour. For [native sound](native-sound.md), opt in at
   the entry point. Try `s.tone(1, 440.0, 660.0, 0.2, 0.2, 0.0)` after
-  a click or key press. See [effects and sound banks](../README.md#browser-game-tools).
+  a click or key press.
 - Use `s.checkpoint(value)` with a string. On the next start read
   `s.progress` and handle empty or damaged records. Native replay takes
   `--load` and `--save`. Browser saves share a key derived from the scene
@@ -185,17 +185,24 @@ engine checkout. Normal builds leave this selection alone.
 git -C engine status --short
 git -C engine fetch origin "$REV"
 git -C engine switch --detach FETCH_HEAD
-# For a Blood upgrade, align the game toolchain with engine/workspace.blood
-# and run blood pkg lock before the checks below.
+```
+
+For a Blood upgrade, match the toolchain in `engine/workspace.blood`.
+When upgrading from 0.0.25, add `"engine/cli"` next to `"engine/app"` in
+your game's `workspace.blood` members. Run `blood pkg lock` after editing
+the workspace. Check the CLI as well as both game builds:
+
+```sh
 ./build.sh check
 ./build.sh test
+./build.sh cli
 ./build.sh
 ./build.sh web
-git add engine
+git add engine workspace.blood package.lock
 ```
 
 Review the lock diff and run the game's integration tests before committing
 the pin, workspace and lock together. To abandon a trial
 before staging, `./build.sh restore` checks out the recorded gitlink.
-After staging, use `git restore --staged engine` first. Save any changes
-inside the submodule before switching.
+After staging, unstage all three files first. Revert any trial workspace
+and lock edits separately. Save any changes inside the submodule before switching.
