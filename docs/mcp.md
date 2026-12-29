@@ -43,9 +43,9 @@ Scenes and export manifests never replace an existing file that Blood 3D did not
 
 | Action | Programs |
 | --- | --- |
-| Rule test (`test`) | Blood, Git. Without Clang it uses Blood's VM and reports `engine: "vm"`. |
+| Rule test (`test`) | Blood, Git and Clang |
 | Browser play | Node 20 or later, and Chrome or Chromium. `B3D_CHROME` names another executable. |
-| First build, or after a code change | Clang and `wasm-ld` (package `lld`) |
+| First browser build, or after a code change | Clang and `wasm-ld` (package `lld`) |
 
 Run `./build.sh restore` once per game. Browser play uses your graphics card when
 `/dev/dri` is accessible, otherwise software. Check `renderer` in the answer.

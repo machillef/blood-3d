@@ -27,6 +27,11 @@ function run(program, args) {
   return p;
 }
 
+function needsClang(output) {
+  check(!output.includes("could not start clang"),
+    "Compiling a game needs Clang 16 or later and wasm-ld. Install the packages clang and lld, then try again");
+}
+
 // Use the desktop GPU when this user can open one. CI and plain servers have none.
 function desktopGPU() {
   try {
@@ -60,19 +65,15 @@ function play(request) {
   const workspace = { revision, compiler, lockSha256:digest(readFileSync("package.lock")) };
   if (request.test) {
     check(request.test.length <= 200 && !request.test.startsWith("-"), "Use a short test name");
-    const test = ["test","game/","--offline","-k",request.test];
-    let p = run("blood", test), engine = "native";
-    if (p.status && (p.stdout + p.stderr).includes("could not start clang")) {
-      p = run("blood", [...test,"--engine","vm"]);
-      engine = "vm";
-    }
+    const p = run("blood", ["test","game/","--offline","-k",request.test]);
     const output = p.stdout + p.stderr;
+    needsClang(output);
     const counts = Object.fromEntries([...output.matchAll(/\b(picked|executed|passed|failed|skipped|refused)=(\d+)/g)]
       .map(([,key,value]) => [key,Number(value)]));
     const complete = counts.executed > 0 && counts.executed === counts.picked && counts.skipped === 0 && counts.refused === 0;
     const status = counts.failed > 0 ? "failed" :
       complete && p.status === 0 && counts.passed === counts.executed ? "passed" : "inconclusive";
-    return { status, workspace, test:request.test, engine, counts, output:output.slice(-4096) };
+    return { status, workspace, test:request.test, counts, output:output.slice(-4096) };
   }
   let input = request.keys;
   if (request.script !== undefined) {
@@ -100,6 +101,7 @@ function play(request) {
   const build = ["--game",name,"web"];
   let p = run("engine/tools/build.sh", [...build,"--repack"]);
   if (p.status && p.stdout.includes('"stale_build"')) p = run("engine/tools/build.sh", build);
+  needsClang(p.stderr);
   check(p.status === 0, `Build failed: ${p.stdout} ${p.stderr}`);
   const {html, htmlSha256, mode} = JSON.parse(p.stdout);
   check(html === `dist/${name}.html` && htmlSha256 === digest(readFileSync(html)), "Missing or stale standalone build");

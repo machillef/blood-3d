@@ -129,12 +129,9 @@ with tempfile.TemporaryDirectory() as folder:
     assert call("play", test="not an existing game test")["status"] == "inconclusive"
     selected = call("play", test="standing still loses")
     assert selected["status"] == "passed" and selected["counts"]["executed"] == 1, selected
-    assert selected["engine"] == "native"
-    # The same rule runs on a computer without Clang.
-    os.environ["BLOOD_CC"] = "/missing/clang"
-    selected = call("play", test="standing still loses")
-    del os.environ["BLOOD_CC"]
-    assert selected["status"] == "passed" and selected["engine"] == "vm", selected
+    # A computer without Clang gets the fix, not an inconclusive test.
+    answer, = program.mcp([("play", {"test": "standing still loses"})], env=dict(os.environ, BLOOD_CC="/missing/clang"))
+    assert answer["isError"] and "Install the packages clang and lld" in answer["content"][0]["text"], answer
     assert selected["workspace"]["revision"] == head.decode().strip()
     assert selected["workspace"]["lockSha256"] == hashlib.sha256(lock).hexdigest()
     # Reuse the consumer's fresh binary for the headless CLI/MCP regressions.
