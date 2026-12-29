@@ -127,8 +127,8 @@ async function newPage(browserSend, listeners, { width, height, reducedMotion, o
     if (e) throw new Error(e.exception?.description ?? e.text);
     return result.value;
   };
-  const evaluate = async (fn, arg) => unwrap(await send("Runtime.evaluate",
-    { expression: source(fn, arg), awaitPromise: true, returnByValue: true }));
+  const evaluate = async (fn, arg, ms = 600000) => unwrap(await within(ms, send("Runtime.evaluate",
+    { expression: source(fn, arg), awaitPromise: true, returnByValue: true }), "The page stopped responding"));
   const mouse = (type, [x, y], button = "none") => send("Input.dispatchMouseEvent",
     { type, x, y, button, buttons: type === "mousePressed" ? 1 : 0, clickCount: button === "none" ? 0 : 1 });
   const click = async point => {
@@ -174,8 +174,8 @@ async function newPage(browserSend, listeners, { width, height, reducedMotion, o
       await within(45000, Promise.race([load, crash]), "The page did not load");
     },
     async waitFor(fn, ms) {
-      const says = "The page did not become ready";
-      for (const end = Date.now() + ms; !await within(end - Date.now(), evaluate(fn), says); await sleep(50)) assert.ok(Date.now() < end, says);
+      for (const end = Date.now() + ms; !await evaluate(fn, undefined, end - Date.now()); await sleep(50))
+        assert.ok(Date.now() < end, "The page did not become ready");
     },
     /// Click the centre once the button holds still and nothing covers it.
     async press(button) {

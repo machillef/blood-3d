@@ -192,7 +192,7 @@ try {
   if (!pageSteps || !hud) await page.evaluate(css => {
     document.head.appendChild(document.createElement("style")).textContent = css;
   }, (pageSteps ? "" : "body * { pointer-events: none !important }") +
-    (hud ? "" : "#hud, #world-bars, #world-pops { opacity: 0 !important }"));
+    (hud ? "" : "#hud, #world-bars, #world-pops { opacity: 0 !important }"), 45000);
   await page.waitFor(() => !!window.__B3D || !!document.querySelector("#loading-status")?.innerText.startsWith("Error"), 45000);
   assert.deepEqual(errors, []);
   const info = await page.evaluate(quality => {

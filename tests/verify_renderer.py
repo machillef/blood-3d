@@ -347,7 +347,7 @@ require("node:module").syncBuiltinESMExports();
     def test_a_stuck_page_fails_and_closes_the_browser(self):
         page = self.dir / "stuck.html"
         for script, says in [("for (;;);", "did not load"),
-                             ("addEventListener('load', () => setTimeout(() => { for (;;); }))", "did not become ready")]:
+                             ("addEventListener('load', () => setTimeout(() => { for (;;); }))", "stopped responding")]:
             with self.subTest(says=says):
                 page.write_text(f"<!doctype html><body><script>{script}</script>")
                 run = subprocess.run(["node", "tools/web-frame.mjs", page, self.dir, "--states"],
