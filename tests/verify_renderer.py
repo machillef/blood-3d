@@ -344,6 +344,17 @@ require("node:module").syncBuiltinESMExports();
         self.assertEqual(report["bytes"], len(original))
         self.assertEqual(report["frames"][0]["tick"], 19)
 
+    def test_a_stuck_page_fails_and_closes_the_browser(self):
+        page = self.dir / "stuck.html"
+        for script, says in [("for (;;);", "did not load"),
+                             ("addEventListener('load', () => setTimeout(() => { for (;;); }))", "did not become ready")]:
+            with self.subTest(says=says):
+                page.write_text(f"<!doctype html><body><script>{script}</script>")
+                run = subprocess.run(["node", "tools/web-frame.mjs", page, self.dir, "--states"],
+                                     cwd=ROOT, capture_output=True, text=True, timeout=75)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(says, run.stderr)
+
     def test_omit_uses_reported_tick(self):
         cmd = ["node", "tools/web-frame.mjs", self.starter_at_tick_19(), self.dir, "--size", "320x180",
                "--states", "--keys", "2 a", "--at", "0,1,2", "--inspect", "hero"]

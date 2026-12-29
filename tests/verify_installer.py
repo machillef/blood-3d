@@ -41,16 +41,24 @@ def verify_installer(project):
     launcher = ["/usr/bin/python3", "-I", "/old/install_mcp.py", "--serve"]
     claude.write_text(json.dumps({"mcpServers": {"other": {"command": "x"},
                                                  "blood-3d": {"command": launcher[0], "args": launcher[1:]}}}))
-    codex.write_bytes(original + f'\n[mcp_servers.blood-3d]\ncommand = "{launcher[0]}"\nargs = {json.dumps(launcher[1:])}\n'
-                      'default_tools_approval_mode = "approve"\n\n[tools]\nx = 1\n'.encode())
+    codex.write_bytes(original + f'\n[mcp_servers.blood-3d]\ncommand = "{launcher[0]}"\nargs = {json.dumps(launcher[1:], indent=2)}\n'
+                      'default_tools_approval_mode = "approve"\n\n[mcp_servers.blood-3d.env]\nB3D_SOFTWARE = "1"\n\n[tools]\nx = 1\n'.encode())
     install(*clients, "--dry-run")
     assert not oc.exists() and "/old/" in claude.read_text()
+    bystander = Path("bystander")
+    bystander.write_text("keep")
+    link = Path(".mcp.json.blood-3d-tmp")
+    link.symlink_to(bystander)
     assert "full access" in install(*clients)
+    assert bystander.read_text() == "keep"
+    link.unlink()
+    bystander.unlink()
     assert "full access" in install("--check")
     assert command() == [str(binary.resolve()), "mcp"]
     toml = tomllib.loads(codex.read_text())
     assert toml["mcp_servers"]["other"]["command"] == "other" and toml["tools"] == {"x": 1}
     assert toml["mcp_servers"]["blood-3d"]["default_tools_approval_mode"] == "approve"
+    assert toml["mcp_servers"]["blood-3d"]["env"] == {"B3D_SOFTWARE": "1"}
     entries = [toml["mcp_servers"]["blood-3d"], *(json.loads(p.read_text())["mcpServers"]["blood-3d"] for p in (claude, agy))]
     for entry in entries:
         assert [entry["command"], *entry["args"]] == command()

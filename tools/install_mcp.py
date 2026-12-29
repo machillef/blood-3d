@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 
 if sys.version_info < (3, 11):
     sys.exit("Project setup requires /usr/bin/python3 version 3.11 or later.")
@@ -73,24 +74,44 @@ def registered(client):
     return command
 
 
+def without_command(block):
+    """The lines of a TOML table after its header, less `command` and `args`. Values can span lines."""
+    lines, kept = block.splitlines(keepends=True)[1:], []
+    while lines:
+        value = lines.pop(0)
+        if not re.match(r"\s*(command|args)\s*=", value):
+            kept.append(value)
+            continue
+        while True:
+            try:
+                tomllib.loads(value)
+                break
+            except tomllib.TOMLDecodeError:
+                require(lines, "Cannot read the command in the Codex settings.")
+                value += lines.pop(0)
+    return "".join(kept)
+
+
 def settings(client, command):
     """New file text with the entry replaced, or removed without a command. Keep other settings."""
     text = read(client)
     data, servers = servers_of(client, text)
     old = servers.pop(NAME, {})
     if client == "codex":
-        head = rf"[mcp_servers.{NAME}]"
-        block = re.search(rf"(?ms)\n?^{re.escape(head)}[ \t]*\r?\n.*?(?=^\[|\Z)", text)
+        head = f"[mcp_servers.{NAME}]"
+        section = rf"(?ms)^\[mcp_servers\.{NAME}%s\][^\n]*\n.*?(?=^\[|\Z)"
+        block = re.search(section % "", text)
         require(bool(block) == bool(old), f"Edit the {NAME} entry in {CLIENTS[client]} manually.")
-        if block:
-            # Approval modes and other keys the user added stay in the entry.
-            kept = [] if command is None else [
-                line for line in block[0].strip().splitlines()[1:] if not re.match(r"\s*(command|args)\s*=", line)]
-            text = text[:block.start()] + text[block.end():]
         if command:
             servers[NAME] = {**old, "command": command[0], "args": command[1:]}
-            text += "\n".join([f"\n{head}", f"command = {json.dumps(command[0])}", f"args = {json.dumps(command[1:])}",
-                               *(kept if block else [])]) + "\n"
+            entry = f"{head}\ncommand = {json.dumps(command[0])}\nargs = {json.dumps(command[1:])}\n"
+            if block:
+                # Approval modes, child tables and other keys the user added stay.
+                text = text[:block.start()] + entry + without_command(block[0]) + text[block.end():]
+            else:
+                text += "\n" + entry
+        else:
+            text = re.sub(section.replace("^", r"\n?^", 1) % r"(?:\.[^\]\n]+)?", "", text)
         after = tomllib.loads(text)
         after.setdefault("mcp_servers", {})
         require(after == data, f"Edit the {NAME} entry in {CLIENTS[client]} manually.")
@@ -115,11 +136,16 @@ def write(path, text):
         path.unlink(missing_ok=True)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.with_name(path.name + ".blood-3d-tmp")
-    temporary.write_bytes(text.encode())
-    if path.exists():
-        shutil.copymode(path, temporary)
-    os.replace(temporary, path)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as file:
+        try:
+            file.write(text.encode())
+            file.close()
+            if path.exists():
+                shutil.copymode(path, file.name)
+            os.replace(file.name, path)
+        except BaseException:
+            os.unlink(file.name)
+            raise
 
 
 def check(command):

@@ -29,6 +29,13 @@ const FLAGS = ["--remote-debugging-pipe", "--no-first-run", "--no-default-browse
   "--disable-renderer-backgrounding", "--disable-dev-shm-usage", "--force-color-profile=srgb",
   "--font-render-hinting=none", "--hide-scrollbars", "--mute-audio", "--password-store=basic"];
 
+/// Settle with `promise`, or reject after `ms`. A stuck page can keep a call open forever.
+function within(ms, promise, says) {
+  let timer;
+  const late = new Promise((_, no) => { timer = setTimeout(() => no(new Error(says)), Math.max(ms, 0)); });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
 export async function launch({ headless = true, args = [] } = {}) {
   const executable = findChrome();
   const profile = mkdtempSync(join(tmpdir(), "b3d-chrome-"));
@@ -60,11 +67,12 @@ export async function launch({ headless = true, args = [] } = {}) {
     }
     if (chunk) parts.push(chunk);
   });
-  const send = (method, params = {}, sessionId) => new Promise((resolve, reject) => {
+  // Ten minutes leaves room for long profiles on software WebGL.
+  const send = (method, params = {}, sessionId) => within(600000, new Promise((resolve, reject) => {
     if (failure) return reject(failure);
     calls.set(++last, { resolve, reject, method });
     input.write(JSON.stringify({ id: last, method, params, sessionId }) + "\0");
-  });
+  }), `${method} did not finish`);
   const kill = () => { try { process.kill(-child.pid, "SIGKILL"); } catch {} };
   async function close() {
     send("Browser.close").catch(() => {});
@@ -163,12 +171,11 @@ async function newPage(browserSend, listeners, { width, height, reducedMotion, o
       })]);
       assert.ok(!errorText, errorText);
       await send("Fetch.disable");
-      let timer;
-      const late = new Promise((_, no) => { timer = setTimeout(no, 45000, new Error("The page did not load")); });
-      try { await Promise.race([load, late, crash]); } finally { clearTimeout(timer); }
+      await within(45000, Promise.race([load, crash]), "The page did not load");
     },
     async waitFor(fn, ms) {
-      for (const end = Date.now() + ms; !await evaluate(fn); await sleep(50)) assert.ok(Date.now() < end, "The page did not become ready");
+      const says = "The page did not become ready";
+      for (const end = Date.now() + ms; !await within(end - Date.now(), evaluate(fn), says); await sleep(50)) assert.ok(Date.now() < end, says);
     },
     /// Click the centre once the button holds still and nothing covers it.
     async press(button) {
