@@ -10,8 +10,11 @@ The local MCP server lets Codex, Claude Code, Antigravity CLI or OpenCode v2 bui
 On Linux x86-64 with glibc 2.38 or later (such as Ubuntu 24.04), X11 libraries and a Vulkan driver:
 
 ```sh
-mkdir -p ~/.local/share
-curl -fsSL https://github.com/machillef/blood-3d/releases/latest/download/blood-3d-linux-x86_64.tar.gz | tar xz -C ~/.local/share
+(cd "$(mktemp -d)" &&
+  curl -fsSLO https://github.com/machillef/blood-3d/releases/latest/download/blood-3d-linux-x86_64.tar.gz &&
+  tar xzf blood-3d-linux-x86_64.tar.gz &&
+  mkdir -p ~/.local/share/blood-3d &&
+  cp -r --remove-destination blood-3d/. ~/.local/share/blood-3d/)
 ```
 
 Run the same command again to update, then reconnect your agent.

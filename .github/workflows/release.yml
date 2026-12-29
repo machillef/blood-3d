@@ -23,13 +23,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Require the program's version and a tested main commit
+      - name: Require release notes, the program's version and a tested main commit
         if: github.ref_type == 'tag'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           grep -qxF "pub const VERSION: str = \"${GITHUB_REF_NAME#v}\"" core/src/cli.blood ||
             { echo "::error::$GITHUB_REF_NAME does not match VERSION in core/src/cli.blood"; exit 1; }
+          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.type) == tag ]] ||
+            { echo "::error::Use an annotated tag (git tag -a). Its message becomes the release notes"; exit 1; }
           # CI already ran every test and the Studio bundle on this commit. Do not repeat them here.
           passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&branch=main&status=success" --jq .total_count)
           (( passed > 0 )) || { echo "::error::Wait for CI to pass on main at $GITHUB_SHA, then run this job again"; exit 1; }
