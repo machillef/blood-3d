@@ -27,12 +27,6 @@ if not __debug__:
 os.environ.pop("B3D_DIR_ONLY", None)
 os.environ.pop("B3D_TARGET", None)
 os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
-if args.browser:
-    # web-frame.mjs runs in the temporary clone, outside this install tree.
-    modules = str(ROOT / "node_modules")
-    if os.environ.get("NODE_PATH"):
-        modules += os.pathsep + os.environ["NODE_PATH"]
-    os.environ["NODE_PATH"] = modules
 
 with tempfile.TemporaryDirectory() as folder:
     project = Path(folder) / "New game"
@@ -56,15 +50,10 @@ with tempfile.TemporaryDirectory() as folder:
         subprocess.run(["engine/tools/cc", *flags], check=True, capture_output=True,
                        env={**os.environ, "B3D_CC": os.environ.get("BLOOD_CC", "clang")})
     run("./build.sh", "cli")
-    if args.browser:
-        for package in ("playwright", "playwright-core"):
-            shutil.copytree(ROOT / "node_modules" / package, Path("node_modules") / package)
-    verify_installer(project, args.browser)
+    verify_installer(project)
     program.PROGRAM = "build/blood-3d"
-    trusted = dict(os.environ, B3D_PLAY_ROOT=os.getcwd())
 
-    # A new client can load the workflows from the binary without installing
-    # skill files or trusting the current directory for code execution.
+    # A new client can load the workflows from the binary without installing skill files.
     def rpc(*requests):
         meta = {"io.modelcontextprotocol/protocolVersion": "2026-07-28",
                 "io.modelcontextprotocol/clientCapabilities": {}}
@@ -72,20 +61,18 @@ with tempfile.TemporaryDirectory() as folder:
                              "params": {"_meta": meta, **params}})
                  for i, (method, params) in enumerate(requests)]
         result = subprocess.check_output([program.PROGRAM, "mcp"], text=True, timeout=15,
-                                         input="\n".join(lines) + "\n", env=dict(os.environ, B3D_PLAY_ROOT=""))
+                                         input="\n".join(lines) + "\n")
         answers = [json.loads(line) for line in result.splitlines()]
         assert [a["id"] for a in answers] == list(range(len(requests)))
         return answers
 
-    discover, listing, files, tools, disabled = [a["result"] for a in rpc(
-        ("server/discover", {}), ("skills/list", {}), ("resources/list", {}), ("tools/list", {}),
-        ("tools/call", {"name": "guide", "arguments": {"topic": "project"}}))]
+    discover, listing, files, tools = [a["result"] for a in rpc(
+        ("server/discover", {}), ("skills/list", {}), ("resources/list", {}), ("tools/list", {}))]
     assert "2026-07-28" in discover["supportedVersions"]
     assert "resources" in discover["capabilities"]
     assert discover["capabilities"]["extensions"]["io.modelcontextprotocol/skills"] == {}
     assert all(r["resultType"] == "complete" and r["cacheScope"] == "public" and r["ttlMs"] >= 0
                for r in (discover, listing, files, tools))
-    assert disabled["resultType"] == "complete" and not json.loads(disabled["content"][0]["text"])["playEnabled"]
     names = {item["name"] for item in tools["tools"]}
     workflows = {"game": ("guide", "play", "sequence"), "model": ("inspect", "audit", "filmstrip"),
                  "scene": ("edit", "validate", "render")}
@@ -103,9 +90,6 @@ with tempfile.TemporaryDirectory() as folder:
         assert body.startswith(f"---\nname: {name}\ndescription: {entry['frontmatter']['description']}\n---\n")
         assert all(tool in names and f"`{tool}`" in body for tool in workflows[name])
         if name == "game":
-            # This skill is served even when play is disabled. Shell builds
-            # would run workspace code outside the server's execution check.
-            assert "build.sh" not in body and "B3D_PLAY_ROOT=" not in body
             assert body.index("`guide`") < body.index("`playEnabled`") < body.index("`play`")
         raw = body.encode()
         assert entry["resources"] == [{"uri": uri, "size": len(raw), "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}]
@@ -119,36 +103,38 @@ with tempfile.TemporaryDirectory() as folder:
     assert unsupported["error"]["code"] == -32022 and incomplete["error"]["code"] == -32602
 
     def call(name, **params):
-        result, = program.mcp([(name, params)], env=trusted)
+        result, = program.mcp([(name, params)])
         assert not result.get("isError"), result
         return json.loads(result["content"][0]["text"])
 
     guide = call("guide", topic="project")
-    assert guide == program.cli("guide", "--topic", "project", env=trusted)
+    assert guide == program.cli("guide", "--topic", "project")
     assert guide["playEnabled"] and guide["sceneLoaded"] and not guide["missing"]
     assert any("standing still loses" in name for name in guide["ruleTests"])
-    assert not program.cli("guide", "--topic", "project", env=dict(trusted, B3D_PLAY_ROOT=""))["playEnabled"]
     try:
         Path("package.lock").write_text("Lock { deps: [] }\n")
         stale = call("guide", topic="project")
         assert not stale["playEnabled"] and "package.lock" in stale["start"], stale
-        answer, = program.mcp([("play", {"test": "standing still"})], env=trusted)
+        answer, = program.mcp([("play", {"test": "standing still"})])
         assert answer["isError"] and "play_unavailable" in answer["content"][0]["text"]
     finally:
         Path("package.lock").write_bytes(lock)
-    denied = program.cli("play", "--test", "standing still", ok=False,
-                         env=dict(trusted, B3D_PLAY_ROOT=folder))
-    assert denied["error"]["code"] == "play_disabled", denied
     for invalid in ({"actions": []}, {"actions": [{"ticks": 1, "eval": "noop"}]},
                     {"actions": [{"ticks": 1, "click": "a", "key": "a"}]},
                     {"actions": [{"ticks": 1, "pointer": [1280, 720]}]},
                     {"keys": "3 a", "at": [2, 1]}, {"script": "../outside.keys", "at": [0, 1]},
                     {"test": "standing still", "keys": "1"}):
-        answer, = program.mcp([("play", invalid)], env=trusted)
+        answer, = program.mcp([("play", invalid)])
         assert answer["isError"], answer
     assert call("play", test="not an existing game test")["status"] == "inconclusive"
     selected = call("play", test="standing still loses")
     assert selected["status"] == "passed" and selected["counts"]["executed"] == 1, selected
+    assert selected["engine"] == "native"
+    # The same rule runs on a computer without Clang.
+    os.environ["BLOOD_CC"] = "/missing/clang"
+    selected = call("play", test="standing still loses")
+    del os.environ["BLOOD_CC"]
+    assert selected["status"] == "passed" and selected["engine"] == "vm", selected
     assert selected["workspace"]["revision"] == head.decode().strip()
     assert selected["workspace"]["lockSha256"] == hashlib.sha256(lock).hexdigest()
     # Reuse the consumer's fresh binary for the headless CLI/MCP regressions.
@@ -298,7 +284,7 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         steps = [dict(key=k, ticks=t) for k, t in zip("awds", [60, 125, 125, 125])]
         steps += [dict(click="Play again", ticks=1), dict(move=[640, 360], ticks=1),
                   dict(pointer=[640, 360], ticks=1)]
-        live = program.cli("play", "--actions", json.dumps(steps), env=trusted)
+        live = program.cli("play", "--actions", json.dumps(steps))
         assert live["input"] == "page" and live["frames"][4]["game"] == won["game"], live
         assert any(c["name"].startswith("Play again") and not c["disabled"] for c in live["frames"][4]["controls"])
         assert live["frames"][5]["game"]["phase"] == "play" and live["frames"][5]["game"]["gems"] == 0

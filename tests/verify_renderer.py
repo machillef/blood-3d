@@ -3,7 +3,7 @@
     tools/build-web.sh starter_web games/starter/scene.json starter
     python3 tests/verify_renderer.py -v
 
-Uses the same Playwright install and B3D_HEADED/B3D_CHROME settings as web-frame.
+Uses the same browser and B3D_HEADED/B3D_CHROME settings as web-frame.
 """
 import hashlib
 import json
@@ -329,12 +329,12 @@ class Renderer(unittest.TestCase):
         # Swap the build after fingerprinting, just before the real browser starts.
         hook = self.dir / "replace.cjs"
         hook.write_text("""
-const { chromium } = require("playwright");
-const launch = chromium.launch.bind(chromium);
-chromium.launch = options => {
+const children = require("node:child_process"), { spawn } = children;
+children.spawn = (...args) => {
   require("node:fs").renameSync(__dirname + "/next.html", __dirname + "/start.html");
-  return launch(options);
+  return spawn(...args);
 };
+require("node:module").syncBuiltinESMExports();
 """)
         subprocess.run(["node", "--require", hook, "tools/web-frame.mjs", page, self.dir, "--states"],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
