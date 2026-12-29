@@ -7,7 +7,7 @@ The local MCP server lets Codex, Claude Code, Antigravity CLI or OpenCode v2 bui
 
 ## Install
 
-On Linux x86-64 with glibc 2.39 or later (such as Ubuntu 24.04), X11 libraries and a Vulkan driver:
+On Linux x86-64 with glibc 2.38 or later (such as Ubuntu 24.04), X11 libraries and a Vulkan driver:
 
 ```sh
 mkdir -p ~/.local/share
