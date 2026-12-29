@@ -97,6 +97,11 @@ with tempfile.TemporaryDirectory() as folder:
         body = content["text"]
         assert body.startswith(f"---\nname: {name}\ndescription: {entry['frontmatter']['description']}\n---\n")
         assert all(tool in names and f"`{tool}`" in body for tool in workflows[name])
+        if name == "game":
+            # This skill is served even when play is disabled. Shell builds
+            # would run workspace code outside the server's execution check.
+            assert "build.sh" not in body and "B3D_PLAY_ROOT=" not in body
+            assert body.index("`guide`") < body.index("`playEnabled`") < body.index("`play`")
         raw = body.encode()
         assert entry["resources"] == [{"uri": uri, "size": len(raw), "digest": "sha256:" + hashlib.sha256(raw).hexdigest()}]
     for error in rpc(("skills/get", {"uri": "skill://blood-3d/unknown/SKILL.md"}),
