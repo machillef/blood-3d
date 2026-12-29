@@ -134,9 +134,9 @@ else:
     checks = {name for name in ("fast", "model", "smoke", "replay", "studio") if getattr(args, name)}
 
 
-def blood_tests(folder, targets):
+def blood_tests(folder, targets, **env):
     run = subprocess.run(["tools/build.sh", "test", "--json", *targets], cwd=folder,
-                         stdout=subprocess.PIPE, text=True)
+                         env={**os.environ, **env}, stdout=subprocess.PIPE, text=True)
     try:
         result = json.loads(run.stdout)
         if result["picked"] <= 10:
@@ -163,14 +163,16 @@ if "model" in checks:
     # Blood reserves even test-only dependency names across a workspace.
     # Keep `verify` available as a game name in both kinds of project.
     with tempfile.TemporaryDirectory() as temp:
-        root = Path(temp)
+        root = Path(temp) / "workspace"
+        root.mkdir()
         for manifest in ("workspace.blood", "package.lock"):
             shutil.copy(Path("tests/quality") / manifest, root)
         shutil.copytree("tests/quality/model", root / "model")
         shutil.copytree("core", root / "core")
         (root / "tools").mkdir()
         shutil.copy("tools/build.sh", root / "tools")
-        blood_tests(root, ["model/pace_tests.blood"])
+        # Blood keeps a store per workspace path. Delete this one with its workspace.
+        blood_tests(root, ["model/pace_tests.blood"], BLOOD_DB=str(Path(temp) / "store"))
 
 if "template" in checks:
     subprocess.run([sys.executable, "tests/test_new_game.py"], check=True)
