@@ -118,6 +118,23 @@ fn settings_with(c: Client, body: str, command: [str], root: str) -> str fails {
     if after.len() == 0 { "" } else { pretty(after) }
 }
 
+/// Replaces the file in one step. The copy brings its permission bits along.
+priv fn replace(file: str, body: str) needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    if !there(file) { return write_file(file, body)? }
+    let fresh = "$file.${std.sys.Process.pid()}.tmp"
+    try {
+        std.sys.Fs.copy_file(file, fresh)?
+        let fd = std.sys.Fs.open(fresh, .Truncate)?
+        let wrote = try std.sys.Fs.write_all(fd, body)
+        std.sys.Fs.close(move fd)?
+        wrote?
+        std.sys.Fs.rename(fresh, file)?
+    } catch { _ => {
+        let _ = try std.sys.Fs.remove(fresh)
+        fail refuse("cannot write $file")
+    } }
+}
+
 /// Starts the command here, as a client would, and says what answered.
 priv fn try_server(command: Vec<str>) -> str needs { std.sys.Process } fails { Fault } {
     let requests = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}
@@ -205,7 +222,7 @@ fn install(args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process 
     if mode == "--dry-run" { return "${out}Would change ${std.text.join([file.clone() for (file, _) in changes], ", ")}\n" }
     if installing { out.push(try_server(command)?) }
     for (file, body) in changes {
-        if body.trim() != "" { write_file(file, body)? }
+        if body.trim() != "" { replace(file, body)? }
         else if there(file) { try { std.sys.Fs.remove(file)? } catch { _ => fail refuse("cannot remove $file") } }
         out.push("${if installing { "Registered in" } else { "Removed from" }} $file\n")
     }
