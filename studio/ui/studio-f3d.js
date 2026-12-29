@@ -1,6 +1,6 @@
 // Optional f3d@4.0.1. One engine, no interactor or second playback clock.
 export async function createF3D(canvas) {
-  const { default: init } = await import("./f3d.js");
+  const { default: init } = await import(`./f3d.js${new URL(import.meta.url).search}`);
   const mod = await init();
   let engine, options, view, camera, animation;
   // Fluent setters return borrowed references. Deleting them invalidates

@@ -880,7 +880,6 @@ export function createStudioHost(canvas, { onError = null, onReady = null, onFra
   }
 
   let preview = null;
-  let lastPreview = 0;
   let lastUpdate = 0;
   function startLoop() {
     if (running) return;
@@ -890,16 +889,9 @@ export function createStudioHost(canvas, { onError = null, onReady = null, onFra
       if (wasm && handle && !gl.isContextLost()) {
         applyPendingResize();
         if (appliedW > 0 && appliedH > 0) {
-          if (preview) {
-            // Keep the Studio simulation and input, skip the Blood draw.
-            const ticks = Math.min(4, Math.floor((now - lastPreview) * 0.06));
-            if (ticks > 0) {
-              lastPreview = Math.max(lastPreview + ticks / 0.06, now - 16);
-              wasm.b3d_web_advance(handle, ticks, false);
-            }
-          } else {
-            wasm.b3d_web_frame(handle, now);
-          }
+          // Both paths advance the same Blood clock and fractional tick.
+          if (preview) wasm.studio_advance_to(handle, now);
+          else wasm.b3d_web_frame(handle, now);
           if (hasLoadedScene && (preview || now - lastUpdate >= 50)) {
             lastUpdate = now;
             wasm.studio_preview(handle, tellBuf, 10);
@@ -1029,7 +1021,6 @@ export function createStudioHost(canvas, { onError = null, onReady = null, onFra
     isCurrentGen: (g) => g === loadGen,
     setPreview(draw) {
       preview = draw;
-      lastPreview = performance.now();
     },
     memoryBytes: () => wasm?.memory.buffer.byteLength,
     setParam,

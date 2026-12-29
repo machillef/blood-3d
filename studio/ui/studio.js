@@ -1007,6 +1007,7 @@ function initStudio() {
   }
 
   let f3d;
+  let startupFailures = 0;
   let switching = 0;
   let bloodSettings;
   function useBlood() {
@@ -1035,7 +1036,14 @@ function initStudio() {
     renderer.disabled = true;
     showLoading("Opening F3D…");
     try {
-      f3d ??= import("./studio-f3d.js").then(m => m.createF3D(fcanvas));
+      // Browsers remember failed modules by URL. Retry both imports on the
+      // next user request, but keep a working engine after asset errors.
+      const retry = startupFailures ? `?retry=${startupFailures}` : "";
+      f3d ??= import(`./studio-f3d.js${retry}`).then(m => m.createF3D(fcanvas)).catch(error => {
+        f3d = null;
+        startupFailures++;
+        throw error;
+      });
       const viewer = await f3d;
       if (request !== switching) return;
       viewer.load(asset, glbCache.get(asset.id).bytes, state.native_index ?? -1);
@@ -1118,6 +1126,7 @@ function initStudio() {
     state.native_clip = index == null ? "" : currentAsset().clips[index];
     state.activeSlot = null;
     host.setParam(PARAM.WALK_IDX, effectiveWalkIdx(currentAsset()));
+    updateClock(host.tell().game);
     if (state.renderer === "F3D") useF3D();
     renderInspector();
   }
@@ -1310,6 +1319,7 @@ function initStudio() {
     host.setParam(PARAM.ELEVATION, view.elevation);
     host.setParam(PARAM.DISTANCE, view.distance * zoom);
     if (view.ortho) host.setParam(PARAM.ORTHO, view.ortho * zoom);
+    updateClock(host.tell().game);
     if (renderer === "F3D") await useF3D();
     renderInspector();
   }

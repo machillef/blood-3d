@@ -104,7 +104,8 @@ function fixture(rig, clips) {
     attributes.WEIGHTS_0 = add("VEC4", [1,0,0,0, 1,0,0,0, 1,0,0,0]);
   }
   if (clips) {
-    const input = add("SCALAR", [0,1], { min: [0], max: [1] });
+    const duration = rig === "humanoid" ? 2 : 1;
+    const input = add("SCALAR", [0,duration], { min: [0], max: [duration] });
     doc.animations = ["Right, slow", "Left"].slice(0, clips).map((name, i) => ({
       name, channels: [{ sampler: 0, target: { node: skin ? 1 : 0, path: "translation" } }],
       samplers: [{ input, output: add("VEC3", [0,0,0, i ? -.32 : .32,0,0]) }],
@@ -893,10 +894,56 @@ async function main() {
     assert(initial === await frame("procedural-return"), "Procedural seek changed the start pose");
     await ui(`click('[data-check="0"]')`);
     const checkF3D = Boolean(bundle) || process.env.B3D_STUDIO_F3D === "1";
+    const chooseRenderer = value => ui(`const r = document.querySelector('#renderer');
+      r.value = '${value}'; r.dispatchEvent(new Event('change'))`);
     const switchRenderer = async value => {
-      await ui(`const r = document.querySelector('#renderer'); r.value = '${value}'; r.dispatchEvent(new Event('change'))`);
-      await waitForCondition(cdp, `${value} viewport`, `window.__B3D_STUDIO.getState().renderer === '${value}'`);
+      await chooseRenderer(value);
+      const result = await waitForCondition(cdp, `${value} viewport`, `window.__B3D_STUDIO.getState().renderer === '${value}' ||
+        document.querySelector('#viewport-error-text').textContent`);
+      assert(result === true, `${value}: ${result}`);
     };
+    if (checkF3D) {
+      // A rejected module import is cached by the browser as well as by Studio.
+      await ui(`await s.selectAsset(s.getAssets().find(a=>a.name==='rigid1').id)`);
+      const intercepted = new Promise(resolve => cdp.on("Fetch.requestPaused", resolve));
+      await cdp.send("Fetch.enable", { patterns: [{urlPattern: "*/f3d.js*"}] });
+      await chooseRenderer("F3D");
+      const { requestId } = await Promise.race([intercepted, sleep(10000).then(() => { throw new Error("F3D import missing"); })]);
+      await cdp.send("Fetch.fulfillRequest", {
+        requestId, responseCode: 200,
+        responseHeaders: [{name: "Content-Type", value: "text/javascript"}],
+        body: Buffer.from(`throw new Error("temporary startup failure")`).toString("base64"),
+      });
+      await waitForCondition(cdp, "startup failure", `document.querySelector('#viewport-error-text').textContent.includes('temporary startup failure')`);
+      await cdp.send("Fetch.disable");
+      assert(await ui(`return s.getState().renderer === 'Blood' && !document.querySelector('#renderer').disabled`), "No fallback after failed import");
+      await switchRenderer("F3D");
+      // Drive the real host at 60 Hz across the switch, even on a slow CI GPU.
+      const ticks = await ui(`
+        const raf = window.requestAnimationFrame.bind(window);
+        // Saturate the accumulator, then leave half a tick to avoid rounding
+        // across an exact tick boundary on machines with different frame rates.
+        let now, step = 1000/120;
+        window.requestAnimationFrame = cb => raf(t => cb(now = now == null ? t + 100 : now + step));
+        try {
+          await new Promise(raf);
+          await new Promise(raf);
+          await new Promise(raf);
+          step = 1000/60;
+          seek(0);
+          click('#btn-play-pause');
+          for (let i=0; i<8; i++) await new Promise(raf);
+          const before = s.tell().game.time;
+          const r = document.querySelector('#renderer');
+          r.value = 'Blood'; r.dispatchEvent(new Event('change'));
+          await new Promise(raf);
+          const after = s.tell().game.time;
+          click('#btn-play-pause');
+          return [before*60, (after-before)*60, s.getState().renderer];
+        } finally { window.requestAnimationFrame = raf; }`);
+      assert(Math.abs(ticks[0]-8)<.01 && Math.abs(ticks[1]-1)<.01 && ticks[2]==="Blood", `Renderer clock: ${ticks}`);
+      report.steps.retryAndSwitch = ticks;
+    }
     for (const [rig, count] of cases) {
       const name = rig + count;
       const result = await ui(`await s.selectAsset(s.getAssets().find(a=>a.name==='${name}').id);
@@ -925,7 +972,7 @@ async function main() {
         }
         continue;
       }
-      await ui("seek(1)");
+      await ui("seek(s.tell().game.duration)");
       const end = await center(`${name}-end`);
       assert(end > start + 50, `${name} end pose: ${start} -> ${end}`);
       report.steps.motion[name] = { start, end };
@@ -952,7 +999,7 @@ async function main() {
           assert(await center("f3d-other") < fStart - 50, "F3D did not switch clips");
           await ui("click('#native-clips-list button:first-child')");
         }
-        await ui("seek(1)");
+        await ui("seek(s.tell().game.duration)");
         assert(first === await frame(`${name}-return`), `F3D ${name}: first and recalled frames differ`);
         await switchRenderer("Blood");
       }
@@ -978,6 +1025,31 @@ async function main() {
         copy.asset.provenance.modeling === "Hand built" && copy.asset.provenance.execution === "Unknown",
         "Handoff lost the authored clip, time or provenance");
     }
+
+    // A and B have different durations, stage scales, camera settings and poses.
+    await ui(`
+      const select = name => s.selectAsset(s.getAssets().find(a=>a.name===name).id);
+      await select('rigid1'); seek(.25); s.setParam(15,12); s.setParam(16,18); s.setParam(17,3); click('#btn-save-a');
+      await select('humanoid1'); click('#native-clips-list button'); seek(1.5);
+      s.setParam(15,35); s.setParam(16,29); s.setParam(17,6); click('#btn-save-b')`);
+    const recall = async (slot, name, time, az, el, distance) => {
+      await ui(`click('${slot === "match" ? "#match-a" : `[data-slot="${slot}"]`}')`);
+      await waitForCondition(cdp, `recall ${slot}`, `(() => {
+        const state = window.__B3D_STUDIO.getState();
+        return state.ready && state.activeSlot === '${slot === "match" ? "B" : slot}' && state.asset.name === '${name}';
+      })()`);
+      const g = await ui("return s.tell().game");
+      const cam = g.camera;
+      assert(g.paused && Math.abs(g.time-time)<.001 && cam.azimuth===az && cam.elevation===el &&
+        Math.abs(cam.distance-distance)<.001, `Recall ${slot}: ${JSON.stringify([g.time, g.scale, cam])}`);
+      return g;
+    };
+    const a = await recall("A", "rigid1", .25, 12, 18, 3);
+    const b = await recall("B", "humanoid1", 1.5, 35, 29, 6);
+    assert(a.duration === 1 && b.duration === 2 && a.scale !== b.scale, `Invalid comparison fixtures: ${a.scale}, ${b.scale}`);
+    await recall("A", "rigid1", .25, 12, 18, 3);
+    const matched = await recall("match", "humanoid1", .5, 12, 18, 3*b.scale/a.scale);
+    report.steps.comparison = [a, b, matched].map(g => [g.time, g.scale, g.camera.distance]);
 
     // 7. Strict error assertions.
     assert(report.consoleErrors.length === 0, `Console errors detected: ${JSON.stringify(report.consoleErrors)}`);
