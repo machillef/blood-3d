@@ -12,7 +12,7 @@ import { parseArgs } from "node:util";
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
   help: { type: "boolean", short: "h" }, note: string, keys: string, script: string, at: string, load: string, save: string, size: string, clip: string, quality: string, views: string, relight: string,
-  states: { type: "boolean" }, "no-hud": { type: "boolean" }, motion: string,
+  states: { type: "boolean" }, "no-hud": { type: "boolean" }, motion: string, actions: string,
   inspect: string, "without-fx": { type: "boolean" }, "without-actors": { type: "boolean" }, omit: string,
   frames: string, step: string, profile: string, pace: string, native: string, scene: string, live: { type: "boolean" }, passes: { type: "boolean" }, ldr: { type: "boolean" }, half: { type: "boolean" },
 } });
@@ -20,6 +20,7 @@ if (values.help) {
   console.log(`Usage: node tools/web-frame.mjs GAME.html OUT_DIR [options]
 Replay an offline game in Chromium and write report.json plus numbered PNGs.
   --keys "45 a, 15 w" | --script FILE     Hold keys for a number of 60 Hz ticks.
+  --actions JSON                           Real page input, sampled before and after each step.
   --at 0,45,60 | --frames N --step N      Sample offsets or capture from script end.
   --native EXE [--scene FILE]              Compare with native. Use 16:9 for cameras.
   --states                                 Skip PNGs. With --inspect, keep just the measurements.
@@ -84,6 +85,21 @@ const actions = keys ? keys.split(",").map(item => {
   const held = [...(match[2] ?? "")].map(c => ({ "<":1, ">":2, "^":3, v:4, _:32 })[c] ?? c.charCodeAt(0));
   return { ticks: +match[1], held, pointer };
 }) : [];
+const pageSteps = values.actions === undefined ? null : JSON.parse(values.actions);
+if (values.actions !== undefined) {
+  assert.ok(Array.isArray(pageSteps) && pageSteps.length >= 1 && pageSteps.length <= 16 &&
+    !keys && !values.native && !values.at && !values.frames && !values.step && !values.states && !count,
+    "Use actions alone for a short page replay");
+  const stops = [0];
+  for (const step of pageSteps) {
+    assert.ok(Number.isInteger(step.ticks) && step.ticks > 0 && step.ticks <= 600 &&
+      Object.keys(step).length <= 2 && Object.keys(step).every(k => ["ticks","click","key","pointer","move"].includes(k)),
+      "Expected ticks and one optional input");
+    actions.push({ticks:step.ticks, held:[]});
+    stops.push(stops.at(-1)+step.ticks);
+  }
+  values.at = stops.join(",");
+}
 const end = actions.reduce((t, a) => t + a.ticks, 0);
 const offsets = values.at === undefined ? Array.from({ length: frames }, (_, i) => end + i * step)
   : values.at.split(",").map(n => /^\d+$/.test(n.trim()) ? Number(n) : NaN);
@@ -145,7 +161,7 @@ try {
   // even if the operator never touches it. Keep the camera, hover state
   // and held keys driven solely by the script. Interactive #manual pages
   // and the browser input tests still use the normal event handlers.
-  await page.addInitScript(() => {
+  if (!pageSteps) await page.addInitScript(() => {
     for (const type of ["pointermove", "pointerover", "pointerout", "pointerdown", "pointerup",
                         "pointercancel", "click", "wheel", "keydown", "keyup", "blur"]) {
       addEventListener(type, e => e.stopImmediatePropagation(), true);
@@ -187,7 +203,7 @@ try {
   assert.ok(served && response?.request() === served, "Browser did not open the fingerprinted HTML");
   const hud = !values["no-hud"];
   // A game can set visibility:visible on children of a hidden panel.
-  await page.addStyleTag({ content: "body * { pointer-events: none !important }" +
+  if (!pageSteps || !hud) await page.addStyleTag({ content: (pageSteps ? "" : "body * { pointer-events: none !important }") +
     (hud ? "" : "#hud, #world-bars, #world-pops { opacity: 0 !important }") });
   await page.waitForFunction(() => window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error"), null, { timeout: 45000 });
   assert.deepEqual(errors, []);
@@ -211,7 +227,8 @@ try {
   const report = { browser: browser.version(), flags, bytes, htmlSha256, captureRevision, note: values.note,
     ...info, hud, clip, motion, relight, subjects, states: values.states, omit: values.omit,
     checkpointSha256, sceneSizes: [],
-    replaySha256: createHash("sha256").update(keys).digest("hex"), frames: [], imageSha256: {} };
+    actions:pageSteps ?? undefined,
+    replaySha256: createHash("sha256").update(pageSteps ? `actions:${values.actions}` : keys).digest("hex"), frames: [], imageSha256: {} };
   const capture = async name => {
     const png = await page.screenshot({ clip, path: resolve(dir, name) });
     report.imageSha256[name] = createHash("sha256").update(png).digest("hex");
@@ -238,6 +255,26 @@ try {
   }
   let cursor = 0, elapsed = 0, held = [], omitted = false;
   for (const [i, stop] of offsets.entries()) {
+    const input = pageSteps?.[i-1];
+    let recipient;
+    if (input?.click) {
+      const prefix = input.click.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const control = page.getByRole("button", { name:new RegExp("^"+prefix) }).filter({ visible:true });
+      assert.equal(await control.count(), 1, `Expected one visible button starting with ${input.click}`);
+      assert.ok(await control.isEnabled(), `Disabled button: ${input.click}`);
+      recipient = await control.innerText();
+      await control.click({ timeout:3000 });
+    } else if (input?.key) {
+      await page.keyboard.down(input.key);
+    } else if (input?.move || input?.pointer) {
+      const point = input.move ?? input.pointer;
+      await page.mouse.move(...point);
+      recipient = await page.evaluate(([x,y]) => {
+        const hit = document.elementFromPoint(x,y);
+        return hit?.closest("button")?.innerText || hit?.id || hit?.tagName;
+      }, point);
+      if (input.pointer) await page.mouse.click(...point);
+    }
     // Split holds at sample boundaries without turning them into repeated presses.
     const steps = [];
     while (elapsed < stop) {
@@ -271,6 +308,7 @@ try {
       // skip it. A state-only replay may not have drawn this pose at all.
       return { state: b.tell(), sceneSize: first && b.targets ? b.targets()[2] ?? null : undefined };
     }, { steps, release: i === offsets.length - 1 ? held : [], first: views[0] });
+    if (input?.key) await page.keyboard.up(input.key);
     assert.equal(state.reducedMotion ?? false, motion === "reduced", "Rebuild the game with motion preferences");
     report.frames.push(state);
     if (sceneSize !== undefined) report.sceneSizes.push(sceneSize);
@@ -329,6 +367,11 @@ try {
     if (subjects || values["without-fx"]) {
       const { coverage, withoutFx, withoutActors, ...original } = state;
       assert.deepEqual(await page.evaluate(() => window.__B3D.tell()), original, "Inspection changed replay state");
+    }
+    if (pageSteps) {
+      state.recipient = recipient;
+      state.controls = await page.getByRole("button").filter({ visible:true }).evaluateAll(nodes =>
+        nodes.slice(0,32).map(n => ({ name:(n.getAttribute("aria-label") || n.innerText).trim().slice(0,150), disabled:n.disabled })));
     }
   }
   assert.ok(!omit || omitted, `--omit ${values.omit} did not match a sampled tick`);

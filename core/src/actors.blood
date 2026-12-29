@@ -324,7 +324,16 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
     if r.pairs == 0 && (!at(r.rules,"max_step").is_null() || !at(r.rules,"max_turn").is_null() || !at(r.rules,"max_scale_step").is_null()) {
         fail bad("actors: no continuous subjects for motion checks")
     }
+    let first = if r.findings.len() > 0 { r.findings[0].clone() } else { std.json.Value.Null }
+    let next = match word(first,"code") {
+        k if k == "missing_track" => "Check spawn, retirement, track reuse and the inspection selection."
+        k if k == "not_submitted" => "Check the draw list and culling against the live track before editing its model."
+        k if k == "visibility" || k == "visible_fraction" => "Check hidden flags and the isolated mask before looking at the camera and depth blockers."
+        k if k == "faint_target" => "Inspect the composed target under HUD and effects."
+        _ => "Inspect the first affected tick and adjacent frames against the game rules."
+    }
     obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
+        .put("firstFindingTick",at(first,"tick")).put("nextCheck",if r.errors > 0 { text(next) } else { .Null })
         .put("zeroVisible",count(r.covered)).put("leastVisible",r.lowest.clone()).put("largestFxChange",r.strongest.clone())
         .put("longestOcclusion",r.blocked.clone())
         .put("leastContribution",r.faintest.clone()).put("leastTargetContribution",r.faint_target.clone())

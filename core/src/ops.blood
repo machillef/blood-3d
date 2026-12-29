@@ -1,10 +1,18 @@
-/// Every command, once. The CLI and the MCP server both call `run` and add nothing of their own.
+/// Every command, once. Only the host dispatcher has authority to start processes.
 namespace b3d
 
 /// What stays in memory between calls: models and what the graphics card holds. Scene files are read fresh each time.
 /// A new one writes no usage log. The doors give it one.
-pub struct Session { pub lib: Library, pub sent: Sent, pub log: Log }
+pub struct Session { pub lib: Library, pub sent: Sent, pub log: Log, trusted_game: bool = false }
 pub fn Session.new() -> Session { Session { lib: Library.new(), sent: Sent.new(), log: Log {} } }
+
+fn Session.here() -> Session needs { std.sys.Env, std.sys.Fs } {
+    let s = Session.new()
+    s.log = Log.here()
+    let root = std.sys.Env.var_non_empty("B3D_PLAY_ROOT") ?? ""
+    s.trusted_game = root.starts_with("/") && (try std.sys.Fs.resolve(".")).ok() == .Some(root)
+    s
+}
 
 pub struct Reply { pub data: std.json.Value, pub picture: Option<image.Image> = .None }
 
@@ -28,12 +36,33 @@ priv fn store(path: str, s: Scene) needs { std.sys.Fs } fails { Fault } { write_
 
 const WIDE: f32 = 16.0 / 9.0
 
+fn dispatch(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } fails { Fault } {
+    if name != "play" || !s.trusted_game { return run(mut s,name,args)? }
+    fits(args,tool(name)?,"")?
+    let root = (try std.sys.Fs.resolve(".")).ok() ?? ""
+    if root == "" || (try std.sys.Fs.resolve("engine/tools/play.mjs")).ok() != .Some("$root/engine/tools/play.mjs") {
+        fail Fault { code: "play_unavailable", says: "The local engine driver is missing or redirected.", hint: "Restore the pinned engine." }
+    }
+    let project = project_guide(true)
+    if at(project,"playEnabled").as_bool() != .Some(true) {
+        fail Fault { code: "play_unavailable", says: word(project,"start"), hint: "Call guide with topic project for missing files." }
+    }
+    play_game(args)?
+}
+
 pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, Gpu } fails { Fault } {
     fits(args, tool(name)?, "")?
     let path = word(args, "scene")
-    if name == "guide" { return Reply { data: obj().put("guide", text(guide())).done() } }
+    if name == "guide" {
+        if word(args,"topic") == "project" { return Reply { data: project_guide(s.trusted_game) } }
+        if args.get_view("topic").is_some() { fail bad("guide: use topic project or omit topic for scene help") }
+        return Reply { data: obj().put("guide", text(guide())).done() }
+    }
+    if name == "play" {
+        fail Fault { code: "play_disabled", says: "This workspace is not enabled for execution.", hint: "Call guide with topic project. Only the launcher can enable trusted games." }
+    }
     if name == "pace" { return Reply { data: pace(mut s,args)? } }
-    if name == "sequence" { return Reply { data: sequence(args)? } }
+    if name == "sequence" { return sequence_reply(args)? }
     if name == "usage" { return Reply { data: s.log.sum(at(args, "days").as_f64())? } }
     if name == "inspect" && path.ends_with(".glb") { return Reply { data: inside_model(path, s.lib.models[s.lib.file(path)?]) } }
     if name == "audit" && path.ends_with(".glb") { return Reply { data: audit_glb(path, s.lib.models[s.lib.file(path)?], word(args, "preset"))? } }
