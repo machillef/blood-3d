@@ -49,8 +49,9 @@ with tempfile.TemporaryDirectory() as folder:
     run("./build.sh", "check")
     run("./build.sh", "test")
     # Blood probes the compiler before deciding whether it can reuse native objects.
-    subprocess.run(["engine/tools/cc", "-v"], check=True, capture_output=True,
-                   env={**os.environ, "B3D_CC": os.environ.get("BLOOD_CC", "clang")})
+    for flags in (["-v"], ["-v", "--target=x86_64-unknown-linux-gnu"]):
+        subprocess.run(["engine/tools/cc", *flags], check=True, capture_output=True,
+                       env={**os.environ, "B3D_CC": os.environ.get("BLOOD_CC", "clang")})
     run("./build.sh", "cli")
     program.PROGRAM = "build/blood-3d"
     # Reuse the consumer's fresh binary for the headless CLI/MCP regressions.

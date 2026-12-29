@@ -6,7 +6,7 @@ Keep their rules, models and expected outcomes in the game repository.
 - Fetch `origin`, check `git status -sb` and `git rev-parse HEAD origin/main`, and fast-forward a clean primary `main` before starting a branch at `origin/main`.
 - Change the engine for a reproducible game or Studio need, a fix or a stable Blood upgrade. For a new package, example or command, name the consumer and get owner approval before changing the scope tests. Keep experiments outside the workspace.
 - Keep logic in Blood and host bindings thin. CLI and MCP scene operations share one implementation and schema. Preserve headless replay.
-- Follow [verification](docs/verification.md), including a fresh external game. Keep CI independent of downstream games. Missing scenarios, empty test selections and stale pages are gaps.
+- Use GitHub-hosted [verification](docs/verification.md), including a fresh external game. Keep local checks focused. Run heavy builds, software rendering and window tests on runners, without duplicating CI on the gaming desktop. Keep CI independent of downstream games. Missing scenarios, empty test selections and stale pages are gaps.
 - Review visuals on Ultra. Keep lower presets for explicit comparisons. Use build machines for correctness checks; measure FPS on the target gaming desktop with verified hardware and no competing game.
 - For each Blood release, update the engine and quality workspace together. Verify a downstream upgrade with the matching engine commit, compiler and lock before moving its pin.
 

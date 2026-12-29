@@ -6,6 +6,17 @@ Use a new output directory for each baseline. `tests/test_verify.py` checks
 workspace membership, game targets and Blood pins. The core tool table test
 checks the shared CLI/MCP command names. See [scope rules](../AGENTS.md).
 
+## GitHub Actions
+
+Push the branch and open a PR. The engine tests, external game build and
+CLI/MCP replay, Starter pixels, Studio smoke and lint run in parallel.
+For extended checks, choose **Actions → CI → Run workflow** on the branch
+or use `gh workflow run ci.yml --ref BRANCH`. Opening a PR with a title
+starting with `[extended]` selects the same checks. This also runs the external
+game in Chrome and the native tests with software Vulkan and Xvfb. Blender
+round trips require a separate installation. These jobs check correctness;
+only the hardware capture below needs a gaming desktop.
+
 ## Focused feedback
 
 ```sh
@@ -33,9 +44,8 @@ error; documentation-only changes print `none`.
 | Project generator or its tests | Template tests |
 | Core, workspace or other inputs | All Blood tests, model, selection, template, replay and smoke |
 
-This is a first pass. CI keeps its fixed checks on every PR. Run
-`--pre-pr` to exercise a committed checkout as a dependency. Use the
-specific game, hardware or window checks below when those surfaces change.
+These local commands help reproduce failures. The hosted consumer job
+exercises a committed checkout as a dependency on every PR.
 
 `tools/verify --replay` builds only the CLI and runs the `Sequence`
 cases through both CLI and MCP, including swapped images, stale reports,

@@ -4,20 +4,23 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 permissions:
   contents: read
 env:
   BLOOD: 0.0.26
   BLOOD_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+  EXTENDED: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, '[extended]') }}
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - &install-blood
@@ -44,22 +47,55 @@ jobs:
           XDG_DATA_HOME="$tmp_xdg" tools/blood-studio.sh --uninstall-desktop
           test ! -e "$tmp_xdg/applications/blood-studio.desktop"
           test ! -e "$tmp_xdg/icons/hicolor/scalable/apps/blood-studio.svg"
-      - name: Test project creation, CLI/MCP replay and a standalone consumer
+      - run: python3 tests/test_new_game.py
+  consumer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *install-blood
+      - name: Prepare the standalone game
         run: |
           if ! command -v wasm-ld || ! test -f /usr/include/X11/Xlib.h; then
             sudo apt-get update -qq
             sudo apt-get install -y lld libx11-dev
           fi
-          python3 tests/test_new_game.py
-          python3 tests/verify_consumer.py
+      - name: Install browser dependencies
+        if: env.EXTENDED == 'true'
+        run: &browser-deps |
+          npm install --ignore-scripts --no-save --no-package-lock playwright@1.66.1
+          python3 -m venv "$RUNNER_TEMP/images"
+          "$RUNNER_TEMP/images/bin/pip" install numpy==2.3.5 Pillow==12.1.1
+          echo "$RUNNER_TEMP/images/bin" >> "$GITHUB_PATH"
+          echo "B3D_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
+      - name: Check CLI/MCP replay and a standalone game
+        run: python3 tests/verify_consumer.py ${{ env.EXTENDED == 'true' && '--browser' || '' }}
+  native:
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, '[extended]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      B3D_SOFTWARE: "1"
+      BLOOD_3D_NO_LOG: "1"
+    steps:
+      - *checkout
+      - *install-blood
+      - name: Check Vulkan and X11 on software drivers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libx11-dev mesa-vulkan-drivers xvfb xauth xdotool
+          for target in blood-3d lamplighter sunfin tempest; do
+            B3D_TARGET="$target" tools/build.sh
+          done
+          python3 -m unittest discover -s tests -v
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       - *install-blood
+      - name: Install browser dependencies
+        run: *browser-deps
       - name: Check Starter pixels and capture reports on SwiftShader
         env:
           B3D_SMOKE_DIR: ${{ runner.temp }}/starter-smoke
@@ -68,12 +104,7 @@ jobs:
             sudo apt-get update -qq
             sudo apt-get install -y lld
           fi
-          npm install --ignore-scripts --no-save --no-package-lock playwright@1.66.1
-          python3 -m venv "$RUNNER_TEMP/images"
-          "$RUNNER_TEMP/images/bin/pip" install numpy==2.3.5 Pillow==12.1.1
-          export B3D_CHROME
-          B3D_CHROME=$(command -v google-chrome)
-          "$RUNNER_TEMP/images/bin/python" tools/verify --smoke
+          tools/verify --smoke
       - name: Save smoke images and reports on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -87,9 +118,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
+      - *checkout
       - *install-blood
       - name: Build and smoke-test Blood Studio on SwiftShader
         run: |
