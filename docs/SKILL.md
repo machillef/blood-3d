@@ -7,9 +7,15 @@ description: Build and playtest Blood 3D browser games, inspect GLB rigs and cli
 
 Choose the task below. Use MCP if connected, otherwise run `blood-3d COMMAND --help` for arguments. CLI file paths are positional. MCP uses `scene` for a model or scene and `report` for a replay.
 
+For game work, first call `guide` with `{"topic":"project"}`. Unless
+`playEnabled` is true, report `start` and `missing` and stop before
+execution. Do not run workspace scripts or enable execution yourself.
+Shell commands run outside the MCP execution check.
+
 ## Connect a client
 
-Build once on Linux using the [prerequisites](games.md#from-an-empty-directory).
+**Operator setup only.** Build once in a trusted Linux checkout using the
+[prerequisites](games.md#from-an-empty-directory).
 Run `tools/build.sh` in the engine checkout or `./build.sh cli` in a prepared
 external game. Keep `libwgpu_native.so` beside `build/blood-3d`.
 
@@ -61,6 +67,9 @@ trust, including the pinned engine, build tools, dependencies and tests. This
 runs local code as you, including native tests. The root opt-in is not a
 sandbox. Use an isolated environment without secrets. Existing scene tools
 also have filesystem access. Do not expose this server to untrusted clients.
+
+### Operator setup
+
 Prepare the game, matching CLI, Blood packages, Node, Playwright and Chromium
 first. In a Git checkout `engine` must match the staged gitlink. The reported
 revision identifies HEAD; local changes can still affect the build. A copied
@@ -87,6 +96,14 @@ the variable globally or commit this local opt-in. Check `playEnabled` in
 `guide` with `{"topic":"project"}`. If false, read `start` and `missing`.
 Remove the environment setting to disable execution again.
 
+To check the generated game directly as the operator:
+
+```sh
+B3D_PLAY_ROOT="$(pwd -P)" build/blood-3d play --keys '60 a, 125 w, 125 d, 125 s' --at 0,60,185,310,435 --inspect hero
+```
+
+### Agent checks after opt-in
+
 Send the following `tools/call` parameters separately. This route is for
 the generated game. Other games define their own inputs and outcomes.
 
@@ -99,7 +116,6 @@ the generated game. Other games define their own inputs and outcomes.
 ]
 ```
 
-CLI equivalent: `B3D_PLAY_ROOT="$(pwd -P)" build/blood-3d play --keys '60 a, 125 w, 125 d, 125 s' --at 0,60,185,310,435 --inspect hero`.
 Require four gems and `won` at 435, then `play` with zero gems on restart.
 Read `status` for tests: an empty selection is inconclusive.
 
