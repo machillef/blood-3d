@@ -34,12 +34,31 @@ priv fn settings_text(file: str) -> str needs { std.sys.Fs } fails { Fault } {
     if !there(file) { return "" }
     try { std.sys.Fs.read_text(file)? } catch { _ => fail refuse("cannot read $file") }
 }
+/// A member that appears twice anywhere below, or "". Clients differ on which one counts.
+priv fn twice_in(v: std.json.Value) -> str {
+    if v is .Object { keys, values } {
+        let seen = Set.new<str>()
+        for i in 0..keys.len() {
+            if !seen.insert(keys.get(i).clone()) { return keys.get(i).clone() }
+            let below = twice_in(values.get(i))
+            if below != "" { return below }
+        }
+    } else if v is .List { items } {
+        for i in 0..items.len() {
+            let below = twice_in(items.get(i))
+            if below != "" { return below }
+        }
+    }
+    ""
+}
 fn settings_of(file: str, body: str) -> std.json.Value fails { Fault } {
     if body.trim() == "" { return obj().done() }
     let v = try {
         if file.ends_with(".toml") { std.json.Value.parse(toml.encode_json(toml.parse(body)?, false))? } else { std.json.Value.parse(body)? }
     } catch { _ => fail refuse("$file is not valid", "Fix the file first. Nothing was changed.") }
     if !v.is_object() { fail refuse("expected an object in $file") }
+    let twice = twice_in(v)
+    if twice != "" { fail refuse("\"$twice\" appears twice in $file", "Keep one of them. Nothing was changed.") }
     v
 }
 
@@ -51,7 +70,6 @@ fn with_entry(v: std.json.Value, path: [str], entry: std.json.Value) -> std.json
     let found = false
     for i in 0..keys.len() {
         if keys.get(i) != path[0] { o = (move o).put(keys.get(i), values.get(i).clone()); continue }
-        if found { fail refuse("\"${path[0]}\" appears twice in the client settings") }
         found = true
         let next = with_entry(values.get(i), path[1..], entry)?
         if !entry.is_null() || !(next.is_null() || next.is_object() && next.len() == 0) { o = (move o).put(path[0], next) }
@@ -149,8 +167,9 @@ priv fn try_server(command: Vec<str>) -> str needs { std.sys.Process } fails { F
         // The requests fit in the pipe. A server that exits early closes without its answers.
         let _ = try child.write_all(requests)
         let run = child.close()?
+        if !(run.status is .Code(0)) { fail refuse("$program stopped with an error", "Rebuild blood-3d, then try again.") }
         [at(std.json.Value.parse(line)?, "result") for line in run.stdout.lines()]
-    } catch { _ => fail refuse("$program did not answer", "Rebuild blood-3d, then try again.") }
+    } catch { Fault { code, says, hint } => fail Fault { code, says, hint }, _ => fail refuse("$program did not answer", "Rebuild blood-3d, then try again.") }
     if answers.len() != 3 || word(at(answers[0], "serverInfo"), "name") != "blood-3d" { fail refuse("$program did not answer as blood-3d", "Rebuild blood-3d, then try again.") }
     let tools = items(at(answers[1], "tools"))
     let full = for t in tools { if word(t, "name") == "edit" { break true } } else { false }

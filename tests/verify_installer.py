@@ -105,6 +105,18 @@ def verify_installer(project):
     assert Path(scene).read_bytes() == source and not Path("art/new.json").exists() and not Path("art/out.png").exists()
     install(*clients)
 
+    # A server that answers and then fails is not healthy.
+    broken = Path("broken/blood-3d")
+    broken.parent.mkdir()
+    broken.write_text(f'#!/bin/sh\n"{binary}" "$@"\nexit 3\n')
+    broken.chmod(0o755)
+    good = oc.read_text()
+    oc.write_text(json.dumps({"mcp": {"servers": {"blood-3d": {"type": "local", "command": [str(broken.resolve()), "mcp"]}}}}))
+    assert "stopped with an error" in install("--check", "--clients", "opencode", ok=False)
+    oc.write_text(good)
+    broken.unlink()
+    broken.parent.rmdir()
+
     install("--uninstall")
     left = codex.read_bytes()
     assert left.startswith(original) and left.endswith(b"[tools]\nx = 1\n") and b"blood-3d" not in left
