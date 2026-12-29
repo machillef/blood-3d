@@ -976,7 +976,33 @@ async function main() {
       await waitForCondition(cdp, "startup failure", `document.querySelector('#viewport-error-text').textContent.includes('temporary startup failure')`);
       await cdp.send("Fetch.disable");
       assert(await ui(`return s.getState().renderer === 'Blood' && !document.querySelector('#renderer').disabled`), "No fallback after failed import");
-      await switchRenderer("F3D");
+      // A trap can leave the whole Wasm instance unusable. Keep the actual
+      // bindings and renderer, but make the first viewer fail on reimport.
+      const bridge = new Promise(resolve => cdp.on("Fetch.requestPaused", resolve));
+      await cdp.send("Fetch.enable", { patterns: [{urlPattern:"*/studio-f3d.js?retry=*"}] });
+      await chooseRenderer("F3D");
+      const retry = await Promise.race([bridge, sleep(10000).then(() => { throw new Error("F3D retry missing"); })]);
+      await cdp.send("Fetch.fulfillRequest", {
+        requestId:retry.requestId, responseCode:200,
+        responseHeaders:[{name:"Content-Type",value:"text/javascript"}],
+        body:Buffer.from(`import {createF3D as create} from "./studio-f3d.js?probe";
+          export async function createF3D(canvas) {
+            const viewer = await create(canvas);
+            const load = viewer.load;
+            let used = false;
+            viewer.load = (...args) => {
+              if ((used || window.forceTrap === 'always') && window.forceTrap) {
+                window.traps = (window.traps || 0) + 1;
+                throw new WebAssembly.RuntimeError("memory access out of bounds");
+              }
+              used = true;
+              return load(...args);
+            };
+            return viewer;
+          }`).toString("base64"),
+      });
+      await cdp.send("Fetch.disable");
+      await waitForCondition(cdp, "F3D startup retry", `window.__B3D_STUDIO.getState().renderer === 'F3D'`);
       // Drive the real host at 60 Hz across the switch, even on a slow CI GPU.
       const ticks = await ui(`
         const raf = window.requestAnimationFrame.bind(window);
@@ -1025,7 +1051,9 @@ async function main() {
       }
       if (!count) {
         if (checkF3D) {
+          await ui("window.forceTrap = true");
           await switchRenderer("F3D");
+          assert(await ui("window.forceTrap = false; return window.traps === 1"), "Missing Wasm reimport trap");
           await center("static-f3d");
           await switchRenderer("Blood");
         }
@@ -1109,6 +1137,17 @@ async function main() {
     await recall("A", "rigid1", .25, 12, 18, 3);
     const matched = await recall("match", "humanoid1", .5, 12, 18, 3*b.scale/a.scale);
     report.steps.comparison = [a, b, matched].map(g => [g.time, g.scale, g.camera.distance]);
+
+    if (checkF3D) {
+      await ui(`window.forceTrap = 'always'; window.traps = 0`);
+      await chooseRenderer("F3D");
+      await waitForCondition(cdp, "repeated trap fallback", `document.querySelector('#viewport-error-text').textContent.includes('memory access out of bounds')`);
+      assert(await ui(`window.forceTrap = false; return window.traps === 2 && s.getState().renderer === 'Blood'`),
+        "Wasm recovery must stop after a single retry");
+      await switchRenderer("F3D");
+      await center("recovered");
+      await switchRenderer("Blood");
+    }
 
     // 7. Strict error assertions.
     assert(report.consoleErrors.length === 0, `Console errors detected: ${JSON.stringify(report.consoleErrors)}`);

@@ -179,8 +179,11 @@ The direct JS bindings let Studio keep one timeline and camera and add
 depth inspection without a second viewer UI. In a 60-load Chromium probe,
 reusing the engine with `scene.clear()` grew F3D's Wasm memory from 28 to
 71 MB. Deleting the engine every five loads held it at 28 MB. Studio reuses
-the module and replaces the engine on each new asset or clip. These are
-Wasm heap sizes, excluding GPU, browser and Blood memory.
+the module and replaces the engine on each new asset or clip. If a Wasm
+trap interrupts import, Studio discards that instance and canvas and tries
+the same selection once with fresh bindings. A second failure returns to
+Blood with a diagnostic. The figures above are Wasm heap sizes, excluding
+GPU, browser and Blood memory.
 
 Tested on Linux Chromium with WebAssembly and WebGL2. Other browsers are
 unverified. The [F3D JavaScript package](https://f3d.app/docs/libf3d/LANGUAGE_BINDINGS/#javascript)

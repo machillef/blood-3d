@@ -557,7 +557,7 @@ function initStudio() {
   const decision = byId("decision");
   const ground = byId("ground-speed");
   const depth = byId("depth");
-  const fcanvas = byId("f3d");
+  let fcanvas = byId("f3d");
 
   const humanoidMotionList = document.getElementById("humanoid-motion-list");
   const nativeClipsWrap = document.getElementById("native-clips-wrap");
@@ -1035,7 +1035,7 @@ function initStudio() {
     renderInspector();
   }
 
-  async function useF3D() {
+  async function useF3D(recover = true) {
     const asset = currentAsset();
     const request = ++switching;
     hideError();
@@ -1052,7 +1052,20 @@ function initStudio() {
       });
       const viewer = await f3d;
       if (request !== switching) return;
-      viewer.load(asset, glbCache.get(asset.id).bytes, state.native_index ?? -1);
+      try {
+        viewer.load(asset, glbCache.get(asset.id).bytes, state.native_index ?? -1);
+      } catch (err) {
+        if (!(err instanceof WebAssembly.RuntimeError)) throw err;
+        // A Wasm trap during reimport can leave both the heap and the GL
+        // context unusable. Never call delete() on that instance again.
+        host.setPreview(null);
+        f3d = null;
+        const fresh = fcanvas.cloneNode(false);
+        fcanvas.replaceWith(fresh);
+        fcanvas = fresh;
+        if (!recover) throw err;
+        return await useF3D(false);
+      }
       const { motion, ground, check, scale_ref } = state;
       bloodSettings ??= { motion, ground, check, scale_ref };
       state.renderer = "F3D";

@@ -1,7 +1,11 @@
 // Optional f3d@4.0.1. One engine, no interactor or second playback clock.
 export async function createF3D(canvas) {
   const { default: init } = await import(`./f3d.js${new URL(import.meta.url).search}`);
+  const registered = customElements.get("f3d-viewer");
   const mod = await init();
+  // 4.0.1 only runs plugin autoload when registering the custom element.
+  // A fresh Wasm instance after a trap needs its own readers.
+  if (registered) mod.Engine.autoloadPlugins();
   let engine, options, view, camera, animation;
   // Fluent setters return borrowed references. Deleting them invalidates
   // engine-owned objects (including Options on the very next setter).
