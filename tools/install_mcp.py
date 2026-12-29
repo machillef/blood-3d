@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import shutil
 import stat
@@ -38,7 +39,7 @@ def require(ok, message):
 
 def identity():
     info = os.stat(".")
-    return [str(ROOT), info.st_dev, info.st_ino]
+    return [os.getcwd(), info.st_dev, info.st_ino]
 
 
 def bundle_hash(folder):
@@ -53,7 +54,7 @@ def bundle_hash(folder):
 
 def execution_inputs():
     """Record explicit runtime paths at approval, never from a client at startup."""
-    for name in ("blood", "node", "git", "clang", "wasm-ld"):
+    for name in ("blood", "node"):
         require(shutil.which(name), f"Execute needs {name} on PATH.")
     for name in ("engine/tools/play.mjs", "workspace.blood", "package.lock", "game/scene.json"):
         require((ROOT / name).is_file(), f"Prepare the external game first: missing {name}")
@@ -78,6 +79,22 @@ def execution_inputs():
     return {dest: str(src) for dest, src in mounts.items()}
 
 
+def root_entries(execute):
+    """Snapshot the names and identities visible to this connection."""
+    entries = {}
+    for name in os.listdir("."):
+        if name.startswith(".") and not (execute and name == ".git"):
+            continue
+        if name in ("opencode.json", "opencode.jsonc") or (execute and name in ("build", "dist")):
+            continue
+        info = os.lstat(name)
+        if stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode):
+            entries[name] = (info.st_dev, info.st_ino)
+        else:
+            require(name not in (".git", "engine", "game"), f"Invalid project entry: {name}")
+    return entries
+
+
 def serve():
     """No project-controlled interpreter, flags, PATH, grant or fallback."""
     policy = json.loads((HERE / "policy.json").read_text())
@@ -100,44 +117,59 @@ def serve():
     rules_only = execute and subprocess.run(
         [*cmd, "--chdir", "/tmp", "--", "/usr/bin/unshare", "-Ur", "/usr/bin/true"],
         env={}, capture_output=True, timeout=5).returncode != 0
-    cmd += ["--tmpfs", "/project", "--chdir", "/project", "--ro-bind", HERE / "approval", "/approval"]
-    for name in BUNDLE[:2]:
-        cmd += ["--ro-bind", HERE / name, "/server/" + name]
-    env = {"HOME": "/tmp/home", "PATH": "/tools:/usr/bin", "LANG": "C.UTF-8",
-           "B3D_GRANT": HERE.name, "B3D_WRITE_DIR": write, "BLOOD_3D_NO_LOG": "1", "B3D_SOFTWARE": "1"}
-    # A synthetic root keeps agent settings, the host home and build outputs
-    # out of the writable tree. Bind only ordinary top-level project entries.
-    entries = os.listdir(".")
-    require(not write or write in entries, "Approved scene directory missing.")
-    for name in entries:
-        if name.startswith(".") and not (execute and name == ".git"):
-            continue
-        if name in ("opencode.json", "opencode.jsonc") or (execute and name in ("build", "dist")):
-            continue
-        # Keep the exact object that passed the check, even during a rename.
-        fd = os.open(name, os.O_PATH | os.O_NOFOLLOW)
-        info = os.fstat(fd)
-        if not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
-            os.close(fd)
-            require(name not in (write, ".git", "engine", "game"), f"Invalid project entry: {name}")
-            continue
-        if name == write:
-            require([info.st_dev, info.st_ino] == policy["directory"], "Approved scene directory changed.")
-        os.set_inheritable(fd, True)
-        cmd += ["--bind-fd" if name == write else "--ro-bind-fd", str(fd), "/project/" + name]
+    cmd += ["--setenv", "HOME", "/tmp/home", "--setenv", "PATH", "/tools:/usr/bin",
+            "--setenv", "LANG", "C.UTF-8"]
+    env = {"B3D_GRANT": HERE.name, "B3D_WRITE_DIR": write, "BLOOD_3D_NO_LOG": "1", "B3D_SOFTWARE": "1"}
     if execute:
         for dest, source in policy["runtime"].items():
             require(str(Path(source).resolve(strict=True)) == source, "Runtime path changed. Reinstall.")
             cmd += ["--ro-bind", source, dest]
-        cmd += ["--tmpfs", "/project/build", "--tmpfs", "/project/dist"]
+        # Check the actual executables and their dynamic dependencies, with
+        # the server's mounts and PATH but no project files or approval.
+        probe = subprocess.run([*cmd, "--chdir", "/tmp", "--", "/usr/bin/sh", "-c",
+                                'for tool in git clang wasm-ld blood node; do '
+                                '"$tool" --version >/dev/null || { echo "$tool" >&2; exit 1; }; done'],
+                               env={}, stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+        require(probe.returncode == 0, "Execute tool check failed inside sandbox: " +
+                probe.stderr.decode(errors="replace").strip()[-300:])
         env.update(B3D_PLAY_ROOT="/project", BLOOD_DB="/tmp/db", BLOOD_JOBS="3",
                    BLOOD_PKG_CACHE="/packages", PLAYWRIGHT_BROWSERS_PATH="/browsers")
         if rules_only:
             env["B3D_RULES_ONLY"] = "1"
     for key, value in env.items():
         cmd += ["--setenv", key, value]
+    cmd += ["--tmpfs", "/project", "--chdir", "/project", "--ro-bind", HERE / "approval", "/approval"]
+    for name in BUNDLE[:2]:
+        cmd += ["--ro-bind", HERE / name, "/server/" + name]
+    entries = root_entries(execute)
+    if write:
+        require(entries.get(write) == tuple(policy["directory"]), "Approved scene directory changed.")
+    fds = []
+    for name, expected in entries.items():
+        fd = os.open(name, os.O_PATH | os.O_NOFOLLOW)
+        info = os.fstat(fd)
+        require((info.st_dev, info.st_ino) == expected, "Project changed during startup. Reconnect.")
+        fds.append(fd)
+        cmd += ["--bind-fd" if name == write else "--ro-bind-fd", str(fd), "/project/" + name]
+    if execute:
+        cmd += ["--tmpfs", "/project/build", "--tmpfs", "/project/dist"]
     cmd += ["--remount-ro", "/project", "--", "/server/blood-3d", "mcp", "--project"]
-    os.execve(cmd[0], cmd, {})
+    # The mounts pin root entries by inode. Gate input before it reaches the
+    # server so an atomic replacement cannot silently serve the old version.
+    # Responses go straight to the client; only Blood parses the protocol.
+    with subprocess.Popen(cmd, env={}, pass_fds=fds, stdin=subprocess.PIPE) as server:
+        for fd in fds:
+            os.close(fd)
+        with os.fdopen(os.pidfd_open(server.pid), "rb", buffering=0) as exited:
+            while exited not in select.select([sys.stdin, exited], [], [])[0]:
+                chunk = os.read(0, 65536)
+                if not chunk:
+                    break
+                require(identity() == policy["project"] and root_entries(execute) == entries,
+                        "Project root entries changed. Reconnect Blood 3D MCP to refresh the sandbox.")
+                server.stdin.write(chunk)
+                server.stdin.flush()
+    sys.exit(server.returncode)
 
 
 def unique(pairs):

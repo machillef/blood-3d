@@ -134,8 +134,10 @@ A narrow Blood selection can miss callers. The first two commands
 need no native SDK. The consumer test needs native build tools, X11
 headers, `wasm-ld`, Git, Python 3.11+, [Bubblewrap](mcp.md) and access to
 the pinned downloads. It runs project installation against disposable
-settings for four clients, checks direct tool calls, revocation on a live
-connection, updates and restoration. `--browser` also needs the Playwright
+settings for four clients, checks direct tool calls, root file replacement,
+model paths after saving, live revocation, updates and restoration.
+`--browser` also checks that setup rejects unusable tools inside the
+sandbox and needs the Playwright
 Chromium headless shell (`node_modules/.bin/playwright install chromium --only-shell`).
 It runs a sandboxed rule test and checks browser play, or verifies refusal
 and reports missing coverage if nested namespaces are unavailable.

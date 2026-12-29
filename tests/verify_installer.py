@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tomllib
 
@@ -78,6 +79,26 @@ def verify_installer(project, browser):
     assert not guide["playEnabled"] and guide["sceneLoaded"] and valid["errors"] == 0
     assert all(item["error"]["code"] == "permission_denied" for item in blocked), blocked
     assert Path(scene).read_bytes() == before and not Path("game/marker.json").exists()
+    # One live connection must not report a pinned root file as current.
+    root_scene = Path("root.json")
+    root_scene.write_bytes(before)
+    for destination in (root_scene, Path("new.json")):
+        with subprocess.Popen(command(), text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) as server:
+            server.stdin.write(request("open", scene=root_scene.name))
+            server.stdin.flush()
+            response = json.loads(server.stdout.readline())["result"]
+            assert json.loads(response["content"][0]["text"])["name"] == json.loads(root_scene.read_text())["name"]
+            replacement = json.loads(before)
+            replacement["name"] = destination.name
+            Path("game/temp.json").write_text(json.dumps(replacement))
+            Path("game/temp.json").replace(destination)
+            out, err = server.communicate(request("open", scene=destination.name), timeout=10)
+            assert not out and server.returncode and "Reconnect" in err, (out, err)
+        refreshed, = calls(request("open", scene=destination.name))
+        assert refreshed["name"] == destination.name
+    root_scene.unlink()
+    Path("new.json").unlink()
     install(*clients, "--write", "game", "--yes")
     assert subprocess.run(installed, capture_output=True, timeout=10).returncode != 0
     assert len(list(data.glob("blood-3d/mcp/*/*/policy.json"))) == 1
@@ -100,6 +121,15 @@ def verify_installer(project, browser):
     Path("game/link").unlink()
     exported, = calls(request("export", scene="game/marker.json", out="game/file.glb", preset="three"))
     assert exported["manifest"] == "game/file.manifest.json" and Path("game/file.glb").read_bytes()[:4] == b"glTF"
+    # Rebasing model references must not save a scene that cannot reopen.
+    model, copied, reopened, refused = calls(
+        request("add", scene="game/marker.json", id="copy", shape={"kind": "model", "file": "file.glb"}),
+        request("save", scene="game/marker.json", to="game/copy.json"),
+        request("open", scene="game/copy.json"),
+        request("save", scene="game/marker.json", to="game/nested/copy.json"))
+    assert "error" not in model and copied["scene"] == "game/copy.json" and "copy" in reopened["nodes"]
+    assert refused["error"]["code"] == "permission_denied" and not Path("game/nested/copy.json").exists()
+    Path("game/copy.json").unlink()
     Path("game/file.manifest.json").unlink()
     Path("game/file.glb").unlink()
     Path("game/marker.json").unlink()
@@ -118,6 +148,15 @@ def verify_installer(project, browser):
         assert json.loads(output)["error"]["code"] == -32001 and not Path("game/block.json").exists()
     install("--check", ok=False)
     if browser:
+        # An executable on the host PATH can still be unusable in the sandbox.
+        tools = project.parent / "tools"
+        tools.mkdir()
+        shutil.copy("/usr/bin/false", tools / "node")
+        original_path = env["PATH"]
+        env["PATH"] = f"{tools}:{original_path}"
+        failure = install("--clients", "opencode", "--execute", "--yes", ok=False)
+        assert "tool check failed inside sandbox" in failure and "node" in failure, failure
+        env["PATH"] = original_path
         setup = install("--clients", "opencode", "--execute", "--yes")
         guide, test, denied = calls(request("guide", topic="project"), request("play", test="standing still loses"),
                              request("step", scene=scene), timeout=210)

@@ -6,7 +6,7 @@ No account, network listener or global registration is needed.
 
 ## Get the CLI
 
-Use Linux x86-64 with a merged `/usr`, `/usr/bin/python3` (3.11+),
+Use Linux x86-64 (5.3+ with `pidfd_open`) with a merged `/usr`, `/usr/bin/python3` (3.11+),
 `/usr/bin/bwrap` (tested with Bubblewrap 0.11.1, needs `--bind-fd` and
 `--ro-bind-fd`), and unprivileged user namespaces. Install Mesa's Vulkan
 software driver for image previews. Setup never installs system packages.
@@ -89,6 +89,7 @@ registered directory and ask the client to call `guide` with
   replacement; edits, `step`, `save`, exports and previews can replace
   files. Use `edit` with `dry:true` to preview a change. Use visible
   project-relative paths without `..` or symlinks, including model paths.
+  `save` refuses a destination that would require `..` to reach a model.
 - **Execute** (`--execute`): run native tests, builds and browser play
   only in a trusted disposable external game without secrets. Without
   Write the checkout stays read-only. **With both permissions, project
@@ -105,13 +106,22 @@ node_modules/.bin/playwright install chromium --only-shell
 "$cli" install-mcp --clients codex --execute
 ```
 
-The installer records runtime paths and checks the layout. `play` checks
+Setup records the Blood and Node paths. On launch, including `--check`,
+the server first runs `--version` for Git, Clang, `wasm-ld`, Blood and
+Node inside the sandbox without the checkout. Git, Clang and `wasm-ld`
+must be available in `/usr/bin`. `play` checks
 the compiler, offline lock and Git pin when present. Use a standalone
 checkout. If the host blocks nested user namespaces, setup reports
 **Rule tests only**. `guide` returns `browserEnabled:false` and browser
 calls are refused. Keep Chromium sandboxing enabled.
 
 ## Update or remove
+
+The sandbox mounts individual top-level files and directories to keep
+client settings private. If you create, delete, rename or atomically replace
+one of those entries, the launcher closes the connection on the next input.
+Reconnect to pick up the change. Edits within an existing directory such as
+`game/` stay visible without reconnecting.
 
 Run setup again from the same root with the desired bundle. Choose the
 **complete** client and permission set each time. Omitted clients are
