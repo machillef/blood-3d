@@ -1,5 +1,6 @@
 #!/bin/bash
-# Build blood-3d into build/. With arguments, pass them to blood: tools/build.sh test, tools/build.sh check, tools/build.sh lint.
+# Build the blood-3d CLI into build/. B3D_TARGET=NAME builds one game instead, B3D_TARGET=all the CLI and every game.
+# With arguments, pass them to blood: tools/build.sh test, tools/build.sh check, tools/build.sh lint.
 # From a consuming workspace: engine/tools/build.sh --game NAME [restore|cli|web|check|test ...].
 # B3D_DEV=1 builds faster, for a slower program.
 # BLOOD_ENV may name a shell file that puts blood, BLOOD_CC and BLOOD_WASM_LD in the environment.
@@ -24,11 +25,13 @@ if [[ ${1:-} == --game ]]; then
 else
   cd "$engine"
   targets=(b3d_cli:blood-3d)
-  for file in games/*/package.blood; do
-    [[ -f $file ]] || continue
-    folder=${file%/*}
-    targets+=("${folder##*/}:${folder##*/}")
-  done
+  if [[ -n ${B3D_TARGET:-} ]]; then
+    for file in games/*/package.blood; do
+      [[ -f $file ]] || continue
+      folder=${file%/*}
+      targets+=("${folder##*/}:${folder##*/}")
+    done
+  fi
 fi
 [[ -n ${BLOOD_ENV:-} ]] && . "$BLOOD_ENV"
 command -v blood >/dev/null || { echo "blood is not on PATH. Install it, or set BLOOD_ENV to a file that sets it up." >&2; exit 1; }
@@ -48,7 +51,7 @@ if (( $# )); then exec "${cap[@]}" blood "$@"; fi
 mkdir -p build
 built=false
 for one in "${targets[@]}"; do
-  [[ -z ${B3D_TARGET:-} || $B3D_TARGET == "${one#*:}" ]] || continue
+  [[ ${B3D_TARGET:-all} == all || $B3D_TARGET == "${one#*:}" ]] || continue
   B3D_CC="${BLOOD_CC:-clang}" BLOOD_CC="$engine/tools/cc" "${cap[@]}" blood build "${one%:*}.main" ${B3D_DEV:+--dev} -o "build/${one#*:}"
   built=true
 done
