@@ -271,7 +271,10 @@ vec3 ggx_spec(vec3 n, vec3 v, vec3 l, float rough, vec3 f0, float aperture) {
 vec3 env_around(vec3 r, float rough) {
     float blur = 0.04 + rough * 0.9;
     vec3 far_c = mix(u_ground.rgb, sky_col(normalize(vec3(r.x, max(r.y, 0.0) + rough * 0.3, r.z))), smoothstep(-blur, blur, r.y));
-    return far_c + u_sun_color.rgb * 0.22 * pow(max(dot(r, u_sun_dir.xyz), 0.0), mix(20.0, 3.0, rough));
+    // This broad halo represents bright sky around the disc. Bound it by
+    // the reflected sky so a black world leaves only the shadowed GGX sun.
+    vec3 halo = u_sun_color.rgb * 0.22 * pow(max(dot(r, u_sun_dir.xyz), 0.0), mix(20.0, 3.0, rough));
+    return far_c + min(far_c, halo);
 }
 
 #ifdef PLANAR
@@ -364,7 +367,8 @@ vec3 indirect(vec3 at, vec3 n, vec3 v, float rough, vec3 diffuse, vec3 f0, float
         vec3 ambient = sky_light(layer(sky_uv(n),6.0));
         float sun = max(dot(r, u_sun_dir.xyz),0.0);
         vec3 halo = 0.075 * u_sun_color.rgb * pow(sun, mix(18.0,3.0,rough));
-        vec3 spec = sky_light(w) + halo;
+        vec3 sky = sky_light(w);
+        vec3 spec = sky + min(sky, halo);
 #ifdef POLISHED
         const bool receive = true;
 #elif defined(COAT) && defined(TIER)

@@ -19,7 +19,7 @@ from pathlib import Path
 from test_program import (ROOT, atlas_pair, behind_wall, board, channel, check_channel, check_rain,
                           check_glass, check_priority, check_silhouette, inclined_glass, priority_wall,
                           lacquer, light_chart, pixels, rain_plate, reflected_chart, check_reflected_chart,
-                          reflector, rough_reflector, check_spot, spotlight)
+                          reflector, rough_reflector, check_spot, spotlight, png)
 
 
 class Renderer(unittest.TestCase):
@@ -50,6 +50,87 @@ class Renderer(unittest.TestCase):
                         "--quality", quality, "--views", view, "--size", size, *args],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
+
+    def test_agx_atlas_orientation_exposure_and_view_changes(self):
+        # Each channel reports its grid coordinate in display codes. The
+        # blue axis crosses tile rows; PNG scanlines start at the top.
+        atlas = self.dir / "cube.png"
+        src = self.dir / "scene.json"
+        self.nodes.append(dict(id="patch", position=[0, -.5, 0], shape=dict(kind="box", size=[1, 1, .1]),
+                               material=dict(glow="#ff8040", strength=3)))
+        scene = dict(blood3d=1, name="Display", nodes=self.nodes, sun=dict(intensity=0),
+                     camera=dict(eye=[0, 0, 4], target=[0, 0, 0], ortho=1),
+                     floor=dict(show=False), environment=dict(look="agx", ambient=0, bloom=0))
+        src.write_text(json.dumps(scene))
+        pack = ["build/b3d-pack", "build/starter.wasm", src, self.dir / "study"]
+        atlas.write_bytes(png(8, 8, lambda x, y: (x, y, 0)))
+        for path, reason in [("", "B3D_AGX"), (atlas, "512 x 512")]:
+            bad = subprocess.run(pack, cwd=ROOT, capture_output=True, text=True,
+                                 env=dict(os.environ, B3D_AGX=str(path)), timeout=60)
+            self.assertNotEqual(bad.returncode, 0)
+            self.assertIn(reason, bad.stdout + bad.stderr)
+        trials = self.dir / "trials.json"
+        trials.write_text(json.dumps([dict(environment=dict(look="agx"))]))
+        subprocess.run([*pack[:2], "games/starter/scene.json", self.dir / "plain"],
+                       cwd=ROOT, env=dict(os.environ, B3D_AGX=""), check=True, timeout=60)
+        missing = subprocess.run(["node", "tools/web-frame.mjs", self.dir / "plain.html", self.dir / "missing",
+                                  "--size", "320x180", "--relight", trials], cwd=ROOT,
+                                 capture_output=True, text=True, timeout=120)
+        self.assertNotEqual(missing.returncode, 0)
+        self.assertIn("B3D_AGX", missing.stderr)
+        self.assertFalse((self.dir / "missing/lit-0000-light-1.png").exists())
+        atlas.write_bytes(png(512, 512, lambda x, y: (4*(x % 64), 4*(63-y % 64), 4*(x//64 + 8*(7-y//64)))))
+        subprocess.run(pack, cwd=ROOT, env=dict(os.environ, B3D_AGX=str(atlas)), check=True, timeout=60)
+        self.assertEqual((self.dir / "study/art/agx-srgb.png").read_bytes(), atlas.read_bytes())
+        changes = [dict(look="filmic"), {}, dict(exposure=2), dict(saturation=0), dict(contrast=1.3),
+                   dict(warmth=1), dict(look="neutral"), {}]
+        trials.write_text(json.dumps([dict(environment=e) for e in changes]))
+        subprocess.run(["node", "tools/web-frame.mjs", self.dir / "study.html", self.dir,
+                        "--size", "320x180", "--quality", "high", "--no-hud", "--clip", "156,86,8,8",
+                        "--relight", trials], cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        base, film, again, bright, grey, contrast, warm, neutral, last = [
+            pixels(self.dir / ("lit-0000" + (f"-light-{i}" if i else "") + ".png"))[4][4] for i in range(9)]
+        for rgb, exposure in [(base, 1), (bright, 2)]:
+            for code, linear in zip(rgb, [1, .21586, .05127]):
+                light = linear * 3 * exposure
+                self.assertAlmostEqual(code, 252 * math.sqrt(light / (1.9 + light)), delta=3)
+        self.assertEqual(base, again)
+        self.assertEqual(base, last)
+        self.assertGreater(min(abs(base[0]-other[0]) for other in [film, neutral]), 8)
+        self.assertLessEqual(max(grey)-min(grey), 1)
+        self.assertGreater(contrast[0], base[0]+5)
+        self.assertGreater(warm[0], base[0]+3)
+        self.assertLess(warm[2], base[2]-3)
+        fallback = self.dir / "fixed"
+        subprocess.run(["node", "tools/web-frame.mjs", self.dir / "study.html", fallback,
+                        "--size", "320x180", "--quality", "low", "--ldr", "--no-hud", "--clip", "156,86,8,8"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        self.assertEqual(json.loads((fallback / "report.json").read_text())["colorBuffer"], "ldr")
+        for got, expected in zip(pixels(fallback / "lit-0000.png")[4][4], base):
+            self.assertAlmostEqual(got, expected, delta=3)
+
+    def test_glb_vertex_colour_scales_linear_base_once(self):
+        paint = png(4, 4, lambda x, y: (128, 128, 128))
+        board(self.dir / "tint.glb", [paint], vertex_color=(.25, .5, 1),
+              pbrMetallicRoughness=dict(baseColorFactor=[.8, .8, .8, 1], baseColorTexture=dict(index=0)))
+        self.nodes.append(dict(id="tint", position=[0, 0, 0], shape=dict(kind="model", file="tint.glb")))
+        sample = self.picture("640x360", "316,176,8,8", view="albedo", sun=dict(intensity=0),
+                              camera=dict(eye=[0, 1, 5], target=[0, 1, 0], ortho=2))[4][4]
+        # The diagnostic view uses a 2.2 power after the material multiply.
+        for code, factor in zip(sample, [.25, .5, 1]):
+            self.assertAlmostEqual(code, 255 * (.21586 * .8 * factor)**(1/2.2), delta=2)
+
+    def test_black_world_has_no_solar_reflection_under_a_blocker(self):
+        # The oblique sun reflects toward the camera. A small opaque box
+        # covers only the middle of the glossy receiver's reflected light.
+        self.nodes.extend([
+            dict(id="plate", position=[0, 0, 0], shape=dict(kind="box", size=[4, 3, .1]),
+                 material=dict(color="#ffffff", metallic=1, roughness=.48)),
+            dict(id="blocker", position=[.7, 0, .75], shape=dict(kind="box", size=[.55, 2, .1]))])
+        row = self.picture("640x360", "240,120,160,4", camera=dict(eye=[-4, 0, 4], target=[0, 0, .05], ortho=1),
+                           sun=dict(azimuth=45, elevation=2, intensity=3, color="#ffffff", size=1))[2]
+        self.assertLess(max(max(rgb) for rgb in row[65:95]), 3)
+        self.assertGreater(min(row[5][0], row[155][0]), 180)
 
     def test_relight_cannot_publish_a_previous_frame_when_packing_fails(self):
         # A hidden room may share fill slots. The scene and the edit are

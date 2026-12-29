@@ -125,7 +125,16 @@ pub struct Lamp {
 @derive(Copy)
 pub struct Floor { pub show: bool = true, pub height: f32 = 0.0, pub color: u32 = 0xb9b4aa, pub roughness: f32 = 0.9 }
 /// Neutral keeps colours as they were chosen. Filmic has softer highlights and more contrast, like a photograph.
-@derive(Copy, Eq) pub enum Look { Neutral, Filmic }
+@derive(Copy, Eq) pub enum Look { Neutral, Filmic, Agx }
+
+/// Blender's 64³ display atlas. Keep the PNG row order and raw display codes.
+pub fn agx_pixels(bytes: [u8]) -> Vec<u8> fails { Fault } {
+    let err = Fault { code: "bad_image", says: "AgX needs a 512 x 512 RGB8 PNG atlas" }
+    if bytes.len() < 26 || bytes[0] != 137 || bytes[24] != 8 || bytes[25] != 2 { fail err }
+    let img = try { image.decode(bytes, image.Caps { max_pixels: 512*512 })? } catch { _ => fail err }
+    if img.w != 512 || img.h != 512 { fail err }
+    move img.pixels
+}
 @derive(Copy)
 pub struct Air {
     pub zenith: u32 = 0x8fb4d9, pub horizon: u32 = 0xe4e6e6, pub ground: u32 = 0x9a8f80
@@ -745,11 +754,11 @@ pub fn read_air(v: std.json.Value) -> Air fails { Fault } {
     let fog = pair(v, "fog", "environment", or.fog)?
     if fog != math.Vec2.ZERO && !(fog.x >= 0.0 && fog.y > fog.x) { fail wrong("environment", "\"fog\" needs two rising distances [start, end], or [0, 0] for none") }
     let look = word(v, "look")
-    if !at(v, "look").is_null() && look != "neutral" && look != "filmic" { fail wrong("environment", "\"look\" must be \"neutral\" or \"filmic\", not ${at(v, "look").encode()}") }
+    if !at(v, "look").is_null() && look != "neutral" && look != "filmic" && look != "agx" { fail wrong("environment", "\"look\" must be \"neutral\", \"filmic\" or \"agx\", not ${at(v, "look").encode()}") }
     Air {
         zenith: tint(v, "zenith", "environment")? ?? or.zenith, horizon: tint(v, "horizon", "environment")? ?? or.horizon
         ground: tint(v, "ground", "environment")? ?? or.ground, ambient: number(v, "ambient", "environment", or.ambient)?.max(0.0)
-        exposure: above(v, "exposure", "environment", or.exposure)?, fog, look: if look == "filmic" { Look.Filmic } else { Look.Neutral }
+        exposure: above(v, "exposure", "environment", or.exposure)?, fog, look: if look == "agx" { Look.Agx } else if look == "filmic" { Look.Filmic } else { Look.Neutral }
         bloom: bounded(v, "bloom", "environment", or.bloom, 0.0, 10.0)?
         bloom_threshold: bounded(v, "bloom_threshold", "environment", or.bloom_threshold, 0.0, 10.0)?
         contrast: bounded(v, "contrast", "environment", or.contrast, 0.5, 1.5)?
@@ -767,6 +776,7 @@ pub fn air_json(a: Air) -> std.json.Value {
     let o = obj().put("zenith", hex(a.zenith)).put("horizon", hex(a.horizon)).put("ground", hex(a.ground)).put("ambient", exact(a.ambient)).put("exposure", exact(a.exposure))
     if a.fog != math.Vec2.ZERO { o = (move o).put("fog", list([exact(a.fog.x), exact(a.fog.y)])) }
     if a.look == .Filmic { o = (move o).put("look", text("filmic")) }
+    if a.look == .Agx { o = (move o).put("look", text("agx")) }
     for (key, value, default) in [("bloom", a.bloom, 1.0f32), ("bloom_threshold", a.bloom_threshold, 1.0),
         ("contrast", a.contrast, 1.0), ("saturation", a.saturation, 1.0), ("warmth", a.warmth, 0.0),
         ("probe", a.probe, 0.0), ("contact", a.contact, 1.0),

@@ -31,6 +31,7 @@ priv const DISPLAY: i32 = 13
 priv const PROBE: i32 = 14
 priv const HALF_DEPTH: i32 = 15
 priv const LOOK: i32 = 16
+priv const AGX_SLOT: u32 = 2147483647
 priv const MIRROR: i32 = 17
 priv const CLOUDS: i32 = 18
 priv const HAZE: i32 = 19
@@ -83,6 +84,7 @@ pub struct Progs {
     prefilter: u32 = 0
     focus: u32 = 0
     contrast: f32 = 0.0, saturation: f32 = 0.0
+    pub baked: b3d.Look = .Neutral
     pub mote: u32 = 0
     decal: u32 = 0
     sprite: u32 = 0
@@ -349,8 +351,13 @@ priv fn variant(mut programs: [u32], family: Surface, index: u64) -> u32 needs {
     programs[index]
 }
 
-/// Sun and camera depth, contact shade, HDR materials, light spread, display and edge filtering.
+/// Standalone callers without a display atlas use the same fallback as native.
 pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, posed: b3d.Posed, pace: b3d.FrameBudget) needs { Gl } {
+    render_with_atlas(mut progs, p, mut stage, posed, pace, [])
+}
+
+/// The atlas is constant for the life of a bundle. Reset baked on a hot swap.
+pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, posed: b3d.Posed, pace: b3d.FrameBudget, agx: [u8]) needs { Gl } {
     if stage.fx.projects && progs.decal == 0 {
         progs.decal = Gl.program("decal",DECAL_VS,DECAL_FS.replace("#include_lens",LENS).replace("#include_atmosphere","$AIR_PATH\n$ATMOSPHERE"))
     }
@@ -833,11 +840,17 @@ pub fn render_packed(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, pose
 
     // Bake on first use or a grade change. Exposure and white balance
     // act on linear light before the cube so weather can animate both.
-    if g[91] > 0.5 && (!Gl.allocated(LOOK) || progs.contrast != g[b3d.GRADE] || progs.saturation != g[b3d.GRADE+1]) {
+    let look = if air.look == .Agx && agx.len() != 512*512*4 { b3d.Look.Filmic } else { air.look }
+    if look != .Neutral && (progs.baked != look || !Gl.allocated(LOOK) || progs.contrast != air.contrast || progs.saturation != air.saturation) {
         Gl.use_program(progs.grade)
         target(LOOK, 512, 512)
+        if look == .Agx { Gl.upload_texture(AGX_SLOT, 1, 512, 512, 1, agx) }
+        Gl.uniform_int("u_agx", if look == .Agx { 1 } else { 0 })
+        Gl.bind_texture(0, if look == .Agx { AGX_SLOT } else { 0 })
+        Gl.uniform_int("u_atlas", 0)
         u4("u_grade", g, b3d.GRADE)
         Gl.draw_arrays(TRIANGLES, 0, 3)
+        progs.baked = look
         progs.contrast = g[b3d.GRADE]
         progs.saturation = g[b3d.GRADE+1]
     }
