@@ -1,0 +1,83 @@
+/// MCP editions of the workflows in docs/SKILL.md. A workspace cannot
+/// replace the server's instructions by supplying its own Markdown files.
+namespace b3d
+
+struct Skill { name: str, description: str, body: str }
+
+fn skills() -> Vec<Skill> {
+    [
+        Skill {
+            name: "game",
+            description: "Build a 3D browser game with Blood or playtest and debug an existing Blood 3D game. Check real controls, game rules and replays.",
+            body: r#"# Build and play a game
+
+Call `guide` with `{"topic":"project"}`. Read `start`, `missing`, `ruleTests`,
+`scripts` and `assets`. For a new game use `docs/games.md` in the engine
+checkout. Implement one playable action in `game/rules` and a test of its
+expected effect. In a trusted game use `./build.sh test` and `./build.sh web`
+for the initial build. The server runs in a fixed directory. Connect from
+the game root after creating it and repeat `guide`. Keep game rules and
+expected outcomes in that repository.
+
+1. Choose a visible action, the expected change and one thing that must stay
+   unchanged. Use the game's own verification guide when available.
+2. Check `playEnabled`. Only the operator can opt into execution in a trusted
+   disposable workspace. If disabled, report `start` and stop before execution.
+3. Call `play` with `{"actions":[{"ticks":1}]}` to see the opening controls.
+   Each call starts fresh. Repeat the prefix and add a click by visible button
+   name, a key hold, or a pointer action. Check `frames[].game` and the page.
+4. For precise replay use `keys` or a listed `script` with `at` offsets. These
+   bypass page controls. Use `inspect:"@tracked"` for actor checks. Pass the
+   returned `sequence` object to `sequence`, keeping ticks and both digests.
+   Check `errors`, add `preview` for a captured tick, and sample every tick
+   around the first failure. A live actor can be missing from the picture.
+5. Run `play` with `test` set to a listed rule name. Require `status` passed
+   and a nonzero executed count. After a fix replay the same inputs and
+   check the exception as well. Report gaps, including unsampled intervals.
+"#
+        },
+        Skill {
+            name: "model",
+            description: "Inspect a GLB model, audit its rig and textures, or review an animation clip before game import.",
+            body: r#"# Check a GLB
+
+Pass the original `.glb` path as `scene` to `inspect`. Use the returned clip
+and joint names. Run `audit` with the same path and the intended `preset`
+(`web`, `unreal` or `general`). Check `pass` and each finding.
+
+For motion call `filmstrip` with that path, an actual `clip` and `frames:8`.
+Inspect the sheet for pose, contact and the loop seam. Narrow `from` and `to`
+in seconds for a suspect interval. A sheet cannot establish live timing.
+Rendering needs Vulkan. Verify the imported asset in its game as well.
+"#
+        },
+        Skill {
+            name: "scene",
+            description: "Create, edit, validate, render or export a Blood 3D JSON scene.",
+            body: r#"# Work on a scene
+
+Call `guide` without arguments for units and examples. Use `inspect` on
+existing JSON or `open` with `new:true` for a new path. Pass the path as
+`scene`. Try an `edit` batch with `dry:true`, review the findings, then
+apply the approved changes without `dry`. Check `validate` for errors and
+warnings. Use `on` for placement and `camera` with `fit` for framing.
+
+Preview with `render` at `passes:1` or `turnaround` for several angles.
+Inspect the image and `stats.card`. Rendering needs Vulkan. A render at a
+`tick` seeks without saving; `step` advances and saves the scene. For GLB
+handoff use `export` with a new `out` path and `preset` set to `unreal` or
+`three` to preserve rigs and write a manifest. Keep the source JSON.
+"#
+        }
+    ]
+}
+
+fn Skill.uri(s: Skill) -> str { "skill://blood-3d/${s.name}/SKILL.md" }
+fn Skill.markdown(s: Skill) -> str { "---\nname: ${s.name}\ndescription: ${s.description}\n---\n${s.body}" }
+fn Skill.entry(s: Skill) -> std.json.Value {
+    let bytes = std.bytes.of_str(s.markdown())
+    let file = obj().put("uri",text(s.uri())).put("size",count(bytes.len()))
+        .put("digest",text("sha256:${std.enc.hex_str(std.crypto.sha256(bytes))}")).done()
+    let front = obj().put("name",text(s.name)).put("description",text(s.description)).done()
+    obj().put("uri",text(s.uri())).put("frontmatter",front).put("resources",list([file])).done()
+}
