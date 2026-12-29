@@ -1,5 +1,5 @@
 /// Asset catalog, fast GLB JSON header inspection, blood-vault discovery,
-/// dequantization cache, b3d model analysis, and procedural built-in thumbnails.
+/// dequantization cache, b3d model analysis, and thumbnails.
 namespace b3d_studio
 
 pub const GLB_MAGIC: u32 = 0x46546C67
@@ -19,9 +19,8 @@ pub struct AssetEntry {
     pub project: str
     pub category: str
     pub tags: Vec<str> = []
+    pub action_files: Vec<str> = []
     pub rig: str
-    pub builtin: bool
-    pub style: str
     pub path: str
     pub triangles: u64
     pub bones: u64
@@ -36,6 +35,7 @@ pub struct AssetEntry {
 
 /// Fast header-only GLB metadata (zero vertex decoding).
 pub struct GlbHeaderInfo {
+    pub action_files: Vec<str> = []
     pub rig: str
     pub bones: u64
     pub height_m: f32
@@ -160,7 +160,8 @@ fn is_generic_dir(name: str) -> bool {
     l == "mesh" || l == "data" || l == "res" || l == "resources" || l == "static" ||
     l == "exports" || l == "export" || l == "out" || l == "dist" || l == "build" ||
     l == "units" || l == "unit" || l == "env" || l == "environment" || l == "world" ||
-    l == "src" || l == "game" || l == "examples" || l == "fixtures"
+    l == "src" || l == "game" || l == "examples" || l == "fixtures" ||
+    l == "actions" || l == "projectiles" || l == "weapons" || l == "towers"
 }
 
 /// Derives `(project, category)` cleanly from a filesystem path.
@@ -363,7 +364,22 @@ pub fn inspect_glb_json_bytes(json_bytes: [u8], hint_height_m: f32) -> Option<Gl
 
     if !has_skins && clips.len() > 0 { rig = "rigid" }
     let height_m = if hint_height_m > 1.0e-4 { hint_height_m } else { quick_height_from_doc(root) }
-    .Some(GlbHeaderInfo { rig, bones, height_m, clips, compressed })
+    let action_files: Vec<str> = []
+    if clips.len() == 1 && root.get("asset") is .Some(asset) && asset.get("extras") is .Some(extras) &&
+        extras.get("bloodStudio") is .Some(info) && info.get("action") is .Some(action) &&
+        action.get("version") is .Some(version) && version.as_u64() == .Some(1) &&
+        action.get("parts") is .Some(parts) && parts.is_array() {
+        for i in 0..parts.len() {
+            if i >= 128 { break }
+            let .Some(part) = parts.at(i) else { continue }
+            let .Some(file) = part.get("file") else { continue }
+            let name = file.as_str() ?? ""
+            if ends_with_glb(name) && name == path_basename(name) && !action_files.contains(name) {
+                action_files.push(name.clone())
+            }
+        }
+    }
+    .Some(GlbHeaderInfo { rig, bones, height_m, clips, compressed, action_files })
 }
 
 fn glb_json_length(bytes: [u8]) -> Option<u64> {
@@ -691,43 +707,8 @@ pub fn dequantize_glb_to_cache(mut cat: Catalog, src_path: str, raw_bytes: [u8])
 }
 
 // ---------------------------------------------------------------------------
-// Built-in pure-Blood characters & procedural PNG thumbnail cards
+// Pure-Blood PNG thumbnail cards
 // ---------------------------------------------------------------------------
-
-pub fn builtin_style(style: str) -> b3d.BipedStyle {
-    match style {
-        "heavy" => b3d.BipedStyle {
-            height: 1.98,
-            armor_color: 0x8690a0,
-            trim_color: 0xddb25c,
-            cloth_color: 0x8046a6,
-            metal_color: 0x6f7785,
-            accent_color: 0xcf8cff,
-            bulk: 1.24,
-            weapon_len: 1.25,
-        },
-        "stalker" => b3d.BipedStyle {
-            height: 1.72,
-            armor_color: 0x3b4858,
-            trim_color: 0x9cb4c4,
-            cloth_color: 0x1d6b52,
-            metal_color: 0x526274,
-            accent_color: 0x4ef5b8,
-            bulk: 0.86,
-            weapon_len: 0.96,
-        },
-        _ => b3d.BipedStyle {
-            height: 1.85,
-            armor_color: 0x92a4b8,
-            trim_color: 0xe8c060,
-            cloth_color: 0x289ec2,
-            metal_color: 0x7a8594,
-            accent_color: 0x6ce0ff,
-            bulk: 1.0,
-            weapon_len: 1.05,
-        },
-    }
-}
 
 fn clamp_u8(v: f32) -> u8 {
     if v < 0.0 { 0u8 } else if v > 255.0 { 255u8 } else { v.to_u8() }
@@ -1088,48 +1069,9 @@ pub fn render_model_thumb(m: b3d.Model) -> Vec<u8> {
     (try image.png_encode(img)).ok() ?? []
 }
 
-/// Renders a crisp 192x192 3D z-buffered software-shaded PNG thumbnail directly from
-/// `b3d.build_biped(style)` so built-in Humanoids match external 3D asset cards offline.
-pub fn render_builtin_thumb(style_name: str) -> Vec<u8> {
-    render_model_thumb(b3d.build_biped(builtin_style(style_name)))
-}
-
 // ---------------------------------------------------------------------------
-// Discovery: built-ins, blood-vault, and recursive --dir scan
+// Discovery: blood-vault and recursive --dir scan
 // ---------------------------------------------------------------------------
-
-fn builtin_clips() -> Vec<str> {
-    let clips = b3d.biped_walk_presets()
-    clips.push("idle")
-    clips
-}
-
-fn add_builtin(mut cat: Catalog, id: str, name: str, style_name: str, fallback_h: f32) {
-    let st = builtin_style(style_name)
-    let m = b3d.build_biped(st)
-    let triangles = m.triangles()
-    let bones = m.bones.len()
-    let h = if st.height > 0.0 { st.height } else { fallback_h }
-    cat.assets.push(AssetEntry {
-        id: id.clone(),
-        name: name.clone(),
-        project: "Built-in",
-        category: "Characters",
-        rig: "humanoid",
-        builtin: true,
-        style: style_name.clone(),
-        path: id.clone(),
-        triangles,
-        bones,
-        height_m: h,
-        clips: builtin_clips(),
-        thumb_url: "/api/thumb/$id?v=v2",
-        compressed: false,
-        uploaded: false,
-        cache_key: id.clone(),
-        file_size: 0,
-    })
-}
 
 fn canonical_path(path: str) -> str needs { std.sys.Fs } {
     (try std.sys.Fs.resolve(path)).ok() ?? path.clone()
@@ -1212,10 +1154,9 @@ fn register_file_asset(mut cat: Catalog, item: DiscoveredFile, mut seen: Set<str
         id: id.clone(),
         name: if stem != "" { stem } else { id.clone() },
         project,
-        category,
+        category: if info.action_files.len() > 0 { "Actions" } else { category },
+        action_files: info.action_files,
         rig: info.rig,
-        builtin: false,
-        style: "",
         path: canon,
         triangles: item.hint_triangles,
         bones: info.bones,
@@ -1253,7 +1194,7 @@ fn apply_library(mut cat: Catalog) needs { std.sys.Fs } {
     let .Ok(doc) = try std.json.Doc.parse_bytes(bytes) else { return }
     let root = doc.root()
     for i in 0..cat.assets.len() {
-        if cat.assets[i].builtin || cat.assets[i].uploaded { continue }
+        if cat.assets[i].uploaded { continue }
         let .Some(project) = root.get(cat.assets[i].project) else { continue }
         let file = cat.assets[i].path
         let entry = project.get(file) ?? (project.get(path_basename(file)) ?? { continue })
@@ -1272,7 +1213,7 @@ fn apply_library(mut cat: Catalog) needs { std.sys.Fs } {
     }
 }
 
-/// Re-discovers built-ins, blood-vault (when enabled), CLI folders, saved folders,
+/// Re-discovers blood-vault (when enabled), CLI folders, saved folders,
 /// and `./games` / `./examples` auto-fallback while preserving uploaded assets and `thumb_mem`.
 pub fn rescan_catalog(mut cat: Catalog) needs { std.sys.Fs, std.sys.Process } {
     let kept_uploads: Vec<AssetEntry> = []
@@ -1285,10 +1226,6 @@ pub fn rescan_catalog(mut cat: Catalog) needs { std.sys.Fs, std.sys.Process } {
     cat.next_model_id = 0
     cat.auto_dirs = []
     cat.vault_available = false
-
-    add_builtin(mut cat, "builtin:sentinel", "HD Sentinel", "sentinel", 1.85)
-    add_builtin(mut cat, "builtin:heavy", "Heavy Sentinel", "heavy", 2.02)
-    add_builtin(mut cat, "builtin:stalker", "Stalker", "stalker", 1.72)
 
     let discovered: Vec<DiscoveredFile> = []
     if !cat.no_vault {
@@ -1346,7 +1283,7 @@ pub fn build_catalog_ex(extra_dirs: [str], no_vault: bool, cache_dir: str, confi
     cat
 }
 
-/// Builds the full Studio catalog (3 built-ins, optional blood-vault, and `--dir` paths).
+/// Builds the full Studio catalog (optional blood-vault and `--dir` paths).
 pub fn build_catalog(extra_dirs: [str], no_vault: bool, cache_dir: str) -> Catalog needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
     build_catalog_ex(extra_dirs, no_vault, cache_dir, "")
 }
@@ -1419,7 +1356,6 @@ fn asset_count_in_folder(cat: Catalog, folder: str) -> u64 {
     let prefix = if f == "/" { "/" } else { "$f/" }
     let count: u64 = 0
     for a in cat.assets {
-        if a.builtin { continue }
         if a.path == f || a.path.starts_with(prefix) {
             count += 1
         }
@@ -1445,28 +1381,6 @@ pub fn update_asset_analysis(mut cat: Catalog, idx: u64, info: ModelAnalysis) {
         cat.assets[idx].height_m = info.height_m
     }
     cat.assets[idx].clips = info.clips.clone()
-}
-
-/// Returns cached PNG bytes for a built-in asset, checking memory and disk cache before rendering.
-pub fn get_or_render_builtin_thumb(mut cat: Catalog, id: str, style_name: str) -> Vec<u8> needs { std.sys.Fs, std.sys.Process } {
-    if cat.thumb_mem.lookup(id) is .Some(cached) {
-        return cached
-    }
-    let dst = std.path.join(cat.cache_dir, "thumb_v2_builtin_${style_name}.png")
-    if (try std.sys.Fs.read(dst)) is .Ok(cached) {
-        if is_valid_png(cached) {
-            cat.thumb_mem.insert(id.clone(), cached.clone())
-            return cached
-        }
-    }
-    let png = render_builtin_thumb(style_name)
-    if is_valid_png(png) {
-        cat.next_tmp_id += 1
-        let pid = std.sys.Process.pid()
-        if (try atomic_write_file(cat.cache_dir, dst, png, "bth_${pid}_${cat.next_tmp_id}")) is .Err(_) {}
-        cat.thumb_mem.insert(id.clone(), png.clone())
-    }
-    png
 }
 
 /// Returns PNG thumbnail bytes for a disk or uploaded GLB via memory cache, disk cache,
@@ -1545,10 +1459,10 @@ pub fn asset_to_json(a: AssetEntry) -> std.json.Value {
         .put("project", b3d.text(a.project))
         .put("category", b3d.text(a.category))
         .put("tags", b3d.list([b3d.text(t) for t in a.tags]))
+        .put("action_files", b3d.list([b3d.text(t) for t in a.action_files]))
         .put("rig", b3d.text(a.rig))
-        .put("builtin", b3d.flag(a.builtin))
-        .put("filename", b3d.text(if a.uploaded { "${a.name}.glb" } else if a.builtin { "" } else { path_basename(a.path) }))
-        .put("style", b3d.text(a.style))
+        .put("builtin", b3d.flag(false))
+        .put("filename", b3d.text(if a.uploaded { "${a.name}.glb" } else { path_basename(a.path) }))
         .put("path", b3d.text(a.path))
         .put("triangles", b3d.count(a.triangles))
         .put("bones", b3d.count(a.bones))
@@ -1584,9 +1498,8 @@ pub fn folders_to_json(cat: Catalog) -> std.json.Value {
 
 pub fn catalog_to_json(cat: Catalog) -> std.json.Value {
     let assets_v: Vec<std.json.Value> = []
-    let projects: Vec<std.json.Value> = [b3d.text("Built-in")]
+    let projects: Vec<std.json.Value> = []
     let seen_proj: Set<str> = Set.new()
-    let _ = seen_proj.insert("Built-in")
 
     for a in cat.assets {
         assets_v.push(asset_to_json(a))

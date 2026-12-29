@@ -9,7 +9,9 @@ inspect self-contained, uncompressed GLBs.
 
 **From source:** run from the engine root with the [build prerequisites](../README.md#build)
 and a WebGL2 browser. Supply a GLB, a folder, or several paths. With no
-paths Studio includes examples. `--no-vault` skips vault discovery.
+paths Studio scans `games/` and `examples/` when available and no other
+library is connected. An empty library accepts folders or dropped GLBs.
+`--no-vault` skips vault discovery.
 
 ```sh
 tools/blood-studio.sh --port 0 --no-vault --browser examples/observatory
@@ -26,8 +28,7 @@ Folder connections persist. Review notes and comparison slots live in the tab.
    nodes without a skin. **Custom** accepts non-humanoid skeletons. Static
    meshes retain the camera and lighting tools without a transport.
 2. Pick an embedded clip. Studio samples its original channels by index.
-   For humanoids, the separate presets retarget Blood motion. Built-in
-   characters use procedural geometry and motion. Arm edits and Hit apply
+   For humanoids, the separate presets retarget Blood motion. Arm edits and Hit apply
    only to Blood presets. Shape-key animation is unsupported in Blood.
 3. Drag in Studio 3/4 to orbit. Use the wheel to zoom and R to reset.
    Space pauses. Scrubbing pauses too; drag to either end to inspect the
@@ -48,6 +49,58 @@ Folder connections persist. Review notes and comparison slots live in the tab.
    Rescanning invalidates slots. Choose a decision and add a note, then
    **Copy for Agent** for Markdown and `blood3d.studio_recipe.v1` JSON.
    The digest identifies the served GLB, after any local decompression.
+
+## Inspect a recorded interaction
+
+Select a participant and pick an **Actions** button, or open the recording
+directly in the **Actions** category. The entire cast shares one timeline.
+An event button pauses on the named frame (zero-based); step either way to
+check contact, release or retirement. **Participants** links back to the
+source models. A recording plays even without those files. Links require a
+unique matching GLB basename in the same catalog project. Use distinct
+project names and filenames; files dropped together share the Uploads project.
+
+The game owns the setup and chooses which events to record. In a Blood
+test or offline tool, create `let take = b3d.StudioAction { name: "Throw" }`
+before the loop. Optionally set `origin` to the center of the interaction.
+After presenting each consecutive game tick at 60 Hz, record the **live**
+stage. Here `actor`, `prop` and `projectile` are stage node indices,
+`grip` is a local `math.Transform`, and the game supplies the booleans:
+
+```blood
+take.frame()
+take.show(s,"Actor",actor)?
+if held {
+    let hands = s.sockets(actor,"RightHand")
+    assert hands.len() == 1
+    take.place(s,"Weapon",prop,hands[0].mul(grip))?
+} else if in_flight {
+    take.show(s,"Weapon",projectile)?
+}
+if released { take.mark("Release")? }
+if hit { take.mark("Impact")? }
+```
+
+Finish with `b3d.write_file("actions/throw.glb",take.glb(s)?)?` on the
+same stage, in an existing directory. Mount the project folder in Studio.
+For a sword that stays in hand, keep placing it through the swing. For an
+emitter, show its moving model each tick and show the shot only while live.
+Use a stable role per instance even when pooling changes node indices. Each
+role uses one loaded model and may appear at most once per frame. `show`
+respects hidden ancestors. `place` accepts hidden templates. Omit absent
+roles; their root scale is zero on those frames.
+
+The portable file is a self-contained GLB with one STEP animation, sampled
+transforms, skins, offsets, and first-visible materials. It embeds the
+selected geometry and textures; treat the file as private if the sources
+are private. `asset.extras.bloodStudio.action` version 1 carries `parts`
+(`role`, `file` basename or empty) and `events` (`name`, `frame`). Studio
+reads up to 128 parts and 256 markers. No metadata opens a filesystem path.
+The recipe carries the action under `asset.action`. This is a visual
+recording, with no game scripts, damage simulation, sound, transient FX,
+dynamic paint, or per-frame geometry. Use short takes with invertible
+joint parents and local transforms representable by translation, rotation
+and scale. Check the original game for the complete effect.
 
 ## Organize a local library
 

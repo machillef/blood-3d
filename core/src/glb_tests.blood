@@ -511,6 +511,50 @@ test "a prism packs a closed convex part and preserves world thickness" {
     }
 }
 
+test "studio action binds a prop to a moving joint then releases it and hides it" {
+    let set = Session.new()
+    set.lib.models.push(read_glb(bending_strip())?)
+    set.lib.models.push(read_glb(triangle(PLAIN,"[{\"mesh\":0}]"))?)
+    let s = Stage { scene: Scene { name: "throw", nodes: [
+        Node { id: "arm", parent: "mount", shape: .Model { file: "arm.glb", clip: "Bend" } }
+        Node { id: "prop", hidden: true, shape: .Model { file: "kit/prop.glb", clip: "" } }
+        Node { id: "mount", position: math.Vec3.X }
+    ] }, cast: Cast { models: [.Some(0),.Some(1),.None], troubles: [] }, set: move set }
+    let a = StudioAction { name: "Throw", origin: math.Vec3.X }
+    assert (try a.mark("early")).is_err()
+    for i in 0u64..5 {
+        a.frame()
+        s.scene.nodes[0].clip_time = .Some(i.to_f32()*0.25)
+        a.show(s,"Actor",0)?
+        if i == 1 || i == 2 {
+            let grip = s.sockets(0,"high")[0].mul(math.Transform.from_translation(math.Vec3.X))
+            a.place(s,"Prop",1,grip)?
+            assert (try a.place(s,"Prop",1,grip)).is_err()
+        } else {
+            if i == 3 {
+                a.mark("Release")?
+                s.scene.nodes[1].position = math.Vec3.new(4.0,2.0,0.0)
+                s.scene.nodes[1].hidden = false
+            }
+            if i == 4 { s.scene.nodes[1].hidden = true }
+            a.show(s,"Prop",1)?
+        }
+    }
+    let m = read_glb(a.glb(s)?)?
+    assert m.clips.len() == 1 && m.clips[0].name == "Throw" && m.skins.len() == 1
+    let prop = for i in 0..m.bones.len() { if m.bones[i].name == "Prop" { break i } } else { m.bones.len() }
+    let hand = for i in 0..m.bones.len() { if m.bones[i].name == "high" { break i } } else { m.bones.len() }
+    assert prop < m.bones.len() && hand < m.bones.len()
+    assert m.pose(.Some(0),0.0)[prop].x_axis.length() == 0.0
+    let p1 = m.pose(.Some(0),1.0/60.0)
+    let p2 = m.pose(.Some(0),2.0/60.0)
+    assert p1[prop].translation.distance(p1[hand].transform_point3(math.Vec3.X)) < 0.0001
+    assert p1[prop].translation.distance(p2[prop].translation) > 0.5
+    assert p2[prop].translation.distance(math.Vec3.new(0.0,2.0,0.0)) < 0.0001
+    assert m.pose(.Some(0),3.0/60.0)[prop].translation.distance(math.Vec3.new(3.0,2.0,0.0)) < 0.0001
+    assert m.pose(.Some(0),4.0/60.0)[prop].x_axis.length() == 0.0
+}
+
 test "world sockets follow the same clip and local offsets as a posed joint" {
     let set = Session.new()
     set.lib.models.push(read_glb(bending_strip())?)

@@ -1,0 +1,108 @@
+/// A game records just the participants in a short action. No game code is
+/// loaded by Studio. The resulting GLB contains one ordinary 60 Hz clip.
+namespace b3d
+
+pub struct StudioAction {
+    pub name: str
+    /// Fixed world origin for the inspection camera.
+    pub origin: math.Vec3 = math.Vec3.ZERO
+    frames: u64 = 0
+    parts: Vec<ActionPart> = []
+    events: Vec<std.json.Value> = []
+}
+
+struct ActionPart {
+    role: str, file: str, model: u64, paint: Paint
+    // Empty on absent frames. Otherwise: root followed by local bone transforms.
+    poses: Vec<Vec<ActionKey>> = []
+    first: u64
+}
+@derive(Copy)
+struct ActionKey { at: math.Vec3, turn: math.Quat, scale: math.Vec3 }
+
+/// Call once per recorded game tick, then show each visible role once.
+/// A role can change pool slots and disappear between frames.
+pub fn StudioAction.frame(mut a: StudioAction) {
+    a.frames += 1
+    for i in 0..a.parts.len() { a.parts[i].poses.push([]) }
+}
+
+pub fn StudioAction.mark(mut a: StudioAction, name: str) fails { Fault } {
+    if a.frames == 0 || name.trim() == "" { fail bad("Mark a named event after frame().") }
+    a.events.push(obj().put("name",text(name)).put("frame",count(a.frames-1)).done())
+}
+
+/// Include the node at its live world transform, including parent motion.
+pub fn StudioAction.show(mut a: StudioAction, s: Stage, role: str, node: u64) fails { Fault } {
+    if node >= s.scene.nodes.len() { fail bad("Unknown action node for $role.") }
+    let (world, visible) = s.node_world(node)
+    if visible { a.place(s,role,node,world)? }
+}
+
+/// Supply a world transform explicitly, e.g. a hand socket times a grip.
+/// The source may be a hidden template. Call show with the same role after release.
+pub fn StudioAction.place(mut a: StudioAction, s: Stage, role: str, node: u64, world: math.Transform) fails { Fault } {
+    if a.frames == 0 || role.trim() == "" { fail bad("Record a named role after frame().") }
+    if node >= s.scene.nodes.len() || node >= s.cast.models.len() { fail bad("Unknown action node for $role.") }
+    let .Some(mi) = s.cast.models[node] else { fail bad("No model for action role $role.") }
+    let n = s.scene.nodes[node]
+    if n.shape is .Water(_) || n.shape is .Rain(_) || n.fracture.is_some() {
+        fail bad("Action role $role needs a rigid or skeletal model.")
+    }
+    let index = for i in 0..a.parts.len() { if a.parts[i].role == role { break i } } else { a.parts.len() }
+    if index < a.parts.len() {
+        if a.parts[index].model != mi { fail bad("Action role $role changed models.") }
+        if a.parts[index].poses[a.frames-1].len() > 0 { fail bad("Duplicate action role $role in one frame.") }
+    }
+    let model = s.set.lib.models[mi]
+    let (bones, _) = model.sample_pose(n,s.scene.tick)
+    let root = world
+    root.translation = world.translation.sub(a.origin)
+    let keys: Vec<ActionKey> = [action_key(root,role)?]
+    for i in 0..bones.len() {
+        let local = bones[i]
+        if model.bones[i].parent is .Some(p) {
+            let .Some(inv) = bones[p].try_inverse() else { fail bad("Singular joint parent in $role.") }
+            local = inv.mul(local)
+        }
+        keys.push(action_key(local,role)?)
+    }
+    if index == a.parts.len() {
+        let file = ""
+        if n.shape is .Model { file: path, .. } {
+            let pieces = path.replace("\\","/").split("/")
+            file = pieces[pieces.len()-1].clone()
+        }
+        a.parts.push(ActionPart { role: role.clone(), file, model: mi, paint: n.paint.clone(),
+            first: a.frames-1, poses: [[] for _ in 0..a.frames] })
+    }
+    a.parts[index].poses[a.frames-1] = move keys
+}
+
+priv fn action_key(t: math.Transform, role: str) -> ActionKey fails { Fault } {
+    let (scale, turn) = bone_scale_rotation(t)
+    let check = math.Transform.from_scale_rotation_translation(scale,turn,t.translation)
+    if !t.is_finite() || !check.is_finite() || check.x_axis.distance(t.x_axis) > 0.0001 ||
+        check.y_axis.distance(t.y_axis) > 0.0001 || check.z_axis.distance(t.z_axis) > 0.0001 {
+        fail bad("Action role $role has a non-finite or sheared transform that GLB cannot animate.")
+    }
+    ActionKey { at: t.translation, scale, turn }
+}
+
+/// Finish against the same stage. Only selected models and their first
+/// visible paint are exported. No level, scripts, sounds or game files.
+pub fn StudioAction.glb(a: StudioAction, s: Stage) -> Vec<u8> fails { Fault } {
+    if a.name.trim() == "" || a.frames < 2 || a.parts.len() == 0 {
+        fail bad("A Studio action needs a name, at least two frames and a visible role.")
+    }
+    let scene = Scene { name: a.name.clone() }
+    let cast = Cast { models: [], troubles: [] }
+    for p in a.parts {
+        if p.model >= s.set.lib.models.len() || s.set.lib.models[p.model].bones.len()+1 != p.poses[p.first].len() {
+            fail bad("Finish the action on the original stage.")
+        }
+        scene.nodes.push(Node { id: p.role.clone(), paint: p.paint.clone() })
+        cast.models.push(.Some(p.model))
+    }
+    encode_glb(scene,s.set.lib,cast,Posed {},ExportOptions { rig: true, cameras: false, lights: false },a)?
+}

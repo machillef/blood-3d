@@ -2,45 +2,6 @@
 // Implements every gl_*, page_*, and audio_* import declared in web/src/ffi.blood.
 // Pure Blood rendering and GLB parsing; zero JS scene engines.
 
-export const BUILTIN_STYLES = {
-  "builtin:sentinel": {
-    name: "Sentinel",
-    clip: "walk_iso",
-    height: 1.85,
-    bulk: 1.0,
-    weapon_len: 1.05,
-    cloth_color: "#289ec2",
-    accent_color: "#6ce0ff",
-    armor_color: "#92a4b8",
-    trim_color: "#e8c060",
-    metal_color: "#7a8594",
-  },
-  "builtin:heavy": {
-    name: "Heavy",
-    clip: "walk_iso_heavy",
-    height: 1.98,
-    bulk: 1.24,
-    weapon_len: 1.25,
-    cloth_color: "#8046a6",
-    accent_color: "#cf8cff",
-    armor_color: "#8690a0",
-    trim_color: "#ddb25c",
-    metal_color: "#6f7785",
-  },
-  "builtin:stalker": {
-    name: "Stalker",
-    clip: "walk_iso_stalk",
-    height: 1.72,
-    bulk: 0.86,
-    weapon_len: 0.96,
-    cloth_color: "#1d6b52",
-    accent_color: "#4ef5b8",
-    armor_color: "#3b4858",
-    trim_color: "#9cb4c4",
-    metal_color: "#526274",
-  },
-};
-
 function clampScale(val) {
   if (!Number.isFinite(val) || val <= 0) return 1.0;
   return Math.max(0.1, Math.min(20.0, val));
@@ -56,40 +17,15 @@ export function computeAssetScale(asset) {
 }
 
 export function buildSceneJson(asset, { glbFile = "asset.glb", clip = "" } = {}) {
-  const id = asset?.id || "builtin:sentinel";
-  const builtin = BUILTIN_STYLES[id];
   const sc = computeAssetScale(asset);
-  const node = builtin
-    ? {
-        id: "actor",
-        position: [0, 0, 0],
-        rotation: [0, 0, 0],
-        shape: {
-          kind: "biped",
-          clip: clip || builtin.clip,
-          height: builtin.height,
-          bulk: builtin.bulk,
-          weapon_len: builtin.weapon_len,
-          cloth_color: builtin.cloth_color,
-          accent_color: builtin.accent_color,
-          armor_color: builtin.armor_color,
-          trim_color: builtin.trim_color,
-          metal_color: builtin.metal_color,
-        },
-        allow: ["overlap", "floating"],
-      }
-    : {
-        id: "actor",
-        position: [0, 0, 0],
-        rotation: [0, 0, 0],
-        scale: [sc, sc, sc],
-        shape: {
-          kind: "model",
-          file: glbFile,
-          ...(clip ? { clip } : {}),
-        },
-        allow: ["overlap", "floating"],
-      };
+  const node = {
+    id: "actor",
+    position: [0, 0, 0],
+    rotation: [0, 0, 0],
+    scale: [sc, sc, sc],
+    shape: { kind: "model", file: glbFile, ...(clip ? { clip } : {}) },
+    allow: ["overlap", "floating"],
+  };
 
   return {
     blood3d: 1,

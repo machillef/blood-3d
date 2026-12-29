@@ -51,11 +51,6 @@ const TEXT_ENCODER = new TextEncoder();
 const MAX_GLB_CACHE = 16;
 const MAX_DROP_FILES = 64;
 
-const BUILTIN_ASSETS = [
-  { id: "builtin:sentinel", name: "Sentinel", project: "Built-in", rig: "humanoid", height_m: 1.85, tris: 6830, clips: [] },
-  { id: "builtin:heavy", name: "Heavy", project: "Built-in", rig: "humanoid", height_m: 1.98, tris: 7420, clips: [] },
-  { id: "builtin:stalker", name: "Stalker", project: "Built-in", rig: "humanoid", height_m: 1.72, tris: 6180, clips: [] },
-];
 
 /**
  * Pure helper producing the Copy for Agent payload (summary + blood3d.studio_recipe.v1 JSON).
@@ -104,7 +99,7 @@ export function formatAgentRecipe(state, asset, game = {}) {
   const recipe = {
     schema: "blood3d.studio_recipe.v1",
     asset: {
-      id: asset?.id || "builtin:sentinel",
+      id: asset?.id || "",
       name,
       project,
       category: asset.category,
@@ -113,6 +108,7 @@ export function formatAgentRecipe(state, asset, game = {}) {
       filename: asset.filename || null,
       digest: asset.digest || null,
       provenance: asset.provenance,
+      action: asset.action,
     },
     walk: walkKey,
     speed: speedNum,
@@ -129,7 +125,7 @@ export function formatAgentRecipe(state, asset, game = {}) {
     backdrop: game.backdrop,
     scale_ref: Boolean(game.scale_ref && state.check !== 2 && state.renderer !== "F3D"),
     animation: walkKey ? {
-      source: nativeClip || isCustom ? "embedded" : asset.builtin ? "procedural" : "retargeted",
+      source: nativeClip || isCustom ? "embedded" : "retargeted",
       clip: game.walk || walkKey,
       index: state.native_index ?? null,
       time: game.time, duration: game.duration, paused: game.paused, loop: game.loop,
@@ -234,8 +230,18 @@ export function glbFacts(bytes) {
   const n = new DataView(bytes.buffer, bytes.byteOffset).getUint32(12, true);
   const doc = JSON.parse(new TextDecoder().decode(bytes.subarray(20, 20 + n)));
   const declared = doc.asset?.extras?.bloodStudio;
+  const take = declared?.action;
+  const action = take?.version === 1 && doc.animations?.length === 1 && Array.isArray(take.parts) ? {
+    version: 1,
+    parts: take.parts.slice(0,128).filter(p => typeof p?.role === "string" && typeof p.file === "string")
+      .map(({role,file}) => ({role,file})),
+    events: Array.isArray(take.events) ? take.events.slice(0,256)
+      .filter(e => typeof e?.name === "string" && Number.isSafeInteger(e.frame) && e.frame >= 0)
+      .map(({name,frame}) => ({name,frame})) : [],
+  } : undefined;
   const field = (s) => typeof s === "string" && s.trim() ? s.trim() : "Unknown";
   return {
+    action,
     provenance: {
       modeling: field(declared?.modeling), animation: field(declared?.animation),
       execution: field(declared?.execution), exporter: field(doc.asset?.generator),
@@ -257,7 +263,7 @@ function normalizeAsset(raw) {
     name: String(raw?.name || raw?.id || "Untitled"),
     filename: raw.filename || "",
     project: String(raw?.project || "Uploaded"),
-    category: String(raw?.category || (raw?.builtin ? "Characters" : "Models")),
+    category: String(raw?.category || "Models"),
     tags: [...new Set(raw?.tags || [])],
     rig,
     height_m: Number(raw?.height_m ?? raw?.height ?? 0) || 0,
@@ -266,18 +272,18 @@ function normalizeAsset(raw) {
     clips,
     thumb: raw?.thumb_url ? String(raw.thumb_url) : raw?.thumb ? String(raw.thumb) : "",
     path: raw?.path ? String(raw.path) : "",
-    builtin: Boolean(raw?.builtin || String(raw?.id || "").startsWith("builtin:")),
+    actionFiles: raw.action_files || [],
   };
 }
 
 function visibleNativeClips(asset) {
-  return asset?.builtin ? [] : asset?.clips || [];
+  return asset?.clips || [];
 }
 
 function formatDisplayPath(asset) {
   if (!asset) return "—";
   const raw = asset.path || asset.id || "—";
-  if (asset.builtin || !raw.includes("/")) return raw;
+  if (!raw.includes("/")) return raw;
   const projMarker = "/projects/";
   const idx = raw.indexOf(projMarker);
   if (idx >= 0) return raw.slice(idx + projMarker.length);
@@ -738,7 +744,7 @@ function initStudio() {
     rigFilters.value = state.filterRig;
     rigFilters.classList.toggle("filtered", state.filterRig !== "all");
     return pool.filter(a => state.filterRig === "all" || a.rig === state.filterRig)
-      .sort((a, b) => Number(a.builtin) - Number(b.builtin) || a.project.localeCompare(b.project)
+      .sort((a, b) => a.project.localeCompare(b.project)
         || a.category.localeCompare(b.category) || a.name.localeCompare(b.name, undefined, { numeric: true }));
   }
 
@@ -893,7 +899,7 @@ function initStudio() {
         group.className = "asset-group";
         group.setAttribute("role", "listbox");
         group.setAttribute("aria-label", `${project}: ${category}`);
-        details.open = Boolean(filtered || (expanded.get(key) ?? (asset.builtin || list.length <= 12)));
+        details.open = Boolean(filtered || (expanded.get(key) ?? (list.length <= 12 || asset === list[0])));
         if (!filtered) details.ontoggle = () => expanded.set(key, details.open);
         details.append(summary, group);
         frag.append(details);
@@ -1156,17 +1162,61 @@ function initStudio() {
     }
   }
 
+  function renderActions(asset) {
+    const links = byId("action-links"), events = byId("action-events");
+    links.replaceChildren();
+    events.replaceChildren();
+    const section = byId("section-actions");
+    section.classList.add("hidden");
+    if (!asset) return;
+    const peers = state.assets.filter(a => a.project === asset.project);
+    const link = (label, target) => {
+      const button = document.createElement("button");
+      button.className = "pill-option";
+      button.textContent = label;
+      button.disabled = !target;
+      button.title = target?.filename || "No unique source in this project";
+      if (target) button.onclick = () => selectAsset(target.id, {scrollIntoView:true});
+      links.append(button);
+    };
+    byId("action-title").textContent = asset.action ? "Participants" : "Actions";
+    if (asset.action) {
+      const files = new Set();
+      for (const {file,role} of asset.action.parts) {
+        if (file && files.has(file)) continue;
+        files.add(file);
+        const matches = peers.filter(a => a !== asset && file && a.filename === file);
+        link(file ? `${role} · ${file.replace(/\.glb$/i, "")}` : role, matches.length === 1 && matches[0]);
+      }
+      for (const {name,frame} of asset.action.events) {
+        if (!state.ready || frame > Math.round(asset.info.durations[0] * 60)) continue;
+        const button = document.createElement("button");
+        button.className = "pill-option";
+        button.textContent = `${name} · ${frame}`;
+        button.title = `Frame ${frame} · ${(frame/60).toFixed(3)} s`;
+        button.onclick = () => seek(frame/60);
+        events.append(button);
+      }
+    } else if (asset.filename && peers.filter(a => a.filename === asset.filename).length === 1) {
+      for (const a of peers) {
+        if (a !== asset && a.actionFiles.includes(asset.filename)) link(a.clips[0] || a.name, a);
+      }
+    }
+    section.classList.toggle("hidden", !links.childElementCount && !events.childElementCount);
+  }
+
   function renderInspector() {
     const asset = currentAsset();
     const rig = asset?.rig || "static";
-    const isHumanoid = rig === "humanoid";
+    const isHumanoid = rig === "humanoid" && !asset.action;
     const isStatic = !isHumanoid && !asset?.clips.length;
     const external = state.renderer === "F3D";
     const procedural = isHumanoid && !state.native_clip;
     const playable = state.ready && !isStatic && (procedural || asset.info.durations[state.native_index] > 0);
     renderFacts(asset);
+    renderActions(asset);
     renderer.value = state.renderer;
-    renderer.disabled = !state.ready || asset.builtin || procedural || state.view === 1;
+    renderer.disabled = !state.ready || procedural || state.view === 1;
     renderer.title = renderer.disabled ? "F3D requires a GLB in perspective view with no retargeting" : "Compare renderers";
     depth.classList.toggle("hidden", !external);
     depth.setAttribute("aria-pressed", String(state.depth));
@@ -1202,14 +1252,15 @@ function initStudio() {
     // Motion panel by rig type
     humanoidMotionList.classList.toggle("hidden", !isHumanoid || external);
     byId("preset-source").classList.toggle("hidden", !isHumanoid || external);
-    byId("preset-source").textContent = asset?.builtin ? "Procedural Blood" : "Retargeted humanoid";
+    byId("preset-source").textContent = "Retargeted humanoid";
     staticMotionNote.classList.toggle("hidden", !isStatic);
-    motionModeRow.classList.toggle("hidden", external || !playable);
+    motionModeRow.classList.toggle("hidden", external || !playable || Boolean(asset?.action));
     motionCaption.textContent = state.native_clip ? "Embedded GLB" : "";
     motionSeg.querySelector('[data-motion="0"]').textContent = procedural ? "Treadmill" : "In place";
     byId("ground-row").classList.toggle("hidden", !state.native_clip || !state.motion || external || !playable);
     ground.value = state.ground;
     byId("preview-note").textContent = asset?.morph ? "Morph targets unsupported in Blood." :
+      asset?.action ? "Recorded action · 60 fps. Event buttons pause on the recorded frame." :
       external ? "F3D · Source GLB only. No gameplay or Studio grid." :
       isStatic ? "" : !playable ? "No playable transform tracks." :
       `${procedural ? "Calibrated gait" : state.motion ? "Travel with following camera" : "Fixed grid · Original clip"} · 0.5 m grid. Studio preview only; gameplay excluded.`;
@@ -1360,8 +1411,8 @@ function initStudio() {
     activeFetchAbort = controller;
     const gen = host.nextLoadGen();
 
-    const cached = !asset.builtin ? getCachedGlb(asset.id) : null;
-    const needsFetch = !asset.builtin && !cached;
+    const cached = getCachedGlb(asset.id);
+    const needsFetch = !cached;
     let countedFetch = false;
 
     if (needsFetch) {
@@ -1430,15 +1481,11 @@ function initStudio() {
       asset.info = game;
       asset.tris = game.triangles;
       asset.rig = game.rig;
-      if (asset.builtin) {
-        asset.provenance = { modeling: "Blood procedural geometry", animation: "Blood procedural", execution: "Studio runtime", exporter: "Not applicable" };
-      } else {
-        asset.clips = game.native_clips;
-        if (state.native_index >= asset.clips.length || (asset.rig !== "humanoid" && state.native_index == null)) {
-          state.native_index = asset.clips.length ? 0 : null;
-        }
-        state.native_clip = asset.clips[state.native_index] || "";
+      asset.clips = game.native_clips;
+      if (asset.action || state.native_index >= asset.clips.length || (asset.rig !== "humanoid" && state.native_index == null)) {
+        state.native_index = asset.clips.length ? 0 : null;
       }
+      state.native_clip = asset.clips[state.native_index] || "";
       pushAllParams();
       state.ready = true;
       canvas.style.visibility = "";
@@ -1517,7 +1564,7 @@ function initStudio() {
         const uploadedIds = new Set(uploadedAssets.map((a) => a.id));
         state.assets = [...uploadedAssets, ...state.assets.filter((a) => !uploadedIds.has(a.id))];
         renderAssetGrid();
-        await refreshCatalog({ silent: true, preserveFallback: true });
+        await refreshCatalog({ silent: true });
         const targetId = state.assets.some((a) => a.id === firstUploadedId) ? firstUploadedId : state.assets[0]?.id;
         if (targetId) await selectAsset(targetId, { scrollIntoView: true });
       }
@@ -1696,8 +1743,12 @@ function initStudio() {
     renderInspector();
   }
   timeline.addEventListener("input", () => seek(Number(timeline.value)));
-  byId("previous-frame").onclick = () => seek(host.tell().game.time - 1 / 60);
-  byId("next-frame").onclick = () => seek(host.tell().game.time + 1 / 60);
+  function stepFrame(delta) {
+    const time = host.tell().game.time;
+    seek(currentAsset().action ? (Math.round(time * 60) + delta) / 60 : time + delta / 60);
+  }
+  byId("previous-frame").onclick = () => stepFrame(-1);
+  byId("next-frame").onclick = () => stepFrame(1);
   byId("restart").onclick = () => seek(0, state.paused);
   byId("loop").onclick = () => {
     state.loop = !state.loop;
@@ -1879,39 +1930,44 @@ function initStudio() {
       host?.trigger(CMD.HIT);
     } else if (lower === "r") {
       host?.trigger(CMD.RESET_CAMERA);
-    } else if (e.key >= "1" && e.key <= "5" && currentAsset()?.rig === "humanoid" && state.renderer === "Blood") {
+    } else if (e.key >= "1" && e.key <= "5" && currentAsset()?.rig === "humanoid" && !currentAsset().action && state.renderer === "Blood") {
       chooseClip(null, Number(e.key) - 1);
     }
   });
 
-  function applyCatalogData(data, { fallbackToBuiltin = false } = {}) {
+  function applyCatalogData(data) {
     const rawAssets = Array.isArray(data?.assets) ? data.assets : [];
     state.assets = rawAssets.map(normalizeAsset);
     state.projects = Array.isArray(data?.projects) ? data.projects.map(String) : [];
     state.folders = Array.isArray(data?.folders) ? data.folders.map(normalizeFolder) : [];
     state.vaultAvailable = Boolean(data?.vault_available);
     state.pickerSupported = Boolean(data?.picker_supported);
-    if (fallbackToBuiltin && !state.assets.length) {
-      state.assets = BUILTIN_ASSETS.map(normalizeAsset);
+    byId("empty-library").classList.toggle("hidden", Boolean(state.assets.length));
+    if (!state.assets.length) {
+      activeFetchAbort?.abort();
+      host?.nextLoadGen();
+      canvas.style.visibility = "hidden";
+      hideLoading();
     }
     renderFolders();
     renderAssetGrid();
   }
 
-  async function replaceCatalog(data, fallbackToBuiltin = true) {
+  async function replaceCatalog(data) {
     const previous = currentAsset()?.path;
     if (state.renderer === "F3D") useBlood();
     saveCurrentAssetState();
     clearGlbCache();
     state.ready = false;
     state.compareA = state.compareB = null;
-    applyCatalogData(data, { fallbackToBuiltin });
+    applyCatalogData(data);
     state.selectedId = state.assets.find(a => a.path === previous)?.id || state.assets[0]?.id || "";
     if (state.selectedId) await selectAsset(state.selectedId);
+    else renderInspector();
     if (thumbsEnabled) drainThumbQueue();
   }
 
-  async function refreshCatalog({ silent = false, preserveFallback = false } = {}) {
+  async function refreshCatalog({ silent = false } = {}) {
     if (!silent) {
       btnRefresh.classList.add("is-spinning");
       btnRefresh.disabled = true;
@@ -1923,7 +1979,7 @@ function initStudio() {
       });
       if (!resp.ok) throw new Error(`Refresh failed (${resp.status}).`);
       const data = await resp.json();
-      await replaceCatalog(data, !preserveFallback);
+      await replaceCatalog(data);
       return { ok: true, count: state.assets.length };
     } catch (err) {
       if (!silent) showError(err?.message || "Failed to refresh folders.");
@@ -2016,12 +2072,10 @@ function initStudio() {
       const resp = await fetch("/api/assets", { headers: authHeaders() });
       if (!resp.ok) throw new Error(`Catalog request failed (${resp.status}).`);
       const data = await resp.json();
-      applyCatalogData(data, { fallbackToBuiltin: true });
-    } catch {
-      applyCatalogData(
-        { assets: BUILTIN_ASSETS, projects: ["Built-in"], folders: [], vault_available: false, picker_supported: false },
-        { fallbackToBuiltin: true }
-      );
+      applyCatalogData(data);
+    } catch (err) {
+      applyCatalogData({});
+      showError(err.message);
     }
     state.selectedId = state.assets[0]?.id || "";
     renderInspector();

@@ -111,6 +111,25 @@ function fixture(rig, clips) {
       samplers: [{ input, output: add("VEC3", [0,0,0, i ? -.32 : .32,0,0]) }],
     }));
   }
+  if (rig === "action") {
+    doc.asset.extras.bloodStudio.action = {
+      version: 1, parts: [{role:"Arm",file:"rigid1.glb"},{role:"Dart",file:"static0.glb"}],
+      events: [{name:"Release",frame:22},{name:"Impact",frame:40}],
+    };
+    nodes.push({mesh:0, translation:[-.3,0,0], scale:[.35,.35,.35]});
+    doc.scenes[0].nodes.push(1);
+    const anim = doc.animations[0];
+    anim.name = "Throw";
+    anim.channels[0].target.node = 1;
+    const input = add("SCALAR",[0,22/60,39/60,40/60,1],{min:[0],max:[1]});
+    for (const [path,values] of [
+      ["translation",[-.3,.2,0, -.3,.2,0, .3,.2,0, .3,.2,0, .3,.2,0]],
+      ["scale",[0,0,0, .35,.35,.35, .35,.35,.35, 0,0,0, 0,0,0]],
+    ]) {
+      anim.channels.push({sampler:anim.samplers.length,target:{node:0,path}});
+      anim.samplers.push({input,output:add("VEC3",values),interpolation:"STEP"});
+    }
+  }
   if (skin) {
     // Original 4x4 PNG, red top half and green bottom half. Only the red
     // region should be sampled, including on the first frame after a reload.
@@ -577,11 +596,11 @@ async function main() {
 
     const catalogInfo = await cdp.evalJs(`(() => {
       const assets = window.__B3D_STUDIO.getAssets();
-      const builtinCount = assets.filter(a => a.builtin).length;
-      const nonBuiltinCount = assets.filter(a => !a.builtin).length;
+      const builtinCount = assets.filter(a => a.id.startsWith("builtin:")).length;
+      const nonBuiltinCount = assets.length - builtinCount;
       return { total: assets.length, builtinCount, nonBuiltinCount };
     })()`);
-    assert(catalogInfo.builtinCount >= 3, `Expected >= 3 built-in assets, got ${catalogInfo.builtinCount}`);
+    assert(catalogInfo.builtinCount === 0, "Removed samples returned to the catalog");
     assert(
       catalogInfo.nonBuiltinCount >= 1,
       `Expected auto-discovered examples/ assets, got ${catalogInfo.nonBuiltinCount}`
@@ -647,20 +666,18 @@ async function main() {
         const s = window.__B3D_STUDIO;
         const assets = s.getAssets();
         const first = assets[0];
-        const second = assets.find(a => !a.builtin) || assets[1];
+        const second = assets[1];
         if (!first || !second) throw new Error('Need at least 2 assets to test switching');
         await s.selectAsset(second.id);
         await s.selectAsset(first.id);
         await s.selectAsset(second.id);
         const stats = s.getCacheStats();
         await s.selectAsset(first.id);
-        return { firstId: first.id, secondId: second.id, secondBuiltin: Boolean(second.builtin), stats };
+        return { firstId: first.id, secondId: second.id, stats };
       })()`,
       { awaitPromise: true, timeoutMs: 30000 }
     );
-    if (!cacheRes.secondBuiltin) {
-      assert(cacheRes.stats.hits >= 1, `Expected GLB cache hit >= 1, got: ${JSON.stringify(cacheRes)}`);
-    }
+    assert(cacheRes.stats.hits >= 1, `Expected GLB cache hit >= 1, got: ${JSON.stringify(cacheRes)}`);
 
     const recipeMd = await cdp.evalJs(`window.__B3D_STUDIO.getRecipe()`);
     assert(typeof recipeMd === "string" && recipeMd.length > 0, "getRecipe() returned empty output");
@@ -699,6 +716,19 @@ async function main() {
     );
     assert(folderRes.remainingSaved === 0, `Expected 0 saved folders after remove, got ${folderRes.remainingSaved}`);
     report.steps.folders = folderRes;
+
+    const empty = makeTemp("studio-empty-");
+    await cdp.evalJs(`(async dir => {
+      const s = window.__B3D_STUDIO;
+      if (!(await s.addFolder(dir)).ok || s.getAssets().length || s.getState().ready ||
+          document.querySelector('#empty-library').classList.contains('hidden') || s.getRecipe()) {
+        throw new Error('Empty library retained a sample or the previous selection');
+      }
+      if (!(await s.removeFolder(dir)).ok || !s.getState().ready ||
+          !document.querySelector('#empty-library').classList.contains('hidden')) {
+        throw new Error('Could not recover from an empty library');
+      }
+    })(${JSON.stringify(empty)})`);
 
     // Wait for asset viewport to settle cleanly after folder restore.
     await waitForCondition(
@@ -852,9 +882,8 @@ async function main() {
       change('asset-search', 'pennant MACHINES');
       if (names().join() !== 'rigid1') throw new Error('Combined search failed');
       change('asset-search', '');
-      change('project-filter', 'Built-in');
-      if (names().length !== 3 || document.getElementById('tag-filter').value) throw new Error('Stale project filters');
       change('project-filter', '');
+      if (document.getElementById('tag-filter').value || document.querySelector('option[value="Built-in"]')) throw new Error('Stale project filters');
       return { projectCount: 5, brass: 2, brassRigid: 1 };`);
     await ui(`if (!s.tell().game.paused) click('#btn-play-pause'); click('[data-view="3"]')`);
     async function frame(label) {
@@ -886,13 +915,43 @@ async function main() {
       return x;
     }
     report.steps.motion = {};
-    await ui(`await s.selectAsset("builtin:sentinel"); click('[data-check="2"]'); seek(0)`);
+    await ui(`await s.selectAsset(s.getAssets().find(a=>a.name==='humanoid1').id);
+      click('[data-walk="2"]'); click('[data-check="2"]'); seek(0)`);
     const initial = await frame("procedural-start");
     await ui("seek(s.tell().game.duration * .33)");
     assert(initial !== await frame("procedural-stride"), "Procedural silhouette stayed still");
     await ui("seek(0)");
     assert(initial === await frame("procedural-return"), "Procedural seek changed the start pose");
-    await ui(`click('[data-check="0"]')`);
+    await ui(`click('[data-check="0"]'); click('#native-clips-list button')`);
+    fs.writeFileSync(path.join(fixtures,"throw.glb"),fixture("action",1));
+    const other = makeTemp("studio-elsewhere-");
+    fs.writeFileSync(path.join(other,"static0.glb"),fixture("static",0));
+    assert((await cdp.evalJs(`window.__B3D_STUDIO.addFolder(${JSON.stringify(other)})`)).ok, "Cannot mount second project");
+    await ui(`const parts = s.getAssets().filter(a=>a.name==='static0');
+      await s.selectAsset(parts.find(a=>a.project!==${JSON.stringify(project)}).id);
+      if (document.querySelector('#action-links button')) throw new Error('Action leaked across projects');
+      await s.selectAsset(parts.find(a=>a.project===${JSON.stringify(project)}).id);
+      click('#action-links button')`);
+    await waitForCondition(cdp, "recorded action", `window.__B3D_STUDIO.getState().ready &&
+      window.__B3D_STUDIO.getState().asset.category === 'Actions' && !!document.querySelector('#action-events button')`);
+    await ui(`click('#action-events button'); const g = s.tell().game;
+      if (!g.paused || Math.round(g.time*60)!==22 || !s.getRecipe().includes('"role": "Dart"')) throw new Error('Release missed');
+      click('#btn-save-a')`);
+    const release = await center("release");
+    await ui("click('#previous-frame')");
+    const before = await center("before");
+    await ui("click('#action-events button:last-child'); click('#previous-frame')");
+    const flight = await center("flight");
+    await ui("click('#next-frame')");
+    const impact = await center("impact");
+    assert(before > release + 15 && flight > impact + 15, `Dart visibility at release and impact: ${before}, ${release}, ${flight}, ${impact}`);
+    await ui(`click('[data-slot="A"]')`);
+    assert(Math.abs(await center("release-recall") - release) < .25, "Action recall lost release pose");
+    await ui(`click('#action-links button')`);
+    await waitForCondition(cdp, "back to arm", `window.__B3D_STUDIO.getState().ready &&
+      window.__B3D_STUDIO.getState().asset.name === 'rigid1' && !!document.querySelector('#action-links button')`);
+    report.steps.action = {before, release, flight, impact};
+    assert((await cdp.evalJs(`window.__B3D_STUDIO.removeFolder(${JSON.stringify(other)})`)).ok, "Cannot unmount second project");
     const checkF3D = Boolean(bundle) || process.env.B3D_STUDIO_F3D === "1";
     const chooseRenderer = value => ui(`const r = document.querySelector('#renderer');
       r.value = '${value}'; r.dispatchEvent(new Event('change'))`);

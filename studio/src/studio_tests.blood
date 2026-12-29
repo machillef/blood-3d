@@ -147,6 +147,9 @@ test "fast GLB JSON header inspection classifies static, custom, humanoid, compr
     let rigid_doc = "{\"meshes\":[{}],\"animations\":[{\"name\":\"Spin\"}]}"
     let .Some(rigid) = inspect_glb_json_bytes(std.bytes.of_str(rigid_doc), 0.0) else { assert false; return }
     assert rigid.rig == "rigid" && rigid.clips[0] == "Spin"
+    let take = "{\"meshes\":[{}],\"animations\":[{\"name\":\"Throw\"}],\"asset\":{\"extras\":{\"bloodStudio\":{\"action\":{\"version\":1,\"parts\":[{\"file\":\"dart.glb\"},{\"file\":\"../other.glb\"},{\"file\":\"dart.glb\"}]}}}}}"
+    let .Some(action) = inspect_glb_json_bytes(std.bytes.of_str(take), 0.0) else { assert false; return }
+    assert action.action_files.len() == 1 && action.action_files[0] == "dart.glb"
 
     let custom_doc = "{\"asset\":{\"version\":\"2.0\"},\"meshes\":[{\"primitives\":[{}]}],\"skins\":[{\"joints\":[0,1]}],\"nodes\":[{\"name\":\"tentacle_0\"},{\"name\":\"tentacle_1\"}],\"extensionsUsed\":[\"EXT_meshopt_compression\"],\"animations\":[{\"name\":\"\"}]}"
     let .Some(cinfo) = inspect_glb_json_bytes(std.bytes.of_str(custom_doc), 1.4) else { assert false; return }
@@ -203,8 +206,8 @@ fn export_single_model_glb(move model: b3d.Model, file_name: str, rig: bool) -> 
     b3d.write_glb_ex(scene, lib, cast, posed, b3d.ExportOptions { rig, cameras: false, lights: false })?
 }
 
-test "procedural builtin thumbnail produces valid PNG signature" {
-    let png = render_builtin_thumb("sentinel")
+test "procedural model thumbnail produces valid PNG signature" {
+    let png = render_model_thumb(b3d.build_biped(b3d.BipedStyle {}))
     assert png.len() > 100
     assert is_valid_png(png)
 }
@@ -268,11 +271,8 @@ fn run_loopback_scenarios(tmp_dir_path: str, cache_dir: str, port: u16, listener
 
     let config_path = std.path.join(tmp_dir_path, "cfg/studio-folders.json")
     let cat = build_catalog_ex([], true, cache_dir, config_path)
-    assert cat.assets.len() >= 3
     assert !cat.vault_available
-    assert find_asset_index(cat, "builtin:sentinel").is_some()
-    assert find_asset_index(cat, "builtin:heavy").is_some()
-    assert find_asset_index(cat, "builtin:stalker").is_some()
+    for a in cat.assets { assert !a.id.starts_with("builtin:") }
 
     let cfg = ServerConfig {
         port,
@@ -297,10 +297,10 @@ fn run_loopback_scenarios(tmp_dir_path: str, cache_dir: str, port: u16, listener
     let (h1c, _) = split_http_response(send_and_recv(port, trav, mut cat, cfg, listener)?)
     assert h1c.starts_with("HTTP/1.1 404")
 
-    // 1d. GET /api/asset/builtin:sentinel -> 400 Bad Request
+    // 1d. Removed sample -> 404
     let get_bi = std.bytes.of_str("GET /api/asset/builtin:sentinel HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\n\r\n")
     let (h1d, _) = split_http_response(send_and_recv(port, get_bi, mut cat, cfg, listener)?)
-    assert h1d.starts_with("HTTP/1.1 400")
+    assert h1d.starts_with("HTTP/1.1 404")
 
     // 1e. DELETE on /api/assets -> 405 Method Not Allowed
     let del_assets = std.bytes.of_str("DELETE /api/assets HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\n\r\n")
@@ -313,14 +313,12 @@ fn run_loopback_scenarios(tmp_dir_path: str, cache_dir: str, port: u16, listener
     assert h2.starts_with("HTTP/1.1 401")
     assert h2.contains("Cache-Control: no-store")
 
-    // 3. GET /api/assets -> 200 JSON with 3 builtins, folders, and picker_supported
+    // 3. GET /api/assets -> 200 JSON with only discovered assets and folders
     let get_assets = std.bytes.of_str("GET /api/assets HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\n\r\n")
     let (h3, b3) = split_http_response(send_and_recv(port, get_assets, mut cat, cfg, listener)?)
     assert h3.starts_with("HTTP/1.1 200")
     let j3 = std.text.from_utf8(b3)?
-    assert j3.contains("\"id\":\"builtin:sentinel\"")
-    assert j3.contains("\"id\":\"builtin:heavy\"")
-    assert j3.contains("\"id\":\"builtin:stalker\"")
+    assert !j3.contains("builtin:") && !j3.contains("\"Built-in\"")
     assert j3.contains("\"vault_available\":false")
     assert j3.contains("\"folders\":")
     assert j3.contains("\"picker_supported\":")
@@ -347,15 +345,10 @@ fn run_loopback_scenarios(tmp_dir_path: str, cache_dir: str, port: u16, listener
     assert h5.contains("X-Asset-Triangles: 1")
     assert has_glb_v2_magic(b5)
 
-    // 6. GET /api/thumb/builtin:sentinel?token=... -> 200 valid PNG + disk cache thumb_v2_builtin_sentinel.png
+    // 6. Removed sample thumbnails cannot leak back out of the disk cache.
     let get_th = std.bytes.of_str("GET /api/thumb/builtin:sentinel?token=$token HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n")
-    let (h6, b6) = split_http_response(send_and_recv(port, get_th, mut cat, cfg, listener)?)
-    assert h6.starts_with("HTTP/1.1 200")
-    assert h6.contains("Content-Type: image/png")
-    assert b6.len() > 100
-    assert is_valid_png(b6)
-    let bi_cache = std.path.join(cache_dir, "thumb_v2_builtin_sentinel.png")
-    assert (try std.sys.Fs.stat(bi_cache)) is .Ok(_)
+    let (h6, _) = split_http_response(send_and_recv(port, get_th, mut cat, cfg, listener)?)
+    assert h6.starts_with("HTTP/1.1 404")
 
     // 6b. GET /api/thumb/u0001 -> universal pure-Blood 3D thumb + disk cache thumb_v2_<cache_key>.png
     let get_u1_th = std.bytes.of_str("GET /api/thumb/u0001 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Studio-Token: $token\r\n\r\n")
@@ -475,7 +468,7 @@ fn run_loopback_scenarios(tmp_dir_path: str, cache_dir: str, port: u16, listener
     assert j12.contains("\"path\":\"\"")
 }
 
-test "loopback TCP integration covers auth, catalog, upload, asset fetch, and builtin thumb" {
+test "loopback TCP integration covers auth, catalog, upload, asset fetch, and thumbnails" {
     provide { std.sys.Host } {
         let tmp = std.r#test.TempDir.with_prefix("b3d-studio-test-")?
         let tmp_dir_path = tmp.path()
