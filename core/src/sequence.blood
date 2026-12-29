@@ -329,7 +329,7 @@ priv fn Measurements.report(move m: Measurements, ticks: [u64], expect: std.json
     (move out).put("pairs", count(m.pairs)).put("triplets", count(m.triplets)).put("errors", count(errors)).put("metrics", (move metrics).done()).done()
 }
 
-fn sequence(args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+fn sequence_reply(args: std.json.Value) -> Reply needs { std.sys.Fs } fails { Fault } {
     if args is .Object { keys, values } {
         let seen = Set.new<str>()
         for i in 0..keys.len() {
@@ -381,11 +381,18 @@ fn sequence(args: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails {
         }
     }
     let held = [same.contains(t) for t in c.ticks]
+    let preview = at(args,"preview").as_u64() ?? std.u64.MAX
+    if args.get_view("preview").is_some() && !c.ticks.contains(preview) { fail bad("sequence: preview must be a captured tick") }
     let m = measure(c, folder(path), box, side, cut, held, actors)?
+    let picture: Option<image.Image> = .None
+    for i in 0..c.ticks.len() {
+        if c.ticks[i] == preview { picture = .Some(c.png(folder(path),i,lit_png(i))?) }
+    }
     if stamp_of(path) != stamp { fail capture_error("report changed during review") }
     let out = obj().put("report", text(path)).put("images_checked", flag(true)).put("htmlSha256", text(c.html))
         .put("replaySha256",if c.replay == "" { .Null } else { text(c.replay) }).put("replay_pinned",flag(replay_pinned))
         .put("html_pinned", flag(html_pinned)).put("ticks_pinned", flag(ticks_pinned)).put("ticks", list([count(t) for t in c.ticks]))
         .put("clip", c.clip.json()).put("region", text(name)).put("box", box.json()).put("tile", count(side)).put("cuts", list(cuts)).put("holds",list(holds))
-    (move m).report(c.ticks, expect, move out)?
+    if preview != std.u64.MAX { out = (move out).put("preview",count(preview)) }
+    Reply { data: (move m).report(c.ticks, expect, move out)?, picture }
 }

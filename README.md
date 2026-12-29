@@ -32,6 +32,7 @@ From the engine checkout:
 
 - **Preview animations** in Blood Studio: `tools/blood-studio.sh examples/observatory`.
 - **Inspect a model** or [check its textures and rig](docs/asset-audit.md) with the [CLI or MCP](docs/SKILL.md).
+- **Play a trusted external game** with [guide, play and sequence](docs/SKILL.md#play-an-external-game).
 - **Compare frames** with the [replay checks](docs/sequence.md) or explore [lighting and materials](docs/rendering.md).
 
 For the native tools, add X11 development headers, `curl` and `unzip`.

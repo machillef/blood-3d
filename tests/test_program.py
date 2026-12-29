@@ -1116,7 +1116,8 @@ class Doors(Program):
         listed = json.loads(subprocess.run([PROGRAM, "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True).stdout)["result"]["tools"]
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
-        self.assertEqual(len(listed), 22)
+        self.assertEqual(len(listed), 23)
+        self.assertFalse(next(t for t in listed if t["name"] == "play")["annotations"]["readOnlyHint"])
         transform = next(t for t in listed if t["name"] == "transform")["inputSchema"]["properties"]
         triple = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
         self.assertEqual(transform["grow"]["anyOf"], [triple, {"type": "number"}])
@@ -1282,6 +1283,10 @@ class Sequence(Program):
         result = self.both(actors=rules)
         self.assertEqual(result["errors"], 4)
         actors = result["actors"]
+        self.assertEqual(actors["firstFindingTick"], 7)
+        self.assertIn("game rules", actors["nextCheck"])
+        self.assertIsNone(self.both(actors={})["actors"]["firstFindingTick"])
+        self.both(ok=False, preview=4)
         self.assertEqual([(r["tick"], r["code"]) for r in actors["findings"]],
                          [(7, "foot_y"), (8, "weak_edge"), (8, "fx_change"), (8, "low_contribution")])
         self.assertEqual(actors["largestFxChange"]["meanRgbGap"], 245)
@@ -1316,6 +1321,7 @@ class Sequence(Program):
         self.report.write_text(json.dumps(report))
         findings = self.both(actors=dict(required_tracks=[11]))["actors"]["findings"]
         self.assertEqual([(r["track"], r["code"]) for r in findings], [(11, "missing_track"), (22, "not_submitted")])
+        self.assertIn("draw list", self.both(actors={})["actors"]["nextCheck"])
         for key, value in [("foot_y", [1, 0]), ("required_tracks", [22, 22]), ("min_visible", None),
                            ("max_fx", 256), ("min_contribution", -1), ("moving_rig", "yes"), ("max_step", -1),
                            ("max_occlusion", 1.5), ("min_target", 2.5), ("min_fraction", 1.1), ("anchor_rect", [0, .1, 1, .1])]:

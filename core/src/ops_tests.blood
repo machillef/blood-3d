@@ -1,7 +1,7 @@
 /// Commands through both doors, in a file system kept in memory.
 namespace b3d
 
-fn send(mut s: Session, name: str, args: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, Gpu } {
+fn send(mut s: Session, name: str, args: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
     let answer = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")) ?? .Null
     let result = at(answer, "result")
     js(word(at(result, "content").at(0) ?? .Null, "text"))
@@ -20,7 +20,7 @@ const STEPS: [(str, str); 11] = [
     ("export", "{\"scene\":\"D/s.json\",\"out\":\"D/s.glb\"}"), ("inspect", "{\"scene\":\"D/s.glb\"}")
 ]
 test "MCP and the command line give the same answers and the same files" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, NoGpu } {
         let session = Session.new()
         for (name, args) in STEPS {
             let mine = run(mut Session.new(), name, js(args.replace("D/", "/a/")))?.data.encode()
@@ -100,13 +100,16 @@ test "a changed GLB is read again, and a skinned one is posed and exported" {
 }
 
 test "the tool table is sound" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, NoGpu } {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, NoGpu } {
         let s = Session.new()
+        let empty = send(mut s,"guide",r#"{"topic":"project"}"#)
+        assert at(empty,"playEnabled").as_bool() == .Some(false) && at(empty,"missing").len() > 0
+        assert word(at(send(mut s,"play",r#"{"test":"sample"}"#),"error"),"code") == "play_disabled"
         let listed = at(at(respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")) ?? .Null, "result"), "tools")
         let shared = tools()
         assert listed.len() == shared.len()
         assert std.text.join([t.name.clone() for t in table(OPEN)], " ") == "watch view"
-        assert std.text.join([t.name.clone() for t in shared], " ") == "guide open inspect edit add update remove transform camera light environment step validate render turnaround filmstrip audit save export pace sequence usage"
+        assert std.text.join([t.name.clone() for t in shared], " ") == "guide open inspect edit add update remove transform camera light environment step validate render turnaround filmstrip audit save export pace play sequence usage"
         for t in shared {
             assert t.says.len() > 10 && !t.says.contains("'do'")
             for a in t.args { let k = a.kind; assert a.says.len() > 4 && (k == "text" || k == "number" || k == "flag" || k == "vec" || k == "list" || k == "object") }

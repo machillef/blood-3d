@@ -56,6 +56,41 @@ with tempfile.TemporaryDirectory() as folder:
                        env={**os.environ, "B3D_CC": os.environ.get("BLOOD_CC", "clang")})
     run("./build.sh", "cli")
     program.PROGRAM = "build/blood-3d"
+    trusted = dict(os.environ, B3D_PLAY_ROOT=os.getcwd())
+
+    def call(name, **params):
+        result, = program.mcp([(name, params)], env=trusted)
+        assert not result.get("isError"), result
+        return json.loads(result["content"][0]["text"])
+
+    guide = call("guide", topic="project")
+    assert guide == program.cli("guide", "--topic", "project", env=trusted)
+    assert guide["playEnabled"] and guide["sceneLoaded"] and not guide["missing"]
+    assert any("standing still loses" in name for name in guide["ruleTests"])
+    assert not program.cli("guide", "--topic", "project", env=dict(trusted, B3D_PLAY_ROOT=""))["playEnabled"]
+    try:
+        Path("package.lock").write_text("Lock { deps: [] }\n")
+        stale = call("guide", topic="project")
+        assert not stale["playEnabled"] and "package.lock" in stale["start"], stale
+        answer, = program.mcp([("play", {"test": "standing still"})], env=trusted)
+        assert answer["isError"] and "play_unavailable" in answer["content"][0]["text"]
+    finally:
+        Path("package.lock").write_bytes(lock)
+    denied = program.cli("play", "--test", "standing still", ok=False,
+                         env=dict(trusted, B3D_PLAY_ROOT=folder))
+    assert denied["error"]["code"] == "play_disabled", denied
+    for invalid in ({"actions": []}, {"actions": [{"ticks": 1, "eval": "noop"}]},
+                    {"actions": [{"ticks": 1, "click": "a", "key": "a"}]},
+                    {"actions": [{"ticks": 1, "pointer": [1280, 720]}]},
+                    {"keys": "3 a", "at": [2, 1]}, {"script": "../outside.keys", "at": [0, 1]},
+                    {"test": "standing still", "keys": "1"}):
+        answer, = program.mcp([("play", invalid)], env=trusted)
+        assert answer["isError"], answer
+    assert call("play", test="not an existing game test")["status"] == "inconclusive"
+    selected = call("play", test="standing still loses")
+    assert selected["status"] == "passed" and selected["counts"]["executed"] == 1, selected
+    assert selected["workspace"]["revision"] == head.decode().strip()
+    assert selected["workspace"]["lockSha256"] == hashlib.sha256(lock).hexdigest()
     # Reuse the consumer's fresh binary for the headless CLI/MCP regressions.
     subprocess.run([sys.executable, ROOT / "tests/test_program.py", "Sequence", "-v"],
                    env={**os.environ, "B3D": str(Path(program.PROGRAM).resolve())}, check=True)
@@ -192,6 +227,25 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert report["quality"] == "ultra"
         assert report["sceneSizes"] == [[2560, 1440]] * 5, report["sceneSizes"]
         assert report["cameraMatch"] and report["nativeMatch"] and report["frames"][-1]["game"] == won["game"]
+        # A stale standalone page must never be replayed, even when the game sources are unchanged.
+        page.write_bytes(b"stale")
+        played = call("play", keys=keys, at=[0, 60, 185, 310, 435], inspect="hero")
+        assert played["input"] == "script" and played["frames"][-1]["game"] == won["game"], played
+        assert played["sequence"]["html_sha256"] == hashlib.sha256(page.read_bytes()).hexdigest()
+        assert played["sequence"]["replay_sha256"] == report["replaySha256"]
+        reviewed = call("sequence", **played["sequence"])
+        assert reviewed["errors"] == 0 and reviewed["actors"]["samples"] == 5, reviewed
+        steps = [dict(key=k, ticks=t) for k, t in zip("awds", [60, 125, 125, 125])]
+        steps += [dict(click="Play again", ticks=1), dict(move=[640, 360], ticks=1),
+                  dict(pointer=[640, 360], ticks=1)]
+        live = program.cli("play", "--actions", json.dumps(steps), env=trusted)
+        assert live["input"] == "page" and live["frames"][4]["game"] == won["game"], live
+        assert any(c["name"].startswith("Play again") and not c["disabled"] for c in live["frames"][4]["controls"])
+        assert live["frames"][5]["game"]["phase"] == "play" and live["frames"][5]["game"]["gems"] == 0
+        assert live["frames"][-1]["recipient"] == "gl", live
+        assert live["sequence"]["report"] != played["sequence"]["report"]
+        preview, = program.mcp([("sequence", {**live["sequence"], "preview": 435})])
+        assert preview["content"][1]["mimeType"] == "image/jpeg", preview["content"][0]
         # A state-only replay over an old directory must not endorse stale pictures.
         shutil.copytree("build/run", "build/before")
         compare = [sys.executable, "engine/tools/compare-frames.py", "build/before", "build/run", "--limit", "0"]
