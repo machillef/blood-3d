@@ -28,7 +28,7 @@ function run(program, args) {
 }
 
 function needsClang(output) {
-  check(!output.includes("could not start clang"),
+  check(!/could not start \S*clang/.test(output),
     "Compiling a game needs Clang 16 or later and wasm-ld. Install the packages clang and lld, then try again");
 }
 
