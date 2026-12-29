@@ -14,7 +14,7 @@ if [[ ${1:-} == --game ]]; then
   targets=("$name:$name")
   if (( $# > 1 )) && [[ $1 =~ ^(restore|cli)$ ]]; then echo "$1 takes no extra arguments" >&2; exit 1; fi
   case ${1:-} in
-    cli) targets=(b3d_app:blood-3d); shift ;;
+    cli) targets=(b3d_cli:blood-3d); shift ;;
     web)
       shift
       if (( $# > 1 )) || [[ $# == 1 && $1 != --repack ]]; then echo "usage: ./build.sh web [--repack]" >&2; exit 1; fi
@@ -23,7 +23,7 @@ if [[ ${1:-} == --game ]]; then
   esac
 else
   cd "$engine"
-  targets=(b3d_app:blood-3d)
+  targets=(b3d_cli:blood-3d)
   for file in games/*/package.blood; do
     [[ -f $file ]] || continue
     folder=${file%/*}

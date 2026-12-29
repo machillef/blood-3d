@@ -2,7 +2,7 @@
 
 ## From an empty directory
 
-Use Linux, Git, Bash, Blood 0.0.25, clang, LLD (`wasm-ld`), curl,
+Use Linux, Git, Bash, Blood 0.0.26, clang, LLD (`wasm-ld`), curl,
 unzip and X11 development headers. A native window also needs X11
 and a Vulkan driver. Scripted play without pictures needs neither a
 display nor a GPU. The first dependency fetch needs network access.
@@ -173,11 +173,9 @@ node engine/tools/web-frame.mjs dist/moonrunner.html build/replay --native build
 
 ## Try an engine change
 
-Blood 0.0.25 can fetch individual Git packages. The complete hosts also
-use the native SDK, the browser template and the packer. The game pins
-the whole repository once and lists just `engine/core`, `engine/app`,
-`engine/web` and `engine/pack` as workspace members alongside its own
-three packages. Blood's lock covers the remaining package dependencies.
+The game pins one engine commit. Its workspace includes `engine/core`,
+`engine/app`, `engine/cli`, `engine/web` and `engine/pack` alongside the
+three game packages. Blood's lock covers the remaining dependencies.
 
 Use a clean submodule. Set `REV` to the full engine commit you want to
 test. To try an unpublished commit replace `origin` with the path to your
@@ -187,6 +185,8 @@ engine checkout. Normal builds leave this selection alone.
 git -C engine status --short
 git -C engine fetch origin "$REV"
 git -C engine switch --detach FETCH_HEAD
+# For a Blood upgrade, align the game toolchain with engine/workspace.blood
+# and run blood pkg lock before the checks below.
 ./build.sh check
 ./build.sh test
 ./build.sh
@@ -194,9 +194,8 @@ git -C engine switch --detach FETCH_HEAD
 git add engine
 ```
 
-If the engine changes Blood dependencies, align the workspace's Blood
-version, run `blood pkg lock` and review the lock diff as well. Run your
-game's integration tests before committing the pin. To abandon a trial
+Review the lock diff and run the game's integration tests before committing
+the pin, workspace and lock together. To abandon a trial
 before staging, `./build.sh restore` checks out the recorded gitlink.
 After staging, use `git restore --staged engine` first. Save any changes
 inside the submodule before switching.

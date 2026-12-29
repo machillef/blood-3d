@@ -399,7 +399,7 @@ try {
         window.__B3D.advance(0, true);
         return window.__B3D.targets()[2];
       });
-      assert.deepEqual(size, [width, height]);
+      assert.deepEqual(size, [width * 2, height * 2]); // Ultra supersamples both probe viewports.
       const box = await caption.boundingBox();
       assert.ok(box && box.x >= 0 && box.x + box.width <= width && box.y >= 0 && box.y + box.height <= height);
     }

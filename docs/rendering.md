@@ -242,8 +242,11 @@ trial also leaves the game intact.
 
 ## Choosing a WebGL preset
 
-Use the selector in the browser or call `__B3D.quality("high")` before
-the next draw. The world keeps the window aspect ratio and the HUD stays
+Blood Studio and `#manual` start on Ultra. Use `--quality ultra` with
+`web-frame.mjs` to request it explicitly, including on older builds.
+Normal play starts on Auto or the player's saved preset. Use the selector
+or call `__B3D.quality("ultra")` before the next draw.
+The world keeps the window aspect ratio and the HUD stays
 at display resolution. At 16:9 the fixed presets have these budgets.
 
 | Preset | World pixels | Sun map | Bloom levels | Additional lighting when enabled in the scene |

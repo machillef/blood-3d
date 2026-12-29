@@ -440,14 +440,14 @@ pub fn Stage.snapshot(s: Stage, hash: str, move game: std.json.Value) -> Obj {
 }
 
 /// Plays a script and tells how the game stands. Saves a picture of the end when `out` names a file.
-pub fn rehearse<G: Game>(path: str, script: str, out: str) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
+pub fn rehearse<G: Game + std.Storable>(path: str, script: str, out: str) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
     let s = Stage.open(path)?
     s.replay<G>(script, out, [])?
 }
 /// With no offsets, return the final state. Otherwise visit the requested
 /// offsets in a single run and stop at the last, even part way through a
 /// held key. Only the last pose needs a GPU if a picture was requested.
-pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
+pub fn Stage.replay<G: Game + std.Storable>(mut s: Stage, script: str, out: str, offsets: [u64]) -> std.json.Value needs { std.sys.Fs, Gpu } fails { Fault } {
     let (state, _) = s.play_script<G>(script, offsets, Input {}.aspect)?
     if out != "" { s.save_frame(out,1280,720,false)? }
     state
@@ -455,7 +455,7 @@ pub fn Stage.replay<G: Game>(mut s: Stage, script: str, out: str, offsets: [u64]
 
 /// Drive gameplay without a renderer. The host can use the final pointer
 /// position and the same aspect ratio to lay out a replay picture.
-pub fn Stage.play_script<G: Game>(mut s: Stage, script: str, offsets: [u64], aspect: f32) -> (std.json.Value, math.Vec2) fails { Fault } {
+pub fn Stage.play_script<G: Game + std.Storable>(mut s: Stage, script: str, offsets: [u64], aspect: f32) -> (std.json.Value, math.Vec2) fails { Fault } {
     if !aspect.is_finite() || aspect <= 0.0 { fail bad("expected a positive aspect ratio") }
     let actions = moves(script)?
     let stop: u64 = 0
@@ -466,7 +466,7 @@ pub fn Stage.play_script<G: Game>(mut s: Stage, script: str, offsets: [u64], asp
     if offsets.len() > 0 { stop = offsets[offsets.len()-1] }
     let frames: Vec<std.json.Value> = []
     let elapsed: u64 = 0
-    let g = G.start(mut s)?
+    let g = Game.start<G>(mut s)?
     let before: Vec<u8> = []
     let mouse = Input {}.mouse
     for a in actions {

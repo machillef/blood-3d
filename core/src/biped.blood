@@ -1874,26 +1874,16 @@ priv fn bp_sole_verts(m: Model, foot_b: u64, toe_b: u64) -> Vec<(u64, u64, u64)>
     out
 }
 
-priv fn bp_eval_sole(m: Model, joints: [math.Transform], verts: [(u64, u64, u64)]) -> (f32, math.Vec3) {
+priv fn bp_eval_sole(m: Model, joints: [math.Transform], verts: [(u64, u64, u64)]) -> f32 {
+    if verts.len() == 0 { return 0.0 }
     let min_y = 1.0e30f32
-    let pts: Vec<math.Vec3> = []
     for (mi, pi, vi) in verts {
         let p = m.meshes[mi].parts[pi]
         let draw = Draw { node: 0, model: 0, mesh: mi, part: pi, world: math.Transform.IDENTITY, joints: .Some(0) }
         let at = spot(draw, p, joints, vi)
         if at.y < min_y { min_y = at.y }
-        pts.push(at)
     }
-    if pts.len() == 0 { return (0.0, math.Vec3.ZERO) }
-    let sum = math.Vec3.ZERO
-    let cnt: u64 = 0
-    for pt in pts {
-        if pt.y <= min_y + 0.015 {
-            sum = sum.add(pt)
-            cnt += 1
-        }
-    }
-    (min_y, if cnt > 0 { sum.scale(1.0 / cnt.to_f32()) } else { pts[0] })
+    min_y
 }
 
 /// Evaluates planted-foot stride speed (Panacea least-squares), Foot-Skating Ratio (FSR),
@@ -1943,8 +1933,8 @@ pub fn calibrate_gait(m: Model, clip_name: str, samples: u64) -> GaitMetrics {
             let sk = m.skins[si]
             for j in 0..sk.joints.len() { joints.push(bones[sk.joints[j]].mul(sk.inverse[j])) }
         }
-        let (l_min, _l_patch) = if l_sole.len() > 0 { bp_eval_sole(m, joints, l_sole) } else { (bones[lf_b].translation.y, bones[lf_b].translation) }
-        let (r_min, _r_patch) = if r_sole.len() > 0 { bp_eval_sole(m, joints, r_sole) } else { (bones[rf_b].translation.y, bones[rf_b].translation) }
+        let l_min = if l_sole.len() > 0 { bp_eval_sole(m, joints, l_sole) } else { bones[lf_b].translation.y }
+        let r_min = if r_sole.len() > 0 { bp_eval_sole(m, joints, r_sole) } else { bones[rf_b].translation.y }
         ts.push(t); ly.push(l_min); ry.push(r_min)
         lp.push(bones[lf_b].translation)
         rp.push(bones[rf_b].translation)

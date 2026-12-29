@@ -15,7 +15,7 @@ fi
 case " std core app web pack math image main test as break const continue defer effect else enum extern fails false fn for if impl in let match mut namespace needs priv provide pub return self struct trait true type use where while " in
   *" $name "*) echo "\"$name\" is a reserved word. Pick another name." >&2; exit 1 ;;
 esac
-packages=(core app web pack)
+packages=(core app cli web pack)
 if [[ -z $dest ]]; then packages+=(games); fi
 for taken in "$name" "${name}_rules" "${name}_web"; do
   if [[ -z $dest && -e games/$name ]] || grep -rqs --include=package.blood "name: \"$taken\"" "${packages[@]}"; then
@@ -60,11 +60,13 @@ if [[ -n $dest ]]; then
   git submodule absorbgitdirs engine
   game=game
   starter=engine/games/starter
-  cat > workspace.blood <<'EOF'
+  # Use the pinned engine's compiler, even if the source checkout has local edits.
+  pin=$(grep -E '^ +toolchain: "[0-9]+\.[0-9]+\.[0-9]+"$' engine/workspace.blood)
+  cat > workspace.blood <<EOF
 Workspace {
-    toolchain: "0.0.25"
+$pin
     members: [
-        "engine/core", "engine/app", "engine/web", "engine/pack"
+        "engine/core", "engine/app", "engine/cli", "engine/web", "engine/pack"
         "game", "game/rules", "game/web"
     ]
 }

@@ -542,7 +542,8 @@ class Pictures(Program):
         self.assertLess(sum(p[75][80]), sum(p[75][8]))
         self.assertEqual(first.read_bytes(), self.draw("again.png").read_bytes(), "two runs draw the same picture")
         cli("update", self.scene, "--id", "ball", "--hidden")
-        self.assertLess(max(pixels(self.draw())[48][80]) - min(pixels(self.draw())[48][80]), 40)
+        hidden = pixels(self.draw())[48][80]
+        self.assertLess(max(hidden) - min(hidden), 40)
 
     def test_light_and_material_reach_the_picture(self):
         glow = {**BALL, "material": {"color": "#000000", "glow": "#20ff20", "strength": 2}}
@@ -924,8 +925,9 @@ class Pictures(Program):
         before, plain = self.scene.read_text(), self.draw().read_bytes()
         self.assertNotIn("look", json.loads(before)["environment"])
         cli("environment", self.scene, "--look", "filmic")
-        p = pixels(self.draw())
-        self.assertNotEqual(plain, self.draw().read_bytes())
+        filmic = self.draw()
+        p = pixels(filmic)
+        self.assertNotEqual(plain, filmic.read_bytes())
         self.assertTrue(p[48][80][0] > 1.5 * p[48][80][1], "red stays red")
         cli("environment", self.scene, "--look", "neutral")
         self.assertEqual((before, plain), (self.scene.read_text(), self.draw().read_bytes()))

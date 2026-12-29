@@ -141,7 +141,6 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
   let appliedW = 0;
   let appliedH = 0;
   let viewMode = 0;
-  let qualityIdx = 2;
   let hovered = null;
   let lightingPatch = null;
   let patchError = "";
@@ -592,7 +591,7 @@ export function createStudioHost(canvas, { onError = null, onReady = null } = {}
       autoCanvas = automatic;
       canvas.style.transform = canvas.width === w && canvas.height === h ? "" : `scale(${canvas.width / w},${canvas.height / h})`;
     },
-    gl_quality: () => qualityIdx,
+    gl_quality: () => 3, // Ultra
     gl_view: () => viewMode,
     gl_study(dest, n) {
       if (n) u8v(dest, n).set(inspection);

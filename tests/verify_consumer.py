@@ -48,6 +48,9 @@ with tempfile.TemporaryDirectory() as folder:
     run("./build.sh", "restore")
     run("./build.sh", "check")
     run("./build.sh", "test")
+    # Blood probes the compiler before deciding whether it can reuse native objects.
+    subprocess.run(["engine/tools/cc", "-v"], check=True, capture_output=True,
+                   env={**os.environ, "B3D_CC": os.environ.get("BLOOD_CC", "clang")})
     run("./build.sh", "cli")
     program.PROGRAM = "build/blood-3d"
     # Reuse the consumer's fresh binary for the headless CLI/MCP regressions.
@@ -183,7 +186,8 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert report["htmlSha256"] == hashlib.sha256(original).hexdigest()
         assert report["nativeSha256"] == hashlib.sha256(Path("build/probe").read_bytes()).hexdigest()
         assert report["replaySha256"] == hashlib.sha256(keys.encode()).hexdigest() and report["checkpointSha256"] is None
-        assert report["sceneSizes"] == [[1280, 720]] * 5, report["sceneSizes"]
+        assert report["quality"] == "ultra"
+        assert report["sceneSizes"] == [[2560, 1440]] * 5, report["sceneSizes"]
         assert report["cameraMatch"] and report["nativeMatch"] and report["frames"][-1]["game"] == won["game"]
         # A state-only replay over an old directory must not endorse stale pictures.
         shutil.copytree("build/run", "build/before")
@@ -200,8 +204,9 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         failed = subprocess.run(compare, capture_output=True, text=True)
         assert failed.returncode and "frame 1 has a different sprite hash" in failed.stderr, failed
         run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
-            "--keys", keys, "--states", "--at", "0,60,185,310,435", "--motion", "reduced", "--native", "build/probe")
+            "--keys", keys, "--states", "--at", "0,60,185,310,435", "--motion", "reduced", "--quality", "medium", "--native", "build/probe")
         reduced = json.loads(Path("build/run/report.json").read_text())
+        assert reduced["quality"] == "medium"
         assert reduced["motion"] == "reduced" and reduced["nativeMatch"] and reduced["cameraMatch"]
         assert all(f["reducedMotion"] for f in reduced["frames"])
         assert [f["game"] for f in reduced["frames"]] == [f["game"] for f in report["frames"]]
