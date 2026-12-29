@@ -1,0 +1,214 @@
+/// Connects coding agents in the current project to this program. Each client starts `blood-3d mcp`
+/// with the user's permissions, so an update is a new program at the same path and a reconnect.
+namespace b3d
+
+const SETUP: str = "blood-3d install-mcp [--clients codex claude agy opencode] [--read-only] [--dry-run | --check | --uninstall]
+
+Connects agents in the current project to this program. Run it from the project directory.
+--clients    the clients to connect, by default the ones on PATH
+--read-only  leave out tools that write files or run project code
+--dry-run    show the changes only
+--check      start the registered server and list what works
+--uninstall  remove the entries
+"
+
+/// A client, its project settings and the tables around our entry.
+priv struct Client { name: str, file: str, tables: Vec<str> }
+priv fn clients() -> Vec<Client> {
+    [
+        Client { name: "codex", file: ".codex/config.toml", tables: ["mcp_servers"] }
+        Client { name: "claude", file: ".mcp.json", tables: ["mcpServers"] }
+        Client { name: "agy", file: ".agents/mcp_config.json", tables: ["mcpServers"] }
+        Client { name: "opencode", file: "opencode.json", tables: ["mcp", "servers"] }
+    ]
+}
+priv fn refuse(says: str, hint: str = "") -> Fault { Fault { code: "installer", says: says.clone(), hint: hint.clone() } }
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+priv fn settings_text(file: str) -> str needs { std.sys.Fs } fails { Fault } {
+    for path in [folder(file), file.clone()] {
+        if path != "" && (try std.sys.Fs.lstat(path)).ok() is .Some(s) && s.kind == .Symlink {
+            fail refuse("$path is a link to other settings", "Add blood-3d there yourself. See docs/mcp.md.")
+        }
+    }
+    if !there(file) { return "" }
+    try { std.sys.Fs.read_text(file)? } catch { _ => fail refuse("cannot read $file") }
+}
+fn settings_of(file: str, body: str) -> std.json.Value fails { Fault } {
+    if body.trim() == "" { return obj().done() }
+    let v = try {
+        if file.ends_with(".toml") { std.json.Value.parse(toml.encode_json(toml.parse(body)?, false))? } else { std.json.Value.parse(body)? }
+    } catch { _ => fail refuse("$file is not valid", "Fix the file first. Nothing was changed.") }
+    if !v.is_object() { fail refuse("expected an object in $file") }
+    v
+}
+
+/// `v` with the member at `path` replaced, or removed with its empty tables when `entry` is null.
+fn with_entry(v: std.json.Value, path: [str], entry: std.json.Value) -> std.json.Value fails { Fault } {
+    if path.len() == 0 { return entry.clone() }
+    let .Object { keys, values } = v else { fail refuse("expected an object around \"${path[0]}\" in the client settings") }
+    let o = obj()
+    let found = false
+    for i in 0..keys.len() {
+        if keys.get(i) != path[0] { o = (move o).put(keys.get(i), values.get(i).clone()); continue }
+        if found { fail refuse("\"${path[0]}\" appears twice in the client settings") }
+        found = true
+        let next = with_entry(values.get(i), path[1..], entry)?
+        if !entry.is_null() || !(next.is_null() || next.is_object() && next.len() == 0) { o = (move o).put(path[0], next) }
+    }
+    if !found && !entry.is_null() { o = (move o).put(path[0], with_entry(obj().done(), path[1..], entry)?) }
+    (move o).done()
+}
+
+priv fn texts(v: std.json.Value) -> Vec<str> { [w.as_str() ?? "" for w in items(v)] }
+fn command_of(entry: std.json.Value) -> Vec<str> {
+    let command = at(entry, "command")
+    if command.is_array() { return texts(command) }
+    let all: Vec<str> = [command.as_str() ?? ""]
+    for w in items(at(entry, "args")) { all.push(w.as_str() ?? "") }
+    all
+}
+/// Installations before 2026-12-30 started a sandbox through `install_mcp.py --serve`.
+fn ours(command: [str]) -> bool {
+    let n = command.len()
+    n > 1 && (std.path.file_name(command[0]) ?? "") == "blood-3d" && command[1] == "mcp"
+        || n > 1 && (std.path.file_name(command[n - 2]) ?? "") == "install_mcp.py" && command[n - 1] == "--serve"
+}
+
+/// Our entry in these settings, or null. Refuses one that starts something else.
+fn entry_in(c: Client, body: str) -> std.json.Value fails { Fault } {
+    let v = settings_of(c.file, body)?
+    for t in c.tables { v = at(v, t) }
+    let entry = at(v, "blood-3d")
+    if !entry.is_null() && !ours(command_of(entry)) {
+        fail refuse("Existing blood-3d entry in ${c.file} starts something else", "Rename or remove it first.")
+    }
+    entry
+}
+
+/// The settings with our entry written, or removed without a command. Everything else stays.
+fn settings_with(c: Client, body: str, command: [str], root: str) -> str fails { Fault } {
+    let old = entry_in(c, body)?
+    if c.file.ends_with(".toml") {
+        let path = "mcp_servers.blood-3d"
+        return try {
+            if command.len() == 0 { return toml.delete_path_with(body, path, true, .V1_1)? }
+            let args = list([text(a) for a in command[1..]]).encode()
+            if !old.is_null() {
+                return toml.edit(body, [.Set { path: "$path.command", raw_value: command[0].clone(), as_string: true }, .Set { path: "$path.args", raw_value: args, as_string: false }])?
+            }
+            let gap = if body == "" { "" } else if body.ends_with("\n") { "\n" } else { "\n\n" }
+            let whole = "$body$gap[$path]\ncommand = ${text(command[0]).encode()}\nargs = $args\n"
+            toml.check(whole)?
+            whole
+        } catch { _ => fail refuse("cannot change ${c.file}", "Edit its blood-3d entry yourself. See docs/mcp.md.") }
+    }
+    let entry: std.json.Value = .Null
+    if command.len() > 0 {
+        let o = obj()
+        if c.name == "opencode" { o = (move o).put("type", text("local")).put("command", list([text(w) for w in command])) }
+        else { o = (move o).put("command", text(command[0])).put("args", list([text(w) for w in command[1..]])) }
+        // This client documents no default directory.
+        if c.name == "agy" { o = (move o).put("cwd", text(root)) }
+        entry = merged(if old.is_null() { obj().done() } else { old }, (move o).done())
+    }
+    let path = c.tables.clone()
+    path.push("blood-3d")
+    let after = with_entry(settings_of(c.file, body)?, path, entry)?
+    if after.len() == 0 { "" } else { pretty(after) }
+}
+
+/// Starts the command here, as a client would, and says what answered.
+priv fn try_server(command: Vec<str>) -> str needs { std.sys.Process } fails { Fault } {
+    let requests = "{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}
+{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}
+{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"guide\",\"arguments\":{\"topic\":\"project\"}}}
+"
+    let program = command[0].clone()
+    let answers: Vec<std.json.Value> = try {
+        let cmd = std.sys.argv_command(command)
+        std.sys.timeout(mut cmd, 20000000000)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+        // The requests fit in the pipe. A server that exits early closes without its answers.
+        let _ = try child.write_all(requests)
+        let run = child.close()?
+        [at(std.json.Value.parse(line)?, "result") for line in run.stdout.lines()]
+    } catch { _ => fail refuse("$program did not answer", "Rebuild blood-3d, then try again.") }
+    if answers.len() != 3 || word(at(answers[0], "serverInfo"), "name") != "blood-3d" { fail refuse("$program did not answer as blood-3d", "Rebuild blood-3d, then try again.") }
+    let tools = items(at(answers[1], "tools"))
+    let full = for t in tools { if word(t, "name") == "edit" { break true } } else { false }
+    let guide = (try std.json.Value.parse(word(at(answers[2], "content").at(0) ?? .Null, "text"))).ok() ?? .Null
+    "Server works: ${tools.len()} tools, ${if full { "full access" } else { "read-only" }}.\nGame: ${word(guide, "start")}\n"
+}
+
+fn install(args: [str]) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Fault } {
+    let known = clients()
+    let named: Vec<str> = []
+    let (mode, read_only, i) = ("", false, 0u64)
+    while i < args.len() {
+        let one = args[i].clone()
+        i += 1
+        if one == "--help" || one == "-h" { return SETUP.clone() }
+        if one == "--read-only" { read_only = true; continue }
+        if one == "--clients" {
+            let from = i
+            while i < args.len() && !args[i].starts_with("--") {
+                if !(for c in known { if c.name == args[i] { break true } } else { false }) { fail refuse("unknown client ${args[i]}", "Choose from codex, claude, agy and opencode.") }
+                named.push(args[i].clone())
+                i += 1
+            }
+            if i > from { continue }
+        }
+        if mode != "" || !(one == "--check" || one == "--uninstall" || one == "--dry-run") { fail refuse("unexpected $one", "Run: blood-3d install-mcp --help") }
+        mode = one
+    }
+    let installing = mode == "" || mode == "--dry-run"
+    if read_only && !installing { fail refuse("--read-only is for installing", "Run: blood-3d install-mcp --help") }
+    let root = (try std.sys.Fs.resolve(".")).ok() ?? "/"
+    if root == "/" || root == (std.sys.Env.var("HOME") ?? "") { fail refuse("this is not a project directory", "Run it from the project you want to connect.") }
+
+    let chosen: Vec<Client> = []
+    for c in known {
+        let wanted = if named.len() > 0 { named.contains(c.name) } else { !installing || std.sys.which(c.name, .AllowScripts).is_some() }
+        if wanted && (installing || !entry_in(c, settings_text(c.file)?)?.is_null()) { chosen.push(c.clone()) }
+    }
+    if chosen.len() == 0 {
+        fail if installing { refuse("no client found on PATH", "Name one, for example --clients claude.") } else { refuse("not installed in this project") }
+    }
+    let names = std.text.join([c.name.clone() for c in chosen], ", ")
+    if mode == "--check" {
+        let out = ""
+        let seen = Set.new<str>()
+        for c in chosen {
+            let command = command_of(entry_in(c, settings_text(c.file)?)?)
+            if seen.insert(std.text.join(command, "\n")) { out.push(try_server(command)?) }
+        }
+        return "${out}Registered: $names\n"
+    }
+    let command: Vec<str> = []
+    if installing {
+        let program = try { std.sys.Fs.read_link("/proc/self/exe")? } catch { _ => fail refuse("cannot find this program") }
+        command = [program, "mcp"]
+        if read_only { command.push("--read-only") }
+    }
+    // Work out every file before writing the first one.
+    let changes: Vec<(str, str)> = []
+    for c in chosen {
+        if installing && c.name == "opencode" {
+            for other in ["opencode.jsonc", ".opencode/opencode.json", ".opencode/opencode.jsonc"] {
+                if there(other) { fail refuse("OpenCode reads $other here", "Add blood-3d to it yourself. See docs/mcp.md.") }
+            }
+        }
+        changes.push((c.file.clone(), settings_with(c, settings_text(c.file)?, command, root)?))
+    }
+    let out = if installing { "Command: ${std.text.join(command, " ")}\n" } else { "" }
+    if mode == "--dry-run" { return "${out}Would change ${std.text.join([file.clone() for (file, _) in changes], ", ")}\n" }
+    if installing { out.push(try_server(command)?) }
+    for (file, body) in changes {
+        if body.trim() != "" { write_file(file, body)? }
+        else if there(file) { try { std.sys.Fs.remove(file)? } catch { _ => fail refuse("cannot remove $file") } }
+        out.push("${if installing { "Registered in" } else { "Removed from" }} $file\n")
+    }
+    out.push(if installing { "Reconnect your client. Keep these files local: they hold a path on this computer.\n" } else { "Reconnect your client.\n" })
+    out
+}

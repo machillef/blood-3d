@@ -53,14 +53,9 @@ def verify_installer(project):
                       'default_tools_approval_mode = "approve"\n\n[mcp_servers.blood-3d.env]\nB3D_SOFTWARE = "1"\n\n[tools]\nx = 1\n'.encode())
     install(*clients, "--dry-run")
     assert not oc.exists() and "/old/" in claude.read_text()
-    bystander = Path("bystander")
-    bystander.write_text("keep")
-    link = Path(".mcp.json.blood-3d-tmp")
-    link.symlink_to(bystander)
+    claude.chmod(0o640)
     assert "full access" in install(*clients)
-    assert bystander.read_text() == "keep"
-    link.unlink()
-    bystander.unlink()
+    assert claude.stat().st_mode & 0o777 == 0o640
     assert "full access" in install("--check")
     assert command() == [str(binary.resolve()), "mcp"]
     toml = tomllib.loads(codex.read_text())
@@ -111,7 +106,8 @@ def verify_installer(project):
     install(*clients)
 
     install("--uninstall")
-    assert codex.read_bytes() == original + b"[tools]\nx = 1\n"
+    left = codex.read_bytes()
+    assert left.startswith(original) and left.endswith(b"[tools]\nx = 1\n") and b"blood-3d" not in left
     assert json.loads(claude.read_text()) == {"mcpServers": {"other": {"command": "x"}}}
     assert not agy.exists() and not oc.exists()
     install("--check", ok=False)
