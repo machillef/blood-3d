@@ -158,7 +158,7 @@ Run `node engine/tools/web-frame.mjs --help` for the [capture options](rendering
 A small 16:9 capture uses `--size 640x360`. Crop within that viewport with
 `--clip 160,90,320,180`. Use `--states` for state comparisons without pictures.
 
-With [Playwright installed](verification.md#native-and-browser), compare
+With [Chrome or Chromium installed](verification.md#native-and-browser), compare
 the new build with native. Expect `nativeMatch` and `cameraMatch` to be
 true in `build/replay/report.json`. Its `htmlSha256` should match the
 successful offline pack. Run the replay only if packing succeeds.

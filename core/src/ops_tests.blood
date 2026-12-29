@@ -104,7 +104,7 @@ test "the tool table is sound" {
         let s = Session.new()
         let empty = send(mut s,"guide",r#"{"topic":"project"}"#)
         assert at(empty,"playEnabled").as_bool() == .Some(false) && at(empty,"missing").len() > 0
-        assert word(at(send(mut s,"play",r#"{"test":"sample"}"#),"error"),"code") == "play_disabled"
+        assert word(at(send(mut s,"play",r#"{"test":"sample"}"#),"error"),"code") == "play_unavailable"
         let listed = at(at(respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")) ?? .Null, "result"), "tools")
         let shared = tools()
         assert listed.len() == shared.len()
@@ -639,5 +639,24 @@ test "hidden rooms share fill slots and keep their shadow reservations" {
         assert (try pack_live(s,lib,pose(s,lib,cast),mut sent,shot)).is_err()
         s.nodes[2].parent = "lamp"
         assert refused(scene_json(s).encode()).contains("form a loop")
+    }
+}
+
+test "a read-only server refuses writes and play, and a scene never replaces another file" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, NoGpu } {
+        let s = Session.new()
+        let _ = send(mut s, "open", r#"{"scene":"/s.json","new":true}"#)
+        std.sys.Fs.write("/settings.json", b"{\"mcp\":{}}".to_vec())?
+        assert word(at(send(mut s, "save", r#"{"scene":"/s.json","to":"/settings.json"}"#), "error"), "code") == "not_replaced"
+        assert std.sys.Fs.read_text("/settings.json")? == "{\"mcp\":{}}"
+        assert at(send(mut s, "save", r#"{"scene":"/s.json","to":"/copy.json"}"#), "error").is_null()
+        assert at(send(mut s, "save", r#"{"scene":"/s.json","to":"/copy.json"}"#), "error").is_null()
+        s.read_only = true
+        assert at(send(mut s, "validate", r#"{"scene":"/s.json"}"#), "errors").as_u64() == .Some(0)
+        for (name, args) in [("step", r#"{"scene":"/s.json","ticks":1}"#), ("play", r#"{"test":"x"}"#),
+                             ("open", r#"{"scene":"/n.json","new":true}"#), ("render", r#"{"scene":"/s.json","out":"/n.png"}"#)] {
+            assert word(at(send(mut s, name, args), "error"), "code") == "read_only"
+        }
+        assert !std.sys.Fs.exists("/n.json")? && !std.sys.Fs.exists("/n.png")?
     }
 }

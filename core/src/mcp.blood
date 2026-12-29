@@ -1,23 +1,16 @@
 /// The MCP server: JSON-RPC on stdin and stdout, one message on each line.
 namespace b3d
 
-const WELCOME: str = "Use the game skill for Blood 3D browser games, model for GLB assets and scene for JSON scenes. For games call guide with topic project, then play when enabled and check the capture with sequence. For scenes call guide without arguments. step only advances scenes."
+const WELCOME: str = "Use the game skill for Blood 3D browser games, model for GLB assets and scene for JSON scenes. For games call guide with topic project, then play and check the capture with sequence. For scenes call guide without arguments. step only advances scenes."
 const MCP_REVISION: str = "2026-07-28"
 
 priv fn catalog(scoped: bool = false) -> Obj {
     obj().put("resultType",text("complete")).put("ttlMs",count(0)).put("cacheScope",text(if scoped { "private" } else { "public" }))
 }
 
-pub fn serve(project: bool = false) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
+pub fn serve(read_only: bool = false) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
     let session = Session.here()
-    if project {
-        session.grant = std.sys.Env.var_non_empty("B3D_GRANT") ?? ""
-        session.write_dir = std.sys.Env.var_non_empty("B3D_WRITE_DIR") ?? ""
-        session.rules_only = std.sys.Env.var_non_empty("B3D_RULES_ONLY") == .Some("1")
-        if session.grant == "" || (try std.sys.Fs.resolve(".")).ok() != .Some("/project") || !session.active() { return 1 }
-        session.log = Log {}
-        session.lib.project_only = true
-    }
+    session.read_only = read_only
     let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 33554432 })
     try {
         while lines.next_line_bytes()? is .Some(raw) {
@@ -42,7 +35,6 @@ pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> need
     if v.get_view("jsonrpc").is_some() && word(v, "jsonrpc") != "2.0" { return refusal(id, -32600, "jsonrpc must be \"2.0\"") }
     if at(v, "method").as_str().is_none() { return refusal(id, -32600, "missing or invalid \"method\"") }
     if !has_id { return .None }
-    if !s.active() { return refusal(id, -32001, "Project access revoked. Reconnect after operator approval.") }
     let params = at(v, "params")
     let method = word(v, "method")
     let meta = at(params, "_meta")
@@ -63,9 +55,8 @@ pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> need
             let asked = word(params, "protocolVersion")
             let proto = if asked == "2024-11-05" || asked == "2025-03-26" || asked == "2025-06-18" || asked == "2025-11-25" { asked } else { "2025-06-18" }
             let hello = if m == "initialize" { obj().put("protocolVersion",text(proto)).put("serverInfo",info) }
-                else { catalog(s.grant != "").put("supportedVersions",list([text(MCP_REVISION)])).put("_meta",obj().put("io.modelcontextprotocol/serverInfo",info).done()) }
-            let access = if s.grant == "" { "" } else if s.write_dir == "" { " Use project-relative paths. Scene writes are disabled." }
-                else { " Use project-relative paths. Scene writes are limited to ${s.write_dir}/." }
+                else { catalog(s.read_only).put("supportedVersions",list([text(MCP_REVISION)])).put("_meta",obj().put("io.modelcontextprotocol/serverInfo",info).done()) }
+            let access = if s.read_only { " Read-only: previews and checks work, writes and play do not." } else { "" }
             (move hello).put("capabilities",caps).put("instructions",text("$WELCOME$access")).done()
         }
         m if m == "ping" => obj().put("resultType",text("complete")).done()
@@ -92,21 +83,17 @@ pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> need
         m if m == "tools/list" => {
             let all: Vec<std.json.Value> = []
             for t in move tools() {
-                if !s.allows(t.name) { continue }
-                let reads = t.name == "guide" || t.name == "inspect" || t.name == "validate" || t.name == "audit" || t.name == "sequence" || t.name == "usage" || (s.grant != "" && s.write_dir == "" && t.name != "play")
-                if s.grant != "" && s.write_dir == "" {
+                if s.read_only && !reads(t.name) { continue }
+                let quiet = t.name == "guide" || t.name == "inspect" || t.name == "validate" || t.name == "audit" || t.name == "sequence" || t.name == "usage" || s.read_only
+                if s.read_only {
                     t.args = [a.clone() for a in t.args if a.name != "new" && a.name != "out"]
                     if t.name == "open" { t.says = "Read a scene." }
                 }
-                if t.name == "play" && s.rules_only {
-                    t.args = [a.clone() for a in t.args if a.name == "test"]
-                    t.says = "Run a game rule test. Browser sandbox unavailable."
-                }
-                let destructive = !reads && t.name != "open" && t.name != "add"
+                let destructive = !quiet && t.name != "open" && t.name != "add"
                 all.push(obj().put("name", text(t.name)).put("description", text(t.says)).put("inputSchema", schema(t))
-                    .put("annotations", obj().put("readOnlyHint", flag(reads)).put("destructiveHint", flag(destructive)).put("openWorldHint", flag(t.name == "play")).done()).done())
+                    .put("annotations", obj().put("readOnlyHint", flag(quiet)).put("destructiveHint", flag(destructive)).put("openWorldHint", flag(t.name == "play")).done()).done())
             }
-            catalog(s.grant != "").put("tools", list(all)).done()
+            catalog(s.read_only).put("tools", list(all)).done()
         }
         m if m == "tools/call" => {
             let args = at(params, "arguments")
@@ -121,7 +108,6 @@ priv fn words(says: str) -> std.json.Value { obj().put("type", text("text")).put
 priv fn call(mut s: Session, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
     let (began, err) = (std.sys.Clock.now(), "")
     let answer = try {
-        if s.grant != "" { s.authorize(name, args)? }
         let reply = dispatch(mut s, name, args)?
         let blocks: Vec<std.json.Value> = [words(if name == "guide" && args.get_view("topic").is_none() { word(reply.data, "guide") } else { reply.data.encode() })]
         if reply.picture is .Some(shot) {

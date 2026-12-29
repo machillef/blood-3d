@@ -1,13 +1,16 @@
-// Process adapter for the shared Blood play command, in a trusted external checkout.
+// Process adapter for the shared Blood play command. Runs the project's own code.
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync } from "node:fs";
+import { accessSync, constants, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { findChrome } from "./cdp.mjs";
 
 const root = process.cwd();
 const env = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
-  /^(PATH|HOME|LANG|LD_LIBRARY_PATH|TMPDIR|XDG_RUNTIME_DIR|BLOOD_(DB|JOBS|CC|WASM_LD|PKG_CACHE|STD_STORE)|NODE_PATH|PLAYWRIGHT_BROWSERS_PATH|B3D_(CHROME|GPU|SOFTWARE))$/.test(key)));
+  /^(PATH|HOME|LANG|LD_LIBRARY_PATH|TMPDIR|XDG_(RUNTIME_DIR|CACHE_HOME)|BLOOD_(DB|JOBS|CC|WASM_LD|PKG_CACHE|STD_STORE)|B3D_(CHROME|GPU|SOFTWARE))$/.test(key)));
+// Desktop clients can start servers without the shell's PATH.
+env.PATH = `${env.PATH ?? "/usr/bin"}:${env.HOME}/.blood/bin`;
 env.BLOOD_OFFLINE = "1";
 env.BLOOD_NO_VERDICT_CACHE = "1";
 const digest = data => createHash("sha256").update(data).digest("hex");
@@ -18,14 +21,29 @@ function check(ok, message) {
 
 function run(program, args) {
   const p = spawnSync(program, args, { env, encoding:"utf8", maxBuffer: 2 << 20, stdio:["ignore","pipe","pipe"] });
+  if (p.error?.code === "ENOENT") throw new Error(`Install ${program} or put it on PATH`);
   if (p.error) throw p.error;
   check(!p.signal, `Stopped by ${p.signal}`);
   return p;
 }
 
+function needsClang(output) {
+  check(!/could not start \S*clang/.test(output),
+    "Compiling a game needs Clang 16 or later and wasm-ld. Install the packages clang and lld, then try again");
+}
+
+// Use the desktop GPU when this user can open one. CI and plain servers have none.
+function desktopGPU() {
+  try {
+    return readdirSync("/dev/dri").some(name => {
+      if (!name.startsWith("renderD")) return false;
+      try { accessSync(`/dev/dri/${name}`, constants.R_OK | constants.W_OK); return true; } catch { return false; }
+    });
+  } catch { return false; }
+}
+
 function play(request) {
-  check(process.env.B3D_PLAY_ROOT === root && fileURLToPath(import.meta.url) === resolve("engine/tools/play.mjs"),
-    "Launch from the enabled external game with a local engine checkout");
+  check(fileURLToPath(import.meta.url) === resolve("engine/tools/play.mjs"), "Run from the external game with a local engine checkout");
   for (const dir of ["game","engine","build","dist"]) {
     if (dir === "build" || dir === "dist") mkdirSync(dir, { recursive:true });
     check(realpathSync(dir) === resolve(dir), `Expected a local ${dir} directory`);
@@ -49,6 +67,7 @@ function play(request) {
     check(request.test.length <= 200 && !request.test.startsWith("-"), "Use a short test name");
     const p = run("blood", ["test","game/","--offline","-k",request.test]);
     const output = p.stdout + p.stderr;
+    needsClang(output);
     const counts = Object.fromEntries([...output.matchAll(/\b(picked|executed|passed|failed|skipped|refused)=(\d+)/g)]
       .map(([,key,value]) => [key,Number(value)]));
     const complete = counts.executed > 0 && counts.executed === counts.picked && counts.skipped === 0 && counts.refused === 0;
@@ -76,10 +95,13 @@ function play(request) {
   }
   check(input?.trim(), "Empty input");
   check(!request.pairs || request.inspect, "pairs requires inspect");
+  env.B3D_CHROME = findChrome(env);
+  if (!env.B3D_GPU && !env.B3D_SOFTWARE && desktopGPU()) env.B3D_GPU = "auto";
   // Repack always includes current assets. The builder refuses stale compiled inputs.
   const build = ["--game",name,"web"];
   let p = run("engine/tools/build.sh", [...build,"--repack"]);
   if (p.status && p.stdout.includes('"stale_build"')) p = run("engine/tools/build.sh", build);
+  needsClang(p.stderr);
   check(p.status === 0, `Build failed: ${p.stdout} ${p.stderr}`);
   const {html, htmlSha256, mode} = JSON.parse(p.stdout);
   check(html === `dist/${name}.html` && htmlSha256 === digest(readFileSync(html)), "Missing or stale standalone build");
@@ -88,7 +110,7 @@ function play(request) {
   if (request.inspect) flags.push(`--inspect=${request.inspect}`);
   if (request.pairs) flags.push("--without-fx","--without-actors");
   const game = run(process.execPath, ["engine/tools/web-frame.mjs",html,dir,"--quality","ultra",...flags]);
-  check(game.status === 0, `Capture failed: ${game.stderr}`);
+  check(game.status === 0, `Capture failed: ${game.stderr}${env.B3D_GPU === "auto" ? " (B3D_SOFTWARE=1 skips the desktop GPU)" : ""}`);
   const report = `${dir}/report.json`;
   const r = JSON.parse(readFileSync(report,"utf8"));
   const replay = digest(request.actions ? `actions:${input}` : input);

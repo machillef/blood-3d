@@ -116,7 +116,7 @@ For audio and WebGL event ordering, see the optional
 
 On a clean commit `tools/verify --pre-pr` runs the following headless
 checks. Add `--browser` to include Starter smoke and the standalone
-consumer's Playwright checks. Run lint and the full renderer suite separately.
+consumer's browser checks. Run lint and the full renderer suite separately.
 
 ```sh
 tools/build.sh check
@@ -132,15 +132,10 @@ python3 tests/verify_consumer.py
 These are the headless CI checks. Check the number of executed tests.
 A narrow Blood selection can miss callers. The first two commands
 need no native SDK. The consumer test needs native build tools, X11
-headers, `wasm-ld`, Git, Python 3.11+, [Bubblewrap](mcp.md) and access to
-the pinned downloads. It runs project installation against disposable
-settings for four clients, checks direct tool calls, root file replacement,
-model paths after saving, live revocation, updates and restoration.
-`--browser` also checks that setup rejects unusable tools inside the
-sandbox and needs the Playwright
-Chromium headless shell (`node_modules/.bin/playwright install chromium --only-shell`).
-It runs a sandboxed rule test and checks browser play, or verifies refusal
-and reports missing coverage if nested namespaces are unavailable.
+headers, `wasm-ld`, Git, Python 3.11+ and access to the pinned downloads.
+It [registers the MCP server](mcp.md) for four clients in the new game,
+upgrades an older entry and calls the registered command with full and
+read-only access. `--browser` plays the game in Chrome through `play`.
 
 The consumer test seeds a submodule from **committed HEAD** in a new
 directory outside the checkout. Commit changes you want to exercise there.
@@ -153,9 +148,11 @@ separate check. No downstream repository participates in CI.
 
 ## Optional Linux hardware capture
 
-Use the full Playwright Chromium build. A hardware request checks the
-expected PCI vendor and device against Chromium's primary adapter and
-the page's ANGLE renderer. It does not switch adapters.
+`tools/web-frame.mjs` drives installed Chrome or Chromium directly. With
+`B3D_GPU=auto` it requests the desktop GPU; read `renderer` to see what
+drew the page. A PCI id also checks the expected vendor and device against
+Chromium's primary adapter and the page's ANGLE renderer. It does not
+switch adapters.
 
 ```sh
 tools/build-web.sh starter_web games/starter/scene.json starter
@@ -194,8 +191,9 @@ done
 python3 -m unittest discover -s tests -v
 ```
 
-For browser checks install Playwright locally and provide its Chromium
-or set `B3D_CHROME` to a Chrome executable. Use a Python environment
+`web-frame.mjs` and `play` need only Node and Chrome or Chromium. Set
+`B3D_CHROME` to choose the executable. The engine's own host tests
+(`verify_web.mjs`, `verify_sprites.mjs`) also need Playwright. Use a Python environment
 with NumPy and Pillow for image comparison. Desktop Chrome can use
 `B3D_HEADED=1` with a display. Headless defaults to SwiftShader.
 Record the renderer from the report when comparing runs.

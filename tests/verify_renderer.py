@@ -3,7 +3,7 @@
     tools/build-web.sh starter_web games/starter/scene.json starter
     python3 tests/verify_renderer.py -v
 
-Uses the same Playwright install and B3D_HEADED/B3D_CHROME settings as web-frame.
+Uses the same browser and B3D_HEADED/B3D_CHROME settings as web-frame.
 """
 import hashlib
 import json
@@ -329,12 +329,12 @@ class Renderer(unittest.TestCase):
         # Swap the build after fingerprinting, just before the real browser starts.
         hook = self.dir / "replace.cjs"
         hook.write_text("""
-const { chromium } = require("playwright");
-const launch = chromium.launch.bind(chromium);
-chromium.launch = options => {
+const children = require("node:child_process"), { spawn } = children;
+children.spawn = (...args) => {
   require("node:fs").renameSync(__dirname + "/next.html", __dirname + "/start.html");
-  return launch(options);
+  return spawn(...args);
 };
+require("node:module").syncBuiltinESMExports();
 """)
         subprocess.run(["node", "--require", hook, "tools/web-frame.mjs", page, self.dir, "--states"],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
@@ -343,6 +343,17 @@ chromium.launch = options => {
         self.assertEqual(report["htmlSha256"], hashlib.sha256(original).hexdigest())
         self.assertEqual(report["bytes"], len(original))
         self.assertEqual(report["frames"][0]["tick"], 19)
+
+    def test_a_stuck_page_fails_and_closes_the_browser(self):
+        page = self.dir / "stuck.html"
+        for script, says in [("for (;;);", "did not load"),
+                             ("addEventListener('load', () => setTimeout(() => { for (;;); }))", "stopped responding")]:
+            with self.subTest(says=says):
+                page.write_text(f"<!doctype html><body><script>{script}</script>")
+                run = subprocess.run(["node", "tools/web-frame.mjs", page, self.dir, "--states"],
+                                     cwd=ROOT, capture_output=True, text=True, timeout=75)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(says, run.stderr)
 
     def test_omit_uses_reported_tick(self):
         cmd = ["node", "tools/web-frame.mjs", self.starter_at_tick_19(), self.dir, "--size", "320x180",

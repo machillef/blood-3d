@@ -4,10 +4,10 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
+import { launch } from "./cdp.mjs";
 
 const string = { type: "string" };
 const { values, positionals } = parseArgs({ allowPositionals: true, options: {
@@ -18,7 +18,7 @@ const { values, positionals } = parseArgs({ allowPositionals: true, options: {
 } });
 if (values.help) {
   console.log(`Usage: node tools/web-frame.mjs GAME.html OUT_DIR [options]
-Replay an offline game in Chromium and write report.json plus numbered PNGs.
+Replay an offline game in installed Chrome or Chromium (or B3D_CHROME) and write report.json plus numbered PNGs.
   --keys "45 a, 15 w" | --script FILE     Hold keys for a number of 60 Hz ticks.
   --actions JSON                           Real page input, sampled before and after each step.
   --at 0,45,60 | --frames N --step N      Sample offsets or capture from script end.
@@ -125,12 +125,13 @@ if (values.omit !== undefined) assert.ok(subjects && omit && Number.isSafeIntege
 const relight = values.relight === undefined ? undefined : JSON.parse(readFileSync(values.relight, "utf8"));
 if (relight !== undefined) assert.ok(!values.states && Array.isArray(relight) && relight.length,
   "--relight takes a file with an array of render trials and requires screenshots");
-const { chromium } = createRequire(import.meta.url)("playwright");
-const expectedGPU = process.env.B3D_GPU?.toLowerCase();
-if (expectedGPU !== undefined) assert.match(expectedGPU, /^[0-9a-f]{4}:[0-9a-f]{4}$/, "Expected B3D_GPU=vendor:device in PCI hex");
-const software = !!process.env.B3D_SOFTWARE || (!expectedGPU && !process.env.B3D_HEADED);
+// "auto" requests the desktop GPU and reports the renderer. A PCI id also asserts it.
+const gpu = process.env.B3D_GPU?.toLowerCase() || undefined;
+const expectedGPU = gpu === "auto" ? undefined : gpu;
+if (expectedGPU !== undefined) assert.match(expectedGPU, /^[0-9a-f]{4}:[0-9a-f]{4}$/, "Expected B3D_GPU=auto or vendor:device in PCI hex");
+const software = !!process.env.B3D_SOFTWARE || (!gpu && !process.env.B3D_HEADED);
 const flags = software ? ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] : [];
-if (expectedGPU && !software && !process.env.B3D_HEADED) flags.push("--enable-gpu", "--use-angle=gl-egl");
+if (gpu && !software && !process.env.B3D_HEADED) flags.push("--enable-gpu", "--use-angle=gl-egl");
 if (process.env.B3D_NO_VSYNC) flags.push("--disable-gpu-vsync");
 // A saved build can predate the checkout by many commits. Fingerprint
 // the actual input separately from the revision running this probe.
@@ -144,30 +145,22 @@ mkdirSync(dir, { recursive: true });
 // Once we start writing this run, a failure must not leave a previous verdict.
 const output = resolve(dir, "report.json");
 writeFileSync(output, JSON.stringify({ incomplete: true, htmlSha256 }) + "\n");
-const browser = await chromium.launch({
-  channel: expectedGPU && !process.env.B3D_CHROME ? "chromium" : undefined,
-  headless: !process.env.B3D_HEADED, executablePath: process.env.B3D_CHROME,
-  chromiumSandbox: true, args: flags,
-});
+const browser = await launch({ headless: !process.env.B3D_HEADED, args: flags });
 
 try {
-  const page = await browser.newPage({ viewport: { width, height }, offline: true,
-    reducedMotion: motion === "reduced" ? "reduce" : "no-preference" });
   const errors = [];
-  page.on("pageerror", e => errors.push(e.message));
-  page.on("console", m => { if (m.type() === "error") errors.push(m.text()); });
-  page.on("request", r => { if (/^https?:/.test(r.url())) errors.push(r.url()); });
+  const page = await browser.newPage({ width, height, reducedMotion: motion === "reduced", onError: e => errors.push(e) });
   // A headed screenshot can dispatch pointermove at the desktop cursor,
   // even if the operator never touches it. Keep the camera, hover state
   // and held keys driven solely by the script. Interactive #manual pages
   // and the browser input tests still use the normal event handlers.
-  if (!pageSteps) await page.addInitScript(() => {
+  if (!pageSteps) await page.init(() => {
     for (const type of ["pointermove", "pointerover", "pointerout", "pointerdown", "pointerup",
                         "pointercancel", "click", "wheel", "keydown", "keyup", "blur"]) {
       addEventListener(type, e => e.stopImmediatePropagation(), true);
     }
   });
-  if (values.ldr || values.half) await page.addInitScript(ldr => {
+  if (values.ldr || values.half) await page.init(ldr => {
     const proto = WebGL2RenderingContext.prototype, get = proto.getExtension;
     proto.getExtension = function(name) {
       if (name === "EXT_color_buffer_float" || (ldr && name === "EXT_color_buffer_half_float")) return null;
@@ -179,10 +172,10 @@ try {
   if (values.load) {
     const value = readFileSync(values.load, "utf8");
     checkpointSha256 = createHash("sha256").update(value).digest("hex");
-    await page.addInitScript(([key, value]) => localStorage.setItem(key, value), [slot, value]);
+    await page.init(([key, value]) => localStorage.setItem(key, value), [slot, value]);
   }
-  if (values.profile) await page.addInitScript(trackStorage);
-  if (count) await page.addInitScript(() => {
+  if (values.profile) await page.init(trackStorage);
+  if (count) await page.init(() => {
     // Also works with earlier offline bundles. The host publishes its API
     // after the initial draw and listener registration, before our replay.
     Object.defineProperty(window, "__B3D", { configurable: true, set(api) {
@@ -192,20 +185,15 @@ try {
   });
   // A rebuild can replace the path before navigation. Serve the hashed bytes
   // at the original URL so relative resources and file storage keep their base.
-  const source = pathToFileURL(resolve(file)).href;
-  let served;
-  await page.route(url => url.href === source, route => {
-    served = route.request();
-    return route.fulfill({ contentType: "text/html", body: html });
-  }, { times: 1 });
-  const response = await page.goto(source + (values.load || values.save ? "#manual&save" : "#manual"));
+  await page.open(pathToFileURL(resolve(file)).href, html, values.load || values.save ? "#manual&save" : "#manual");
   html = undefined;
-  assert.ok(served && response?.request() === served, "Browser did not open the fingerprinted HTML");
   const hud = !values["no-hud"];
   // A game can set visibility:visible on children of a hidden panel.
-  if (!pageSteps || !hud) await page.addStyleTag({ content: (pageSteps ? "" : "body * { pointer-events: none !important }") +
-    (hud ? "" : "#hud, #world-bars, #world-pops { opacity: 0 !important }") });
-  await page.waitForFunction(() => window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error"), null, { timeout: 45000 });
+  if (!pageSteps || !hud) await page.evaluate(css => {
+    document.head.appendChild(document.createElement("style")).textContent = css;
+  }, (pageSteps ? "" : "body * { pointer-events: none !important }") +
+    (hud ? "" : "#hud, #world-bars, #world-pops { opacity: 0 !important }"), 45000);
+  await page.waitFor(() => !!window.__B3D || !!document.querySelector("#loading-status")?.innerText.startsWith("Error"), 45000);
   assert.deepEqual(errors, []);
   const info = await page.evaluate(quality => {
     const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
@@ -224,19 +212,19 @@ try {
   }, values.quality);
   info.hdr = info.colorBuffer !== "ldr";
   if (values.half) assert.ok(info.hdr, "The browser does not expose EXT_color_buffer_half_float");
-  const report = { browser: browser.version(), flags, bytes, htmlSha256, captureRevision, note: values.note,
+  const report = { browser: browser.version, flags, bytes, htmlSha256, captureRevision, note: values.note,
     ...info, hud, clip, motion, relight, subjects, states: values.states, omit: values.omit,
     checkpointSha256, sceneSizes: [],
     actions:pageSteps ?? undefined,
     replaySha256: createHash("sha256").update(pageSteps ? `actions:${values.actions}` : keys).digest("hex"), frames: [], imageSha256: {} };
   const capture = async name => {
-    const png = await page.screenshot({ clip, path: resolve(dir, name) });
+    const png = await page.screenshot(clip);
+    writeFileSync(resolve(dir, name), png);
     report.imageSha256[name] = createHash("sha256").update(png).digest("hex");
   };
   if (expectedGPU) {
     // WebGL and timer queries can both succeed on a software renderer.
-    const cdp = await browser.newBrowserCDPSession();
-    const { gpu } = await cdp.send("SystemInfo.getInfo");
+    const { gpu } = await browser.send("SystemInfo.getInfo");
     const { glRenderer, sandboxed } = gpu.auxAttributes;
     const device = gpu.devices[0], webgl = gpu.featureStatus.webgl;
     const vendor = new Map([[0x8086,"Intel"],[0x1002,"AMD"],[0x10de,"NVIDIA"]]).get(device.vendorId);
@@ -258,22 +246,22 @@ try {
     const input = pageSteps?.[i-1];
     let recipient;
     if (input?.click) {
-      const prefix = input.click.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const control = page.getByRole("button", { name:new RegExp("^"+prefix) }).filter({ visible:true });
-      assert.equal(await control.count(), 1, `Expected one visible button starting with ${input.click}`);
-      assert.ok(await control.isEnabled(), `Disabled button: ${input.click}`);
-      recipient = await control.innerText();
-      await control.click({ timeout:3000 });
+      const prefix = input.click.replace(/\s+/g, " ").trim();
+      const matches = (await page.buttons()).filter(b => b.name.startsWith(prefix));
+      assert.equal(matches.length, 1, `Expected one visible button starting with ${input.click}`);
+      assert.ok(!matches[0].disabled, `Disabled button: ${input.click}`);
+      recipient = matches[0].text;
+      await page.press(matches[0]);
     } else if (input?.key) {
-      await page.keyboard.down(input.key);
+      await page.key("down", input.key);
     } else if (input?.move || input?.pointer) {
       const point = input.move ?? input.pointer;
-      await page.mouse.move(...point);
+      await page.move(point);
       recipient = await page.evaluate(([x,y]) => {
         const hit = document.elementFromPoint(x,y);
         return hit?.closest("button")?.innerText || hit?.id || hit?.tagName;
       }, point);
-      if (input.pointer) await page.mouse.click(...point);
+      if (input.pointer) await page.click(point);
     }
     // Split holds at sample boundaries without turning them into repeated presses.
     const steps = [];
@@ -308,7 +296,7 @@ try {
       // skip it. A state-only replay may not have drawn this pose at all.
       return { state: b.tell(), sceneSize: first && b.targets ? b.targets()[2] ?? null : undefined };
     }, { steps, release: i === offsets.length - 1 ? held : [], first: views[0] });
-    if (input?.key) await page.keyboard.up(input.key);
+    if (input?.key) await page.key("up", input.key);
     assert.equal(state.reducedMotion ?? false, motion === "reduced", "Rebuild the game with motion preferences");
     report.frames.push(state);
     if (sceneSize !== undefined) report.sceneSizes.push(sceneSize);
@@ -370,8 +358,7 @@ try {
     }
     if (pageSteps) {
       state.recipient = recipient;
-      state.controls = await page.getByRole("button").filter({ visible:true }).evaluateAll(nodes =>
-        nodes.slice(0,32).map(n => ({ name:(n.getAttribute("aria-label") || n.innerText).trim().slice(0,150), disabled:n.disabled })));
+      state.controls = (await page.buttons()).slice(0,32).map(b => ({ name:b.name.slice(0,150), disabled:b.disabled }));
     }
   }
   assert.ok(!omit || omitted, `--omit ${values.omit} did not match a sampled tick`);

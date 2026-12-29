@@ -1,19 +1,18 @@
-/// Every command, once. Only the host dispatcher has authority to start processes.
+/// Every command, once. Only the host dispatcher can start processes.
 namespace b3d
 
 /// What stays in memory between calls: models and what the graphics card holds. Scene files are read fresh each time.
 /// A new one writes no usage log. The doors give it one.
 pub struct Session {
-    pub lib: Library, pub sent: Sent, pub log: Log, trusted_game: bool = false
-    grant: str = "", write_dir: str = "", rules_only: bool = false
+    pub lib: Library, pub sent: Sent, pub log: Log
+    /// Set by `mcp --read-only`: no project files are written and no project code runs.
+    pub read_only: bool = false
 }
 pub fn Session.new() -> Session { Session { lib: Library.new(), sent: Sent.new(), log: Log {} } }
 
 fn Session.here() -> Session needs { std.sys.Env, std.sys.Fs } {
     let s = Session.new()
     s.log = Log.here()
-    let root = std.sys.Env.var_non_empty("B3D_PLAY_ROOT") ?? ""
-    s.trusted_game = root.starts_with("/") && (try std.sys.Fs.resolve(".")).ok() == .Some(root)
     s
 }
 
@@ -37,16 +36,37 @@ pub fn write_file(path: str, body: [u8]) needs { std.sys.Fs } fails { Fault } {
 }
 priv fn store(path: str, s: Scene) needs { std.sys.Fs } fails { Fault } { write_file(path, pretty(scene_json(s)))? }
 
+/// A mistyped path must not replace someone's settings file with a scene.
+priv fn replaceable(path: str, key: str) needs { std.sys.Fs } fails { Fault } {
+    if !((try std.sys.Fs.exists(path)).ok() ?? false) { return }
+    let body = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    let old = (try std.json.Value.parse(body)).ok() ?? .Null
+    if old.get_view(key).is_none() {
+        fail Fault { code: "not_replaced", says: "$path exists and Blood 3D did not write it", hint: "Pick another name, or remove the file first." }
+    }
+}
+
+/// The tools of `mcp --read-only`. These write nothing unless asked for a file.
+fn reads(name: str) -> bool {
+    "guide inspect validate audit sequence usage open render turnaround filmstrip pace".split(" ").contains(name)
+}
+priv fn reads_only(name: str, args: std.json.Value) fails { Fault } {
+    if !reads(name) || word(args, "out") != "" || at(args, "new").as_bool() == .Some(true) {
+        fail Fault { code: "read_only", says: "This server was started with --read-only.", hint: "Run blood-3d install-mcp without --read-only for full access." }
+    }
+}
+
 const WIDE: f32 = 16.0 / 9.0
 
 fn dispatch(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } fails { Fault } {
-    if name != "play" || !s.trusted_game { return run(mut s,name,args)? }
+    if s.read_only { reads_only(name, args)? }
+    if name != "play" { return run(mut s,name,args)? }
     fits(args,tool(name)?,"")?
     let root = (try std.sys.Fs.resolve(".")).ok() ?? ""
     if root == "" || (try std.sys.Fs.resolve("engine/tools/play.mjs")).ok() != .Some("$root/engine/tools/play.mjs") {
         fail Fault { code: "play_unavailable", says: "The local engine driver is missing or redirected.", hint: "Restore the pinned engine." }
     }
-    let project = project_guide(true)
+    let project = project_guide()
     if at(project,"playEnabled").as_bool() != .Some(true) {
         fail Fault { code: "play_unavailable", says: word(project,"start"), hint: "Call guide with topic project for missing files." }
     }
@@ -57,12 +77,12 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
     fits(args, tool(name)?, "")?
     let path = word(args, "scene")
     if name == "guide" {
-        if word(args,"topic") == "project" { return Reply { data: project_guide(s.trusted_game, s.rules_only) } }
+        if word(args,"topic") == "project" { return Reply { data: project_guide(s.read_only) } }
         if args.get_view("topic").is_some() { fail bad("guide: use topic project or omit topic for scene help") }
         return Reply { data: obj().put("guide", text(guide())).done() }
     }
     if name == "play" {
-        fail Fault { code: "play_disabled", says: "This workspace is not enabled for execution.", hint: "Call guide with topic project. Only the launcher can enable trusted games." }
+        fail Fault { code: "play_unavailable", says: "This host cannot start a game.", hint: "Use the blood-3d CLI or its MCP server." }
     }
     if name == "pace" { return Reply { data: pace(mut s,args)? } }
     if name == "sequence" { return sequence_reply(args)? }
@@ -82,7 +102,6 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
     }
     if name == "edit" { return change(mut s, path, scene, items(at(args, "changes")), at(args, "dry").as_bool() ?? false)? }
     let cast = s.lib.cast(scene, dir)
-    for t in cast.troubles { if t.fault.code == "permission_denied" { fail t.fault.clone() } }
     match name {
         n if n == "open" => Reply { data: summary(path, scene, s.lib, cast) }
         n if n == "inspect" => Reply { data: inside_scene(scene, s.lib, cast, word(args, "node"))? }
@@ -100,10 +119,10 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
         }
         n if n == "save" => {
             let to = word(args, "to")
+            replaceable(to, "blood3d")?
             for i in 0..scene.nodes.len() {
                 if scene.nodes[i].shape is .Model { file, clip, speed, blend_clip, blend } && !file.starts_with("/") {
                     let relative = std.path.relative(folder(to), beside(dir, file))
-                    if s.lib.project_only { project_path(beside(folder(to), relative))? }
                     scene.nodes[i].shape = .Model { file: relative, clip: clip.clone(), speed, blend_clip: blend_clip.clone(), blend }
                 }
             }
@@ -113,20 +132,21 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
         n if n == "audit" => Reply { data: audit_scene(path, scene, s.lib, cast, word(args, "preset"))? }
         n if n == "filmstrip" => filmstrip_scene(mut s, scene, cast, args, false)?
         n if n == "export" => {
+            let out_path = word(args, "out")
+            let mpath = word(args, "manifest")
+            if mpath == "" && word(args, "preset") != "" {
+                let stem = if out_path.ends_with(".glb") { out_path[0..out_path.len() - 4].clone() } else { out_path.clone() }
+                mpath = "$stem.manifest.json"
+            }
+            if mpath != "" { replaceable(mpath, "blood3d_manifest")? }
             for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: t.fault.says.clone(), hint: t.fault.hint.clone() } }
             let preset = word(args, "preset")
             if preset != "" && preset != "unreal" && preset != "three" { fail bad("export: unknown preset \"$preset\". Use \"unreal\" or \"three\"") }
             let rig = (at(args, "rig").as_bool() ?? false) || preset != ""
             let posed = pose(scene, s.lib, cast)
             let file = write_glb_ex(scene, s.lib, cast, posed, ExportOptions { rig, cameras: true, lights: true })?
-            let out_path = word(args, "out")
             write_file(out_path, file)?
             let res = obj().put("file", text(out_path)).put("bytes", count(file.len())).put("rig", flag(rig))
-            let mpath = word(args, "manifest")
-            if mpath == "" && preset != "" {
-                let stem = if out_path.ends_with(".glb") { out_path[0..out_path.len() - 4].clone() } else { out_path.clone() }
-                mpath = "$stem.manifest.json"
-            }
             if mpath != "" {
                 let mf = export_manifest(scene, s.lib, cast, posed, out_path, preset, rig)?
                 write_file(mpath, std.bytes.of_str(pretty(mf)))?
@@ -233,7 +253,6 @@ priv fn change(mut s: Session, path: str, move scene: Scene, changes: [std.json.
         try { one_change(mut s, mut scene, dir, changes[i])? } catch { Fault { code, says, hint } => fail Fault { code, says: if changes.len() > 1 { "change ${i + 1} of ${changes.len()}: $says. Nothing was changed" } else { says }, hint } }
     }
     let cast = s.lib.cast(scene, dir)
-    for t in cast.troubles { if t.fault.code == "permission_denied" { fail t.fault.clone() } }
     let found = check(scene, s.lib, cast, WIDE)
     let now = [f.json().encode() for f in found]
     if !dry { store(path, scene)? }
