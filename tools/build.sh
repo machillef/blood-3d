@@ -53,6 +53,7 @@ built=false
 for one in "${targets[@]}"; do
   [[ ${B3D_TARGET:-all} == all || $B3D_TARGET == "${one#*:}" ]] || continue
   B3D_CC="${BLOOD_CC:-clang}" BLOOD_CC="$engine/tools/cc" "${cap[@]}" blood build "${one%:*}.main" ${B3D_DEV:+--dev} -o "build/${one#*:}"
+  if [[ $one == b3d_cli:blood-3d ]]; then cp "$engine/tools/install_mcp.py" build/; fi
   built=true
 done
 $built || { echo "Unknown native target: $B3D_TARGET" >&2; exit 1; }

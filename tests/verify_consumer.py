@@ -16,6 +16,7 @@ import tempfile
 import zlib
 
 import test_program as program
+from verify_installer import verify_installer
 from test_program import ROOT, board, png
 
 parser = argparse.ArgumentParser(description=__doc__)
@@ -55,6 +56,10 @@ with tempfile.TemporaryDirectory() as folder:
         subprocess.run(["engine/tools/cc", *flags], check=True, capture_output=True,
                        env={**os.environ, "B3D_CC": os.environ.get("BLOOD_CC", "clang")})
     run("./build.sh", "cli")
+    if args.browser:
+        for package in ("playwright", "playwright-core"):
+            shutil.copytree(ROOT / "node_modules" / package, Path("node_modules") / package)
+    verify_installer(project, args.browser)
     program.PROGRAM = "build/blood-3d"
     trusted = dict(os.environ, B3D_PLAY_ROOT=os.getcwd())
 

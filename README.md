@@ -1,81 +1,33 @@
 # blood-3d
 
-A hobby engine for making browser games in [Blood](https://github.com/anomalyco/blood).
-Write the rules once, play in a browser and replay the same moves from a terminal.
+Blood 3D is a game engine for [Blood](https://github.com/anomalyco/blood).
+Play in a browser and replay the same moves from a terminal.
 
-[![A procedural scene rendered in Blood](docs/renders/blood-engine.png)](examples/blood-engine.json)
+The local MCP server lets Codex, Claude Code, Antigravity CLI, or OpenCode v2 inspect scenes and preview 3D models.
 
 ## Build
 
-On Linux, install Blood 0.0.26, Git, Clang and LLD (`wasm-ld`).
-From this checkout, create a game in an empty directory:
+On Linux, install Blood 0.0.26, Git, Clang, LLD (`wasm-ld`), X11 development headers, `curl`, and `unzip`.
+For MCP, check the [Python and Bubblewrap requirements](docs/mcp.md#get-the-cli).
 
-```sh
-tools/new-game.sh --external ../moonrunner moonrunner "Moon Runner"
-cd ../moonrunner
-./build.sh test
-./build.sh web
-```
-
-Open `dist/moonrunner.html` offline. Collect four gems before the hunter catches you.
-Move with WASD or the arrow keys. Press R to restart.
-
-The [game guide](docs/games.md) shows how to change the rules, replay a win
-and check what appeared on screen.
-
-## Connect a coding agent
-
-The local MCP server includes three skills: **game**, **model** and **scene**.
-They travel with the executable. No agent files need to be copied into a game.
-
-On Linux, add X11 development headers, `curl` and `unzip` to the build
-requirements above. In the engine checkout, for example with OpenCode:
+From the root of a trusted Blood 3D checkout:
 
 ```sh
 tools/build.sh
-opencode mcp add blood-3d -- "$(pwd -P)/build/blood-3d" mcp
+build/blood-3d install-mcp
+build/blood-3d install-mcp --check
 ```
 
-Open this folder in OpenCode and try “Inspect `examples/blood-engine.json`.”
-For other clients or to **enable playtesting in a trusted game**, see
-[MCP setup](docs/SKILL.md#connect-a-client). Game execution is off by default.
+Choose your client and permissions during setup. Keep generated settings local.
 
-<a href="games/lamplighter"><img src="docs/renders/web-lamplighter.png" alt="Lamplighter in the browser" width="49%"></a>
-<a href="games/sunstone"><img src="docs/renders/web-sunstone-3d.png" alt="Sunstone in the browser" width="49%"></a>
+- **Inspect** (default): read-only.
+- **Write**: create or replace scenes and exports in one directory.
+- **Execute**: run tests and builds in a trusted, disposable game project.
 
-## Open Blood Studio
+Open the same folder in your client and ask: “Inspect `examples/blood-engine.json`.”
 
-On Linux, use a WebGL2 browser and the [build tools above](#build).
-From the engine checkout, open the sample models:
+[![A procedural scene rendered in Blood](docs/renders/blood-engine.png)](examples/blood-engine.json)
 
-```sh
-tools/blood-studio.sh --port 0 --app examples/observatory
-```
+[MCP setup](docs/mcp.md) · [Examples](docs/SKILL.md) · [Make a game](docs/games.md) · [Blood Studio](docs/studio.md) · [MIT](LICENSE)
 
-The first launch builds Studio. Select a model in the library, drag in a
-`.glb` file or replace `examples/observatory` with your own folder.
-Use `--browser` instead of `--app` to open a browser tab.
-
-To add **Blood Studio** to your application menu, run this once and keep
-the checkout in place:
-
-```sh
-tools/blood-studio.sh --install-desktop
-```
-
-**Already have the standalone Linux bundle?** Extract it to a permanent
-folder. From that folder, run `./blood-studio --app` to open Studio or
-`./blood-studio --install-desktop` to add the menu entry. The bundle includes
-Blood and F3D. See the [Studio guide](docs/studio.md) for animation controls,
-recorded actions and [F3D setup from source](docs/studio.md#compare-with-f3d).
-
-## Explore a scene
-
-- **Inspect a model** or [check its textures and rig](docs/asset-audit.md) with the [CLI or MCP](docs/SKILL.md).
-- **Play a trusted external game** with [guide, play and sequence](docs/SKILL.md#play-an-external-game).
-- **Compare frames** with the [replay checks](docs/sequence.md) or explore [lighting and materials](docs/rendering.md).
-
-Native rendering uses Vulkan. The [MCP setup](#connect-a-coding-agent)
-also builds the CLI.
-
-[Verification](docs/verification.md) · [MIT license](LICENSE) · Personal project. External PRs and issues are closed.
+Personal project. External PRs and issues are closed.
