@@ -82,7 +82,7 @@ function fixture(rig, clips) {
     data.push(buf);
     const bufferView = doc.bufferViews.push({ buffer: 0, byteOffset: bytes, byteLength: buf.length }) - 1;
     bytes += buf.length;
-    const count = values.length / ({ SCALAR: 1, VEC3: 3, VEC4: 4 })[type];
+    const count = values.length / ({ SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 })[type];
     return doc.accessors.push({ bufferView, componentType: joints ? 5121 : 5126, type, count, ...bounds }) - 1;
   }
   attributes.POSITION = add("VEC3", [-.2,0,0, .2,0,0, 0,1,0], { min: [-.2,0,0], max: [.2,1,0] });
@@ -109,6 +109,19 @@ function fixture(rig, clips) {
       name, channels: [{ sampler: 0, target: { node: skin ? 1 : 0, path: "translation" } }],
       samplers: [{ input, output: add("VEC3", [0,0,0, i ? -.32 : .32,0,0]) }],
     }));
+  }
+  if (skin) {
+    // Original 4x4 PNG, red top half and green bottom half. Only the red
+    // region should be sampled, including on the first frame after a reload.
+    attributes.TEXCOORD_0 = add("VEC2", [.25,.25, .75,.25, .5,.15]);
+    const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFUlEQVR4nGP8z4AATEhsBkaG/zhkAEufAgW30u7sAAAAAElFTkSuQmCC", "base64");
+    const bufferView = doc.bufferViews.push({ buffer: 0, byteOffset: bytes, byteLength: png.length }) - 1;
+    const padding = (4 - png.length % 4) % 4;
+    data.push(png, Buffer.alloc(padding));
+    bytes += png.length + padding;
+    doc.images = [{ bufferView, mimeType: "image/png" }];
+    doc.textures = [{ source: 0 }];
+    doc.materials[0].pbrMetallicRoughness = { baseColorTexture: { index: 0 }, metallicFactor: 0 };
   }
   doc.buffers = [{ byteLength: bytes }];
   const raw = JSON.stringify(doc);
@@ -875,6 +888,7 @@ async function main() {
       if (checkF3D) {
         await switchRenderer("F3D");
         const fEnd = await center(`${name}-f3d-end`);
+        const first = await frame(`${name}-first`);
         await ui("seek(0)");
         const fStart = await center(`${name}-f3d-start`);
         assert(fEnd > fStart + 50, `F3D ${name}: ${fStart} -> ${fEnd}`);
@@ -885,6 +899,7 @@ async function main() {
           await ui("click('#native-clips-list button:first-child')");
         }
         await ui("seek(1)");
+        assert(first === await frame(`${name}-return`), `F3D ${name}: first and recalled frames differ`);
         await switchRenderer("Blood");
       }
       if (rig === "humanoid") {

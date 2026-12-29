@@ -48,6 +48,9 @@ export async function createF3D(canvas) {
       camera.viewUp = [0, 1, 0];
       camera.viewAngle = fov;
       if (game.duration > 0) animation.loadTime(game.time);
+      // After replacing the engine on the same canvas, 4.0.1 can sample the
+      // wrong texels on its first draw. Resolve that draw before caching a pose.
+      if (!last) view.render();
       if (!view.render()) throw new Error("F3D could not render this scene.");
       last = stamp;
     },
