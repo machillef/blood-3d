@@ -89,6 +89,19 @@ test "A delayed response can be transient and a gap leaves the deadline unverifi
     assert response(rule,[start,sent,js(r#"{"samples":[[13,"ready"]]}"#)],0).is_null()
 }
 
+test "A moving clock can mask a difference between a button and its shortcut" {
+    let home = js(r#"{"game":{"phase":"office","time":0},"controls":[{"name":"Leave","actionable":true,"shortcut":"L"}]}"#)
+    let late = js(r#"{"game":{"phase":"office","time":4}}"#)
+    let street = js(r#"{"game":{"phase":"street","time":4}}"#)
+    let trials: Vec<Trial> = []
+    observe_trials(mut trials,1,[text("phase")],[js(r#"{"key":"l","ticks":4}"#)],[home.clone(),late])
+    observe_trials(mut trials,2,[text("phase")],[js(r#"{"click":"Leave","ticks":4}"#)],[home,street])
+    let lead = items(contrasts(trials))
+    assert lead.len() == 1 && word(lead[0],"basis") == "sameControl"
+    let probe = at(at(at(lead[0],"unchanged"),"replay"),"progress")
+    assert word(probe,"key") == "l" && word(probe,"to") == "street" && whole(probe,"within",0) == 4
+}
+
 test "Only a complete run of matching tests passes" {
     let line = "ok: picked=2 executed=2 passed=2, failed=0 skipped=0 refused=0\n"
     let (status, counts) = verdict(line, true)

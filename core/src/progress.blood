@@ -3,7 +3,7 @@
 namespace b3d
 
 fn check_progress_rule(rule: std.json.Value, args: std.json.Value) fails { Fault } {
-    known(rule,"progress","click key track field from to within")?
+    known(rule,"progress","click key track field from to within step")?
     let names = Set.new<str>()
     if rule is .Object { keys, values } {
         for i in 0..keys.len() {
@@ -23,6 +23,7 @@ fn check_progress_rule(rule: std.json.Value, args: std.json.Value) fails { Fault
     }
     if word(rule,"field").trim() == "" { fail bad("progress: name a game field") }
     let _ = sized(rule,"within",60,1,600)?
+    if has(rule,"step") { let _ = sized(rule,"step",1,1,16)? }
 }
 
 struct Trigger {
@@ -134,4 +135,74 @@ fn probe_progress(program: str, flags: [str], vars: Map<str,str>, deadline: u64,
     } else if on(outcomes[0],"reached") { "met" } else { "failed" }
     if !verified { out = (move out).put("reason",text("The replay diverged or a tick or field was missing")) }
     (move out).put("status",text(status)).done()
+}
+
+/// Compare two paths before inferring an expectation. A shortcut and click
+/// may diverge on the same control. Different controls can enter the same
+/// waiting state but only one responds before the next input.
+struct Trial {
+    route: u64, step: u64, field: str, label: str
+    before: std.json.Value, entered: std.json.Value, last: std.json.Value
+    elapsed: u64, actions: Vec<std.json.Value>
+}
+
+fn observe_trials(mut trials: Vec<Trial>, route: u64, fields: [std.json.Value], actions: [std.json.Value], frames: [std.json.Value]) {
+    for i in 0..actions.len() {
+        let page = actions[i]
+        let key = word(page,"key")
+        if !has(page,"click") && key == "" { continue }
+        let label = ""
+        for c in items(at(frames[i],"controls")) {
+            if !on(c,"actionable") { continue }
+            let name = word(c,"name")
+            if (if key == "" { name.starts_with(one_line(word(page,"click"))) } else { std.text.ascii_lower_str(word(c,"shortcut")) == key }) {
+                if label != "" { label = ""; break }
+                label = name.clone()
+            }
+        }
+        for f in fields {
+            let field = f.as_str() ?? ""
+            let before = at(at(frames[i],"game"),field)
+            let entered = at(at(frames[i+1],"game"),field)
+            let last = entered.clone()
+            let elapsed = whole(page,"ticks",0)
+            for j in i+1..actions.len() {
+                if actions[j].len() != 1 || elapsed+whole(actions[j],"ticks",0) > 600 { break }
+                elapsed += whole(actions[j],"ticks",0)
+                last = at(at(frames[j+1],"game"),field)
+                if !same_json(last,entered) { break }
+            }
+            if (for x in [before.clone(),entered.clone(),last.clone()] { if x.is_array() || x.is_object() || x.is_null() { break true } } else { false }) { continue }
+            trials.push(Trial { route, step: i+1, field: field.clone(), label: label.clone(), before, entered, last, elapsed, actions: actions[0..i+1].to_vec() })
+        }
+    }
+}
+
+priv fn Trial.probe(t: Trial, goal: std.json.Value, within: u64) -> std.json.Value {
+    let page = t.actions[t.step-1]
+    let trigger = if has(page,"click") { "click" } else { "key" }
+    let rule = obj().put(trigger,at(page,trigger)).put("field",text(t.field)).put("from",t.before.clone())
+        .put("to",goal.clone()).put("within",count(within)).put("step",count(t.step)).done()
+    obj().put("route",count(t.route)).put("replay",obj().put("actions",list(t.actions.clone())).put("progress",rule).done()).done()
+}
+
+fn contrasts(trials: [Trial]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let offered = Set.new<str>()
+    for a in trials { for b in trials {
+        if a.field != b.field || !same_json(a.before,b.before) || !same_json(b.entered,b.last) { continue }
+        let ticks = whole(a.actions[a.step-1],"ticks",0)
+        if ticks != whole(b.actions[b.step-1],"ticks",0) { continue }
+        let control = a.label != "" && a.label == b.label && same_json(b.before,b.entered)
+        let waiting = (control || !same_json(a.before,a.entered)) && same_json(a.entered,b.entered) && !same_json(a.entered,a.last)
+        let within = if waiting { a.elapsed } else { ticks }
+        let target = if waiting { a.last.clone() } else { a.entered.clone() }
+        if !waiting && !control || within > b.elapsed || same_json(target,b.before) { continue }
+        let id = list([count(b.route),count(b.step),text(b.field),target.clone()]).encode()
+        if !offered.insert(id) { continue }
+        out.push(obj().put("field",text(a.field)).put("basis",text(if waiting { "sharedWait" } else { "sameControl" }))
+            .put("changed",a.probe(target,within)).put("unchanged",b.probe(target,within)).done())
+        if out.len() == 6 { return list(move out) }
+    } }
+    list(move out)
 }

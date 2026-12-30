@@ -115,6 +115,27 @@ per route including the prefix, 48 total and 1–600 ticks per step (default 1).
 Check the first route in `frames` and others in `walk.routes[].report`.
 Standalone HTML also accepts `capture PAGE DIR --explore '…'` without a build.
 
+With scalar `fields`, look at `walk.contrasts` for up to six pairs of
+short replays. A button and its shortcut can have different effects.
+Two actions can also enter the same waiting state and only one of them
+leave it in the observed time. The comparison uses the same starting
+field value and input duration. It ignores unrelated clocks. Each pair
+offers a `changed.replay` and an `unchanged.replay`. Send both to `play`
+to check the suggested transition against idle time. For example, to
+probe the first pair in the CLI:
+
+```sh
+for branch in changed unchanged; do
+  jq -e --arg b "$branch" '.walk.contrasts[0][$b].replay' build/routes.json > build/probe.json || break
+  build/blood-3d play --actions "$(jq -c .actions build/probe.json)" \
+    --progress "$(jq -c .progress build/probe.json)" > "build/$branch.json"
+done
+```
+
+Treat the sampled deadline as a lead. Legitimate actions can differ in
+duration, distant samples can hide transitions, and other fields can
+explain the difference. Use the game's own rules to decide what to expect.
+
 Inspect `frames[].transition`. A repeated observation has a `seenAt` tick.
 `fields` lists changes to the game's top-level report. A renamed control or
 new menu text can show progress even if no game field changed. Clocks can
@@ -139,7 +160,8 @@ jq '.progress | {status,input,idle,replay}' build/check.json
 
 Choose one trigger, a button name prefix (`click`), a `key`, or a `track`
 whose measured target centre was clicked (`inspect` required). `from`
-is optional. Omit `to` for any change of the named scalar. The deadline is
+is optional. Use `step` to select a particular occurrence by its one-based
+index in the full action list. Omit `to` for any change of the named scalar. The deadline is
 1–600 ticks from just before the input (default 60). The shortest matching
 prefix among the observed routes becomes `progress.replay`, ready for
 `play`. It omits later actions. Two fresh profiles repeat the prefix with

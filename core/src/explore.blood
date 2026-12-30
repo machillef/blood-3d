@@ -134,6 +134,7 @@ fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, tak
     let (main,first,checkpoint): (std.json.Value,Vec<std.json.Value>,str) = (.Null,[],"")
     let plan = script.explore
     let trigger = Trigger {}
+    let trials: Vec<Trial> = []
     let limit = whole(plan,"routes",1)
     for r in 0..limit {
         if r > 0 && !another_route(mut walk) { break }
@@ -153,7 +154,7 @@ fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, tak
             let actions = items(at(seen,"actions"))
             for i in 0..actions.len() {
                 if trigger.actions.len() > 0 && i+1 >= trigger.actions.len() { break }
-                if triggered(script.progress,actions[i],frames[i]) {
+                if whole(script.progress,"step",i+1) == i+1 && triggered(script.progress,actions[i],frames[i]) {
                     trigger = Trigger { actions: actions[0..i+1].to_vec(), report: "$folder/report.json",
                         before: frames[i].clone(), after: frames[i+1].clone() }
                     break
@@ -161,6 +162,7 @@ fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, tak
             }
         }
         if !plan.is_null() {
+            observe_trials(mut trials,r+1,items(at(plan,"fields")),items(at(seen,"actions")),frames)
             let replay = obj().put("actions",at(seen,"actions"))
             if take.subjects.len() > 0 { replay = (move replay).put("inspect",text(std.text.join(take.subjects,","))) }
             if !take.joints.is_null() { replay = (move replay).put("joints",take.joints.clone()) }
@@ -222,7 +224,7 @@ fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, tak
         let summary = obj().put("states",count(walk.states.len())).put("decisions",count(walk.visits.len()))
             .put("attempts",count(walk.attempts)).put("waits",count(walk.waits))
             .put("untriedCount",count(offered.len())).put("untried",list(move untried))
-            .put("routes",list(move routes)).done()
+            .put("contrasts",contrasts(trials)).put("routes",list(move routes)).done()
         main = put_in(main,"walk",summary)
     }
     if !script.progress.is_null() {
