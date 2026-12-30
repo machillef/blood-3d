@@ -6,6 +6,20 @@ pub struct Play {
     ink: b3d.DecalSource, block: u64, restored: bool
     focused: bool = true, hover: u8 = 0, clicks: u64 = 0
     at: math.Vec3 = math.Vec3.ZERO
+    energy: u64 = 12, surge: u64, pressure: bool = false, priority: i32 = 0
+}
+
+/// A message can replace the current one or lose without ever being drawn.
+fn Play.announce(mut g: Play, mut s: b3d.Stage, message: str, rank: i32) {
+    let wins = rank > g.priority
+    if s.hud.banner != "" {
+        s.record(.Notice { slot: "banner", displaced: wins,
+            winner: if wins { message.clone() } else { s.hud.banner.clone() },
+            priority: if wins { rank } else { g.priority },
+            other: if wins { s.hud.banner.clone() } else { message.clone() },
+            other_priority: if wins { g.priority } else { rank } })
+    }
+    if wins { s.hud.banner = message.clone(); g.priority = rank }
 }
 
 pub impl b3d.Game for Play {
@@ -15,10 +29,26 @@ pub impl b3d.Game for Play {
         let bar = b3d.HudBar { world: math.Vec3.ZERO, pct: 0.8 }
         s.hud.bar_space = math.Vec2.new(0.04,0.01)
         s.hud.bars = [bar, b3d.HudBar { track: 0xffffffe1, span: 0.5, marked: true, pct: 0.25, ..bar }]
-        Play { ink: s.decal_source("card")?, block: s.node("block")?, restored: s.progress == "clicked" }
+        let seed = 1u64
+        s.trace.seed = .Some(seed)
+        s.trace.modal = .Some("")
+        let surge = if b3d.noise2(seed, 0.0, 0.0) > 0.0 { 3u64 } else { 1u64 }
+        Play { ink: s.decal_source("card")?, block: s.node("block")?, restored: s.progress == "clicked", surge }
     }
     fn tick(mut g: Play, mut s: b3d.Stage, i: b3d.Input) {
         g.hover = i.hover_key
+        if i.hit('v') {
+            s.record(.Command { name: "vent", handler: "valve", accepted: g.pressure,
+                reason: if g.pressure { "under pressure" } else { "already safe" } })
+            if !g.pressure { g.announce(mut s, "Already safe", 1); return }
+            g.pressure = false
+            s.trace.modal = .Some("")
+            s.hud.menu_title = ""
+            s.hud.menu.clear()
+            s.hud.banner = ""
+            g.priority = 0
+        }
+        if g.pressure { return }
         if i.hit('f') {
             g.focused = !g.focused
             s.scene.camera.aperture = if g.focused { 0.2 } else { 0.0 }
@@ -33,9 +63,25 @@ pub impl b3d.Game for Play {
         s.fx.blast(at.add(math.Vec3.Y.scale(0.32)), 0xed4f15, 1.2)
         s.fx.ripple(at.add(math.Vec3.Y.scale(0.1)), 0xffaa33, 2.0, 0.5)
         s.checkpoint("clicked")
+        if !g.focused { return }
+        // The canvas holds the pointer while a new menu appears under it.
+        g.pressure = true
+        s.trace.modal = .Some("valve")
+        s.hud.menu_title = "Pressure"
+        s.hud.menu = [b3d.HudButton { key: 'v', label: "Vent" }]
+        for (source, cost, cause) in [("pump", g.surge, "surge"), ("coil", 2u64, "heat")] {
+            let loss = std.num.min(g.energy, cost)
+            if loss == 0 { break }
+            g.energy -= loss
+            s.record(.Damage { source: source.clone(), recipient: "probe", amount: loss.to_f32(), unit: "energy", cause: cause.clone() })
+        }
+        s.hud.stats[0].text = "${g.energy}"
+        g.announce(mut s, "Vent now", 9)
+        g.announce(mut s, "Energy low", 2)
     }
     fn tell(g: Play) -> std.json.Value {
         b3d.obj().put("hover", b3d.count(g.hover.to_u64())).put("focused", b3d.flag(g.focused))
+            .put("energy", b3d.count(g.energy)).put("pressure", b3d.flag(g.pressure))
             .put("clicks", b3d.count(g.clicks)).put("at", b3d.about3(g.at)).put("restored", b3d.flag(g.restored)).done()
     }
 }

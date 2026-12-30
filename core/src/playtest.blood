@@ -9,6 +9,9 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>, mut live_game
     }
     let modes = [k.clone() for k in ["keys","script","actions","test"] if args.get_view(k).is_some() || k == "actions" && args.get_view("explore").is_some()]
     let share = at(args, "share").as_bool() == .Some(true)
+    if on(args,"trace") && (!has(args,"actions") || share || has(args,"explore") || has(args,"progress") || has(args,"timing") || has(args,"repair")) {
+        fail bad("play: use trace with explicit actions. Replay an explored or shared decision with actions first")
+    }
     if share {
         if modes.len() > 0 || at(args, "live").as_bool() != .Some(true) { fail bad("play: share needs live, and takes the place of actions") }
         // One tick gives the agent two pictures and the buttons.
@@ -56,7 +59,7 @@ fn page_steps(list: std.json.Value) fails { Fault } {
         if tick == 0 || tick > 600 || fields.len() > 2 || fields.len() == 2 && fields.get(0) == fields.get(1) {
             fail bad("each action needs 1 to 600 ticks and at most one input")
         }
-        if (try known(a,"action","click key move pointer ticks")) is .Err(_) { fail bad("expected click, key, move, pointer or ticks") }
+        if (try known(a,"action","click key move pointer down up ticks")) is .Err(_) { fail bad("expected click, key, move, pointer, down, up or ticks") }
     }
 }
 
@@ -240,7 +243,7 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
         let stops: Vec<u64> = [0]
         for step in pages {
             if step is .Object { values, .. } { for i in 0..values.len() { if values.get(i).is_null() { fail play_failed("Unexpected null in actions") } } }
-            for field in ["move", "pointer"] {
+            for field in ["move", "pointer", "down", "up"] {
                 let xy = at(step, field)
                 if xy.is_null() { continue }
                 let ok = xy.is_array() && xy.len() == 2
@@ -369,7 +372,7 @@ priv fn read_take(args: std.json.Value) -> Take fails { Fault } {
     let states = on(args,"states")
     if states && (pairs || clutter) { fail bad("play: pairs and clutter require pictures") }
     if subjects != "" && subjects.split(",").contains("") { fail play_failed("Expected node IDs in inspect") }
-    Take { quality: "ultra", views: if states { [] } else { ["lit"] },
+    Take { quality: "ultra", views: if states { [] } else { ["lit"] }, trace: on(args,"trace"),
         subjects: if subjects == "" { [] } else { subjects.split(",") }, joints: joint_names(args)?, cue: cue_field(args)?,
         without_fx: pairs, without_actors: pairs || clutter, clutter, panel: at(args,"panel") }
 }
@@ -443,7 +446,7 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     } else if !approved.is_null() { result = (move result).put("repair",approved.clone()) }
     if has(report,"actions") {
         let replay = obj().put("actions",at(report,"actions"))
-        for k in ["inspect","pairs","joints","cue","panel","clutter"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
+        for k in ["inspect","pairs","joints","cue","panel","clutter","trace"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
         if has(approved,"node") { replay=(move replay).put("inspect",at(approved,"node")).put("pairs",flag(true)) }
         if has(args,"progress") { replay=(move replay).put("progress",at(at(report,"progress"),"rule")) }
         let repeat = replay.done()
@@ -462,10 +465,25 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
 /// Writes the report and returns the measurements for either kind of play.
 /// A search may replace the input with a shorter confirmed route.
 priv fn finish(game: Built, take: Take, dir: str, report: std.json.Value, frames: [std.json.Value]) -> Obj needs { std.sys.Fs } fails { Fault } {
-    write_file("$dir/report.json", pretty(report))?
     let result = obj().put("status", text("measured")).put("workspace", game.workspace.clone()).put("build", game.mode.clone())
         .put("input", text(if has(report,"actions") { "page" } else { "script" }))
         .put("renderer", at(report,"renderer")).put("frames", list([told(f) for f in frames]))
+    if take.trace {
+        // A short prefix can stand alone. Never turn a player's tape into agent actions.
+        let pages = at(report,"actions")
+        let standalone = pages.len() <= 16 && !(for p in items(pages) { if has(p,"tape") { break true } } else { false })
+        let start = at(frames[0],"tick")
+        let retry = obj().put("trace",flag(true))
+        if !standalone { retry = (move retry).put("live",flag(true)).put("from",start.clone()) }
+        let first = if standalone { 0 } else { pages.len() + 1 - frames.len() }
+        let replay = (move retry).put("actions",list([pages.at(i) ?? .Null for i in first..pages.len()])).done()
+        let context = obj().put("from",start).put("to",at(frames[frames.len()-1],"tick"))
+            .put("engineRevision", game.workspace.get("revision") ?? text("unknown"))
+            .put("htmlSha256",text(game.digest)).put("replaySha256",at(report,"replaySha256")).put("replay",replay).done()
+        let saved = put_in(report,"trace",context)
+        write_file("$dir/report.json", pretty(saved))?
+        result = (move result).put("trace", at(saved,"trace"))
+    } else { write_file("$dir/report.json", pretty(report))? }
     if take.views.len()==0 { return (move result).put("report",text("$dir/report.json")).put("states",flag(true)) }
     let sequence = obj().put("report", text("$dir/report.json")).put("ticks", list([at(f,"tick") for f in frames]))
         .put("html_sha256", text(game.digest)).put("replay_sha256", at(report,"replaySha256"))

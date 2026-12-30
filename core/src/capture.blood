@@ -52,7 +52,9 @@ priv const ADVANCE: str = r##"({ steps, release, first, observe }) => {
         b.advance(0, true);
     }
     // A state-only replay may not have drawn this pose at all.
-    return { state: b.tell(), scene: first && b.targets ? b.targets()[2] ?? null : undefined,
+    const state = b.tell();
+    if (b.replayTrace) b.replayTrace.tick = state.tick;
+    return { state, scene: first && b.targets ? b.targets()[2] ?? null : undefined,
         samples: observe ? samples : undefined };
 }"##
 priv const VIEW: str = r##"name => {
@@ -155,6 +157,7 @@ struct Script {
 
 /// How to show the game and what to keep of each sample.
 struct Take {
+    trace: bool = false
     width: u64 = 1280, height: u64 = 720, reduced: bool = false, hud: bool = true
     quality: str = "", views: Vec<str> = ["lit"], clip: std.json.Value = .Null
     subjects: Vec<str> = [], without_fx: bool = false, without_actors: bool = false, clutter: bool = false
@@ -253,11 +256,16 @@ fn page_input(mut b: Browser, input: std.json.Value) -> std.json.Value needs { s
         recipient = text(matches[0].text)
         b.press(matches[0])?
     } else if key != "" { b.key(key, true)? }
-    else if input.get_view("move").is_some() || input.get_view("pointer").is_some() {
-        let point = input.get("move") ?? at(input, "pointer")
-        b.move_to(point)?
-        recipient = b.evaluate(HIT, point)?
-        if input.get_view("pointer").is_some() { b.click(point)? }
+    else {
+        for field in ["move","pointer","down","up"] {
+            if !has(input,field) { continue }
+            let point = at(input,field)
+            b.move_to(point)?
+            recipient = b.evaluate(HIT, point)?
+            if field == "pointer" { b.click(point)? }
+            if field == "down" { b.mouse("mousePressed",point)? }
+            if field == "up" { b.mouse("mouseReleased",point)? }
+        }
     }
     recipient
 }
@@ -276,6 +284,7 @@ fn idle(ticks: u64) -> std.json.Value { list([obj().put("ticks", count(ticks)).p
 
 /// Plays the script in an open game that stands at tick `base`, and saves the pictures in `dir`.
 fn Browser.play_on(mut b: Browser, mut walk: Walk, take: Take, script: Script, base: u64, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    if take.trace { let _ = b.evaluate(START_TRACE, count(base))? }
     let pages = script.pages.clone()
     let paged = pages.len() > 0 || !script.explore.is_null()
     let shown = obj()
@@ -392,6 +401,7 @@ fn Browser.play_on(mut b: Browser, mut walk: Walk, take: Take, script: Script, b
         }
         frames.push(frame)
     }
+    if take.trace { shown = (move shown).put("trace", b.evaluate("() => window.__B3D.replayTrace.stop()", .Null)?) }
     if take.omit != "" && !omitted { fail play_failed("--omit ${take.omit}@${take.omit_tick} did not match a sampled tick") }
     if take.subjects.len() > 0 && !matched {
         if !on(script.explore,"targets") { fail play_failed("No subjects matched in this replay") }

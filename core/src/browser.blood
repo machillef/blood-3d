@@ -47,6 +47,8 @@ struct Browser {
     crashed: bool = false
     /// The player can reach this window. Between the inputs of an agent it takes none.
     visible: bool = false
+    /// An agent can hold the left button across a draw or a live call.
+    pointer_held: bool = false
     /// Page errors, console errors and attempts to use the network.
     errors: Vec<str>
 }
@@ -248,11 +250,15 @@ fn Browser.buttons(mut b: Browser) -> Vec<PageButton> needs { std.sys.Clock } fa
 }
 fn one_line(s: str) -> str { std.text.join([w.clone() for w in s.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("\u{a0}", " ").split(" ") if w != ""], " ") }
 
-priv fn Browser.mouse(mut b: Browser, kind: str, point: std.json.Value) needs { std.sys.Clock } fails { Fault } {
+fn Browser.mouse(mut b: Browser, kind: str, point: std.json.Value) needs { std.sys.Clock } fails { Fault } {
     let button = kind != "mouseMoved"
+    if kind == "mousePressed" && b.pointer_held { fail bad("Release the held pointer with up before pressing again") }
+    if kind == "mouseReleased" && !b.pointer_held { fail bad("Pointer up needs a preceding down") }
+    let held = if button { kind == "mousePressed" } else { b.pointer_held }
     // In a shared window the host tells an agent from the player by all four modifiers, or by the side of a key.
     let _ = b.call("Input.dispatchMouseEvent", obj().put("modifiers", count(if b.visible { 15 } else { 0 })).put("type", text(kind)).put("x", point.at(0) ?? .Null).put("y", point.at(1) ?? .Null)
-        .put("button", text(if button { "left" } else { "none" })).put("buttons", count(if kind == "mousePressed" { 1 } else { 0 })).put("clickCount", count(if button { 1 } else { 0 })).done())?
+        .put("button", text(if button || held { "left" } else { "none" })).put("buttons", count(if held { 1 } else { 0 })).put("clickCount", count(if button { 1 } else { 0 })).done())?
+    b.pointer_held = held
 }
 fn Browser.move_to(mut b: Browser, point: std.json.Value) needs { std.sys.Clock } fails { Fault } { b.mouse("mouseMoved", point)? }
 fn Browser.click(mut b: Browser, point: std.json.Value) needs { std.sys.Clock } fails { Fault } {

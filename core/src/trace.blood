@@ -1,0 +1,121 @@
+/// Evidence from an explicit page replay. The browser sees delivery, the game knows its rules.
+namespace b3d
+
+/// Report an actual decision where the rule runs. Use short, stable identifiers.
+pub enum ReplayEvent {
+    Command { name: str, handler: str, accepted: bool, reason: str }
+    /// The other message either lost before display or was displaced by the winner.
+    Notice { slot: str, winner: str, priority: i32, other: str, other_priority: i32, displaced: bool }
+    /// The amount actually taken from the recipient, in game units.
+    Damage { source: str, recipient: str, amount: f32, unit: str, cause: str }
+}
+
+pub struct GameTrace {
+    /// Set at startup only if the game actually uses a reproducible seed.
+    pub seed: Option<u64> = .None
+    /// Name of the current input-blocking UI. Some("") means explicitly closed.
+    pub modal: Option<str> = .None
+    active: bool = false
+    limit: u64 = 0
+    dropped: u64 = 0
+    events: Vec<std.json.Value> = []
+}
+
+/// Called by the manual host for one advance, including any ticks between draws.
+pub fn GameTrace.begin(mut t: GameTrace, remaining: u64) {
+    t.active = true
+    t.limit = std.num.min(32, remaining)
+}
+
+priv fn trace_label(s: str) -> bool { s.len() <= 96 && s.trim() != "" }
+
+pub fn Stage.record(mut s: Stage, event: ReplayEvent) {
+    if !s.trace.active { return }
+    if s.trace.events.len() >= s.trace.limit { s.trace.dropped += 1; return }
+    let row = obj().put("tick", count(s.input_tick ?? s.scene.tick))
+    match event {
+        .Command { name, handler, accepted, reason } => {
+            if !trace_label(name) || !trace_label(handler) || !trace_label(reason) { s.trace.dropped += 1; return }
+            row = (move row).put("kind", text("command")).put("name", text(name)).put("handler", text(handler))
+                .put("accepted", flag(accepted)).put("reason", text(reason))
+        }
+        .Notice { slot, winner, priority, other, other_priority, displaced } => {
+            if !trace_label(slot) || !trace_label(winner) || !trace_label(other) { s.trace.dropped += 1; return }
+            row = (move row).put("kind", text("notice")).put("slot", text(slot)).put("winner", text(winner))
+                .put("priority", std.json.Value.from_i64(priority.to_i64())).put("other", text(other))
+                .put("otherPriority", std.json.Value.from_i64(other_priority.to_i64()))
+                .put("outcome", text(if displaced { "displaced" } else { "suppressed" }))
+        }
+        .Damage { source, recipient, amount, unit, cause } => {
+            if !trace_label(source) || !trace_label(recipient) || !trace_label(unit) || !trace_label(cause)
+                || !(amount > 0.0 && amount - amount == 0.0) { s.trace.dropped += 1; return }
+            row = (move row).put("kind", text("damage")).put("source", text(source)).put("recipient", text(recipient))
+                .put("amount", exact(amount)).put("unit", text(unit)).put("cause", text(cause))
+        }
+    }
+    s.trace.events.push((move row).done())
+}
+
+/// Keep diagnostics out of the fixed-size game snapshot. Preserve all 64 bits of a seed.
+pub fn GameTrace.finish(mut t: GameTrace) -> str {
+    let seed = if t.seed is .Some(n) { "$n" } else { "unknown" }
+    let modal = if t.modal is .Some(id) && id.len() <= 96 { id.clone() } else { "unknown" }
+    let message = obj().put("seed", text(seed)).put("modal", text(modal))
+        .put("events", list(move t.events)).put("dropped", count(t.dropped)).done()
+    t.events = []
+    t.dropped = 0
+    t.active = false
+    message.encode()
+}
+
+// Install only for the requested actions. Older hosts still dispatch real DOM
+// events, but cannot identify a handler or report the game's decisions.
+const START_TRACE: str = r##"tick => {
+    const b = window.__B3D, pending = new Map();
+    const data = { pointers: [], commands: "unknown", notices: "unknown", damage: "unknown", seed: "unknown", dropped: 0 };
+    const name = el => {
+        if (!el) return null;
+        if (el.id) return "#" + el.id.slice(0, 64);
+        const button = el.closest("button[data-key]");
+        if (!button) return el.localName;
+        return "button[" + button.dataset.key.slice(0, 12) + "]" + (button === el ? "" : "/" + el.localName);
+    };
+    const visible = el => el?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    const observe = e => {
+        if (pending.size >= 32) { ++data.dropped; return; }
+        const menu = document.querySelector("#hud-menu"), title = document.querySelector("#menu-title");
+        const modal = document.querySelector(":modal, [aria-modal=true]");
+        const row = { type: e.type, tick: b.replayTrace.tick, point: [e.clientX, e.clientY],
+            target: name(e.target), under: name(document.elementFromPoint(e.clientX, e.clientY)),
+            captured: e.target.hasPointerCapture(e.pointerId), focus: name(document.activeElement),
+            menu: visible(menu) ? (visible(title) ? title.innerText.slice(0, 64) : "#hud-menu") : null,
+            modal: visible(modal) ? name(modal) : null, gameModal: b.replayTrace.modal,
+            consumer: "unknown" };
+        pending.set(e, row);
+        data.pointers.push(row);
+    };
+    for (const type of ["pointerdown", "pointerup"]) addEventListener(type, observe, true);
+    b.replayTrace = {
+        tick, modal: "unknown", remaining: 32,
+        route(e, consumer, key) {
+            const row = pending.get(e);
+            if (row) { row.consumer = consumer; if (key) row.key = key; }
+        },
+        record({ seed, modal, events, dropped }) {
+            data.seed = seed;
+            this.modal = modal;
+            data.dropped += dropped;
+            for (const event of events) {
+                const group = { command: "commands", notice: "notices", damage: "damage" }[event.kind];
+                if (data[group] === "unknown") data[group] = [];
+                data[group].push({ ...event, order: 32 - this.remaining-- });
+            }
+        },
+        stop() {
+            for (const type of ["pointerdown", "pointerup"]) removeEventListener(type, observe, true);
+            for (const [e, row] of pending) row.defaultPrevented = e.defaultPrevented;
+            delete b.replayTrace;
+            return data;
+        }
+    };
+}"##

@@ -512,6 +512,8 @@ const calls = {
     catch { return false; }
   },
   page_hover_key: () => repeatedHover ?? hoverKey(),
+  page_trace_limit: () => manual ? window.__B3D?.replayTrace?.remaining ?? -1 : -1,
+  page_trace_events: (p, n) => window.__B3D.replayTrace.record(JSON.parse(str(p, n))),
   page_text(sp, sn, tp, tn) { const el = $(str(sp, sn)); if (el) { const value = str(tp, tn); if (el.textContent !== value) el.textContent = value; } },
   page_show(sp, sn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle("hidden", !on); },
   page_flag(sp, sn, cp, cn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle(str(cp, cn), !!on); },
@@ -833,17 +835,24 @@ async function boot() {
   addEventListener("keyup", (e) => { const k = keyToB3d(e.code); if (k) send("key_up", k); });
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
+    if (manual) window.__B3D.replayTrace?.route(e, "canvas");
     // The game fills the viewport even when only part of the canvas is visible.
     send("pointer_down", e.clientX / innerWidth, e.clientY / innerHeight, e.button);
   });
   addEventListener("pointermove", (e) => {
     send("pointer_move", e.clientX / innerWidth, e.clientY / innerHeight, e.movementX || 0, e.movementY || 0);
   });
-  addEventListener("pointerup", (e) => send("pointer_up", e.button));
+  addEventListener("pointerup", (e) => {
+    if (manual) window.__B3D.replayTrace?.route(e, "window");
+    send("pointer_up", e.button);
+  });
   // Taken when the button goes down, since the list may be built anew before it comes up again.
   const press = (e) => {
     const key = +e.target.closest("button[data-key]:enabled")?.dataset.key;
-    if (key) { e.preventDefault(); send("key_down", key, false); send("key_up", key); }
+    if (key) {
+      if (manual) window.__B3D.replayTrace?.route(e, "hud", key);
+      e.preventDefault(); send("key_down", key, false); send("key_up", key);
+    }
   };
   hud.addEventListener("pointerdown", (e) => { if (e.button === 0) press(e); });
   // A click without a pointer comes from the keyboard.
