@@ -1,36 +1,30 @@
 /// One block of interleaved stereo per simulation tick. All mixing is offline.
 namespace b3d_app
 
-pub extern service SoundOutput {
-    fn open() -> u32 = "b3d_sound_open"
-    fn write(pcm: [i16]) -> i32 = "b3d_sound_write"
-    fn close() = "b3d_sound_close"
-}
-
 priv service Speaker {
-    fn open() -> bool
-    fn write(pcm: [i16]) -> i32
-    fn close()
+    fn open(mut d: SoundDevice) -> bool
+    fn write(d: SoundDevice, pcm: [i16]) -> i32
+    fn close(mut d: SoundDevice)
 }
 
 priv layer Alsa: Speaker needs { SoundOutput, std.sys.Stdio } {
-    fn open() -> bool {
-        if SoundOutput.open() != 0 { return true }
+    fn open(mut d: SoundDevice) -> bool {
+        if SoundOutput.open(mut d) != 0 { return true }
         std.sys.Stdio.eprintln("Audio unavailable: could not open the default ALSA device. Continuing silently.")
         false
     }
-    fn write(pcm: [i16]) -> i32 {
-        let n = SoundOutput.write(pcm)
+    fn write(d: SoundDevice, pcm: [i16]) -> i32 {
+        let n = SoundOutput.write(d, pcm)
         if n < 0 { std.sys.Stdio.eprintln("Audio stopped: ALSA write failed. Continuing silently.") }
         n
     }
-    fn close() { SoundOutput.close() }
+    fn close(mut d: SoundDevice) { SoundOutput.close(mut d) }
 }
 
 priv layer Muted: Speaker {
-    fn open() -> bool { false }
-    fn write(pcm: [i16]) -> i32 { 0 }
-    fn close() {}
+    fn open(mut d: SoundDevice) -> bool { false }
+    fn write(d: SoundDevice, pcm: [i16]) -> i32 { 0 }
+    fn close(mut d: SoundDevice) {}
 }
 
 priv const SOUND_RATE: f32 = 48000.0
@@ -47,6 +41,7 @@ priv struct Voice {
 
 priv struct Sound {
     active: bool = false
+    device: SoundDevice = SoundDevice {}
     clips: Vec<Wave> = []
     voices: Vec<Voice> = []
     noise: std.rand.Rng = std.rand.seeded(12345)
@@ -54,8 +49,9 @@ priv struct Sound {
 }
 
 priv fn start_sound(scene: str) -> Sound needs { std.sys.Fs, Speaker } {
-    if !Speaker.open() { return Sound {} }
-    Sound { active: true, clips: sound_bank(scene), pending: Vec.with_capacity(3200) }
+    let device = SoundDevice {}
+    if !Speaker.open(mut device) { return Sound {} }
+    Sound { active: true, device, clips: sound_bank(scene), pending: Vec.with_capacity(3200) }
 }
 
 priv fn voice(gain: f32, pan: f32) -> Voice {
@@ -148,7 +144,7 @@ priv fn sound_tick(mut s: Sound, cues: [b3d.Cue], samples: [b3d.Sample]) needs {
     if !s.active { return }
     trigger(mut s, cues, samples)
     mix(mut s, 800)
-    let n = Speaker.write(s.pending)
+    let n = Speaker.write(s.device, s.pending)
     if n < 0 || n.to_u64() * 2 > s.pending.len() { s.active = false; return }
     // Retain at most one tick on a short write. Drop older audio on prolonged stalls.
     let keep = std.num.min(1600u64, s.pending.len() - n.to_u64() * 2)

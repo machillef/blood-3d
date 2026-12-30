@@ -12,8 +12,8 @@ provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemStdio,
 ```
 
 `play` stays silent. Both entry points bypass audio entirely with `--keys`.
-Only the live window tries to open the default ALSA playback stream. The
-bridge loads `libasound.so.2` at runtime. A missing library or unavailable
+Only the live window tries to open the default ALSA playback stream. It
+loads `libasound.so.2` at runtime. A missing library or unavailable
 device leaves the game silent. The host reports an open or fatal write
 failure once on stderr. Set `B3D_MUTE=1` to skip device access and the
 mixer entirely. No ALSA headers or package install are required.
@@ -60,21 +60,12 @@ until the next launch.
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test -k 'native sound' --json
 ```
 
-The seeded VM cases use synthetic PCM, an in-memory manifest and simulated
-short writes. They need no native SDK. To exercise the C bridge separately
-on Linux with ALSA installed, give the process a private null-only configuration:
+Most cases run in the VM with synthetic PCM, an in-memory manifest and
+simulated short writes. One case is native and goes through
+`app/src/alsa.blood`. To give it a device without hearing anything, point ALSA
+at a null one:
 
 ```sh
-mkdir -p build/sound
-cc -std=c11 -fPIC -shared app/c/sound.c -ldl -o build/sound/bridge.so
-printf 'pcm.!default { type null }\n' > build/sound/null.conf
-ALSA_CONFIG_PATH="$PWD/build/sound/null.conf" python3 - <<'PY'
-import ctypes as c, os, pathlib
-assert pathlib.Path(os.environ["ALSA_CONFIG_PATH"]).read_text().strip() == "pcm.!default { type null }"
-lib = c.CDLL("build/sound/bridge.so")
-lib.b3d_sound_write.argtypes = [c.POINTER(c.c_int16), c.c_size_t]
-assert lib.b3d_sound_open() == 1
-assert lib.b3d_sound_write((c.c_int16 * 1600)(), 1600) == 800
-lib.b3d_sound_close()
-PY
+printf 'pcm.!default { type null }\n' > /tmp/null.conf
+ALSA_CONFIG_PATH=/tmp/null.conf BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test -k 'native sound'
 ```

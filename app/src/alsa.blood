@@ -1,0 +1,85 @@
+/// Optional ALSA playback, loaded at run time. The game loop owns one stream that never blocks.
+namespace b3d_app
+
+/// The open stream and the libasound functions it needs. All zero when closed.
+@repr(C) @derive(Copy)
+pub struct SoundDevice { priv lib: u64 = 0, priv pcm: u64 = 0, priv writei: u64 = 0, priv prepare: u64 = 0, priv drop: u64 = 0, priv close: u64 = 0 }
+
+/// The exported functions below, so a game can provide them without raw memory access.
+pub extern service SoundOutput {
+    fn open(mut d: SoundDevice) -> u32 = "b3d_sound_open"
+    fn write(d: SoundDevice, pcm: [i16]) -> i32 = "b3d_sound_write"
+    fn close(mut d: SoundDevice) = "b3d_sound_close"
+}
+
+@export("b3d_sound_open") pub fn sound_open(mut d: SoundDevice) -> u32 {
+    provide { std.Unsafe } { provide { Library, Pcm, OwnSymbols } { open_device(mut d) } }
+    if d.pcm != 0 { 1 } else { 0 }
+}
+/// Returns the frames written. It retries an underrun once and never waits for room.
+@export("b3d_sound_write") pub fn sound_write(d: SoundDevice, pcm: [i16]) -> i32 {
+    if d.pcm == 0 || pcm.len() % 2 != 0 || pcm.len() > 3200 { return -1 }
+    provide { std.Unsafe } { provide { Pcm } {
+        let n = Pcm.write(d.writei, d.pcm, pcm, pcm.len() / 2)
+        if n == -EPIPE && Pcm.call(d.prepare, d.pcm) == 0 { n = Pcm.write(d.writei, d.pcm, pcm, pcm.len() / 2) }
+        if n == -EAGAIN || n == -EINTR { 0 } else if n < 0 { -1 } else { n.to_i32() }
+    } }
+}
+@export("b3d_sound_close") pub fn sound_close(mut d: SoundDevice) {
+    provide { std.Unsafe } { provide { Library, Pcm } { close_device(mut d) } }
+}
+
+priv const EINTR: i64 = 4
+priv const EAGAIN: i64 = 11
+priv const EPIPE: i64 = 32
+priv const RTLD_NOW: i32 = 2
+
+priv extern service Library {
+    fn open(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn find(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn close(lib: u64) -> i32 = "dlclose"
+}
+/// Calls through the stable libasound.so.2 ABI. `f` is a function found by name.
+priv extern service Pcm {
+    @indirect fn open(f: u64, mut pcm: u64, name: std.ffi.CStr, stream: i32, mode: i32) -> i32
+    @indirect fn params(f: u64, pcm: u64, format: i32, access: i32, channels: u32, rate: u32, resample: i32, latency_us: u32) -> i32
+    @indirect fn write(f: u64, pcm: u64, @ptr samples: [i16], frames: u64) -> i64
+    @indirect fn call(f: u64, pcm: u64) -> i32
+    @indirect fn log_with(f: u64, logger: u64) -> u64
+}
+priv extern service OwnSymbols {
+    @c_symbol("b3d_sound_quiet") fn quiet() -> std.ffi.CFn<fn(u64, i32, u64, i32, u64, u64) -> ()>
+}
+/// ALSA prints its own errors otherwise. The last argument is a va_list, which C passes as a pointer here.
+@c_fn("b3d_sound_quiet") fn sound_quiet(file: u64, line: i32, name: u64, code: i32, format: u64, args: u64) {}
+
+priv fn open_device(mut d: SoundDevice) needs { Library, Pcm, OwnSymbols, std.Unsafe } {
+    if d.pcm != 0 { return }
+    d.lib = Library.open(c"libasound.so.2", RTLD_NOW)
+    if d.lib == 0 { return }
+    let open = Library.find(d.lib, c"snd_pcm_open")
+    let params = Library.find(d.lib, c"snd_pcm_set_params")
+    let log_with = Library.find(d.lib, c"snd_lib_error_set_local")
+    d.writei = Library.find(d.lib, c"snd_pcm_writei")
+    d.prepare = Library.find(d.lib, c"snd_pcm_prepare")
+    d.drop = Library.find(d.lib, c"snd_pcm_drop")
+    d.close = Library.find(d.lib, c"snd_pcm_close")
+    if open != 0 && params != 0 && log_with != 0 && d.writei != 0 && d.prepare != 0 && d.drop != 0 && d.close != 0 {
+        let before = Pcm.log_with(log_with, OwnSymbols.quiet().raw())
+        let pcm: u64 = 0
+        // Playback without blocking, then 16-bit little-endian interleaved stereo with 50 ms of latency.
+        if Pcm.open(open, mut pcm, c"default", 0, 1) == 0 {
+            if Pcm.params(params, pcm, 2, 3, 2, 48000, 1, 50000) == 0 { d.pcm = pcm } else { let _ = Pcm.call(d.close, pcm) }
+        }
+        let _ = Pcm.log_with(log_with, before)
+    }
+    if d.pcm == 0 { close_device(mut d) }
+}
+priv fn close_device(mut d: SoundDevice) needs { Library, Pcm, std.Unsafe } {
+    if d.pcm != 0 {
+        let _ = Pcm.call(d.drop, d.pcm)
+        let _ = Pcm.call(d.close, d.pcm)
+    }
+    if d.lib != 0 { let _ = Library.close(d.lib) }
+    d = SoundDevice {}
+}

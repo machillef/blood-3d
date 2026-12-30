@@ -91,9 +91,9 @@ test "native sound waveforms and noise continue across blocks and end in silence
 }
 
 priv layer ShortWrite(n: i32): Speaker {
-    fn open() -> bool { true }
-    fn write(pcm: [i16]) -> i32 { n }
-    fn close() {}
+    fn open(mut d: SoundDevice) -> bool { true }
+    fn write(d: SoundDevice, pcm: [i16]) -> i32 { n }
+    fn close(mut d: SoundDevice) {}
 }
 
 test "native sound bounds active voices and pending frames, and disables a failed device" (seed: u64, mut t: std.Tape) {
@@ -114,5 +114,22 @@ test "native sound bounds active voices and pending frames, and disables a faile
         let off = start_sound("scene.json")
         sound_tick(mut off, [b3d.Cue {}], [])
         assert !off.active && off.pending.len() == 0 && off.voices.len() == 0
+    }
+}
+
+// CI points ALSA at a null device. Without ALSA the device must stay off.
+test "native sound device opens and closes cleanly, or stays off" {
+    provide { SoundOutput } {
+        let d = SoundDevice {}
+        assert SoundOutput.write(d, [0i16, 0]) == -1
+        let silence: [i16; 1600] = [0; 1600]
+        if SoundOutput.open(mut d) != 0 {
+            assert SoundOutput.open(mut d) == 1
+            assert SoundOutput.write(d, silence[0..1600]) >= 0
+            assert SoundOutput.write(d, silence[0..3]) == -1
+        }
+        SoundOutput.close(mut d)
+        assert d.lib == 0 && d.pcm == 0 && SoundOutput.write(d, silence[0..2]) == -1
+        SoundOutput.close(mut d)
     }
 }
