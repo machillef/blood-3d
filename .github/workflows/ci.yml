@@ -37,9 +37,9 @@ jobs:
       - run: tools/build.sh check
       - run: tools/build.sh test --skip-tag program
       - run: tools/verify --model
-      - name: Test Studio UI, anim-studio, and desktop entry helper
+      - name: Test anim-studio and the desktop entry helper
         run: |
-          python3 -m unittest tests/test_studio_ui.py tests/test_anim_studio.py
+          python3 tests/test_anim_studio.py
           bash -n tools/blood-studio.sh
           tmp_xdg=$(mktemp -d)
           trap 'rm -rf "$tmp_xdg"' EXIT
@@ -136,7 +136,7 @@ jobs:
     steps:
       - *checkout
       - *install-blood
-      - name: Build and smoke-test Blood Studio on SwiftShader
+      - name: Build Blood Studio and use it on SwiftShader
         run: |
           if ! command -v wasm-ld; then
             sudo apt-get update -qq
@@ -147,18 +147,14 @@ jobs:
           blood build b3d_studio.main -o build/b3d-studio
           blood build studio_web --target wasm32-unknown-unknown --emit cdylib -o build/studio.wasm
           bash studio/stage.sh "$RUNNER_TEMP/studio"
-          B3D_STUDIO_BUNDLE="$RUNNER_TEMP/studio" \
-          B3D_CHROME="$(command -v google-chrome || command -v google-chrome-stable)" \
-            node tests/verify_studio_smoke.mjs --out "$RUNNER_TEMP/studio-smoke"
-      - name: Save Studio smoke screenshot and report on failure
+          B3D_STUDIO_BUNDLE="$RUNNER_TEMP/studio" B3D_SMOKE_DIR="$RUNNER_TEMP/studio-smoke" tools/verify --studio-browser
+      - name: Save Studio pictures on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: studio-smoke
           retention-days: 1
-          path: |
-            ${{ runner.temp }}/studio-smoke/*.png
-            ${{ runner.temp }}/studio-smoke/*.json
+          path: ${{ runner.temp }}/studio-smoke/*.png
   lint:
     runs-on: ubuntu-latest
     timeout-minutes: 5
