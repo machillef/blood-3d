@@ -1,0 +1,49 @@
+namespace b3d_app
+
+/// An event of X11 with these 32-bit fields. Keys and pointers have x, y, state and button in places 16, 17, 20 and 21.
+priv fn xevent(kind: i32, fields: [(u64, i32)]) -> XEvent {
+    let e = XEvent { words: [0; 24] }
+    e.words[0] = kind.to_u64()
+    for (i, n) in fields { e.words[i / 2] |= (n.to_i64() & 0xffffffff).to_u64() << (i % 2 * 32) }
+    e
+}
+
+test "Window keys report taps between two looks and let go on focus loss" (seed: u64, mut t: std.Tape) {
+    let (w, out) = (XWindow {}, WindowEvents {})
+    let keys: [u8; 256] = [0; 256]
+    assert w.take(xevent(KEY_PRESS, []), 97, true, mut out) && out.last_key == 97
+    assert w.take(xevent(KEY_RELEASE, []), 97, true, mut out)
+    assert w.take(xevent(KEY_PRESS, []), 0xff51, true, mut out)
+    assert w.take(xevent(KEY_PRESS, []), 0xff51, true, mut out)
+    w.keys(mut keys)
+    assert keys[97] == 2 && keys[1] == 3
+    w.keys(mut keys)
+    assert keys[97] == 0 && keys[1] == 1
+    assert w.take(xevent(FOCUS_OUT, []), 0, true, mut out) && out.edge == -1
+    w.keys(mut keys)
+    assert keys[1] == 0
+    // An unnamed key, then Escape: a game gets key 27, the viewer closes.
+    assert w.take(xevent(KEY_PRESS, []), 0xffff, true, mut out)
+    assert w.take(xevent(KEY_PRESS, []), 0xff1b, true, mut out) && out.last_key == 27
+    assert !w.take(xevent(KEY_PRESS, []), 0xff1b, false, mut out)
+}
+
+test "Window pointers turn, slide, zoom and click where they were pressed" (seed: u64, mut t: std.Tape) {
+    let (w, out) = (XWindow { quit: 77 }, WindowEvents {})
+    let _ = w.take(xevent(MOTION, [(16, 10), (17, 20)]), 0, false, mut out)
+    assert out.turn_x == 0.0 && out.slide_x == 0.0
+    let _ = w.take(xevent(MOTION, [(16, 13), (17, -4), (20, 0x100)]), 0, false, mut out)
+    assert out.turn_x == 3.0 && out.turn_y == -24.0
+    let _ = w.take(xevent(MOTION, [(16, 10), (17, 0), (20, 0x500)]), 0, false, mut out)
+    assert out.slide_x == -3.0 && out.slide_y == 4.0 && out.turn_x == 3.0
+    let _ = w.take(xevent(BUTTON_PRESS, [(21, 4)]), 0, false, mut out)
+    assert out.wheel == 1.0 && out.pressed == 0 && out.edge == 0
+    let _ = w.take(xevent(BUTTON_PRESS, [(16, 50), (17, 60), (21, 3)]), 0, true, mut out)
+    assert out.pressed == 2 && w.buttons == 2 && w.x == 50 && w.y == 60 && out.edge == 1
+    let _ = w.take(xevent(BUTTON_RELEASE, [(21, 3)]), 0, true, mut out)
+    assert w.buttons == 0 && out.pressed == 2
+    let _ = w.take(xevent(CONFIGURE, [(14, 640), (15, 480)]), 0, true, mut out)
+    assert w.width == 640 && w.height == 480
+    assert w.take(xevent(CLIENT_MESSAGE, [(14, 5)]), 0, true, mut out)
+    assert !w.take(xevent(CLIENT_MESSAGE, [(14, 77)]), 0, true, mut out)
+}

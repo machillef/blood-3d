@@ -79,6 +79,7 @@ priv fn play_game<G: b3d.Game + std.Storable>(scene: str, title: str) -> u8 need
     if offsets.len() > 0 && !has_keys { return b3d.sorry("bad_argument", "--at needs a script of --keys", "") }
     if width != 0 && (!has_keys || out == "") { return b3d.sorry("bad_argument", "--hud needs --keys and --out", "") }
     if save != "" && (save == path || save == out) { return b3d.sorry("bad_argument", "--save must be separate from the scene and picture", "") }
+    let window = XWindow {}
     let code = try {
         let s = b3d.Stage.open(path)?
         s.reduced_motion = motion == "reduced"
@@ -86,7 +87,7 @@ priv fn play_game<G: b3d.Game + std.Storable>(scene: str, title: str) -> u8 need
             s.progress = try { std.sys.Fs.read_text(load)? } catch { _ => fail b3d.Fault { code: "bad_save", says: "cannot read a text checkpoint from $load" } }
             if s.progress.len() > b3d.SAVE_BYTES { fail b3d.Fault { code: "bad_save", says: "checkpoint exceeds ${b3d.SAVE_BYTES} bytes" } }
         }
-        if has_keys { provide { Wgpu(0) } {
+        if has_keys { provide { Wgpu(.None, 0) } {
             let state = if width == 0 { s.replay<G>(script, out, offsets)? } else {
                 let (w,h) = (width.to_f32(),height.to_f32())
                 let (result,mouse) = s.play_script<G>(script,offsets,w/h)?
@@ -100,16 +101,16 @@ priv fn play_game<G: b3d.Game + std.Storable>(scene: str, title: str) -> u8 need
             b3d.say(b3d.pretty(state), 0)
         } }
         else {
-            if Window.open(title, 1280, 720) == 0 { fail b3d.Fault { code: "no_display", says: "there is no X11 display for a window", hint: "Play a script with --keys instead." } }
-            provide { Wgpu(1) } { run<G>(mut s, frames, save, path)?; 0 }
+            if !window.open(title, 1280, 720) { fail b3d.Fault { code: "no_display", says: "there is no X11 display for a window", hint: "Play a script with --keys instead." } }
+            provide { Wgpu(window.display, window.id) } { run<G>(mut window, mut s, frames, save, path)?; 0 }
         }
     } catch { b3d.Fault { code, says, hint } => b3d.sorry(code, says, hint) }
     Card.close()
-    Window.close()
+    window.close()
     code
 }
 
-priv fn run<G: b3d.Game + std.Storable>(mut s: b3d.Stage, frames: u64, save: str, path: str) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Card, Window, Speaker } fails { b3d.Fault } {
+priv fn run<G: b3d.Game + std.Storable>(mut window: XWindow, mut s: b3d.Stage, frames: u64, save: str, path: str) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Card, Window, Speaker } fails { b3d.Fault } {
     let g = b3d.Game.start<G>(mut s)?
     // The first overlay upload needs a surface before Stage.present.
     let _ = b3d.Gpu.open(if s.sprites.clear.is_some() { "" } else { b3d.SHADER })?
@@ -122,7 +123,7 @@ priv fn run<G: b3d.Game + std.Storable>(mut s: b3d.Stage, frames: u64, save: str
     let (before, debt, shown) = (std.perf.now_ns(), 0u64, 0u64)
     let input = b3d.Input {}
     let quit = false
-    while !quit && Window.events(mut seen, 1) != 0 {
+    while !quit && window.events(mut seen, true) {
         if seen.edge < 0 {
             pointer = HudInput {}
             input = b3d.Input {}
@@ -143,7 +144,7 @@ priv fn run<G: b3d.Game + std.Storable>(mut s: b3d.Stage, frames: u64, save: str
         before = now
         while debt >= 16666667 {
             debt -= 16666667
-            Window.keys(mut input.keys)
+            window.keys(mut input.keys)
             if input.hit(27) && !s.capture_escape { quit = true; break }
             hud_taps(mut pointer, mut input)
             s.tick<G>(mut g, input)
