@@ -97,8 +97,11 @@ Inspect `frames[].transition`. A repeated observation has a `seenAt` tick.
 `fields` lists changes to the game's top-level report. A renamed control or
 new menu text can show progress even if no game field changed. Clocks can
 hide stalls and an unchanged report can hide movement. Check the pictures
-and the next action. In MCP pass `replay` back to `play`. Remove unrelated
-actions and shorten waits only if the same precondition and failure recur.
+and the next action. In MCP pass `replay` back to `play`. Two consecutive
+clicks with the same name and no observed change give an `unchangedClick`
+lead. Its `replay` ends just after the first click. Confirm that a response
+was expected and allow for delays. Remove unrelated actions and shorten
+waits only if the same precondition and failure recur.
 
 Pass the returned `sequence` object unchanged as arguments to `sequence`,
 optionally adding `preview` with a captured tick, or game-specific `actors`

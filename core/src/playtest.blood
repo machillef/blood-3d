@@ -112,6 +112,27 @@ fn transition(frames: [std.json.Value], frame: std.json.Value) -> std.json.Value
     out.done()
 }
 
+/// A wait often repeats a state. Surface a retry only if both real clicks
+/// left the observed game fields, controls and menu unchanged.
+fn unchanged_click(replay: std.json.Value, frames: [std.json.Value]) -> std.json.Value {
+    let pages = items(at(replay,"actions"))
+    let previous = ""
+    for i in 0..pages.len() {
+        let click = word(pages[i],"click")
+        let change = at(frames[i+1],"transition")
+        if click == "" || at(change,"gameChanged").as_bool() != .Some(false) || at(change,"menuChanged").as_bool() != .Some(false) {
+            previous = ""
+            continue
+        }
+        if previous == click {
+            return obj().put("click",text(click)).put("from",at(frames[i-1],"tick")).put("first",at(frames[i],"tick"))
+                .put("retry",at(frames[i+1],"tick")).put("replay",put_in(replay,"actions",list(pages[0..i].to_vec()))).done()
+        }
+        previous = click
+    }
+    .Null
+}
+
 /// What a game build and its browser may see of the caller's environment.
 fn play_vars() -> Map<str, str> needs { std.sys.Env } {
     let out = Map.new<str, str>()
@@ -361,7 +382,10 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     if paged {
         let replay = obj().put("actions",at(report,"actions"))
         for k in ["inspect","pairs","joints","cue"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
-        result = (move result).put("replay",replay.done())
+        let repeat = replay.done()
+        let retry = unchanged_click(repeat,frames)
+        if !retry.is_null() { result = (move result).put("unchangedClick",retry) }
+        result = (move result).put("replay",repeat)
     }
     result.done()
 }

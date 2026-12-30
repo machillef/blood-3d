@@ -58,6 +58,11 @@ test "Exploration uses live choices, remembers a loop and reports what changed" 
         assert word(play,"click") == "Go" && whole(play,"ticks",0) == 5
         let changed = transition(frames,put_in(frames[2],"game",js(r#"{"n":2}"#)))
         assert at(changed,"menuChanged").as_bool() == .Some(false) && at(changed,"fields").encode() == "[\"n\"]"
+        let retry = js(r#"{"actions":[{"ticks":2},{"click":"Go","ticks":1},{"click":"Go","ticks":1}]}"#)
+        let still = js(r#"{"tick":3,"transition":{"gameChanged":false,"menuChanged":false}}"#)
+        let hit = unchanged_click(retry,[js("{}"),frames[0].clone(),still.clone(),put_in(still,"tick",count(4))])
+        assert whole(hit,"first",0) == 3 && at(at(hit,"replay"),"actions").len() == 2
+        assert unchanged_click(retry,[js("{}"),frames[0].clone(),still.clone(),put_in(still,"transition",changed)]).is_null()
         assert next_action(js("{}"),[js("{}")],[]).encode() == "{\"ticks\":1}"
         for invalid in [r#"{"steps":0}"#, r#"{"ticks":601}"#, r#"{"keys":["F5"]}"#, r#"{"key":["a"]}"#] {
             assert (try read_script(js("{\"explore\":$invalid}"))).is_err()
