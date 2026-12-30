@@ -316,6 +316,12 @@ fn Live.close(mut l: Live) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } 
 priv fn Live.stop(mut l: Live) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if l.game.take() is .Some(g) { let LiveGame { browser, .. } = move g; browser.quit() }
 }
+/// The pose, camera, sprites and rules of a frame, without what a call asked to measure.
+fn standing(frame: std.json.Value) -> str {
+    let o = obj()
+    for key in ["coverage", "controls", "recipient", "withoutFx", "withoutActors"] { o = (move o).put(key, .Null) }
+    merged(frame, (move o).done()).encode()
+}
 fn length(pages: [std.json.Value]) -> u64 { let n: u64 = 0; for p in pages { n += whole(p, "ticks", 0) }; n }
 /// The input of the first `ticks`. The last step can end early.
 fn first_ticks(pages: [std.json.Value], ticks: u64) -> Vec<std.json.Value> {
@@ -345,7 +351,7 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     script.digest = sha256_hex("actions:${list(all.clone()).encode()}")
     for i in 0..script.stops.len() { script.stops[i] += base }
     let g = if l.game.take() is .Some(open) { open } else { t.start_live(kept)? }
-    let outcome = try t.live_run(mut g, take, script, base)
+    let outcome = try t.live_run(mut g, take, script, all, base)
     // A failed call may have stopped halfway. Its input is dropped, so the next one starts from before it.
     if outcome is .Err(_) { let LiveGame { browser, .. } = move g; browser.quit() }
     else {
@@ -356,11 +362,11 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     }
     let (told, frames, picture) = outcome?
     let told_live = obj().put("from", count(base)).put("tick", count(length(all))).put("restarted", flag(restarted))
-    if restarted && base > 0 && (try l.stood.get(base)).ok() is .Some(old) { told_live = (move told_live).put("same", flag(old == at(frames[0], "game").encode())) }
+    if restarted && base > 0 && (try l.stood.get(base)).ok() is .Some(old) { told_live = (move told_live).put("same", flag(old == standing(frames[0]))) }
     l.pages = all
     let stood = Map.new<u64, str>()
     for (k, v) in l.stood.entries() { if k < base { stood.insert(k, v.clone()) } }
-    for f in frames { stood.insert(whole(f, "tick", 0), at(f, "game").encode()) }
+    for f in frames { stood.insert(whole(f, "tick", 0), standing(f)) }
     l.stood = stood
     Reply { data: merged(told, obj().put("live", (move told_live).done()).done()), picture: .Some(picture) }
 }
@@ -385,11 +391,13 @@ priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value]) -> LiveGame nee
         .Err(fault) => { browser.quit(); fail fault }
     }
 }
-priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Script, base: u64) -> (std.json.Value, Vec<std.json.Value>, image.Image) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Script, all: [std.json.Value], base: u64) -> (std.json.Value, Vec<std.json.Value>, image.Image) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     g.browser.deadline = t.deadline
     let dir = run_folder(g.built.digest)?
     let (seen, frames, _) = g.browser.play_on(take, script, base, dir)?
-    let told = finish(g.built, take, script, dir, joined(g.info, seen), frames)?.done()
+    // The digest covers the whole input, so the report keeps all of it.
+    let whole_input = obj().put("actions", list(all.to_vec())).put("from", count(base)).done()
+    let told = finish(g.built, take, script, dir, joined(joined(g.info, seen), whole_input), frames)?.done()
     let last = lit_png(frames.len() - 1)
     let picture = try { image.png_decode(std.sys.Fs.read("$dir/$last")?, image.Caps { max_pixels: 8388608 }, .Libpng)? } catch { _ => fail play_failed("Cannot read $dir/$last") }
     (told, frames, picture)

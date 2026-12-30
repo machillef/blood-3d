@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import zlib
 
 import test_program as program
@@ -29,7 +30,15 @@ def check_live(program, steps, won):
         number = next(ids)
         server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params}) + "\n")
         server.stdin.flush()
-        answer = json.loads(server.stdout.readline())
+        # A play call ends within 180 seconds. Killing the server ends the read.
+        timer = threading.Timer(240, server.kill)
+        timer.start()
+        try:
+            line = server.stdout.readline()
+        finally:
+            timer.cancel()
+        assert line, f"no answer to {method}"
+        answer = json.loads(line)
         assert answer["id"] == number, answer
         return answer["result"]
 
@@ -58,6 +67,7 @@ def check_live(program, steps, won):
         assert third["frames"][-1]["tick"] == 435 and third["frames"][-1]["game"] == won, third
         report = json.loads(Path(third["sequence"]["report"]).read_text())
         assert [f["tick"] for f in report["frames"]] == [185, 310, 435]
+        assert report["actions"] == steps[:4] and report["from"] == 185, report["actions"]
         checked = ask("tools/call", {"name": "sequence", "arguments": third["sequence"]})
         assert json.loads(checked["content"][0]["text"])["errors"] == 0, checked
         # A mistake costs only its own call.
@@ -68,6 +78,18 @@ def check_live(program, steps, won):
         back = play(*steps[2:4], **{"from": 185})
         assert back["live"] == {"from": 185, "tick": 435, "restarted": True, "same": True}, back["live"]
         assert back["frames"][-1]["game"] == won, back
+        scene = Path("game/scene.json")
+        view = scene.read_bytes()
+        moved = json.loads(view)
+        moved["sun"] = {**moved.get("sun", {}), "azimuth": 10}
+        moved["nodes"].append({"id": "extra", "position": [0, 30, 0], "shape": {"kind": "box"}, "allow": ["floating"]})
+        scene.write_text(json.dumps(moved))
+        try:
+            other = play({"ticks": 1}, **{"from": 185})
+        finally:
+            scene.write_bytes(view)
+        assert other["live"]["same"] is False and other["frames"][0]["game"] == second["frames"][-1]["game"], other
+        assert play(*steps[2:4], **{"from": 185})["live"]["same"] is False, "compared with the changed scene"
         speed = re.search(r"const SPEED: f32 = ([0-9.]+)", source)
         assert speed, "the generated game names its speed"
         rules.write_text(source.replace(speed[0], f"const SPEED: f32 = {float(speed[1]) / 2}"))
