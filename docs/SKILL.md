@@ -85,6 +85,18 @@ build/blood-3d play --actions '[{"ticks":300}]' --explore '{"steps":1}' > build/
 jq '.replay.actions' build/walk.json | build/blood-3d play --actions -
 ```
 
+Use `states:true` in `play` to keep game state and controls without saving
+pictures. The result includes a `report` path. Replay without `states`
+for `sequence`, cues or paired pictures. The browser still updates the HUD
+so a click targets the current page. With just a built game, try:
+
+```sh
+build/blood-3d capture dist/starter.html build/scout --quality ultra \
+  --states --actions '[{"ticks":300}]' --explore '{"steps":1}'
+jq '.actions' build/scout/report.json > build/actions.json
+build/blood-3d capture dist/starter.html build/replay --quality ultra --actions @build/actions.json
+```
+
 The chooser tries enabled HUD buttons with unique accessible name prefixes
 and reachable centres among the first 32 visible controls. `shortcuts:true`
 adds supported keys advertised by those controls. `keys` inside `explore`
@@ -99,33 +111,51 @@ Try multiple routes from a fresh browser profile each time. For example,
 in a game exposing `game.phase`:
 
 ```sh
-build/blood-3d play --explore '{"routes":3,"steps":6,"ticks":5,"fields":["phase"]}' > build/routes.json
+build/blood-3d play --states --explore '{"routes":3,"steps":8,"ticks":30,"fields":["phase"]}' > build/routes.json
 jq '.walk | {untried, routes: [.routes[] | {replay,waiting,last:.last.game}]}' build/routes.json
 ```
 
-The chooser prefers untried actions in this state, then new pairs of actions,
-then rarely used inputs. `seed` rotates ties in page order. A state includes
+On a single route the chooser prefers untried actions in this state, then
+new pairs of actions, then rarely used inputs. With multiple routes it
+keeps the same preference in page order on first reaching each state on
+the route. This helps isolate the effect of an earlier choice. Revisits
+use the single-route rule. `seed` rotates page order. A state includes
 menu text, controls, choices and up to eight optional `fields` from `game`.
 Pick stable fields, e.g. phase or room. A clock can hide loops. An alias can
-hide a new state. Each extra route returns to a short untried branch of the
-observed choices and checks the prefix on the live page. `untried` lists up
+hide a new state. Each extra route checks a short prefix on the live page
+and takes a branch that is new or so far only tried on a longer path.
+`untried` lists up
 to 12 more choices and where to resume (one-based route, then action count).
-The run stops early if there are none. Limits are 1–6 routes, 16 actions
+The run stops early if no branch qualifies. Limits are 1–6 routes, 16 actions
 per route including the prefix, 48 total and 1–600 ticks per step (default 1).
 Check the first route in `frames` and others in `walk.routes[].report`.
 Standalone HTML also accepts `capture PAGE DIR --explore '…'` without a build.
 
 With scalar `fields`, look at `walk.contrasts` for up to six pairs of
-short replays. A button and its shortcut can have different effects.
-Two actions can also enter the same waiting state and only one of them
-leave it in the observed time. The comparison uses the same starting
-field value and input duration. It ignores unrelated clocks. Each pair
-offers a `changed.replay` and an `unchanged.replay`. Send both to `play`
-to check the suggested transition against idle time. For example, to
-probe the first pair in the CLI:
+short replays. Check `basis` before running the suggested probes.
+
+* `missingButtons` compares the same control, menu and selected fields
+  before a choice. One path offered another button. The other ended on
+  a different value with no actionable buttons, even after an extra wait.
+  This can catch a broken transition even when both paths changed state.
+  Compare `withButtons.replay` and `withoutButtons.replay`. The latter
+  gets the same goal and time to respond as the former in the probe.
+  A game may legitimately switch to keyboard control or a cutscene.
+* `sameControl` and `sharedWait` offer `changed.replay` and
+  `unchanged.replay`. A button and its shortcut can have different effects.
+  Two actions can also enter the same waiting state. One leaves it while
+  the other stays there for at least one more sample. The comparison uses
+  the same starting field value and input duration.
+
+Send both replays to `play` to check the suggested transition against
+idle time. For example, probe the first pair in the CLI:
 
 ```sh
-for branch in changed unchanged; do
+branches="changed unchanged"
+if jq -e '.walk.contrasts[0].basis == "missingButtons"' build/routes.json >/dev/null; then
+  branches="withButtons withoutButtons"
+fi
+for branch in $branches; do
   jq -e --arg b "$branch" '.walk.contrasts[0][$b].replay' build/routes.json > build/probe.json || break
   build/blood-3d play --actions "$(jq -c .actions build/probe.json)" \
     --progress "$(jq -c .progress build/probe.json)" > "build/$branch.json"

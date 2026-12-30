@@ -57,6 +57,8 @@ test "Exploration uses live choices, remembers a loop and reports what changed" 
         assert whole(transition(frames[0..2],frames[2]),"seenAt",0) == 2
         let play = next_action(mut walk,script.explore,frames[2])?
         assert word(play,"click") == "Go" && whole(play,"ticks",0) == 5
+        // The last action was tried only after a detour. Try it from home.
+        assert another_route(mut walk) && word(next_action(mut walk,script.explore,frames[0])?,"click") == "Go"
         let changed = transition(frames,put_in(frames[2],"game",js(r#"{"n":2}"#)))
         assert at(changed,"menuChanged").as_bool() == .Some(false) && at(changed,"fields").encode() == "[\"n\"]"
         let retry = js(r#"{"actions":[{"ticks":2},{"click":"Go","ticks":1},{"click":"Go","ticks":1}]}"#)
@@ -104,6 +106,22 @@ test "A moving clock can mask a difference between a button and its shortcut" {
     assert lead.len() == 1 && word(lead[0],"basis") == "sameControl"
     let probe = at(at(at(lead[0],"unchanged"),"replay"),"progress")
     assert word(probe,"key") == "l" && word(probe,"to") == "street" && whole(probe,"within",0) == 4
+}
+
+test "Two routes change phase but only one offers another decision" {
+    let start = js(r#"{"game":{"phase":"signed"},"controls":[{"name":"Go","actionable":true}]}"#)
+    let ok = js(r#"{"game":{"phase":"away"},"controls":[{"name":"Return","actionable":true}]}"#)
+    let empty = js(r#"{"game":{"phase":"leaving"},"controls":[]}"#)
+    let go = js(r#"{"click":"Go","ticks":5}"#)
+    let trials: Vec<Trial> = []
+    observe_trials(mut trials,1,[text("phase")],[go.clone()],[start.clone(),ok])
+    observe_trials(mut trials,2,[text("phase")],[go.clone()],[start.clone(),empty.clone()])
+    assert contrasts(trials).len() == 0
+    observe_trials(mut trials,3,[text("phase")],[go,js(r#"{"ticks":15}"#)],[start,empty.clone(),empty])
+    let pair = items(contrasts(trials))
+    assert pair.len() == 1 && word(pair[0],"basis") == "missingButtons"
+    let probe = at(at(at(pair[0],"withoutButtons"),"replay"),"progress")
+    assert word(probe,"to") == "away" && whole(probe,"within",0) == 20
 }
 
 test "Only a complete run of matching tests passes" {

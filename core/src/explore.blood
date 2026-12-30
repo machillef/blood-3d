@@ -9,6 +9,7 @@ struct Walk {
     path: Vec<Decision> = [], follow: Vec<Decision> = []
     branches: Vec<Branch> = []
     visits: Map<str,u64> = Map.new<str,u64>()
+    earliest: Map<str,u64> = Map.new<str,u64>()
     pairs: Map<str,u64> = Map.new<str,u64>()
     totals: Map<str,u64> = Map.new<str,u64>()
     states: Set<str> = Set.new<str>()
@@ -72,6 +73,9 @@ fn next_action(mut walk: Walk, plan: std.json.Value, here: std.json.Value) -> st
     let previous = if walk.path.len() == 0 { "" } else { walk.path[walk.path.len()-1].choice.clone() }
     let (selected,cost) = (0u64,std.u64.MAX)
     let depth = walk.path.len()
+    // Change one decision at a time across routes. Keep the same page
+    // preference on first arrival, then try to break loops on this path.
+    let first = whole(plan,"routes",1) > 1 && !(for p in walk.path { if p.state == state { break true } } else { false })
     for i in 0..options.len() {
         let k = (i + whole(plan,"seed",0)) % options.len()
         let id = names[k]
@@ -83,6 +87,7 @@ fn next_action(mut walk: Walk, plan: std.json.Value, here: std.json.Value) -> st
             if walk.follow[depth].state == state && walk.follow[depth].choice == id { selected = k; cost = 0; break }
             continue
         }
+        if first { selected = k; cost = 0; break }
         let score = 2500*(walk.visits.get(edge) ?? 0) + 50*(walk.pairs.get(pair) ?? 0) + (walk.totals.get(id) ?? 0)
         if score < cost { selected = k; cost = score }
     }
@@ -93,7 +98,8 @@ fn next_action(mut walk: Walk, plan: std.json.Value, here: std.json.Value) -> st
     let count_edge = walk.visits.get(edge) ?? 0
     let count_pair = walk.pairs.get(pair) ?? 0
     let count_id = walk.totals.get(id) ?? 0
-    walk.visits.insert(edge,count_edge+1)
+    walk.visits.insert(edge.clone(),count_edge+1)
+    if depth < (walk.earliest.get(edge) ?? std.u64.MAX) { walk.earliest.insert(edge,depth) }
     walk.pairs.insert(pair,count_pair+1)
     walk.totals.insert(id.clone(),count_id+1)
     if id == "wait" { walk.waits += 1 } else { walk.attempts += 1 }
@@ -105,8 +111,8 @@ fn next_action(mut walk: Walk, plan: std.json.Value, here: std.json.Value) -> st
     put_in(options[selected].input,"ticks",count(whole(plan,"ticks",1)))
 }
 
-/// Prefer the shortest known prefix ending in an untried decision. A loop
-/// with no untried options does not earn another browser reset.
+/// A choice first tried near the end of a loop can still deserve a fresh
+/// run from a shorter prefix, with time to observe what follows it.
 fn another_route(mut walk: Walk) -> bool {
     walk.path.clear()
     walk.follow.clear()
@@ -115,7 +121,7 @@ fn another_route(mut walk: Walk) -> bool {
         if walk.follow.len() > 0 && walk.follow.len() <= n { continue }
         let state = branch.path[n-1].state
         for id in branch.options {
-            if walk.visits.contains("$state:$id") { continue }
+            if (walk.earliest.get("$state:$id") ?? std.u64.MAX) <= n-1 { continue }
             walk.follow = branch.path.clone()
             walk.follow[n-1].choice = id.clone()
             break

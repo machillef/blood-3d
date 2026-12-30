@@ -120,7 +120,8 @@ fn probe_progress(program: str, flags: [str], vars: Map<str,str>, deadline: u64,
         let digest = sha256_hex("actions:${list(pages.clone()).encode()}")
         let script = Script { scripted: [], pages, stops, digest, observe: field.clone(), after: index }
         let options = Take { width: take.width, height: take.height, reduced: take.reduced, hud: take.hud, quality: take.quality.clone(),
-            half: take.half, ldr: take.ldr, gpu: take.gpu.clone(), subjects: if has(rule,"track") { take.subjects.clone() } else { [] } }
+            views: if take.views.len() == 0 { [] } else { ["lit"] }, half: take.half, ldr: take.ldr, gpu: take.gpu.clone(),
+            subjects: if has(rule,"track") { take.subjects.clone() } else { [] } }
         let b = Browser.start(program,flags,vars,deadline)?
         let walk = Walk {}
         let ran = try record(mut b,mut walk,options,script,html,url,folder)
@@ -152,7 +153,7 @@ fn probe_progress(program: str, flags: [str], vars: Map<str,str>, deadline: u64,
 struct Trial {
     route: u64, step: u64, field: str, label: str
     before: std.json.Value, entered: std.json.Value, last: std.json.Value
-    elapsed: u64, actions: Vec<std.json.Value>
+    elapsed: u64, last_change: u64, ready: bool, context: str, actions: Vec<std.json.Value>
 }
 
 fn observe_trials(mut trials: Vec<Trial>, route: u64, fields: [std.json.Value], actions: [std.json.Value], frames: [std.json.Value]) {
@@ -169,20 +170,27 @@ fn observe_trials(mut trials: Vec<Trial>, route: u64, fields: [std.json.Value], 
                 label = name.clone()
             }
         }
+        let context = sha256_hex(list([at(frames[i],"menu"),at(frames[i],"controls"),
+            list([at(at(frames[i],"game"),f.as_str() ?? "") for f in fields])]).encode())
         for f in fields {
             let field = f.as_str() ?? ""
             let before = at(at(frames[i],"game"),field)
             let entered = at(at(frames[i+1],"game"),field)
             let last = entered.clone()
             let elapsed = whole(page,"ticks",0)
+            let (end,last_change) = (i+1,elapsed)
             for j in i+1..actions.len() {
                 if actions[j].len() != 1 || elapsed+whole(actions[j],"ticks",0) > 600 { break }
                 elapsed += whole(actions[j],"ticks",0)
-                last = at(at(frames[j+1],"game"),field)
-                if !same_json(last,entered) { break }
+                end = j+1
+                let value = at(at(frames[end],"game"),field)
+                if !same_json(last,value) { last_change = elapsed }
+                last = value
             }
             if (for x in [before.clone(),entered.clone(),last.clone()] { if x.is_array() || x.is_object() || x.is_null() { break true } } else { false }) { continue }
-            trials.push(Trial { route, step: i+1, field: field.clone(), label: label.clone(), before, entered, last, elapsed, actions: actions[0..i+1].to_vec() })
+            let ready = for c in items(at(frames[end],"controls")) { if on(c,"actionable") { break true } } else { false }
+            trials.push(Trial { route, step: i+1, field: field.clone(), label: label.clone(), before, entered, last,
+                elapsed, last_change, ready, context: context.clone(), actions: actions[0..i+1].to_vec() })
         }
     }
 }
@@ -192,25 +200,34 @@ priv fn Trial.probe(t: Trial, goal: std.json.Value, within: u64) -> std.json.Val
     let trigger = if has(page,"click") { "click" } else { "key" }
     let rule = obj().put(trigger,at(page,trigger)).put("field",text(t.field)).put("from",t.before.clone())
         .put("to",goal.clone()).put("within",count(within)).put("step",count(t.step)).done()
-    obj().put("route",count(t.route)).put("replay",obj().put("actions",list(t.actions.clone())).put("progress",rule).done()).done()
+    obj().put("route",count(t.route)).put("observed",t.last.clone()).put("elapsed",count(t.elapsed))
+        .put("replay",obj().put("actions",list(t.actions.clone())).put("progress",rule).done()).done()
 }
 
 fn contrasts(trials: [Trial]) -> std.json.Value {
     let out: Vec<std.json.Value> = []
     let offered = Set.new<str>()
     for a in trials { for b in trials {
-        if a.field != b.field || !same_json(a.before,b.before) || !same_json(b.entered,b.last) { continue }
+        if a.field != b.field || !same_json(a.before,b.before) || same_json(a.last,b.last) { continue }
         let ticks = whole(a.actions[a.step-1],"ticks",0)
         if ticks != whole(b.actions[b.step-1],"ticks",0) { continue }
-        let control = a.label != "" && a.label == b.label && same_json(b.before,b.entered)
-        let waiting = (control || !same_json(a.before,a.entered)) && same_json(a.entered,b.entered) && !same_json(a.entered,a.last)
-        let within = if waiting { a.elapsed } else { ticks }
-        let target = if waiting { a.last.clone() } else { a.entered.clone() }
-        if !waiting && !control || within > b.elapsed || same_json(target,b.before) { continue }
+        let button = a.label != "" && a.label == b.label
+        // A broken transition can change both the score and the phase.
+        // Compare with a matching choice that still offers a way forward.
+        let missing = button && a.context == b.context && a.ready && !b.ready &&
+            b.elapsed > b.last_change && b.elapsed >= a.elapsed && !same_json(a.last,b.before)
+        let control = button && same_json(b.before,b.entered)
+        let waiting = (control || !same_json(a.before,a.entered)) && same_json(a.entered,b.entered) &&
+            !same_json(a.entered,a.last) && b.elapsed > a.elapsed
+        if !missing && (b.last_change != ticks || !waiting && !control) { continue }
+        let within = if missing { b.elapsed } else if waiting { a.elapsed } else { ticks }
+        let target = if missing || waiting { a.last.clone() } else { a.entered.clone() }
+        if same_json(target,b.before) { continue }
         let id = list([count(b.route),count(b.step),text(b.field),target.clone()]).encode()
         if !offered.insert(id) { continue }
-        out.push(obj().put("field",text(a.field)).put("basis",text(if waiting { "sharedWait" } else { "sameControl" }))
-            .put("changed",a.probe(target,within)).put("unchanged",b.probe(target,within)).done())
+        out.push(obj().put("field",text(a.field)).put("basis",text(if missing { "missingButtons" } else if waiting { "sharedWait" } else { "sameControl" }))
+            .put(if missing { "withButtons" } else { "changed" },a.probe(target,within))
+            .put(if missing { "withoutButtons" } else { "unchanged" },b.probe(target,within)).done())
         if out.len() == 6 { return list(move out) }
     } }
     list(move out)

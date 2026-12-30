@@ -289,8 +289,9 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert live["frames"][5]["game"]["phase"] == "play" and live["frames"][5]["game"]["gems"] == 0
         assert live["frames"][-1]["recipient"] == "gl", live
         assert live["sequence"]["report"] != played["sequence"]["report"]
-        retry = call("play", actions=[{"ticks": 300}], explore={"steps": 1},
+        retry = call("play", actions=[{"ticks": 300}], explore={"steps": 1}, states=True,
                      progress={"click": "Play again", "field": "phase", "from": "lost", "to": "play", "within": 4})
+        assert retry["states"] and "sequence" not in retry and not list(Path(retry["report"]).parent.rglob("*.png"))
         assert [f["game"]["phase"] for f in retry["frames"]] == ["play", "lost", "play"], retry
         assert retry["replay"]["actions"][1] == {"click": "Play again", "ticks": 1}, retry
         assert "phase" in retry["frames"][2]["transition"]["fields"], retry

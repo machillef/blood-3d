@@ -259,7 +259,9 @@ fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8]
         let span = script.stops[i] - if i > 0 { script.stops[i - 1] } else { 0 }
         let steps = if !paged { hands.until(script.scripted, span) } else { list([obj().put("ticks", count(span)).put("down", list([])).put("up", list([])).done()]) }
         let release = if i == last { [count(k.to_u64()) for k in hands.held] } else { [] }
-        let first = if take.views.len() > 0 { text(take.views[0]) } else { std.json.Value.Null }
+        // Page input needs the HUD and hit targets refreshed even when
+        // the caller is only keeping states.
+        let first = if take.views.len() > 0 { text(take.views[0]) } else if paged { text("lit") } else { std.json.Value.Null }
         let drawn = b.evaluate(ADVANCE, obj().put("steps", steps).put("release", list(release)).put("first", first)
             .put("observe",if i > script.after { text(script.observe) } else { .Null }).done())?
         if key != "" { b.key(key, false)? }
@@ -490,15 +492,10 @@ fn read_capture(args: std.json.Value) -> (Take, Script) needs { std.sys.Fs } fai
     let sampled = has(args, "at") || has(args, "frames") || has(args, "step")
     if has(args,"progress") && !has(args,"actions") && !has(args,"explore") { fail bad("progress needs page actions or exploration") }
     if has(args, "actions") || has(args,"explore") {
-        wants(!sampled && !has(args, "keys") && !has(args, "script") && !has(args, "native") && !states && take.frames == 0, "use --actions alone for a short page replay")?
-        let request = args.clone()
-        if has(args,"actions") {
-            let steps = (try std.json.Value.parse(word(args, "actions"))).ok() ?? .Null
-            page_steps(steps)?
-            request = put_in(args,"actions",steps)
-        }
+        wants(!sampled && !has(args, "keys") && !has(args, "script") && !has(args, "native") && take.frames == 0, "use --actions or --explore without scripted inputs, sampling or profiling")?
+        if has(args,"actions") { page_steps(at(args,"actions"))? }
         wants(!has(args,"explore") && !has(args,"progress") || take.save == "" && take.load.is_none(), "explore and progress need a fresh game without checkpoints")?
-        return (take, read_script(request, take.width, take.height, true)?)
+        return (take, read_script(args, take.width, take.height, true)?)
     }
     wants(!has(args, "keys") || !has(args, "script"), "use either --keys or --script")?
     let keys = if has(args, "script") { read_input(word(args, "script"))?.trim().clone() } else { word(args, "keys") }
