@@ -94,6 +94,18 @@ test "Missing controls need a shared transition and a returning reference" {
     assert s.cause=="controlsDidNotReturn" && s.difference=="mode"
 }
 
+test "An enabled menu choice can lose the response observed on a different visit" {
+    let lobby=js(r#"{"game":{"room":"lobby","round":1},"controls":[{"name":"Join","actionable":true}]}"#)
+    let next=js(r#"{"game":{"room":"table","round":1},"controls":[{"name":"Leave","actionable":true}]}"#)
+    let later=put_in(lobby,"game",js(r#"{"room":"lobby","round":2}"#))
+    let s=Survey {}
+    s.compare(Observation { label:"Join",before:later.clone(),first:later.clone(),after:later.clone() },false)
+    s.compare(Observation { label:"Join",before:lobby.clone(),first:next.clone(),after:lobby.clone() },false)
+    assert s.cause==""
+    s.compare(Observation { label:"Join",before:lobby,first:next.clone(),after:next },false)
+    assert s.cause=="lostResponse" && s.difference=="room" && same_json(s.best.before,later)
+}
+
 test "A repair must match one scene payload and preserve neighbouring subjects" {
     let old=r#"{"scene.json":"YQ==","other":"YQ=="}"#
     assert trial_page(old,"a","b")? == r#"{"scene.json":"Yg==","other":"YQ=="}"#

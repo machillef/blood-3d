@@ -215,6 +215,12 @@ lists in `witness` and `reference` when present.
   `shortcuts:true` to also test responsive buttons against one-tick taps.
   Caption matching uses literal space-delimited text with ASCII case
   folding. Intentional endings, timing and context can explain a contrast.
+* For `lostResponse`, the same enabled choice previously changed the
+  menu and a string or boolean state. On another visit neither the click
+  nor an available shortcut produced an observed response. Inspect
+  `diagnosis.confirmation` for the per-tick comparison with waiting and
+  its `replay`. Any change of that field on either path makes this
+  inference inconclusive. A new restriction could be intentional.
 * To check an actual requirement, add a separate `progress` rule, e.g.
   `{"click":"Open","field":"mode","to":"inside","within":90}`.
   The search chooses the step. Use a click prefix or advertised key.

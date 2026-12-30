@@ -19,6 +19,7 @@ struct Survey {
     counts: Map<str,u64> = Map.new<str,u64>()
     captions: Set<str> = Set.new<str>()
     waiting: Vec<Observation> = [], returned: Vec<Observation> = []
+    menus: Vec<Observation> = []
     trace: Vec<std.json.Value> = [], attempted: u64 = 0, waits: u64 = 0, taps: u64 = 0
     inputs: u64 = 0, ticks: u64 = 0, matches: u64 = 0
     original: Observation = Observation {}, best: Observation = Observation {}, peer: Observation = Observation {}
@@ -207,6 +208,43 @@ priv fn lost_echo(now: Observation, earlier: Observation) -> str {
     ""
 }
 
+/// Compare an enabled control with itself across two visits. A key that
+/// does nothing at a boundary is weak evidence. Look for an immediate
+/// change of menu and a persistent categorical transition on the other visit.
+priv fn menu_field(quiet: Observation, active: Observation) -> str {
+    if quiet.label!=active.label || quiet.shortcut!=active.shortcut ||
+        !same_result(quiet.before,quiet.first) || !same_result(quiet.before,quiet.after) ||
+        same_json(at(active.before,"controls"),at(active.after,"controls")) { return "" }
+    for c in items(at(active.after,"controls")) {
+        if on(c,"actionable") && word(c,"name")==active.label { return "" }
+    }
+    let .Object { keys, values }=at(active.before,"game") else { return "" }
+    for i in 0..keys.len() {
+        let k=keys.get(i)
+        let from=values.get(i)
+        let to=at(at(active.after,"game"),k)
+        if k.trim()=="" || !((from.as_str().is_some() && to.as_str().is_some()) || (from.is_bool() && to.is_bool())) { continue }
+        if !same_json(from,to) && same_json(from,at(at(quiet.before,"game"),k)) &&
+            same_json(to,at(at(active.first,"game"),k)) { return k.clone() }
+    }
+    ""
+}
+
+priv fn Survey.menu(mut s: Survey, seen: Observation, inert: bool) {
+    if inert && !same_result(seen.before,seen.first) { return }
+    if !inert && same_json(at(seen.before,"controls"),at(seen.after,"controls")) { return }
+    for old in s.menus {
+        let field=if inert { menu_field(seen,old) } else { menu_field(old,seen) }
+        if field!="" {
+            s.difference=field
+            if inert { s.select("lostResponse",seen,old) }
+            else { s.select("lostResponse",old,seen) }
+            return
+        }
+    }
+    s.menus.push(seen.clone())
+}
+
 fn Survey.compare(mut s: Survey, seen: Observation, alternative: bool) {
     let inert = same_result(seen.before,seen.after)
     if inert { s.unchanged+=1 }
@@ -214,13 +252,19 @@ fn Survey.compare(mut s: Survey, seen: Observation, alternative: bool) {
         let click = s.clicked
         // Compare taps with taps. Different motion on a held key is not
         // evidence of an unresponsive button.
-        if same_result(click.before,seen.before) && inert!=same_result(click.before,click.after) {
+        if !same_result(click.before,seen.before) { return }
+        if inert!=same_result(click.before,click.after) {
             if inert { s.select("shortcutUnchanged",seen,click) }
             else { s.select("buttonUnchanged",click,seen) }
+        } else if inert && same_result(seen.before,seen.first) {
+            s.menu(click,true)
         }
         return
     }
-    if ready(seen.first) { return }
+    if ready(seen.first) {
+        if ready(seen.after) && (!inert || seen.shortcut=="") { s.menu(seen,inert) }
+        return
+    }
     if ready(seen.after) {
         for peer in s.returned {
             let field=lost_echo(seen,peer)
@@ -286,7 +330,9 @@ priv fn Survey.reduce(mut s: Survey, mut b: Browser, rule: std.json.Value, span:
     let probe=sample_button(mut b,before,path,candidate.label,key,span,rule)?
     probe.shortcut=candidate.shortcut.clone()
     s.record_cost(probe.actions[path.len()..])
-    if s.cause=="captionMismatch" {
+    if s.cause=="lostResponse" {
+        if menu_field(probe,s.peer)!=s.difference { return }
+    } else if s.cause=="captionMismatch" {
         if !ready(probe.after) || lost_echo(probe,s.peer)!=s.difference { return }
     } else if rule.is_null() {
         if ready(probe.after) || !same_json(at(candidate.first,"controls"),at(probe.first,"controls")) { return }
@@ -419,7 +465,13 @@ fn diagnose(program: str, flags: [str], vars: Map<str,str>, deadline: u64, take:
     let stops: Vec<u64>=[0]
     for p in pages { stops.push(stops[stops.len()-1]+whole(p,"ticks",0)) }
     let rule=request.progress.clone()
-    if s.matches>0 {
+    if s.cause=="lostResponse" {
+        // Any intervening change defeats the inference, even if the
+        // sampled endpoints agree. This is not a caller's contract.
+        rule=obj().put("click",text(s.best.label)).put("field",text(s.difference))
+            .put("from",at(at(s.best.before,"game"),s.difference)).put("step",count(pages.len()))
+            .put("within",at(pages[pages.len()-1],"ticks")).done()
+    } else if s.matches>0 {
         let step=pages.len()
         if pages[step-1].len()==1 { step-=1 }
         rule=put_in(rule,"step",count(step))
@@ -467,6 +519,9 @@ fn classify(s: std.json.Value, frames: [std.json.Value], progress: std.json.Valu
         (at(w,"before").is_null() || same_result(at(w,"before"),frames[step-1])) &&
         (!has(s,"reference") || on(at(s,"reference"),"reproduced"))
     let result=if !verified { "replayDiverged" }
+        else if word(s,"candidate")=="lostResponse" && (word(progress,"status")!="failed" ||
+            at(at(progress,"input"),"reached").as_bool()!=.Some(false) ||
+            at(at(progress,"idle"),"reached").as_bool()!=.Some(false)) { "inconclusive" }
         else if word(s,"candidate")=="progress" && word(progress,"status")=="failed" { "contractViolation" }
         else if has(s,"reference") { "hypothesis" } else { "inconclusive" }
     put_in(put_in(s,"reproduced",flag(verified)),"status",text(result))
