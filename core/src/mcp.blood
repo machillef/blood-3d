@@ -74,16 +74,17 @@ pub fn McpServer.new(read_only: bool = false) -> McpServer fails { Fault } {
     }
 }
 
-/// Handles one yielded `mcp.Event` against `s`, queueing its reply into `srv.protocol`.
+/// Handles one yielded `mcp.Event` against `s`, queueing its reply into `srv.protocol`. `live` is the game that `play` keeps open.
 pub fn McpServer.handle_event(
     mut srv: McpServer,
     mut s: Session,
+    mut live: Live,
     move event: mcp.Event,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
     match move event {
         .CallTool { call } => {
             let args = (try std.json.Value.parse(call.arguments_raw)).ok() ?? obj().done()
-            let result = call_tool(mut s, call.name, args)
+            let result = call_tool(mut s, mut live, call.name, args)
             let _ = srv.protocol.reply_tool(call.id, move result)
         }
         .ReadResource { request } => {
@@ -124,12 +125,13 @@ pub fn McpServer.handle_event(
 
 priv fn call_tool(
     mut s: Session,
+    mut live: Live,
     name: str,
     args: std.json.Value,
 ) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
     let (began, err) = (std.sys.Clock.now(), "")
     let answer = try {
-        let reply = dispatch(mut s, name, args)?
+        let reply = dispatch(mut s, mut live, name, args)?
         let text_body = if name == "guide" && word(args, "topic") != "project" {
             word(reply.data, "guide")
         } else {

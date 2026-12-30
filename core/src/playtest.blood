@@ -1,7 +1,7 @@
 /// `play` builds the external game here and replays input in a browser, or runs its rule tests.
 namespace b3d
 
-fn play_game(args: std.json.Value, root: str, vars: Map<str, str>) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+fn play_game(args: std.json.Value, root: str, vars: Map<str, str>, mut live_game: Live) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     let .Object { keys, values } = args else { fail bad("play expects an object") }
     let seen = Set.new<str>()
     for i in 0..keys.len() {
@@ -24,10 +24,16 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>) -> Reply need
             previous = tick
         }
     }
+    let live = at(args, "live").as_bool() == .Some(true)
+    if live && modes[0] != "actions" { fail bad("play: live takes actions") }
+    if args.get_view("from").is_some() && (!live || at(args, "from").as_u64().is_none()) { fail bad("play: from is a whole tick and needs live") }
     if args.encode().len() > 16384 { fail bad("play: request exceeds 16 KiB; use a game replay") }
     // Every program and page below shares this budget.
     let t = Playtest { root: root.clone(), vars: vars.clone(), deadline: std.sys.Clock.now() + 180 * SECOND }
-    Reply { data: if modes[0] == "test" { t.rules(word(args, "test"))? } else { t.browse(args)? } }
+    if modes[0] == "test" { return Reply { data: t.rules(word(args, "test"))? } }
+    if live { return t.play_live(args, mut live_game)? }
+    live_game.close()
+    Reply { data: t.browse(args)? }
 }
 
 /// Checks the shape of page steps. `read_script` checks their values.
@@ -220,11 +226,16 @@ priv fn desktop_gpu() -> bool needs { std.sys.Fs } {
     false
 }
 
-priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+/// A fresh build of the game and the browser flags that go with this computer.
+priv struct Built { workspace: std.json.Value, mode: std.json.Value, html: Vec<u8>, digest: str, url: str, program: str, flags: Vec<str>, gpu: str }
+
+priv fn read_take(args: std.json.Value) -> Take fails { Fault } {
     let (subjects, pairs) = (word(args, "inspect"), at(args, "pairs").as_bool() == .Some(true))
     if pairs && subjects == "" { fail play_failed("pairs requires inspect") }
     if subjects != "" && subjects.split(",").contains("") { fail play_failed("Expected node IDs in inspect") }
-    let script = read_script(args)?
+    Take { quality: "ultra", subjects: if subjects == "" { [] } else { subjects.split(",") }, without_fx: pairs, without_actors: pairs }
+}
+priv fn Playtest.build(t: Playtest) -> Built needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     let name = manifest_value(file_text("game/package.blood")?, "name")
     if !package_name(name) { fail play_failed("Expected a package name in game/package.blood") }
     let workspace = t.workspace()?
@@ -245,26 +256,143 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let html = try { std.sys.Fs.read(path)? } catch { _ => fail play_failed("Cannot read $path") }
     let digest = sha256_hex(html)
     if word(made, "html") != path || word(made, "htmlSha256") != digest { fail play_failed("Missing or stale standalone build") }
-
-    let dir = "build/play-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
-    // A failure must not leave a report that looks finished.
-    write_file("$dir/report.json", "{\"incomplete\":true,\"htmlSha256\":\"$digest\"}\n")?
     let flags: Vec<str> = []
     for f in if hardware { DESKTOP_GPU } else { SOFTWARE_GPU } { flags.push(f.clone()) }
-    let take = Take { quality: "ultra", subjects: if subjects == "" { [] } else { subjects.split(",") }, without_fx: pairs, without_actors: pairs, gpu }
-    let b = Browser.start(program, flags, t.vars, t.deadline)?
-    let outcome = try record(mut b, take, script, html, "file://${url_path("${t.root}/$path")}", dir)
+    Built { workspace, mode: at(made, "mode"), html, digest, url: "file://${url_path("${t.root}/$path")}", program, flags, gpu }
+}
+/// A new folder for one run. A failure must not leave a report that looks finished.
+priv fn run_folder(digest: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let dir = "build/play-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    write_file("$dir/report.json", "{\"incomplete\":true,\"htmlSha256\":\"$digest\"}\n")?
+    dir
+}
+
+priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let take = read_take(args)?
+    let script = read_script(args)?
+    let game = t.build()?
+    take.gpu = game.gpu.clone()
+    let dir = run_folder(game.digest)?
+    let b = Browser.start(game.program, game.flags, t.vars, t.deadline)?
+    let outcome = try record(mut b, take, script, game.html, game.url, dir)
     b.quit()
     let (seen, frames, _) = outcome?
+    finish(game, take, script, dir, seen, frames)?.done()
+}
+/// Writes the report of a run and says what an agent needs from it.
+priv fn finish(game: Built, take: Take, script: Script, dir: str, seen: std.json.Value, frames: [std.json.Value]) -> Obj needs { std.sys.Fs } fails { Fault } {
+    let (workspace, digest) = (game.workspace.clone(), game.digest.clone())
     for i in 0..script.stops.len() {
         if at(frames[i], "tick").as_u64() != .Some(script.stops[i]) { fail play_failed("The capture does not match the requested ticks") }
     }
-    let report = joined(obj().put("flags", list([text(f) for f in flags])).put("htmlSha256", text(digest)).put("captureRevision", at(workspace, "revision")).done(), seen)
+    let report = joined(obj().put("flags", list([text(f) for f in game.flags])).put("htmlSha256", text(digest)).put("captureRevision", at(workspace, "revision")).done(), seen)
     write_file("$dir/report.json", pretty(report))?
     let sequence = obj().put("report", text("$dir/report.json")).put("ticks", list([count(s) for s in script.stops])).put("html_sha256", text(digest)).put("replay_sha256", text(script.digest))
-    if subjects != "" { sequence = (move sequence).put("actors", obj().done()) }
-    obj().put("status", text("measured")).put("workspace", workspace).put("build", at(made, "mode")).put("input", text(if script.pages.len() > 0 { "page" } else { "script" }))
-        .put("renderer", at(report, "renderer")).put("sequence", (move sequence).done()).put("frames", list([told(f) for f in frames])).done()
+    if take.subjects.len() > 0 { sequence = (move sequence).put("actors", obj().done()) }
+    obj().put("status", text("measured")).put("workspace", workspace).put("build", game.mode.clone()).put("input", text(if script.pages.len() > 0 { "page" } else { "script" }))
+        .put("renderer", at(report, "renderer")).put("sequence", (move sequence).done()).put("frames", list([told(f) for f in frames]))
+}
+
+/// A game that stays open between calls. Its input so far can bring it back, also into a newer build.
+pub struct Live {
+    /// Missing at first and after a failed call. The next call repeats the input in a new browser.
+    game: Option<LiveGame> = .None
+    pages: Vec<std.json.Value> = []
+    /// How the game stood at each sampled tick.
+    stood: Map<u64, str>
+}
+struct LiveGame { browser: Browser, built: Built, info: std.json.Value }
+pub fn Live.new() -> Live { Live { stood: Map.new<u64, str>() } }
+pub fn Live.quit(move l: Live) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let Live { game, .. } = move l
+    if move game is .Some(g) { let LiveGame { browser, .. } = move g; browser.quit() }
+}
+/// Forgets the input too.
+fn Live.close(mut l: Live) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    l.stop()
+    l.pages = []
+    l.stood = Map.new<u64, str>()
+}
+priv fn Live.stop(mut l: Live) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    if l.game.take() is .Some(g) { let LiveGame { browser, .. } = move g; browser.quit() }
+}
+fn length(pages: [std.json.Value]) -> u64 { let n: u64 = 0; for p in pages { n += whole(p, "ticks", 0) }; n }
+/// The input of the first `ticks`. The last step can end early.
+fn first_ticks(pages: [std.json.Value], ticks: u64) -> Vec<std.json.Value> {
+    let (out, left): (Vec<std.json.Value>, u64) = ([], ticks)
+    for p in pages {
+        if left == 0 { break }
+        let n = std.num.min(left, whole(p, "ticks", 0))
+        out.push(merged(p, obj().put("ticks", count(n)).done()))
+        left -= n
+    }
+    out
+}
+
+/// Plays on in the open game. With `from`, or without an open game, builds the current code and repeats the input up to there first.
+priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let take = read_take(args)?
+    let script = read_script(args)?
+    let end = length(l.pages)
+    let base = at(args, "from").as_u64() ?? end
+    if base > end { fail bad("play: from must be 0 to $end, the ticks played so far") }
+    let kept = first_ticks(l.pages, base)
+    let all = kept.clone()
+    for p in script.pages { all.push(p.clone()) }
+    if all.len() > 1000 || length(all) > 100000 { fail bad("play: a live game holds 1000 actions and 100000 ticks. Go back with from") }
+    let restarted = args.get_view("from").is_some() || l.game.is_none()
+    if restarted { l.stop() }
+    script.digest = sha256_hex("actions:${list(all.clone()).encode()}")
+    for i in 0..script.stops.len() { script.stops[i] += base }
+    let g = if l.game.take() is .Some(open) { open } else { t.start_live(kept)? }
+    let outcome = try t.live_run(mut g, take, script, base)
+    // A failed call may have stopped halfway. Its input is dropped, so the next one starts from before it.
+    if outcome is .Err(_) { let LiveGame { browser, .. } = move g; browser.quit() }
+    else {
+        let old = move l.game
+        l.game = .Some(g)
+        // Taken above, so there is none. The compiler wants every browser accounted for.
+        if move old is .Some(x) { let LiveGame { browser, .. } = move x; browser.quit() }
+    }
+    let (told, frames, picture) = outcome?
+    let told_live = obj().put("from", count(base)).put("tick", count(length(all))).put("restarted", flag(restarted))
+    if restarted && base > 0 && (try l.stood.get(base)).ok() is .Some(old) { told_live = (move told_live).put("same", flag(old == at(frames[0], "game").encode())) }
+    l.pages = all
+    let stood = Map.new<u64, str>()
+    for (k, v) in l.stood.entries() { if k < base { stood.insert(k, v.clone()) } }
+    for f in frames { stood.insert(whole(f, "tick", 0), at(f, "game").encode()) }
+    l.stood = stood
+    Reply { data: merged(told, obj().put("live", (move told_live).done()).done()), picture: .Some(picture) }
+}
+/// Builds the current code and repeats the input in a new browser.
+priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value]) -> LiveGame needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let built = t.build()?
+    // An unused browser closes itself after an hour. Each call still has its own limit.
+    let browser = Browser.start(built.program, built.flags, t.vars, std.sys.Clock.now() + 3600 * SECOND)?
+    browser.deadline = t.deadline
+    let begun = try {
+        let info = browser.begin(Take { quality: "ultra", gpu: built.gpu.clone() }, true, built.html, built.url, "build")?
+        for i in 0..kept.len() {
+            // Draw every step, as the first time, so that the page shows its buttons again.
+            let _ = try { browser.act(kept[i], idle(whole(kept[i], "ticks", 0)), list([]), text("lit"))? } catch {
+                Fault { says, .. } => fail play_failed("Action ${i + 1} of the recorded input no longer works: $says")
+            }
+        }
+        info
+    }
+    match move begun {
+        .Ok(info) => LiveGame { browser, built, info }
+        .Err(fault) => { browser.quit(); fail fault }
+    }
+}
+priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Script, base: u64) -> (std.json.Value, Vec<std.json.Value>, image.Image) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    g.browser.deadline = t.deadline
+    let dir = run_folder(g.built.digest)?
+    let (seen, frames, _) = g.browser.play_on(take, script, base, dir)?
+    let told = finish(g.built, take, script, dir, joined(g.info, seen), frames)?.done()
+    let last = lit_png(frames.len() - 1)
+    let picture = try { image.png_decode(std.sys.Fs.read("$dir/$last")?, image.Caps { max_pixels: 8388608 }, .Libpng)? } catch { _ => fail play_failed("Cannot read $dir/$last") }
+    (told, frames, picture)
 }
 /// The part of a frame an agent reads. The report keeps the rest.
 priv fn told(frame: std.json.Value) -> std.json.Value {
