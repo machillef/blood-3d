@@ -219,75 +219,114 @@ waits only if the same precondition and failure recur.
 
 ### Trace a decision across a change of UI
 
-Use `play` with `trace:true` and explicit `actions`. A `pointer` step
-presses and releases before advancing time. Split it into `down` and `up`
-at CSS coordinates when something might change while the button is held.
-Use `move` in between to drag. Release before another press or a handoff.
+Use `play` with `trace:true` and explicit `actions`. A `pointer` step presses
+and releases before advancing time. Split it into `down` and `up` at CSS
+coordinates to hold across ticks or calls. Use `move` in between to drag.
+Release before another press or a player handoff.
 
-These are three `play` argument objects for one MCP connection in the
-[external Probe test](../tests/verify_consumer.py). The first call holds
-the pointer. The second finishes the gesture and presses the new button.
-The third rebuilds the held state and tries the second call again.
+Send these four argument objects to `play` on one MCP connection in the
+[external Probe test](../tests/verify_consumer.py). Hold the pointer, finish
+the gesture and press the new button, repeat from the hold, then try the
+same elapsed time without the second press.
 
 ```json
 [
   {"live":true,"trace":true,"actions":[{"key":"v","ticks":1},{"key":"Tab","ticks":1},{"down":[640,372],"ticks":2}]},
   {"live":true,"trace":true,"actions":[{"up":[640,372],"ticks":1},{"down":[640,372],"ticks":1},{"up":[640,372],"ticks":1}]},
-  {"live":true,"from":4,"trace":true,"actions":[{"up":[640,372],"ticks":1},{"down":[640,372],"ticks":1},{"up":[640,372],"ticks":1}]}
+  {"live":true,"from":4,"trace":true,"actions":[{"up":[640,372],"ticks":1},{"down":[640,372],"ticks":1},{"up":[640,372],"ticks":1}]},
+  {"live":true,"from":2,"trace":true,"actions":[{"down":[640,372],"ticks":2},{"up":[640,372],"ticks":1},{"ticks":2}]}
 ]
 ```
 
-Compare `live.same`, both traces and the result in `frames[].game` and the
-pictures. A trace covers this call's interval from `from` to `to`. Pass
-`trace.replay` to `play` to include the earlier input too. After player input
-or more than 16 actions the replay specifies `live` and `from` and needs the
-same session. Keep the report for the full history. Compare `htmlSha256`,
-`replaySha256` and `engineRevision`. A declared `seed` is a decimal string
-for exact 64-bit values. Recreate that starting condition in the game.
-The tool cannot set the game's random state.
+`live.same` compares the state at the rewind point. Compare the subsequent
+traces, `frames[].game` and pictures separately. A trace covers only this
+call's `windowActions`. Earlier `prefixActions` restore the starting state.
+The last call starts at tick 2 and ends at 7. The rejected command at tick 1
+belongs to the prefix. This window returns `commands:[]` with complete
+coverage and the valve still open.
 
-For a fresh CLI run, save a reply as `result.json` and replay a standalone
-trace from the same game root.
+Read `trace.coverage[channel]` for each of `keys`, `pointers`, `focus`,
+`commands`, `changes`, `notices` and `damage`. `count` is the number kept.
+
+| Status | Interpretation |
+| --- | --- |
+| `complete` | DOM events observed or the game declared full reporting for the channel. Zero is meaningful within this window. |
+| `partial` | Records were dropped or the game supplied some evidence without full coverage. Even an empty list can hide a decision. |
+| `unknown` | The game did not declare or demonstrate coverage. The value stays `"unknown"`. |
+| `unsupported` | The page supplied no game trace. DOM evidence is still available. |
+
+Follow the links within the same build and starting conditions.
+
+* Each edge has an `id`. A release points back through `pressId`. Compare
+  `target`, `under`, HUD labels, capture, focus, menu, DOM modal and the
+  game's declared `gameModal`. `consumer` identifies a forwarding handler.
+  Tab goes down on the body and up on `#quality`. A focus transition's
+  `duringId` identifies the observed input dispatch. At tick 4 the captured
+  release goes to `#gl` even though Vent is underneath. The next press
+  reaches the HUD.
+* Follow a game report's `parentId` to its direct source and `inputId` to
+  the original edge. `autonomous` is an explicit game declaration. Treat
+  `unknown` as an unresolved cause. A matching tick or `actionId` only
+  identifies timing or the replay step. At tick 3 the coil independently
+  costs 2 energy while the press costs 3. At tick 6 heating still follows
+  the original press. The accepted vent command closes the valve and causes
+  cooling on the next tick. Check the reported changes against the frames.
+* IDs depend on the input prefix and survive identical live replay.
+  `order` counts game records within a call. An earlier reply may hold the
+  parent. Keep tracing enabled across calls. For missing history replay
+  from the start. A player's recorded tape lacks DOM edge identities.
+
+Pass `trace.replay` to `play` to include the earlier actions too. After
+player input or more than 16 actions it specifies `live` and `from` and
+needs the same session. Keep the report for the full history. Compare
+`htmlSha256`, `replaySha256` and `engineRevision`. Recreate any declared
+`seed` in the game. It is a decimal string preserving all 64 bits.
+
+To repeat a standalone trace from the same game root, save the reply as
+`result.json` and run
 
 ```sh
 actions=$(jq -ce '.trace.replay | select(.live != true) | .actions' result.json) &&
   blood-3d play --actions "$actions" --trace > repeat.json
 ```
 
-* `pointers` records the DOM event at the current tick, before the next
-  simulation step. Compare `target` and `under`, their HUD labels, pointer
-  capture, focus, visible menu and DOM modal. `gameModal` is the game's
-  declaration. A visible menu alone does not prove input is blocked.
-  `consumer` identifies the forwarding handler. The canvas sends a press,
-  the HUD sends a key and the window forwards releases. Check the actual
-  command separately. In Probe the release at tick 4 still goes to `#gl`
-  even though `Vent` is underneath. The *next* press activates it.
-* `commands`, `notices` and `damage` come only from the game. Each entry has
-  its input tick and order within this call. In Probe, venting fails while
-  safe, then succeeds under pressure. At tick 3 the priority 9 banner
-  displaces the priority 1 message and suppresses the priority 2 message.
-  The pump takes 3 energy and the coil takes 2. Check the visible `Vent now`
-  banner and the independent change from 12 energy to 7.
-  An empty category is `"unknown"`, including on older games. A state delta
-  alone cannot identify a source or a rejection reason.
+**Consumer contract.** In `Game.start`, set `s.trace.channels` only for
+categories you report completely. Optionally set `s.trace.seed` and keep
+`s.trace.modal` current (`.Some("")` means closed). In `Game.tick`, call
+`s.record` at each decision. The [complete example](../tests/probe.blood)
+uses `s.trace.hit('v')` for a received key hit, including a HUD shortcut,
+and `s.trace.hit()` for a left press. Use the returned `ReplayLink` as
+the source of later effects. A missing or ambiguous delivery yields an
+unknown link. Keep links out of gameplay decisions and save data.
 
-To opt in, call `s.record` inside `Game.tick` at the decision itself.
-See [the complete Blood consumer](../tests/probe.blood). Use `.Command`
-for a handler's decision and reason, `.Notice` for the winning and other
-message in a slot with both priorities (`displaced` means the other message
-previously held the slot), and `.Damage` once per positive amount actually
-deducted, with source, recipient, unit and cause. Supply only short public
-labels. Optionally set `s.trace.seed` at startup and `s.trace.modal` on UI
-changes (`.Some("")` means closed). Rebuild with the matching web host.
-An older host can still supply DOM targets but its handlers are unknown.
+```blood
+// Game.start
+s.trace.channels = b3d.TraceChannels { commands: true, changes: true }
+// Game.tick
+if i.hit('v') {
+    let command = s.record(.Command { name: "vent", handler: "valve", accepted: g.pressure,
+        reason: if g.pressure { "under pressure" } else { "already safe" } }, s.trace.hit('v'))
+    if g.pressure {
+        g.pressure = false
+        s.record(.State { field: "pressure", before: b3d.flag(true), after: b3d.flag(g.pressure) }, command)
+    }
+}
+```
 
-Tracing adds DOM observations and a bounded event transfer between Wasm
-and the page, with no extra draws. Each call keeps up to 32 pointer events
-and 32 game events. Check `dropped` for overflow or invalid game events
-(empty labels, labels over 96 UTF-8 bytes or invalid amounts). Shorten a
-partial trace before drawing conclusions. Use `states:true` to omit pictures
-on fresh runs. For exploration, timing, progress checks, repairs or shared
-play, get the action sequence first and trace the relevant steps separately.
+Use `.State` for selected public scalar changes. Use `.Notice` for a priority
+conflict, including the winner and the displaced or suppressed message.
+Use `.Damage` for each actual deduction. Omit an unknown source or supply
+`b3d.ReplayLink.autonomous()` for an independent effect. Rebuild with the
+matching web host.
+
+Each call keeps up to 32 events per DOM channel and 32 game events total.
+Inspect each channel's `dropped` and the aggregate `trace.dropped`.
+Invalid game records also count as drops. Use nonempty public labels and
+strings up to 96 UTF-8 bytes and positive finite loss amounts. Shorten
+partial windows. Tracing adds DOM observers and bounded Wasm transfers
+without extra draws. Fresh runs accept `states:true` to omit pictures.
+For exploration, timing, progress, repairs or shared play, trace a short
+explicit route separately.
 
 ### Investigate the controls without a route
 
