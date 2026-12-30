@@ -297,6 +297,13 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert "phase" in retry["frames"][2]["transition"]["fields"], retry
         check = retry["progress"]
         assert check["status"] == "met" and check["input"]["firstTick"] == 301 and not check["idle"]["reached"], check
+        # Find the restart without supplying the label. A fresh replay must
+        # agree with the walk on the three selected game-state samples.
+        found = call("play", actions=[{"ticks": 300}], states=True,
+                     explore={"goal": {"phase": "play"}, "steps": 1, "budget": 1})
+        assert found["search"]["status"] == "met" and found["search"]["reproduced"], found
+        compared = call("sequence", report=found["report"], compare={"report": retry["report"], "fields": ["phase"]})
+        assert compared["samples"] == 3 and compared["differentSamples"] == 0, compared
         preview, = program.mcp([("sequence", {**live["sequence"], "preview": 435})])
         assert preview["content"][1]["mimeType"] == "image/jpeg", preview["content"][0]
         # A state-only replay over an old directory must not endorse stale pictures.

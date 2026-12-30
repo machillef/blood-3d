@@ -359,6 +359,10 @@ fn sequence_reply(args: std.json.Value) -> Reply needs { std.sys.Fs } fails { Fa
         }
     }
     let path = word(args, "report")
+    if has(args,"compare") {
+        known(args,"sequence","report compare")?
+        return Reply { data: compare_replays(path,at(args,"compare"))? }
+    }
     let stamp = stamp_of(path)
     let actors = at(args,"actors")
     let c = capture(path,actors)?
@@ -417,4 +421,60 @@ fn sequence_reply(args: std.json.Value) -> Reply needs { std.sys.Fs } fails { Fa
         .put("clip", c.clip.json()).put("region", text(name)).put("box", box.json()).put("tile", count(side)).put("cuts", list(cuts)).put("holds",list(holds))
     if preview != std.u64.MAX { out = (move out).put("preview",count(preview)) }
     Reply { data: (move m).report(c.ticks, expect, move out)?, picture }
+}
+
+/// A state comparison intentionally reads no pictures. Validate the action
+/// schedule before attributing a difference to a different run or build.
+priv fn replay_samples(path: str, fields: [str]) -> (std.json.Value,Vec<std.json.Value>,str) needs { std.sys.Fs } fails { Fault } {
+    let bytes = capture_bytes(path,16777216)?
+    let doc = try { std.json.Doc.parse_bytes(bytes)? } catch {
+        std.json.Bad { at, .. } => fail capture_error("$path is not valid JSON near byte $at")
+    }
+    let root = doc.root()
+    capture_object(root,"report")?
+    if root.get("incomplete") is .Some(v) && v.as_bool()!=.Some(false) { fail bad("compare: incomplete report $path") }
+    let .Some(steps) = root.get("actions") else { fail bad("compare: need page actions in $path") }
+    let .Some(frames) = root.get("frames") else { fail bad("compare: missing frames in $path") }
+    let .Some(build) = root.get("htmlSha256") else { fail bad("compare: missing HTML digest in $path") }
+    let .Some(digest) = root.get("replaySha256") else { fail bad("compare: missing replay digest in $path") }
+    let html = build.as_str() ?? ""
+    if html.len()!=64 || !steps.is_array() || steps.len()>16 || !frames.is_array() || frames.len()!=steps.len()+1 {
+        fail bad("compare: need a complete action report in $path")
+    }
+    let actions = steps.to_value()
+    page_steps(actions)?
+    if (digest.as_str() ?? "")!=sha256_hex("actions:${actions.encode()}") { fail bad("compare: action digest mismatch in $path") }
+    let samples: Vec<std.json.Value> = []
+    let tick = 0u64
+    for i in 0..frames.len() {
+        let .Some(frame) = frames.at(i) else { fail bad("compare: missing frame $i in $path") }
+        capture_object(frame,"frame $i")?
+        if i>0 {
+            let .Some(action) = steps.at(i-1) else { fail bad("compare: missing action $i") }
+            capture_object(action,"action $i")?
+            tick+=whole(action.to_value(),"ticks",0)
+        }
+        if !(frame.get("tick") is .Some(t) && t.as_u64()==.Some(tick)) { fail bad("compare: expected tick $tick in $path") }
+        let .Some(game) = frame.get("game") else { fail bad("compare: missing game at $tick") }
+        capture_object(game,"game")?
+        let values = obj()
+        for key in fields {
+            if game.get(key) is .Some(v) { values=(move values).put(key,v.to_value()) }
+        }
+        samples.push(obj().put("tick",count(tick)).put("game",values.done()).done())
+    }
+    (actions,samples,html.clone())
+}
+
+priv fn compare_replays(path: str, other: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    known(other,"compare","report fields")?
+    let before = word(other,"report")
+    if before.trim()=="" { fail bad("compare: supply the reference report path") }
+    let fields = compared_fields(other)?
+    let (a,reference,old) = replay_samples(before,fields)?
+    let (b,current,fresh) = replay_samples(path,fields)?
+    if !same_json(a,b) { fail bad("compare: replay the same actions and durations on both builds") }
+    let source = obj().put("referenceHtmlSha256",text(old)).put("htmlSha256",text(fresh)).put("samples",count(current.len()))
+        .put("fields",at(other,"fields")).put("referenceFinal",sampled_game(reference[reference.len()-1],fields)?).done()
+    joined(source,compare_steps(reference,current,fields)?)
 }

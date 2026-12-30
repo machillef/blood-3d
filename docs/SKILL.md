@@ -186,6 +186,78 @@ lead. Its `replay` ends just after the first click. Confirm that a response
 was expected and allow for delays. Remove unrelated actions and shorten
 waits only if the same precondition and failure recur.
 
+### Search for an observed outcome
+
+Start with one observation. Choose scalar `game` fields and controls the
+player can use. Here the starter has a known loss after waiting. Ask it
+to return to play without naming the restart control. The same object
+works as MCP arguments to `play`.
+
+```sh
+build/blood-3d play --states --actions '[{"ticks":300}]' \
+  --explore '{"goal":{"phase":"play"},"steps":1,"budget":1}' > build/found.json
+jq '{search,replay}' build/found.json
+jq '.replay.actions' build/found.json | build/blood-3d play --actions -
+```
+
+For movement, choose durations in ticks from the game instructions or a
+short test hold. Here is a plan for a game with suitable fields and a
+documented reset key.
+
+```json
+{"explore":{"goal":{"phase":"won"},"prefer":["score","-damage"],
+ "holds":[15,30,45],"waits":[15,45],"keys":["w","a","s","d"],
+ "fields":["phase","x","y","carrying"],"reset":"r","budget":80}}
+```
+
+* Search uses the same real page inputs as replay. With `holds`, an
+  enabled button with a supported shortcut contributes that key. Other buttons use `ticks` as usual. Use `keys` only for
+  inputs safe to try even when absent from the HUD. `waits` adds a choice
+  to do nothing even when buttons are available.
+* Prefer more satisfied goal fields (up to four). Break ties with the
+  listed numeric or boolean preferences in order, larger first. A leading
+  minus prefers smaller values. Supply fields present in each state.
+  Search keeps shorter arrivals at the same controls, score and selected
+  state. Without `fields` it uses all of `game`. Omitting a changing clock
+  can save work or conflate different timing windows.
+* Each branch replays from the opening in a new browser profile unless
+  `reset` names a key that restores the initial `game` in one tick. This
+  shortcut cannot rule out hidden state. The final result always comes
+  from a clean profile. Both `search.status == "met"` and
+  `search.reproduced == true` matter. A reproduced partial result is still
+  partial. Inspect `frames` and `replay`, then resume with its actions as
+  the prefix or change the fields or holds.
+* The default budget is 80 decisions, up to 512, with a separate time
+  limit and 16 inputs per replay including the prefix. Try up to six
+  durations per list in the range 1–600. A single backwards pass tests
+  dropping inputs or joining adjacent holds. Add `reduce:true` to include
+  a supplied prefix, for example to shorten an existing success. Preserve
+  any required mode in the goal. Check `search.beforeReduction` if shortened.
+  The search makes no guarantee of shortest paths or coverage.
+
+### Vary a decision or compare builds
+
+Replay a fixed route with `timing` to insert one wait before a chosen input.
+The example delays the second action in fresh sessions. Read
+`timing.trials[].status`, `first`, `final` and `replay`. Up to eight increasing
+waits fit, and the original route must leave room for the extra step.
+The same options work with `capture` on packed HTML.
+
+```sh
+build/blood-3d play --states --actions @build/actions.json \
+  --timing '{"step":2,"waits":[1,10,30],"fields":["phase"]}'
+build/blood-3d sequence build/after/report.json \
+  --compare '{"report":"build/before/report.json","fields":["phase"]}'
+```
+
+Use `sequence.compare` alone with a report and up to eight scalar game
+fields. It checks matching actions, durations and sample ticks, including
+the opening, and reports the first differing selected sample. This mode
+accepts state-only reports and skips image analysis. Use a separate
+`sequence` call with lit pictures to check visible changes. A difference
+can have begun anywhere after the previous matching sample. Use
+`progress` for a tick-by-tick response to one input.
+
 ### Check a transition against waiting
 
 Look at `waiting`, `hint`, `banner` and the field changes in each route.

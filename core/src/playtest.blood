@@ -15,7 +15,7 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>) -> Reply need
         if args.get_view("at").is_some() { fail bad("play: use actions without at") }
         if args.get_view("actions").is_some() { page_steps(at(args,"actions"))? }
     } else {
-        if args.get_view("progress").is_some() { fail bad("progress needs page actions or exploration") }
+        if has(args,"progress") || has(args,"timing") { fail bad("progress and timing need page input") }
         let stops = items(at(args,"at"))
         if stops.len() < 2 || stops.len() > 24 { fail bad("play: supply 2 to 24 increasing offsets in at") }
         let previous = 0u64
@@ -242,14 +242,15 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
             stops.push(stops[stops.len() - 1] + whole(step, "ticks", 0))
         }
         if !plan.is_null() {
-            known(plan,"explore","steps ticks seed keys routes fields targets shortcuts then_keys")?
+            if has(plan,"goal") { check_goal(plan,args)? }
+            else { known(plan,"explore","steps ticks seed keys routes fields targets shortcuts then_keys")? }
             let seen = Set.new<str>()
             if plan is .Object { keys, values } {
                 for i in 0..keys.len() {
                     if !seen.insert(keys.get(i).clone()) || values.get(i).is_null() { fail bad("explore: null or repeated field") }
                 }
             }
-            let steps = sized(plan,"steps",4,1,16)?.to_u64()
+            let steps = sized(plan,"steps",if has(plan,"goal") { 16-pages.len() } else { 4 },1,16)?.to_u64()
             let ticks = sized(plan,"ticks",1,1,600)?.to_u64()
             let routes = sized(plan,"routes",1,1,6)?.to_u64()
             let tail = at(plan,"then_keys")
@@ -279,9 +280,11 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
             }
             for _ in pages.len()..total { stops.push(stops[stops.len()-1] + ticks) }
         }
+        let timing = at(args,"timing")
+        if !timing.is_null() { check_timing(timing,args)? }
         let progress = at(args,"progress")
         if !progress.is_null() { check_progress_rule(progress,args)? }
-        return Script { scripted: [], pages, stops, explore: plan, progress, digest: sha256_hex("actions:${at(args, "actions").encode()}") }
+        return Script { scripted: [], pages, stops, explore: plan, progress, timing, digest: sha256_hex("actions:${at(args, "actions").encode()}") }
     }
     let input = word(args, "keys")
     let path = word(args, "script")
@@ -373,7 +376,7 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let (seen,frames,_) = run_trials(program,flags,t.vars,t.deadline,take,script,html,"file://${url_path("${t.root}/$path")}",dir,stamp,true)?
     let report = joined(stamp,seen)
     write_file("$dir/report.json", pretty(report))?
-    let sequence = obj().put("report", text("$dir/report.json")).put("ticks", list([count(s) for s in script.stops])).put("html_sha256", text(digest)).put("replay_sha256", at(report,"replaySha256"))
+    let sequence = obj().put("report", text("$dir/report.json")).put("ticks", list([at(f,"tick") for f in frames])).put("html_sha256", text(digest)).put("replay_sha256", at(report,"replaySha256"))
     if subjects != "" {
         let actors = obj()
         if take.cue != "" { actors = (move actors).put("cue",text(take.cue)) }
@@ -393,7 +396,9 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
         let retry = unchanged_click(repeat,frames)
         if !retry.is_null() { result = (move result).put("unchangedClick",retry) }
         result = (move result).put("replay",repeat)
+        if !at(report,"search").is_null() { result = (move result).put("search",at(report,"search")) }
         if !at(report,"walk").is_null() { result = (move result).put("walk",at(report,"walk")) }
+        if has(report,"timing") { result = (move result).put("timing",at(report,"timing")) }
         if !at(report,"progress").is_null() { result = (move result).put("progress",at(report,"progress")) }
     }
     result.done()

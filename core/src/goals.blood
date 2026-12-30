@@ -1,0 +1,243 @@
+/// Bounded searches over a game's own controls and observable fields. Every
+/// branch starts over and plays its prefix. There is no access to game memory.
+namespace b3d
+
+fn check_goal(plan: std.json.Value, args: std.json.Value) fails { Fault } {
+    known(plan,"explore","steps ticks seed keys fields goal prefer holds waits budget reset reduce")?
+    let .Object { keys, values } = at(plan,"goal") else { fail bad("explore: goal must name game fields") }
+    if keys.len()==0 || keys.len()>4 { fail bad("explore: supply 1 to 4 fields in goal") }
+    let seen = Set.new<str>()
+    for i in 0..keys.len() {
+        let v = values.get(i)
+        let k = keys.get(i)
+        if k.trim()=="" || k.len()>128 || !seen.insert(k.clone()) || v.is_null() || v.is_object() || v.is_array() {
+            fail bad("explore: use distinct goal fields with scalar values")
+        }
+    }
+    if has(args,"progress") || has(args,"load") || has(args,"save") || has(args,"omit") || has(args,"no-hud") {
+        fail bad("explore: find a route first, then replay it for progress, saves or view changes")
+    }
+    if has(plan,"reduce") && !at(plan,"reduce").is_bool() { fail bad("explore: reduce must be boolean") }
+    let _ = sized(plan,"budget",80,1,512)?
+    if has(plan,"reset") && !page_key(word(plan,"reset")) { fail bad("explore: reset must be a supported key that returns to the opening state") }
+    for k in ["holds","waits","prefer"] {
+        if !has(plan,k) { continue }
+        let choices = at(plan,k)
+        if !choices.is_array() || choices.len()==0 || choices.len()>6 { fail bad("explore: use 1 to 6 entries in $k") }
+        let distinct = Set.new<str>()
+        for entry in items(choices) {
+            if !distinct.insert(entry.encode()) { fail bad("explore: duplicate entry in $k") }
+            if k=="prefer" {
+                let name = entry.as_str() ?? ""
+                if name.trim()=="" || name=="-" || name.len()>128 { fail bad("explore: prefer takes game field names") }
+            } else if (entry.as_u64() ?? 0)==0 || (entry.as_u64() ?? 0)>600 { fail bad("explore: $k takes whole ticks from 1 to 600") }
+        }
+    }
+}
+
+struct Lead {
+    path: Vec<std.json.Value>, score: Vec<f64>, state: str
+    options: Vec<std.json.Value>, used: u64 = 0
+}
+
+struct Search {
+    pending: Vec<Lead> = []
+    depth: Map<str,u64> = Map.new<str,u64>()
+    best: Vec<std.json.Value> = [], expected: std.json.Value = .Null
+    score: Vec<f64> = [], original: Vec<std.json.Value> = []
+    tried: u64 = 0, rests: u64 = 0, repeats: u64 = 0, reductions: u64 = 0
+    status: str = "", opening: std.json.Value = .Null
+}
+
+/// More goal conditions satisfied first. Further preferences are in user
+/// order. Avoid implicit weights across unrelated game units.
+fn goal_score(plan: std.json.Value, game: std.json.Value) -> Vec<f64> fails { Fault } {
+    let n = 0u64
+    if at(plan,"goal") is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let k = keys.get(i)
+            if !has(game,k) { fail bad("explore: missing game.$k in goal") }
+            if same_json(at(game,k),values.get(i)) { n+=1 }
+        }
+    }
+    let rank = [n.to_f64()]
+    for f in items(at(plan,"prefer")) {
+        let direction = f.as_str() ?? ""
+        let less = direction.starts_with("-")
+        let k = if less { direction[1..].clone() } else { direction.clone() }
+        let value = at(game,k)
+        let x = if value.is_bool() { if on(game,k) { 1.0f64 } else { 0.0f64 } }
+            else if value.as_f64() is .Some(number) { number }
+            else { fail bad("explore: expected numeric or boolean game.$k in prefer") }
+        rank.push(if less { -x } else { x })
+    }
+    rank
+}
+
+fn better_goal(a: [f64], b: [f64]) -> bool {
+    if b.len()==0 { return true }
+    for i in 0..a.len() { if a[i]!=b[i] { return a[i]>b[i] } }
+    false
+}
+
+/// Keep shorter arrivals, even when the same projected state was seen earlier.
+fn Search.offer(mut s: Search, plan: std.json.Value, path: [std.json.Value], game: std.json.Value,
+                controls: std.json.Value, rank: [f64], limit: u64) fails { Fault } {
+    let selected: Vec<std.json.Value> = []
+    for f in items(at(plan,"fields")) {
+        let name = f.as_str() ?? ""
+        let .Some(v) = (try game.get(name)).ok() else { fail bad("explore: missing game.$name") }
+        selected.push(v)
+    }
+    let fields = if selected.len()==0 { game.clone() } else { list(move selected) }
+    let signature = sha256_hex(list([fields,controls.clone(),list([std.json.Value.from_f64(x) for x in rank])]).encode())
+    if path.len() >= (s.depth.get(signature) ?? std.u64.MAX) { return }
+    s.depth.insert(signature.clone(),path.len())
+    if path.len()>=limit { return }
+    let choices = available_actions(plan,obj().put("controls",controls.clone()).done())
+    let options: Vec<std.json.Value> = []
+    for i in 0..choices.len() {
+        let choice = choices[(i+whole(plan,"seed",0))%choices.len()]
+        if has(choice.input,"key") && has(plan,"holds") {
+            for h in items(at(plan,"holds")) { options.push(put_in(choice.input,"ticks",h.clone())) }
+        } else { options.push(put_in(choice.input,"ticks",count(whole(plan,"ticks",1)))) }
+    }
+    for w in items(at(plan,"waits")) { options.push(obj().put("ticks",w.clone()).done()) }
+    if options.len()==0 { options.push(obj().put("ticks",count(whole(plan,"ticks",1))).done()) }
+    s.pending.push(Lead { path: path.to_vec(), score: rank.to_vec(), state: signature, options })
+}
+
+priv fn Search.pick(s: Search) -> u64 {
+    let selected = s.pending.len()
+    for i in 0..s.pending.len() {
+        let a = s.pending[i]
+        if a.used==a.options.len() || a.path.len()>(s.depth.get(a.state) ?? std.u64.MAX) { continue }
+        if selected==s.pending.len() { selected=i; continue }
+        let b = s.pending[selected]
+        // Give a new branch a chance before spending the whole budget
+        // on every hold length at the earlier junctions with this score.
+        if better_goal(a.score,b.score) || a.score==b.score &&
+            (a.used<b.used || a.used==b.used && a.path.len()<b.path.len()) { selected=i }
+    }
+    selected
+}
+
+
+/// Only intermediate key holds can skip a draw. A pointer or click needs a
+/// current HUD, including after a reset. The final replay draws every step.
+priv fn follow_route(mut b: Browser, path: [std.json.Value], reducing: bool) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    for page in path {
+        if has(page,"click") || has(page,"move") || has(page,"pointer") {
+            let _ = b.evaluate(VIEW,text("lit"))?
+            if reducing && has(page,"click") {
+                let click = word(page,"click")
+                if !(for c in items(page_controls(mut b)?) { if on(c,"actionable") && word(c,"name")==click { break true } } else { false }) { return .Null }
+            }
+        }
+        let _ = page_input(mut b,page)?
+        let _ = b.evaluate("ticks => { window.__B3D.advance(ticks,false); }",at(page,"ticks"))?
+        if has(page,"key") { b.key(word(page,"key"),false)? }
+    }
+    b.evaluate("() => window.__B3D.tell().game",.Null)?
+}
+
+priv fn Search.probe(mut s: Search, mut b: Browser, plan: std.json.Value, prefix: [std.json.Value], until: u64) needs { std.sys.Clock } fails { Fault } {
+    let limit = prefix.len()+whole(plan,"steps",16-prefix.len())
+    let budget = whole(plan,"budget",80)
+    let reset = word(plan,"reset")
+    let keep = if on(plan,"reduce") { 0u64 } else { prefix.len() }
+    let first = true
+    loop {
+        if std.sys.Clock.now()>=until && s.tried>0 { if s.status=="" { s.status="timeLimit" }; break }
+        let reducing = s.status=="met"
+        let path = prefix.to_vec()
+        if reducing {
+            if s.reductions >= s.original.len()-keep || s.best.len()<=1 { break }
+            let n = s.original.len()-1-s.reductions
+            path = [s.best[j].clone() for j in 0..s.best.len() if j!=n]
+            if n > keep {
+                let a = s.best[n-1]
+                let b = s.best[n]
+                let span = whole(a,"ticks",0)+whole(b,"ticks",0)
+                // A pair of key presses may behave differently from one
+                // longer hold. Only keep the splice if the goal survives.
+                if span<=600 && (a.len()==1 && b.len()==1 || has(a,"key") && word(a,"key")==word(b,"key")) {
+                    path[n-1]=put_in(a,"ticks",count(span))
+                }
+            }
+            s.reductions+=1
+        } else if !s.opening.is_null() {
+            if s.tried>=budget { s.status="budget"; break }
+            let i = s.pick()
+            if i==s.pending.len() { s.status="exhausted"; break }
+            let next = s.pending[i].used
+            let action = s.pending[i].options[next].clone()
+            path = s.pending[i].path.clone()
+            if next>0 { s.repeats+=1 }
+            if action.len()==1 { s.rests+=1 }
+            s.pending[i].used+=1
+            path.push(action)
+            s.tried+=1
+        }
+        let opening = if first { b.evaluate("() => window.__B3D.tell().game",.Null)? }
+            else { follow_route(mut b,[obj().put("key",text(reset)).put("ticks",count(1)).done()],false)? }
+        if !opening.is_object() { fail bad("explore: goal needs game state fields") }
+        if !s.opening.is_null() && !same_json(s.opening,opening) {
+            s.status = "startDiverged"
+            break
+        }
+        first=false
+        if s.opening.is_null() { s.opening=opening }
+        let game = follow_route(mut b,path,reducing)?
+        if !game.is_null() {
+            let rank = goal_score(plan,game)?
+            let met = rank[0]==at(plan,"goal").len().to_f64()
+            if met || !reducing && path.len()>0 && better_goal(rank,s.score) {
+                if path.len()==0 { fail bad("explore: goal already satisfied at the opening") }
+                s.best=path.clone()
+                s.expected=game.clone()
+                s.score=rank.clone()
+            }
+            if met && !reducing {
+                s.status="met"
+                s.original=path.clone()
+            } else if !reducing {
+                let _ = b.evaluate(VIEW,text("lit"))?
+                s.offer(plan,path,game,page_controls(mut b)?,rank,limit)?
+            }
+        }
+        // Without a caller-supplied reset, use a new browser profile.
+        if reset=="" || std.sys.Clock.now()>=until { break }
+    }
+    b.no_errors()?
+}
+
+/// Select a witness, then hand only its ordinary actions to the existing
+/// capture path. Use the same clean replay even for a partial result.
+fn find_route(program: str, flags: [str], vars: Map<str,str>, deadline: u64, take: Take, requested: Script, html: [u8], url: str,
+              dir: str) -> (Script,std.json.Value) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let plan = requested.explore
+    let search = Search {}
+    let keep = if on(plan,"reduce") { 0u64 } else { requested.pages.len() }
+    let until = std.num.min(deadline.saturating_sub(30*SECOND),std.sys.Clock.now()+120*SECOND)
+    loop {
+        let b = Browser.start(program,flags,vars,deadline)?
+        let result = try {
+            let _ = open_game(mut b,take,html,url,dir,true)?
+            search.probe(mut b,plan,requested.pages,until)?
+        }
+        b.quit()
+        result?
+        if search.status!="" && (search.status!="met" || search.reductions>=search.original.len()-keep || search.best.len()<=1) { break }
+        if std.sys.Clock.now()>=until { if search.status=="" { search.status="timeLimit" }; break }
+    }
+    if search.best.len()==0 { fail play_failed("No input completed before ${search.status}. Check the opening and the reset key.") }
+    let stops: Vec<u64> = [0]
+    for p in search.best { stops.push(stops[stops.len()-1]+whole(p,"ticks",0)) }
+    let summary = obj().put("status",text(search.status)).put("tried",count(search.tried))
+        .put("states",count(search.depth.len())).put("revisited",count(search.repeats)).put("waits",count(search.rests))
+        .put("expected",search.expected.clone()).put("reductionTrials",count(search.reductions))
+    if search.original.len()>search.best.len() { summary = (move summary).put("beforeReduction",list(search.original.clone())) }
+    let digest = sha256_hex("actions:${list(search.best.clone()).encode()}")
+    (Script { scripted:[],pages: search.best.clone(),stops,digest },summary.done())
+}

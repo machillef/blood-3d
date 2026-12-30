@@ -41,15 +41,16 @@ fn control_key(c: std.json.Value) -> str {
     if key.len() == 1 { std.text.ascii_lower_str(key) } else { key }
 }
 
-fn next_action(mut walk: Walk, plan: std.json.Value, here: std.json.Value) -> std.json.Value fails { Fault } {
+fn available_actions(plan: std.json.Value, here: std.json.Value) -> Vec<Choice> {
     let options: Vec<Choice> = []
     let keys = Set.new<str>()
     for c in items(at(here,"controls")) {
         if !on(c,"actionable") { continue }
         let name = word(c,"name")
-        options.push(Choice { id: "click:$name", input: obj().put("click",text(name)).done() })
         let key = control_key(c)
-        if on(plan,"shortcuts") && page_key(key) && keys.insert(key.clone()) {
+        let hold = has(plan,"holds") && page_key(key)
+        if !hold { options.push(Choice { id: "click:$name", input: obj().put("click",text(name)).done() }) }
+        if (hold || on(plan,"shortcuts")) && page_key(key) && keys.insert(key.clone()) {
             options.push(Choice { id: "key:$key", input: obj().put("key",text(key)).done() })
         }
     }
@@ -65,6 +66,11 @@ fn next_action(mut walk: Walk, plan: std.json.Value, here: std.json.Value) -> st
             options.push(Choice { id, input: obj().put("pointer",at(row,"point")).done() })
         }
     }
+    options
+}
+
+fn next_action(mut walk: Walk, plan: std.json.Value, here: std.json.Value) -> std.json.Value fails { Fault } {
+    let options = available_actions(plan,here)
     if options.len() == 0 { options.push(Choice { id: "wait", input: obj().done() }) }
     let fields: Vec<std.json.Value> = []
     for f in items(at(plan,"fields")) {
@@ -136,9 +142,12 @@ fn another_route(mut walk: Walk) -> bool {
 
 /// A route gets an empty browser profile, the same pinned HTML, and its
 /// own evidence directory. A failed route cannot complete the main report.
-fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, take: Take, script: Script, html: [u8], url: str,
+fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, take: Take, requested: Script, html: [u8], url: str,
               dir: str, stamp: std.json.Value, strict: bool = false) -> (std.json.Value, Vec<std.json.Value>, str)
               needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let (script,search) = if has(requested.explore,"goal") {
+        find_route(program,flags,vars,deadline,take,requested,html,url,dir)?
+    } else { (requested.clone(),std.json.Value.Null) }
     let walk = Walk {}
     let routes: Vec<std.json.Value> = []
     let (main,first,checkpoint): (std.json.Value,Vec<std.json.Value>,str) = (.Null,[],"")
@@ -239,6 +248,15 @@ fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, tak
     }
     if !script.progress.is_null() {
         main = put_in(main,"progress",probe_progress(program,flags,vars,deadline,take,script.progress,trigger,html,url,dir,stamp)?)
+    }
+    if !script.timing.is_null() {
+        main = put_in(main,"timing",probe_timing(program,flags,vars,deadline,take,script,first,html,url,dir,stamp)?)
+    }
+    if !search.is_null() {
+        let verified = same_json(at(search,"expected"),at(first[first.len()-1],"game"))
+        let summary = put_in(search,"reproduced",flag(verified))
+        if !verified { summary = put_in(summary,"status",text("replayDiverged")) }
+        main = put_in(put_in(main,"explore",requested.explore.clone()),"search",summary)
     }
     (move main,move first,move checkpoint)
 }

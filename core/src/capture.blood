@@ -149,7 +149,7 @@ priv const SLOT: str = "blood-3d.test"
 /// What to do before each sample: `scripted` from keys, or `pages` as real page input.
 struct Script {
     scripted: Vec<ReplayMove>, pages: Vec<std.json.Value>, stops: Vec<u64>, digest: str
-    explore: std.json.Value = .Null, progress: std.json.Value = .Null
+    explore: std.json.Value = .Null, progress: std.json.Value = .Null, timing: std.json.Value = .Null
     observe: str = "", after: u64 = 0
 }
 
@@ -202,12 +202,10 @@ fn cue_field(args: std.json.Value) -> str fails { Fault } {
     field
 }
 
-/// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields, the frames and the checkpoint.
-fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+/// Both branch discovery and capture open the exact bytes the caller hashed.
+fn open_game(mut b: Browser, take: Take, html: [u8], url: str, dir: str, paged: bool) -> (str,std.json.Value,Obj) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let version = b.version()?
     b.open_page(take.width, take.height, take.reduced)?
-    let pages = script.pages.clone()
-    let paged = pages.len() > 0 || !script.explore.is_null()
     if !paged { b.init(DEAF, .Null)? }
     if take.ldr || take.half { b.init(LIMIT_COLOUR, flag(take.ldr))? }
     if take.load is .Some(value) { b.init("([key, value]) => localStorage.setItem(key, value)", list([text(SLOT), text(value)]))? }
@@ -234,6 +232,35 @@ fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8]
         shown = (move shown).put("gpu", gpu)
     }
 
+    (version,info,move shown)
+}
+
+/// Send page input through Chrome. The caller advances time and releases held keys.
+fn page_input(mut b: Browser, input: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    let recipient: std.json.Value = .Null
+    let (click, key) = (word(input, "click"), word(input, "key"))
+    if click != "" {
+        let wanted = one_line(click)
+        let matches = [p.clone() for p in b.buttons()? if p.name.starts_with(wanted)]
+        if matches.len() != 1 { fail play_failed("Expected one visible button starting with $click, found ${matches.len()}") }
+        if matches[0].disabled { fail play_failed("Disabled button: $click") }
+        recipient = text(matches[0].text)
+        b.press(matches[0])?
+    } else if key != "" { b.key(key, true)? }
+    else if input.get_view("move").is_some() || input.get_view("pointer").is_some() {
+        let point = input.get("move") ?? at(input, "pointer")
+        b.move_to(point)?
+        recipient = b.evaluate(HIT, point)?
+        if input.get_view("pointer").is_some() { b.click(point)? }
+    }
+    recipient
+}
+
+/// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields, the frames and the checkpoint.
+fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let pages = script.pages.clone()
+    let paged = pages.len() > 0 || !script.explore.is_null()
+    let (version,info,shown) = open_game(mut b,take,html,url,dir,paged)?
     let (hands, frames, images, scenes): (Hands, Vec<std.json.Value>, Obj, Vec<std.json.Value>) = (Hands {}, [], obj(), [])
     let last = script.stops.len() - 1
     let tail = items(at(script.explore,"then_keys"))
@@ -247,22 +274,8 @@ fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8]
             } else { pages.push(next_action(mut walk,script.explore,frames[i-1])?) }
         }
         let input = if paged && i > 0 { pages[i - 1].clone() } else { std.json.Value.Null }
-        let recipient: std.json.Value = .Null
-        let (click, key) = (word(input, "click"), word(input, "key"))
-        if click != "" {
-            let wanted = one_line(click)
-            let matches = [p.clone() for p in b.buttons()? if p.name.starts_with(wanted)]
-            if matches.len() != 1 { fail play_failed("Expected one visible button starting with $click, found ${matches.len()}") }
-            if matches[0].disabled { fail play_failed("Disabled button: $click") }
-            recipient = text(matches[0].text)
-            b.press(matches[0])?
-        } else if key != "" { b.key(key, true)? }
-        else if input.get_view("move").is_some() || input.get_view("pointer").is_some() {
-            let point = input.get("move") ?? at(input, "pointer")
-            b.move_to(point)?
-            recipient = b.evaluate(HIT, point)?
-            if input.get_view("pointer").is_some() { b.click(point)? }
-        }
+        let recipient = page_input(mut b,input)?
+        let key = word(input,"key")
         let span = script.stops[i] - if i > 0 { script.stops[i - 1] } else { 0 }
         let steps = if !paged { hands.until(script.scripted, span) } else { list([obj().put("ticks", count(span)).put("down", list([])).put("up", list([])).done()]) }
         let release = if i == last { [count(k.to_u64()) for k in hands.held] } else { [] }
@@ -407,7 +420,7 @@ fn joined(a: std.json.Value, b: std.json.Value) -> std.json.Value {
     }
     (move o).done()
 }
-priv fn Browser.no_errors(b: Browser) fails { Fault } {
+fn Browser.no_errors(b: Browser) fails { Fault } {
     if b.errors.len() > 0 { fail play_failed("The page reported errors: ${first_bytes(std.text.join(b.errors, "\n"), 4000)}") }
 }
 priv fn saved(dir: str, name: str, bytes: [u8]) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
@@ -497,6 +510,7 @@ fn read_capture(args: std.json.Value) -> (Take, Script) needs { std.sys.Fs } fai
     if has(args, "load") { take.load = .Some(read_input(word(args, "load"))?) }
 
     let sampled = has(args, "at") || has(args, "frames") || has(args, "step")
+    if has(args,"timing") && !has(args,"actions") { fail bad("timing needs page actions") }
     if has(args,"progress") && !has(args,"actions") && !has(args,"explore") { fail bad("progress needs page actions or exploration") }
     if has(args, "actions") || has(args,"explore") {
         wants(!sampled && !has(args, "keys") && !has(args, "script") && !has(args, "native") && take.frames == 0, "use --actions or --explore without scripted inputs, sampling or profiling")?
