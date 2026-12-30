@@ -50,11 +50,12 @@ test "Exploration uses live choices, remembers a loop and reports what changed" 
         let help = js(r#"{"tick":7,"game":{"n":1},"menu":"Instructions","controls":[{"name":"Back","actionable":true}]}"#)
         let again = put_in(home,"tick",count(12))
         let frames = [home,help,again]
-        let actions: Vec<std.json.Value> = [next_action(script.explore,frames[0..1],[])]
-        actions.push(next_action(script.explore,frames[0..2],actions))
+        let walk = Walk {}
+        let actions: Vec<std.json.Value> = [next_action(mut walk,script.explore,frames[0])?]
+        actions.push(next_action(mut walk,script.explore,frames[1])?)
         assert word(actions[0],"click") == "Help" && word(actions[1],"click") == "Back"
         assert whole(transition(frames[0..2],frames[2]),"seenAt",0) == 2
-        let play = next_action(script.explore,frames,actions)
+        let play = next_action(mut walk,script.explore,frames[2])?
         assert word(play,"click") == "Go" && whole(play,"ticks",0) == 5
         let changed = transition(frames,put_in(frames[2],"game",js(r#"{"n":2}"#)))
         assert at(changed,"menuChanged").as_bool() == .Some(false) && at(changed,"fields").encode() == "[\"n\"]"
@@ -63,11 +64,29 @@ test "Exploration uses live choices, remembers a loop and reports what changed" 
         let hit = unchanged_click(retry,[js("{}"),frames[0].clone(),still.clone(),put_in(still,"tick",count(4))])
         assert whole(hit,"first",0) == 3 && at(at(hit,"replay"),"actions").len() == 2
         assert unchanged_click(retry,[js("{}"),frames[0].clone(),still.clone(),put_in(still,"transition",changed)]).is_null()
-        assert next_action(js("{}"),[js("{}")],[]).encode() == "{\"ticks\":1}"
+        assert next_action(mut walk,js("{}"),js("{}"))?.encode() == "{\"ticks\":1}"
+        let fork = Walk {}
+        let plan = js(r#"{"routes":2,"shortcuts":true,"targets":true,"fields":["n"]}"#)
+        let screen = js(r#"{"game":{"n":1},"controls":[{"name":"Go","shortcut":"G","actionable":true}],"targets":[{"track":3,"point":[10,20],"actionable":true}]}"#)
+        assert word(next_action(mut fork,plan,screen)?,"click") == "Go"
+        assert another_route(mut fork) && word(next_action(mut fork,plan,screen)?,"key") == "g"
+        assert another_route(mut fork)
+        let hit = next_action(mut fork,plan,screen)?
+        assert triggered(js(r#"{"track":3}"#),hit,screen) && !another_route(mut fork)
         for invalid in [r#"{"steps":0}"#, r#"{"ticks":601}"#, r#"{"keys":["F5"]}"#, r#"{"key":["a"]}"#] {
             assert (try read_script(js("{\"explore\":$invalid}"))).is_err()
         }
     }
+}
+
+test "A delayed response can be transient and a gap leaves the deadline unverified" {
+    let rule = js(r#"{"click":"Open","field":"phase","to":"ready","within":3}"#)
+    let start = js(r#"{"tick":10,"game":{"phase":"locked"},"controls":[{"name":"Open gate"}]}"#)
+    let sent = js(r#"{"samples":[[11,"locked"]]}"#)
+    assert triggered(rule,js(r#"{"click":"Open gate","ticks":1}"#),start)
+    let result = response(rule,[start.clone(),sent.clone(),js(r#"{"samples":[[12,"ready"],[13,"moving"]]}"#)],0)
+    assert whole(result,"firstTick",0) == 12 && word(result,"end") == "moving"
+    assert response(rule,[start,sent,js(r#"{"samples":[[13,"ready"]]}"#)],0).is_null()
 }
 
 test "Only a complete run of matching tests passes" {

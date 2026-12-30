@@ -1,0 +1,230 @@
+/// Short walks on the real page. Branches store observable choices rather
+/// than DOM handles or pixel positions that might belong to a previous run.
+namespace b3d
+
+struct Choice { id: str, input: std.json.Value }
+struct Decision { state: str, choice: str }
+struct Branch { route: u64, path: Vec<Decision>, options: Vec<str> }
+struct Walk {
+    path: Vec<Decision> = [], follow: Vec<Decision> = []
+    branches: Vec<Branch> = []
+    visits: Map<str,u64> = Map.new<str,u64>()
+    pairs: Map<str,u64> = Map.new<str,u64>()
+    totals: Map<str,u64> = Map.new<str,u64>()
+    states: Set<str> = Set.new<str>()
+    attempts: u64 = 0, waits: u64 = 0, route: u64 = 1
+}
+
+/// The largest solid square comes from the camera mask. Verify that its
+/// centre reaches the canvas in the actual page before offering a click.
+fn page_targets(mut b: Browser, coverage: std.json.Value, take: Take) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    let (w,h) = (whole(coverage,"width",0),whole(coverage,"height",0))
+    if w == 0 || h == 0 { fail play_failed("Invalid scene size in target inspection") }
+    let candidates: Vec<std.json.Value> = []
+    for row in items(at(coverage,"subjects")) {
+        let t = [v.as_u64() ?? 0 for v in items(at(row,"target"))]
+        if t.len() != 3 || t[2] == 0 { continue }
+        let x = (2*t[0]+t[2])*take.width/(2*w)
+        let y = (2*t[1]+t[2])*take.height/(2*h)
+        if x >= take.width || y >= take.height { continue }
+        candidates.push(obj().put("node",at(row,"node")).put("track",at(row,"track"))
+            .put("point",list([count(x),count(y)])).put("side",count(t[2])).done())
+    }
+    let hits = b.evaluate("points => points.map(([x,y]) => document.elementFromPoint(x,y)?.id === 'gl')",
+        list([at(c,"point") for c in candidates]))?
+    list([put_in(candidates[i],"actionable",hits.at(i) ?? flag(false)) for i in 0..candidates.len()])
+}
+
+fn next_action(mut walk: Walk, plan: std.json.Value, here: std.json.Value) -> std.json.Value fails { Fault } {
+    let options: Vec<Choice> = []
+    let keys = Set.new<str>()
+    for c in items(at(here,"controls")) {
+        if !on(c,"actionable") { continue }
+        let name = word(c,"name")
+        options.push(Choice { id: "click:$name", input: obj().put("click",text(name)).done() })
+        let shortcut = word(c,"shortcut")
+        let key = if shortcut.len() == 1 { std.text.ascii_lower_str(shortcut) } else { shortcut.clone() }
+        if on(plan,"shortcuts") && page_key(key) && keys.insert(key.clone()) {
+            options.push(Choice { id: "key:$key", input: obj().put("key",text(key)).done() })
+        }
+    }
+    for v in items(at(plan,"keys")) {
+        let key = v.as_str() ?? ""
+        if keys.insert(key.clone()) { options.push(Choice { id: "key:$key", input: obj().put("key",text(key)).done() }) }
+    }
+    if on(plan,"targets") {
+        for row in items(at(here,"targets")) {
+            if !on(row,"actionable") { continue }
+            let track = whole(row,"track",0)
+            let id = if track > 0 { "track:$track" } else { "node:${word(row,"node")}" }
+            options.push(Choice { id, input: obj().put("pointer",at(row,"point")).done() })
+        }
+    }
+    if options.len() == 0 { options.push(Choice { id: "wait", input: obj().done() }) }
+    let fields: Vec<std.json.Value> = []
+    for f in items(at(plan,"fields")) {
+        let name = f.as_str() ?? ""
+        let .Some(v) = (try at(here,"game").get(name)).ok() else { fail bad("explore: missing game.$name at tick ${whole(here,"tick",0)}") }
+        fields.push(v)
+    }
+    let names = [o.id.clone() for o in options]
+    let state = sha256_hex(list([at(here,"menu"),at(here,"controls"),list(move fields),list([text(n) for n in names])]).encode())
+    let previous = if walk.path.len() == 0 { "" } else { walk.path[walk.path.len()-1].choice.clone() }
+    let (selected,cost) = (0u64,std.u64.MAX)
+    let depth = walk.path.len()
+    for i in 0..options.len() {
+        let k = (i + whole(plan,"seed",0)) % options.len()
+        let id = names[k]
+        let edge = "$state:$id"
+        let pair = list([text(previous),text(id)]).encode()
+        // A forced prefix must still reach the same state and expose the
+        // same action. Resolve the target from this run's current frame.
+        if depth < walk.follow.len() {
+            if walk.follow[depth].state == state && walk.follow[depth].choice == id { selected = k; cost = 0; break }
+            continue
+        }
+        let score = 2500*(walk.visits.get(edge) ?? 0) + 50*(walk.pairs.get(pair) ?? 0) + (walk.totals.get(id) ?? 0)
+        if score < cost { selected = k; cost = score }
+    }
+    if cost == std.u64.MAX { fail play_failed("Branch diverged at tick ${whole(here,"tick",0)}. Replay the prefix before comparing outcomes.") }
+    let id = names[selected]
+    let edge = "$state:$id"
+    let pair = list([text(previous),text(id)]).encode()
+    let count_edge = walk.visits.get(edge) ?? 0
+    let count_pair = walk.pairs.get(pair) ?? 0
+    let count_id = walk.totals.get(id) ?? 0
+    walk.visits.insert(edge,count_edge+1)
+    walk.pairs.insert(pair,count_pair+1)
+    walk.totals.insert(id.clone(),count_id+1)
+    if id == "wait" { walk.waits += 1 } else { walk.attempts += 1 }
+    let _ = walk.states.insert(state.clone())
+    walk.path.push(Decision { state, choice: id.clone() })
+    if names.len() > 1 {
+        walk.branches.push(Branch { route: walk.route, path: walk.path.clone(), options: names.clone() })
+    }
+    put_in(options[selected].input,"ticks",count(whole(plan,"ticks",1)))
+}
+
+/// Prefer the shortest known prefix ending in an untried decision. A loop
+/// with no untried options does not earn another browser reset.
+fn another_route(mut walk: Walk) -> bool {
+    walk.path.clear()
+    walk.follow.clear()
+    for branch in walk.branches {
+        let n = branch.path.len()
+        if walk.follow.len() > 0 && walk.follow.len() <= n { continue }
+        let state = branch.path[n-1].state
+        for id in branch.options {
+            if walk.visits.contains("$state:$id") { continue }
+            walk.follow = branch.path.clone()
+            walk.follow[n-1].choice = id.clone()
+            break
+        }
+    }
+    walk.follow.len() > 0
+}
+
+/// A route gets an empty browser profile, the same pinned HTML, and its
+/// own evidence directory. A failed route cannot complete the main report.
+fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, take: Take, script: Script, html: [u8], url: str,
+              dir: str, stamp: std.json.Value, strict: bool = false) -> (std.json.Value, Vec<std.json.Value>, str)
+              needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let walk = Walk {}
+    let routes: Vec<std.json.Value> = []
+    let (main,first,checkpoint): (std.json.Value,Vec<std.json.Value>,str) = (.Null,[],"")
+    let plan = script.explore
+    let trigger = Trigger {}
+    let limit = whole(plan,"routes",1)
+    for r in 0..limit {
+        if r > 0 && !another_route(mut walk) { break }
+        walk.route = r+1
+        let folder = if r == 0 { dir.clone() } else { "$dir/route-${r+1}" }
+        if r > 0 { write_file("$folder/report.json","{\"incomplete\":true}\n")? }
+        let b = Browser.start(program,flags,vars,deadline)?
+        let outcome = try record(mut b,mut walk,take,script,html,url,folder)
+        b.quit()
+        let (seen,frames,saved) = outcome?
+        if take.load.is_none() && (!script.progress.is_null() || !plan.is_null() || strict) {
+            for i in 0..script.stops.len() {
+                if at(frames[i],"tick").as_u64() != .Some(script.stops[i]) { fail play_failed("The capture does not match the requested ticks") }
+            }
+        }
+        if !script.progress.is_null() {
+            let actions = items(at(seen,"actions"))
+            for i in 0..actions.len() {
+                if trigger.actions.len() > 0 && i+1 >= trigger.actions.len() { break }
+                if triggered(script.progress,actions[i],frames[i]) {
+                    trigger = Trigger { actions: actions[0..i+1].to_vec(), report: "$folder/report.json",
+                        before: frames[i].clone(), after: frames[i+1].clone() }
+                    break
+                }
+            }
+        }
+        if !plan.is_null() {
+            let replay = obj().put("actions",at(seen,"actions"))
+            if take.subjects.len() > 0 { replay = (move replay).put("inspect",text(std.text.join(take.subjects,","))) }
+            if !take.joints.is_null() { replay = (move replay).put("joints",take.joints.clone()) }
+            if take.cue != "" { replay = (move replay).put("cue",text(take.cue)) }
+            if take.without_actors && take.without_fx { replay = (move replay).put("pairs",flag(true)) }
+            let repeat = replay.done()
+            let trail: Vec<std.json.Value> = []
+            let waiting: Vec<std.json.Value> = []
+            let since = script.pages.len()
+            for j in 0..frames.len() {
+                let f = frames[j]
+                if j >= script.pages.len() {
+                    let step = j-script.pages.len()
+                    if step == walk.path.len() || walk.path[step].choice != "wait" {
+                        if since < j {
+                            // A menu returning after a wait is different from
+                            // reaching the end of our budget with no controls.
+                            let ready = for c in items(at(f,"controls")) { if on(c,"actionable") { break true } } else { false }
+                            waiting.push(obj().put("afterActions",count(since)).put("from",at(frames[since],"tick"))
+                                .put("through",at(f,"tick")).put("buttonAvailable",flag(ready)).done())
+                        }
+                        since = j+1
+                    }
+                }
+                let values = obj()
+                for field in items(at(plan,"fields")) {
+                    let key = field.as_str() ?? ""
+                    values = (move values).put(key,at(at(f,"game"),key))
+                }
+                trail.push(obj().put("tick",at(f,"tick")).put("values",values.done()).put("change",at(f,"transition")).done())
+            }
+            let row = obj().put("report",text("$folder/report.json")).put("replaySha256",at(seen,"replaySha256"))
+                .put("replay",repeat.clone()).put("trail",list(move trail)).put("waiting",list(move waiting))
+                .put("last",told(frames[frames.len()-1]))
+            if !at(seen,"inspectionGap").is_null() { row = (move row).put("inspectionGap",at(seen,"inspectionGap")) }
+            let retry = unchanged_click(repeat,frames)
+            if !retry.is_null() { row = (move row).put("unchangedClick",retry) }
+            routes.push(row.done())
+        }
+        if r == 0 { main = move seen; first = move frames; checkpoint = move saved }
+        else { write_file("$folder/report.json",pretty(joined(stamp,seen)))? }
+    }
+    if !plan.is_null() {
+        let untried: Vec<std.json.Value> = []
+        let offered = Set.new<str>()
+        for branch in walk.branches {
+            let index = branch.path.len()-1
+            let state = branch.path[index].state
+            for id in branch.options {
+                if walk.visits.contains("$state:$id") || !offered.insert("$state:$id") { continue }
+                if untried.len() < 12 {
+                    untried.push(obj().put("route",count(branch.route)).put("afterActions",count(script.pages.len()+index))
+                        .put("choice",text(id)).done())
+                }
+            }
+        }
+        let summary = obj().put("states",count(walk.states.len())).put("decisions",count(walk.visits.len()))
+            .put("attempts",count(walk.attempts)).put("waits",count(walk.waits))
+            .put("untriedCount",count(offered.len())).put("untried",list(move untried))
+            .put("routes",list(move routes)).done()
+        main = put_in(main,"walk",summary)
+    }
+    if !script.progress.is_null() {
+        main = put_in(main,"progress",probe_progress(program,flags,vars,deadline,take,script.progress,trigger,html,url,dir,stamp)?)
+    }
+    (move main,move first,move checkpoint)
+}

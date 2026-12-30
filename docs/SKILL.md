@@ -86,12 +86,34 @@ jq '.replay.actions' build/walk.json | build/blood-3d play --actions -
 ```
 
 The chooser tries enabled HUD buttons with unique accessible name prefixes
-and reachable centres. It considers the first 32 visible controls. It prefers
-actions tried least on this menu, then least across menus. `seed` rotates
-ties in page order (default 0). `keys` inside `explore` adds up to 16 explicit
-keyboard probes, e.g. `["ArrowRight","1"]`. Use only keys safe to press in
-every visited state. With no choices it waits. Each step takes `ticks` (1–600,
-default 1). At most 16 steps including the prefix fit in a call.
+and reachable centres among the first 32 visible controls. `shortcuts:true`
+adds supported keys advertised by those controls. `keys` inside `explore`
+adds up to 16 explicit keyboard probes, e.g. `["ArrowRight","1"]`. Use only
+keys safe to press in every visited state. With `inspect` and `targets:true`
+it also tries centres of solid camera-mask squares that reach the canvas.
+This tests a possible hit, not the game's pick rules. Check `recipient`,
+`targets` and the next game state. A route with no matches reports an
+`inspectionGap`. With no choices the agent waits.
+
+Try multiple routes from a fresh browser profile each time. For example,
+in a game exposing `game.phase`:
+
+```sh
+build/blood-3d play --explore '{"routes":3,"steps":6,"ticks":5,"fields":["phase"]}' > build/routes.json
+jq '.walk | {untried, routes: [.routes[] | {replay,waiting,last:.last.game}]}' build/routes.json
+```
+
+The chooser prefers untried actions in this state, then new pairs of actions,
+then rarely used inputs. `seed` rotates ties in page order. A state includes
+menu text, controls, choices and up to eight optional `fields` from `game`.
+Pick stable fields, e.g. phase or room. A clock can hide loops. An alias can
+hide a new state. Each extra route returns to a short untried branch of the
+observed choices and checks the prefix on the live page. `untried` lists up
+to 12 more choices and where to resume (one-based route, then action count).
+The run stops early if there are none. Limits are 1–6 routes, 16 actions
+per route including the prefix, 48 total and 1–600 ticks per step (default 1).
+Check the first route in `frames` and others in `walk.routes[].report`.
+Standalone HTML also accepts `capture PAGE DIR --explore '…'` without a build.
 
 Inspect `frames[].transition`. A repeated observation has a `seenAt` tick.
 `fields` lists changes to the game's top-level report. A renamed control or
@@ -102,6 +124,39 @@ clicks with the same name and no observed change give an `unchangedClick`
 lead. Its `replay` ends just after the first click. Confirm that a response
 was expected and allow for delays. Remove unrelated actions and shorten
 waits only if the same precondition and failure recur.
+
+### Check a transition against waiting
+
+Look at `waiting`, `hint`, `banner` and the field changes in each route.
+For a stated game expectation, add a `progress` rule to exploration or to
+the recorded actions. This example uses the Starter loss screen:
+
+```sh
+build/blood-3d play --actions '[{"ticks":300}]' --explore '{"steps":2}' \
+  --progress '{"click":"Play again","field":"phase","from":"lost","to":"play","within":30}' > build/check.json
+jq '.progress | {status,input,idle,replay}' build/check.json
+```
+
+Choose one trigger, a button name prefix (`click`), a `key`, or a `track`
+whose measured target centre was clicked (`inspect` required). `from`
+is optional. Omit `to` for any change of the named scalar. The deadline is
+1–600 ticks from just before the input (default 60). The shortest matching
+prefix among the observed routes becomes `progress.replay`, ready for
+`play`. It omits later actions. Two fresh profiles repeat the prefix with
+the input and with an equal wait. Keys keep their recorded duration. The
+probe waits out any remaining time and reads every fixed tick, so even a
+short response counts. The reports in `input` and `idle` include the traces.
+
+* `met` means only the input reached the goal by the deadline.
+* `alsoWhileWaiting` means both reached it. Compare `firstTick` and `start`.
+* `failed` means the input missed the declared deadline. Check the rule and
+  other exits before claiming a softlock.
+* `inconclusive` covers unobserved triggers, missing values, an already-met
+  goal or a divergent replay. A browser or invalid action error aborts the run.
+
+Play back the same witness after a fix and test an unaffected path. Compare
+the replay digests and expect a new HTML digest. A successful command by
+itself says nothing about `progress.status`.
 
 Pass the returned `sequence` object unchanged as arguments to `sequence`,
 optionally adding `preview` with a captured tick, or game-specific `actors`

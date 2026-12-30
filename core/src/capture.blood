@@ -28,8 +28,8 @@ priv const SETUP_PAGE: str = r##"quality => {
         viewport: [innerWidth, innerHeight], width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
         colorBuffer, hdr: colorBuffer !== "ldr", timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
 }"##
-priv const ADVANCE: str = r##"({ steps, release, first }) => {
-    const b = window.__B3D;
+priv const ADVANCE: str = r##"({ steps, release, first, observe }) => {
+    const b = window.__B3D, samples = [];
     for (const { ticks, down, up, pointer, button } of steps) {
         for (const k of up) b.key(k, false);
         for (const k of down) b.key(k, true);
@@ -38,7 +38,12 @@ priv const ADVANCE: str = r##"({ steps, release, first }) => {
             if (ticks > 1) b.advance(ticks - 1, false);
         } else {
             if (pointer) b.move(...pointer);
-            b.advance(ticks, false);
+            if (!observe) b.advance(ticks, false);
+            else for (let i = 0; i < ticks; ++i) {
+                b.advance(1, false);
+                const { tick, game } = b.tell();
+                samples.push([tick, game?.[observe]]);
+            }
         }
     }
     for (const k of release) b.key(k, false);
@@ -47,7 +52,8 @@ priv const ADVANCE: str = r##"({ steps, release, first }) => {
         b.advance(0, true);
     }
     // A state-only replay may not have drawn this pose at all.
-    return { state: b.tell(), scene: first && b.targets ? b.targets()[2] ?? null : undefined };
+    return { state: b.tell(), scene: first && b.targets ? b.targets()[2] ?? null : undefined,
+        samples: observe ? samples : undefined };
 }"##
 priv const VIEW: str = r##"name => {
     const b = window.__B3D;
@@ -113,7 +119,11 @@ priv const MARK_READY: str = r##"() => {
 priv const SLOT: str = "blood-3d.test"
 
 /// What to do before each sample: `scripted` from keys, or `pages` as real page input.
-struct Script { scripted: Vec<ReplayMove>, pages: Vec<std.json.Value>, stops: Vec<u64>, digest: str, explore: std.json.Value = .Null }
+struct Script {
+    scripted: Vec<ReplayMove>, pages: Vec<std.json.Value>, stops: Vec<u64>, digest: str
+    explore: std.json.Value = .Null, progress: std.json.Value = .Null
+    observe: str = "", after: u64 = 0
+}
 
 /// How to show the game and what to keep of each sample.
 struct Take {
@@ -155,7 +165,7 @@ fn cue_field(args: std.json.Value) -> str fails { Fault } {
 }
 
 /// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields, the frames and the checkpoint.
-fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let version = b.version()?
     b.open_page(take.width, take.height, take.reduced)?
     let pages = script.pages.clone()
@@ -190,7 +200,7 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
     let last = script.stops.len() - 1
     let (omitted, matched) = (false, false)
     for i in 0..last + 1 {
-        if paged && i > pages.len() { pages.push(next_action(script.explore,frames,pages)) }
+        if paged && i > pages.len() { pages.push(next_action(mut walk,script.explore,frames[i-1])?) }
         let input = if paged && i > 0 { pages[i - 1].clone() } else { std.json.Value.Null }
         let recipient: std.json.Value = .Null
         let (click, key) = (word(input, "click"), word(input, "key"))
@@ -212,13 +222,15 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
         let steps = if !paged { hands.until(script.scripted, span) } else { list([obj().put("ticks", count(span)).put("down", list([])).put("up", list([])).done()]) }
         let release = if i == last { [count(k.to_u64()) for k in hands.held] } else { [] }
         let first = if take.views.len() > 0 { text(take.views[0]) } else { std.json.Value.Null }
-        let drawn = b.evaluate(ADVANCE, obj().put("steps", steps).put("release", list(release)).put("first", first).done())?
+        let drawn = b.evaluate(ADVANCE, obj().put("steps", steps).put("release", list(release)).put("first", first)
+            .put("observe",if i > script.after { text(script.observe) } else { .Null }).done())?
         if key != "" { b.key(key, false)? }
         let state = at(drawn, "state")
         if (at(state, "reducedMotion").as_bool() == .Some(true)) != take.reduced { fail play_failed("Rebuild the game with motion preferences") }
         if drawn.get_view("scene").is_some() { scenes.push(at(drawn, "scene")) }
         let drop = if take.omit != "" && at(state, "tick").as_u64() == .Some(take.omit_tick) { omitted = true; take.omit.clone() } else { "" }
         let frame = state.clone()
+        if !at(drawn,"samples").is_null() { frame = put_in(frame,"samples",at(drawn,"samples")) }
         if take.subjects.len() > 0 {
             let states = take.views.len() == 0
             let owners = b.evaluate(OWNERS, obj().put("subjects", list([text(s) for s in take.subjects])).put("joints",take.joints.clone())
@@ -270,18 +282,24 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
         if (take.subjects.len() > 0 || take.without_fx) && b.evaluate("() => window.__B3D.tell()", .Null)?.encode() != state.encode() { fail play_failed("Inspection changed the game's state") }
         if paged {
             frame = put_in(frame, "controls", page_controls(mut b)?)
-            let menu = b.evaluate(r##"() => {
-                const panel = document.querySelector("#hud-menu");
-                return panel?.checkVisibility({ opacityProperty:true, visibilityProperty:true }) ? panel.innerText : "";
-            }"##, .Null)?
-            frame = put_in(frame, "menu", text(first_bytes(menu.as_str() ?? "",1500)))
+            let labels = b.evaluate(r##"() => ["#hud-menu","#hud-hint","#hud-banner"].map(id => {
+                const el = document.querySelector(id);
+                return el?.checkVisibility({ opacityProperty:true, visibilityProperty:true }) ? el.innerText : "";
+            })"##, .Null)?
+            frame = put_in(frame,"menu",text(first_bytes((labels.at(0) ?? .Null).as_str() ?? "",1500)))
+            frame = put_in(frame,"hint",text(first_bytes((labels.at(1) ?? .Null).as_str() ?? "",600)))
+            frame = put_in(frame,"banner",text(first_bytes((labels.at(2) ?? .Null).as_str() ?? "",600)))
+            if take.subjects.len() > 0 { frame = put_in(frame,"targets",page_targets(mut b,at(frame,"coverage"),take)?) }
             if !recipient.is_null() { frame = put_in(frame, "recipient", recipient) }
             if i > 0 { frame = put_in(frame,"transition",transition(frames,frame)) }
         }
         frames.push(frame)
     }
     if take.omit != "" && !omitted { fail play_failed("--omit ${take.omit}@${take.omit_tick} did not match a sampled tick") }
-    if take.subjects.len() > 0 && !matched { fail play_failed("No subjects matched in this replay") }
+    if take.subjects.len() > 0 && !matched {
+        if !on(script.explore,"targets") { fail play_failed("No subjects matched in this replay") }
+        shown = (move shown).put("inspectionGap",text("No subjects matched in this route"))
+    }
     let checkpoint = ""
     if take.save != "" {
         checkpoint = b.evaluate("key => localStorage.getItem(key)", text(SLOT))?.as_str() ?? ""
@@ -404,11 +422,17 @@ fn read_capture(args: std.json.Value) -> (Take, Script) needs { std.sys.Fs } fai
     if has(args, "load") { take.load = .Some(read_input(word(args, "load"))?) }
 
     let sampled = has(args, "at") || has(args, "frames") || has(args, "step")
-    if has(args, "actions") {
+    if has(args,"progress") && !has(args,"actions") && !has(args,"explore") { fail bad("progress needs page actions or exploration") }
+    if has(args, "actions") || has(args,"explore") {
         wants(!sampled && !has(args, "keys") && !has(args, "script") && !has(args, "native") && !states && take.frames == 0, "use --actions alone for a short page replay")?
-        let steps = (try std.json.Value.parse(word(args, "actions"))).ok() ?? .Null
-        page_steps(steps)?
-        return (take, read_script(obj().put("actions", steps).done(), take.width, take.height, true)?)
+        let request = args.clone()
+        if has(args,"actions") {
+            let steps = (try std.json.Value.parse(word(args, "actions"))).ok() ?? .Null
+            page_steps(steps)?
+            request = put_in(args,"actions",steps)
+        }
+        wants(!has(args,"explore") && !has(args,"progress") || take.save == "" && take.load.is_none(), "explore and progress need a fresh game without checkpoints")?
+        return (take, read_script(request, take.width, take.height, true)?)
     }
     wants(!has(args, "keys") || !has(args, "script"), "use either --keys or --script")?
     let keys = if has(args, "script") { read_input(word(args, "script"))?.trim().clone() } else { word(args, "keys") }
@@ -504,10 +528,6 @@ fn capture_page(args: std.json.Value) -> std.json.Value needs { std.sys.Env, std
     // Once this run starts to write, a failure must not leave an earlier verdict.
     write_file("$dir/report.json", "{\"incomplete\":true,\"htmlSha256\":\"$digest\"}\n")?
     let program = find_browser(vars)?
-    let b = Browser.start(program, flags, vars, std.sys.Clock.now() + 21600 * SECOND)?
-    let outcome = try record(mut b, take, script, html, "file://${url_path(url)}", dir)
-    b.quit()
-    let (seen, frames, checkpoint) = outcome?
     let base = obj().put("flags", list([text(f) for f in flags])).put("htmlSha256", text(digest))
     if has(args, "note") { base = (move base).put("note", text(word(args, "note"))) }
     let git = std.sys.command("git")
@@ -515,12 +535,15 @@ fn capture_page(args: std.json.Value) -> std.json.Value needs { std.sys.Env, std
     if (try std.sys.run_bytes(git, 4096)).ok() is .Some(r) && r.status is .Code { code } && code == 0 {
         base = (move base).put("captureRevision", text(std.text.from_utf8_lossy(r.stdout.view_of()).trim()))
     }
+    let stamp = base.done()
+    let (seen,frames,checkpoint) = run_trials(program,flags,vars,std.sys.Clock.now() + 21600 * SECOND,
+        take,script,html,"file://${url_path(url)}",dir,stamp)?
     if has(args, "native") {
         seen = joined(seen, compare_native(args, take, script, frames)?)
     }
     // --load may name the same file, so a failed run must leave it alone.
     if take.save != "" { write_file(take.save, checkpoint)? }
-    let report = joined((move base).done(), seen)
+    let report = joined(stamp, seen)
     write_file("$dir/report.json", pretty(report))?
     if frames.len() < 2 { return report }
     put_in(report, "frames", list([frames[0].clone(), frames[frames.len() - 1].clone()]))

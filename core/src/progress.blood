@@ -1,0 +1,137 @@
+/// Compare a named response with the same time spent waiting. A missed
+/// deadline is evidence about this input and this rule, not a softlock.
+namespace b3d
+
+fn check_progress_rule(rule: std.json.Value, args: std.json.Value) fails { Fault } {
+    known(rule,"progress","click key track field from to within")?
+    let names = Set.new<str>()
+    if rule is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values.get(i)
+            if !names.insert(keys.get(i).clone()) || v.is_null() || v.is_array() || v.is_object() {
+                fail bad("progress: expected distinct fields with scalar values")
+            }
+        }
+    }
+    let triggers = [name.clone() for name in ["click","key","track"] if names.contains(name)]
+    if triggers.len() != 1 { fail bad("progress: name one click, key or track") }
+    if names.contains("click") && one_line(word(rule,"click")) == "" { fail bad("progress: expected a button name") }
+    if names.contains("key") && !page_key(word(rule,"key")) { fail bad("progress: unsupported key") }
+    if names.contains("track") {
+        let _ = sized(rule,"track",0,1,4294967295)?
+        if word(args,"inspect") == "" { fail bad("progress: track needs inspect") }
+    }
+    if word(rule,"field").trim() == "" { fail bad("progress: name a game field") }
+    let _ = sized(rule,"within",60,1,600)?
+}
+
+struct Trigger {
+    actions: Vec<std.json.Value> = [], report: str = ""
+    before: std.json.Value = .Null, after: std.json.Value = .Null
+}
+
+fn triggered(rule: std.json.Value, page: std.json.Value, before: std.json.Value) -> bool {
+    if has(rule,"from") && !same_json(at(rule,"from"),at(at(before,"game"),word(rule,"field"))) { return false }
+    if has(rule,"key") { return word(page,"key") == word(rule,"key") }
+    if has(rule,"click") {
+        let click = one_line(word(page,"click"))
+        if click == "" { return false }
+        for c in items(at(before,"controls")) {
+            let name = word(c,"name")
+            if name.starts_with(click) && name.starts_with(one_line(word(rule,"click"))) { return true }
+        }
+    }
+    if has(rule,"track") && has(page,"pointer") {
+        for target in items(at(before,"targets")) {
+            if on(target,"actionable") && same_json(at(target,"track"),at(rule,"track")) && same_json(at(target,"point"),at(page,"pointer")) { return true }
+        }
+    }
+    false
+}
+
+fn same_observation(a: std.json.Value, b: std.json.Value) -> bool {
+    for key in ["tick","game","hash","sceneTick","recipient","menu","controls"] {
+        if !same_json(at(a,key),at(b,key)) { return false }
+    }
+    true
+}
+
+/// The response can be transient. Look at every fixed tick even when the
+/// requested pictures are much farther apart. Null is not a measurement.
+fn response(rule: std.json.Value, frames: [std.json.Value], step: u64) -> std.json.Value {
+    let field = word(rule,"field")
+    let start = whole(frames[step],"tick",0)
+    let initial = at(at(frames[step],"game"),field)
+    let target = at(rule,"to")
+    let within = whole(rule,"within",60)
+    let result = obj().put("start",count(start)).put("initial",initial.clone())
+    let elapsed = 0u64
+    let reached = false
+    for i in step+1..frames.len() {
+        for point in items(at(frames[i],"samples")) {
+            let v = point.at(1) ?? .Null
+            elapsed += 1
+            if (point.at(0) ?? .Null).as_u64() != .Some(start+elapsed) || v.is_null() || v.is_object() || v.is_array() { return .Null }
+            if !reached && (if target.is_null() { !same_json(initial,v) } else { same_json(target,v) }) {
+                result = (move result).put("firstTick",count(start+elapsed)).put("value",v.clone())
+                reached = true
+            }
+            if elapsed == within { return (move result).put("end",v).put("reached",flag(reached)).done() }
+        }
+    }
+    .Null
+}
+
+fn probe_progress(program: str, flags: [str], vars: Map<str,str>, deadline: u64, take: Take, rule: std.json.Value,
+                  trigger: Trigger, html: [u8], url: str, dir: str, stamp: std.json.Value) -> std.json.Value
+                  needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let out = obj().put("rule",rule.clone()).put("within",count(whole(rule,"within",60)))
+    if trigger.actions.len() == 0 {
+        return (move out).put("status",text("inconclusive")).put("reason",text("No matching input and precondition observed")).done()
+    }
+    let index = trigger.actions.len()-1
+    let field = word(rule,"field")
+    let initial = at(at(trigger.before,"game"),field)
+    let replay = obj().put("actions",list(trigger.actions.clone())).put("progress",rule.clone())
+    if has(rule,"track") { replay = (move replay).put("inspect",text(std.text.join(take.subjects,","))) }
+    out = (move out).put("source",text(trigger.report)).put("replay",replay.done())
+    if initial.is_null() || initial.is_object() || initial.is_array() || same_json(initial,at(rule,"to")) {
+        return (move out).put("status",text("inconclusive")).put("reason",text("Missing scalar game.$field or target already reached")).done()
+    }
+    let verified = true
+    let outcomes: Vec<std.json.Value> = []
+    for mode in ["input","idle"] {
+        let folder = "$dir/$mode"
+        write_file("$folder/report.json","{\"incomplete\":true}\n")?
+        let pages = trigger.actions.clone()
+        let held = whole(pages[index],"ticks",0)
+        let within = whole(rule,"within",60)
+        if mode == "idle" { pages[index] = obj().put("ticks",count(held)).done() }
+        if held < within { pages.push(obj().put("ticks",count(within-held)).done()) }
+        let stops: Vec<u64> = [0]
+        for page in pages { stops.push(stops[stops.len()-1]+whole(page,"ticks",0)) }
+        let digest = sha256_hex("actions:${list(pages.clone()).encode()}")
+        let script = Script { scripted: [], pages, stops, digest, observe: field.clone(), after: index }
+        let options = Take { width: take.width, height: take.height, reduced: take.reduced, hud: take.hud, quality: take.quality.clone(),
+            half: take.half, ldr: take.ldr, gpu: take.gpu.clone(), subjects: if has(rule,"track") { take.subjects.clone() } else { [] } }
+        let b = Browser.start(program,flags,vars,deadline)?
+        let walk = Walk {}
+        let ran = try record(mut b,mut walk,options,script,html,url,folder)
+        b.quit()
+        let (seen,frames,_) = ran?
+        write_file("$folder/report.json",pretty(joined(stamp,put_in(seen,"observedField",text(field)))))?
+        let matched = same_observation(trigger.before,frames[index]) && (mode == "idle" ||
+            triggered(rule,script.pages[index],frames[index]) && same_observation(trigger.after,frames[index+1]))
+        let r = response(rule,frames,index)
+        if r.is_null() || !matched { verified = false }
+        let row = obj().put("report",text("$folder/report.json")).put("replaySha256",at(seen,"replaySha256"))
+            .put("matchesSource",flag(matched)).done()
+        out = (move out).put(mode,joined(row,r))
+        outcomes.push(r)
+    }
+    let status = if !verified { "inconclusive" } else if on(outcomes[1],"reached") {
+        if on(outcomes[0],"reached") { "alsoWhileWaiting" } else { "failed" }
+    } else if on(outcomes[0],"reached") { "met" } else { "failed" }
+    if !verified { out = (move out).put("reason",text("The replay diverged or a tick or field was missing")) }
+    (move out).put("status",text(status)).done()
+}
