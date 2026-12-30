@@ -141,10 +141,10 @@ fn play_vars() -> Map<str, str> needs { std.sys.Env } {
     out
 }
 
-priv struct Playtest { root: str, vars: Map<str, str>, deadline: u64 }
-priv struct Ran { ok: bool, out: str, err: str }
+struct Playtest { root: str, vars: Map<str, str>, deadline: u64 }
+struct Ran { ok: bool, out: str, err: str }
 
-priv fn Playtest.run(t: Playtest, words: [str]) -> Ran needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+fn Playtest.run(t: Playtest, words: [str]) -> Ran needs { std.sys.Clock, std.sys.Process } fails { Fault } {
     // `env` looks the program up in the PATH we pass on.
     let cmd = std.sys.command("/usr/bin/env")
     cmd.args = words.to_vec()
@@ -152,7 +152,7 @@ priv fn Playtest.run(t: Playtest, words: [str]) -> Ran needs { std.sys.Clock, st
     // Zero would mean no limit.
     cmd.timeout_ns = std.num.max(t.deadline.saturating_sub(std.sys.Clock.now()), 1)
     let ran = try { std.sys.run_bytes(cmd, 2097152)? } catch { std.sys.IoError { kind, .. } =>
-        fail play_failed(if kind == .TimedOut { "${words[0]} did not finish within the 180 second limit" } else { "Cannot run ${words[0]}" })
+        fail play_failed(if kind == .TimedOut { "${words[0]} did not finish in time" } else { "Cannot run ${words[0]}" })
     }
     if ran.truncated { fail play_failed("${words[0]} printed more than 2 MiB") }
     let .Code { code } = ran.status else { fail play_failed("${words[0]} was stopped") }
@@ -167,7 +167,7 @@ priv fn needs_clang(output: str) fails { Fault } {
         }
     }
 }
-priv fn file_text(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+fn file_text(path: str) -> str needs { std.sys.Fs } fails { Fault } {
     try { std.sys.Fs.read_text(path)? } catch { _ => fail play_failed("Cannot read $path") }
 }
 /// The quoted value after `name:` in a Blood manifest.
@@ -607,6 +607,7 @@ priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value], show: bool) -> 
     browser.deadline = t.deadline
     let begun = try {
         let info = browser.begin(Take { quality: "ultra", gpu: built.gpu.clone() }, true, built.html, built.url, "build")?
+        if show && browser.evaluate("() => !window.__B3D.share", .Null)?.as_bool() == .Some(true) { fail play_failed("This game's engine is too old for share. Run blood-3d upgrade in its directory") }
         for i in 0..kept.len() {
             // Draw every step, as the first time, so that the page shows its buttons again.
             let _ = try { browser.act(kept[i], idle(whole(kept[i], "ticks", 0)), list([]), text("lit"))? } catch {

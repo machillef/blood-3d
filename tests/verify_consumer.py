@@ -67,6 +67,57 @@ def check_share(play, env):
     assert [repeated["frames"][i]["game"] for i in (-2, -1)] == [took["frames"][-1]["game"], free["frames"][-1]["game"]]
 
 
+def check_upgrade(program, project, folder):
+    """A game moves to a newer engine, and stays on the old one when the new one fails."""
+    # A copy, since the engine's own build replaces the library this program has open.
+    tool = Path(folder) / "installed"
+    tool.mkdir()
+    for name in ("blood-3d", "libwgpu_native.so"):
+        shutil.copy2(project / "build" / name, tool)
+    newer = Path(folder) / "newer"
+
+    def git(where, *words):
+        return subprocess.check_output(["git", "-C", where, "-c", "user.name=t", "-c", "user.email=t@example.com", *words], text=True).strip()
+
+    def upgrade(ok):
+        ran = subprocess.run([tool / "blood-3d", "upgrade"], cwd=project, text=True, capture_output=True, timeout=1800)
+        assert ran.returncode == (0 if ok else 1), (ran.stdout, ran.stderr)
+        return json.loads(ran.stdout)
+
+    engine = project / "engine"
+    old, origin, lock = git(engine, "rev-parse", "HEAD"), git(engine, "remote", "get-url", "origin"), (project / "package.lock").read_bytes()
+    git(project, "add", "game", "engine", "package.lock", "workspace.blood")
+    git(project, "commit", "-qm", "Start")
+    subprocess.run(["git", "clone", "-q", "--no-local", engine, newer], check=True)
+    git(newer, "checkout", "-qB", "main")
+    git(newer, "commit", "-q", "--allow-empty", "-m", "Newer")
+    git(engine, "remote", "set-url", "origin", f"file://{newer}")
+    try:
+        moved = upgrade(True)
+        assert moved["from"] == old and moved["engine"] == git(newer, "rev-parse", "HEAD") == git(engine, "rev-parse", "HEAD"), moved
+        assert moved["engine"] in git(project, "ls-files", "-s", "engine")
+        assert "changes" in upgrade(False)["error"]["says"], "an uncommitted engine is not moved again"
+        git(project, "commit", "-qam", "Newer engine")
+        assert "already" in upgrade(True)["next"]
+        # A clone without its submodule: Git in the empty folder would find the game itself.
+        bare = Path(folder) / "bare"
+        subprocess.run(["git", "clone", "-q", project, bare], check=True)
+        before = git(bare, "symbolic-ref", "HEAD")
+        ran = subprocess.run([tool / "blood-3d", "upgrade"], cwd=bare, text=True, capture_output=True, timeout=60)
+        assert ran.returncode == 1 and "not checked out" in ran.stdout, ran.stdout
+        assert git(bare, "symbolic-ref", "HEAD") == before
+        (newer / "core/src/json.blood").write_text("broken")
+        git(newer, "commit", "-qam", "Broken")
+        failed = upgrade(False)["error"]
+        assert "check failed" in failed["says"] and "back on" in failed["hint"], failed
+        assert git(engine, "rev-parse", "HEAD") == moved["engine"] and git(project, "status", "--porcelain", "-uno") == ""
+    finally:
+        git(engine, "remote", "set-url", "origin", origin)
+        git(engine, "checkout", "-q", "--detach", old)
+        (project / "package.lock").write_bytes(lock)
+        git(project, "add", "engine", "package.lock")
+
+
 def check_live(program, steps, won):
     """One MCP server keeps a game open, and brings it back after a code change."""
     # A screen of its own, so that the shared window never opens on a desktop.
@@ -196,6 +247,7 @@ with tempfile.TemporaryDirectory() as folder:
                        env={**os.environ, "B3D_CC": os.environ.get("BLOOD_CC", "clang")})
     run("./build.sh", "cli")
     verify_installer(project)
+    check_upgrade(program, project, folder)
     program.PROGRAM = "build/blood-3d"
 
     # A new client can load the workflows from the binary without installing skill files.

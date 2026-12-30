@@ -1,0 +1,64 @@
+/// Moves a game to the newest engine. A game pins its engine, so that it never changes by itself.
+namespace b3d
+
+const UPGRADE: str = "blood-3d upgrade
+
+Moves the game in this directory to the newest blood-3d engine, then checks it and runs its rule tests.
+If anything fails, the game goes back to the engine it had.
+"
+
+fn upgrade(root: str, vars: Map<str, str>) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let online = vars.clone()
+    online.remove("BLOOD_OFFLINE")
+    // Git reaches the engine as it does in the user's terminal.
+    for name in "http_proxy https_proxy all_proxy no_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY NO_PROXY SSL_CERT_FILE SSL_CERT_DIR GIT_SSL_CAINFO SSH_AUTH_SOCK GIT_SSH GIT_SSH_COMMAND XDG_CONFIG_HOME BLOOD_ENV BLOOD_MEMORY".split(" ") {
+        if std.sys.Env.var_non_empty(name) is .Some(v) { online.insert(name.clone(), v) }
+    }
+    let t = Playtest { root: root.clone(), vars: online, deadline: std.sys.Clock.now() + 1800 * SECOND }
+    let name = manifest_value((try std.sys.Fs.read_text("game/package.blood")).ok() ?? "", "name")
+    let pin = try t.run(["git", "ls-files", "-s", "engine"])
+    if name == "" || !(pin is .Ok(p) && p.out.starts_with("160000 ")) { fail no_upgrade("This is not a game with its engine in a submodule", "Run it from the game's root directory.") }
+    // Without a checkout of its own, Git in engine would act on the game.
+    if t.git(["-C", "engine", "rev-parse", "--show-toplevel"])? != "$root/engine" { fail no_upgrade("The engine is not checked out", "Run ./build.sh restore first.") }
+    if t.git(["status", "--porcelain", "-uno", "--", "engine", "package.lock", "workspace.blood"])? != "" || t.git(["-C", "engine", "status", "--porcelain", "-uno"])? != "" {
+        fail no_upgrade("The engine, package.lock or workspace.blood has changes", "Commit or undo them first.")
+    }
+    let old = t.git(["-C", "engine", "rev-parse", "HEAD"])?
+    let fetch = "-C engine fetch -q origin main".split(" ")
+    // A full clone stays full.
+    if t.git(["-C", "engine", "rev-parse", "--is-shallow-repository"])? == "true" { fetch.push("--depth=1") }
+    let _ = t.git(fetch)?
+    let new = t.git(["-C", "engine", "rev-parse", "FETCH_HEAD"])?
+    let told = obj().put("from", text(old)).put("engine", text(new))
+    if old == new { return (move told).put("next", text("The game already has the newest engine.")).done() }
+    let lock = file_text("package.lock")?
+    try { t.move_engine(name, new)? } catch { Fault { says, .. } => {
+        // The failure may be that the time ran out.
+        let back = Playtest { root: root.clone(), vars: t.vars.clone(), deadline: std.sys.Clock.now() + 120 * SECOND }
+        let locked = try write_file("package.lock", lock)
+        let undone = try {
+            let _ = back.git(["-C", "engine", "checkout", "-q", "--detach", old.clone()])?
+            let _ = back.git(["add", "--", "engine", "package.lock"])?
+        }
+        fail no_upgrade(says, if locked.is_ok() && undone.is_ok() { "The game is back on the engine it had." } else { "Going back failed too. Check out $old in engine and restore package.lock." })
+    } }
+    (move told).put("next", text("Run the game's own checks, then commit engine and package.lock together. If the game uses build/blood-3d, run ./build.sh cli.")).done()
+}
+priv fn Playtest.move_engine(t: Playtest, name: str, new: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let _ = t.git(["-C", "engine", "checkout", "-q", "--detach", new.clone()])?
+    let (has, wants) = (manifest_value(file_text("workspace.blood")?, "toolchain"), manifest_value(file_text("engine/workspace.blood")?, "toolchain"))
+    if has != wants { fail play_failed("The new engine needs Blood $wants and this game uses $has. Move the game to Blood $wants first") }
+    for words in ["blood pkg lock", "engine/tools/build.sh --game $name check", "engine/tools/build.sh --game $name test"] {
+        let ran = t.run(words.split(" "))?
+        if !ran.ok { fail play_failed("$words failed: ${last_bytes("${ran.out}\n${ran.err}", 4000)}") }
+    }
+    let _ = t.git(["add", "--", "engine", "package.lock"])?
+}
+priv fn Playtest.git(t: Playtest, words: [str]) -> str needs { std.sys.Clock, std.sys.Process } fails { Fault } {
+    let all: Vec<str> = ["git"]
+    for w in words { all.push(w.clone()) }
+    let ran = t.run(all)?
+    if !ran.ok { fail play_failed("${std.text.join(all, " ")} failed: ${last_bytes(ran.err, 2000)}") }
+    ran.out.trim().clone()
+}
+priv fn no_upgrade(says: str, hint: str) -> Fault { Fault { code: "upgrade_failed", says: says.clone(), hint: hint.clone() } }
