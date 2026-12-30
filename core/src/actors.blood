@@ -35,7 +35,7 @@ priv struct ActorReview {
     faintest: std.json.Value = .Null, contribution: f32 = 256.0
     faint_target: std.json.Value = .Null, target_gap: f32 = 256.0
     contact: Contact = Contact {}
-    cue: str = "", min_cue: u64 = 1, selections: u64 = 0
+    cue: str = "", min_cue: u64 = 1, selections: u64 = 0, compared: u64 = 0
     fewest: u64 = std.u64.MAX, weakest_cue: std.json.Value = .Null
 }
 
@@ -167,8 +167,8 @@ priv fn review_cue(mut r: ActorReview, frame: std.json.Value, file: str, lit: im
     let cue = at(frame,"cue")
     let track = whole(frame,"selected",std.u64.MAX)
     let marked = at(cue,"marked")
-    let ids = [id.as_u64() ?? 0 for id in items(marked)]
-    if word(cue,"field") != r.cue || track > 4294967295 || !marked.is_array() || ids.contains(0) {
+    let ids = [x for id in items(marked) if id.as_u64() is .Some(x) && x > 0 && x <= 4294967295]
+    if word(cue,"field") != r.cue || track > 4294967295 || !marked.is_array() || ids.len() != marked.len() {
         fail capture_error("$file: invalid marker evidence for game.${r.cue}")
     }
     let matches = track > 0 && ids.len() == 1 && ids[0] == track
@@ -188,10 +188,12 @@ priv fn review_cue(mut r: ActorReview, frame: std.json.Value, file: str, lit: im
     let visible = 0u64
     for a in r.last { if a.track == track { visible = a.seen } }
     let where = obj().put("image",text(file)).put("track",count(track)).put("tick",at(frame,"tick"))
-    let observed = obj().put("field",text(r.cue)).put("marked",marked).put("scenePixels",count(visible)).put("changedPixels",count(pixels))
+    let observed = obj().put("field",text(r.cue)).put("marked",marked).put("scenePixels",count(visible))
+        .put("changedPixels",if plain.is_some() { count(pixels) } else { .Null })
         .put("displayBox",at(cue,"box")).put("withoutMark",at(frame,"withoutMark")).done()
-    if track > 0 {
-        r.selections += 1
+    if track > 0 { r.selections += 1 }
+    if plain.is_some() {
+        r.compared += 1
         if pixels < r.fewest {
             r.fewest = pixels
             r.weakest_cue = joined(where.clone().done(),observed)
@@ -199,6 +201,7 @@ priv fn review_cue(mut r: ActorReview, frame: std.json.Value, file: str, lit: im
     }
     if !matches { r.issue(move where,"cue_owner","marked track matches game.${r.cue}",move observed,false) }
     else if visible == 0 { r.issue(move where,"cue_actor","selected actor visible in camera mask",move observed,false) }
+    else if plain.is_none() { r.issue(move where,"cue_hidden","marked bar has a visible box in the viewport",move observed,false) }
     else if pixels < r.min_cue { r.issue(move where,"faint_cue","at least ${r.min_cue} changed display pixels",move observed,true) }
 }
 
@@ -447,7 +450,7 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
         k if k == "visibility" || k == "visible_fraction" => "Check hidden flags and the isolated mask before looking at the camera and depth blockers."
         k if k == "faint_target" => "Inspect the composed target under HUD and effects."
         k if k == "contact_drift" => "Check the contact height and compare joint and body travel on a straight path and a bend."
-        k if k == "cue_owner" || k == "cue_actor" || k == "faint_cue" => "Compare the selected track, camera mask and marked bar with the ordinary bar at the same tick."
+        k if k.starts_with("cue_") || k == "faint_cue" => "Compare the selected track, camera mask and marked bar with the ordinary bar at the same tick."
         _ => "Inspect the first affected tick and adjacent frames against the game rules."
     }
     let out = obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
@@ -459,7 +462,7 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
     let c = r.contact
     if r.cue != "" {
         if r.selections == 0 { fail bad("cue: no selected track sampled in game.${r.cue}") }
-        out = (move out).put("cue",obj().put("activeSamples",count(r.selections)).put("weakest",r.weakest_cue.clone()).done())
+        out = (move out).put("cue",obj().put("activeSamples",count(r.selections)).put("pairedSamples",count(r.compared)).put("weakest",r.weakest_cue.clone()).done())
     }
     if c.joint != "" {
         if c.pairs == 0 { fail bad("contact: no consecutive low samples. Check joint, track, max_y, cuts and tick spacing.") }

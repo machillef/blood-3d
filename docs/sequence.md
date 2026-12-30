@@ -178,11 +178,14 @@ with no selected sample is inconclusive and returns an error.
   including a stale mark after clearing selection.
 - `cue_actor` means the selected actor owns no opaque scene pixels in the
   camera mask. Use `pairs` and contribution checks for a HUD covering a body.
-- `faint_cue` means the marked bar was hidden or too few display pixels
+- `cue_hidden` means the bar is hidden or has no box in the viewport.
+- `faint_cue` means too few display pixels
   changed when only the marked class was removed. Compare the lit and
   `plain-` PNGs at the same tick. The ordinary meter stays in the picture.
 
-`actors.cue.weakest` gives the smallest count during selection. This
+`actors.cue.weakest` gives the smallest measured count. Check
+`pairedSamples` against `activeSamples`. With no pair, `changedPixels`
+is null. This
 heuristic counts RGB changes of at least 24 in any 8-bit channel inside
 the bar's box padded by twice its height, clipped to the viewport. Nearby
 animation or CSS transitions can affect it. A displaced marker can pass.
