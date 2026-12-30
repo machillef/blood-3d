@@ -3,7 +3,7 @@
 namespace b3d
 
 fn check_progress_rule(rule: std.json.Value, args: std.json.Value) fails { Fault } {
-    known(rule,"progress","click key track field from to within step")?
+    known(rule,"progress","click key track field from to within step stable")?
     let names = Set.new<str>()
     if rule is .Object { keys, values } {
         for i in 0..keys.len() {
@@ -22,6 +22,9 @@ fn check_progress_rule(rule: std.json.Value, args: std.json.Value) fails { Fault
         if word(args,"inspect") == "" { fail bad("progress: track needs inspect") }
     }
     if word(rule,"field").trim() == "" { fail bad("progress: name a game field") }
+    if has(rule,"stable") && (!at(rule,"stable").is_bool() || on(rule,"stable") && has(rule,"to")) {
+        fail bad("progress: use stable:true without to for a field that must stay unchanged")
+    }
     let _ = sized(rule,"within",60,1,600)?
     if has(rule,"step") { let _ = sized(rule,"step",1,1,16)? }
 }
@@ -77,7 +80,10 @@ fn response(rule: std.json.Value, frames: [std.json.Value], step: u64) -> std.js
                 result = (move result).put("firstTick",count(start+elapsed)).put("value",v.clone())
                 reached = true
             }
-            if elapsed == within { return (move result).put("end",v).put("reached",flag(reached)).done() }
+            if elapsed == within {
+                let field = if on(rule,"stable") { "changed" } else { "reached" }
+                return (move result).put("end",v).put(field,flag(reached)).done()
+            }
         }
     }
     .Null
@@ -130,7 +136,10 @@ fn probe_progress(program: str, flags: [str], vars: Map<str,str>, deadline: u64,
         out = (move out).put(mode,joined(row,r))
         outcomes.push(r)
     }
-    let status = if !verified { "inconclusive" } else if on(outcomes[1],"reached") {
+    let status = if !verified { "inconclusive" } else if on(rule,"stable") {
+        if !on(outcomes[0],"changed") { "met" }
+        else if on(outcomes[1],"changed") { "alsoWhileWaiting" } else { "failed" }
+    } else if on(outcomes[1],"reached") {
         if on(outcomes[0],"reached") { "alsoWhileWaiting" } else { "failed" }
     } else if on(outcomes[0],"reached") { "met" } else { "failed" }
     if !verified { out = (move out).put("reason",text("The replay diverged or a tick or field was missing")) }

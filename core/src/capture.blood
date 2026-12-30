@@ -172,16 +172,23 @@ struct Take {
 fn joint_names(args: std.json.Value) -> std.json.Value fails { Fault } {
     let names = at(args,"joints")
     if names.is_null() { return .Null }
-    if word(args,"inspect") == "" || !names.is_array() || names.len() == 0 || names.len() > 8 {
-        fail bad("joints: use inspect and a list of 1 to 8 joint names")
-    }
+    if word(args,"inspect") == "" { fail bad("joints: use inspect and a list of 1 to 8 joint names") }
+    let _ = joint_list(names,true)?
+    names
+}
+
+fn joint_list(names: std.json.Value, wildcard: bool) -> Vec<str> fails { Fault } {
+    if !names.is_array() || names.len() == 0 || names.len() > 8 { fail bad("joints: use a list of 1 to 8 names") }
     let seen = Set.new<str>()
+    let out: Vec<str> = []
     for v in items(names) {
         let name = v.as_str() ?? ""
         if name.trim() == "" || name.len() > 150 || !seen.insert(name.clone()) { fail bad("joints: expected distinct names up to 150 bytes") }
+        if name == "*" && !wildcard { fail bad("contact: choose the specific points expected to touch") }
         if name == "*" && names.len() != 1 { fail bad("joints: use * alone for all named sockets") }
+        out.push(name.clone())
     }
-    names
+    out
 }
 
 fn cue_field(args: std.json.Value) -> str fails { Fault } {

@@ -42,17 +42,23 @@ test "actor evidence follows identities over pooled meshes, cuts and declared ho
 
 test "joint drift follows one low interval across pooled nodes and restarts after a lift or gap" {
     let mask = image.Image { w: 1, h: 1, pixels: [0,255,0,255] }
-    let r = actor_rules(js(r#"{"contact":{"track":2,"joint":"Heel","max_y":0.1,"max_drift":0.03}}"#))?
+    let r = actor_rules(js(r#"{"contact":{"track":2,"joints":["Heel","Toe"],"max_y":0.1,"max_drift":0.03}}"#))?
     let row = js(r##"{"node":"a","track":2,"maskColor":"#00ff00","isolated":1,"visible":1,"submitted":1,"world":[0,0,0],"scale":[1,1,1],"rotation":[0,0,0]}"##)
     for tick in [0u64,1,2,3,4,5,8] {
         let p = math.Vec3.new(if tick < 4 { tick.to_f32()*0.02 } else { tick.to_f32() }, if tick == 4 { 0.2 } else { 0.1 },0.0)
         if tick == 2 { row = put_in(row,"node",text("b")) }
-        row = put_in(row,"joints",list([obj().put("name",text("Heel")).put("world",exact3(p)).done()]))
+        let q = if tick < 1 || tick > 3 { math.Vec3.Y } else { math.Vec3.X }
+        row = put_in(row,"joints",list([obj().put("name",text("Heel")).put("world",exact3(p)).done(),
+            obj().put("name",text("Toe")).put("world",exact3(q)).done()]))
         let data = obj().put("width",count(1)).put("height",count(1)).put("subjects",list([row.clone()])).done()
         review_actors(mut r,obj().put("coverage",data).put("tick",count(tick)).done(),"lit.png",mask,mask,.None,.None,false,false)?
     }
     let c = at(actor_summary(r)?,"contact")
-    assert whole(c,"pairs",0) == 3 && whole(c,"gaps",0) == 1
+    assert whole(c,"pairs",0) == 5 && whole(c,"gaps",0) == 1
+    let windows = items(at(c,"windows"))
+    assert windows.len() == 2 && whole(c,"intervals",0) == 2 && whole(c,"overLimit",0) == 1
+    assert word(windows[1],"joint") == "Toe" && whole(windows[1],"from",0) == 1 && whole(windows[1],"through",0) == 3
+    assert at(windows[1],"drift").as_f64() == .Some(0.0)
     assert r.errors == 1 && word(r.findings[0],"code") == "contact_drift" && whole(r.findings[0],"tick",0) == 2
     assert whole(at(c,"worst"),"tick",0) == 3 && word(at(c,"worst"),"node") == "b"
 }

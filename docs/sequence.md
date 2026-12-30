@@ -160,6 +160,17 @@ and runs with no consecutive low samples cannot pass. Use `min_visible`
 separately to require a visible actor. This does not test individual
 joint visibility or establish that a foot should be planted.
 
+Compare both feet on the **same inputs and ticks** after a change. For
+points with a common height threshold, capture both names in `joints`
+and pass, for example,
+`{"contact":{"joints":["Heel.L","Heel.R"],"max_y":0.08,"max_drift":0.03}}`.
+Each point needs at least one consecutive low pair. Counts combine the
+points, but each starts and ends its own interval. `intervals` counts
+those with a pair and `overLimit` counts those exceeding `max_drift`.
+The first 32 appear in `windows`. Match by track, joint and `from` through
+`through`. `tick` is the peak sample, which can precede the end. Check for
+lost contacts and new failures even when the overall peak drops.
+
 ### Check motion at a boundary
 
 In the external Starter, hold a direction and check the hero's movement

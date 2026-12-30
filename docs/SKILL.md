@@ -176,6 +176,14 @@ short response counts. The reports in `input` and `idle` include the traces.
 * `inconclusive` covers unobserved triggers, missing values, an already-met
   goal or a divergent replay. A browser or invalid action error aborts the run.
 
+To test a field that must stay unchanged, set `stable:true` without `to`.
+For example, opening a map might preserve the number of collected items.
+Use `{"click":"Map","field":"items","stable":true,"within":10}`. The
+probe records `changed` and the first change even if the value returns
+to its starting point. Here `met` means the input preserved the field,
+`failed` means only the input changed it, and `alsoWhileWaiting` means
+both runs changed it. Check both traces for an independent timer.
+
 Play back the same witness after a fix and test an unaffected path. Compare
 the replay digests and expect a new HTML digest. A successful command by
 itself says nothing about `progress.status`.
@@ -189,8 +197,11 @@ select short windows. A play call has a 180-second process deadline; after a
 failure discard any partial capture. Keep only the run directories you need.
 
 For [foot drift](sequence.md#a-moving-rig-can-still-slide), add `joints` to
-`play` and `actors.contact` to `sequence`. For [selection feedback](sequence.md#check-a-selection-in-the-player-camera),
-use `inspect:"@tracked"` and `cue` with a game field holding the selected ID.
+`play` and `actors.contact` to `sequence`. For [motion](sequence.md#check-motion-at-a-boundary)
+scan the captured joints and check [attachments and launches](sequence.md#check-an-attachment-or-a-launch).
+For [feedback](sequence.md#check-a-selection-in-the-player-camera) use `cue`
+and inspect a track or a message. Add [clutter](sequence.md#distinguish-camera-occlusion-from-a-covering-hud)
+to separate depth occlusion from a HUD hiding the target.
 
 ## Check a GLB
 
