@@ -87,11 +87,12 @@ test "mcp tools/list, tools/call normal, error, and read-only filtering and refu
         let s = Session.new()
         let _ = mcp.testing.ready_session(mut srv.protocol)
         let listed = at(at(mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"), "result"), "tools")
-        assert listed.len() == tools().len()
+        assert listed.len() == tools().len() - CHANGES.len()
         // Check annotations: play has openWorldHint:true, edit has destructiveHint:true, validate is read-only.
         for i in 0..listed.len() {
             let item = listed.at(i) ?? .Null
             let name = word(item, "name")
+            assert !is_change(name)
             let ann = at(item, "annotations")
             if name == "play" {
                 assert at(ann, "openWorldHint").as_bool() == .Some(true)
@@ -107,6 +108,14 @@ test "mcp tools/list, tools/call normal, error, and read-only filtering and refu
         // Normal call and error call.
         let ok = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"open\",\"arguments\":{\"scene\":\"/scene.json\",\"new\":true}}}")
         assert at(at(ok, "result"), "isError").is_null()
+        // Unlisted changes still work, and guide explains each one.
+        let old = mcp_exchange(mut srv, mut s, r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"add","arguments":{"scene":"/scene.json","id":"box","shape":{"kind":"box"}}}}"#)
+        assert at(at(old, "result"), "isError").is_null()
+        for change in CHANGES {
+            let told = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":\"$change\",\"method\":\"tools/call\",\"params\":{\"name\":\"guide\",\"arguments\":{\"topic\":\"$change\"}}}")
+            let body = word(at(at(told, "result"), "content").at(0) ?? .Null, "text")
+            for a in tool(change)?.args { assert body.contains("\n  ${a.name} ") == (a.name != "scene") }
+        }
         let err = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"open\",\"arguments\":{\"scene\":\"/missing.json\"}}}")
         assert at(at(err, "result"), "isError").as_bool() == .Some(true)
         assert word(at(js(word(at(at(err, "result"), "content").at(0) ?? .Null, "text")), "error"), "code") == "no_file"

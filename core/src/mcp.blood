@@ -30,7 +30,8 @@ fn mcp_catalog(read_only: bool) -> mcp.Catalog fails { Fault } {
                 destructive_hint: .Some(destructive),
                 open_world_hint: .Some(t.name == "play"),
             }
-            let visibility: mcp.Tool.Visibility = if read_only && !readable { .Unlisted } else { .Listed }
+            // edit takes these changes. Unlisted, they cost no context and still answer clients that know them.
+            let visibility: mcp.Tool.Visibility = if is_change(t.name) || read_only && !readable { .Unlisted } else { .Listed }
             entries.push(
                 mcp.Tool.new(t.name, t.says, move input_schema)
                     .with_annotations(move annotations)
@@ -129,7 +130,7 @@ priv fn call_tool(
     let (began, err) = (std.sys.Clock.now(), "")
     let answer = try {
         let reply = dispatch(mut s, name, args)?
-        let text_body = if name == "guide" && args.get_view("topic").is_none() {
+        let text_body = if name == "guide" && word(args, "topic") != "project" {
             word(reply.data, "guide")
         } else {
             reply.data.encode()
