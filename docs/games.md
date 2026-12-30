@@ -2,7 +2,7 @@
 
 ## From an empty directory
 
-Use Linux, Git, Bash, Blood 0.0.26, clang, LLD (`wasm-ld`), curl,
+Use Linux, Git, Bash, Blood 0.0.27, clang, LLD (`wasm-ld`), curl,
 unzip and X11 development headers. A native window also needs X11
 and a Vulkan driver. Scripted play without pictures needs neither a
 display nor a GPU. The first dependency fetch needs network access.
