@@ -354,6 +354,8 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let joints = joint_names(args)?
     let cue = cue_field(args)?
     let script = read_script(args)?
+    let repair=at(args,"repair")
+    let holdout: Option<Script>=if repair.is_null() { .None } else { .Some(repair_input(args)?) }
     let name = manifest_value(file_text("game/package.blood")?, "name")
     if !package_name(name) { fail play_failed("Expected a package name in game/package.blood") }
     let workspace = t.workspace()?
@@ -383,7 +385,8 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let take = Take { quality: "ultra", views: if states { [] } else { ["lit"] }, subjects: if subjects == "" { [] } else { subjects.split(",") }, joints, cue,
         without_fx: pairs, without_actors: pairs || clutter, clutter, panel: at(args,"panel"), gpu }
     let stamp = obj().put("flags",list([text(f) for f in flags])).put("htmlSha256",text(digest)).put("captureRevision",at(workspace,"revision")).done()
-    let (seen,frames,_) = run_trials(program,flags,t.vars,t.deadline,take,script,html,"file://${url_path("${t.root}/$path")}",dir,stamp,true)?
+    let url="file://${url_path("${t.root}/$path")}"
+    let (seen,frames,_) = run_trials(program,flags,t.vars,t.deadline,take,script,html,url,dir,stamp,true)?
     let report = joined(stamp,seen)
     write_file("$dir/report.json", pretty(report))?
     let sequence = obj().put("report", text("$dir/report.json")).put("ticks", list([at(f,"tick") for f in frames])).put("html_sha256", text(digest)).put("replay_sha256", at(report,"replaySha256"))
@@ -397,11 +400,16 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let paged = report.get_view("actions").is_some()
     let result = obj().put("status", text("measured")).put("workspace", workspace).put("build", at(made, "mode")).put("input", text(if paged { "page" } else { "script" }))
         .put("renderer", at(report, "renderer")).put("frames", list([told(f) for f in frames]))
+    if holdout is .Some(control) {
+        let trial=RepairTrial { program,flags,vars:t.vars.clone(),deadline:t.deadline,take:take.clone(),url,stamp,dir:dir.clone(),rule:repair }
+        result=(move result).put("repair",trial.check(name,script,control,frames,digest)?)
+    }
     if states { result = (move result).put("report",text("$dir/report.json")).put("states",flag(true)) }
     else { result = (move result).put("sequence",(move sequence).done()) }
     if paged {
         let replay = obj().put("actions",at(report,"actions"))
-        for k in ["inspect","pairs","joints","cue","panel","clutter","progress"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
+        for k in ["inspect","pairs","joints","cue","panel","clutter"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
+        if has(args,"progress") { replay=(move replay).put("progress",at(at(report,"progress"),"rule")) }
         let repeat = replay.done()
         let retry = unchanged_click(repeat,frames)
         if !retry.is_null() { result = (move result).put("unchangedClick",retry) }

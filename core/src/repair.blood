@@ -1,0 +1,184 @@
+/// A measured scene edit on a private copy of the freshly built page.
+/// The source scene, compiler output and published page are read only.
+namespace b3d
+
+fn repair_input(args: std.json.Value) -> Script needs { std.sys.Fs } fails { Fault } {
+    let rule=at(args,"repair")
+    known(rule,"repair","link signal holdout protect")?
+    if rule is .Object { keys, values } {
+        let distinct=Set.new<str>()
+        for i in 0..keys.len() {
+            if values.get(i).is_null() || !distinct.insert(keys.get(i).clone()) { fail bad("repair: null or repeated field") }
+        }
+    }
+    if !has(args,"actions") || has(args,"explore") || has(args,"timing") || has(args,"progress") ||
+        on(args,"states") || word(args,"inspect")=="" || has(rule,"link")==has(rule,"signal") {
+        fail bad("repair: supply explicit actions, inspect, pictures and one link or signal")
+    }
+    let target=without(rule,["protect","holdout"])
+    let measured=actor_rules(target)?
+    if has(target,"signal") && measured.signal.minimum==0 { fail bad("repair: require a positive minimum before revealing a signal") }
+    if has(rule,"link") && !has(at(rule,"link"),"adjust") { fail bad("repair: authorize one link endpoint with adjust and max_shift") }
+    let guard=at(rule,"protect")
+    if !guard.is_null() {
+        known(guard,"repair.protect","link motion signal")?
+        if guard.len()==0 || has(at(guard,"link"),"adjust") { fail bad("repair: protect needs measurements without an adjustment") }
+        let _=actor_rules(guard)?
+    }
+    if (has(rule,"signal") || has(guard,"signal")) && !on(args,"pairs") && !on(args,"clutter") {
+        fail bad("repair: a signal needs paired pictures")
+    }
+    let control=at(rule,"holdout")
+    page_steps(control)?
+    if same_json(control,at(args,"actions")) { fail bad("repair: holdout needs a different route") }
+    read_script(obj().put("actions",control).done())?
+}
+
+struct RepairTrial {
+    program: str, flags: Vec<str>, vars: Map<str,str>, deadline: u64
+    take: Take, url: str, stamp: std.json.Value, dir: str, rule: std.json.Value
+}
+
+/// Fit from the first route only. Pass all reports through the ordinary
+/// image hash checks, ownership masks and measurements used by sequence.
+priv fn RepairTrial.review(t: RepairTrial, folder: str) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    let input=obj().put("report",text("$folder/report.json")).done()
+    let target=without(t.rule,["protect","holdout"])
+    let measured=at(sequence_reply(put_in(input,"actors",target))?.data,"actors")
+    let name=if has(target,"link") { "link" } else { "signal" }
+    let out=obj().put("report",at(input,"report")).put(name,at(measured,name))
+        .put("errors",at(measured,"errors")).put("firstFinding",at(measured,"findings").at(0) ?? .Null)
+    if has(t.rule,"protect") {
+        let guard=at(sequence_reply(put_in(input,"actors",at(t.rule,"protect")))?.data,"actors")
+        out=(move out).put("guardErrors",at(guard,"errors")).put("guardFinding",at(guard,"findings").at(0) ?? .Null)
+        let checks=obj()
+        for k in ["signal","link","motion"] { if has(guard,k) { checks=(move checks).put(k,at(guard,k)) } }
+        out=(move out).put("protected",checks.done())
+    }
+    out.done()
+}
+
+priv fn RepairTrial.replay(t: RepairTrial, folder: str, script: Script, html: str)
+    -> (std.json.Value,Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let stamp=put_in(t.stamp,"htmlSha256",text(sha256_hex(html)))
+    write_file("$folder/report.json","{\"incomplete\":true}\n")?
+    let (seen,frames,_)=run_trials(t.program,t.flags,t.vars,t.deadline,t.take,script,html,t.url,folder,stamp,true)?
+    write_file("$folder/report.json",pretty(joined(stamp,seen)))?
+    (t.review(folder)?,move frames)
+}
+
+fn preserved(before: [std.json.Value], after: [std.json.Value], id: str) -> bool {
+    if before.len()!=after.len() { return false }
+    for i in 0..before.len() {
+        for key in ["tick","game","camera","controls","recipient","menu","hint","banner"] {
+            if !same_json(at(before[i],key),at(after[i],key)) { return false }
+        }
+        let a=items(at(at(before[i],"coverage"),"subjects"))
+        let b=items(at(at(after[i],"coverage"),"subjects"))
+        if a.len()!=b.len() { return false }
+        for j in 0..a.len() {
+            if word(a[j],"node")!=word(b[j],"node") || !same_json(at(a[j],"track"),at(b[j],"track")) { return false }
+            if word(a[j],"node")==id { continue }
+            if !same_json(at(a[j],"shown"),at(b[j],"shown")) || !same_json(at(a[j],"world"),at(b[j],"world")) ||
+                whole(b[j],"visible",0)<whole(a[j],"visible",0) { return false }
+        }
+    }
+    true
+}
+
+/// Substitute exactly one matching scene payload in a standard pack.
+/// This keeps all models, page code and Wasm byte-identical. Unknown
+/// encodings or a stale directory build are not candidates for editing.
+fn trial_page(html: str, old: str, updated: str) -> str fails { Fault } {
+    for compress in [true,false] {
+        let encoded: Vec<str>=[]
+        for body in [old.clone(),updated.clone()] {
+            let bytes=if compress { std.compress.deflate.deflate_zlib_level(body,3) } else { std.bytes.of_str(body) }
+            encoded.push("\"scene.json\":\"${std.enc.base64_str(bytes,std.enc.Base64.Standard)}\"")
+        }
+        if encoded[0]!=encoded[1] && html.split(encoded[0]).len()==2 { return html.replace(encoded[0],encoded[1]) }
+    }
+    fail play_failed("No unique matching packed scene. Rebuild with the matching SDK.")
+}
+
+fn RepairTrial.check(t: RepairTrial, name: str, primary: Script, holdout: Script, original: [std.json.Value],
+                     digest: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let before=t.review(t.dir)?
+    let source="game/scene.json"
+    let packed="dist/$name/scene.json"
+    let page="dist/$name.html"
+    let hash=sha256_hex(file_text(source)?)
+    let out=obj().put("before",before.clone()).put("sourceSha256",text(hash)).put("originalSha256",text(digest))
+    if whole(before,"guardErrors",0)>0 {
+        return (move out).put("status",text("unavailable")).put("reason",text("A protected condition already fails")).done()
+    }
+    if whole(before,"errors",1)==0 { return (move out).put("status",text("withinLimits")).done() }
+    let proposal=at(at(before,"link"),"correction")
+    if has(before,"signal") {
+        let signal=at(before,"signal")
+        let least=at(signal,"least")
+        if !on(signal,"complete") || at(least,"shown").as_bool()!=.Some(false) {
+            return (move out).put("status",text("unavailable")).put("reason",text("Only a missing, hidden scene indicator can be revealed")).done()
+        }
+        let update=obj().put("do",text("update")).put("id",at(at(t.rule,"signal"),"node")).done()
+        proposal=obj().put("status",text("proposed")).put("changes",list([put_in(update,"hidden",flag(false))]))
+            .put("undo",list([put_in(update,"hidden",flag(true))])).done()
+    }
+    if word(proposal,"status")!="proposed" { return (move out).put("status",text("unavailable")).put("reason",at(proposal,"reason")).done() }
+    let change=at(proposal,"changes").at(0) ?? .Null
+    let undo=at(proposal,"undo").at(0) ?? .Null
+    let id=word(change,"id")
+    let scene=load(packed)?
+    let i=node_at(scene,id)?
+    let node=scene.nodes[i]
+    let leaf=!(for n in scene.nodes { if n.parent==id { break true } } else { false }) &&
+        !(for light in scene.lamps { if light.parent==id { break true } } else { false })
+    let matches=if has(change,"hidden") { node.hidden }
+        else { node.parent==word(proposal,"parent") && node.position==triple(undo,"position","repair",math.Vec3.ZERO)? }
+    if !leaf || !matches {
+        return (move out).put("status",text("unavailable")).put("reason",text("Expected a leaf with the measured scene-owned setting")).done()
+    }
+    let session=Session.new()
+    one_change(mut session,mut scene,"",change)?
+    let revised=pretty(scene_json(scene))
+    one_change(mut session,mut scene,"",undo)?
+    let baseline=file_text(packed)?
+    if pretty(scene_json(scene))!=baseline { fail play_failed("The edit would not round-trip this packed scene") }
+    let html=file_text(page)?
+    if sha256_hex(html)!=digest { fail play_failed("Page changed during repair") }
+    let candidate=trial_page(html,baseline,revised)?
+    let (control,other)=t.replay("${t.dir}/control",holdout,html)?
+    out=(move out).put("control",control.clone()).put("proposal",proposal)
+    if whole(control,"guardErrors",0)>0 {
+        return (move out).put("status",text("unavailable")).put("reason",text("A protected condition already fails on holdout")).done()
+    }
+    let scratch="${t.dir}/trial.html"
+    write_file(scratch,html)?
+    let result=try {
+        write_file(scratch,candidate)?
+        let actual=file_text(scratch)?
+        if actual!=candidate { fail play_failed("Candidate write mismatch") }
+        let (after,frames)=t.replay("${t.dir}/after",primary,actual)?
+        let (check,independent)=t.replay("${t.dir}/holdout",holdout,actual)?
+        let stable=preserved(original,frames,id) && preserved(other,independent,id)
+        let reason=if !stable { "State, camera, controls or other inspected subjects changed" }
+            else if whole(after,"guardErrors",0)>0 || whole(check,"guardErrors",0)>0 { "A protected condition regressed" }
+            else if whole(after,"errors",1)>0 { "The original route still fails or lacks evidence" }
+            else if whole(check,"errors",1)>0 { "The holdout still fails or lacks evidence" } else { "" }
+        obj().put("status",text(if reason=="" { "verified" } else { "rolledBack" })).put("reason",text(reason)).put("preserved",flag(stable))
+            .put("after",after).put("holdout",check).done()
+    } catch { Fault { says, .. } => obj().put("status",text("rolledBack")).put("reason",text(says)).done() }
+    write_file(scratch,html)?
+    let restored=sha256_hex(file_text(scratch)?)
+    if restored!=digest || sha256_hex(file_text(page)?)!=digest || sha256_hex(file_text(source)?)!=hash {
+        fail play_failed("Restoration or original file hash mismatch. Inspect ${t.dir}")
+    }
+    out=(move out).put("restoredSha256",text(restored)).put("trial",text(scratch)).put("candidateSha256",text(sha256_hex(candidate)))
+    if word(result,"status")=="verified" {
+        let path="${t.dir}/verified.html"
+        write_file(path,candidate)?
+        if file_text(path)?!=candidate { fail play_failed("Verified page write mismatch") }
+        out=(move out).put("page",text(path))
+    }
+    joined(out.done(),result)
+}

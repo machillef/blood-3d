@@ -365,6 +365,52 @@ For [feedback](sequence.md#check-a-selection-in-the-player-camera) use `cue`
 and inspect a track or a message. Add [clutter](sequence.md#distinguish-camera-occlusion-from-a-covering-hud)
 to separate depth occlusion from a HUD hiding the target.
 
+### Try a correction on a disposable page
+
+Use an external game you trust. First establish a clearance, attachment
+or [signal](sequence.md#distinguish-camera-occlusion-from-a-covering-hud)
+requirement. Choose an independent route before requesting the repair.
+For example, these actions approach a narrow passage from two sides.
+Replace the IDs, inputs and limits with your game's measurements.
+
+```sh
+build/blood-3d play --inspect ball,board \
+  --actions '[{"key":"d","ticks":12},{"ticks":1},{"ticks":1}]' \
+  --repair '{"link":{"a":{"node":"ball"},"b":{"node":"board"},
+    "solids":true,"min_gap":0.02,"adjust":"b","direction":[1,0,0],
+    "max_shift":0.4},"holdout":[{"key":"a","ticks":16},{"ticks":1}]}' \
+  > build/check.json
+jq '.repair | {status,reason,proposal,after,holdout,page}' build/check.json
+```
+
+In MCP pass `inspect`, `actions` and `repair` to `play`. Keep both action
+lists short. Each route runs in a fresh profile before and after the
+edit, sharing the ordinary play deadline. Only the first route informs
+the proposal.
+
+* Use a [point or clearance link](sequence.md#measure-the-part-that-moves)
+  with `adjust` for one scene-owned position. For an accidentally hidden
+  indicator, use `pairs:true` and replace `repair.link` with e.g.
+  `"signal":{"node":"beacon","field":"ready","when":true,"min_pixels":12}`.
+  This authorizes revealing that one hidden leaf. Check its appearance
+  outside the event too. A missing script event, wrong colour or parent
+  hiding the indicator needs investigation.
+* Add `repair.protect` with other actor rules (`motion`, `signal` or a
+  `link` without adjustment). For example, require an intentional contact
+  to remain within its normal gap range. Include those subjects in
+  `inspect`. Protected checks must be measurable and pass on both routes.
+* Check `repair.status`. `withinLimits` and `unavailable` skip editing.
+  A trial compares game state, camera, controls and the other inspected
+  subjects. New loss of opaque coverage, a failed check or missing
+  evidence rejects the candidate. Inspect the `before`, `after`,
+  `control` and `holdout` reports, including any guard failures.
+* After a trial, `restoredSha256` must equal `originalSha256`. The source
+  scene and normal build remain unchanged by the trial. Only `verified`
+  keeps a separate playable `page`. This covers the sampled contracts
+  and routes only. Review the pictures before applying
+  `repair.proposal.changes` with `edit` to a separate copy. Keep
+  `repair.proposal.undo` and the original scene bytes.
+
 ## Check a GLB
 
 Start with the original `.glb`. No scene setup is required.
