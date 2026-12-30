@@ -126,7 +126,8 @@ def check_trace():
     omit = [start[-1], finish[0], dict(ticks=2)]
     # The omitted gesture left the valve open. Fill the budget with heat changes before venting.
     overflow = [dict(ticks=32), dict(key="v", ticks=1)]
-    inputs = [dict(pointer=point, button=2, ticks=1), dict(move=point, wheel=-120, ticks=1), dict(key="Home", ticks=1)]
+    inputs = [dict(pointer=point, button=2, ticks=1), dict(move=point, wheel=-120, ticks=1),
+              dict(key="Home", ticks=1), dict(pointer=point, ticks=1)]
     calls = [("play", dict(live=True, trace=True, actions=actions, **options))
              for actions, options in [(start, {}), (finish, {}), (finish, {"from": 4}),
                                       (omit, {"from": 2}), (overflow, {}), (inputs, {"compact": True})]]
@@ -136,10 +137,15 @@ def check_trace():
         assert not result.get("isError"), result["content"][0]
     first, second, rewind, branch, long_turn, controls = [json.loads(r["content"][0]["text"]) for r in results]
     last, = controls["frames"]
-    assert (last["game"]["right"], last["game"]["scroll"], last["game"]["clicks"]) == (1, -120, 1), last
-    assert [e["button"] for e in controls["trace"]["pointers"]] == [2, 2]
+    assert (last["game"]["right"], last["game"]["scroll"], last["game"]["clicks"]) == (1, -120, 2), last
+    trace = controls["trace"]
+    assert [e["button"] for e in trace["pointers"]] == [2, 2, 0, 0]
+    # Both edges arrive before the tick. Only the press caused the game action.
+    press, release = trace["pointers"][-2:]
+    opened, = [e for e in trace["changes"] if e["field"] == "pressure"]
+    assert press["tick"] == release["tick"] and opened["inputId"] == press["id"] == release["pressId"]
     assert [e["code"] for e in controls["trace"]["keys"]] == ["Home", "Home"]
-    assert len(json.loads(Path(controls["sequence"]["report"]).read_text())["frames"]) == 4
+    assert len(json.loads(Path(controls["sequence"]["report"]).read_text())["frames"]) == 5
     a, b = first["trace"], second["trace"]
     assert not second["live"]["restarted"] and rewind["live"]["same"] and rewind["trace"] == b
     assert b["replay"] == {"trace": True, "actions": start + finish}
