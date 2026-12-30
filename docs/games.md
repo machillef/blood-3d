@@ -2,7 +2,7 @@
 
 ## From an empty directory
 
-Use Linux, Git, Bash, Blood 0.0.26, clang, LLD (`wasm-ld`), curl,
+Use Linux, Git, Bash, Blood 0.0.27, clang, LLD (`wasm-ld`), curl,
 unzip and X11 development headers. A native window also needs X11
 and a Vulkan driver. Scripted play without pictures needs neither a
 display nor a GPU. The first dependency fetch needs network access.
@@ -192,8 +192,11 @@ Run `blood pkg lock` and commit `package.lock` with the new engine.
 
 For a Blood upgrade, match the toolchain in `engine/workspace.blood`.
 When upgrading from 0.0.25, add `"engine/cli"` next to `"engine/app"` in
-your game's `workspace.blood` members. Run `blood pkg lock` after editing
-the workspace. Check the CLI as well as both game builds:
+your game's `workspace.blood` members. When moving to Blood 0.0.27, add
+`source: .Blood` to any root `Grant` for a first-party package. Regenerate
+`package.lock` with `blood pkg update`. Replace `node engine/tools/web-frame.mjs`
+in older replay scripts with `build/blood-3d capture` and build the CLI
+before replaying. Check the CLI as well as both game builds:
 
 ```sh
 ./build.sh check
