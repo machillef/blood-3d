@@ -35,6 +35,7 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>, mut live_game
         }
     }
     let live = at(args, "live").as_bool() == .Some(true)
+    if on(args,"compact") && !live { fail bad("compact needs live:true") }
     if live && modes[0] != "actions" { fail bad("play: live takes actions") }
     if live && (has(args,"explore") || has(args,"repair") || has(args,"timing") || has(args,"progress") || on(args,"states")) {
         fail bad("play: live takes actions with pictures. Use a fresh call for exploration, timing, progress, repair or states")
@@ -56,13 +57,18 @@ fn page_steps(list: std.json.Value) fails { Fault } {
     for a in steps {
         let tick = whole(a,"ticks",0)
         let .Object { keys: fields, .. } = a else { fail bad("expected an action object") }
-        if has(a,"wheel") || has(a,"button") {
-            fail bad("play: actions use the left button. Wheel input is unavailable. For a simulated right press use keys '1 @0.5:0.5:right' with at [0,1] in a fresh script")
-        }
-        if tick == 0 || tick > 600 || fields.len() > 2 || fields.len() == 2 && fields.get(0) == fields.get(1) {
+        let extra = has(a,"button") || has(a,"wheel")
+        if tick == 0 || tick > 600 || fields.len() > (if extra { 3 } else { 2 }) || fields.len() == 2 && fields.get(0) == fields.get(1) {
             fail bad("each action needs 1 to 600 ticks and at most one input")
         }
-        if (try known(a,"action","click key move pointer down up ticks")) is .Err(_) { fail bad("expected click, key, move, pointer, down, up or ticks") }
+        if has(a,"button") && (!has(a,"pointer") || whole(a,"button",9) != 2 && whole(a,"button",9) != 0) {
+            fail bad("button needs pointer and must be 0 (left) or 2 (right)")
+        }
+        if has(a,"wheel") {
+            let dy = at(a,"wheel").as_i64() ?? 0
+            if !has(a,"move") || dy == 0 || dy < -10000 || dy > 10000 { fail bad("wheel needs move:[x,y] and a nonzero integer delta from -10000 to 10000") }
+        }
+        if (try known(a,"action","click key move pointer button wheel down up ticks")) is .Err(_) { fail bad("expected click, key, move, pointer, down, up or ticks") }
     }
 }
 
@@ -616,7 +622,7 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     // A failed call may have stopped halfway. Its input is dropped, so the next one starts from before it.
     if outcome is .Err(_) { let LiveGame { browser, .. } = move g; browser.quit() }
     else { l.keep(g) }
-    let (told, frames, picture) = outcome?
+    let (answer, frames, picture) = outcome?
     let told_live = obj().put("from", count(base)).put("tick", count(length(all))).put("restarted", flag(restarted))
     if shared { told_live = (move told_live).put("shared", flag(true)) }
     if !player.is_null() { told_live = (move told_live).put("player", player) }
@@ -626,7 +632,9 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     for (k, v) in l.stood.entries() { if k < base { stood.insert(k, v.clone()) } }
     for f in frames { stood.insert(whole(f, "tick", 0), standing(f)) }
     l.stood = stood
-    Reply { data: merged(told, obj().put("live", (move told_live).done()).done()), picture: .Some(picture) }
+    let update = obj().put("live", (move told_live).done())
+    if on(args,"compact") { update = (move update).put("frames",list([told(frames[frames.len()-1])])) }
+    Reply { data: merged(answer, update.done()), picture: .Some(picture) }
 }
 /// Builds the current code and repeats the input in a new browser.
 priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value], show: bool, trace: bool) -> LiveGame needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {

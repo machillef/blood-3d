@@ -265,7 +265,17 @@ fn page_input(mut b: Browser, input: std.json.Value) -> std.json.Value needs { s
             let point = at(input,field)
             b.move_to(point)?
             recipient = b.evaluate(HIT, point)?
-            if field == "pointer" { b.click(point)? }
+            if field == "pointer" {
+                let right = whole(input,"button",0) == 2
+                b.mouse("mousePressed",point,right)?
+                b.mouse("mouseReleased",point,right)?
+            }
+            if field == "move" && has(input,"wheel") {
+                // Chromium may acknowledge a wheel before the page consumes it.
+                let _ = b.evaluate("() => { window.__B3D.wheeled = new Promise(resolve => addEventListener('wheel', () => resolve(true), {capture:true,once:true})); }", .Null)?
+                b.mouse("mouseWheel",point,false,at(input,"wheel"))?
+                let _ = b.evaluate("() => window.__B3D.wheeled", .Null, b.within(3))?
+            }
             if field == "down" { b.mouse("mousePressed",point)? }
             if field == "up" { b.mouse("mouseReleased",point)? }
         }

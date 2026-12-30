@@ -71,12 +71,13 @@ Use `actions:[{"ticks":1}]` to discover visible buttons, then replay the
 entire prefix with an additional action. Real browser events use a manually
 advanced 60 Hz clock. `move` and `pointer` take CSS `[x,y]` (hover and left
 click); `key` holds one lowercase letter, digit, arrow key, Space, Escape,
-Tab or Enter for the step. A target or click alone cannot verify an outcome.
+Tab, Home, End or Enter for the step. A target or click alone cannot verify an outcome.
 Check `frames[].game` and the displayed result. `keys` and `script` inject
 deterministic input, so they cannot validate page event routing.
-Page actions support only the left button. For a simulated right press use
-`{"keys":"1 @0.5:0.5:right","at":[0,1]}` without `live` or `trace`.
-Neither actions nor scripts can send wheel input.
+Use `{"pointer":[640,360],"button":2,"ticks":1}` to right-click or
+`{"move":[640,360],"wheel":120,"ticks":1}` to scroll down (negative for up).
+Home and End use browser navigation. For shorter live replies add `compact:true`
+to keep only the last frame in the reply. The report retains every sample.
 
 Over MCP, use `"live":true` with explicit actions to keep the game open
 between calls. Here is a short example.

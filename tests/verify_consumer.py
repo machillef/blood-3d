@@ -126,14 +126,20 @@ def check_trace():
     omit = [start[-1], finish[0], dict(ticks=2)]
     # The omitted gesture left the valve open. Fill the budget with heat changes before venting.
     overflow = [dict(ticks=32), dict(key="v", ticks=1)]
+    inputs = [dict(pointer=point, button=2, ticks=1), dict(move=point, wheel=-120, ticks=1), dict(key="Home", ticks=1)]
     calls = [("play", dict(live=True, trace=True, actions=actions, **options))
              for actions, options in [(start, {}), (finish, {}), (finish, {"from": 4}),
-                                      (omit, {"from": 2}), (overflow, {})]]
-    # One process timeout covers five rendered turns and two rewinds on software WebGL.
+                                      (omit, {"from": 2}), (overflow, {}), (inputs, {"compact": True})]]
+    # One process timeout covers six rendered turns and two rewinds on software WebGL.
     results = program.mcp(calls, timeout=240)
     for result in results:
         assert not result.get("isError"), result["content"][0]
-    first, second, rewind, branch, long_turn = [json.loads(r["content"][0]["text"]) for r in results]
+    first, second, rewind, branch, long_turn, controls = [json.loads(r["content"][0]["text"]) for r in results]
+    last, = controls["frames"]
+    assert (last["game"]["right"], last["game"]["scroll"], last["game"]["clicks"]) == (1, -120, 1), last
+    assert [e["button"] for e in controls["trace"]["pointers"]] == [2, 2]
+    assert [e["code"] for e in controls["trace"]["keys"]] == ["Home", "Home"]
+    assert len(json.loads(Path(controls["sequence"]["report"]).read_text())["frames"]) == 4
     a, b = first["trace"], second["trace"]
     assert not second["live"]["restarted"] and rewind["live"]["same"] and rewind["trace"] == b
     assert b["replay"] == {"trace": True, "actions": start + finish}

@@ -251,14 +251,19 @@ fn Browser.buttons(mut b: Browser) -> Vec<PageButton> needs { std.sys.Clock } fa
 }
 fn one_line(s: str) -> str { std.text.join([w.clone() for w in s.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("\u{a0}", " ").split(" ") if w != ""], " ") }
 
-fn Browser.mouse(mut b: Browser, kind: str, point: std.json.Value) needs { std.sys.Clock } fails { Fault } {
-    let button = kind != "mouseMoved"
+fn Browser.mouse(mut b: Browser, kind: str, point: std.json.Value, right: bool = false, wheel: std.json.Value = .Null) needs { std.sys.Clock } fails { Fault } {
+    let button = kind == "mousePressed" || kind == "mouseReleased"
     if kind == "mousePressed" && b.pointer_held { fail bad("Release the held pointer with up before pressing again") }
     if kind == "mouseReleased" && !b.pointer_held { fail bad("Pointer up needs a preceding down") }
     let held = if button { kind == "mousePressed" } else { b.pointer_held }
     // In a shared window the host tells an agent from the player by all four modifiers, or by the side of a key.
-    let _ = b.call("Input.dispatchMouseEvent", obj().put("modifiers", count(if b.visible { 15 } else { 0 })).put("type", text(kind)).put("x", point.at(0) ?? .Null).put("y", point.at(1) ?? .Null)
-        .put("button", text(if button || held { "left" } else { "none" })).put("buttons", count(if held { 1 } else { 0 })).put("clickCount", count(if button { 1 } else { 0 })).done())?
+    let event = obj().put("modifiers", count(if b.visible { 15 } else { 0 })).put("type", text(kind)).put("x", point.at(0) ?? .Null).put("y", point.at(1) ?? .Null)
+        .put("button", text(if right { "right" } else if button || held { "left" } else { "none" }))
+        .put("buttons", count(if !held { 0 } else if right { 2 } else { 1 })).put("clickCount", count(if button { 1 } else { 0 }))
+    if kind == "mouseWheel" {
+        event = (move event).put("deltaX", count(0)).put("deltaY", wheel.clone())
+    }
+    let _ = b.call("Input.dispatchMouseEvent", event.done())?
     b.pointer_held = held
 }
 fn Browser.move_to(mut b: Browser, point: std.json.Value) needs { std.sys.Clock } fails { Fault } { b.mouse("mouseMoved", point)? }
@@ -284,7 +289,7 @@ fn Browser.press(mut b: Browser, button: PageButton) needs { std.sys.Clock } fai
 /// Whether `key` names a key that `Browser.key` can press.
 fn page_key(key: str) -> bool {
     key.len() == 1 && (key[0..1] >= "a" && key[0..1] <= "z" || key[0..1] >= "0" && key[0..1] <= "9")
-        || "Space Enter Tab Escape ArrowLeft ArrowUp ArrowRight ArrowDown".split(" ").contains(key)
+        || "Space Enter Tab Escape Home End ArrowLeft ArrowUp ArrowRight ArrowDown".split(" ").contains(key)
 }
 fn Browser.key(mut b: Browser, key: str, down: bool) needs { std.sys.Clock } fails { Fault } {
     let upper = std.text.ascii_upper_str(key)
@@ -293,6 +298,8 @@ fn Browser.key(mut b: Browser, key: str, down: bool) needs { std.sys.Clock } fai
         "Enter" => (key.clone(), key.clone(), 13, "\r")
         "Tab" => (key.clone(), key.clone(), 9, "")
         "Escape" => (key.clone(), key.clone(), 27, "")
+        "End" => (key.clone(), key.clone(), 35, "")
+        "Home" => (key.clone(), key.clone(), 36, "")
         "ArrowLeft" => (key.clone(), key.clone(), 37, "")
         "ArrowUp" => (key.clone(), key.clone(), 38, "")
         "ArrowRight" => (key.clone(), key.clone(), 39, "")
