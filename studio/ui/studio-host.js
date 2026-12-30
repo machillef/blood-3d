@@ -600,6 +600,9 @@ export function createStudioHost(canvas, { onError = null, onReady = null, onFra
       }
     },
     page_hover_key: () => (hovered?.isConnected ? +hovered.dataset.key : 0),
+    // Only a manual game replay can request a trace.
+    page_trace_limit: () => -1,
+    page_trace_events() {},
     page_text(sp, sn, tp, tn) {
       const sel = str(sp, sn);
       const val = str(tp, tn);
