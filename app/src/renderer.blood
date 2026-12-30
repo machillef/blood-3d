@@ -63,18 +63,22 @@ priv fn List.set<T: std.Copy>(l: List<T>, i: u64, move v: T) needs { std.Unsafe 
     assert i < l.len
     std.ffi.MutPtr.from_raw<T>(l.at).write_at(i, move v)
 }
-/// Makes room for `len` things and says that they are there.
-priv fn List.stretch<T: std.Copy>(mut l: List<T>, len: u64) needs { Host } {
+/// Makes room for `len` things and says that they are there. Without memory the list stays as it was.
+priv fn List.stretch<T: std.Copy>(mut l: List<T>, len: u64) -> bool needs { Host } {
     if len > l.room {
-        l.room = std.num.max(len, l.room * 2)
-        l.at = Host.resize(l.at, l.room * std.mem.size_of<T>())
-        assert l.at != 0
+        let room = std.num.max(len, l.room * 2)
+        let at = Host.resize(l.at, room * std.mem.size_of<T>())
+        if at == 0 { return false }
+        l.at = at
+        l.room = room
     }
     l.len = len
+    true
 }
-priv fn List.push<T: std.Copy>(mut l: List<T>, move v: T) needs { Host, std.Unsafe } {
-    l.stretch(l.len + 1)
+priv fn List.push<T: std.Copy>(mut l: List<T>, move v: T) -> bool needs { Host, std.Unsafe } {
+    if !l.stretch(l.len + 1) { return false }
     l.set(l.len - 1, move v)
+    true
 }
 
 /// The textures of one material: colour, normals, roughness, glow, occlusion,
@@ -206,12 +210,17 @@ priv fn Renderer.paint_group(mut r: Renderer, view: u64, second: u64, slots: [u3
     r.group(r.paint_layout, e)
 }
 priv fn Renderer.tile_group(mut r: Renderer, view: u64) -> u64 needs { Native, std.Unsafe } { r.paint_group(view, r.tiles.get(0), [0; 8]) }
+/// The caller looks for errors.
 priv fn Renderer.look_of(mut r: Renderer, draw: u64) -> u32 needs { Native, Host, std.Unsafe } {
     let slots: [u32; 8] = [0; 8]
     for k in 0..MAPS { slots[k] = r.draws.get(draw * DRAW + 3 + k) }
     for i in 0..r.looks.len { if r.looks.get(i).slots == slots { return i.to_u32() } }
     let group = r.paint_group(r.tiles.get(slots[0].to_u64()), r.tiles.get(slots[1].to_u64()), slots)
-    r.looks.push(Look { slots, group })
+    if !r.looks.push(Look { slots, group }) {
+        drop_group(mut group)
+        let _ = r.fail_with("out of memory")
+        return 0
+    }
     r.looks.len.to_u32() - 1
 }
 
@@ -368,8 +377,9 @@ priv fn Renderer.prepare(mut r: Renderer, wgsl: [u8]) needs { Native, Host, std.
     let _ = grow(d, mut r.parts, 224)
     let _ = grow(d, mut r.moving, 32)
     let _ = grow(d, mut r.joints, 48)
-    r.tiles = List { at: Host.take(SLOTS, 8), len: SLOTS, room: SLOTS }
-    assert r.tiles.at != 0
+    let tiles = Host.take(SLOTS, 8)
+    if tiles == 0 { let _ = r.fail_with("out of memory"); return }
+    r.tiles = List { at: tiles, len: SLOTS, room: SLOTS }
     if !r.texture(0, 0, 1, 1, 1, [255, 255, 255, 255]) { return }
     r.plain_group = r.tile_group(r.tiles.get(0))
     r.forget()
@@ -554,15 +564,17 @@ fn Renderer.begin(mut r: Renderer, w: u32, h: u32, lamps: u32, floor: u32, parts
     r.smooth_floor = floor != 0
     if parts.len() > 0 { Native.write_floats(r.queue, r.parts.buffer, 0, parts, parts.len() * 4) }
     if joints.len() > 0 { Native.write_floats(r.queue, r.joints.buffer, 0, joints, joints.len() * 4) }
-    r.draws.stretch(draws.len())
+    // Nothing is drawn from half a list.
+    r.draw_count = 0
+    if !r.draws.stretch(draws.len()) || !r.draw_looks.stretch(draws.len() / DRAW) { return r.fail_with("out of memory") }
     if draws.len() > 0 { let _ = Host.copy_words(r.draws.at, draws, draws.len() * 4) }
-    r.draw_looks.len = 0
     r.draw_count = (draws.len() / DRAW).to_u32()
     r.silhouettes = 0
     r.blended = false
     for i in 0..r.draw_count.to_u64() {
         let look = r.look_of(i)
-        r.draw_looks.push(look)
+        if r.failed() { r.draw_count = 0; return false }
+        r.draw_looks.set(i, look)
         let mode = (draws[i * DRAW + DRAW - 2] >> 1).to_u64()
         if mode > 3 { return r.fail_with("unknown camera pipeline") }
         if r.camera_pipes[mode] == 0 {
