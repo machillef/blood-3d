@@ -1,131 +1,120 @@
-/// WebAssembly entry points for Blood Studio - delegates to b3d_web.App<studio_rules.Play>.
+/// WebAssembly entry points of Blood Studio: the 3D view, and the controller around it.
 namespace studio_web
 
-@export("b3d_web_create")
-pub fn create() -> u64 {
-    provide { b3d_web.Gl } { b3d_web.spawn<studio_rules.Play>() }
-}
+struct Session { app: u64, desk: studio_rules.Desk }
 
-@export("b3d_web_mount")
-pub fn mount(h: u64, path: [u8], bytes: [u8]) {
-    b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.mount(path, bytes) })
-}
-
-@export("b3d_web_start")
-pub fn start(h: u64, scene: [u8]) -> u32 {
-    provide { b3d_web.Gl, b3d_web.Page, b3d_web.Audio } {
-        b3d_web.run_mut<studio_rules.Play, u32>(h, |mut a| -> u32 { a.start(scene) })
+@export("studio_open")
+pub fn open(token: [u8]) -> u64 {
+    provide { b3d_web.Gl, Host, Browser } {
+        let app = b3d_web.spawn<studio_rules.Play>()
+        let desk = studio_rules.Desk.open(std.text.from_utf8_lossy(token))
+        std.hot.box_new<Session>(Session { app, desk })
     }
 }
 
-@export("b3d_web_resize")
-pub fn resize(h: u64, w: i32, h_px: i32) {
-    b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.resize(w, h_px) })
-}
+fn app_of(h: u64) -> u64 { std.hot.with_box_mut<Session, u64>(h, |mut s| -> u64 { s.app }) }
 
-@export("b3d_web_frame")
+@export("studio_frame")
 pub fn frame(h: u64, now_ms: f64) {
-    provide { b3d_web.Gl, b3d_web.Page, b3d_web.Audio } {
-        b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.frame(now_ms) })
+    provide { b3d_web.Gl, b3d_web.Page, b3d_web.Audio, Host, Browser, Stage(app_of(h)) } {
+        std.hot.with_box_mut<Session, ()>(h, |mut s| {
+            // Both renderers advance the same clock and fractional tick.
+            let external = s.desk.external
+            b3d_web.run_mut<studio_rules.Play, ()>(s.app, |mut a| {
+                if external { let _ = a.advance_to(now_ms) } else { a.frame(now_ms) }
+            })
+            s.desk.frame(now_ms)
+        })
     }
 }
 
-@export("studio_advance_to")
-pub fn studio_advance_to(h: u64, now_ms: f64) {
-    provide { b3d_web.Gl, b3d_web.Page, b3d_web.Audio } {
-        b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { let _ = a.advance_to(now_ms) })
+@export("studio_event")
+pub fn event(h: u64, kind: [u8], name: [u8], value: [u8], mods: u32) -> bool {
+    provide { b3d_web.Gl, b3d_web.Page, b3d_web.Audio, Host, Browser, Stage(app_of(h)) } {
+        std.hot.with_box_mut<Session, bool>(h, |mut s| -> bool {
+            s.desk.event(std.text.from_utf8_lossy(kind), std.text.from_utf8_lossy(name), std.text.from_utf8_lossy(value), mods)
+        })
     }
 }
 
-@export("b3d_web_key_down")
-pub fn key_down(h: u64, code: u32, repeat: bool) {
-    provide { b3d_web.Audio } {
-        b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.key_down(code, repeat) })
+@export("studio_reply")
+pub fn reply(h: u64, id: [u8], status: u32, headers: [u8], bytes: [u8]) {
+    provide { b3d_web.Gl, b3d_web.Page, b3d_web.Audio, Host, Browser, Stage(app_of(h)) } {
+        std.hot.with_box_mut<Session, ()>(h, |mut s| {
+            s.desk.reply(std.text.from_utf8_lossy(id), status, std.json.Value.parse_bytes(headers) ?? .Null, bytes)
+        })
     }
 }
 
-@export("b3d_web_key_up")
-pub fn key_up(h: u64, code: u32) {
-    b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.key_up(code) })
+/// `names` is a JSON list. `others` says that the user also dropped files of another kind.
+@export("studio_dropped")
+pub fn dropped(h: u64, names: [u8], others: bool) -> bool {
+    provide { Host, Browser } {
+        std.hot.with_box_mut<Session, bool>(h, |mut s| -> bool {
+            s.desk.dropped(studio_rules.words(std.json.Value.parse_bytes(names) ?? .Null), others)
+        })
+    }
 }
 
-@export("b3d_web_pointer_move")
+@export("studio_viewer")
+pub fn viewer(h: u64, ticket: u32, says: [u8]) {
+    provide { b3d_web.Gl, b3d_web.Page, b3d_web.Audio, Host, Browser, Stage(app_of(h)) } {
+        std.hot.with_box_mut<Session, ()>(h, |mut s| { s.desk.viewer(ticket, std.text.from_utf8_lossy(says)) })
+    }
+}
+
+/// Copies as much of the state as fits and returns the full size.
+@export("studio_report")
+pub fn report(h: u64, mut out: [u8]) -> u32 {
+    provide { b3d_web.Gl, b3d_web.Page, b3d_web.Audio, Stage(app_of(h)) } {
+        let text = std.hot.with_box_mut<Session, str>(h, |mut s| -> str { s.desk.report().encode() })
+        for i in 0..std.num.min(text.len(), out.len()) { out[i] = text.byte(i) }
+        text.len().to_u32()
+    }
+}
+
+/// Sets one parameter of the stage directly, for checks that need exact values.
+@export("studio_set_param")
+pub fn set_param(h: u64, key: u32, value: f64) {
+    provide { b3d_web.Gl, b3d_web.Page, b3d_web.Audio, Stage(app_of(h)) } { studio_rules.Viewport.param(key, value) }
+}
+
+@export("studio_resize")
+pub fn resize(h: u64, w: i32, tall: i32) {
+    b3d_web.run_mut<studio_rules.Play, ()>(app_of(h), |mut a| { a.resize(w, tall) })
+}
+
+@export("studio_pointer_move")
 pub fn pointer_move(h: u64, u: f64, v: f64, dx: f64, dy: f64) {
-    b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.pointer_move(u, v, dx, dy) })
+    b3d_web.run_mut<studio_rules.Play, ()>(app_of(h), |mut a| { a.pointer_move(u, v, dx, dy) })
 }
 
-@export("b3d_web_pointer_down")
+@export("studio_pointer_down")
 pub fn pointer_down(h: u64, u: f64, v: f64, button: u32) {
     provide { b3d_web.Audio } {
-        b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.pointer_down(u, v, button) })
+        b3d_web.run_mut<studio_rules.Play, ()>(app_of(h), |mut a| { a.pointer_down(u, v, button) })
     }
 }
 
-@export("b3d_web_pointer_up")
+@export("studio_pointer_up")
 pub fn pointer_up(h: u64, button: u32) {
-    b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.pointer_up(button) })
+    b3d_web.run_mut<studio_rules.Play, ()>(app_of(h), |mut a| { a.pointer_up(button) })
 }
 
-@export("b3d_web_wheel")
+@export("studio_wheel")
 pub fn wheel(h: u64, dy: f64) {
-    b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.wheel_scroll(dy) })
+    b3d_web.run_mut<studio_rules.Play, ()>(app_of(h), |mut a| { a.wheel_scroll(dy) })
 }
 
-@export("b3d_web_blur")
+@export("studio_blur")
 pub fn blur(h: u64) {
-    b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.blur() })
+    b3d_web.run_mut<studio_rules.Play, ()>(app_of(h), |mut a| { a.blur() })
 }
 
-@export("b3d_web_mute")
-pub fn mute(h: u64) {
-    provide { b3d_web.Audio, b3d_web.Page } {
-        b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.toggle_mute() })
-    }
-}
-
-@export("b3d_web_advance")
-pub fn advance(h: u64, ticks: u32, draw: bool) {
+/// Draws the current moment again, after the browser gave the graphics back.
+@export("studio_redraw")
+pub fn redraw(h: u64) {
     provide { b3d_web.Gl, b3d_web.Page, b3d_web.Audio } {
-        b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| { a.advance(ticks, draw) })
+        b3d_web.run_mut<studio_rules.Play, ()>(app_of(h), |mut a| { a.advance(0, true) })
     }
-}
-
-@export("b3d_web_tell")
-pub fn tell(h: u64, mut out: [u8]) -> u32 {
-    b3d_web.run_mut<studio_rules.Play, u32>(h, |mut a| -> u32 { a.tell_json(mut out) })
-}
-
-@export("studio_set_param")
-pub fn studio_set_param(h: u64, key: u32, value: f32) {
-    b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| {
-        let _ = a.with_game(|mut st, mut g| { g.set_param(mut st, key, value) })
-    })
-}
-
-@export("studio_trigger")
-pub fn studio_trigger(h: u64, cmd: u32) {
-    b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| {
-        let _ = a.with_game(|mut st, mut g| { g.trigger(mut st, cmd) })
-    })
-}
-
-/// Pass the clock and current perspective camera without serializing the full report.
-@export("studio_preview")
-pub fn studio_preview(h: u64, mut out: [f32]) {
-    if out.len() < 10 { return }
-    b3d_web.run_mut<studio_rules.Play, ()>(h, |mut a| {
-        let _ = a.with_game(|mut st, mut g| {
-            out[0] = g.custom_time
-            out[1] = g.duration
-            out[2] = if g.paused { 1.0 } else { 0.0 }
-            let camera = st.scene.camera
-            out[3] = camera.eye.x
-            out[4] = camera.eye.y
-            out[5] = camera.eye.z
-            out[6] = camera.target.x
-            out[7] = camera.target.y
-            out[8] = camera.target.z
-            out[9] = camera.fov
-        })
-    })
 }
