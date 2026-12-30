@@ -24,14 +24,17 @@ test "both doors write one line for each command and none of its words" {
         assert command(["open", "/secret.json", "--new"]) == 0 && command(["guide"]) == 0 && command(["add", "/secret.json", "--secret", "1"]) == 1 && command(["secret"]) == 1
         let _ = send(mut s, "open", "{\"scene\":\"/secret.json\"}")
         let _ = send(mut s, "render", "{\"scene\":\"/secret.json\"}")
-        let _ = send(mut s, "secret", "{}")
-        // Help and questions about the protocol are no commands.
+        // Help, unknown tools rejected by the protocol layer, and list queries are not logged.
         let _ = command(["add", "--help"])
-        let _ = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"))
+        let srv = McpServer.new(false)?
+        let _ = mcp.testing.ready_session(mut srv.protocol)
+        let _ = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
+        let unknown = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"secret\",\"arguments\":{}}}")
+        assert at(at(unknown, "error"), "code").as_i64() == .Some(-32602)
         let body = std.sys.Fs.read_text("/new/deep/u.jsonl")?
         assert !body.contains("secret")
         let got = ["${word(v, "surface")} ${word(v, "cmd")} ${at(v, "ok").encode()} ${word(v, "err")}" for v in [js(line) for line in body.lines() if line != ""]]
-        assert std.text.join(got, "|") == "cli open true |cli guide true |cli add false bad_argument|cli unknown false bad_command|mcp open true |mcp render false no_gpu|mcp unknown false bad_command"
+        assert std.text.join(got, "|") == "cli open true |cli guide true |cli add false bad_argument|cli unknown false bad_command|mcp open true |mcp render false no_gpu"
         assert body.starts_with("{\"ts\":4,\"tool\":\"blood-3d\",\"surface\":\"cli\",\"cmd\":\"open\",\"ms\":2,\"ok\":true,\"err\":\"\"}\n")
         // A log that cannot be written changes nothing.
         s.log = Log { path: "/secret.json/u.jsonl", on: true }

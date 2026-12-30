@@ -1,125 +1,159 @@
-/// The MCP server: JSON-RPC on stdin and stdout, one message on each line.
+/// The MCP server: sans-I/O JSON-RPC protocol layer backed by upstream `mcp` and `mcp.skills`.
 namespace b3d
 
 const WELCOME: str = "Use the game skill for Blood 3D browser games, model for GLB assets and scene for JSON scenes. For games call guide with topic project, then play and check the capture with sequence. For scenes call guide without arguments. step only advances scenes."
-const MCP_REVISION: str = "2026-07-28"
+const READ_ONLY_NOTE: str = " Read-only: previews and checks work, writes and play do not."
+const MAX_MESSAGE_BYTES: u64 = 33_554_432
 
-priv fn catalog(scoped: bool = false) -> Obj {
-    obj().put("resultType",text("complete")).put("ttlMs",count(0)).put("cacheScope",text(if scoped { "private" } else { "public" }))
+/// Server state wrapping an upstream `mcp.Session` and `mcp.skills.Registry`.
+pub struct McpServer {
+    pub protocol: mcp.Session
+    skills: mcp.skills.Registry
+    cache: mcp.CachePolicy
 }
 
-pub fn serve(read_only: bool = false) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
-    let session = Session.here()
-    session.read_only = read_only
-    let lines = std.io.StdinLineReader.new(std.io.Options { max_line_bytes: 33554432 })
+/// Builds the `mcp.Catalog` for all `blood-3d` tools and static skill resources.
+fn mcp_catalog(read_only: bool) -> mcp.Catalog fails { Fault } {
+    let entries: Vec<mcp.Tool> = []
     try {
-        while lines.next_line_bytes()? is .Some(raw) {
-            if raw.len() == 0 { continue }
-            let parsed = try { Option.Some(std.json.Value.parse(std.text.from_utf8_lossy(raw))?) } catch { _ => Option<std.json.Value>.None }
-            let answer = if parsed is .Some(v) { respond(mut session, v) } else { refusal(.Null, -32700, "this line is not valid JSON") }
-            if answer is .Some(a) { std.sys.Stdio.write_out("${a.encode()}\n")? }
+        for t in move tools() {
+            let readable = reads(t.name)
+            let quiet = readable && (t.name == "guide" || t.name == "inspect" || t.name == "validate" || t.name == "audit" || t.name == "sequence" || t.name == "usage") || read_only
+            if read_only {
+                t.args = [a.clone() for a in t.args if a.name != "new" && a.name != "out"]
+                if t.name == "open" { t.says = "Read a scene." }
+            }
+            let destructive = !quiet && t.name != "open" && t.name != "add"
+            let input_schema = mcp.Schema.from_value(schema(t))?
+            let annotations = mcp.Tool.Annotations {
+                read_only_hint: .Some(quiet),
+                destructive_hint: .Some(destructive),
+                open_world_hint: .Some(t.name == "play"),
+            }
+            let visibility: mcp.Tool.Visibility = if read_only && !readable { .Unlisted } else { .Listed }
+            entries.push(
+                mcp.Tool.new(t.name, t.says, move input_schema)
+                    .with_annotations(move annotations)
+                    .with_visibility(visibility),
+            )
         }
-        0
-    } catch { _ => 1 }
+        mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: entries,
+            resources: .Static { items: skill_resources() },
+        })?
+    } catch {
+        err => fail bad("mcp catalog error: ${err.message}")
+    }
 }
 
-priv fn refusal(id: std.json.Value, code: i64, says: str) -> Option<std.json.Value> {
-    .Some(obj().put("jsonrpc", text("2.0")).put("id", id.clone()).put("error", obj().put("code", std.json.Value.from_i64(code)).put("message", text(says)).done()).done())
+/// Constructs a fresh sans-I/O `McpServer` configured for `read_only`.
+pub fn McpServer.new(read_only: bool = false) -> McpServer fails { Fault } {
+    let registry = skill_registry()?
+    let catalog = mcp_catalog(read_only)?
+    let cache = mcp.CachePolicy {
+        ttl: .None,
+        scope: if read_only { .Private } else { .Public },
+    }
+    let instructions = if read_only { "$WELCOME$READ_ONLY_NOTE" } else { WELCOME.clone() }
+    try {
+        let extensions = registry.extensions()?
+        let cfg = mcp.Session.Config {
+            server: mcp.Implementation { name: "blood-3d", version: VERSION },
+            instructions: .Some(instructions),
+            max_message_bytes: MAX_MESSAGE_BYTES,
+            cache,
+            unhandled_requests: .Forward,
+            extensions: .Some(move extensions),
+        }
+        let protocol = mcp.Session.new(move cfg, move catalog)?
+        McpServer { protocol, skills: registry, cache }
+    } catch {
+        mcp.Error { message, .. } => fail bad("mcp server error: $message")
+        mcp.skills.Error { message, .. } => fail bad("mcp server error: $message")
+    }
 }
 
-/// The answer to one message. Notifications get none.
-pub fn respond(mut s: Session, v: std.json.Value) -> Option<std.json.Value> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
-    if !v.is_object() { return refusal(.Null, -32600, "this line is not a JSON-RPC request object") }
-    let has_id = v.get_view("id").is_some()
-    let id = at(v, "id")
-    if v.get_view("jsonrpc").is_some() && word(v, "jsonrpc") != "2.0" { return refusal(id, -32600, "jsonrpc must be \"2.0\"") }
-    if at(v, "method").as_str().is_none() { return refusal(id, -32600, "missing or invalid \"method\"") }
-    if !has_id { return .None }
-    let params = at(v, "params")
-    let method = word(v, "method")
-    let meta = at(params, "_meta")
-    let version = word(meta, "io.modelcontextprotocol/protocolVersion")
-    if version != "" && version != MCP_REVISION {
-        let data = obj().put("requested",text(version)).put("supported",list([text(MCP_REVISION)])).done()
-        let error = obj().put("code",std.json.Value.from_i64(-32022)).put("message",text("Unsupported protocol version")).put("data",data).done()
-        return .Some(obj().put("jsonrpc",text("2.0")).put("id",id).put("error",error).done())
-    }
-    if version != "" && !at(meta,"io.modelcontextprotocol/clientCapabilities").is_object() {
-        return refusal(id,-32602,"Missing client capabilities")
-    }
-    let result = match method {
-        m if m == "initialize" || m == "server/discover" => {
-            let caps = obj().put("tools",obj().done()).put("resources",obj().done())
-                .put("extensions",obj().put("io.modelcontextprotocol/skills",obj().done()).done()).done()
-            let info = obj().put("name", text("blood-3d")).put("version", text(VERSION)).done()
-            let asked = word(params, "protocolVersion")
-            let proto = if asked == "2024-11-05" || asked == "2025-03-26" || asked == "2025-06-18" || asked == "2025-11-25" { asked } else { "2025-06-18" }
-            let hello = if m == "initialize" { obj().put("protocolVersion",text(proto)).put("serverInfo",info) }
-                else { catalog(s.read_only).put("supportedVersions",list([text(MCP_REVISION)])).put("_meta",obj().put("io.modelcontextprotocol/serverInfo",info).done()) }
-            let access = if s.read_only { " Read-only: previews and checks work, writes and play do not." } else { "" }
-            (move hello).put("capabilities",caps).put("instructions",text("$WELCOME$access")).done()
+/// Handles one yielded `mcp.Event` against `s`, queueing its reply into `srv.protocol`.
+pub fn McpServer.handle_event(
+    mut srv: McpServer,
+    mut s: Session,
+    move event: mcp.Event,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
+    match move event {
+        .CallTool { call } => {
+            let args = (try std.json.Value.parse(call.arguments_raw)).ok() ?? obj().done()
+            let result = call_tool(mut s, call.name, args)
+            let _ = srv.protocol.reply_tool(call.id, move result)
         }
-        m if m == "ping" => obj().put("resultType",text("complete")).done()
-        m if m == "skills/list" => catalog().put("skills",list([skill.entry() for skill in skills()])).done()
-        m if m == "resources/list" => {
-            let files = Vec.new<std.json.Value>()
-            for skill in skills() {
-                files.push(obj().put("uri",text(skill.uri())).put("name",text(skill.name))
-                    .put("description",text(skill.description)).put("mimeType",text("text/markdown")).done())
-            }
-            catalog().put("resources",list(files)).done()
-        }
-        m if m == "resources/templates/list" => catalog().put("resourceTemplates",list([])).done()
-        m if m == "skills/get" || m == "resources/read" => {
-            let uri = word(params,"uri")
-            let skill = for item in skills() { if item.uri() == uri { break item.clone() } }
-                else { return refusal(id,-32602,"Unknown skill URI") }
-            if m == "skills/get" { catalog().put("skill",skill.entry()).done() }
-            else {
-                let file = obj().put("uri",text(uri)).put("mimeType",text("text/markdown")).put("text",text(skill.markdown())).done()
-                catalog().put("contents",list([file])).done()
-            }
-        }
-        m if m == "tools/list" => {
-            let all: Vec<std.json.Value> = []
-            for t in move tools() {
-                if s.read_only && !reads(t.name) { continue }
-                let quiet = t.name == "guide" || t.name == "inspect" || t.name == "validate" || t.name == "audit" || t.name == "sequence" || t.name == "usage" || s.read_only
-                if s.read_only {
-                    t.args = [a.clone() for a in t.args if a.name != "new" && a.name != "out"]
-                    if t.name == "open" { t.says = "Read a scene." }
+        .ReadResource { request } => {
+            match skill_markdown(request.uri) {
+                .Some(markdown) => {
+                    let _ = try srv.protocol.reply_resource_contents(
+                        request.id,
+                        [.Text { uri: request.uri, mime_type: .Some("text/markdown"), text: markdown }],
+                    )
                 }
-                let destructive = !quiet && t.name != "open" && t.name != "add"
-                all.push(obj().put("name", text(t.name)).put("description", text(t.says)).put("inputSchema", schema(t))
-                    .put("annotations", obj().put("readOnlyHint", flag(quiet)).put("destructiveHint", flag(destructive)).put("openWorldHint", flag(t.name == "play")).done()).done())
+                .None => {
+                    let _ = srv.protocol.reply_error(
+                        request.id,
+                        mcp.resource_not_found(request.uri, "Unknown skill URI"),
+                    )
+                }
             }
-            catalog(s.read_only).put("tools", list(all)).done()
         }
-        m if m == "tools/call" => {
-            let args = at(params, "arguments")
-            call(mut s, word(params, "name"), if args.is_null() { obj().done() } else { args })
+        .Request { request } => {
+            let req_id = request.id
+            let req_method = request.method.clone()
+            let handled = (try mcp.skills.handle_request(
+                mut srv.protocol,
+                srv.skills,
+                request,
+                srv.cache,
+            )).ok() ?? false
+            if !handled {
+                let _ = srv.protocol.reply_error(
+                    req_id,
+                    jsonrpc.RpcError.method_not_found_name(req_method),
+                )
+            }
         }
-        m => return refusal(id, -32601, "unknown method $m")
+        _ => ()
     }
-    .Some(obj().put("jsonrpc", text("2.0")).put("id", id).put("result", result).done())
 }
 
-priv fn words(says: str) -> std.json.Value { obj().put("type", text("text")).put("text", text(says)).done() }
-priv fn call(mut s: Session, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
+priv fn call_tool(
+    mut s: Session,
+    name: str,
+    args: std.json.Value,
+) -> mcp.Tool.Result needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
     let (began, err) = (std.sys.Clock.now(), "")
     let answer = try {
         let reply = dispatch(mut s, name, args)?
-        let blocks: Vec<std.json.Value> = [words(if name == "guide" && args.get_view("topic").is_none() { word(reply.data, "guide") } else { reply.data.encode() })]
+        let text_body = if name == "guide" && args.get_view("topic").is_none() {
+            word(reply.data, "guide")
+        } else {
+            reply.data.encode()
+        }
+        let blocks: Vec<mcp.Content> = [.Text { text: text_body }]
         if reply.picture is .Some(shot) {
             // The model sees a JPEG, which is much smaller. A file asked for with "out" is a PNG.
             let small = try { image.jpeg_encode(shot, 88)? } catch { _ => fail Fault { code: "bad_image", says: "the picture cannot be encoded" } }
-            blocks.push(obj().put("type", text("image")).put("data", text(std.enc.base64_str(small, std.enc.Base64.Standard))).put("mimeType", text("image/jpeg")).done())
+            blocks.push(.Image {
+                data_base64: std.enc.base64_str(small, std.enc.Base64.Standard),
+                mime_type: "image/jpeg",
+            })
         }
-        obj().put("resultType",text("complete")).put("content", list(blocks)).done()
-    } catch { Fault { code, says, hint } => { err = code.clone(); obj().put("resultType",text("complete")).put("content", list([words(problem(code, says, hint).encode())])).put("isError", flag(true)).done() } }
+        mcp.Tool.Result { content: blocks }
+    } catch {
+        Fault { code, says, hint } => {
+            err = code.clone()
+            mcp.Tool.Result.error(problem(code, says, hint).encode())
+        }
+    }
     s.log.note("mcp", name, began, err)
     answer
 }
+
 pub fn problem(code: str, says: str, hint: str) -> std.json.Value {
     let o = obj().put("code", text(code)).put("says", text(says))
     if hint != "" { o = (move o).put("hint", text(hint)) }
