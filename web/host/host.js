@@ -806,6 +806,13 @@ async function boot() {
   if (manual) for (const p of progs) checkLink(p);
   $("#loading-fill").style.width = "100%";
 
+  // Every input passes here, so that a shared game can be recorded and repeated exactly.
+  let tape = null, locked = false;
+  const send = (name, ...args) => {
+    if (locked) return;
+    tape?.log.push([tape.ticks, name, ...args]);
+    wasm["b3d_web_" + name](handle, ...args);
+  };
   addEventListener("keydown", (e) => {
     // Enter and Space press the button that has the focus.
     if (e.target === quality) return;
@@ -813,30 +820,30 @@ async function boot() {
     const k = keyToB3d(e.code);
     if (!k) return;
     if (k <= 4 || k === 32) e.preventDefault();
-    wasm.b3d_web_key_down(handle, k, e.repeat);
+    send("key_down", k, e.repeat);
   });
-  addEventListener("keyup", (e) => { const k = keyToB3d(e.code); if (k) wasm.b3d_web_key_up(handle, k); });
+  addEventListener("keyup", (e) => { const k = keyToB3d(e.code); if (k) send("key_up", k); });
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
     // The game fills the viewport even when only part of the canvas is visible.
-    wasm.b3d_web_pointer_down(handle, e.clientX / innerWidth, e.clientY / innerHeight, e.button);
+    send("pointer_down", e.clientX / innerWidth, e.clientY / innerHeight, e.button);
   });
   addEventListener("pointermove", (e) => {
-    wasm.b3d_web_pointer_move(handle, e.clientX / innerWidth, e.clientY / innerHeight, e.movementX || 0, e.movementY || 0);
+    send("pointer_move", e.clientX / innerWidth, e.clientY / innerHeight, e.movementX || 0, e.movementY || 0);
   });
-  addEventListener("pointerup", (e) => wasm.b3d_web_pointer_up(handle, e.button));
+  addEventListener("pointerup", (e) => send("pointer_up", e.button));
   // Taken when the button goes down, since the list may be built anew before it comes up again.
   const press = (e) => {
     const key = +e.target.closest("button[data-key]:enabled")?.dataset.key;
-    if (key) { e.preventDefault(); wasm.b3d_web_key_down(handle, key, false); wasm.b3d_web_key_up(handle, key); }
+    if (key) { e.preventDefault(); send("key_down", key, false); send("key_up", key); }
   };
   hud.addEventListener("pointerdown", (e) => { if (e.button === 0) press(e); });
   // A click without a pointer comes from the keyboard.
   hud.addEventListener("click", (e) => { if (e.detail === 0) press(e); });
-  addEventListener("pointercancel", () => wasm.b3d_web_blur(handle));
-  canvas.addEventListener("wheel", (e) => { e.preventDefault(); wasm.b3d_web_wheel(handle, e.deltaY); }, { passive: false });
+  addEventListener("pointercancel", () => send("blur"));
+  canvas.addEventListener("wheel", (e) => { e.preventDefault(); send("wheel", e.deltaY); }, { passive: false });
   addEventListener("contextmenu", (e) => e.preventDefault());
-  addEventListener("blur", () => wasm.b3d_web_blur(handle));
+  addEventListener("blur", () => send("blur"));
   document.addEventListener("visibilitychange", syncAudio);
   $("#btn-audio")?.addEventListener("click", () => wasm.b3d_web_mute(handle));
 
@@ -872,7 +879,44 @@ async function boot() {
         if (gl.isContextLost()) throw new Error("Lost WebGL context during render trial");
       } finally { lightingPatch = null; }
     } : undefined,
-    advance: (ticks, draw = true) => wasm.b3d_web_advance(handle, ticks, !!draw),
+    advance: (ticks, draw = true) => {
+      if (tape) tape.ticks += ticks;
+      wasm.b3d_web_advance(handle, ticks, !!draw);
+    },
+    // The player and an agent take turns with one game.
+    share: manual ? {
+      start: () => {
+        const mine = tape = { ticks: 0, log: [] };
+        let last = performance.now(), owed = 0;
+        locked = false;
+        requestAnimationFrame(function loop(now) {
+          if (tape !== mine) return;
+          // A slow machine plays slower, as in frame().
+          owed = Math.min(owed + Math.max(0, now - last) * 0.06, 4);
+          last = now;
+          const ticks = Math.floor(owed);
+          owed -= ticks;
+          if (ticks && !gl.isContextLost()) window.__B3D.advance(ticks);
+          requestAnimationFrame(loop);
+        });
+      },
+      stop: () => {
+        if (!tape) return null;
+        send("blur"); // Nobody holds a key while the other one plays.
+        const done = tape;
+        tape = null;
+        locked = true;
+        return done;
+      },
+      lock: (on) => { locked = on; },
+      repeat: ({ ticks, tape: log }) => {
+        let at = 0;
+        const until = (tick) => { if (tick > at) wasm.b3d_web_advance(handle, tick - at, false); at = tick; };
+        for (const [tick, name, ...args] of log) { until(tick); wasm["b3d_web_" + name](handle, ...args); }
+        until(ticks);
+        wasm.b3d_web_advance(handle, 0, true); // Shows the buttons of this moment.
+      },
+    } : undefined,
     key: (code, down) => {
       const k = typeof code === "number" ? code : keyToB3d(code);
       if (down) wasm.b3d_web_key_down(handle, k, false);

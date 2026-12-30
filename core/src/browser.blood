@@ -6,6 +6,8 @@ const SECOND: u64 = 1000000000
 const BROWSERS: str = "google-chrome-stable google-chrome chromium chromium-browser helium-browser brave-browser vivaldi-stable"
 // Keep captures repeatable: no first run pages, background work or throttling.
 const BROWSER_FLAGS: str = "--remote-debugging-pipe --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-field-trial-config --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-dev-shm-usage --force-color-profile=srgb --font-render-hinting=none --hide-scrollbars --mute-audio --password-store=basic"
+// This size, with room for the browser's own bars, marks a window for the player.
+const PLAYER_WINDOW: str = "--window-size=1296,860"
 // Makes the private profile $0. The browser talks on descriptors 3 and 4, next to the three every program has.
 const ON_PIPES: str = r#"mkdir -m 700 "$0" && exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#
 
@@ -43,6 +45,8 @@ struct Browser {
     paused: str = ""
     loaded: bool = false
     crashed: bool = false
+    /// The player can reach this window. Between the inputs of an agent it takes none.
+    visible: bool = false
     /// Page errors, console errors and attempts to use the network.
     errors: Vec<str>
 }
@@ -52,9 +56,10 @@ fn Browser.start(program: str, flags: [str], vars: Map<str, str>, deadline: u64)
     let profile = "${vars.get("TMPDIR") ?? "/tmp"}/b3d-chrome-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
     let cmd = std.sys.command("/bin/sh")
     cmd.args = ["-c", ON_PIPES, profile.clone(), program.clone()]
-    for f in BROWSER_FLAGS.split(" ") { cmd.args.push(f.clone()) }
+    let visible = for f in flags { if f == PLAYER_WINDOW { break true } } else { false }
+    for f in BROWSER_FLAGS.split(" ") { if !visible || f != "--mute-audio" { cmd.args.push(f.clone()) } }
     for f in flags { cmd.args.push(f.clone()) }
-    if (vars.get("B3D_HEADED") ?? "") == "" { cmd.args.push("--headless=new") }
+    if !visible && (vars.get("B3D_HEADED") ?? "") == "" { cmd.args.push("--headless=new") }
     cmd.args.push("--user-data-dir=$profile")
     cmd.args.push("about:blank")
     cmd.env = .Some(entries(vars))
@@ -64,7 +69,7 @@ fn Browser.start(program: str, flags: [str], vars: Map<str, str>, deadline: u64)
         let _ = try std.sys.Fs.remove_tree(profile)
         fail play_failed("Cannot start $program")
     } }
-    Browser { child, profile, deadline, inbox: std.bytes.Bytes.new(), replies: Map.new<u64, std.json.Value>(), errors: [] }
+    Browser { child, profile, deadline, inbox: std.bytes.Bytes.new(), replies: Map.new<u64, std.json.Value>(), errors: [], visible }
 }
 fn entries(vars: Map<str, str>) -> Vec<str> { ["$k=$v" for (k, v) in vars.entries()] }
 
