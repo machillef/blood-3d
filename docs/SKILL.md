@@ -217,6 +217,78 @@ lead. Its `replay` ends just after the first click. Confirm that a response
 was expected and allow for delays. Remove unrelated actions and shorten
 waits only if the same precondition and failure recur.
 
+### Trace a decision across a change of UI
+
+Use `play` with `trace:true` and explicit `actions`. A `pointer` step
+presses and releases before advancing time. Split it into `down` and `up`
+at CSS coordinates when something might change while the button is held.
+Use `move` in between to drag. Release before another press or a handoff.
+
+These are three `play` argument objects for one MCP connection in the
+[external Probe test](../tests/verify_consumer.py). The first call holds
+the pointer. The second finishes the gesture and presses the new button.
+The third rebuilds the held state and tries the second call again.
+
+```json
+[
+  {"live":true,"trace":true,"actions":[{"key":"v","ticks":1},{"key":"Tab","ticks":1},{"down":[640,372],"ticks":2}]},
+  {"live":true,"trace":true,"actions":[{"up":[640,372],"ticks":1},{"down":[640,372],"ticks":1},{"up":[640,372],"ticks":1}]},
+  {"live":true,"from":4,"trace":true,"actions":[{"up":[640,372],"ticks":1},{"down":[640,372],"ticks":1},{"up":[640,372],"ticks":1}]}
+]
+```
+
+Compare `live.same`, both traces and the result in `frames[].game` and the
+pictures. A trace covers this call's interval from `from` to `to`. Pass
+`trace.replay` to `play` to include the earlier input too. After player input
+or more than 16 actions the replay specifies `live` and `from` and needs the
+same session. Keep the report for the full history. Compare `htmlSha256`,
+`replaySha256` and `engineRevision`. A declared `seed` is a decimal string
+for exact 64-bit values. Recreate that starting condition in the game.
+The tool cannot set the game's random state.
+
+For a fresh CLI run, save a reply as `result.json` and replay a standalone
+trace from the same game root.
+
+```sh
+actions=$(jq -ce '.trace.replay | select(.live != true) | .actions' result.json) &&
+  blood-3d play --actions "$actions" --trace > repeat.json
+```
+
+* `pointers` records the DOM event at the current tick, before the next
+  simulation step. Compare `target` and `under`, their HUD labels, pointer
+  capture, focus, visible menu and DOM modal. `gameModal` is the game's
+  declaration. A visible menu alone does not prove input is blocked.
+  `consumer` identifies the forwarding handler. The canvas sends a press,
+  the HUD sends a key and the window forwards releases. Check the actual
+  command separately. In Probe the release at tick 4 still goes to `#gl`
+  even though `Vent` is underneath. The *next* press activates it.
+* `commands`, `notices` and `damage` come only from the game. Each entry has
+  its input tick and order within this call. In Probe, venting fails while
+  safe, then succeeds under pressure. At tick 3 the priority 9 banner
+  displaces the priority 1 message and suppresses the priority 2 message.
+  The pump takes 3 energy and the coil takes 2. Check the visible `Vent now`
+  banner and the independent change from 12 energy to 7.
+  An empty category is `"unknown"`, including on older games. A state delta
+  alone cannot identify a source or a rejection reason.
+
+To opt in, call `s.record` inside `Game.tick` at the decision itself.
+See [the complete Blood consumer](../tests/probe.blood). Use `.Command`
+for a handler's decision and reason, `.Notice` for the winning and other
+message in a slot with both priorities (`displaced` means the other message
+previously held the slot), and `.Damage` once per positive amount actually
+deducted, with source, recipient, unit and cause. Supply only short public
+labels. Optionally set `s.trace.seed` at startup and `s.trace.modal` on UI
+changes (`.Some("")` means closed). Rebuild with the matching web host.
+An older host can still supply DOM targets but its handlers are unknown.
+
+Tracing adds DOM observations and a bounded event transfer between Wasm
+and the page, with no extra draws. Each call keeps up to 32 pointer events
+and 32 game events. Check `dropped` for overflow or invalid game events
+(empty labels, labels over 96 UTF-8 bytes or invalid amounts). Shorten a
+partial trace before drawing conclusions. Use `states:true` to omit pictures
+on fresh runs. For exploration, timing, progress checks, repairs or shared
+play, get the action sequence first and trace the relevant steps separately.
+
 ### Investigate the controls without a route
 
 Use a fresh HUD. An optional `actions` prefix can bring up the first

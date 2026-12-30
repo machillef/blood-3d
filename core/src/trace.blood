@@ -71,7 +71,7 @@ pub fn GameTrace.finish(mut t: GameTrace) -> str {
 // Install only for the requested actions. Older hosts still dispatch real DOM
 // events, but cannot identify a handler or report the game's decisions.
 const START_TRACE: str = r##"tick => {
-    const b = window.__B3D, pending = new Map();
+    const b = window.__B3D, pending = new Map(), limit = 32;
     const data = { pointers: [], commands: "unknown", notices: "unknown", damage: "unknown", seed: "unknown", dropped: 0 };
     const name = el => {
         if (!el) return null;
@@ -80,23 +80,25 @@ const START_TRACE: str = r##"tick => {
         if (!button) return el.localName;
         return "button[" + button.dataset.key.slice(0, 12) + "]" + (button === el ? "" : "/" + el.localName);
     };
+    const label = el => el?.closest("button[data-key]")?.getAttribute("aria-label")?.slice(0, 64);
     const visible = el => el?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
     const observe = e => {
-        if (pending.size >= 32) { ++data.dropped; return; }
+        if (pending.size >= limit) { ++data.dropped; return; }
         const menu = document.querySelector("#hud-menu"), title = document.querySelector("#menu-title");
-        const modal = document.querySelector(":modal, [aria-modal=true]");
+        const modal = [...document.querySelectorAll(":modal, [aria-modal=true]")].find(visible);
+        const under = document.elementFromPoint(e.clientX, e.clientY);
         const row = { type: e.type, tick: b.replayTrace.tick, point: [e.clientX, e.clientY],
-            target: name(e.target), under: name(document.elementFromPoint(e.clientX, e.clientY)),
+            target: name(e.target), targetLabel: label(e.target), under: name(under), underLabel: label(under),
             captured: e.target.hasPointerCapture(e.pointerId), focus: name(document.activeElement),
             menu: visible(menu) ? (visible(title) ? title.innerText.slice(0, 64) : "#hud-menu") : null,
-            modal: visible(modal) ? name(modal) : null, gameModal: b.replayTrace.modal,
+            modal: name(modal), gameModal: b.replayTrace.modal,
             consumer: "unknown" };
         pending.set(e, row);
         data.pointers.push(row);
     };
     for (const type of ["pointerdown", "pointerup"]) addEventListener(type, observe, true);
     b.replayTrace = {
-        tick, modal: "unknown", remaining: 32,
+        tick, modal: "unknown", remaining: limit,
         route(e, consumer, key) {
             const row = pending.get(e);
             if (row) { row.consumer = consumer; if (key) row.key = key; }
@@ -108,7 +110,8 @@ const START_TRACE: str = r##"tick => {
             for (const event of events) {
                 const group = { command: "commands", notice: "notices", damage: "damage" }[event.kind];
                 if (data[group] === "unknown") data[group] = [];
-                data[group].push({ ...event, order: 32 - this.remaining-- });
+                data[group].push({ ...event, order: limit - this.remaining });
+                --this.remaining;
             }
         },
         stop() {

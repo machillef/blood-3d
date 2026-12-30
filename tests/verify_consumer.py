@@ -118,6 +118,42 @@ def check_upgrade(program, project, folder):
         git(project, "add", "engine", "package.lock")
 
 
+def check_trace():
+    """Follow a press across a modal, then take the same turn from a held pointer."""
+    point = [640, 372]
+    start = [dict(key="v", ticks=1), dict(key="Tab", ticks=1), dict(down=point, ticks=2)]
+    finish = [dict(up=point, ticks=1), dict(down=point, ticks=1), dict(up=point, ticks=1)]
+    calls = [("play", dict(live=True, trace=True, actions=actions, **options))
+             for actions, options in [(start, {}), (finish, {}), (finish, {"from": 4})]]
+    results = program.mcp(calls)
+    for result in results:
+        assert not result.get("isError"), result["content"][0]
+    first, second, rewind = [json.loads(r["content"][0]["text"]) for r in results]
+    a, b = first["trace"], second["trace"]
+    assert not second["live"]["restarted"] and rewind["live"]["same"] and rewind["trace"] == b
+    assert b["replay"] == {"trace": True, "actions": start + finish}
+    assert b["htmlSha256"] == hashlib.sha256(Path("dist/probe.html").read_bytes()).hexdigest()
+    assert b["replaySha256"] == second["sequence"]["replay_sha256"] and a["seed"] == "1"
+    assert not a["dropped"] and not b["dropped"]
+    down, up, pick, release = a["pointers"] + b["pointers"]
+    assert (down["type"], down["tick"], down["consumer"], down["gameModal"]) == ("pointerdown", 2, "canvas", "")
+    assert (up["type"], up["tick"], up["gameModal"], up["menu"]) == ("pointerup", 4, "valve", "Pressure")
+    assert down["focus"] == "#quality" and up["focus"] == "body"
+    assert up["captured"] and up["target"] == down["target"] == "#gl" and up["underLabel"] == "Vent"
+    assert pick["targetLabel"] == "Vent" and pick["target"] == up["under"]
+    assert pick["consumer"] == "hud" and pick["key"] == 118 and pick["defaultPrevented"]
+    assert release["consumer"] == "window" and release["target"] == "#gl" and not release["gameModal"]
+    assert [(c["tick"], c["accepted"], c["reason"]) for c in a["commands"] + b["commands"]] == [
+        (1, False, "already safe"), (6, True, "under pressure")]
+    assert [(n["winner"], n["priority"], n["other"], n["outcome"]) for n in a["notices"]] == [
+        ("Vent now", 9, "Already safe", "displaced"), ("Vent now", 9, "Energy low", "suppressed")]
+    assert [(d["tick"], d["source"], d["recipient"], d["amount"], d["cause"]) for d in a["damage"]] == [
+        (3, "pump", "probe", 3, "surge"), (3, "coil", "probe", 2, "heat")]
+    frames = first["frames"]
+    assert frames[-1]["banner"] == "Vent now" and [f["game"]["energy"] for f in frames] == [12, 12, 12, 7]
+    assert frames[-1]["game"]["pressure"] and not second["frames"][-1]["game"]["pressure"]
+
+
 def check_live(program, steps, won):
     """One MCP server keeps a game open, and brings it back after a code change."""
     # A screen of its own, so that the shared window never opens on a desktop.
@@ -482,7 +518,8 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         steps = [dict(key=k, ticks=t) for k, t in zip("awds", [60, 125, 125, 125])]
         steps += [dict(click="Play again", ticks=1), dict(move=[640, 360], ticks=1),
                   dict(pointer=[640, 360], ticks=1)]
-        live = program.cli("play", "--actions", json.dumps(steps))
+        live = program.cli("play", "--actions", json.dumps(steps), "--trace")
+        assert all(live["trace"][k] == "unknown" for k in ("seed", "commands", "notices", "damage"))
         assert live["input"] == "page" and live["frames"][4]["game"] == won["game"], live
         assert any(c["name"].startswith("Play again") and not c["disabled"] for c in live["frames"][4]["controls"])
         assert live["frames"][5]["game"]["phase"] == "play" and live["frames"][5]["game"]["gems"] == 0
@@ -556,4 +593,5 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
                      ])
         Path("game/scene.json").write_text(json.dumps(scene))
         run("./build.sh", "web")
+        check_trace()
         run("node", ROOT / "tests/verify_web.mjs", "dist/probe.html", "build/host", "probe")
