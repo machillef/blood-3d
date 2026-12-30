@@ -60,12 +60,6 @@ until the next launch.
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test -k 'native sound' --json
 ```
 
-Most cases run in the VM with synthetic PCM, an in-memory manifest and
-simulated short writes. One case is native and goes through
-`app/src/alsa.blood`. To give it a device without hearing anything, point ALSA
-at a null one:
-
-```sh
-printf 'pcm.!default { type null }\n' > /tmp/null.conf
-ALSA_CONFIG_PATH=/tmp/null.conf BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test -k 'native sound'
-```
+These cases use synthetic PCM, an in-memory manifest and simulated short
+writes. They need no native SDK. `python3 tests/test_sound.py` checks
+`app/src/alsa.blood` through an ALSA file device, so nothing is heard.
