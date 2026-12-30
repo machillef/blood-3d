@@ -4,11 +4,13 @@ namespace b3d
 
 struct MotionFrame {
     tick: u64, track: u64, point: math.Vec3, velocity: Option<math.Vec3> = .None
+    length: Option<f32> = .None, parent: str = ""
     playback: std.json.Value, axes: Option<math.Transform> = .None
 }
 struct MotionCheck {
     anchor: Anchor = Anchor {}, model_space: bool = false, seams: Vec<u64> = []
-    previous: Option<MotionFrame> = .None
+    previous: Vec<MotionFrame> = [], names: Vec<str> = []
+    lengths: u64 = 0, length_step: std.json.Value = .Null
     samples: u64 = 0, pairs: u64 = 0, triples: u64 = 0, skipped: u64 = 0, gaps: u64 = 0, missing: u64 = 0
     loops: u64 = 0, switches: u64 = 0, declared: u64 = 0, axes: u64 = 0
     low: f32 = 0.0, high: f32 = 0.0
@@ -17,12 +19,13 @@ struct MotionCheck {
 }
 
 fn motion_rule(v: std.json.Value) -> MotionCheck fails { Fault } {
-    known(v,"motion","track node joint space min_y max_y max_step max_accel max_axis_turn max_seam seams")?
+    known(v,"motion","track node joint space min_y max_y max_step max_accel max_axis_turn max_length_step max_seam seams")?
     let m = MotionCheck { anchor: anchor_rule(v,"motion")?, model_space: word(v,"space") == "model" }
     if has(v,"space") && word(v,"space") != "world" && (!m.model_space || m.anchor.joint == "") {
         fail bad("motion: use world or model (requires a joint or socket)")
     }
-    for name in ["min_y","max_y","max_step","max_accel","max_axis_turn","max_seam"] {
+    if has(v,"max_length_step") && m.anchor.joint == "" { fail bad("motion: max_length_step needs a joint name or *") }
+    for name in ["min_y","max_y","max_step","max_accel","max_axis_turn","max_seam","max_length_step"] {
         if !has(v,name) { continue }
         let .Some(x) = at(v,name).as_f64() else { fail bad("motion: $name must be a number") }
         if !x.to_f32().is_finite() || x < 0.0 && name != "min_y" && name != "max_y" || name == "max_axis_turn" && (x > 180.0 || m.model_space) {
@@ -59,88 +62,121 @@ fn boundary(previous: std.json.Value, now: std.json.Value) -> str {
 }
 
 fn MotionCheck.measure(mut m: MotionCheck, rows: [std.json.Value], tick: u64, file: str,
-                       cut: bool, held: bool) -> std.json.Value fails { Fault } {
+                       cut: bool, held: bool) -> Vec<std.json.Value> fails { Fault } {
     let row = m.anchor.row(rows)
     if !on(row,"shown") || held {
-        m.previous = .None
+        m.previous.clear()
         m.skipped += 1
-        return .Null
+        return []
     }
-    let .Some(point) = m.anchor.point(row,m.model_space)? else {
-        m.previous = .None
+    let select = m.anchor.joint
+    let points: Vec<std.json.Value> = if select == "" { [row.clone()] } else {
+        [p.clone() for p in items(at(row,"joints")) if select == "*" || word(p,"name") == select]
+    }
+    let names = [word(p,"name") for p in points]
+    let unique = Set.new<str>()
+    let field = if m.model_space { "model" } else { "world" }
+    // Use a stable list. A pooled track must never silently pair the hand
+    // of one rig with another point in its replacement.
+    if points.len() == 0 || points.len() > 64 || m.names.len() > 0 && m.names != names ||
+        (for j in 0..points.len() {
+            if !has(points[j],field) || select != "" && names[j] == "" || !unique.insert(names[j].clone()) { break true }
+        } else { false }) {
+        m.previous.clear()
         m.missing += 1
-        return .Null
+        return []
     }
-    let here = MotionFrame { tick, track: whole(row,"track",0), point, playback: at(row,"playback") }
-    if !m.model_space {
-        let at_point = if m.anchor.joint == "" { row.clone() } else {
-            for j in items(at(row,"joints")) { if word(j,"name") == m.anchor.joint { break j.clone() } } else { .Null }
+    m.names = names
+    let prior = m.previous.clone()
+    m.previous.clear()
+    let out: Vec<std.json.Value> = []
+    for j in 0..points.len() {
+        let sample = points[j]
+        let point = triple(sample,field,"motion",math.Vec3.ZERO)?
+        if !point.is_finite() { fail bad("$file: non-finite motion point") }
+        let here = MotionFrame { tick, track: whole(row,"track",0), point, playback: at(row,"playback") }
+        if !m.model_space { here.axes = measured_basis(sample,"basis")? }
+        if select != "" && has(sample,"parent") {
+            let length = (at(sample,if m.model_space { "modelLength" } else { "worldLength" }).as_f64() ?? -1.0).to_f32()
+            if !length.is_finite() || length < 0.0 { fail capture_error("$file: invalid joint length") }
+            here.length = .Some(length)
+            here.parent = word(sample,"parent")
         }
-        here.axes = measured_basis(at_point,"basis")?
-    }
-    let observed = obj().put("tick",count(tick)).put("image",text(file)).put("node",at(row,"node")).put("track",at(row,"track"))
-        .put("point",exact3(point)).put("y",exact(point.y))
-    if m.samples == 0 || point.y < m.low { m.low = point.y }
-    if m.samples == 0 || point.y > m.high { m.high = point.y }
-    m.samples += 1
-    if !cut && m.previous is .Some(last) && here.track == last.track {
-        if last.tick+1 == tick {
-            let velocity = point.sub(last.point)
-            let step = velocity.length()
-            if !step.is_finite() { fail bad("$file: non-finite step") }
-            m.pairs += 1
-            here.velocity = .Some(velocity)
-            observed = (move observed).put("from",count(last.tick)).put("previous",exact3(last.point)).put("step",exact(step))
-            let kind = boundary(last.playback,here.playback)
-            if kind == "loop" { m.loops += 1 }
-            if kind == "transition" { m.switches += 1 }
-            if m.seams.contains(tick) {
-                m.declared += 1
-                if kind == "" { kind = "declared" }
-            }
-            if kind != "" {
-                observed = (move observed).put("boundary",text(kind)).put("before",last.playback.clone()).put("after",here.playback.clone())
-            }
-            if last.velocity is .Some(before) {
-                let accel = velocity.distance(before)
-                if !accel.is_finite() { fail bad("$file: non-finite acceleration") }
-                observed = (move observed).put("accel",exact(accel))
-                m.triples += 1
-            }
-            if last.axes is .Some(a) && here.axes is .Some(b) {
-                let angle = 0.0f32
-                let valid = true
-                for (x,y) in [(a.x_axis,b.x_axis),(a.y_axis,b.y_axis),(a.z_axis,b.z_axis)] {
-                    let (u,v) = (x.normalize_or_zero(),y.normalize_or_zero())
-                    if u == math.Vec3.ZERO || v == math.Vec3.ZERO { valid = false; break }
-                    angle = angle.max(std.f32.atan2(u.cross(v).length(),u.dot(v))*180.0/PI)
+        let observed = obj().put("tick",count(tick)).put("image",text(file)).put("node",at(row,"node")).put("track",at(row,"track"))
+            .put("point",exact3(point)).put("y",exact(point.y))
+        if select != "" { observed = (move observed).put("joint",text(m.names[j])) }
+        if m.samples == 0 || point.y < m.low { m.low = point.y }
+        if m.samples == 0 || point.y > m.high { m.high = point.y }
+        m.samples += 1
+        if !cut && prior.len() > 0 && here.track == prior[j].track {
+            let last = prior[j]
+            if last.tick+1 == tick {
+                let velocity = point.sub(last.point)
+                let step = velocity.length()
+                if !step.is_finite() { fail bad("$file: non-finite step") }
+                m.pairs += 1
+                here.velocity = .Some(velocity)
+                observed = (move observed).put("from",count(last.tick)).put("previous",exact3(last.point)).put("step",exact(step))
+                if here.length is .Some(length) && last.length is .Some(previous) && here.parent == last.parent {
+                    m.lengths += 1
+                    observed = (move observed).put("parent",text(here.parent)).put("length",exact(length))
+                        .put("previousLength",exact(previous)).put("lengthStep",exact((length-previous).abs()))
+                } else if here.length.is_some() || last.length.is_some() { m.missing += 1 }
+                let kind = boundary(last.playback,here.playback)
+                if j == 0 && kind == "loop" { m.loops += 1 }
+                if j == 0 && kind == "transition" { m.switches += 1 }
+                if m.seams.contains(tick) {
+                    if j == 0 { m.declared += 1 }
+                    if kind == "" { kind = "declared" }
                 }
-                if valid {
-                    observed = (move observed).put("axisTurn",exact(angle))
-                    m.axes += 1
+                if kind != "" {
+                    observed = (move observed).put("boundary",text(kind)).put("before",last.playback.clone()).put("after",here.playback.clone())
                 }
-            }
-        } else { m.gaps += 1 }
+                if last.velocity is .Some(before) {
+                    let accel = velocity.distance(before)
+                    if !accel.is_finite() { fail bad("$file: non-finite acceleration") }
+                    observed = (move observed).put("accel",exact(accel))
+                    m.triples += 1
+                }
+                if last.axes is .Some(a) && here.axes is .Some(b) {
+                    let angle = 0.0f32
+                    let valid = true
+                    for (x,y) in [(a.x_axis,b.x_axis),(a.y_axis,b.y_axis),(a.z_axis,b.z_axis)] {
+                        let (u,v) = (x.normalize_or_zero(),y.normalize_or_zero())
+                        if u == math.Vec3.ZERO || v == math.Vec3.ZERO { valid = false; break }
+                        angle = angle.max(std.f32.atan2(u.cross(v).length(),u.dot(v))*180.0/PI)
+                    }
+                    if valid {
+                        observed = (move observed).put("axisTurn",exact(angle))
+                        m.axes += 1
+                    }
+                }
+            } else if j == 0 { m.gaps += 1 }
+        }
+        m.previous.push(here)
+        let record = observed.done()
+        if at(record,"step").as_f64() is .Some(step) {
+            if step > (at(m.step,"step").as_f64() ?? -1.0) { m.step = record.clone() }
+            if has(record,"boundary") && step > (at(m.seam,"step").as_f64() ?? -1.0) { m.seam = record.clone() }
+            if (at(record,"accel").as_f64() ?? -1.0) > (at(m.acceleration,"accel").as_f64() ?? -1.0) { m.acceleration = record.clone() }
+            if (at(record,"lengthStep").as_f64() ?? -1.0) > (at(m.length_step,"lengthStep").as_f64() ?? -1.0) { m.length_step = record.clone() }
+            if (at(record,"axisTurn").as_f64() ?? -1.0) > (at(m.turn,"axisTurn").as_f64() ?? -1.0) { m.turn = record.clone() }
+        }
+        out.push(record)
     }
-    m.previous = .Some(here)
-    let record = observed.done()
-    if at(record,"step").as_f64() is .Some(step) {
-        if step > (at(m.step,"step").as_f64() ?? -1.0) { m.step = record.clone() }
-        if has(record,"boundary") && step > (at(m.seam,"step").as_f64() ?? -1.0) { m.seam = record.clone() }
-        if (at(record,"accel").as_f64() ?? -1.0) > (at(m.acceleration,"accel").as_f64() ?? -1.0) { m.acceleration = record.clone() }
-        if (at(record,"axisTurn").as_f64() ?? -1.0) > (at(m.turn,"axisTurn").as_f64() ?? -1.0) { m.turn = record.clone() }
-    }
-    record
+    out
 }
 
 fn MotionCheck.summary(m: MotionCheck, rule: std.json.Value) -> std.json.Value {
     let complete = m.missing == 0 && m.pairs > 0 && m.declared == m.seams.len()
         && (!has(rule,"max_seam") || !m.seam.is_null()) && (!has(rule,"max_accel") || m.triples > 0)
+        && (!has(rule,"max_length_step") || m.lengths > 0)
         && (!has(rule,"max_axis_turn") || m.axes == m.pairs)
     obj().put("rule",rule.clone()).put("complete",flag(complete)).put("samples",count(m.samples)).put("pairs",count(m.pairs))
         .put("triples",count(m.triples)).put("skipped",count(m.skipped)).put("gaps",count(m.gaps)).put("missing",count(m.missing))
         .put("loops",count(m.loops)).put("transitions",count(m.switches)).put("declared",count(m.declared))
         .put("minY",if m.samples > 0 { exact(m.low) } else { .Null }).put("maxY",if m.samples > 0 { exact(m.high) } else { .Null })
+        .put("points",count(m.names.len())).put("lengthPairs",count(m.lengths)).put("largestLengthStep",m.length_step.clone())
         .put("largestStep",m.step.clone()).put("largestAccel",m.acceleration.clone())
         .put("largestSeam",m.seam.clone()).put("largestAxisTurn",m.turn.clone()).done()
 }

@@ -178,6 +178,14 @@ named transforms per model. Use a short capture and inspect the rows
 under `frames[].coverage.subjects`. Rebuild the game to capture axes,
 sockets, parent placement and `playback`.
 
+To locate suspicious joints without a name, use
+`{"motion":{"track":4,"joint":"*","space":"model"}}`. This scans all
+named points **present in the capture**. Check `points` against the rig.
+The largest changes give a joint, tick and image for a closer look.
+Sample and pair counts include every point. Gaps, clip transitions and
+loops count once per frame. Ambiguous or changing name lists are gaps
+in the evidence.
+
 For example, with a captured wrist use
 `{"motion":{"track":4,"joint":"Wrist","seams":[62],"max_seam":0.05,"max_accel":0.03}}`.
 Include ticks 60–63. Each seam tick marks the **second** sample of a
@@ -193,6 +201,10 @@ seams. Missing ticks, holds, cuts and identity changes break continuity.
   from the actor's movement and scale, in the model's own units.
   World-only `max_axis_turn` checks the largest angular change of the
   three posed axes in degrees. Nonuniform scale can affect the result.
+* `max_length_step` bounds how much the distance to the immediate parent
+  changes in one tick. It needs at least one point with a parent. Look
+  at `largestLengthStep` and `lengthPairs`. A translating socket or an
+  intentionally stretchy rig can exceed a limit meant for rigid bones.
 * Check `actors.motion` for the largest step, acceleration, axis turn and
   seam, with ticks and image names. Check `gaps` and `skipped` too. A pass
   covers only measured intervals. `motion_unobserved` counts as an error
