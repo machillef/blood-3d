@@ -6,8 +6,8 @@ const SECOND: u64 = 1000000000
 const BROWSERS: str = "google-chrome-stable google-chrome chromium chromium-browser helium-browser brave-browser vivaldi-stable"
 // Keep captures repeatable: no first run pages, background work or throttling.
 const BROWSER_FLAGS: str = "--remote-debugging-pipe --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-field-trial-config --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-dev-shm-usage --force-color-profile=srgb --font-render-hinting=none --hide-scrollbars --mute-audio --password-store=basic --headless=new"
-// The browser talks on descriptors 3 and 4, next to the three every program has.
-const ON_PIPES: str = r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#
+// Makes the private profile $0. The browser talks on descriptors 3 and 4, next to the three every program has.
+const ON_PIPES: str = r#"mkdir -m 700 "$0" && exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#
 
 fn play_failed(says: str) -> Fault {
     Fault { code: "play_failed", says: says.clone(), hint: "Check the inputs and project prerequisites. No capture from this call can be accepted." }
@@ -51,13 +51,14 @@ struct Browser {
 fn Browser.start(program: str, flags: [str], vars: Map<str, str>, deadline: u64) -> Browser needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     let profile = "${vars.get("TMPDIR") ?? "/tmp"}/b3d-chrome-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
     let cmd = std.sys.command("/bin/sh")
-    cmd.args = ["-c", ON_PIPES, "sh", program.clone()]
+    cmd.args = ["-c", ON_PIPES, profile.clone(), program.clone()]
     for f in BROWSER_FLAGS.split(" ") { cmd.args.push(f.clone()) }
     for f in flags { cmd.args.push(f.clone()) }
     cmd.args.push("--user-data-dir=$profile")
     cmd.args.push("about:blank")
     cmd.env = .Some(entries(vars))
-    try { std.sys.Fs.create_dir(profile)? } catch { std.sys.IoError { .. } => fail play_failed("Cannot create a browser profile in $profile") }
+    // Bounds writes too, when a stuck browser stops reading. Zero would mean no limit.
+    cmd.timeout_ns = std.num.max(deadline.saturating_sub(std.sys.Clock.now()), 1)
     let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => {
         let _ = try std.sys.Fs.remove_tree(profile)
         fail play_failed("Cannot start $program")
@@ -67,8 +68,9 @@ fn Browser.start(program: str, flags: [str], vars: Map<str, str>, deadline: u64)
 fn entries(vars: Map<str, str>) -> Vec<str> { ["$k=$v" for (k, v) in vars.entries()] }
 
 fn Browser.quit(move b: Browser) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
-    let _ = try b.post("Browser.close", .Null)
     let Browser { child, profile, .. } = move b
+    // One attempt that cannot block. A stuck browser is killed below.
+    let _ = try child.write_some("{\"id\":0,\"method\":\"Browser.close\"}\0")
     let _ = try child.wait_within(5 * SECOND)
     // Helpers can outlive the main process. The group holds only our browser.
     child.abort()
@@ -98,7 +100,11 @@ priv fn Browser.gone(mut b: Browser) -> Fault {
 }
 /// Reads once and files every complete message.
 priv fn Browser.pump(mut b: Browser, by: u64) needs { std.sys.Clock } fails { Fault } {
-    let got = try { b.child.read_stdout_within(mut b.inbox, by.saturating_sub(std.sys.Clock.now()))? } catch {
+    if b.crashed { fail browser_failed("The page crashed") }
+    let now = std.sys.Clock.now()
+    // A page that keeps sending events must not outlast the limit.
+    if now >= by { fail browser_failed("The browser stopped responding") }
+    let got = try { b.child.read_stdout_within(mut b.inbox, by - now)? } catch {
         std.sys.IoError { kind, .. } => fail if kind == .TimedOut { browser_failed("The browser stopped responding") } else { b.gone() }
     }
     if got == 0 { fail b.gone() }
@@ -136,20 +142,19 @@ priv fn Browser.reply(mut b: Browser, id: u64, by: u64) -> std.json.Value needs 
             if at(m, "error").is_object() { fail play_failed("The browser refused: ${word(at(m, "error"), "message")}") }
             return at(m, "result")
         }
-        if b.crashed { fail browser_failed("The page crashed") }
         b.pump(by)?
     }
 }
-fn Browser.call(mut b: Browser, method: str, params: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+/// Waits until the deadline, or until `by` when that is given.
+fn Browser.call(mut b: Browser, method: str, params: std.json.Value, by: u64 = 0) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
     let id = b.post(method, params)?
-    b.reply(id, b.deadline)?
+    b.reply(id, if by == 0 { b.deadline } else { by })?
 }
 /// The earlier of `seconds` from now and the deadline.
-priv fn Browser.within(b: Browser, seconds: u64) -> u64 needs { std.sys.Clock } { std.num.min(b.deadline, std.sys.Clock.now() + seconds * SECOND) }
+fn Browser.within(b: Browser, seconds: u64) -> u64 needs { std.sys.Clock } { std.num.min(b.deadline, std.sys.Clock.now() + seconds * SECOND) }
 
 fn Browser.version(mut b: Browser) -> str needs { std.sys.Clock } fails { Fault } {
-    let id = b.post("Browser.getVersion", .Null)?
-    let parts = word(b.reply(id, b.within(30))?, "product").split("/")
+    let parts = word(b.call("Browser.getVersion", .Null, b.within(30))?, "product").split("/")
     parts[parts.len() - 1].clone()
 }
 
@@ -158,8 +163,8 @@ fn js_value(v: std.json.Value) -> std.json.Value fails { Fault } {
     at(at(v, "result"), "value")
 }
 /// Calls the JavaScript function `js` in the page and waits for its promise.
-fn Browser.evaluate(mut b: Browser, js: str, arg: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
-    js_value(b.call("Runtime.evaluate", obj().put("expression", text("($js)(${arg.encode()})")).put("awaitPromise", flag(true)).put("returnByValue", flag(true)).done())?)?
+fn Browser.evaluate(mut b: Browser, js: str, arg: std.json.Value, by: u64 = 0) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    js_value(b.call("Runtime.evaluate", obj().put("expression", text("($js)(${arg.encode()})")).put("awaitPromise", flag(true)).put("returnByValue", flag(true)).done(), by)?)?
 }
 
 /// Prepares the page: 1280x720, offline, focused and with normal motion.
@@ -182,28 +187,25 @@ fn Browser.init(mut b: Browser, js: str) needs { std.sys.Clock } fails { Fault }
 fn Browser.open(mut b: Browser, url: str, hash: str, body: [u8]) needs { std.sys.Clock } fails { Fault } {
     let by = b.within(45)
     let pattern = url.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?")
-    let _ = b.call("Fetch.enable", obj().put("patterns", list([obj().put("urlPattern", text(pattern)).done()])).done())?
+    let _ = b.call("Fetch.enable", obj().put("patterns", list([obj().put("urlPattern", text(pattern)).done()])).done(), by)?
     b.loaded = false
     let going = b.post("Page.navigate", obj().put("url", text("$url$hash")).done())?
     while b.paused == "" && !b.replies.contains(going) { b.pump(by)? }
     if b.paused != "" {
         let html = list([obj().put("name", text("Content-Type")).put("value", text("text/html")).done()])
-        let _ = b.call("Fetch.fulfillRequest", obj().put("requestId", text(b.paused)).put("responseCode", count(200)).put("responseHeaders", html).put("body", text(std.enc.base64_str(body, std.enc.Base64.Standard))).done())?
+        let _ = b.call("Fetch.fulfillRequest", obj().put("requestId", text(b.paused)).put("responseCode", count(200)).put("responseHeaders", html).put("body", text(std.enc.base64_str(body, std.enc.Base64.Standard))).done(), by)?
         b.paused = ""
     }
     let went = word(b.reply(going, by)?, "errorText")
     if went != "" { fail play_failed("Cannot open the game: $went") }
-    let _ = b.call("Fetch.disable", .Null)?
-    while !b.loaded {
-        if b.crashed { fail browser_failed("The page crashed") }
-        b.pump(by)?
-    }
+    let _ = b.call("Fetch.disable", .Null, by)?
+    while !b.loaded { b.pump(by)? }
 }
 
 /// A visible button with the name Chromium exposes to assistive technology.
 struct PageButton { name: str, text: str, disabled: bool, handle: str }
-priv fn Browser.on(mut b: Browser, handle: str, js: str) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
-    js_value(b.call("Runtime.callFunctionOn", obj().put("objectId", text(handle)).put("functionDeclaration", text(js)).put("awaitPromise", flag(true)).put("returnByValue", flag(true)).done())?)?
+priv fn Browser.on(mut b: Browser, handle: str, js: str, by: u64 = 0) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    js_value(b.call("Runtime.callFunctionOn", obj().put("objectId", text(handle)).put("functionDeclaration", text(js)).put("awaitPromise", flag(true)).put("returnByValue", flag(true)).done(), by)?)?
 }
 fn Browser.buttons(mut b: Browser) -> Vec<PageButton> needs { std.sys.Clock } fails { Fault } {
     let page = at(at(b.call("Runtime.evaluate", obj().put("expression", text("document")).done())?, "result"), "objectId")
@@ -222,7 +224,7 @@ fn Browser.buttons(mut b: Browser) -> Vec<PageButton> needs { std.sys.Clock } fa
     }
     found
 }
-fn one_line(s: str) -> str { std.text.join([w.clone() for w in s.replace("\n", " ").replace("\t", " ").replace("\u{a0}", " ").split(" ") if w != ""], " ") }
+fn one_line(s: str) -> str { std.text.join([w.clone() for w in s.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("\u{a0}", " ").split(" ") if w != ""], " ") }
 
 priv fn Browser.mouse(mut b: Browser, kind: str, point: std.json.Value) needs { std.sys.Clock } fails { Fault } {
     let button = kind != "mouseMoved"
@@ -245,7 +247,7 @@ fn Browser.press(mut b: Browser, button: PageButton) needs { std.sys.Clock } fai
             if (before.join() === now.join() && this.contains(hit)) return now;
         }
         return null;
-    }"#)?
+    }"#, b.within(10))?
     if point.is_null() { fail play_failed("Covered or moving button: ${button.name}") }
     b.click(point)?
 }

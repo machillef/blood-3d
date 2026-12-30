@@ -122,7 +122,8 @@ priv fn Playtest.run(t: Playtest, words: [str]) -> Ran needs { std.sys.Clock, st
     }
     if ran.truncated { fail play_failed("${words[0]} printed more than 2 MiB") }
     let .Code { code } = ran.status else { fail play_failed("${words[0]} was stopped") }
-    if code == 127 { fail play_failed("Install ${words[0]} or put it on PATH") }
+    // Status 127 can also come from inside the build script.
+    if code == 127 && std.text.from_utf8_lossy(ran.stderr.view_of()).starts_with("env:") { fail play_failed("Install ${words[0]} or put it on PATH") }
     Ran { ok: code == 0, out: std.text.from_utf8_lossy(ran.stdout.view_of()), err: std.text.from_utf8_lossy(ran.stderr.view_of()) }
 }
 priv fn needs_clang(output: str) fails { Fault } {
@@ -164,7 +165,7 @@ priv fn Playtest.workspace(t: Playtest) -> std.json.Value needs { std.sys.Fs, st
     let words = compiler.split(" ")
     if version == "" || words.len() < 2 || words[1] != version { fail play_failed("Expected Blood $version; found $compiler") }
     let locked = t.run(["blood", "pkg", "fetch", "--offline", "--frozen"])?
-    if !locked.ok { fail play_failed("Prepare the matching package.lock and offline cache: ${locked.err}${locked.out}") }
+    if !locked.ok { fail play_failed("Prepare the matching package.lock and offline cache: ${last_bytes("${locked.err}${locked.out}", 4000)}") }
     (move out).put("compiler", text(compiler)).put("lockSha256", text(sha256_hex(file_text("package.lock")?))).done()
 }
 
@@ -203,8 +204,9 @@ struct Script { scripted: Vec<ReplayMove>, pages: Vec<std.json.Value>, stops: Ve
 fn read_script(args: std.json.Value) -> Script needs { std.sys.Fs } fails { Fault } {
     let pages = items(at(args, "actions"))
     if pages.len() > 0 {
-        let (scripted, stops): (Vec<ReplayMove>, Vec<u64>) = ([], [0])
+        let stops: Vec<u64> = [0]
         for step in pages {
+            if step is .Object { values, .. } { for i in 0..values.len() { if values.get(i).is_null() { fail play_failed("Unexpected null in actions") } } }
             for field in ["move", "pointer"] {
                 let xy = at(step, field)
                 if xy.is_null() { continue }
@@ -213,11 +215,9 @@ fn read_script(args: std.json.Value) -> Script needs { std.sys.Fs } fails { Faul
             let (click, key) = (at(step, "click"), at(step, "key"))
             if !click.is_null() && (one_line(click.as_str() ?? "") == "" || (click.as_str() ?? "").len() > 150) { fail play_failed("Expected a button name") }
             if !key.is_null() && !page_key(key.as_str() ?? "") { fail play_failed("Unsupported key") }
-            let ticks = whole(step, "ticks", 0)
-            scripted.push(ReplayMove { ticks, keys: [], mouse: math.Vec2.new(0.5, 0.5), click: 0 })
-            stops.push(stops[stops.len() - 1] + ticks)
+            stops.push(stops[stops.len() - 1] + whole(step, "ticks", 0))
         }
-        return Script { scripted, pages, stops, digest: sha256_hex("actions:${at(args, "actions").encode()}") }
+        return Script { scripted: [], pages, stops, digest: sha256_hex("actions:${at(args, "actions").encode()}") }
     }
     let input = word(args, "keys")
     let path = word(args, "script")
@@ -245,7 +245,7 @@ fn Hands.until(mut h: Hands, script: [ReplayMove], span: u64) -> std.json.Value 
         let m = script[h.move_index]
         let ticks = std.num.min(left, m.ticks - h.used)
         let o = obj().put("ticks", count(ticks)).put("down", list([count(k.to_u64()) for k in m.keys if !h.held.contains(k)])).put("up", list([count(k.to_u64()) for k in h.held if !m.keys.contains(k)]))
-        if h.used == 0 {
+        if h.used == 0 && m.aimed {
             o = (move o).put("pointer", list([exact(m.mouse.x), exact(m.mouse.y)]))
             if m.click > 0 { o = (move o).put("button", count(if m.click == 1 { 0 } else { 2 })) }
         }
@@ -270,20 +270,23 @@ priv fn desktop_gpu() -> bool needs { std.sys.Fs } {
 priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     let (subjects, pairs) = (word(args, "inspect"), at(args, "pairs").as_bool() == .Some(true))
     if pairs && subjects == "" { fail play_failed("pairs requires inspect") }
+    if subjects != "" && subjects.split(",").contains("") { fail play_failed("Expected node IDs in inspect") }
     let script = read_script(args)?
     let name = manifest_value(file_text("game/package.blood")?, "name")
+    if !package_name(name) { fail play_failed("Expected a package name in game/package.blood") }
     let workspace = t.workspace()?
     let program = find_browser(t.vars)?
     let gpu = std.text.ascii_lower_str(t.vars.get("B3D_GPU") ?? "")
     let software = (t.vars.get("B3D_SOFTWARE") ?? "") != ""
     if gpu == "" && !software && desktop_gpu() { gpu = "auto" }
     let hardware = gpu != "" && !software
+    if hardware && gpu != "auto" && !pci_id(gpu) { fail play_failed("Expected B3D_GPU=auto or vendor:device in PCI hex") }
 
     // Repack always includes current assets. The builder refuses stale compiled inputs.
     let built = t.run(["engine/tools/build.sh", "--game", name.clone(), "web", "--repack"])?
     if !built.ok && built.out.contains("\"stale_build\"") { built = t.run(["engine/tools/build.sh", "--game", name.clone(), "web"])? }
     needs_clang(built.err)?
-    if !built.ok { fail play_failed("Build failed: ${built.out} ${built.err}") }
+    if !built.ok { fail play_failed("Build failed: ${last_bytes("${built.err}\n${built.out}", 4000)}") }
     let made = (try std.json.Value.parse(built.out)).ok() ?? .Null
     let path = "dist/$name.html"
     let html = try { std.sys.Fs.read(path)? } catch { _ => fail play_failed("Cannot read $path") }
@@ -347,7 +350,7 @@ priv fn record(mut b: Browser, script: Script, html: [u8], url: str, subjects: s
     if !paged { b.init(DEAF)? }
     b.open(url, "#manual", html)?
     if !paged { let _ = b.evaluate(NO_HOVER, .Null)? }
-    let ready = b.evaluate(READY, .Null)?.as_bool() == .Some(true)
+    let ready = b.evaluate(READY, .Null, b.within(50))?.as_bool() == .Some(true)
     b.no_errors()?
     if !ready { fail play_failed("The game did not start within 45 seconds") }
     let info = b.evaluate(SETUP_PAGE, .Null)?
@@ -374,8 +377,8 @@ priv fn record(mut b: Browser, script: Script, html: [u8], url: str, subjects: s
             recipient = b.evaluate(HIT, point)?
             if input.get_view("pointer").is_some() { b.click(point)? }
         }
-        let steps = hands.until(script.scripted, script.stops[i] - if i > 0 { script.stops[i - 1] } else { 0 })
-        if paged { steps = list([obj().put("ticks", at(s, "ticks")).put("down", list([])).put("up", list([])).done() for s in items(steps)]) }
+        let span = script.stops[i] - if i > 0 { script.stops[i - 1] } else { 0 }
+        let steps = if !paged { hands.until(script.scripted, span) } else { list([obj().put("ticks", count(span)).put("down", list([])).put("up", list([])).done()]) }
         let release = if i == last { [count(k.to_u64()) for k in hands.held] } else { [] }
         let drawn = b.evaluate(ADVANCE, obj().put("steps", steps).put("release", list(release)).done())?
         if key != "" { b.key(key, false)? }
@@ -436,10 +439,25 @@ fn confirmed_gpu(info: std.json.Value, renderer: str, expected: str) -> std.json
     let pci = "${hex4(whole(device, "vendorId", 0))}:${hex4(whole(device, "deviceId", 0))}"
     let (webgl, drew) = (word(at(gpu, "featureStatus"), "webgl"), word(at(gpu, "auxAttributes"), "glRenderer"))
     let soft = for name in "swiftshader llvmpipe lavapipe softpipe software swrast warp virgl virtual unknown".split(" ") { if std.text.ascii_lower_str("$renderer $drew").contains(name) { break true } } else { false }
-    if vendor == "" || pci != expected || webgl != "enabled" || soft || !renderer.starts_with("ANGLE ($vendor, ") || !drew.starts_with("ANGLE ($vendor, ") {
+    let real = drew.contains("OpenGL") || drew.contains("Vulkan")
+    // The page's name for the card leaves out the closing details of the driver.
+    let same = renderer != "" && drew.starts_with(renderer[0..renderer.len() - 1])
+    if vendor == "" || whole(device, "deviceId", 0) == 0 || pci != expected || webgl != "enabled" || soft || !real || !same || !renderer.starts_with("ANGLE ($vendor, ") || !drew.starts_with("ANGLE ($vendor, ") {
         fail play_failed("Hardware WebGL2 unconfirmed: $renderer ($pci, expected $expected)")
     }
     obj().put("device", device).put("pci", text(pci)).put("webgl", text(webgl)).put("glRenderer", text(drew)).put("hardware", flag(true)).done()
+}
+fn pci_id(s: str) -> bool {
+    s.len() == 9 && (for i in 0..9 {
+        let c = s.byte(i)
+        if !(if i == 4 { c == ':' } else { c >= '0' && c <= '9' || c >= 'a' && c <= 'f' }) { break false }
+    } else { true })
+}
+fn package_name(s: str) -> bool {
+    s != "" && s.byte(0) >= 'a' && s.byte(0) <= 'z' && (for i in 0..s.len() {
+        let c = s.byte(i)
+        if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') { break false }
+    } else { true })
 }
 priv fn hex4(n: u64) -> str {
     let out = std.bytes.Bytes.new()
