@@ -19,7 +19,16 @@ fn skills() -> Vec<Skill> {
    write the action and its test in `game/rules` yourself. Use `play` for
    builds, browser input and rule tests. Keep expected outcomes in the game.
 3. Call `play` with `{"actions":[{"ticks":1}]}` to see the opening controls.
-   Each call starts fresh. Try `{"explore":{"steps":4,"routes":3}}` for
+   Add a click by visible name, a key hold or a pointer action. Check
+   `frames[].game` and the page. Over MCP set `live:true` to see the last
+   picture and continue the game in the next live call. After a code
+   change use `from` with a prior tick. Check `live.same` when that tick
+   was already sampled. For exploration, progress, timing, repair or
+   states, use fresh calls without `live`. These close the live game.
+   Try `{"explore":{"diagnose":true,"budget":48}}` to investigate the
+   visible choices. Look at `diagnosis.status`, `reproduced`, `witness`
+   and `reference`. A hypothesis needs a game rule to establish intent.
+   Try `{"explore":{"steps":4,"routes":3}}` for
    alternatives. Add `states:true` to skip saving pictures. Repeat without
    it for `sequence`. Read `walk.routes`, `waiting` and `untried`. Choose stable
    `fields` from the observed game, e.g. `["phase"]`. Allow enough ticks per
@@ -46,6 +55,11 @@ fn skills() -> Vec<Skill> {
    Use `stable:true` instead of `to` when the field must stay unchanged.
    A missed deadline alone cannot prove a softlock. Pass `progress.replay`
    back to `play` after a fix.
+   With a trusted packed scene from an earlier good build, try
+   `{"explore":{"steps":3,"ticks":90,"routes":2},"repair":{"reference":"build/approved.json"}}`.
+   Only one hidden leaf can be restored. Read `repair.status`, the
+   proposal, both route checks and restoration hashes. The trial leaves
+   source files alone. Other repairs need explicit measurement rules.
 4. For precise replay use `keys` or a listed `script` with `at` offsets. These
    bypass page controls. Use `inspect:"@tracked"` for actor checks. Pass the
    returned `sequence` object to `sequence`, keeping ticks and both digests.
@@ -95,7 +109,8 @@ Rendering needs Vulkan. Verify the imported asset in its game as well.
 
 On a read-only server, inspect and preview without `out` and say that
 changes are off.
-Call `guide` without arguments for units and examples. Use `inspect` on
+Call `guide` without arguments for units and examples, and with a change
+such as `add` or `camera` as `topic` for its arguments. Use `inspect` on
 existing JSON or `open` with `new:true` for a new path. Pass the path as
 `scene`. Try an `edit` batch with `dry:true`, review the findings, then
 apply the approved changes without `dry`. Check `validate` for errors and
@@ -113,10 +128,50 @@ handoff use `export` with a new `out` path and `preset` set to `unreal` or
 
 fn Skill.uri(s: Skill) -> str { "skill://blood-3d/${s.name}/SKILL.md" }
 fn Skill.markdown(s: Skill) -> str { "---\nname: ${s.name}\ndescription: ${s.description}\n---\n${s.body}" }
-fn Skill.entry(s: Skill) -> std.json.Value {
-    let bytes = std.bytes.of_str(s.markdown())
-    let file = obj().put("uri",text(s.uri())).put("size",count(bytes.len()))
-        .put("digest",text("sha256:${std.enc.hex_str(std.crypto.sha256(bytes))}")).done()
-    let front = obj().put("name",text(s.name)).put("description",text(s.description)).done()
-    obj().put("uri",text(s.uri())).put("frontmatter",front).put("resources",list([file])).done()
+
+fn skill_registry() -> mcp.skills.Registry fails { Fault } {
+    try {
+        let registry = mcp.skills.Registry.new()?
+        for s in skills() {
+            let uri = s.uri()
+            let markdown = s.markdown()
+            let bytes = std.bytes.of_str(markdown)
+            let frontmatter = mcp.JsonObject.from_value(
+                obj().put("name", text(s.name)).put("description", text(s.description)).done(),
+            )?
+            let item = mcp.skills.SkillResource {
+                uri: uri.clone(),
+                digest: mcp.skills.digest_sha256(bytes),
+                size: bytes.len(),
+            }
+            registry.insert(mcp.skills.Skill {
+                uri,
+                frontmatter,
+                resources: .Manifest { items: [item] },
+            })?
+        }
+        registry
+    } catch {
+        mcp.Error { message, .. } => fail bad("skill registry error: $message")
+        mcp.skills.Error { message, .. } => fail bad("skill registry error: $message")
+    }
+}
+
+fn skill_resources() -> Vec<mcp.Resource> {
+    [
+        mcp.Resource {
+            uri: s.uri(),
+            name: s.name.clone(),
+            description: .Some(s.description.clone()),
+            mime_type: .Some("text/markdown"),
+        }
+        for s in skills()
+    ]
+}
+
+fn skill_markdown(uri: str) -> Option<str> {
+    for s in skills() {
+        if s.uri() == uri { return .Some(s.markdown()) }
+    }
+    .None
 }

@@ -1,8 +1,21 @@
 /// Commands through both doors, in a file system kept in memory.
 namespace b3d
 
+fn mcp_exchange(mut srv: McpServer, mut s: Session, msg: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
+    let (ev, frames) = mcp.testing.feed_one(mut srv.protocol, msg)
+    if move ev is .Some(event) {
+        let live = Live.new()
+        srv.handle_event(mut s, mut live, move event)
+        live.quit()
+        let extra = srv.protocol.take_outbound()
+        for f in move extra { frames.push(f.bytes.view_of().to_vec()) }
+    }
+    if frames.is_empty() { .Null } else { js(std.text.from_utf8_lossy(frames[0])) }
+}
 fn send(mut s: Session, name: str, args: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } {
-    let answer = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")) ?? .Null
+    let .Ok(srv) = (try McpServer.new(s.read_only)) else { return .Null }
+    let _ = mcp.testing.ready_session(mut srv.protocol)
+    let answer = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}")
     let result = at(answer, "result")
     js(word(at(result, "content").at(0) ?? .Null, "text"))
 }
@@ -105,23 +118,25 @@ test "the tool table is sound" {
         let empty = send(mut s,"guide",r#"{"topic":"project"}"#)
         assert at(empty,"playEnabled").as_bool() == .Some(false) && at(empty,"missing").len() > 0
         assert word(at(send(mut s,"play",r#"{"test":"sample"}"#),"error"),"code") == "play_unavailable"
-        let listed = at(at(respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")) ?? .Null, "result"), "tools")
+        let srv = McpServer.new(false)?
+        let _ = mcp.testing.ready_session(mut srv.protocol)
+        let listed = at(at(mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"), "result"), "tools")
         let shared = tools()
-        assert listed.len() == shared.len()
+        assert listed.len() == shared.len() - CHANGES.len()
         assert std.text.join([t.name.clone() for t in table(OPEN)], " ") == "watch view capture"
         assert std.text.join([t.name.clone() for t in shared], " ") == "guide open inspect edit add update remove transform camera light environment step validate render turnaround filmstrip audit save export pace play sequence usage"
         for t in shared {
             assert t.says.len() > 10 && !t.says.contains("'do'")
             for a in t.args { let k = a.kind; assert a.says.len() > 4 && (k == "text" || k == "number" || k == "flag" || k == "vec" || k == "list" || k == "object") }
         }
-        assert respond(mut s, js("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")).is_none()
-        assert at(respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"nope\"}")) ?? .Null, "error").is_object()
-        assert at(at(respond(mut s, .Null) ?? .Null, "error"), "code").as_i64() == .Some(-32600)
-        // Explicit null id is a request, unknown protocol falls back, and audit is read-only.
-        let ping_null = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")) ?? .Null
-        assert ping_null.get_view("id").is_some() && at(ping_null, "result").is_object()
-        let init = respond(mut s, js("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"9999-01-01\"}}")) ?? .Null
-        assert word(at(init, "result"), "protocolVersion") == "2025-06-18"
+        assert at(mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"nope\"}"), "error").is_object()
+        assert at(at(mcp_exchange(mut srv, mut s, "null"), "error"), "code").as_i64() == .Some(-32600)
+        // Explicit null id is rejected per JSON-RPC/MCP spec, unknown protocol negotiates 2025-11-25, and audit is read-only.
+        let ping_null = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")
+        assert at(at(ping_null, "error"), "code").as_i64() == .Some(-32600)
+        let fresh = McpServer.new(false)?
+        let init = mcp_exchange(mut fresh, mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"9999-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"0.1\"}}}")
+        assert word(at(init, "result"), "protocolVersion") == "2025-11-25"
         let caps = at(at(init, "result"), "capabilities")
         assert at(caps, "tools").is_object() && at(caps, "resources").is_object()
         assert at(at(caps, "extensions"), "io.modelcontextprotocol/skills").is_object()
@@ -301,6 +316,8 @@ test "the ground grid of a solid misses no surface" {
 test "watch and view have help, and only the command line has them" {
     assert help(door("watch")?).contains("  passes number") && help(door("watch")?).contains("  times number") && help(door("view")?).contains("Drag to turn")
     assert door("add")?.args.len() == tool("add")?.args.len() && (try tool("watch")).ok().is_none() && (try door("fly")).ok().is_none()
+    let props = at(schema(tool("transform")?), "properties")
+    assert at(at(props, "grow"), "anyOf").len() == 2 && at(at(props, "move"), "minItems").as_u64() == .Some(3)
 }
 
 test "local shadow clusters cover every triangle once and preserve the colour indices" {

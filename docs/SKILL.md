@@ -65,7 +65,7 @@ the generated game. Other games define their own inputs and outcomes.
 Require four gems and `won` at 435, then `play` with zero gems on restart.
 Read `status` for tests: an empty selection is inconclusive.
 
-Every browser call starts afresh, repacks current assets or rebuilds stale
+Without `live`, every browser call starts afresh, repacks current assets or rebuilds stale
 compiled inputs offline and writes `build/play-*/report.json` and PNGs.
 Use `actions:[{"ticks":1}]` to discover visible buttons, then replay the
 entire prefix with an additional action. Real browser events use a manually
@@ -74,6 +74,28 @@ click); `key` holds one lowercase letter, digit, arrow key, Space, Escape,
 Tab or Enter for the step. A target or click alone cannot verify an outcome.
 Check `frames[].game` and the displayed result. `keys` and `script` inject
 deterministic input, so they cannot validate page event routing.
+
+Over MCP, use `"live":true` with explicit actions to keep the game open
+between calls. Here is a short example.
+
+```json
+[
+  {"name":"play","arguments":{"live":true,"actions":[{"key":"a","ticks":60}]}},
+  {"name":"play","arguments":{"live":true,"actions":[{"key":"w","ticks":125}]}},
+  {"name":"play","arguments":{"live":true,"from":60,"actions":[{"key":"d","ticks":30}]}}
+]
+```
+
+Each answer holds the last picture. The third call builds the current code,
+repeats the first 60 ticks of input and tries something else from there. Use it
+after a fix to return to the moment before a fault. `live.same` is false if the
+game no longer stands as it did at that tick. `from` 0 starts over. A call that
+fails drops only its own input. The game closes with a browser `play` without
+`live`, with the server, or after an hour.
+
+Omit `live` for exploration, timing, progress checks, repairs and
+state-only captures. These need fresh inputs or do not return pictures.
+Use the recorded actions to switch between the two workflows.
 
 For a short unscripted walk use `play` with `{"explore":{"steps":4}}`.
 An optional `actions` prefix puts the game at a decision point. For example,

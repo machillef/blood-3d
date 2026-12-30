@@ -39,6 +39,13 @@ virtual machine for code you do not trust.
 
 Scenes and export manifests never replace an existing file that Blood 3D did not write.
 
+## Scene changes
+
+`edit` makes every scene change. Call `guide` with `{"topic":"add"}`, or `update`,
+`remove`, `transform`, `camera`, `light` or `environment`, for the arguments of one.
+The tools with those names are no longer listed, which halves what your agent
+reads at the start. Clients that still call them get an answer.
+
 ## What `play` needs
 
 | Action | Programs |

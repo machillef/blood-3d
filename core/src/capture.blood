@@ -202,8 +202,15 @@ fn cue_field(args: std.json.Value) -> str fails { Fault } {
     field
 }
 
-/// Both branch discovery and capture open the exact bytes the caller hashed.
-fn open_game(mut b: Browser, take: Take, html: [u8], url: str, dir: str, paged: bool) -> (str,std.json.Value,Obj) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+/// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields, the frames and the checkpoint.
+fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let info = b.begin(take, script.pages.len() > 0 || !script.explore.is_null(), html, url, dir)?
+    let (seen, frames, checkpoint) = b.play_on(mut walk, take, script, 0, dir)?
+    (joined(info, seen), frames, checkpoint)
+}
+
+/// Opens the game at tick zero and returns what the page says about itself. `paged` leaves real page input on.
+fn Browser.begin(mut b: Browser, take: Take, paged: bool, html: [u8], url: str, dir: str) -> std.json.Value needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let version = b.version()?
     b.open_page(take.width, take.height, take.reduced)?
     if !paged { b.init(DEAF, .Null)? }
@@ -231,8 +238,7 @@ fn open_game(mut b: Browser, take: Take, html: [u8], url: str, dir: str, paged: 
         }
         shown = (move shown).put("gpu", gpu)
     }
-
-    (version,info,move shown)
+    joined(info, (move shown).put("browser", text(version)).put("bytes", count(html.len())).done())
 }
 
 /// Send page input through Chrome. The caller advances time and releases held keys.
@@ -256,11 +262,21 @@ fn page_input(mut b: Browser, input: std.json.Value) -> std.json.Value needs { s
     recipient
 }
 
-/// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields, the frames and the checkpoint.
-fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+/// Gives the page one input and runs `steps`. Returns the state and what a pointer or click reached.
+fn Browser.act(mut b: Browser, input: std.json.Value, steps: std.json.Value, release: std.json.Value, first: std.json.Value, observe: std.json.Value = .Null) -> (std.json.Value, std.json.Value) needs { std.sys.Clock } fails { Fault } {
+    let recipient = page_input(mut b, input)?
+    let key = word(input, "key")
+    let drawn = b.evaluate(ADVANCE, obj().put("steps", steps.clone()).put("release", release.clone()).put("first", first.clone()).put("observe", observe.clone()).done())?
+    if key != "" { b.key(key, false)? }
+    (drawn, recipient)
+}
+fn idle(ticks: u64) -> std.json.Value { list([obj().put("ticks", count(ticks)).put("down", list([])).put("up", list([])).done()]) }
+
+/// Plays the script in an open game that stands at tick `base`, and saves the pictures in `dir`.
+fn Browser.play_on(mut b: Browser, mut walk: Walk, take: Take, script: Script, base: u64, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let pages = script.pages.clone()
     let paged = pages.len() > 0 || !script.explore.is_null()
-    let (version,info,shown) = open_game(mut b,take,html,url,dir,paged)?
+    let shown = obj()
     let (hands, frames, images, scenes): (Hands, Vec<std.json.Value>, Obj, Vec<std.json.Value>) = (Hands {}, [], obj(), [])
     let last = script.stops.len() - 1
     let tail = items(at(script.explore,"then_keys"))
@@ -274,17 +290,14 @@ fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8]
             } else { pages.push(next_action(mut walk,script.explore,frames[i-1])?) }
         }
         let input = if paged && i > 0 { pages[i - 1].clone() } else { std.json.Value.Null }
-        let recipient = page_input(mut b,input)?
-        let key = word(input,"key")
-        let span = script.stops[i] - if i > 0 { script.stops[i - 1] } else { 0 }
-        let steps = if !paged { hands.until(script.scripted, span) } else { list([obj().put("ticks", count(span)).put("down", list([])).put("up", list([])).done()]) }
+        let span = script.stops[i] - if i > 0 { script.stops[i - 1] } else { base }
+        let steps = if !paged { hands.until(script.scripted, span) } else { idle(span) }
         let release = if i == last { [count(k.to_u64()) for k in hands.held] } else { [] }
         // Page input needs the HUD and hit targets refreshed even when
         // the caller is only keeping states.
         let first = if take.views.len() > 0 { text(take.views[0]) } else if paged { text("lit") } else { std.json.Value.Null }
-        let drawn = b.evaluate(ADVANCE, obj().put("steps", steps).put("release", list(release)).put("first", first)
-            .put("observe",if i > script.after { text(script.observe) } else { .Null }).done())?
-        if key != "" { b.key(key, false)? }
+        let observe = if i > script.after { text(script.observe) } else { std.json.Value.Null }
+        let (drawn, recipient) = b.act(input, steps, list(release), first, observe)?
         let state = at(drawn, "state")
         if (at(state, "reducedMotion").as_bool() == .Some(true)) != take.reduced { fail play_failed("Rebuild the game with motion preferences") }
         if drawn.get_view("scene").is_some() { scenes.push(at(drawn, "scene")) }
@@ -395,8 +408,8 @@ fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8]
     b.no_errors()?
     let actions = list(move pages)
     let digest = if script.explore.is_null() { script.digest.clone() } else { sha256_hex("actions:${actions.encode()}") }
-    shown = (move shown).put("browser", text(version)).put("hud", flag(take.hud)).put("motion", text(if take.reduced { "reduced" } else { "normal" }))
-        .put("replaySha256", text(digest)).put("bytes", count(html.len()))
+    shown = (move shown).put("hud", flag(take.hud)).put("motion", text(if take.reduced { "reduced" } else { "normal" }))
+        .put("replaySha256", text(digest))
     if paged { shown = (move shown).put("actions", move actions) }
     if !script.explore.is_null() { shown = (move shown).put("explore",script.explore.clone()) }
     if take.subjects.len() > 0 { shown = (move shown).put("subjects", list([text(s) for s in take.subjects])) }
@@ -408,7 +421,7 @@ fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8]
     // The null stays: it says that no checkpoint was loaded.
     let saved_from = if take.load is .Some(value) { text(sha256_hex(value)) } else { std.json.Value.Null }
     let seen = (move shown).put("checkpointSha256", saved_from).put("sceneSizes", list(scenes)).put("imageSha256", (move images).done()).put("frames", list(frames.clone())).done()
-    (joined(info, seen), frames, checkpoint)
+    (seen, frames, checkpoint)
 }
 fn numbered(view: str, i: u64) -> str { lit_png(i).replace("lit-", "$view-") }
 fn put_in(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value { merged(v, obj().put(key, x.clone()).done()) }

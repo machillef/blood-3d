@@ -1,7 +1,7 @@
 /// The command line: turns words into the arguments of a command, runs it, and prints its JSON.
 namespace b3d
 
-pub const VERSION: str = "0.1.0"
+pub const VERSION: str = "0.1.1"
 const USAGE: str = "blood-3d COMMAND [FILE] [--option value ...]    Details: blood-3d COMMAND --help
 
   Model     blood-3d inspect actor.glb
@@ -42,7 +42,7 @@ pub fn command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
             if args[1] == "--help" || args[1] == "-h" { return say("blood-3d mcp [--read-only]\n\nMCP server on stdin and stdout for the current directory. It runs with your permissions.\n--read-only leaves out every tool that writes files or runs project code.\nTo connect an agent, use blood-3d install-mcp.\n", 0) }
             return sorry("bad_argument", "mcp takes only --read-only", "Run: blood-3d mcp")
         }
-        return serve(read_only)
+        return sorry("bad_command", "mcp is served by the blood-3d CLI", "Run: blood-3d mcp")
     }
     if wants_help(args) { return about_one(args[0]) }
     let began = std.sys.Clock.now()
@@ -61,8 +61,12 @@ pub fn command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
             return say("${report.encode()}\n", 0)
         }
         let given = with_picture(args[0], read_args(tool(args[0])?, args)?)
-        let reply = dispatch(mut s, args[0], given)?
-        let out = if args[0] == "guide" && given.get_view("topic").is_none() { word(reply.data,"guide") } else { pretty(reply.data) }
+        if args[0] == "play" && at(given, "live").as_bool() == .Some(true) { fail bad("play: live keeps a game open between calls, which only the MCP server can do") }
+        let live = Live.new()
+        let answer = try dispatch(mut s, mut live, args[0], given)
+        live.quit()
+        let reply = answer?
+        let out = if args[0] == "guide" && word(given, "topic") != "project" { word(reply.data,"guide") } else { pretty(reply.data) }
         s.log.note("cli", args[0], began, "")
         say(out, 0)
     } catch { Fault { code, says, hint } => { s.log.note("cli", args[0], began, code); sorry(code, says, hint) } }

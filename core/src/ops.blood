@@ -12,7 +12,7 @@ pub struct Session {
 }
 pub fn Session.new() -> Session { Session { lib: Library.new(), sent: Sent.new(), log: Log {} } }
 
-fn Session.here() -> Session needs { std.sys.Env, std.sys.Fs } {
+pub fn Session.here() -> Session needs { std.sys.Env, std.sys.Fs } {
     let s = Session.new()
     s.log = Log.here()
     s.vars = play_vars()
@@ -61,7 +61,7 @@ priv fn reads_only(name: str, args: std.json.Value) fails { Fault } {
 
 const WIDE: f32 = 16.0 / 9.0
 
-fn dispatch(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } fails { Fault } {
+fn dispatch(mut s: Session, mut live: Live, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } fails { Fault } {
     if s.read_only { reads_only(name, args)? }
     if name != "play" { return run(mut s,name,args)? }
     fits(args,tool(name)?,"")?
@@ -73,7 +73,7 @@ fn dispatch(mut s: Session, name: str, args: std.json.Value) -> Reply needs { st
     if at(project,"playEnabled").as_bool() != .Some(true) {
         fail Fault { code: "play_unavailable", says: word(project,"start"), hint: "Call guide with topic project for missing files." }
     }
-    play_game(args, root, s.vars)?
+    play_game(args, root, s.vars, mut live)?
 }
 
 pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, Gpu } fails { Fault } {
@@ -81,7 +81,8 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
     let path = word(args, "scene")
     if name == "guide" {
         if word(args,"topic") == "project" { return Reply { data: project_guide(s.read_only) } }
-        if args.get_view("topic").is_some() { fail bad("guide: use topic project or omit topic for scene help") }
+        if is_change(word(args, "topic")) { return Reply { data: obj().put("guide", text(change_help(word(args, "topic"))?)).done() } }
+        if args.get_view("topic").is_some() { fail bad("guide: use topic project, the name of a change such as add, or omit topic for scene help") }
         return Reply { data: obj().put("guide", text(guide())).done() }
     }
     if name == "play" {

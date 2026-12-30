@@ -8,7 +8,7 @@ pub struct Tool { pub name: str, pub says: str, pub args: Vec<Arg> }
 /// The commands from add to environment are also the changes that edit takes, named by "do".
 const TOOLS: str = "
 guide: Scene conventions, or discover a game with topic project.
-  topic text Use project for this working directory's game, assets, tests and play instructions.
+  topic text Use project for this working directory's game, assets, tests and play instructions. Use add, update, remove, transform, camera, light or environment for the arguments of that change in edit.
 open: Read a scene or create one with new.
   scene text! Path of the scene file, such as scenes/yard.json.
   new flag Start a new scene at this path. It refuses to replace a file.
@@ -18,7 +18,7 @@ inspect: Inspect scene nodes or GLB geometry, materials and clips.
   node text Only this node of the scene and what is below it.
 edit: Apply changes atomically and report new and resolved findings.
   scene text! Path of the scene file.
-  changes list! Changes in order: [{'do': 'add', 'id': 'post', 'shape': {'kind': 'box', 'size': [0.2, 2, 0.2]}}, {'do': 'transform', 'id': 'post', 'move': [1, 0, 0]}, ...]. Do is add, update, remove, transform, camera, light or environment, with the arguments of that command.
+  changes list! Changes in order: [{'do': 'add', 'id': 'post', 'shape': {'kind': 'box', 'size': [0.2, 2, 0.2]}}, {'do': 'transform', 'id': 'post', 'move': [1, 0, 0]}, ...]. Do is add, update, remove, transform, camera, light or environment. Call guide with that word as topic for its arguments.
   dry flag Try it and report, but leave the file as it was.
 add: Add a node. Use silhouette_priority for overlapping highlights.
   scene text! Path of the scene file.
@@ -187,6 +187,8 @@ play: Build and play the trusted external game here in offline Chromium, or run 
   joints list With inspect, capture 1 to 8 named glTF joints or sockets and their posed axes. Use ['*'] to list up to 64 per model.
   cue text With inspect @tracked, compare the marked HUD bar with its ordinary appearance. Name the game field that holds the selected track or zero.
   panel object With cue and inspect, check a HUD message on a game field value instead of a track. Example: cue 'phase', panel {'name':'menu','when':'won','contains':'Victory'}. Names: banner, hint, menu, status, stats, meter.
+  live flag With actions: keep the game open, so the next live call goes on from where it stands. Also returns the last picture. Omit explore, progress, timing, repair and states. MCP only. Browser play without live closes it.
+  from number With live: build the current code, repeat the input so far up to this tick and go on from there. 0 starts over. 'same' in the answer tells whether the game stands as it did before.
   pairs flag With inspect, capture again without the selected actors and without effects.
   clutter flag With inspect, compare the selected actors' contribution to the player view with and without the HUD. Use actors.clutter in sequence.
   test text Instead of browser play, run matching Blood game tests by name substring. Check status and counts.
@@ -273,6 +275,7 @@ Rain falls through a box. Its optional splash radius (0 to 2 metres) ripples wat
 5. validate. Fix errors. Look at warnings: move things, or list them in allow.
 6. render with 128 passes or more for the final picture.
 
+For every argument of a change, call guide with its name as topic, such as add for shapes and materials.
 Example changes:
 [{'do': 'add', 'id': 'table', 'shape': {'kind': 'cylinder', 'radius': 0.6, 'height': 0.7, 'bevel': 0.02}, 'material': {'color': '#8a5a3c'}},
  {'do': 'add', 'id': 'ball', 'position': [0.2, 0, 0], 'shape': {'kind': 'sphere', 'radius': 0.15}, 'material': {'color': '#d04030', 'roughness': 0.3}, 'on': 'table'},
@@ -387,7 +390,17 @@ pub fn help(t: Tool) -> str {
     if path != "" { out.push(" ${std.text.ascii_upper_str(path)}") }
     if t.args.len() > 0 { out.push(" [--argument value ...]") }
     out.push("\n\n${t.says}\n")
-    if t.args.len() > 0 { out.push("\nArguments, ! means required:\n") }
+    out.push(rows(t))
+    out
+}
+/// The arguments of one change for edit, where the scene is given once for all of them.
+pub fn change_help(name: str) -> str fails { Fault } {
+    let t = tool(name)?
+    t.args = [a.clone() for a in t.args if a.name != "scene"]
+    "{\"do\": \"$name\", ...} in the changes of edit\n\n${t.says}\n${rows(t)}"
+}
+priv fn rows(t: Tool) -> str {
+    let out = if t.args.len() > 0 { "\nArguments, ! means required:\n" } else { "" }
     for a in t.args {
         let head = "  ${a.name} ${a.kind}${if a.needed { "!" } else { "" }}"
         out.push(head)

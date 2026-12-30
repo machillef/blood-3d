@@ -33,7 +33,7 @@ def cli(*args, ok=True, **more):
 
 
 def mcp(calls, **more):
-    lines = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}, {"jsonrpc": "2.0", "method": "notifications/initialized"}]
+    lines = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0.1"}}}, {"jsonrpc": "2.0", "method": "notifications/initialized"}]
     lines += [{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": n, "arguments": a}} for i, (n, a) in enumerate(calls)]
     r = subprocess.run([PROGRAM, "mcp"], input="".join(json.dumps(x) + "\n" for x in lines), capture_output=True, text=True, timeout=120, **more)
     answers = [json.loads(x) for x in r.stdout.splitlines()]
@@ -1113,19 +1113,18 @@ class Doors(Program):
         text = subprocess.run([PROGRAM, "--help"], capture_output=True, text=True).stdout
         for example in ("inspect actor.glb", "render scene.json", "sequence report.json"):
             self.assertIn(f"blood-3d {example}", text)
-        listed = json.loads(subprocess.run([PROGRAM, "mcp"], input='{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n', capture_output=True, text=True).stdout)["result"]["tools"]
+        init_lines = (
+            '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0.1"}}}\n'
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+            '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n'
+        )
+        listed = json.loads(subprocess.run([PROGRAM, "mcp"], input=init_lines, capture_output=True, text=True).stdout.splitlines()[1])["result"]["tools"]
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
-        self.assertEqual(len(listed), 23)
+        self.assertEqual(len(listed), 16)
         self.assertFalse(next(t for t in listed if t["name"] == "play")["annotations"]["readOnlyHint"])
-        transform = next(t for t in listed if t["name"] == "transform")["inputSchema"]["properties"]
-        triple = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
-        self.assertEqual(transform["grow"]["anyOf"], [triple, {"type": "number"}])
-        self.assertEqual({k: transform["move"][k] for k in triple}, triple)
         for name in ("add", "update"):
-            tool = next(t for t in listed if t["name"] == name)
-            self.assertIn("silhouette_priority", tool["description"] if name == "add" else
-                          tool["inputSchema"]["properties"]["material"]["description"])
+            self.assertIn("silhouette_priority", subprocess.check_output([PROGRAM, "guide", "--topic", name], text=True))
             self.assertIn("silhouette_priority", subprocess.check_output([PROGRAM, name, "--help"], text=True))
         sequence = next(t for t in listed if t["name"] == "sequence")["inputSchema"]
         self.assertEqual(sequence["required"], ["report"])
@@ -1143,6 +1142,36 @@ class Doors(Program):
                 self.assertEqual((r.returncode, r.stdout.startswith(f"blood-3d {name} SCENE")), (0, True), r.stdout)
                 for w in words:
                     self.assertIn(w, r.stdout)
+
+    def test_live_stdio_replies_before_stdin_closes(self):
+        # Each reply must arrive while stdin stays open, not buffered until EOF.
+        p = subprocess.Popen([PROGRAM, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        timer = threading.Timer(15, p.kill)
+        timer.start()
+        try:
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "0.1"}}}) + "\n")
+            p.stdin.flush()
+            init = json.loads(p.stdout.readline())
+            self.assertEqual(init["id"], 0)
+            self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
+            self.assertEqual(init["result"]["serverInfo"]["name"], "blood-3d")
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "guide", "arguments": {}}}) + "\n")
+            p.stdin.flush()
+            reply = json.loads(p.stdout.readline())
+            self.assertEqual(reply["id"], 1)
+            self.assertFalse(reply["result"].get("isError", False))
+            self.assertIn("Y is up", reply["result"]["content"][0]["text"])
+            p.stdin.close()
+            self.assertEqual(p.wait(timeout=10), 0)
+        finally:
+            timer.cancel()
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+            p.stdout.close()
+            if p.stdin and not p.stdin.closed:
+                p.stdin.close()
 
 
 class Sequence(Program):
@@ -1466,9 +1495,19 @@ class Usage(Program):
             r = subprocess.run([PROGRAM, *map(str, words)], capture_output=True, text=True, env=self.env)
             self.assertEqual(r.returncode, 1 if err else 0, r.stdout)
         self.scene.unlink()
-        mcp([(n, a if n == "guide" else {"scene": str(self.scene), **a}) for n, a, _ in steps], env=self.env)
+        mcp_steps = [(n, a) for n, a, e in steps if e != "bad_command"]
+        mcp([(n, a if n == "guide" else {"scene": str(self.scene), **a}) for n, a in mcp_steps], env=self.env)
+        unknown_req = (
+            '{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"0.1"}}}\n'
+            '{"jsonrpc":"2.0","method":"notifications/initialized"}\n'
+            '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"private words","arguments":{}}}\n'
+        )
+        unknown_resp = json.loads(subprocess.run([PROGRAM, "mcp"], input=unknown_req, capture_output=True, text=True, env=self.env).stdout.splitlines()[1])
+        self.assertEqual(unknown_resp["error"]["code"], -32602)
         rows = self.lines()
-        self.assertEqual([(r["surface"], r["cmd"], r["ok"], r["err"]) for r in rows], [(s, "unknown" if e == "bad_command" else n, not e, e) for s in ("cli", "mcp") for n, _, e in steps])
+        expected = [("cli", "unknown" if e == "bad_command" else n, not e, e) for n, _, e in steps]
+        expected += [("mcp", n, not e, e) for n, _, e in steps if e != "bad_command"]
+        self.assertEqual([(r["surface"], r["cmd"], r["ok"], r["err"]) for r in rows], expected)
         for r in rows:
             self.assertEqual(list(r), ["ts", "tool", "surface", "cmd", "ms", "ok", "err"])
             self.assertTrue(start - 1 <= r["ts"] <= time.time() * 1000 and type(r["ms"]) is int and r["ms"] < 60000, r)
