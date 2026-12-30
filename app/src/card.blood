@@ -1,42 +1,139 @@
-/// Joins the core's `Gpu` service to the C renderer.
+/// Joins the core's `Gpu` service to the renderer.
 namespace b3d_app
 
+/// Names an open renderer, or nothing when zero. Closing it also ends every copy of the name.
+@repr(C) @derive(Copy)
+pub struct CardHandle { priv id: u64 = 0 }
+
+/// The exported functions below, so a game can provide them without raw memory access.
 pub extern service Card {
-    fn open(display: Option<XDisplay>, window: u64, shader: [u8], mut name: [u8]) -> u32 = "b3d_open"
-    fn error(mut out: [u8]) -> u32 = "b3d_error"
-    fn geometry(verts: [u32], index: [u32]) -> u32 = "b3d_geometry"
-    fn forget() = "b3d_forget"
-    fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) -> u32 = "b3d_texture"
-    fn weave(words: [u32], size: u32, pixels: [u8]) -> u32 = "b3d_weave"
-    fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) -> u32 = "b3d_begin"
-    fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) -> u32 = "b3d_shade"
-    fn sprites(w: u32, h: u32, shader: [u8], view: [f32], rows: [f32], aw: u32, ah: u32, changed: u32, pixels: [u8]) -> u32 = "b3d_sprites"
-    fn overlay(shader: [u8], quads: [HudQuad]) -> u32 = "b3d_overlay"
-    fn finish(bloom: u32, mut pixels: [u8]) -> u32 = "b3d_finish"
-    fn close() = "b3d_close"
+    fn new() -> CardHandle = "b3d_new"
+    fn open(card: CardHandle, display: Option<XDisplay>, window: u64, shader: [u8], mut name: [u8]) -> u32 = "b3d_open"
+    fn error(card: CardHandle, mut out: [u8]) -> u32 = "b3d_error"
+    fn geometry(card: CardHandle, verts: [u32], index: [u32]) -> u32 = "b3d_geometry"
+    fn forget(card: CardHandle) -> u32 = "b3d_forget"
+    fn texture(card: CardHandle, slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) -> u32 = "b3d_texture"
+    fn weave(card: CardHandle, words: [u32], size: u32, pixels: [u8]) -> u32 = "b3d_weave"
+    fn begin(card: CardHandle, w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) -> u32 = "b3d_begin"
+    fn shade(card: CardHandle, rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) -> u32 = "b3d_shade"
+    fn sprites(card: CardHandle, w: u32, h: u32, shader: [u8], view: [f32], rows: [f32], aw: u32, ah: u32, changed: u32, pixels: [u8]) -> u32 = "b3d_sprites"
+    fn overlay(card: CardHandle, shader: [u8], quads: [HudQuad]) -> u32 = "b3d_overlay"
+    fn finish(card: CardHandle, bloom: u32, mut pixels: [u8]) -> u32 = "b3d_finish"
+    fn close(card: CardHandle) = "b3d_close"
 }
 
-priv fn good(n: u32) needs { Card } fails { b3d.Fault } {
+@export("b3d_new") pub fn card_new() -> CardHandle {
+    provide { std.Unsafe } { provide { Host } {
+        // One block: the error first, then the scratch memory.
+        let trouble = Host.take(1, ERROR_ROOM + 16 + SCRATCH_ROOM)
+        if trouble == 0 { return CardHandle {} }
+        match std.hot.try_box_new(Renderer { trouble, mem: Scratch { at: trouble + ERROR_ROOM + 16 } }) {
+            .Ok(id) => CardHandle { id }
+            .Err(_) => { Host.free(trouble); CardHandle {} }
+        }
+    } }
+}
+/// Writes the name of the card into `name` and returns its length. With a display it draws to that X11 window.
+@export("b3d_open") pub fn card_open(card: CardHandle, display: Option<XDisplay>, window: u64, shader: [u8], mut name: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { Native, Host, Answers } { r.open(display, window, shader) } }
+    let n = std.num.min(r.name.len(), name.len())
+    if ok { for i in 0..n { name[i] = r.name.byte(i) } }
+    if put_back(card, move r, ok) != 0 { n.to_u32() } else { 0 }
+}
+/// Hands over the first error since the last call, and returns its length.
+@export("b3d_error") pub fn card_error(card: CardHandle, mut out: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let n = provide { std.Unsafe } { provide { Host } {
+        let len = std.ffi.MutPtr.from_raw<u64>(r.trouble)
+        let n = std.num.min(len.read(), out.len())
+        let _ = Host.read(mut out[0..n], r.trouble + 8, n)
+        len.write(0)
+        n
+    } }
+    let _ = put_back(card, move r, true)
+    n.to_u32()
+}
+@export("b3d_geometry") pub fn card_geometry(card: CardHandle, verts: [u32], index: [u32]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { Native, Host, Answers } { r.geometry(verts, index) } }
+    put_back(card, move r, ok)
+}
+@export("b3d_forget") pub fn card_forget(card: CardHandle) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { Native } { r.forget(); true } }
+    put_back(card, move r, ok)
+}
+@export("b3d_texture") pub fn card_texture(card: CardHandle, slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { Native, Host, Answers } { r.texture(slot, data, w, h, levels, pixels) } }
+    put_back(card, move r, ok)
+}
+@export("b3d_weave") pub fn card_weave(card: CardHandle, words: [u32], size: u32, pixels: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { Native, Host, Answers } { r.weave(words, size, pixels) } }
+    put_back(card, move r, ok)
+}
+@export("b3d_begin") pub fn card_begin(card: CardHandle, w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { Native, Host, Answers } { r.begin(w, h, lamps, floor, parts, joints, draws, tree) } }
+    put_back(card, move r, ok)
+}
+@export("b3d_shade") pub fn card_shade(card: CardHandle, rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { Native, Host, Answers } { r.shade(rays != 0, globals, camera, sun, casts) } }
+    put_back(card, move r, ok)
+}
+@export("b3d_sprites") pub fn card_sprites(card: CardHandle, w: u32, h: u32, shader: [u8], view: [f32], rows: [f32], aw: u32, ah: u32, changed: u32, pixels: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { Native, Host, Answers } { r.show_sprites(w, h, shader, view, rows, aw, ah, changed != 0, pixels) } }
+    put_back(card, move r, ok)
+}
+@export("b3d_overlay") pub fn card_overlay(card: CardHandle, shader: [u8], quads: [HudQuad]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { Native, Host, Answers } { r.show_overlay(shader, quads) } }
+    put_back(card, move r, ok)
+}
+@export("b3d_finish") pub fn card_finish(card: CardHandle, bloom: u32, mut pixels: [u8]) -> u32 {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return 0 }
+    let ok = provide { std.Unsafe } { provide { Native, Host, Answers } { r.finish(bloom != 0, mut pixels) } }
+    put_back(card, move r, ok)
+}
+@export("b3d_close") pub fn card_close(card: CardHandle) {
+    let .Some(r) = std.hot.try_box_take<Renderer>(card.id) else { return }
+    provide { std.Unsafe } { provide { Native, Host } {
+        r.release()
+        Host.free(r.trouble)
+    } }
+    let _ = put_back(card, move r, true)
+    let _ = std.hot.try_box_drop<Renderer>(card.id)
+}
+/// The state leaves its box during a call, because it calls C. Returns 1 when the call worked.
+priv fn put_back(card: CardHandle, move r: Renderer, ok: bool) -> u32 {
+    if std.hot.try_box_put(card.id, move r).is_none() && ok { 1 } else { 0 }
+}
+
+priv fn good(card: CardHandle, n: u32) needs { Card } fails { b3d.Fault } {
     if n != 0 { return }
     let words: [u8; 600] = [0; 600]
-    let len = Card.error(mut words)
-    fail b3d.Fault { code: "gpu", says: std.text.from_utf8_lossy(words[0..len.to_u64()]) }
+    let len = Card.error(card, mut words)
+    fail b3d.Fault { code: "gpu", says: if len == 0 { "the graphics card is not open" } else { std.text.from_utf8_lossy(words[0..len.to_u64()]) } }
 }
 
 /// Draws into the X11 window, or into memory without a display.
-pub layer Wgpu(display: Option<XDisplay>, window: u64): b3d.Gpu needs { Card } {
+pub layer Wgpu(card: CardHandle, display: Option<XDisplay>, window: u64): b3d.Gpu needs { Card } {
     fn open(shader: str) -> str fails { b3d.Fault } {
         let name: [u8; 200] = [0; 200]
-        let len = Card.open(display, window, shader, mut name)
-        good(len)?
+        let len = Card.open(card, display, window, shader, mut name)
+        good(card, len)?
         std.text.from_utf8_lossy(name[0..len.to_u64()])
     }
-    fn geometry(verts: [u32], index: [u32]) fails { b3d.Fault } { good(Card.geometry(verts, index))? }
-    fn forget() fails { b3d.Fault } { Card.forget() }
-    fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { b3d.Fault } { good(Card.texture(slot, data, w, h, levels, pixels))? }
-    fn weave(words: [u32], size: u32, pixels: [u8]) fails { b3d.Fault } { good(Card.weave(words, size, pixels))? }
-    fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { b3d.Fault } { good(Card.begin(w, h, lamps, floor, parts, joints, draws, tree))? }
-    fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { b3d.Fault } { good(Card.shade(rays, globals, camera, sun, casts))? }
-    fn sprites(w: u32, h: u32, mut sheet: b3d.Sprites) fails { b3d.Fault } { screen_sprites(w,h,mut sheet)? }
-    fn finish(bloom: u32, mut pixels: [u8]) fails { b3d.Fault } { good(Card.finish(bloom, mut pixels))? }
+    fn geometry(verts: [u32], index: [u32]) fails { b3d.Fault } { good(card, Card.geometry(card, verts, index))? }
+    fn forget() fails { b3d.Fault } { good(card, Card.forget(card))? }
+    fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { b3d.Fault } { good(card, Card.texture(card, slot, data, w, h, levels, pixels))? }
+    fn weave(words: [u32], size: u32, pixels: [u8]) fails { b3d.Fault } { good(card, Card.weave(card, words, size, pixels))? }
+    fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { b3d.Fault } { good(card, Card.begin(card, w, h, lamps, floor, parts, joints, draws, tree))? }
+    fn shade(rays: u32, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) fails { b3d.Fault } { good(card, Card.shade(card, rays, globals, camera, sun, casts))? }
+    fn sprites(w: u32, h: u32, mut sheet: b3d.Sprites) fails { b3d.Fault } { screen_sprites(card, w, h, mut sheet)? }
+    fn finish(bloom: u32, mut pixels: [u8]) fails { b3d.Fault } { good(card, Card.finish(card, bloom, mut pixels))? }
 }

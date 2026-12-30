@@ -80,6 +80,7 @@ priv fn play_game<G: b3d.Game + std.Storable>(scene: str, title: str) -> u8 need
     if width != 0 && (!has_keys || out == "") { return b3d.sorry("bad_argument", "--hud needs --keys and --out", "") }
     if save != "" && (save == path || save == out) { return b3d.sorry("bad_argument", "--save must be separate from the scene and picture", "") }
     let window = XWindow {}
+    let card = Card.new()
     let code = try {
         let s = b3d.Stage.open(path)?
         s.reduced_motion = motion == "reduced"
@@ -87,13 +88,13 @@ priv fn play_game<G: b3d.Game + std.Storable>(scene: str, title: str) -> u8 need
             s.progress = try { std.sys.Fs.read_text(load)? } catch { _ => fail b3d.Fault { code: "bad_save", says: "cannot read a text checkpoint from $load" } }
             if s.progress.len() > b3d.SAVE_BYTES { fail b3d.Fault { code: "bad_save", says: "checkpoint exceeds ${b3d.SAVE_BYTES} bytes" } }
         }
-        if has_keys { provide { Wgpu(.None, 0) } {
+        if has_keys { provide { Wgpu(card, .None, 0) } {
             let state = if width == 0 { s.replay<G>(script, out, offsets)? } else {
                 let (w,h) = (width.to_f32(),height.to_f32())
                 let (result,mouse) = s.play_script<G>(script,offsets,w/h)?
                 let hud = native_hud(s.hud,s.scene.camera,w,h,mouse.x*w,mouse.y*h)
                 let _ = b3d.Gpu.open(if s.sprites.clear.is_some() { "" } else { b3d.SHADER })?
-                good(Card.overlay(HUD_SHADER,hud.quads))?
+                good(card, Card.overlay(card, HUD_SHADER,hud.quads))?
                 s.save_frame(out,width.to_u32(),height.to_u32(),true)?
                 result
             }
@@ -102,15 +103,15 @@ priv fn play_game<G: b3d.Game + std.Storable>(scene: str, title: str) -> u8 need
         } }
         else {
             if !window.open(title, 1280, 720) { fail b3d.Fault { code: "no_display", says: "there is no X11 display for a window", hint: "Play a script with --keys instead." } }
-            provide { Wgpu(window.display, window.id) } { run<G>(mut window, mut s, frames, save, path)?; 0 }
+            provide { Wgpu(card, window.display, window.id) } { run<G>(card, mut window, mut s, frames, save, path)?; 0 }
         }
     } catch { b3d.Fault { code, says, hint } => b3d.sorry(code, says, hint) }
-    Card.close()
+    Card.close(card)
     window.close()
     code
 }
 
-priv fn run<G: b3d.Game + std.Storable>(mut window: XWindow, mut s: b3d.Stage, frames: u64, save: str, path: str) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Card, Window, Speaker } fails { b3d.Fault } {
+priv fn run<G: b3d.Game + std.Storable>(card: CardHandle, mut window: XWindow, mut s: b3d.Stage, frames: u64, save: str, path: str) needs { std.sys.Fs, std.sys.Stdio, b3d.Gpu, Card, Window, Speaker } fails { b3d.Fault } {
     let g = b3d.Game.start<G>(mut s)?
     // The first overlay upload needs a surface before Stage.present.
     let _ = b3d.Gpu.open(if s.sprites.clear.is_some() { "" } else { b3d.SHADER })?
@@ -159,7 +160,7 @@ priv fn run<G: b3d.Game + std.Storable>(mut window: XWindow, mut s: b3d.Stage, f
         }
         if quit || seen.width < 1.0 || seen.height < 1.0 { continue }
         hud = native_hud(s.hud, s.scene.camera, seen.width, seen.height, seen.pointer_x, seen.pointer_y)
-        good(Card.overlay(HUD_SHADER, hud.quads))?
+        good(card, Card.overlay(card, HUD_SHADER, hud.quads))?
         s.present(seen.width.to_u32(),seen.height.to_u32())?
         shown += 1
         if shown == frames { break }

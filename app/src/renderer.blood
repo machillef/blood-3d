@@ -1,0 +1,858 @@
+/// A thin renderer on wgpu-native. It owns buffers, textures and passes. What to draw, where, and in what light all comes
+/// from the core. Every exported function returns 1, or 0 with a message for `Card.error`.
+namespace b3d_app
+
+priv const SHADOW: u32 = 2048
+priv const LAMP_SHADOW: u32 = 512
+priv const GLOBALS: u64 = 2752
+priv const SLOTS: u64 = 4096
+priv const MAPS: u64 = 8
+priv const DRAW: u64 = 13
+priv const HALVES: u64 = 7
+priv const SKY_SAMPLED: u64 = 63
+priv const PASS_COUNT: u64 = 90
+/// The most bytes of a storage binding.
+priv const ROOM: u64 = 134217728
+/// DEPTH_CLASS in frame.blood.
+priv const MARKED: u32 = 1
+priv const BLENDED: u32 = 2
+priv const PRIORITY_MARK: u32 = 4
+/// Which parts `draw_parts` draws.
+priv const DULL: u32 = 0
+priv const MIRROR: u32 = 1
+priv const ALL: u32 = 2
+priv const SILHOUETTE: u32 = 3
+priv const AFTER: u32 = 4
+priv const PRIORITY_SILHOUETTE: u32 = 8
+
+/// The first error since the last look: its length, then its text. wgpu writes here from inside its own calls.
+priv const ERROR_ROOM: u64 = 592
+priv const SCRATCH_ROOM: u64 = 16384
+
+/// Memory for descriptors that point at each other. It never moves. Each function gives back what it took.
+@derive(Copy)
+priv struct Scratch { at: u64 = 0, used: u64 = 0 }
+priv fn Scratch.put<T: std.Copy>(mut s: Scratch, move v: T) -> u64 needs { std.Unsafe } {
+    let align = std.mem.align_of<T>()
+    let start = (s.used + align - 1) / align * align
+    assert start + std.mem.size_of<T>() <= SCRATCH_ROOM
+    std.ffi.MutPtr.from_raw<T>(s.at + start).write(move v)
+    s.used = start + std.mem.size_of<T>()
+    s.at + start
+}
+priv fn Scratch.all<T: std.Copy>(mut s: Scratch, list: [T]) -> u64 needs { std.Unsafe } {
+    let first: u64 = 0
+    for i in 0..list.len() {
+        let one = list[i]
+        let at = s.put(move one)
+        if i == 0 { first = at }
+    }
+    first
+}
+priv fn Scratch.text(mut s: Scratch, words: str) -> Text needs { std.Unsafe } { s.bytes(std.bytes.of_str(words)) }
+priv fn Scratch.bytes(mut s: Scratch, words: [u8]) -> Text needs { std.Unsafe } { Text { at: s.all(words), len: words.len() } }
+
+/// The textures of one material: colour, normals, roughness, glow, occlusion,
+/// clearcoat weight, clearcoat roughness and clearcoat normals.
+priv struct Look { slots: [u32; 8], group: u64 }
+priv struct Batch { pipe: u64 = 0, rows: u64 = 0, room: u64 = 0, count: u32 = 0 }
+/// A storage buffer that grows.
+priv struct Store { buffer: u64 = 0, size: u64 = 0 }
+
+struct Renderer {
+    trouble: u64 = 0, mem: Scratch = Scratch {}
+    instance: u64 = 0, surface: u64 = 0, adapter: u64 = 0, device: u64 = 0, queue: u64 = 0
+    name: str = "", screen_format: u32 = 0
+    globals: u64 = 0, verts: u64 = 0, indices: u64 = 0, still: u64 = 0
+    parts: Store = Store {}, joints: Store = Store {}, moving: Store = Store {}
+    target: u64 = 0, color: u64 = 0, depth: u64 = 0, hdr: u64 = 0, average: u64 = 0, swatches: u64 = 0
+    maps: [u64; 2] = [0; 2], halves: [u64; 7] = [0; 7], tiles: Vec<u64> = []
+    lamp_maps: u64 = 0, lamp_sides: [u64; 48] = [0; 48], lamp_empty: [bool; 48] = [false; 48], lamp_count: u32 = 0
+    smooth: u64 = 0, compare: u64 = 0
+    light_layout: u64 = 0, scene_layout: u64 = 0, paint_layout: u64 = 0, scene: u64 = 0
+    light_group: u64 = 0, scene_group: u64 = 0, plain_group: u64 = 0, add_group: u64 = 0, average_group: u64 = 0, bloom_group: u64 = 0
+    half_groups: [u64; 7] = [0; 7]
+    looks: Vec<Look> = []
+    module: u64 = 0, add_pipe: u64 = 0
+    shadow_pipes: [u64; 2] = [0; 2]
+    lamp_pipe: u64 = 0, silhouette_pipe: u64 = 0, floor_pipe: u64 = 0, sky_pipe: u64 = 0, finish_pipe: u64 = 0
+    mirror_pipe: u64 = 0, mirror_floor_pipe: u64 = 0, bright_pipe: u64 = 0, down_pipe: u64 = 0, up_pipe: u64 = 0
+    /// solid_mode in frame.blood. Zero keeps fragment discards.
+    camera_pipes: [u64; 4] = [0; 4]
+    overlay: Batch = Batch {}, sprites: Batch = Batch {}
+    sprite_view: u64 = 0, sprite_group: u64 = 0, sprite_clear: Rgba = Rgba {}
+    width: u32 = 0, height: u32 = 0, passes: u32 = 0
+    draws: Vec<u32> = [], draw_looks: Vec<u32> = [], draw_count: u32 = 0
+    smooth_floor: bool = false, rebind: bool = false, blended: bool = false, silhouettes: u32 = 0
+}
+
+priv extern service Host {
+    fn take(count: u64, size: u64) -> u64 = "calloc"
+    fn free(at: u64) = "free"
+    fn setting(name: std.ffi.CStr) -> u64 = "getenv"
+    fn read(@ptr mut out: [u8], from: u64, size: u64) -> u64 = "memcpy"
+}
+priv extern service Answers {
+    @c_symbol("b3d_got") fn got() -> std.ffi.CFn<fn(u32, u64, move Text, u64, u64) -> ()>
+    @c_symbol("b3d_mapped") fn mapped() -> std.ffi.CFn<fn(u32, move Text, u64, u64) -> ()>
+    @c_symbol("b3d_trouble") fn trouble() -> std.ffi.CFn<fn(u64, u32, move Text, u64, u64) -> ()>
+}
+/// An adapter or a device: `slot` gets it, and `trouble` the reason when there is none.
+@c_fn("b3d_got") fn on_got(status: u32, it: u64, move message: Text, slot: u64, trouble: u64) {
+    provide { std.Unsafe } {
+        if status == REQUEST_ADAPTER_OK { std.ffi.MutPtr.from_raw<u64>(slot).write(it) } else { note_text(trouble, message) }
+    }
+}
+@c_fn("b3d_mapped") fn on_mapped(status: u32, move message: Text, slot: u64, trouble: u64) {
+    provide { std.Unsafe } { if status == MAP_OK { std.ffi.MutPtr.from_raw<u64>(slot).write(1) } else { note_text(trouble, message) } }
+}
+/// Without this function wgpu ends the program at the first error.
+@c_fn("b3d_trouble") fn on_trouble(device: u64, kind: u32, move message: Text, trouble: u64, unused: u64) {
+    provide { std.Unsafe } { note_text(trouble, message) }
+}
+/// Keeps the first error. The message only lives during the call.
+priv fn note_text(trouble: u64, message: Text) needs { std.Unsafe } {
+    let len = std.ffi.MutPtr.from_raw<u64>(trouble)
+    if len.read() != 0 { return }
+    let n = std.num.min(message.len, ERROR_ROOM)
+    let (from, to) = (std.ffi.Ptr.from_raw<u8>(message.at), std.ffi.MutPtr.from_raw<u8>(trouble + 8))
+    for i in 0..n { to.write_at(i, from.read_at(i)) }
+    len.write(n)
+}
+
+priv fn Renderer.failed(r: Renderer) -> bool needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(r.trouble).read() != 0 }
+priv fn Renderer.fail_with(mut r: Renderer, why: str) -> bool needs { std.Unsafe } {
+    let mark = r.mem.used
+    note_text(r.trouble, r.mem.text(why))
+    r.mem.used = mark
+    false
+}
+
+priv fn drop_view(mut it: u64) needs { Native } { if it != 0 { Native.drop_view(it) }; it = 0 }
+priv fn drop_buffer(mut it: u64) needs { Native } { if it != 0 { Native.drop_buffer(it) }; it = 0 }
+priv fn drop_group(mut it: u64) needs { Native } { if it != 0 { Native.drop_group(it) }; it = 0 }
+priv fn drop_pipeline(mut it: u64) needs { Native } { if it != 0 { Native.drop_pipeline(it) }; it = 0 }
+priv fn drop_texture(mut it: u64) needs { Native } { if it != 0 { Native.drop_texture(it) }; it = 0 }
+
+priv fn Renderer.buffer(r: Renderer, size: u64, usage: u64) -> u64 needs { Native } {
+    Native.buffer(r.device, BufferDesc { size: (size + 15) & ~15u64, usage: usage | BUFFER_COPY_DST })
+}
+priv fn Renderer.layers(r: Renderer, w: u32, h: u32, layers: u32, format: u32, samples: u32, levels: u32, usage: u64) -> u64 needs { Native } {
+    Native.texture(r.device, TextureDesc { dimension: FLAT_TEXTURE, size: Extent { w, h, layers }, format, levels, samples, usage })
+}
+/// A view of a new texture. The view keeps its texture alive.
+priv fn Renderer.canvas(r: Renderer, w: u32, h: u32, format: u32, samples: u32, usage: u64) -> u64 needs { Native } {
+    view_of(r.layers(w, h, 1, format, samples, 1, usage))
+}
+priv fn view_of(texture: u64) -> u64 needs { Native } {
+    let view = Native.view(texture, .None)
+    Native.drop_texture(texture)
+    view
+}
+priv fn Renderer.group(mut r: Renderer, layout: u64, entries: [Bound]) -> u64 needs { Native, std.Unsafe } {
+    let mark = r.mem.used
+    let group = Native.group(r.device, GroupDesc { layout, count: entries.len(), entries: r.mem.all(entries) })
+    r.mem.used = mark
+    group
+}
+priv fn Renderer.paint_group(mut r: Renderer, view: u64, second: u64, slots: [u32; 8]) -> u64 needs { Native, std.Unsafe } {
+    let e: [Bound; 9] = [Bound {}; 9]
+    e[0] = Bound { binding: 0, view }
+    e[1] = Bound { binding: 1, sampler: r.smooth }
+    e[2] = Bound { binding: 2, view: second }
+    for i in 2..MAPS { e[i + 1] = Bound { binding: i.to_u32() + 1, view: r.tiles[slots[i].to_u64()] } }
+    r.group(r.paint_layout, e)
+}
+priv fn Renderer.tile_group(mut r: Renderer, view: u64) -> u64 needs { Native, std.Unsafe } { r.paint_group(view, r.tiles[0], [0; 8]) }
+priv fn Renderer.look_of(mut r: Renderer, draw: u64) -> u32 needs { Native, std.Unsafe } {
+    let slots: [u32; 8] = [0; 8]
+    for k in 0..MAPS { slots[k] = r.draws[draw * DRAW + 3 + k] }
+    for i in 0..r.looks.len() { if r.looks[i].slots == slots { return i.to_u32() } }
+    let group = r.paint_group(r.tiles[slots[0].to_u64()], r.tiles[slots[1].to_u64()], slots)
+    r.looks.push(Look { slots, group })
+    r.looks.len().to_u32() - 1
+}
+
+priv struct Pipe {
+    vs: str, fs: str, color: u32 = 0, depth: u32 = 0, samples: u32 = 1, layout: u64 = 0, cull: u32 = 0
+    mesh: bool = false, add: bool = false, no_write: bool = false, far_is_zero: bool = false, silhouette: bool = false
+}
+priv fn Renderer.pipeline(mut r: Renderer, p: Pipe) -> u64 needs { Native, std.Unsafe } {
+    let mark = r.mem.used
+    let blend = Blend { color: Mix { how: BLEND_ADD, source: BLEND_ONE, target: BLEND_ONE }, alpha: Mix { how: BLEND_ADD, source: BLEND_ONE, target: BLEND_ONE } }
+    let rule = DepthRule {
+        format: p.depth, write: if p.no_write { NO } else { YES }
+        compare: if p.no_write { COMPARE_ALWAYS } else if p.far_is_zero { COMPARE_GREATER } else { COMPARE_LESS }
+    }
+    if p.depth == CAMERA_DEPTH && !p.no_write {
+        rule.write_mask = 255
+        rule.read_mask = 255
+        rule.front = StencilFace { compare: if p.silhouette { COMPARE_GREATER } else { COMPARE_ALWAYS }, pass: STENCIL_REPLACE }
+        rule.back = rule.front
+        if p.silhouette {
+            rule.compare = COMPARE_GREATER
+            rule.write = NO
+            blend = Blend { color: Mix { how: BLEND_ADD, source: BLEND_ALPHA, target: BLEND_REST }, alpha: Mix { how: BLEND_ADD, source: BLEND_ZERO, target: BLEND_ONE } }
+        }
+    }
+    let target = ColorTarget { format: p.color, mask: WRITE_ALL, blend: if p.add || p.silhouette { r.mem.put(blend) } else { 0 } }
+    let fragment = FragmentStage { module: r.module, entry: r.mem.text(p.fs), target_count: if p.color != 0 { 1 } else { 0 }, targets: r.mem.put(target) }
+    let vertex = VertexStage { module: r.module, entry: r.mem.text(p.vs) }
+    if p.mesh {
+        let attributes = r.mem.all([
+            Attribute { format: F32X3, offset: 0, location: 0 }, Attribute { format: F32X3, offset: 12, location: 1 }
+            Attribute { format: F32X2, offset: 24, location: 2 }, Attribute { format: UNORM8X4, offset: 32, location: 3 }
+            Attribute { format: UINT8X4, offset: 36, location: 4 }, Attribute { format: UNORM8X4, offset: 40, location: 5 }
+            Attribute { format: SNORM8X4, offset: 44, location: 6 }, Attribute { format: F32X2, offset: 48, location: 7 }])
+        vertex.buffer_count = 1
+        vertex.buffers = r.mem.put(VertexRows { stride: 56, step: EACH_VERTEX, count: 8, attributes })
+    }
+    let pipe = Native.pipeline(r.device, PipelineDesc {
+        layout: p.layout, vertex, primitive: Primitive { topology: TRIANGLES, cull: p.cull }
+        samples: Samples { count: p.samples, mask: 0xffffffff }
+        depth: if p.depth != 0 { r.mem.put(rule) } else { 0 }, fragment: r.mem.put(fragment)
+    })
+    r.mem.used = mark
+    pipe
+}
+
+priv fn Renderer.bind_scene(mut r: Renderer) needs { Native, std.Unsafe } {
+    drop_group(mut r.light_group)
+    drop_group(mut r.scene_group)
+    let e = [
+        Bound { binding: 0, buffer: r.globals, size: GLOBALS }, Bound { binding: 1, buffer: r.parts.buffer, size: WHOLE }
+        Bound { binding: 2, buffer: r.joints.buffer, size: WHOLE }, Bound { binding: 3, view: r.maps[0] }
+        Bound { binding: 4, view: r.maps[1] }, Bound { binding: 5, sampler: r.compare }
+        Bound { binding: 6, view: r.lamp_maps }, Bound { binding: 7, buffer: r.still, size: WHOLE }
+        Bound { binding: 8, buffer: r.moving.buffer, size: WHOLE }, Bound { binding: 9, view: r.swatches }]
+    r.light_group = r.group(r.light_layout, e[0..3])
+    r.scene_group = r.group(r.scene_layout, e)
+}
+/// Returns whether the buffer is a new one.
+priv fn grow(device: u64, mut s: Store, need: u64) -> bool needs { Native } {
+    if s.buffer != 0 && s.size >= need { return false }
+    drop_buffer(mut s.buffer)
+    s.size = std.num.min(need * 2 + 256, ROOM)
+    s.buffer = Native.buffer(device, BufferDesc { size: (s.size + 15) & ~15u64, usage: BUFFER_STORAGE | BUFFER_COPY_DST })
+    true
+}
+
+fn Renderer.open(mut r: Renderer, display: Option<XDisplay>, window: u64, wgsl: [u8]) -> bool needs { Native, Host, Answers, std.Unsafe } {
+    if r.device == 0 && !r.start(display, window) { return false }
+    // A screen-only game can start without building any 3D pipelines or shadow maps.
+    if wgsl.len() > 0 && r.module == 0 {
+        r.prepare(wgsl)
+        if r.failed() { r.release(); return false }
+    }
+    !r.failed()
+}
+priv fn Renderer.start(mut r: Renderer, display: Option<XDisplay>, window: u64) -> bool needs { Native, Host, Answers, std.Unsafe } {
+    let mark = r.mem.used
+    r.instance = Native.instance(0)
+    if r.instance == 0 { return r.fail_with("wgpu failed to start") }
+    if display is .Some(d) {
+        let source = r.mem.put(X11Source { chain: Chain { kind: CHAIN_XLIB }, display: d.raw, window })
+        r.surface = Native.surface(r.instance, Plain { next: source })
+        if r.surface == 0 { r.release(); return r.fail_with("cannot draw into this window") }
+    }
+    let none: u64 = 0
+    let slot = r.mem.put(none)
+    let answer = Answer { mode: CALL_ANY_TIME, call: Answers.got().raw(), a: slot, b: r.trouble }
+    let software = Host.setting(c"B3D_SOFTWARE") != 0
+    let _ = Native.adapter(r.instance, AdapterWish { surface: r.surface, backend: BACKEND_VULKAN, power: POWER_HIGH, software: if software { 1 } else { 0 } }, answer)
+    r.adapter = std.ffi.Ptr.from_raw<u64>(slot).read()
+    if r.adapter == 0 { r.release(); return r.fail_with("no Vulkan graphics card") }
+    let info = AdapterInfo {}
+    let _ = Native.adapter_info(r.adapter, mut info)
+    let name: [u8; 200] = [0; 200]
+    let len = std.num.min(info.device.len, 200)
+    let _ = Host.read(mut name, info.device.at, len)
+    r.name = std.text.from_utf8_lossy(name[0..len])
+    Native.free_info(info)
+    std.ffi.MutPtr.from_raw<u64>(slot).write(0)
+    let _ = Native.device(r.adapter, DeviceWish { error: ErrorAnswer { call: Answers.trouble().raw(), a: r.trouble } }, answer)
+    r.device = std.ffi.Ptr.from_raw<u64>(slot).read()
+    r.mem.used = mark
+    if r.device == 0 { r.release(); return r.fail_with("the graphics card refused to start") }
+    r.queue = Native.queue(r.device)
+    r.screen_format = if r.surface != 0 { BGRA8 } else { RGBA8 }
+    true
+}
+/// Builds what every 3D picture needs. The caller looks for errors.
+priv fn Renderer.prepare(mut r: Renderer, wgsl: [u8]) needs { Native, Host, std.Unsafe } {
+    let d = r.device
+    r.smooth = Native.sampler(d, SamplerDesc { u: ADDRESS_REPEAT, v: ADDRESS_REPEAT, magnify: FILTER_LINEAR, minify: FILTER_LINEAR, between: MIPS_LINEAR, most_level: 32.0, anisotropy: 8 })
+    r.compare = Native.sampler(d, SamplerDesc { compare: COMPARE_LESS_EQUAL, magnify: FILTER_LINEAR, minify: FILTER_LINEAR, most_level: 32.0, anisotropy: 1 })
+    let both = STAGE_VERTEX | STAGE_FRAGMENT
+    let read = BufferSlot { kind: BIND_READ_STORAGE }
+    let shadow = TextureSlot { sample: SAMPLE_DEPTH, dimension: VIEW_FLAT }
+    let e = [
+        Slot { binding: 0, stages: both, buffer: BufferSlot { kind: BIND_UNIFORM } }, Slot { binding: 1, stages: both, buffer: read }
+        Slot { binding: 2, stages: both, buffer: read }, Slot { binding: 3, stages: STAGE_FRAGMENT, texture: shadow }
+        Slot { binding: 4, stages: STAGE_FRAGMENT, texture: shadow }, Slot { binding: 5, stages: STAGE_FRAGMENT, sampler: SamplerSlot { kind: SAMPLER_COMPARES } }
+        Slot { binding: 6, stages: STAGE_FRAGMENT, texture: TextureSlot { sample: SAMPLE_DEPTH, dimension: VIEW_CUBES } }
+        Slot { binding: 7, stages: STAGE_FRAGMENT, buffer: read }, Slot { binding: 8, stages: STAGE_FRAGMENT, buffer: read }
+        Slot { binding: 9, stages: STAGE_FRAGMENT, texture: TextureSlot { sample: SAMPLE_FLOAT, dimension: VIEW_LAYERS } }]
+    let mark = r.mem.used
+    let entries = r.mem.all(e)
+    r.light_layout = Native.group_layout(d, GroupLayoutDesc { count: 3, entries })
+    r.scene_layout = Native.group_layout(d, GroupLayoutDesc { count: 10, entries })
+    let t: [Slot; 9] = [Slot { stages: STAGE_FRAGMENT, texture: TextureSlot { sample: SAMPLE_FLOAT, dimension: VIEW_FLAT } }; 9]
+    for i in 2..MAPS + 1 { t[i].binding = i.to_u32() }
+    t[1] = Slot { binding: 1, stages: STAGE_FRAGMENT, sampler: SamplerSlot { kind: SAMPLER_FILTERS } }
+    r.paint_layout = Native.group_layout(d, GroupLayoutDesc { count: MAPS + 1, entries: r.mem.all(t) })
+    let lights = Native.pipeline_layout(d, PipelineLayoutDesc { count: 2, layouts: r.mem.all([r.light_layout, r.paint_layout]) })
+    r.scene = Native.pipeline_layout(d, PipelineLayoutDesc { count: 2, layouts: r.mem.all([r.scene_layout, r.paint_layout]) })
+    r.mem.used = mark
+    r.module = r.shader(wgsl)
+    if !r.failed() {
+        r.shadow_pipes[0] = r.pipeline(Pipe { vs: "sun_vs", fs: "shadow_fs", depth: DEPTH, mesh: true, layout: lights })
+        r.shadow_pipes[1] = r.pipeline(Pipe { vs: "sky_vs", fs: "shadow_fs", depth: DEPTH, mesh: true, layout: lights })
+        r.lamp_pipe = r.pipeline(Pipe { vs: "lamp_vs", fs: "lamp_fs", depth: DEPTH, mesh: true, far_is_zero: true, layout: lights })
+    }
+    Native.drop_pipeline_layout(lights)
+    if r.failed() { return }
+    r.floor_pipe = r.pipeline(Pipe { vs: "floor_vs", fs: "floor_fs", color: HDR, depth: CAMERA_DEPTH, samples: 4, layout: r.scene })
+    r.sky_pipe = r.pipeline(Pipe { vs: "screen_vs", fs: "sky_fs", color: HDR, depth: CAMERA_DEPTH, samples: 4, no_write: true, layout: r.scene })
+    r.finish_pipe = r.pipeline(Pipe { vs: "screen_vs", fs: "finish_fs", color: r.screen_format, layout: r.scene })
+    r.bright_pipe = r.pipeline(Pipe { vs: "screen_vs", fs: "bright_fs", color: HDR, layout: r.scene })
+    r.down_pipe = r.pipeline(Pipe { vs: "screen_vs", fs: "down_fs", color: HDR, layout: r.scene })
+    r.up_pipe = r.pipeline(Pipe { vs: "screen_vs", fs: "up_fs", color: HDR, add: true, layout: r.scene })
+    if r.failed() { return }
+    for i in 0..2u64 { r.maps[i] = r.canvas(SHADOW, SHADOW, DEPTH, 1, TEXTURE_DRAWN | TEXTURE_READ) }
+    r.globals = r.buffer(GLOBALS, BUFFER_UNIFORM)
+    let _ = grow(d, mut r.parts, 224)
+    let _ = grow(d, mut r.moving, 32)
+    let _ = grow(d, mut r.joints, 48)
+    r.tiles = std.Vec.filled(SLOTS, 0)
+    if !r.texture(0, 0, 1, 1, 1, [255, 255, 255, 255]) { return }
+    r.plain_group = r.tile_group(r.tiles[0])
+    r.forget()
+}
+priv fn Renderer.shader(mut r: Renderer, wgsl: [u8]) -> u64 needs { Native, Host, std.Unsafe } {
+    // Shaders are longer than the scratch memory.
+    let at = Host.take(wgsl.len(), 1)
+    for i in 0..wgsl.len() { std.ffi.MutPtr.from_raw<u8>(at).write_at(i, wgsl[i]) }
+    let mark = r.mem.used
+    let module = Native.module(r.device, Plain { next: r.mem.put(Wgsl { chain: Chain { kind: CHAIN_WGSL }, code: Text { at, len: wgsl.len() } }) })
+    r.mem.used = mark
+    Host.free(at)
+    module
+}
+
+fn Renderer.weave(mut r: Renderer, words: [u32], size: u32, pixels: [u8]) -> bool needs { Native, std.Unsafe } {
+    r.weave_once(words, size, pixels)
+    // Without room on the card, tiny ones take the place, so that other pictures still work.
+    if r.failed() && words.len() > 4 { r.weave_once([0; 4], 1, [255, 255, 255, 255]) }
+    !r.failed()
+}
+priv fn Renderer.weave_once(mut r: Renderer, words: [u32], size: u32, pixels: [u8]) needs { Native } {
+    drop_buffer(mut r.still)
+    drop_view(mut r.swatches)
+    r.still = r.buffer(words.len() * 4, BUFFER_STORAGE)
+    Native.write_words(r.queue, r.still, 0, words, words.len() * 4)
+    let layers = (pixels.len() / (size.to_u64() * size.to_u64() * 4)).to_u32()
+    let t = r.layers(size, size, layers, RGBA8_SRGB, 1, 1, TEXTURE_READ | TEXTURE_COPY_DST)
+    Native.write_texture(r.queue, TexturePlace { texture: t }, pixels, PixelRows { row: size * 4, rows: size }, Extent { w: size, h: size, layers })
+    r.swatches = Native.view(t, .Some([ViewDesc { format: RGBA8_SRGB, dimension: VIEW_LAYERS, levels: 1, layers }]))
+    Native.drop_texture(t)
+    r.rebind = true
+}
+fn Renderer.forget(mut r: Renderer) needs { Native, std.Unsafe } {
+    // Tiny ones fill the place of what rays meet.
+    let _ = r.weave([0; 4], 1, [255, 255, 255, 255])
+    drop_buffer(mut r.verts)
+    drop_buffer(mut r.indices)
+    for i in 1..r.tiles.len() { drop_view(mut r.tiles[i]) }
+    for i in 0..r.looks.len() { Native.drop_group(r.looks[i].group) }
+    r.looks = []
+}
+fn Renderer.geometry(mut r: Renderer, verts: [u32], index: [u32]) -> bool needs { Native, std.Unsafe } {
+    drop_buffer(mut r.verts)
+    drop_buffer(mut r.indices)
+    r.verts = r.buffer(verts.len() * 4, BUFFER_VERTEX)
+    r.indices = r.buffer(index.len() * 4, BUFFER_INDEX)
+    Native.write_words(r.queue, r.verts, 0, verts, verts.len() * 4)
+    Native.write_words(r.queue, r.indices, 0, index, index.len() * 4)
+    !r.failed()
+}
+fn Renderer.texture(mut r: Renderer, slot: u32, data: u32, width: u32, height: u32, levels: u32, pixels: [u8]) -> bool needs { Native, std.Unsafe } {
+    if slot.to_u64() >= r.tiles.len() { return r.fail_with("too many textures") }
+    if width == 0 || height == 0 || levels == 0 { return r.fail_with("a texture has zero size") }
+    let (w, h, need) = (width, height, 0u64)
+    for _ in 0..levels {
+        let size = w.to_u64() * h.to_u64() * 4
+        if size > pixels.len() - need { return r.fail_with("a texture has too few pixels") }
+        need += size
+        w = std.num.max(w / 2, 1)
+        h = std.num.max(h / 2, 1)
+    }
+    let t = r.layers(width, height, 1, if data == 1 { RGBA8 } else { RGBA8_SRGB }, 1, levels, TEXTURE_READ | TEXTURE_COPY_DST)
+    w = width
+    h = height
+    let at: u64 = 0
+    for level in 0..levels {
+        let size = w.to_u64() * h.to_u64() * 4
+        Native.write_texture(r.queue, TexturePlace { texture: t, level }, pixels[at..at + size], PixelRows { row: w * 4, rows: h }, Extent { w, h, layers: 1 })
+        at += size
+        w = std.num.max(w / 2, 1)
+        h = std.num.max(h / 2, 1)
+    }
+    drop_view(mut r.tiles[slot.to_u64()])
+    r.tiles[slot.to_u64()] = view_of(t)
+    !r.failed()
+}
+
+priv fn Renderer.resize(mut r: Renderer, w: u32, h: u32, with_scene: bool) needs { Native, std.Unsafe } {
+    if w != r.width || h != r.height {
+        r.width = w
+        r.height = h
+        if r.surface != 0 {
+            Native.configure(r.surface, SurfaceSetup { device: r.device, format: r.screen_format, usage: TEXTURE_DRAWN, width: w, height: h, present: PRESENT_FIFO, alpha: ALPHA_AUTO })
+        } else {
+            drop_texture(mut r.target)
+            r.target = r.layers(w, h, 1, r.screen_format, 1, 1, TEXTURE_DRAWN | TEXTURE_COPY_SRC)
+        }
+    } else if !with_scene || r.color != 0 { return }
+    r.drop_canvases()
+    if !with_scene { return }
+    r.color = r.canvas(w, h, HDR, 4, TEXTURE_DRAWN)
+    r.depth = r.canvas(w, h, CAMERA_DEPTH, 4, TEXTURE_DRAWN)
+    r.average = r.canvas(w, h, HDR, 1, TEXTURE_DRAWN | TEXTURE_READ | TEXTURE_STORAGE)
+    r.average_group = r.tile_group(r.average)
+}
+/// Lets go of everything that has the size of the picture.
+priv fn Renderer.drop_canvases(mut r: Renderer) needs { Native } {
+    drop_view(mut r.color)
+    drop_view(mut r.depth)
+    drop_view(mut r.average)
+    drop_view(mut r.hdr)
+    drop_group(mut r.average_group)
+    drop_group(mut r.add_group)
+    drop_group(mut r.bloom_group)
+    for i in 0..HALVES { drop_view(mut r.halves[i]); drop_group(mut r.half_groups[i]) }
+}
+
+// Only multi-pass pictures need running sums. Splitting RG and B keeps
+// each binding within 128 MiB even for the largest 4096 x 4096 picture.
+priv fn Renderer.bind_sums(mut r: Renderer) -> bool needs { Native, std.Unsafe } {
+    let bytes = r.width.to_u64() * r.height.to_u64() * 4
+    if bytes * 2 > ROOM { return r.fail_with("too many pixels for multi-pass rendering") }
+    // Storage writes in fragment shaders are optional on Vulkan adapters.
+    if r.add_pipe == 0 {
+        let mark = r.mem.used
+        r.add_pipe = Native.compute(r.device, ComputeDesc { compute: ComputeStage { module: r.module, entry: r.mem.text("add_sample") } })
+        r.mem.used = mark
+        if r.add_pipe == 0 || r.failed() {
+            if r.add_pipe != 0 { Native.drop_compute(r.add_pipe) }
+            r.add_pipe = 0
+            return r.fail_with("cannot start multi-pass pipeline")
+        }
+    }
+    r.hdr = r.canvas(r.width, r.height, HDR, 1, TEXTURE_DRAWN | TEXTURE_READ)
+    let (rg, blue) = (r.buffer(bytes * 2, BUFFER_STORAGE), r.buffer(bytes, BUFFER_STORAGE))
+    let layout = Native.compute_slots(r.add_pipe, 0)
+    r.add_group = r.group(layout, [
+        Bound { binding: 0, buffer: r.globals, size: GLOBALS }, Bound { binding: 10, view: r.hdr }, Bound { binding: 11, view: r.average }
+        Bound { binding: 12, buffer: rg, size: WHOLE }, Bound { binding: 13, buffer: blue, size: WHOLE }])
+    Native.drop_group_layout(layout)
+    drop_buffer(mut rg)
+    drop_buffer(mut blue)
+    if r.add_group != 0 && !r.failed() { return true }
+    drop_group(mut r.add_group)
+    drop_view(mut r.hdr)
+    r.fail_with("cannot allocate multi-pass buffers")
+}
+
+/// Six square depth pictures around each lamp. Without lamps a tiny one fills the place. Returns whether they are new.
+priv fn Renderer.light_lamps(mut r: Renderer, n: u32) -> bool needs { Native } {
+    if r.lamp_maps != 0 && r.lamp_count >= n { return false }
+    drop_view(mut r.lamp_maps)
+    for i in 0..48u64 { drop_view(mut r.lamp_sides[i]) }
+    r.lamp_count = n
+    r.lamp_empty = [false; 48]
+    let (layers, size) = if n > 0 { (n * 6, LAMP_SHADOW) } else { (6u32, 1u32) }
+    let t = r.layers(size, size, layers, DEPTH, 1, 1, TEXTURE_DRAWN | TEXTURE_READ)
+    for i in 0..n * 6 { r.lamp_sides[i.to_u64()] = Native.view(t, .Some([ViewDesc { format: DEPTH, dimension: VIEW_FLAT, levels: 1, layer: i, layers: 1 }])) }
+    r.lamp_maps = Native.view(t, .Some([ViewDesc { format: DEPTH, dimension: VIEW_CUBES, levels: 1, layers }]))
+    Native.drop_texture(t)
+    true
+}
+
+fn Renderer.begin(mut r: Renderer, w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) -> bool needs { Native, std.Unsafe } {
+    if w == 0 || h == 0 { return r.fail_with("picture size must be at least 1x1") }
+    if lamps > 8 { return r.fail_with("too many lamps") }
+    // The shader gets the part and the side of a shadow cube in one number.
+    if draws.len() / DRAW > 0xfffff { return r.fail_with("too many parts") }
+    if parts.len() * 4 > ROOM || joints.len() * 4 > ROOM || tree.len() * 4 > ROOM { return r.fail_with("the scene is too large for the graphics card") }
+    r.resize(w, h, true)
+    let fresh = [grow(r.device, mut r.parts, parts.len() * 4), grow(r.device, mut r.joints, joints.len() * 4), grow(r.device, mut r.moving, tree.len() * 4), r.light_lamps(lamps), r.rebind]
+    if fresh[0] || fresh[1] || fresh[2] || fresh[3] || fresh[4] { r.bind_scene() }
+    r.rebind = false
+    if r.failed() {
+        // The card had no room. The next picture must not meet the broken buffers.
+        drop_buffer(mut r.parts.buffer)
+        drop_buffer(mut r.joints.buffer)
+        drop_buffer(mut r.moving.buffer)
+        return false
+    }
+    if tree.len() > 0 { Native.write_words(r.queue, r.moving.buffer, 0, tree, tree.len() * 4) }
+    // Made when first needed, since they take the driver a while.
+    if tree.len() > 0 && r.mirror_pipe == 0 {
+        r.mirror_pipe = r.pipeline(Pipe { vs: "part_vs", fs: "mirror_fs", color: HDR, depth: CAMERA_DEPTH, samples: 4, mesh: true, layout: r.scene })
+        r.mirror_floor_pipe = r.pipeline(Pipe { vs: "floor_vs", fs: "mirror_floor_fs", color: HDR, depth: CAMERA_DEPTH, samples: 4, layout: r.scene })
+    }
+    r.smooth_floor = floor != 0
+    if parts.len() > 0 { Native.write_floats(r.queue, r.parts.buffer, 0, parts, parts.len() * 4) }
+    if joints.len() > 0 { Native.write_floats(r.queue, r.joints.buffer, 0, joints, joints.len() * 4) }
+    r.draws.clear()
+    for word in draws { r.draws.push(word) }
+    r.draw_looks.clear()
+    r.draw_count = (draws.len() / DRAW).to_u32()
+    r.silhouettes = 0
+    r.blended = false
+    for i in 0..r.draw_count.to_u64() {
+        let look = r.look_of(i)
+        r.draw_looks.push(look)
+        let mode = (draws[i * DRAW + DRAW - 2] >> 1).to_u64()
+        if mode > 3 { return r.fail_with("unknown camera pipeline") }
+        if r.camera_pipes[mode] == 0 {
+            let cull = if mode == 2 { CULL_BACK } else if mode == 3 { CULL_FRONT } else { CULL_NONE }
+            r.camera_pipes[mode] = r.pipeline(Pipe { vs: "part_vs", fs: if mode != 0 { "solid_fs" } else { "part_fs" }, color: HDR, depth: CAMERA_DEPTH, samples: 4, mesh: true, layout: r.scene, cull })
+            if r.camera_pipes[mode] == 0 || r.failed() { return r.fail_with("cannot start camera pipeline") }
+        }
+        let class = draws[i * DRAW + DRAW - 1]
+        r.silhouettes |= class & (MARKED | PRIORITY_MARK)
+        if class == BLENDED { r.blended = true }
+    }
+    if r.silhouettes != 0 && r.silhouette_pipe == 0 {
+        r.silhouette_pipe = r.pipeline(Pipe { vs: "part_vs", fs: "silhouette_fs", color: HDR, depth: CAMERA_DEPTH, samples: 4, mesh: true, silhouette: true, layout: r.scene })
+    }
+    r.passes = 0
+    !r.failed()
+}
+
+priv fn Renderer.pass(mut r: Renderer, encoder: u64, to: u64, resolve: u64, depth: u64, far: f32, keep: bool, clear: Rgba) -> u64 needs { Native, std.Unsafe } {
+    let mark = r.mem.used
+    let desc = PassDesc {}
+    if to != 0 {
+        desc.color_count = 1
+        desc.colors = r.mem.put(ColorGoal { view: to, resolve, slice: NO_SLICE, load: if keep { LOAD_KEEP } else { LOAD_CLEAR }, store: if resolve != 0 { STORE_DROP } else { STORE_KEEP }, clear })
+    }
+    if depth != 0 {
+        let goal = DepthGoal { view: depth, load: LOAD_CLEAR, store: if to != 0 { STORE_DROP } else { STORE_KEEP }, clear: far }
+        if depth == r.depth { goal.stencil_load = LOAD_CLEAR; goal.stencil_store = STORE_DROP }
+        desc.depth = r.mem.put(goal)
+    }
+    let pass = Native.pass(encoder, desc)
+    r.mem.used = mark
+    pass
+}
+priv fn end(pass: u64) needs { Native } { Native.end(pass); Native.drop_pass(pass) }
+priv fn Renderer.send(r: Renderer, encoder: u64) needs { Native } {
+    let commands = Native.finish(encoder, 0)
+    let list = commands
+    Native.submit(r.queue, 1, mut list)
+    Native.drop_commands(commands)
+    Native.drop_encoder(encoder)
+}
+/// Draws the parts in `only`, or all of them, or those that do mirror the scene or do not. `side` goes to the shader with each part.
+/// Without a pipe each draw uses its own camera pipeline, in submission order.
+priv fn Renderer.draw_parts(r: Renderer, pass: u64, pipe: u64, group: u64, only: Option<[u32]>, side: u32, which: u32) needs { Native } {
+    let n = if only is .Some(list) { list.len() } else { r.draw_count.to_u64() }
+    if n == 0 { return }
+    if pipe != 0 { Native.set_pipeline(pass, pipe) }
+    Native.set_group(pass, 0, group, 0, 0)
+    Native.set_vertices(pass, 0, r.verts, 0, WHOLE)
+    Native.set_indices(pass, r.indices, INDEX_U32, 0, WHOLE)
+    let (last, stencil, current) = (0xffffffffu32, 0xffffffffu32, pipe)
+    let which_light = which & ~AFTER
+    let mark = if which == SILHOUETTE { MARKED } else if which == PRIORITY_SILHOUETTE { PRIORITY_MARK } else { 0 }
+    if mark != 0 { Native.set_stencil(pass, mark) }
+    for k in 0..n {
+        let i = if only is .Some(list) { list[k].to_u64() } else { k }
+        let d = r.draws[i * DRAW..(i + 1) * DRAW]
+        let (mode, class) = (d[DRAW - 2], d[DRAW - 1])
+        if which_light < ALL && mode & 1 != which_light { continue }
+        if mark != 0 {
+            if class != mark { continue }
+        } else if r.silhouettes != 0 && group == r.scene_group {
+            if (class == BLENDED) != (which & AFTER != 0) { continue }
+            if which & AFTER == 0 && stencil != class { stencil = class; Native.set_stencil(pass, class) }
+        }
+        // Keep draw order and stencil ownership, even for coplanar parts.
+        if pipe == 0 {
+            let own = r.camera_pipes[(mode >> 1).to_u64()]
+            if current != own { current = own; Native.set_pipeline(pass, own) }
+        }
+        let look = r.draw_looks[i]
+        if look != last { last = look; Native.set_group(pass, 1, r.looks[look.to_u64()].group, 0, 0) }
+        Native.draw_indexed(pass, d[1], 1, d[0], d[2].cast_signed(), side << 20 | i.to_u32())
+    }
+}
+priv fn Renderer.draw_screen(r: Renderer, pass: u64, pipe: u64, paint: u64, corners: u32) needs { Native } {
+    Native.set_pipeline(pass, pipe)
+    Native.set_group(pass, 0, r.scene_group, 0, 0)
+    Native.set_group(pass, 1, paint, 0, 0)
+    Native.draw(pass, corners, 1, 0, 0)
+}
+
+fn Renderer.shade(mut r: Renderer, rays: bool, globals: [f32], camera: [u32], sun: [u32], casts: [u32]) -> bool needs { Native, std.Unsafe } {
+    if globals.len() * 4 != GLOBALS { return r.fail_with("the shader expects other globals") }
+    let many = globals[PASS_COUNT] > 1.0
+    if many && r.add_group == 0 && !r.bind_sums() { return false }
+    Native.write_floats(r.queue, r.globals, 0, globals, GLOBALS)
+    let encoder = Native.encoder(r.device, 0)
+    let p = r.pass(encoder, 0, 0, r.maps[0], 1.0, false, Rgba {})
+    r.draw_parts(p, r.shadow_pipes[0], r.light_group, .Some(sun), 0, ALL)
+    end(p)
+    // A picture of one pass takes the average light of the sky and reads no shadows from it.
+    if globals[SKY_SAMPLED] > 0.0 {
+        // The sky projection encloses the entire scene.
+        p = r.pass(encoder, 0, 0, r.maps[1], 1.0, false, Rgba {})
+        r.draw_parts(p, r.shadow_pipes[1], r.light_group, .None, 0, ALL)
+        end(p)
+    }
+    let i: u64 = 0
+    while i < casts.len() {
+        let (side, count) = (casts[i], casts[i + 1].to_u64())
+        let only = casts[i + 2..i + 2 + count]
+        i += 2 + count
+        // A side that is clear and stays clear needs no work.
+        if count == 0 && r.lamp_empty[side.to_u64()] { continue }
+        r.lamp_empty[side.to_u64()] = count == 0
+        p = r.pass(encoder, 0, 0, r.lamp_sides[side.to_u64()], 0.0, false, Rgba {})
+        r.draw_parts(p, r.lamp_pipe, r.light_group, .Some(only), side, ALL)
+        end(p)
+    }
+    p = r.pass(encoder, r.color, if many { r.hdr } else { r.average }, r.depth, 1.0, false, Rgba {})
+    r.draw_screen(p, r.sky_pipe, r.plain_group, 3)
+    r.draw_parts(p, 0, r.scene_group, .Some(camera), 0, if rays { DULL } else { ALL })
+    // Draw reflective parts after their dull occluders to save rays.
+    if rays { r.draw_parts(p, r.mirror_pipe, r.scene_group, .Some(camera), 0, MIRROR) }
+    if r.silhouettes != 0 { Native.set_stencil(p, 0) }
+    r.draw_screen(p, if rays && r.smooth_floor { r.mirror_floor_pipe } else { r.floor_pipe }, r.plain_group, 6)
+    if r.silhouettes != 0 {
+        // Highest priority first: the winning tint replaces the stencil and locks the sample.
+        if r.silhouettes & PRIORITY_MARK != 0 { r.draw_parts(p, r.silhouette_pipe, r.scene_group, .Some(camera), 0, PRIORITY_SILHOUETTE) }
+        if r.silhouettes & MARKED != 0 { r.draw_parts(p, r.silhouette_pipe, r.scene_group, .Some(camera), 0, SILHOUETTE) }
+        // Stochastic glass writes depth for each surviving sample. Let it
+        // cover the completed tint without turning the pane into a wall.
+        if r.blended {
+            r.draw_parts(p, 0, r.scene_group, .Some(camera), 0, AFTER | (if rays { DULL } else { ALL }))
+            if rays { r.draw_parts(p, r.mirror_pipe, r.scene_group, .Some(camera), 0, AFTER | MIRROR) }
+        }
+    }
+    end(p)
+    if many {
+        let add = Native.compute_pass(encoder, 0)
+        Native.compute_pipeline(add, r.add_pipe)
+        Native.compute_group(add, 0, r.add_group, 0, 0)
+        Native.dispatch(add, (r.width + 7) / 8, (r.height + 7) / 8, 1)
+        Native.compute_end(add)
+        Native.drop_compute_pass(add)
+    }
+    r.send(encoder)
+    // Waiting now and then keeps the queue short, so other programs still get their turn.
+    r.passes += 1
+    if r.passes % 16 == 0 { let _ = Native.poll(r.device, 1, 0) }
+    !r.failed()
+}
+
+// Screen layers share a six-vertex quad. Sprites supply premultiplied RGBA;
+// HUD glyphs use straight alpha. Neither uses the scene bindings.
+// Returns the batch with room for `words` numbers, or none after an error.
+priv fn Renderer.batch(mut r: Renderer, mut b: Batch, image: bool, wgsl: [u8], words: u64) -> bool needs { Native, Host, std.Unsafe } {
+    let stride: u64 = if image { 12 } else { 7 }
+    b.count = 0
+    if r.device == 0 || words % stride != 0 || words > ROOM / 4 { return r.fail_with("invalid screen batch") }
+    if words == 0 { return true }
+    if b.pipe == 0 {
+        let module = r.shader(wgsl)
+        let mark = r.mem.used
+        let attributes = r.mem.all([
+            Attribute { format: F32X4 }, Attribute { format: if image { F32X4 } else { U32X3 }, offset: 16, location: 1 }
+            Attribute { format: F32X4, offset: 32, location: 2 }])
+        let rows = r.mem.put(VertexRows { stride: stride * 4, step: EACH_INSTANCE, count: if image { 3 } else { 2 }, attributes })
+        let blend = r.mem.put(Blend { color: Mix { how: BLEND_ADD, source: if image { BLEND_ONE } else { BLEND_ALPHA }, target: BLEND_REST }, alpha: Mix { how: BLEND_ADD, source: BLEND_ZERO, target: BLEND_ONE } })
+        let targets = r.mem.put(ColorTarget { format: r.screen_format, mask: WRITE_ALL, blend })
+        let fragment = r.mem.put(FragmentStage { module, entry: r.mem.text("overlay_fs"), target_count: 1, targets })
+        let vertex = VertexStage { module, entry: r.mem.text("overlay_vs"), buffer_count: 1, buffers: rows }
+        if !r.failed() { b.pipe = Native.pipeline(r.device, PipelineDesc { vertex, primitive: Primitive { topology: TRIANGLES }, samples: Samples { count: 1, mask: 0xffffffff }, fragment }) }
+        r.mem.used = mark
+        Native.drop_module(module)
+        if b.pipe == 0 || r.failed() { return r.fail_with("cannot start screen pipeline") }
+    }
+    if words > b.room {
+        drop_buffer(mut b.rows)
+        b.room = 0
+        b.rows = r.buffer((words + 512) * 4, BUFFER_VERTEX)
+        if b.rows == 0 || r.failed() { return r.fail_with("cannot allocate screen batch") }
+        b.room = words + 512
+    }
+    true
+}
+fn Renderer.show_overlay(mut r: Renderer, wgsl: [u8], quads: [HudQuad]) -> bool needs { Native, Host, std.Unsafe } {
+    let b = r.overlay
+    r.overlay = Batch {}
+    let ok = r.batch(mut b, false, wgsl, quads.len() * 7)
+    if ok && quads.len() > 0 {
+        Native.write_quads(r.queue, b.rows, 0, quads, quads.len() * 28)
+        ok = !r.failed()
+        if ok { b.count = quads.len().to_u32() }
+    }
+    r.overlay = b
+    ok
+}
+
+// Two vec4s for the shader, then an optional opaque clear colour. The bind
+// group holds the atlas between draws, independently of the 3D texture slots.
+fn Renderer.show_sprites(mut r: Renderer, w: u32, h: u32, wgsl: [u8], view: [f32], rows: [f32], aw: u32, ah: u32, changed: bool, pixels: [u8]) -> bool needs { Native, Host, std.Unsafe } {
+    if w == 0 || h == 0 || view.len() != 12 { return r.fail_with("invalid sprite view") }
+    if rows.len() > 0 && (aw == 0 || ah == 0 || aw > 2048 || ah > 2048 || pixels.len() != aw.to_u64() * ah.to_u64() * 4) { return r.fail_with("invalid sprite atlas") }
+    if view[11] != 0.0 { r.resize(w, h, false) } else if r.color == 0 || r.width != w || r.height != h { return r.fail_with("sprite view does not match the scene") }
+    if changed { drop_group(mut r.sprite_group) }
+    let b = r.sprites
+    r.sprites = Batch {}
+    let ok = r.batch(mut b, true, wgsl, rows.len())
+    if ok && rows.len() > 0 {
+        Native.write_floats(r.queue, b.rows, 0, rows, rows.len() * 4)
+        ok = !r.failed() && r.bind_atlas(b.pipe, view, aw, ah, pixels)
+        if ok { b.count = (rows.len() / 12).to_u32() }
+    }
+    r.sprites = b
+    if !ok { return false }
+    r.sprite_clear = Rgba { r: view[8].to_f64(), g: view[9].to_f64(), b: view[10].to_f64(), a: view[11].to_f64() }
+    !r.failed()
+}
+priv fn Renderer.bind_atlas(mut r: Renderer, pipe: u64, view: [f32], aw: u32, ah: u32, pixels: [u8]) -> bool needs { Native, std.Unsafe } {
+    if r.sprite_view == 0 { r.sprite_view = r.buffer(32, BUFFER_UNIFORM) }
+    if r.sprite_view == 0 || r.failed() { return r.fail_with("cannot allocate sprite view") }
+    Native.write_floats(r.queue, r.sprite_view, 0, view, 32)
+    if r.sprite_group != 0 { return true }
+    let t = r.layers(aw, ah, 1, RGBA8, 1, 1, TEXTURE_READ | TEXTURE_COPY_DST)
+    if t == 0 { return r.fail_with("cannot allocate sprite atlas") }
+    Native.write_texture(r.queue, TexturePlace { texture: t }, pixels, PixelRows { row: aw * 4, rows: ah }, Extent { w: aw, h: ah, layers: 1 })
+    let atlas = view_of(t)
+    let layout = Native.pipeline_slots(pipe, 0)
+    if !r.failed() { r.sprite_group = r.group(layout, [Bound { binding: 0, buffer: r.sprite_view, size: 32 }, Bound { binding: 1, view: atlas }]) }
+    Native.drop_group_layout(layout)
+    Native.drop_view(atlas)
+    if r.sprite_group != 0 && !r.failed() { return true }
+    drop_group(mut r.sprite_group)
+    r.fail_with("cannot bind sprite atlas")
+}
+priv fn draw_batch(pass: u64, b: Batch, count: u32, group: u64) needs { Native } {
+    if count == 0 { return }
+    Native.set_pipeline(pass, b.pipe)
+    if group != 0 { Native.set_group(pass, 0, group, 0, 0) }
+    Native.set_vertices(pass, 0, b.rows, 0, WHOLE)
+    Native.draw(pass, 6, count, 0, 0)
+}
+
+/// Halves the picture of what is brighter than white again and again, and adds the small ones back into the large ones.
+priv fn Renderer.bloom(mut r: Renderer, encoder: u64) needs { Native, std.Unsafe } {
+    if r.bloom_group == 0 {
+        let (w, h) = (r.width, r.height)
+        for i in 0..HALVES {
+            w = std.num.max(w / 2, 1)
+            h = std.num.max(h / 2, 1)
+            r.halves[i] = r.canvas(w, h, HDR, 1, TEXTURE_DRAWN | TEXTURE_READ)
+            r.half_groups[i] = r.tile_group(r.halves[i])
+        }
+        r.bloom_group = r.paint_group(r.average, r.halves[0], [0; 8])
+    }
+    for i in 0..HALVES * 2 - 1 {
+        let up = i >= HALVES
+        let to = if up { HALVES * 2 - 2 - i } else { i }
+        let p = r.pass(encoder, r.halves[to], 0, 0, 1.0, up, Rgba {})
+        let (pipe, paint) = if up { (r.up_pipe, r.half_groups[to + 1]) } else if i > 0 { (r.down_pipe, r.half_groups[i - 1]) } else { (r.bright_pipe, r.average_group) }
+        r.draw_screen(p, pipe, paint, 3)
+        end(p)
+    }
+}
+
+fn Renderer.finish(mut r: Renderer, glowing: bool, mut out: [u8]) -> bool needs { Native, Host, Answers, std.Unsafe } {
+    // Consume the layers even when a resize drops this frame.
+    let (sheet, hud, clear) = (r.sprites.count, r.overlay.count, r.sprite_clear)
+    r.sprites.count = 0
+    r.overlay.count = 0
+    r.sprite_clear = Rgba {}
+    let now = SurfaceTexture {}
+    let to = r.target
+    if r.surface != 0 {
+        Native.current(r.surface, mut now)
+        if now.texture == 0 {
+            // The window changed. Set the surface up again with the next frame.
+            r.width = 0
+            return true
+        }
+        to = now.texture
+    } else if out.len() > 0 && out.len() != r.width.to_u64() * r.height.to_u64() * 4 { return r.fail_with("the picture has another size than its buffer") }
+    let view = Native.view(to, .None)
+    let encoder = Native.encoder(r.device, 0)
+    if glowing { r.bloom(encoder) }
+    let p = r.pass(encoder, view, 0, 0, 1.0, false, clear)
+    if clear.a == 0.0 { r.draw_screen(p, r.finish_pipe, if glowing { r.bloom_group } else { r.average_group }, 3) }
+    draw_batch(p, r.sprites, sheet, r.sprite_group)
+    draw_batch(p, r.overlay, hud, 0)
+    end(p)
+    Native.drop_view(view)
+    if r.surface != 0 {
+        r.send(encoder)
+        if Native.present(r.surface) != STATUS_OK || now.status == SURFACE_SUBOPTIMAL { r.width = 0 }
+        // wgpu-native needs the texture until it is shown.
+        Native.drop_texture(to)
+        let _ = Native.poll(r.device, 0, 0)
+        return !r.failed()
+    }
+    if out.len() == 0 {
+        // Nobody wants to see it. Wait for the card, so that a caller can measure it.
+        r.send(encoder)
+        let _ = Native.poll(r.device, 1, 0)
+        return !r.failed()
+    }
+    let row = (r.width * 4 + 255) & ~255u32
+    let size = row.to_u64() * r.height.to_u64()
+    let read = Native.buffer(r.device, BufferDesc { size, usage: BUFFER_MAP_READ | BUFFER_COPY_DST })
+    Native.copy(encoder, TexturePlace { texture: to }, BufferPlace { buffer: read, layout: PixelRows { row, rows: r.height } }, Extent { w: r.width, h: r.height, layers: 1 })
+    r.send(encoder)
+    let mark = r.mem.used
+    let none: u64 = 0
+    let slot = r.mem.put(none)
+    let _ = Native.map(read, MAP_READ, 0, size, Answer { mode: CALL_ANY_TIME, call: Answers.mapped().raw(), a: slot, b: r.trouble })
+    let _ = Native.poll(r.device, 1, 0)
+    let ok = std.ffi.Ptr.from_raw<u64>(slot).read() != 0
+    r.mem.used = mark
+    if ok {
+        let (from, line) = (Native.mapped(read, 0, size), r.width.to_u64() * 4)
+        for y in 0..r.height.to_u64() { let _ = Host.read(mut out[y * line..(y + 1) * line], from + y * row.to_u64(), line) }
+        Native.unmap(read)
+    }
+    Native.drop_buffer(read)
+    if ok && !r.failed() { return true }
+    r.fail_with("the picture could not be read back")
+}
+
+/// Lets go of the card and keeps the last error.
+fn Renderer.release(mut r: Renderer) needs { Native } {
+    if r.device != 0 {
+        let _ = Native.poll(r.device, 1, 0)
+        if r.surface != 0 { Native.unconfigure(r.surface) }
+        drop_group(mut r.sprite_group)
+        drop_buffer(mut r.sprite_view)
+        drop_pipeline(mut r.sprites.pipe)
+        drop_buffer(mut r.sprites.rows)
+        drop_pipeline(mut r.overlay.pipe)
+        drop_buffer(mut r.overlay.rows)
+        r.drop_canvases()
+        if r.add_pipe != 0 { Native.drop_compute(r.add_pipe) }
+        drop_texture(mut r.target)
+        for i in 0..4u64 { drop_pipeline(mut r.camera_pipes[i]) }
+        Native.destroy(r.device)
+    }
+    if r.surface != 0 { Native.drop_surface(r.surface) }
+    if r.adapter != 0 { Native.drop_adapter(r.adapter) }
+    if r.instance != 0 { Native.drop_instance(r.instance) }
+    r = Renderer { trouble: r.trouble, mem: Scratch { at: r.mem.at } }
+}
