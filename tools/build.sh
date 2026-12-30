@@ -40,11 +40,6 @@ cap=()
 if systemd-run --user --scope -q true 2>/dev/null; then
   cap=(systemd-run --user --scope -q -p "MemoryMax=${BLOOD_MEMORY:-6G}" -p MemorySwapMax=0 nice)
 fi
-# The pure rules and type checker do not need a native graphics SDK.
-case ${1:-} in
-  check|test|lint) ;;
-  *) "$engine/tools/fetch-wgpu.sh" ;;
-esac
 blood pkg fetch >/dev/null
 if [[ ${1:-} == restore ]]; then exit 0; fi
 if (( $# )); then exec "${cap[@]}" blood "$@"; fi
@@ -56,4 +51,17 @@ for one in "${targets[@]}"; do
   built=true
 done
 $built || { echo "Unknown native target: $B3D_TARGET" >&2; exit 1; }
-cp "$engine/app/wgpu/libwgpu_native.so" build/
+case "$(uname -m)" in
+  x86_64)  wgpu_target=linux-x64 ;;
+  aarch64) wgpu_target=linux-arm64 ;;
+  *) echo "wgpu-native: unsupported machine $(uname -m)" >&2; exit 1 ;;
+esac
+wgpu_sha=$(awk -v target="$wgpu_target" '
+  /target:/ { s = $0; sub(/.*target:[[:space:]]*"/, "", s); sub(/".*/, "", s); hit = (s == target) }
+  hit && /sha256:/ { s = $0; sub(/.*sha256:[[:space:]]*"/, "", s); sub(/".*/, "", s); print s; exit }
+  /}/ { hit = 0 }
+' "$engine/app/package.blood")
+[[ $wgpu_sha =~ ^[0-9a-f]{64}$ ]] || { echo "wgpu-native: missing sha256 for $wgpu_target in $engine/app/package.blood" >&2; exit 1; }
+wgpu_lib="${BLOOD_PKG_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}/native/$wgpu_sha/lib/libwgpu_native.so"
+[[ -f $wgpu_lib ]] || { echo "wgpu-native: missing $wgpu_lib" >&2; exit 1; }
+cp -f "$wgpu_lib" build/

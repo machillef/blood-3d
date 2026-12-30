@@ -1,10 +1,32 @@
 """Compares app/src/webgpu.blood with the C headers of wgpu-native, since the Blood compiler never sees them."""
 from pathlib import Path
+import os
+import platform
 import re
 import subprocess
 import unittest
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+def wgpu_archive():
+    """Return Blood's cached native archive directory for wgpu-native on this host."""
+    target = {"x86_64": "linux-x64", "aarch64": "linux-arm64"}.get(platform.machine())
+    if not target:
+        raise RuntimeError(f"wgpu-native: unsupported machine {platform.machine()}")
+    manifest = (ROOT / "app/package.blood").read_text()
+    match = re.search(rf'target:\s*"{target}"[^}}]*?sha256:\s*"([0-9a-f]{{64}})"', manifest)
+    if not match:
+        raise RuntimeError(f"wgpu-native: missing sha256 for {target} in app/package.blood")
+    cache = Path(os.environ.get("BLOOD_PKG_CACHE") or (Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache") / "blood/v1/pkgs"))
+    archive = cache / "native" / match.group(1)
+    if not archive.is_dir():
+        subprocess.run(["blood", "pkg", "fetch"], cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    if not archive.is_dir():
+        raise RuntimeError(f"wgpu-native: missing {archive}")
+    return archive
+
+
 SIZES = {"u16": 2, "u32": 4, "i32": 4, "f32": 4, "u64": 8, "f64": 8}
 C_TYPES = {"u16": "uint16_t", "u32": "uint32_t", "i32": "int32_t", "f32": "float", "u64": "uint64_t", "f64": "double"}
 FLOATS = {"f32", "f64"}
@@ -18,7 +40,7 @@ def split(text):
 def checks(source, headers):
     """C code that only compiles when `source` agrees with the headers, and how many things it compares."""
     headers = re.sub(r"/\*.*?\*/|//[^\n]*", "", headers, flags=re.S)
-    lines, seen = ['#include "wgpu.h"', "#include <stddef.h>"], [0, 0, 0]
+    lines, seen = ['#include "webgpu/wgpu.h"', "#include <stddef.h>"], [0, 0, 0]
     structs = re.findall(r"/// (WGPU[^\n]*)\n@repr\(C\)[^\n]*\npriv struct (\w+) \{ (.*) \}", source)
     real_names = {name: names.split() for names, name, _ in structs}
     for names, name, body in structs:
@@ -80,13 +102,13 @@ def checks(source, headers):
 class WebgpuAbi(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        subprocess.run(["tools/fetch-wgpu.sh"], cwd=ROOT, check=True)
+        cls.archive = wgpu_archive()
         cls.source = (ROOT / "app/src/webgpu.blood").read_text()
-        cls.headers = "".join((ROOT / "app/wgpu" / name).read_text() for name in ("webgpu.h", "wgpu.h"))
+        cls.headers = "".join((cls.archive / "include/webgpu" / name).read_text() for name in ("webgpu.h", "wgpu.h"))
 
     def compile(self, source):
         code, seen = checks(source, self.headers)
-        run = subprocess.run(["clang", "-std=c11", "-fsyntax-only", "-Iapp/wgpu", "-xc", "-"], cwd=ROOT, input=code,
+        run = subprocess.run(["clang", "-std=c11", "-fsyntax-only", f"-I{self.archive / 'include'}", "-xc", "-"], cwd=ROOT, input=code,
                              text=True, capture_output=True)
         return run.returncode == 0, run.stderr, seen
 
