@@ -40,6 +40,9 @@ fn project_guide(read_only: bool = false) -> std.json.Value needs { std.sys.Fs }
         if line.trim().starts_with("toolchain:") && line.split("\"").len() == 3 { break line.split("\"")[1].clone() }
     } else { "" }
     let aligned = version != "" && workspace.contains("\"game/rules\"") && workspace.contains("toolchain: \"$version\"") && lock.contains("ref: \"refs/tags/v$version\"")
+    let has = for line in ((try std.sys.Fs.read_text("engine/core/src/cli.blood")).ok() ?? "").lines() {
+        if line.starts_with("pub const VERSION: str = \"") { break line.split("\"")[1].clone() }
+    } else { "" }
     let ready = !read_only && missing.len() == 0 && aligned && scene.is_some()
     let start = if ready { "Use play with actions:[{ticks:1}] to see the opening page and controls. Replay the prefix on each call, or keep the game open with live:true over MCP. Use play with test to check a rule." }
         else if !workspace.contains("\"game/rules\"") { "Start from an external game's root directory." }
@@ -48,8 +51,10 @@ fn project_guide(read_only: bool = false) -> std.json.Value needs { std.sys.Fs }
         else if missing.len() > 0 { "Check the missing game or engine files. Restore the pinned engine." }
         else if scene.is_none() { "Validate game/scene.json first." }
         else { "This server is read-only. Reinstall without --read-only to use play." }
-    obj().put("entry",text("game/scene.json")).put("sceneLoaded",flag(scene.is_some()))
-        .put("playEnabled",flag(ready)).put("missing",list(move missing)).put("start",text(start)).put("blood",text(version))
+    let o = obj()
+    if has != "" && has != VERSION { o = (move o).put("upgrade",text("This game pins engine $has and this server is $VERSION. If something is missing, ask the user and run: blood-3d upgrade")) }
+    (move o).put("entry",text("game/scene.json")).put("sceneLoaded",flag(scene.is_some()))
+        .put("playEnabled",flag(ready)).put("missing",list(move missing)).put("start",text(start)).put("blood",text(version)).put("engine",text(has))
         .put("assets",list(move assets)).put("scripts",list([text(p) for p in scripts]))
         .put("ruleTests",list([text(t) for t in tests]))
         .put("inspect",text("Pass an asset's scene to inspect for all clips and joints; filmstrip previews a clip."))

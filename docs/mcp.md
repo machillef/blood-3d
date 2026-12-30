@@ -6,13 +6,17 @@ and the `game`, `model` and `scene` skills. No account or network listener.
 ## Install
 
 [Install a release](../README.md#install) or [build blood-3d](../README.md#build-from-source).
-Inside a game, use the game's own `build/blood-3d` so it matches the pinned engine. In your project:
+One installed program serves every game. Claude Code, Codex and OpenCode start it in
+the directory you work in, so [connect them once](../README.md#connect-your-agent).
+
+Antigravity CLI starts shared servers in a directory of its own. Connect it in each project:
 
 ```sh
-/path/to/blood-3d install-mcp
+~/.local/share/blood-3d/blood-3d install-mcp --clients agy
 ```
 
-This registers every client found on `PATH`. Name them with
+The same command also connects the other clients in one project only, which then goes
+before the shared entry. Without `--clients` it registers every client found on `PATH`. Name them with
 `--clients codex claude agy opencode`. Preview with `--dry-run`.
 Reconnect the client, then ask it to call `guide` with `{"topic":"project"}`.
 
@@ -61,8 +65,18 @@ Set `B3D_SOFTWARE=1` in the client's environment for this server to force softwa
 ## Update
 
 Clients start the program at the registered path. Update it in place, then
-reconnect: run the [install command](../README.md#install) again for a release,
-or `./build.sh cli` in a game after an engine update. No reinstall is needed.
+reconnect: run the [install command](../README.md#install) again. No reinstall is needed.
+
+A game pins its own engine, which is part of the game, so updating the program never
+changes a game. `guide` with `{"topic":"project"}` says when the two differ. To move the
+game in the current directory to the newest engine:
+
+```sh
+~/.local/share/blood-3d/blood-3d upgrade
+```
+
+It checks the game and runs its rule tests, and goes back if anything fails. Commit
+`engine` and `package.lock` together afterwards. `share` needs engine 0.1.2 or later.
 
 ```sh
 blood-3d install-mcp --check       # start the registered server and list what works

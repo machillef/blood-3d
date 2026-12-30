@@ -30,13 +30,16 @@ tools/build.sh
 
 ## Connect your agent
 
-In your project:
+Once per computer, for the agents you use:
 
 ```sh
-~/.local/share/blood-3d/blood-3d install-mcp
+claude mcp add --scope user blood-3d -- ~/.local/share/blood-3d/blood-3d mcp
+codex mcp add blood-3d -- ~/.local/share/blood-3d/blood-3d mcp
+opencode mcp add --global blood-3d -- ~/.local/share/blood-3d/blood-3d mcp
 ```
 
-From source, run `/path/to/blood-3d/build/blood-3d install-mcp` instead.
+Antigravity CLI needs `~/.local/share/blood-3d/blood-3d install-mcp --clients agy` in each project.
+From source, use `/path/to/blood-3d/build/blood-3d` instead.
 
 Reconnect your agent and ask: “Playtest the opening of this game.”
 
