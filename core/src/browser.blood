@@ -204,7 +204,7 @@ fn Browser.open(mut b: Browser, url: str, hash: str, body: [u8]) needs { std.sys
 }
 
 /// A visible button with the name Chromium exposes to assistive technology.
-struct PageButton { name: str, text: str, disabled: bool, handle: str }
+struct PageButton { name: str, text: str, disabled: bool, handle: str, ready: bool, shortcut: str }
 priv fn Browser.on(mut b: Browser, handle: str, js: str, by: u64 = 0) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
     js_value(b.call("Runtime.callFunctionOn", obj().put("objectId", text(handle)).put("functionDeclaration", text(js)).put("awaitPromise", flag(true)).put("returnByValue", flag(true)).done(), by)?)?
 }
@@ -215,13 +215,17 @@ fn Browser.buttons(mut b: Browser) -> Vec<PageButton> needs { std.sys.Clock } fa
     for n in items(nodes) {
         if at(n, "ignored").as_bool() == .Some(true) { continue }
         let handle = word(at(b.call("DOM.resolveNode", obj().put("backendNodeId", at(n, "backendDOMNodeId")).done())?, "object"), "objectId")
-        let seen = b.on(handle, r#"function() {
+        let seen = b.on(handle, r##"function() {
             const r = this.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && this.checkVisibility({ visibilityProperty: true }) ? this.innerText : null;
-        }"#)?
+            if (!r.width || !r.height || !this.checkVisibility({ visibilityProperty:true })) return null;
+            return { text:this.innerText, shortcut:this.dataset.shortcut || "",
+                ready:this.matches("#hud button[data-key]:enabled") && this.checkVisibility({ opacityProperty:true }) &&
+                    this.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2)) };
+        }"##)?
         if seen.is_null() { continue }
         let disabled = for p in items(at(n, "properties")) { if word(p, "name") == "disabled" { break at(at(p, "value"), "value").as_bool() == .Some(true) } } else { false }
-        found.push(PageButton { name: one_line(word(at(n, "name"), "value")), text: seen.as_str() ?? "", disabled, handle })
+        found.push(PageButton { name: one_line(word(at(n, "name"), "value")), text: word(seen,"text"), disabled, handle,
+            ready: at(seen,"ready").as_bool() == .Some(true), shortcut: word(seen,"shortcut") })
     }
     found
 }

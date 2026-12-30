@@ -87,7 +87,7 @@ priv const MARK_READY: str = r##"() => {
 priv const SLOT: str = "blood-3d.test"
 
 /// What to do before each sample: `scripted` from keys, or `pages` as real page input.
-struct Script { scripted: Vec<ReplayMove>, pages: Vec<std.json.Value>, stops: Vec<u64>, digest: str }
+struct Script { scripted: Vec<ReplayMove>, pages: Vec<std.json.Value>, stops: Vec<u64>, digest: str, explore: std.json.Value = .Null }
 
 /// How to show the game and what to keep of each sample.
 struct Take {
@@ -108,7 +108,8 @@ struct Take {
 fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let version = b.version()?
     b.open_page(take.width, take.height, take.reduced)?
-    let paged = script.pages.len() > 0
+    let pages = script.pages.clone()
+    let paged = pages.len() > 0 || !script.explore.is_null()
     if !paged { b.init(DEAF, .Null)? }
     if take.ldr || take.half { b.init(LIMIT_COLOUR, flag(take.ldr))? }
     if take.load is .Some(value) { b.init("([key, value]) => localStorage.setItem(key, value)", list([text(SLOT), text(value)]))? }
@@ -139,7 +140,8 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
     let last = script.stops.len() - 1
     let (omitted, matched) = (false, false)
     for i in 0..last + 1 {
-        let input = if paged && i > 0 { script.pages[i - 1].clone() } else { std.json.Value.Null }
+        if paged && i > pages.len() { pages.push(next_action(script.explore,frames,pages)) }
+        let input = if paged && i > 0 { pages[i - 1].clone() } else { std.json.Value.Null }
         let recipient: std.json.Value = .Null
         let (click, key) = (word(input, "click"), word(input, "key"))
         if click != "" {
@@ -204,12 +206,14 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
         }
         if (take.subjects.len() > 0 || take.without_fx) && b.evaluate("() => window.__B3D.tell()", .Null)?.encode() != state.encode() { fail play_failed("Inspection changed the game's state") }
         if paged {
-            let controls: Vec<std.json.Value> = []
-            for p in b.buttons()? {
-                if controls.len() < 32 { controls.push(obj().put("name", text(first_bytes(p.name, 150))).put("disabled", flag(p.disabled)).done()) }
-            }
-            frame = put_in(frame, "controls", list(controls))
+            frame = put_in(frame, "controls", page_controls(mut b)?)
+            let menu = b.evaluate(r##"() => {
+                const panel = document.querySelector("#hud-menu");
+                return panel?.checkVisibility({ opacityProperty:true, visibilityProperty:true }) ? panel.innerText : "";
+            }"##, .Null)?
+            frame = put_in(frame, "menu", text(first_bytes(menu.as_str() ?? "",1500)))
             if !recipient.is_null() { frame = put_in(frame, "recipient", recipient) }
+            if i > 0 { frame = put_in(frame,"transition",transition(frames,frame)) }
         }
         frames.push(frame)
     }
@@ -226,9 +230,12 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
     let gl = b.evaluate("() => document.querySelector(\"#gl\").getContext(\"webgl2\").getError()", .Null)?
     if gl.as_u64() != .Some(0) { fail play_failed("WebGL reported error ${gl.encode()}") }
     b.no_errors()?
+    let actions = list(move pages)
+    let digest = if script.explore.is_null() { script.digest.clone() } else { sha256_hex("actions:${actions.encode()}") }
     shown = (move shown).put("browser", text(version)).put("hud", flag(take.hud)).put("motion", text(if take.reduced { "reduced" } else { "normal" }))
-        .put("replaySha256", text(script.digest)).put("bytes", count(html.len()))
-    if paged { shown = (move shown).put("actions", list(script.pages.clone())) }
+        .put("replaySha256", text(digest)).put("bytes", count(html.len()))
+    if paged { shown = (move shown).put("actions", move actions) }
+    if !script.explore.is_null() { shown = (move shown).put("explore",script.explore.clone()) }
     if take.subjects.len() > 0 { shown = (move shown).put("subjects", list([text(s) for s in take.subjects])) }
     if !take.clip.is_null() { shown = (move shown).put("clip", take.clip.clone()) }
     if take.relight.len() > 0 { shown = (move shown).put("relight", list(take.relight.clone())) }

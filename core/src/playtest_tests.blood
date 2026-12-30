@@ -42,6 +42,29 @@ test "Page steps accept known keys, button names and points in the viewport" {
     }
 }
 
+test "Exploration uses live choices, remembers a loop and reports what changed" {
+    provide { std.sys.MemFs } {
+        let script = read_script(js(r#"{"actions":[{"ticks":2}],"explore":{"steps":3,"ticks":5}}"#))?
+        assert script.stops == [0,2,7,12,17]
+        let home = js(r#"{"tick":2,"game":{"n":1},"controls":[{"name":"Off","actionable":false},{"name":"Help","actionable":true},{"name":"Go","actionable":true}]}"#)
+        let help = js(r#"{"tick":7,"game":{"n":1},"menu":"Instructions","controls":[{"name":"Back","actionable":true}]}"#)
+        let again = put_in(home,"tick",count(12))
+        let frames = [home,help,again]
+        let actions: Vec<std.json.Value> = [next_action(script.explore,frames[0..1],[])]
+        actions.push(next_action(script.explore,frames[0..2],actions))
+        assert word(actions[0],"click") == "Help" && word(actions[1],"click") == "Back"
+        assert whole(transition(frames[0..2],frames[2]),"seenAt",0) == 2
+        let play = next_action(script.explore,frames,actions)
+        assert word(play,"click") == "Go" && whole(play,"ticks",0) == 5
+        let changed = transition(frames,put_in(frames[2],"game",js(r#"{"n":2}"#)))
+        assert at(changed,"menuChanged").as_bool() == .Some(false) && at(changed,"fields").encode() == "[\"n\"]"
+        assert next_action(js("{}"),[js("{}")],[]).encode() == "{\"ticks\":1}"
+        for invalid in [r#"{"steps":0}"#, r#"{"ticks":601}"#, r#"{"keys":["F5"]}"#, r#"{"key":["a"]}"#] {
+            assert (try read_script(js("{\"explore\":$invalid}"))).is_err()
+        }
+    }
+}
+
 test "Only a complete run of matching tests passes" {
     let line = "ok: picked=2 executed=2 passed=2, failed=0 skipped=0 refused=0\n"
     let (status, counts) = verdict(line, true)

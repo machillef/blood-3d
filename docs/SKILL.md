@@ -75,6 +75,31 @@ Tab or Enter for the step. A target or click alone cannot verify an outcome.
 Check `frames[].game` and the displayed result. `keys` and `script` inject
 deterministic input, so they cannot validate page event routing.
 
+For a short unscripted walk use `play` with `{"explore":{"steps":4}}`.
+An optional `actions` prefix puts the game at a decision point. For example,
+wait for the starter's loss, let the tool discover the restart button and
+replay the actual click without the chooser:
+
+```sh
+build/blood-3d play --actions '[{"ticks":300}]' --explore '{"steps":1}' > build/walk.json
+jq '.replay.actions' build/walk.json | build/blood-3d play --actions -
+```
+
+The chooser tries enabled HUD buttons with unique accessible name prefixes
+and reachable centres. It considers the first 32 visible controls. It prefers
+actions tried least on this menu, then least across menus. `seed` rotates
+ties in page order (default 0). `keys` inside `explore` adds up to 16 explicit
+keyboard probes, e.g. `["ArrowRight","1"]`. Use only keys safe to press in
+every visited state. With no choices it waits. Each step takes `ticks` (1–600,
+default 1). At most 16 steps including the prefix fit in a call.
+
+Inspect `frames[].transition`. A repeated observation has a `seenAt` tick.
+`fields` lists changes to the game's top-level report. A renamed control or
+new menu text can show progress even if no game field changed. Clocks can
+hide stalls and an unchanged report can hide movement. Check the pictures
+and the next action. In MCP pass `replay` back to `play`. Remove unrelated
+actions and shorten waits only if the same precondition and failure recur.
+
 Pass the returned `sequence` object unchanged as arguments to `sequence`,
 optionally adding `preview` with a captured tick, or game-specific `actors`
 limits. Confirm `errors`, review the first finding and neighboring ticks,
