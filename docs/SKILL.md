@@ -74,6 +74,9 @@ click); `key` holds one lowercase letter, digit, arrow key, Space, Escape,
 Tab or Enter for the step. A target or click alone cannot verify an outcome.
 Check `frames[].game` and the displayed result. `keys` and `script` inject
 deterministic input, so they cannot validate page event routing.
+Page actions support only the left button. For a simulated right press use
+`{"keys":"1 @0.5:0.5:right","at":[0,1]}` without `live` or `trace`.
+Neither actions nor scripts can send wheel input.
 
 Over MCP, use `"live":true` with explicit actions to keep the game open
 between calls. Here is a short example.
@@ -92,6 +95,12 @@ after a fix to return to the moment before a fault. `live.same` is false if the
 game no longer stands as it did at that tick. `from` 0 starts over. A call that
 fails drops only its own input. The game closes with a browser `play` without
 `live`, with the server, or after an hour.
+
+If a live input had an unexpected effect, resend that call's `actions` on
+the same connection with `live:true`, `trace:true` and `from` set to its
+returned `live.from`. This replaces subsequent input. For a pointer,
+`recipient` can describe what was under the cursor before dispatch.
+Check the [actual target and any game reports](#trace-a-decision-across-a-change-of-ui).
 
 To play together, ask the user and send `{"live":true,"share":true}`. The game
 opens in a window with sound and runs at its own speed. Send the same again to

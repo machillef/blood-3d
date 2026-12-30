@@ -10,7 +10,7 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>, mut live_game
     let modes = [k.clone() for k in ["keys","script","actions","test"] if args.get_view(k).is_some() || k == "actions" && args.get_view("explore").is_some()]
     let share = at(args, "share").as_bool() == .Some(true)
     if on(args,"trace") && (!has(args,"actions") || share || has(args,"explore") || has(args,"progress") || has(args,"timing") || has(args,"repair")) {
-        fail bad("play: use trace with explicit actions. Replay an explored or shared decision with actions first")
+        fail bad("play: trace needs explicit actions without share, explore, timing, progress or repair. Fresh example: {\"trace\":true,\"actions\":[{\"key\":\"a\",\"ticks\":1}]}")
     }
     if share {
         if modes.len() > 0 || at(args, "live").as_bool() != .Some(true) { fail bad("play: share needs live, and takes the place of actions") }
@@ -39,7 +39,7 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>, mut live_game
     if live && (has(args,"explore") || has(args,"repair") || has(args,"timing") || has(args,"progress") || on(args,"states")) {
         fail bad("play: live takes actions with pictures. Use a fresh call for exploration, timing, progress, repair or states")
     }
-    if args.get_view("from").is_some() && (!live || at(args, "from").as_u64().is_none()) { fail bad("play: from is a whole tick and needs live") }
+    if args.get_view("from").is_some() && (!live || at(args, "from").as_u64().is_none()) { fail bad("play: from is a whole tick and needs live:true. Use the previous live.from to repeat its actions in this session") }
     if args.encode().len() > 16384 { fail bad("play: request exceeds 16 KiB; use a game replay") }
     // Every program and page below shares this budget.
     let t = Playtest { root: root.clone(), vars: vars.clone(), deadline: std.sys.Clock.now() + 180 * SECOND }
@@ -56,6 +56,9 @@ fn page_steps(list: std.json.Value) fails { Fault } {
     for a in steps {
         let tick = whole(a,"ticks",0)
         let .Object { keys: fields, .. } = a else { fail bad("expected an action object") }
+        if has(a,"wheel") || has(a,"button") {
+            fail bad("play: actions use the left button. Wheel input is unavailable. For a simulated right press use keys '1 @0.5:0.5:right' with at [0,1] in a fresh script")
+        }
         if tick == 0 || tick > 600 || fields.len() > 2 || fields.len() == 2 && fields.get(0) == fields.get(1) {
             fail bad("each action needs 1 to 600 ticks and at most one input")
         }
@@ -123,7 +126,11 @@ fn unchanged_click(replay: std.json.Value, frames: [std.json.Value]) -> std.json
             continue
         }
         if previous == click {
-            return obj().put("click",text(click)).put("from",at(frames[i-1],"tick")).put("first",at(frames[i],"tick"))
+            let lead = obj().put("click",text(click)).put("from",at(frames[i-1],"tick")).put("first",at(frames[i],"tick"))
+            if !on(replay,"trace") {
+                lead = (move lead).put("hint",text("If a response was expected, pass unchangedClick.replay.actions to play as actions with trace:true to check delivery."))
+            }
+            return (move lead)
                 .put("retry",at(frames[i+1],"tick")).put("replay",put_in(replay,"actions",list(pages[0..i].to_vec()))).done()
         }
         previous = click

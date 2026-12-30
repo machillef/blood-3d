@@ -223,6 +223,7 @@ def check_live(program, steps, won):
         ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
         server.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
         first = play(steps[0])
+        assert "trace" not in first and "trace" not in json.loads(Path(first["sequence"]["report"]).read_text())
         assert first["live"] == {"from": 0, "tick": 60, "restarted": True}, first["live"]
         second = play(steps[1])
         assert second["live"] == {"from": 60, "tick": 185, "restarted": False}, second["live"]
@@ -370,6 +371,7 @@ with tempfile.TemporaryDirectory() as folder:
     guide = call("guide", topic="project")
     assert guide == program.cli("guide", "--topic", "project")
     assert guide["playEnabled"] and guide["sceneLoaded"] and not guide["missing"]
+    assert "trace:true" in guide["start"] and "live.from" in guide["start"]
     assert any("standing still loses" in name for name in guide["ruleTests"])
     try:
         Path("package.lock").write_text("Lock { deps: [] }\n")

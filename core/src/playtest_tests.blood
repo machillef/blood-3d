@@ -90,6 +90,9 @@ test "Exploration uses live choices, remembers a loop and reports what changed" 
         let still = js(r#"{"tick":3,"transition":{"gameChanged":false,"menuChanged":false}}"#)
         let hit = unchanged_click(retry,[js("{}"),frames[0].clone(),still.clone(),put_in(still,"tick",count(4))])
         assert whole(hit,"first",0) == 3 && at(at(hit,"replay"),"actions").len() == 2
+        assert word(hit,"hint").contains("trace:true") && !has(at(hit,"replay"),"trace")
+        let traced = unchanged_click(put_in(retry,"trace",flag(true)),[js("{}"),frames[0].clone(),still.clone(),put_in(still,"tick",count(4))])
+        assert !has(traced,"hint") && on(at(traced,"replay"),"trace")
         assert unchanged_click(retry,[js("{}"),frames[0].clone(),still.clone(),put_in(still,"transition",changed)]).is_null()
         assert next_action(mut walk,js("{}"),js("{}"))?.encode() == "{\"ticks\":1}"
         let fork = Walk {}
@@ -264,6 +267,8 @@ test "Live play needs actions, and from needs a live game" {
             (r#"{"live":true,"explore":{"steps":1}}"#, "fresh call"), (r#"{"live":true,"actions":[{"ticks":1}],"states":true}"#, "pictures")
             (r#"{"share":true}"#, "share needs live"), (r#"{"live":true,"share":true,"actions":[{"ticks":1}]}"#, "share needs live")
             (r#"{"trace":true,"explore":{"steps":1}}"#, "explicit actions")
+            (r#"{"actions":[{"wheel":10,"ticks":1}]}"#, "Wheel input")
+            (r#"{"actions":[{"pointer":[20,30],"button":2,"ticks":1}]}"#, ":right")
             (r#"{"live":true,"from":1,"actions":[{"ticks":1}]}"#, "from must be 0 to 0")
         ] {
             let told = try { let _ = play_game(js(args), "/", Map.new<str, str>(), mut live)?; "" } catch { Fault { says: s, .. } => s }
