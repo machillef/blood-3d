@@ -1,0 +1,221 @@
+/// JavaScript that `capture` runs inside the page to measure speed and memory.
+namespace b3d
+
+// Live allocations, not total uploads. The host uses RGBA8, RGB11/11/10, RG16F, D24 and D24S8
+// (estimate 4 B/pixel each), except R8 clouds, RGBA16F and the RGBA32F joint palette.
+const TRACK_STORAGE: str = r##"function trackStorage() {
+  const proto = WebGL2RenderingContext.prototype, restore = [];
+  const textures = new Map(), buffers = new Map(), targets = new Map(), bound = [], boundBuffer = {};
+  let unit = 0, wasm;
+  function hook(method, before) {
+    const original = proto[method];
+    proto[method] = function(...args) { before(...args); return original.apply(this, args); };
+    restore.push(() => { proto[method] = original; });
+  }
+  hook("activeTexture", u => { unit = u - proto.TEXTURE0; });
+  hook("bindTexture", (_,tex) => { bound[unit] = tex; });
+  hook("texImage2D", (_,level,format,w,h) => {
+    const tex = bound[unit], old = level ? textures.get(tex) : 0;
+    textures.set(tex, old + w * h * (format === proto.RGBA32F ? 16 : 4));
+  });
+  hook("texStorage2D", (_,levels,format,w,h) => {
+    let pixels = 0;
+    for (let i = 0; i < levels; i++) pixels += Math.max(1, w >> i) * Math.max(1, h >> i);
+    targets.set(bound[unit], pixels * (format === proto.R8 ? 1 : format === proto.RGBA16F ? 8 : 4));
+  });
+  hook("deleteTexture", tex => { textures.delete(tex); targets.delete(tex); });
+  hook("bindRenderbuffer", (_,rb) => { boundBuffer.rb = rb; });
+  hook("renderbufferStorage", (_,format,w,h) => targets.set(boundBuffer.rb, w*h*4));
+  hook("deleteRenderbuffer", rb => targets.delete(rb));
+  hook("bindBuffer", (target,buf) => { boundBuffer[target] = buf; });
+  hook("bufferData", (target,data) => buffers.set(boundBuffer[target], data.byteLength ?? data));
+  hook("deleteBuffer", b => buffers.delete(b));
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = async (...args) => {
+    const built = await instantiate(...args);
+    wasm = (built.instance ?? built).exports.memory;
+    return built;
+  };
+  const sum = map => [...map.values()].reduce((a,b) => a+b, 0);
+  window.finishTracking = () => {
+    for (const undo of restore) undo();
+    WebAssembly.instantiate = instantiate;
+    return { wasm: wasm?.buffer.byteLength, textures: sum(textures), targets: sum(targets), buffers: sum(buffers) };
+  };
+}"##
+
+// Separate static GPU queries from animation frame spacing. A readback bounds the
+// queue and gives us a wall-clock fallback when the timer extension is unavailable.
+const PROFILE: str = r##"async function profile({ count, passes, live, pace }) {
+  const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
+  const timer = !pace && gl.getExtension("EXT_disjoint_timer_query_webgl2"), pixel = new Uint8Array(4);
+  const fence = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
+  let stamp;
+  const next = () => new Promise(r => requestAnimationFrame(ts => { stamp = ts; r(performance.now()); }));
+  const stats = samples => {
+    if (!samples.length) return null;
+    samples.sort((a,b) => a-b);
+    const pct = p => +samples[Math.floor(samples.length * p)].toFixed(3);
+    return { n: samples.length, p50: pct(.5), p95: pct(.95), p99: pct(.99),
+      mean: +(samples.reduce((a,b) => a+b,0)/samples.length).toFixed(3) };
+  };
+  b.view?.("lit");
+  const mode = live ? "live" : "one-tick";
+  const startTick = b.tell().tick;
+  const frozen = pace ? {} : await measureStill();
+  if (pace) for (let i = 0; i < 18; ++i) { b.advance(0,true); await next(); }
+
+  async function collect(queue, add) {
+    for (let i = 0; queue.length && i < 60; ++i) {
+      await next();
+      if (gl.getParameter(timer.GPU_DISJOINT_EXT)) return false;
+      while (queue.length && gl.getQueryParameter(queue[0],gl.QUERY_RESULT_AVAILABLE)) {
+        const q = queue.shift();
+        add(q, gl.getQueryParameter(q,gl.QUERY_RESULT) / 1e6);
+        gl.deleteQuery(q);
+      }
+    }
+    return true;
+  }
+
+  async function measureStill() {
+    for (let i = 0; i < 18; ++i) b.advance(0,true);
+    fence();
+    const bytes = window.finishTracking();
+    let draws = 0, triangles = 0;
+    const calls = {};
+    const methods = ["drawArrays", "drawArraysInstanced", "drawElements", "drawElementsInstanced",
+      "bindTexture", "activeTexture", "bindVertexArray", "useProgram", "uniform4f", "uniform4fv", "texSubImage2D"];
+    for (const method of methods) {
+      const orig = gl[method];
+      calls[method] = 0;
+      gl[method] = function(...args) {
+        ++calls[method];
+        if (method.startsWith("draw")) {
+          ++draws;
+          const vertices = method.startsWith("drawElements") ? args[1] : args[2];
+          triangles += vertices * (method.endsWith("Instanced") ? args.at(-1) : 1) / 3;
+        }
+        return orig.apply(this, args);
+      };
+    }
+    b.advance(0,true);
+    for (const method of methods) delete gl[method];
+    fence();
+    await next();
+    const cpu = [], wall = [], gpu = [], queries = [];
+    if (timer) gl.getParameter(timer.GPU_DISJOINT_EXT);
+    for (let i = 0; i < count; ++i) {
+      if (timer) {
+        const q = gl.createQuery();
+        gl.beginQuery(timer.TIME_ELAPSED_EXT,q);
+        queries.push(q);
+      }
+      const start = performance.now();
+      b.advance(0,true);
+      cpu.push(performance.now() - start);
+      if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
+      fence();
+      wall.push(performance.now() - start);
+    }
+    const disjoint = !await collect(queries, (_,ms) => gpu.push(ms));
+    if (disjoint) gpu.length = 0;
+    for (const q of queries) gl.deleteQuery(q);
+    const passMs = passes && timer ? await measurePasses() : {};
+    return { bytes, calls, draws, triangles, cpuMs: stats(cpu), readbackMs: stats(wall),
+      gpuMs: stats(gpu), passMs, disjoint, missedQueries: queries.length };
+  }
+
+  // Time program groups on separate draws, never nesting elapsed queries.
+  // Per-pass numbers include transitions and should not be summed as a frame time.
+  async function measurePasses() {
+    const queue = [], samples = {}, passMs = {};
+    const use = gl.useProgram.bind(gl), bind = gl.bindFramebuffer.bind(gl);
+    let group, target, frame;
+    gl.bindFramebuffer = (kind, fb) => {
+      // Close shadow queries before clearing a different framebuffer.
+      if (group && (target === 1 || target === 27) && fb?.bloodTarget !== target) {
+        gl.endQuery(timer.TIME_ELAPSED_EXT);
+        group = null;
+      }
+      target = fb?.bloodTarget;
+      bind(kind, fb);
+    };
+    gl.useProgram = program => {
+      if (group) gl.endQuery(timer.TIME_ELAPSED_EXT);
+      group = gl.createQuery();
+      const name = program.bloodName ?? "unnamed";
+      group.stage = target === 27 ? "lamp_shadow" : name === "cutout" ? (target === 1 ? "shadow_cutout" : "depth_cutout")
+        : name === "shadow" && target === 2 ? "depth" : name;
+      group.frame = frame;
+      queue.push(group);
+      gl.beginQuery(timer.TIME_ELAPSED_EXT, group);
+      use(program);
+    };
+    const n = Math.min(count, 30);
+    for (frame = 0; frame < n; ++frame) {
+      b.advance(0,true);
+      if (group) gl.endQuery(timer.TIME_ELAPSED_EXT);
+      group = null;
+      fence();
+    }
+    delete gl.useProgram;
+    delete gl.bindFramebuffer;
+    const valid = await collect(queue, (q,ms) => {
+      samples[q.stage] ??= Array(n).fill(0);
+      samples[q.stage][q.frame] += ms;
+    });
+    if (valid && !queue.length) for (const [key, samplesMs] of Object.entries(samples)) passMs[key] = stats(samplesMs);
+    for (const q of queue) gl.deleteQuery(q);
+    return passMs;
+  }
+
+  // Time animation separately. The default advances one tick per draw, even
+  // on a slow renderer. --live exercises real pacing, including Auto changes.
+  const targets = b.targets?.(), segments = [];
+  // Read the next set of queries only after the animation. A fence
+  // between these frames would measure the stall as well as the game.
+  const motion = [], moving = [], submit = [], raf = [];
+  if (timer) gl.getParameter(timer.GPU_DISJOINT_EXT);
+  let prev = await next();
+  for (let i = 0; i < count + 6; ++i) {
+    if (timer && i >= 6) {
+      const q = gl.createQuery();
+      motion.push(q);
+      gl.beginQuery(timer.TIME_ELAPSED_EXT,q);
+    }
+    const start = performance.now();
+    if (live) b.frame(stamp);
+    else b.advance(1,true);
+    if (i >= 6) {
+      submit.push(performance.now() - start);
+      if (timer) gl.endQuery(timer.TIME_ELAPSED_EXT);
+    }
+    const t = live && i >= 6 ? b.targets() : null;
+    const now = await next();
+    if (i >= 6) {
+      raf.push(now - prev);
+      if (t?.[1] && t[2]) {
+        const last = segments.at(-1);
+        if (last?.shadow !== t[1][0] || last.scene[0] !== t[2][0] || last.scene[1] !== t[2][1]) {
+          segments.push({ start: i - 6, scene: t[2], shadow: t[1][0], samples: [] });
+        }
+        segments.at(-1).samples.push(now - prev);
+      }
+    }
+    prev = now;
+  }
+  const motionDisjoint = !await collect(motion, (_,ms) => moving.push(ms));
+  if (motionDisjoint) moving.length = 0;
+  for (const q of motion) gl.deleteQuery(q);
+  const pacing = live ? segments.map(({ samples, ...v }) => ({ ...v, animationMs: stats(samples),
+    cpuMs: stats(submit.slice(v.start, v.start + samples.length)),
+    gpuMs: stats(moving.slice(v.start, v.start + samples.length)) })) : undefined;
+  const end = b.tell();
+  const worst = raf.reduce((a,v,i) => v > raf[a] ? i : a, 0);
+  return { ...frozen, mode, queryFree: pace, targets, pacing, startTick, endTick: end.tick, tickEmaMs: end.tick_ms,
+    warmup: { still: 18, moving: 6 }, over16_7: raf.filter(n => n > 16.7).length, over33_3: raf.filter(n => n > 33.3).length,
+    worst: { index: worst, intervalMs: +raf[worst].toFixed(3), submitMs: +submit[worst].toFixed(3) },
+    motionGpuMs: stats(moving), motionCpuMs: stats(submit), motionDisjoint, missedMotionQueries: motion.length,
+    animationMs: stats(raf) };
+}"##

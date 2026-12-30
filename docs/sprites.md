@@ -11,7 +11,7 @@ When `items` is nonempty, native replay snapshots and browser `tell()`
 also return `sprite_hash`. It covers the logical size, clear mode and
 ordered draw rows, including source frames, transforms, tint and opacity.
 It excludes atlas bytes, pick IDs and GPU output. The 3D pose `hash`
-remains independent of the sprite layer. `web-frame.mjs --native`
+remains independent of the sprite layer. `blood-3d capture --native`
 checks both hashes. `compare-frames.py` requires them to match unless
 you pass `--art`. Check pixels for rendering changes too.
 

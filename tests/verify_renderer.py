@@ -1,9 +1,10 @@
 """Pixel probes for the real WebGL2 passes, independent of the games' content.
 
+    tools/build.sh
     tools/build-web.sh starter_web games/starter/scene.json starter
     python3 tests/verify_renderer.py -v
 
-Uses the same browser and B3D_HEADED/B3D_CHROME settings as web-frame.
+Uses the same browser and B3D_HEADED/B3D_CHROME settings as blood-3d capture.
 """
 import hashlib
 import json
@@ -46,7 +47,7 @@ class Renderer(unittest.TestCase):
         subprocess.run(["build/b3d-pack", "build/starter.wasm", src, self.dir / "study"],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
         args = ["--inspect", inspect] if inspect else ["--clip", clip]
-        subprocess.run(["node", "tools/web-frame.mjs", self.dir / "study.html", self.dir,
+        subprocess.run(["build/blood-3d", "capture", self.dir / "study.html", self.dir,
                         "--quality", quality, "--views", view, "--size", size, *args],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         return pixels(self.dir / (view + "-0000.png"))
@@ -73,11 +74,11 @@ class Renderer(unittest.TestCase):
         trials.write_text(json.dumps([dict(environment=dict(look="agx"))]))
         subprocess.run([*pack[:2], "games/starter/scene.json", self.dir / "plain"],
                        cwd=ROOT, env=dict(os.environ, B3D_AGX=""), check=True, timeout=60)
-        missing = subprocess.run(["node", "tools/web-frame.mjs", self.dir / "plain.html", self.dir / "missing",
+        missing = subprocess.run(["build/blood-3d", "capture", self.dir / "plain.html", self.dir / "missing",
                                   "--size", "320x180", "--relight", trials], cwd=ROOT,
                                  capture_output=True, text=True, timeout=120)
         self.assertNotEqual(missing.returncode, 0)
-        self.assertIn("B3D_AGX", missing.stderr)
+        self.assertIn("B3D_AGX", missing.stdout)
         self.assertFalse((self.dir / "missing/lit-0000-light-1.png").exists())
         atlas.write_bytes(png(512, 512, lambda x, y: (4*(x % 64), 4*(63-y % 64), 4*(x//64 + 8*(7-y//64)))))
         subprocess.run(pack, cwd=ROOT, env=dict(os.environ, B3D_AGX=str(atlas)), check=True, timeout=60)
@@ -85,7 +86,7 @@ class Renderer(unittest.TestCase):
         changes = [dict(look="filmic"), {}, dict(exposure=2), dict(saturation=0), dict(contrast=1.3),
                    dict(warmth=1), dict(look="neutral"), {}]
         trials.write_text(json.dumps([dict(environment=e) for e in changes]))
-        subprocess.run(["node", "tools/web-frame.mjs", self.dir / "study.html", self.dir,
+        subprocess.run(["build/blood-3d", "capture", self.dir / "study.html", self.dir,
                         "--size", "320x180", "--quality", "high", "--no-hud", "--clip", "156,86,8,8",
                         "--relight", trials], cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         base, film, again, bright, grey, contrast, warm, neutral, last = [
@@ -102,7 +103,7 @@ class Renderer(unittest.TestCase):
         self.assertGreater(warm[0], base[0]+3)
         self.assertLess(warm[2], base[2]-3)
         fallback = self.dir / "fixed"
-        subprocess.run(["node", "tools/web-frame.mjs", self.dir / "study.html", fallback,
+        subprocess.run(["build/blood-3d", "capture", self.dir / "study.html", fallback,
                         "--size", "320x180", "--quality", "low", "--ldr", "--no-hud", "--clip", "156,86,8,8"],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         self.assertEqual(json.loads((fallback / "report.json").read_text())["colorBuffer"], "ldr")
@@ -145,11 +146,11 @@ class Renderer(unittest.TestCase):
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=60)
         trials = self.dir / "trials.json"
         trials.write_text(json.dumps([{"sun": {"intensity": 0}}, {"nodes": [{"id": "room", "hidden": False}]}]))
-        result = subprocess.run(["node", "tools/web-frame.mjs", self.dir / "rooms.html", self.dir,
+        result = subprocess.run(["build/blood-3d", "capture", self.dir / "rooms.html", self.dir,
                                  "--size", "320x180", "--quality", "high", "--relight", trials],
                                 cwd=ROOT, capture_output=True, text=True, timeout=120)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("at most 24 light slots, 25 required", result.stderr)
+        self.assertIn("at most 24 light slots, 25 required", result.stdout)
         self.assertTrue(json.loads((self.dir / "report.json").read_text())["incomplete"])
         self.assertNotEqual((self.dir / "lit-0000.png").read_bytes(), (self.dir / "lit-0000-light-1.png").read_bytes())
         self.assertFalse((self.dir / "lit-0000-light-2.png").exists())
@@ -187,10 +188,10 @@ class Renderer(unittest.TestCase):
     def test_software_cannot_satisfy_a_hardware_request(self):
         env = dict(os.environ, B3D_SOFTWARE="1", B3D_GPU="ffff:ffff")
         env.pop("B3D_HEADED", None)
-        run = subprocess.run(["node", "tools/web-frame.mjs", "dist/starter.html", self.dir, "--states"],
+        run = subprocess.run(["build/blood-3d", "capture", "dist/starter.html", self.dir, "--states"],
                              cwd=ROOT, env=env, text=True, capture_output=True, timeout=120)
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn("Hardware WebGL2 unconfirmed", run.stderr)
+        self.assertIn("Hardware WebGL2 unconfirmed", run.stdout)
         report = json.loads((self.dir / "report.json").read_text())
         self.assertTrue(report["incomplete"])
         self.assertIn("SwiftShader", report["renderer"])
@@ -327,17 +328,19 @@ class Renderer(unittest.TestCase):
         replacement = (ROOT / "dist/starter.html").read_bytes()
         (self.dir / "next.html").write_bytes(replacement)
         # Swap the build after fingerprinting, just before the real browser starts.
-        hook = self.dir / "replace.cjs"
-        hook.write_text("""
-const children = require("node:child_process"), { spawn } = children;
-children.spawn = (...args) => {
-  require("node:fs").renameSync(__dirname + "/next.html", __dirname + "/start.html");
-  return spawn(...args);
-};
-require("node:module").syncBuiltinESMExports();
+        browser = self.dir / "browser"
+        browser.write_text("""#!/bin/bash
+folder=${0%/*}
+mv "$folder/next.html" "$folder/start.html"
+for name in "$REAL_CHROME" google-chrome-stable google-chrome chromium chromium-browser; do
+  if command -v "$name" >/dev/null; then exec "$name" "$@"; fi
+done
+exit 1
 """)
-        subprocess.run(["node", "--require", hook, "tools/web-frame.mjs", page, self.dir, "--states"],
-                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
+        browser.chmod(0o755)
+        env = dict(os.environ, REAL_CHROME=os.environ.get("B3D_CHROME", ""), B3D_CHROME=str(browser))
+        subprocess.run(["build/blood-3d", "capture", page, self.dir, "--states"],
+                       cwd=ROOT, env=env, check=True, stdout=subprocess.DEVNULL, timeout=120)
         report = json.loads((self.dir / "report.json").read_text())
         self.assertEqual(page.read_bytes(), replacement)
         self.assertEqual(report["htmlSha256"], hashlib.sha256(original).hexdigest())
@@ -346,17 +349,17 @@ require("node:module").syncBuiltinESMExports();
 
     def test_a_stuck_page_fails_and_closes_the_browser(self):
         page = self.dir / "stuck.html"
-        for script, says in [("for (;;);", "did not load"),
+        for script, says in [("for (;;);", "stopped responding"),
                              ("addEventListener('load', () => setTimeout(() => { for (;;); }))", "stopped responding")]:
             with self.subTest(says=says):
                 page.write_text(f"<!doctype html><body><script>{script}</script>")
-                run = subprocess.run(["node", "tools/web-frame.mjs", page, self.dir, "--states"],
+                run = subprocess.run(["build/blood-3d", "capture", page, self.dir, "--states"],
                                      cwd=ROOT, capture_output=True, text=True, timeout=75)
                 self.assertNotEqual(run.returncode, 0)
-                self.assertIn(says, run.stderr)
+                self.assertIn(says, run.stdout)
 
     def test_omit_uses_reported_tick(self):
-        cmd = ["node", "tools/web-frame.mjs", self.starter_at_tick_19(), self.dir, "--size", "320x180",
+        cmd = ["build/blood-3d", "capture", self.starter_at_tick_19(), self.dir, "--size", "320x180",
                "--states", "--keys", "2 a", "--at", "0,1,2", "--inspect", "hero"]
         report = self.dir / "report.json"
         with self.subTest(tick=20):
@@ -367,13 +370,13 @@ require("node:module").syncBuiltinESMExports();
         with self.subTest(tick=1):
             run = subprocess.run([*cmd, "--omit", "hero@1"], cwd=ROOT, capture_output=True, text=True, timeout=120)
             self.assertNotEqual(run.returncode, 0)
-            self.assertIn("--omit", run.stderr)
+            self.assertIn("--omit", run.stdout)
             self.assertTrue(json.loads(report.read_text())["incomplete"])
 
     def test_matched_checks_actor_omissions(self):
         for node in ("hero", "hunter"):
             for name, args in [(node, ["--without-actors"]), ("drop-" + node, ["--omit", node + "@0"])]:
-                subprocess.run(["node", "tools/web-frame.mjs", "dist/starter.html", self.dir / name,
+                subprocess.run(["build/blood-3d", "capture", "dist/starter.html", self.dir / name,
                                 "--size", "320x180", "--quality", "high", "--inspect", node, *args],
                                cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         compare = [sys.executable, "tools/compare-frames.py", "--matched", "--art"]
@@ -395,7 +398,7 @@ require("node:module").syncBuiltinESMExports();
 
     def test_one_tick_omission_changes_pixels_with_same_game_and_pose(self):
         def play(*args, page="dist/starter.html"):
-            subprocess.run(["node", "tools/web-frame.mjs", page, self.dir, "--size", "480x270",
+            subprocess.run(["build/blood-3d", "capture", page, self.dir, "--size", "480x270",
                             "--quality", "high", "--keys", "12 a", "--at", "10,11,12", *args],
                            cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
             return json.loads((self.dir / "report.json").read_text())
@@ -603,7 +606,7 @@ require("node:module").syncBuiltinESMExports();
 
         # Profile separately. A3 and B3 have a different material, and
         # A5 and B5 reverse winding. Neither may use the preceding group.
-        subprocess.run(["node", "tools/web-frame.mjs", self.dir / "study.html", self.dir,
+        subprocess.run(["build/blood-3d", "capture", self.dir / "study.html", self.dir,
                         "--size", "240x120", "--quality", "low", "--views", "albedo,roughness,lit", "--profile", "1"],
                        cwd=ROOT, check=True, stdout=subprocess.DEVNULL, timeout=120)
         base = pixels(self.dir / "albedo-0000.png")

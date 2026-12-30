@@ -82,7 +82,7 @@ s.scene.camera.eye = g.walker.at.add(math.Vec3.new(0.0, 6.0, 7.0))
   entire segment traversed in a tick.
 - `s.reduced_motion` is the player's motion preference at startup.
   Browsers read `prefers-reduced-motion` on load. Native games and
-  `web-frame.mjs` take `--motion normal|reduced` (default `normal`).
+  `blood-3d capture` take `--motion normal|reduced` (default `normal`).
   Use it to cut a long camera move or suppress impact shake. Preserve
   aiming, telegraphs, combat timing and input. The engine leaves the
   choice of effects to the game. Compare both modes at the same ticks;
@@ -154,7 +154,7 @@ and records the package, workspace sources (including new files), lock,
 build scripts, compiler settings, tool identities and both binaries.
 Even an edit to another workspace package can require a full build.
 
-Run `node engine/tools/web-frame.mjs --help` for the [capture options](rendering.md#compare-two-runs).
+Run `build/blood-3d capture --help` for the [capture options](rendering.md#compare-two-runs).
 A small 16:9 capture uses `--size 640x360`. Crop within that viewport with
 `--clip 160,90,320,180`. Use `--states` for state comparisons without pictures.
 
@@ -167,7 +167,7 @@ successful offline pack. Run the replay only if packing succeeds.
 ./build.sh
 unset B3D_DIR_ONLY
 ./build.sh web --repack &&
-node engine/tools/web-frame.mjs dist/moonrunner.html build/replay --native build/moonrunner \
+build/blood-3d capture dist/moonrunner.html build/replay --native build/moonrunner \
   --keys "60 a, 125 w, 125 d, 125 s" --at 0,60,185,310,435
 ```
 

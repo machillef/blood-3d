@@ -5,7 +5,7 @@ namespace b3d
 const SECOND: u64 = 1000000000
 const BROWSERS: str = "google-chrome-stable google-chrome chromium chromium-browser helium-browser brave-browser vivaldi-stable"
 // Keep captures repeatable: no first run pages, background work or throttling.
-const BROWSER_FLAGS: str = "--remote-debugging-pipe --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-field-trial-config --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-dev-shm-usage --force-color-profile=srgb --font-render-hinting=none --hide-scrollbars --mute-audio --password-store=basic --headless=new"
+const BROWSER_FLAGS: str = "--remote-debugging-pipe --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-field-trial-config --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-dev-shm-usage --force-color-profile=srgb --font-render-hinting=none --hide-scrollbars --mute-audio --password-store=basic"
 // Makes the private profile $0. The browser talks on descriptors 3 and 4, next to the three every program has.
 const ON_PIPES: str = r#"mkdir -m 700 "$0" && exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#
 
@@ -54,6 +54,7 @@ fn Browser.start(program: str, flags: [str], vars: Map<str, str>, deadline: u64)
     cmd.args = ["-c", ON_PIPES, profile.clone(), program.clone()]
     for f in BROWSER_FLAGS.split(" ") { cmd.args.push(f.clone()) }
     for f in flags { cmd.args.push(f.clone()) }
+    if (vars.get("B3D_HEADED") ?? "") == "" { cmd.args.push("--headless=new") }
     cmd.args.push("--user-data-dir=$profile")
     cmd.args.push("about:blank")
     cmd.env = .Some(entries(vars))
@@ -145,10 +146,10 @@ priv fn Browser.reply(mut b: Browser, id: u64, by: u64) -> std.json.Value needs 
         b.pump(by)?
     }
 }
-/// Waits until the deadline, or until `by` when that is given.
+/// Waits until `by`. Without it, ten minutes leave room for long profiles on software WebGL.
 fn Browser.call(mut b: Browser, method: str, params: std.json.Value, by: u64 = 0) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
     let id = b.post(method, params)?
-    b.reply(id, if by == 0 { b.deadline } else { by })?
+    b.reply(id, if by == 0 { b.within(600) } else { by })?
 }
 /// The earlier of `seconds` from now and the deadline.
 fn Browser.within(b: Browser, seconds: u64) -> u64 needs { std.sys.Clock } { std.num.min(b.deadline, std.sys.Clock.now() + seconds * SECOND) }
@@ -167,21 +168,21 @@ fn Browser.evaluate(mut b: Browser, js: str, arg: std.json.Value, by: u64 = 0) -
     js_value(b.call("Runtime.evaluate", obj().put("expression", text("($js)(${arg.encode()})")).put("awaitPromise", flag(true)).put("returnByValue", flag(true)).done(), by)?)?
 }
 
-/// Prepares the page: 1280x720, offline, focused and with normal motion.
-fn Browser.open_page(mut b: Browser) needs { std.sys.Clock } fails { Fault } {
+/// Prepares an offline, focused page of this size.
+fn Browser.open_page(mut b: Browser, width: u64, height: u64, reduced: bool) needs { std.sys.Clock } fails { Fault } {
     let target = at(b.call("Target.createTarget", obj().put("url", text("about:blank")).done())?, "targetId")
     b.session = word(b.call("Target.attachToTarget", obj().put("targetId", target).put("flatten", flag(true)).done())?, "sessionId")
     for domain in ["Page", "Runtime", "Log", "Network", "Inspector"] { let _ = b.call("$domain.enable", .Null)? }
     for (method, params) in [
         ("Network.emulateNetworkConditions", r#"{"offline":true,"latency":0,"downloadThroughput":-1,"uploadThroughput":-1}"#)
-        ("Emulation.setDeviceMetricsOverride", r#"{"width":1280,"height":720,"deviceScaleFactor":1,"mobile":false}"#)
+        ("Emulation.setDeviceMetricsOverride", "{\"width\":$width,\"height\":$height,\"deviceScaleFactor\":1,\"mobile\":false}")
         ("Emulation.setFocusEmulationEnabled", r#"{"enabled":true}"#)
-        ("Emulation.setEmulatedMedia", r#"{"features":[{"name":"prefers-reduced-motion","value":"no-preference"},{"name":"prefers-color-scheme","value":"light"}]}"#)
+        ("Emulation.setEmulatedMedia", "{\"features\":[{\"name\":\"prefers-reduced-motion\",\"value\":\"${if reduced { "reduce" } else { "no-preference" }}\"},{\"name\":\"prefers-color-scheme\",\"value\":\"light\"}]}")
     ] { let _ = b.call(method, (try std.json.Value.parse(params)).ok() ?? .Null)? }
 }
 /// Runs the function `js` before any script of the next page.
-fn Browser.init(mut b: Browser, js: str) needs { std.sys.Clock } fails { Fault } {
-    let _ = b.call("Page.addScriptToEvaluateOnNewDocument", obj().put("source", text("($js)()")).done())?
+fn Browser.init(mut b: Browser, js: str, arg: std.json.Value) needs { std.sys.Clock } fails { Fault } {
+    let _ = b.call("Page.addScriptToEvaluateOnNewDocument", obj().put("source", text("($js)(${arg.encode()})")).done())?
 }
 /// Opens `url` with `body` in place of the file behind it, and waits for its load event.
 fn Browser.open(mut b: Browser, url: str, hash: str, body: [u8]) needs { std.sys.Clock } fails { Fault } {
@@ -274,8 +275,10 @@ fn Browser.key(mut b: Browser, key: str, down: bool) needs { std.sys.Clock } fai
     if down && typed != "" { o = (move o).put("text", text(typed)) }
     let _ = b.call("Input.dispatchKeyEvent", (move o).done())?
 }
-fn Browser.screenshot(mut b: Browser) -> Vec<u8> needs { std.sys.Clock } fails { Fault } {
-    picture_bytes(word(b.call("Page.captureScreenshot", obj().put("format", text("png")).done())?, "data"))?
+fn Browser.screenshot(mut b: Browser, clip: std.json.Value) -> Vec<u8> needs { std.sys.Clock } fails { Fault } {
+    let o = obj().put("format", text("png"))
+    if !clip.is_null() { o = (move o).put("clip", merged(clip, obj().put("scale", count(1)).done())) }
+    picture_bytes(word(b.call("Page.captureScreenshot", (move o).done())?, "data"))?
 }
 fn picture_bytes(data: str) -> Vec<u8> fails { Fault } {
     try { std.enc.base64_decode_vec(data, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => fail play_failed("The browser sent a broken picture") }

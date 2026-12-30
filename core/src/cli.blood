@@ -8,7 +8,8 @@ const USAGE: str = "blood-3d COMMAND [FILE] [--option value ...]    Details: blo
   Scene     blood-3d render scene.json --passes 1 --out preview.png
   Replay    blood-3d sequence report.json
 
-CLI only: install-mcp (connect agents here), mcp (stdio), watch (reload PNG), view (interactive window).
+CLI only: install-mcp (connect agents here), mcp (stdio), watch (reload PNG), view (interactive window),
+capture (replay a built game page in a browser and measure it).
 Shared CLI and MCP commands:
 "
 const NOTES: str = "
@@ -48,6 +49,17 @@ pub fn command(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs
     let s = Session.here()
     try {
         if args[0] == "watch" { return watch(mut s, args, began)? }
+        if args[0] == "capture" {
+            // The folder follows the page without a name.
+            let words = args.to_vec()
+            if words.len() > 2 && !words[1].starts_with("--") && !words[2].starts_with("--") { let _ = try words.insert(2, "--out") }
+            let t = door("capture")?
+            let given = read_args(t, words)?
+            fits(given, t, "")?
+            let report = capture_page(given)?
+            s.log.note("cli", "capture", began, "")
+            return say("${report.encode()}\n", 0)
+        }
         let given = with_picture(args[0], read_args(tool(args[0])?, args)?)
         let reply = dispatch(mut s, args[0], given)?
         let out = if args[0] == "guide" && given.get_view("topic").is_none() { word(reply.data,"guide") } else { pretty(reply.data) }

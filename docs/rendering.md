@@ -17,7 +17,7 @@ compiling another pipeline can stall the frame which introduces it.
 
 ## Compare two runs
 
-Use `node tools/web-frame.mjs --help` for options. For a quick crop
+Use `build/blood-3d capture --help` for options. For a quick crop
 try `--size 640x360 --clip 160,90,320,180`. Use the same viewport for
 input and comparison even when capturing just part of the screen.
 
@@ -25,8 +25,8 @@ Capture the same script with two builds. For example, save the first
 game as `build/before.html`, build the next one and run this pair.
 
 ```sh
-node tools/web-frame.mjs build/before.html build/before --keys "45 a, 15 w" --frames 8 --step 1 --quality high --no-hud
-node tools/web-frame.mjs dist/starter.html build/after --keys "45 a, 15 w" --frames 8 --step 1 --quality high --no-hud
+build/blood-3d capture build/before.html build/before --keys "45 a, 15 w" --frames 8 --step 1 --quality high --no-hud
+build/blood-3d capture dist/starter.html build/after --keys "45 a, 15 w" --frames 8 --step 1 --quality high --no-hud
 python3 tools/compare-frames.py build/before build/after --view lit
 ```
 
@@ -76,7 +76,7 @@ a right click. The pointer stays put during later key presses. Use
 real browser input tests for DOM buttons and tooltips.
 
 ```sh
-node tools/web-frame.mjs dist/tempest.html build/pick --native build/tempest \
+build/blood-3d capture dist/tempest.html build/pick --native build/tempest \
   --keys "1 _, 2 @0.263:0.536, 4 @0.263:0.536:left, 100" --at 3,4,7,107
 ```
 
@@ -94,7 +94,7 @@ channel. Use the same browser and GPU when judging small differences.
 ## Inspect a moving actor
 
 ```sh
-node tools/web-frame.mjs dist/starter.html build/actor --keys "12 a" \
+build/blood-3d capture dist/starter.html build/actor --keys "12 a" \
   --at 10,11,12 --quality high --inspect hero,hunter --without-fx
 ```
 
@@ -221,7 +221,7 @@ For repeatable comparisons write a JSON array to `build/lights.json`.
 ```
 
 ```sh
-node tools/web-frame.mjs dist/starter.html build/light-test --keys "45 a, 15 w" \
+build/blood-3d capture dist/starter.html build/light-test --keys "45 a, 15 w" \
   --quality high --views lit,indirect --relight build/lights.json
 ```
 
@@ -282,7 +282,7 @@ B3D_AGX=/path/to/agx-srgb.png tools/build-web.sh starter_web games/starter/scene
 ```
 
 Packing makes the view available in both bundles. Select it in the scene
-or pass `[{"environment":{"look":"agx"}}]` to `web-frame.mjs --relight`
+or pass `[{"environment":{"look":"agx"}}]` to `blood-3d capture --relight`
 as a trials file. A missing atlas fails an AgX pack or trial. Native,
 standalone `render_packed` and game code switching to AgX mid-play without
 an atlas fall back to `filmic`. Low and fixed-point WebGL still use the
@@ -301,7 +301,7 @@ node explicitly; `world.color` alone can leave node lighting active.
 ## Choosing a WebGL preset
 
 Blood Studio and `#manual` start on Ultra. Use `--quality ultra` with
-`web-frame.mjs` to request it explicitly, including on older builds.
+`blood-3d capture` to request it explicitly, including on older builds.
 Normal play starts on Auto or the player's saved preset. Use the selector
 or call `__B3D.quality("ultra")` before the next draw.
 The world keeps the window aspect ratio and the HUD stays
