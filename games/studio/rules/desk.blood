@@ -349,15 +349,20 @@ fn Desk.add_folder(mut d: Desk, path: str) needs { Page } {
     d.ask("add-folder", "POST", "/api/folders", b3d.obj().put("path", b3d.text(clean)).done().encode())
 }
 
+fn Desk.uploading(d: Desk) -> bool { d.uploads.at < d.uploads.names.len() }
+
 /// Files that the user dropped on the window. The page holds them, in this order.
-pub fn Desk.dropped(mut d: Desk, names: [str], others: bool) needs { Page } {
+/// Returns whether they are taken. If not, the page keeps the files it had.
+pub fn Desk.dropped(mut d: Desk, names: [str], others: bool) -> bool needs { Page } {
+    if d.uploading() { d.fail_with("Wait until the current files are uploaded."); return false }
     if names.len() == 0 {
         d.fail_with(if others { "Only .glb (glTF 2.0 binary) files are supported." } else { "No .glb files found in dropped folder." })
-        return
+        return false
     }
     d.fail_with("")
     d.uploads = Uploads { names: names.to_vec() }
     d.upload()
+    true
 }
 
 fn Desk.upload(mut d: Desk) needs { Page } {
@@ -379,7 +384,7 @@ fn Desk.uploaded(mut d: Desk, status: u32, bytes: [u8]) needs { Page } {
         d.uploads.errors.push("${d.uploads.names[d.uploads.at]}: ${fault(status, bytes)}")
     }
     d.uploads.at += 1
-    if d.uploads.at < d.uploads.names.len() { d.upload(); return }
+    if d.uploading() { d.upload(); return }
     loading("")
     if d.uploads.first != "" {
         d.want = d.uploads.first.clone()
@@ -388,6 +393,8 @@ fn Desk.uploaded(mut d: Desk, status: u32, bytes: [u8]) needs { Page } {
 }
 
 fn Desk.report_uploads(mut d: Desk) needs { Page } {
+    // The user can also scan the folders while files are on their way.
+    if d.uploading() { return }
     let n = d.uploads.errors.len()
     if n > 0 { d.fail_with(if n == 1 { d.uploads.errors[0].clone() } else { "$n file(s) skipped: ${d.uploads.errors[0]}" }) }
     d.uploads = Uploads {}
@@ -632,7 +639,7 @@ fn Desk.restore(mut d: Desk) needs { Page, Viewport } {
     d.look = s.look
     let (time, az, el, zoom) = (s.time, s.azimuth, s.elevation, 1.0f64)
     let (dist, ortho) = (s.distance, s.ortho)
-    if slot == "B" && d.match_a && d.a is .Some(r) {
+    if slot == "B" && d.match_a && d.comparable() && d.a is .Some(r) {
         d.look = Look { looping: s.look.looping, ..r.look }
         if r.duration > 0.0 { time = s.duration * r.time / r.duration }
         zoom = s.scale / r.scale

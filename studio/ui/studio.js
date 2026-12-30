@@ -181,8 +181,9 @@ function listen() {
     };
     for (const entry of entries) await walk(entry);
     if (!entries.length) found.push(...[...e.dataTransfer.files].filter((f) => /\.glb$/i.test(f.name)).slice(0, 64));
+    const before = dropped;
     dropped = found;
-    send("dropped", JSON.stringify(found.map((f) => f.name)), others);
+    if (!send("dropped", JSON.stringify(found.map((f) => f.name)), others)) dropped = before;
   });
 }
 

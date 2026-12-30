@@ -215,6 +215,20 @@ test "The controller loads, remembers, recalls and recovers" {
         assert(!d.external)
         assert(d.error == "cannot draw")
 
+        // Views of different renderers cannot be matched, whatever was chosen before.
+        d.event("click", "btn-save-b", "", 0)
+        d.event("input", "timeline", "0.50", 0)
+        d.event("click", "btn-save-a", "", 0)
+        d.event("change", "match-a", "true", 0)
+        assert(seen(log).contains("param $SEEK 0.50"))
+        d.event("change", "renderer", "F3D", 0)
+        d.viewer(d.ticket, "")
+        d.event("input", "timeline", "0.75", 0)
+        d.event("click", "btn-save-a", "", 0)
+        let _ = seen(log)
+        d.event("click", "slot", "B", 0)
+        assert(seen(log).contains("param $SEEK 0.25"))
+
         // A new scan changes the ids. The open model and its settings stay.
         d.event("click", "btn-refresh", "", 0)
         d.reply("refresh", 200, .Null, catalog("b:", ["zero", "one"]))
@@ -296,9 +310,14 @@ test "Dropped files go up one by one and the first one opens" {
         let d = Desk.open("")
         d.reply("assets", 200, .Null, catalog("", ["one"]))
         d.reply("asset", 200, .Null, glb("{}"))
-        d.dropped([], true)
+        assert(!d.dropped([], true))
         assert(d.error.contains("Only .glb"))
-        d.dropped(["bad.glb", "two.glb"], false)
+        assert(d.dropped(["bad.glb", "two.glb"], false))
+        // Neither a scan nor another drop disturbs the files on their way.
+        assert(!d.dropped(["late.glb"], false))
+        d.event("click", "btn-refresh", "", 0)
+        d.reply("refresh", 200, .Null, catalog("", ["one"]))
+        d.reply("asset", 200, .Null, glb("{}"))
         d.reply("upload", 400, .Null, std.bytes.of_str("{\"error\":\"bad_glb\"}"))
         assert(d.busy())
         d.reply("upload", 200, .Null, std.bytes.of_str("{\"id\":\"two\"}"))
