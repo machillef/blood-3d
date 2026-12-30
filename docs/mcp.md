@@ -5,8 +5,8 @@ and the `game`, `model` and `scene` skills. No account or network listener.
 
 ## Install
 
-[Build blood-3d](../README.md#build), or unpack a [release](https://github.com/machillef/blood-3d/releases)
-for Linux x86-64. In your project:
+[Install a release](../README.md#install) or [build blood-3d](../README.md#build-from-source).
+Inside a game, use the game's own `build/blood-3d` so it matches the pinned engine. In your project:
 
 ```sh
 /path/to/blood-3d install-mcp
@@ -53,8 +53,9 @@ Set `B3D_SOFTWARE=1` in the client's environment for this server to force softwa
 
 ## Update
 
-Clients start the program at the registered path. Update it in place (in a game,
-`./build.sh cli` after an engine update), then reconnect. No reinstall is needed.
+Clients start the program at the registered path. Update it in place, then
+reconnect: run the [install command](../README.md#install) again for a release,
+or `./build.sh cli` in a game after an engine update. No reinstall is needed.
 
 ```sh
 blood-3d install-mcp --check       # start the registered server and list what works

@@ -1,6 +1,6 @@
 # Verify an engine change
 
-Use Linux with [the build prerequisites](../README.md#build). Run from the
+Use Linux with [the build prerequisites](../README.md#build-from-source). Run from the
 engine checkout. Keep the compiler at the version in `workspace.blood`.
 Use a new output directory for each baseline. `tests/test_verify.py` checks
 workspace membership, game targets and Blood pins. The core tool table test
@@ -302,3 +302,17 @@ wrapper to pass `false` for draw when the pre-step tick is 12 and
 `__B3D.tell().game.at[2] < 2.5`. The turn must fail at 13 even though
 the walker reverses and the next draw catches up. Separately remove the
 window `blur` listener in a fresh copy. Expect `walker at 16`.
+
+## Publish a release
+
+1. Set `VERSION` in `core/src/cli.blood`, merge, and wait for CI on `main`.
+2. Tag that commit. The tag's message becomes the release notes.
+
+```sh
+git tag -a v0.1.0 && git push origin v0.1.0
+```
+
+The workflow refuses another version or a commit without a passed CI run on
+`main`, so it does not repeat those tests. It builds without a cache, starts
+both packages without Blood on `PATH`, attests them and publishes. Run it by
+hand, or change its files in a PR, for a dry run that publishes nothing.

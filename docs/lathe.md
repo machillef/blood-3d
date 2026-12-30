@@ -2,7 +2,7 @@
 
 [The Meridian Engine](../examples/meridian.json) uses the same `lathe` shape
 for its stepped foot, narrow brass bands and hollow scales. After
-[building the CLI](../README.md#build), render both views from the checkout:
+[building the CLI](../README.md#build-from-source), render both views from the checkout:
 
 ```sh
 build/blood-3d validate examples/meridian.json
