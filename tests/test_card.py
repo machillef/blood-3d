@@ -7,6 +7,8 @@ import sys
 import tempfile
 import unittest
 
+from test_webgpu_abi import wgpu_archive
+
 ROOT = Path(__file__).resolve().parent.parent
 # A new process, because a mistake here can end it.
 USE = """
@@ -50,11 +52,11 @@ class Card(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
         cls.lib = Path(folder.name) / "libcard.so"
-        subprocess.run(["tools/fetch-wgpu.sh"], cwd=ROOT, check=True)
+        cls.lib_dir = wgpu_archive() / "lib"
         subprocess.run(["blood", "build", "b3d_app", "--emit", "cdylib", "-o", cls.lib], cwd=ROOT, check=True, capture_output=True)
 
     def use(self, code, **env):
-        env = dict(os.environ, LD_LIBRARY_PATH=str(ROOT / "app/wgpu"), **env)
+        env = dict(os.environ, LD_LIBRARY_PATH=str(self.lib_dir), **env)
         run = subprocess.run([sys.executable, "-c", code, self.lib], env=env, capture_output=True, text=True, timeout=120)
         self.assertEqual(run.returncode, 0, run.stderr)
         return run.stdout
