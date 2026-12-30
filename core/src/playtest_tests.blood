@@ -34,6 +34,7 @@ test "Replay events use input time and cannot spill into a different recording" 
         let g = Counter.start(mut s)?
         s.manual_scene()
         s.trace.seed = .Some(9007199254740993)
+        s.trace.channels.commands = true
         s.record(.Command { name:"outside", handler:"unit", accepted:true, reason:"ready" })
         s.trace.begin(1)
         s.tick<Counter>(mut g, Input {})
@@ -43,8 +44,12 @@ test "Replay events use input time and cannot spill into a different recording" 
         let events = at(first,"events")
         assert events.len() == 1 && whole(events.at(0)?,"tick",0) == 1 && word(events.at(0)?,"kind") == "damage"
         assert word(first,"seed") == "9007199254740993" && whole(first,"dropped",0) == 1
+        let channels = at(first,"channels")
+        assert whole(at(channels,"commands"),"dropped",0) == 1 && whole(at(channels,"damage"),"dropped",1) == 0
         s.trace.begin(1)
-        assert at(js(s.trace.finish()),"events").len() == 0
+        let second = js(s.trace.finish())
+        assert at(second,"events").len() == 0 && whole(second,"dropped",1) == 0
+        assert on(at(at(second,"channels"),"commands"),"declared")
     }
 }
 

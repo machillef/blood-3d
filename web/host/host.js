@@ -513,7 +513,16 @@ const calls = {
   },
   page_hover_key: () => repeatedHover ?? hoverKey(),
   page_trace_limit: () => manual ? window.__B3D?.replayTrace?.remaining ?? -1 : -1,
-  page_trace_events: (p, n) => window.__B3D.replayTrace.record(JSON.parse(str(p, n))),
+  page_trace_id(code, dest, capacity) {
+    const id = window.__B3D.replayTrace.origin?.(code);
+    return id && id.length <= capacity ? enc.encodeInto(id, u8v(dest, capacity)).written : 0;
+  },
+  page_trace_events(p, n) {
+    const trace = window.__B3D.replayTrace, batch = JSON.parse(str(p, n));
+    // Older clients have no state channel.
+    if (!trace.origin) batch.events = batch.events.filter(event => event.kind !== "state");
+    trace.record(batch);
+  },
   page_text(sp, sn, tp, tn) { const el = $(str(sp, sn)); if (el) { const value = str(tp, tn); if (el.textContent !== value) el.textContent = value; } },
   page_show(sp, sn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle("hidden", !on); },
   page_flag(sp, sn, cp, cn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle(str(cp, cn), !!on); },
@@ -829,10 +838,16 @@ async function boot() {
     if ((e.code === "Enter" || e.code === "Space") && e.target.closest?.("button")) return;
     const k = keyToB3d(e.code);
     if (!k) return;
+    if (manual) window.__B3D.replayTrace?.route(e, "window", k);
     if (k <= 4 || k === 32) e.preventDefault();
     send("key_down", k, e.repeat);
   });
-  addEventListener("keyup", (e) => { const k = keyToB3d(e.code); if (k) send("key_up", k); });
+  addEventListener("keyup", (e) => {
+    const k = keyToB3d(e.code);
+    if (!k) return;
+    if (manual) window.__B3D.replayTrace?.route(e, "window", k);
+    send("key_up", k);
+  });
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
     if (manual) window.__B3D.replayTrace?.route(e, "canvas");

@@ -30,6 +30,7 @@ priv const SETUP_PAGE: str = r##"quality => {
 }"##
 priv const ADVANCE: str = r##"({ steps, release, first, observe }) => {
     const b = window.__B3D, samples = [];
+    b.replayTrace?.advancing();
     for (const { ticks, down, up, pointer, button } of steps) {
         for (const k of up) b.key(k, false);
         for (const k of down) b.key(k, true);
@@ -47,6 +48,7 @@ priv const ADVANCE: str = r##"({ steps, release, first, observe }) => {
         }
     }
     for (const k of release) b.key(k, false);
+    b.replayTrace?.advanced(steps.reduce((sum, step) => sum + step.ticks, 0));
     if (first) {
         if (first !== "lit" || b.view) b.view(first);
         b.advance(0, true);
@@ -208,6 +210,7 @@ fn cue_field(args: std.json.Value) -> str fails { Fault } {
 /// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields, the frames and the checkpoint.
 fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let info = b.begin(take, script.pages.len() > 0 || !script.explore.is_null(), html, url, dir)?
+    if take.trace { b.begin_trace(script.pages, 0)? }
     let (seen, frames, checkpoint) = b.play_on(mut walk, take, script, 0, dir)?
     (joined(info, seen), frames, checkpoint)
 }
@@ -273,7 +276,9 @@ fn page_input(mut b: Browser, input: std.json.Value) -> std.json.Value needs { s
 /// Gives the page one input and runs `steps`. Returns the state and what a pointer or click reached.
 fn Browser.act(mut b: Browser, input: std.json.Value, steps: std.json.Value, release: std.json.Value, first: std.json.Value, observe: std.json.Value = .Null) -> (std.json.Value, std.json.Value) needs { std.sys.Clock } fails { Fault } {
     // The player's part has its own ticks. The steps are for an agent.
-    if at(input, "tape").is_array() { return (b.evaluate("input => window.__B3D.share.repeat(input)", input)?, .Null) }
+    if at(input, "tape").is_array() {
+        return (b.evaluate("input => { const b = window.__B3D; b.replayTrace?.advanced(input.ticks); return b.share.repeat(input); }", input)?, .Null)
+    }
     let recipient = page_input(mut b, input)?
     let key = word(input, "key")
     let drawn = b.evaluate(ADVANCE, obj().put("steps", steps.clone()).put("release", release.clone()).put("first", first.clone()).put("observe", observe.clone()).done())?
@@ -284,7 +289,6 @@ fn idle(ticks: u64) -> std.json.Value { list([obj().put("ticks", count(ticks)).p
 
 /// Plays the script in an open game that stands at tick `base`, and saves the pictures in `dir`.
 fn Browser.play_on(mut b: Browser, mut walk: Walk, take: Take, script: Script, base: u64, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
-    if take.trace { let _ = b.evaluate(START_TRACE, count(base))? }
     let pages = script.pages.clone()
     let paged = pages.len() > 0 || !script.explore.is_null()
     let shown = obj()

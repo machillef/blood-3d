@@ -8,71 +8,163 @@ pub enum ReplayEvent {
     Notice { slot: str, winner: str, priority: i32, other: str, other_priority: i32, displaced: bool }
     /// The amount actually taken from the recipient, in game units.
     Damage { source: str, recipient: str, amount: f32, unit: str, cause: str }
+    /// One public scalar, reported where the game commits the change.
+    State { field: str, before: std.json.Value, after: std.json.Value }
 }
+
+/// Set only channels for which this game reports every occurrence.
+pub struct TraceChannels {
+    pub commands: bool = false, pub notices: bool = false
+    pub damage: bool = false, pub changes: bool = false
+}
+
+/// Keep this with a deferred effect. Never use a trace link to decide gameplay.
+pub struct ReplayLink { id: str = "unknown", input: str = "unknown" }
+pub fn ReplayLink.autonomous() -> ReplayLink { ReplayLink { id: "autonomous", input: "autonomous" } }
 
 pub struct GameTrace {
     /// Set at startup only if the game actually uses a reproducible seed.
     pub seed: Option<u64> = .None
     /// Name of the current input-blocking UI. Some("") means explicitly closed.
     pub modal: Option<str> = .None
+    pub channels: TraceChannels = TraceChannels {}
     active: bool = false
+    action: str = ""
+    hits: Vec<(u8, str)> = []
+    tick: u64 = 0
+    serial: u64 = 0
     limit: u64 = 0
-    dropped: u64 = 0
+    dropped: [u64; 4] = [0; 4]
     events: Vec<std.json.Value> = []
 }
 
 /// Called by the manual host for one advance, including any ticks between draws.
-pub fn GameTrace.begin(mut t: GameTrace, remaining: u64) {
+pub fn GameTrace.begin(mut t: GameTrace, remaining: u64, action: str = "") {
     t.active = true
+    t.action = action.clone()
     t.limit = std.num.min(32, remaining)
+}
+
+/// Only the manual host binds actual hits, before their first simulation tick.
+pub fn GameTrace.bind(mut t: GameTrace, key: u8, edge: str) {
+    if t.active && edge != "" && edge.len() <= 64 { t.hits.push((key, edge.clone())) }
+}
+
+/// The edge delivered to this tick's key hit, or the left press when omitted.
+pub fn GameTrace.hit(t: GameTrace, key: u8 = 0) -> ReplayLink {
+    for (k, edge) in t.hits {
+        if k == key { return ReplayLink { id: edge.clone(), input: edge.clone() } }
+    }
+    ReplayLink {}
 }
 
 priv fn trace_label(s: str) -> bool { s.len() <= 96 && s.trim() != "" }
 
-pub fn Stage.record(mut s: Stage, event: ReplayEvent) {
-    if !s.trace.active { return }
-    if s.trace.events.len() >= s.trace.limit { s.trace.dropped += 1; return }
-    let row = obj().put("tick", count(s.input_tick ?? s.scene.tick))
+priv fn trace_scalar(v: std.json.Value) -> bool {
+    !v.is_array() && !v.is_object() && (v.as_str() ?? "").len() <= 96
+}
+
+/// Supply a specific hit or an earlier receipt. Coincident events have no implicit link.
+pub fn Stage.record(mut s: Stage, event: ReplayEvent, source: ReplayLink = ReplayLink {}) -> ReplayLink {
+    if !s.trace.active { return ReplayLink {} }
+    let tick = s.input_tick ?? s.scene.tick
+    if s.trace.tick != tick { s.trace.tick = tick; s.trace.serial = 0 }
+    let id = "${s.trace.action}.g$tick.${s.trace.serial}"
+    s.trace.serial += 1
+    let receipt = ReplayLink { id: id.clone(), input: source.input.clone() }
+    let row = obj().put("tick", count(tick)).put("id", text(id)).put("actionId", text(s.trace.action))
+        .put("parentId", text(source.id)).put("inputId", text(source.input))
+    let full = s.trace.events.len() >= s.trace.limit
     match event {
         .Command { name, handler, accepted, reason } => {
-            if !trace_label(name) || !trace_label(handler) || !trace_label(reason) { s.trace.dropped += 1; return }
+            if full || !trace_label(name) || !trace_label(handler) || !trace_label(reason) { s.trace.dropped[0] += 1; return receipt }
             row = (move row).put("kind", text("command")).put("name", text(name)).put("handler", text(handler))
                 .put("accepted", flag(accepted)).put("reason", text(reason))
         }
         .Notice { slot, winner, priority, other, other_priority, displaced } => {
-            if !trace_label(slot) || !trace_label(winner) || !trace_label(other) { s.trace.dropped += 1; return }
+            if full || !trace_label(slot) || !trace_label(winner) || !trace_label(other) { s.trace.dropped[1] += 1; return receipt }
             row = (move row).put("kind", text("notice")).put("slot", text(slot)).put("winner", text(winner))
                 .put("priority", std.json.Value.from_i64(priority.to_i64())).put("other", text(other))
                 .put("otherPriority", std.json.Value.from_i64(other_priority.to_i64()))
                 .put("outcome", text(if displaced { "displaced" } else { "suppressed" }))
         }
         .Damage { source, recipient, amount, unit, cause } => {
-            if !trace_label(source) || !trace_label(recipient) || !trace_label(unit) || !trace_label(cause)
-                || !(amount > 0.0 && amount - amount == 0.0) { s.trace.dropped += 1; return }
+            if full || !trace_label(source) || !trace_label(recipient) || !trace_label(unit) || !trace_label(cause)
+                || !(amount > 0.0 && amount - amount == 0.0) { s.trace.dropped[2] += 1; return receipt }
             row = (move row).put("kind", text("damage")).put("source", text(source)).put("recipient", text(recipient))
                 .put("amount", exact(amount)).put("unit", text(unit)).put("cause", text(cause))
         }
+        .State { field, before, after } => {
+            if full || !trace_label(field) || !trace_scalar(before) || !trace_scalar(after) { s.trace.dropped[3] += 1; return receipt }
+            row = (move row).put("kind", text("state")).put("field", text(field)).put("before", before.clone()).put("after", after.clone())
+        }
     }
     s.trace.events.push((move row).done())
+    receipt
 }
 
 /// Keep diagnostics out of the fixed-size game snapshot. Preserve all 64 bits of a seed.
 pub fn GameTrace.finish(mut t: GameTrace) -> str {
     let seed = if t.seed is .Some(n) { "$n" } else { "unknown" }
     let modal = if t.modal is .Some(id) && id.len() <= 96 { id.clone() } else { "unknown" }
-    let message = obj().put("seed", text(seed)).put("modal", text(modal))
-        .put("events", list(move t.events)).put("dropped", count(t.dropped)).done()
+    let channels = obj()
+    let names = ["commands","notices","damage","changes"]
+    let covered = [t.channels.commands,t.channels.notices,t.channels.damage,t.channels.changes]
+    let lost = 0u64
+    for i in 0..4 {
+        lost += t.dropped[i]
+        channels = (move channels).put(names[i], obj().put("declared",flag(covered[i])).put("dropped",count(t.dropped[i])).done())
+    }
+    let message = obj().put("seed", text(seed)).put("modal", text(modal)).put("channels", channels.done())
+        .put("events", list(move t.events)).put("dropped", count(lost)).done()
     t.events = []
-    t.dropped = 0
+    t.hits.clear()
+    t.dropped = [0; 4]
     t.active = false
     message.encode()
 }
 
-// Install only for the requested actions. Older hosts still dispatch real DOM
-// events, but cannot identify a handler or report the game's decisions.
-const START_TRACE: str = r##"tick => {
+// Hash each input with its past, never its future or the call boundaries.
+// A rewind can shorten a hold without changing the identity of its press.
+fn Browser.begin_trace(mut b: Browser, pages: [std.json.Value], base: u64, prefix: bool = false) needs { std.sys.Clock } fails { Fault } {
+    let (tick, path, ids) = (0u64, "", obj())
+    for page in pages {
+        let input = "wait"
+        for key in ["key","click","down","up","pointer","move","tape"] {
+            if has(page,key) { input = "$key:${at(page,key).encode()}"; break }
+        }
+        path = sha256_hex("$path:$tick:$input")
+        if tick >= base { ids = (move ids).put("$tick", text(path[0..16].clone())) }
+        tick += whole(page, "ticks", 0)
+    }
+    let _ = b.evaluate(START_TRACE, obj().put("base",count(base)).put("ids",ids.done()).put("prefix",flag(prefix)).done())?
+}
+
+// Observe delivery separately from game decisions. Replaying a prefix rebuilds
+// the current press and any saved links, with no prefix rows or drops in the result.
+const START_TRACE: str = r##"({base, ids, prefix}) => {
     const b = window.__B3D, pending = new Map(), limit = 32;
-    const data = { pointers: [], commands: "unknown", notices: "unknown", damage: "unknown", seed: "unknown", dropped: 0 };
+    b.replayTrace?.stop();
+    const carry = b.traceCarry?.tick === base ? b.traceCarry : {};
+    delete b.traceCarry;
+    const hits = carry.hits ?? new Map();
+    let pressed = carry.pressed, key, dispatch, action;
+    const focusOrder = new Map(), legacyOrder = new Map();
+    const dom = ["pointers", "keys", "focus"];
+    const groups = { command:"commands", notice:"notices", damage:"damage", state:"changes" };
+    const data = { seed:"unknown", dropped:0, coverage:{} };
+    const game = Object.values(groups), declared = {}, lost = {};
+    let reports = 0, unassigned = false;
+    for (const channel of [...dom, ...game]) {
+        data[channel] = [];
+        declared[channel] = lost[channel] = 0;
+    }
+    const keep = (channel, row) => {
+        if (prefix) return false;
+        if (data[channel].length >= limit) { ++lost[channel]; ++data.dropped; return false; }
+        data[channel].push(row);
+        return true;
+    };
     const name = el => {
         if (!el) return null;
         if (el.id) return "#" + el.id.slice(0, 64);
@@ -82,42 +174,103 @@ const START_TRACE: str = r##"tick => {
     };
     const label = el => el?.closest("button[data-key]")?.getAttribute("aria-label")?.slice(0, 64);
     const visible = el => el?.checkVisibility({ opacityProperty: true, visibilityProperty: true });
+    const focus = e => {
+        if (prefix) return;
+        const actionId = dispatch?.row.actionId ?? action ?? "unknown";
+        const order = focusOrder.get(actionId) ?? 0;
+        focusOrder.set(actionId, order + 1);
+        // Being inside an input dispatch is observable. It is not a game verdict.
+        keep("focus", { type:e.type, tick:trace.tick, id:actionId + ".f" + order, actionId,
+            duringId:dispatch?.row.id ?? "unknown", target:name(e.target), related:name(e.relatedTarget) });
+    };
     const observe = e => {
-        if (pending.size >= limit) { ++data.dropped; return; }
+        const pointer = e.type.startsWith("pointer"), up = e.type.endsWith("up");
+        const press = pointer ? pressed : key;
+        const tick = trace.tick, actionId = !pointer && up && key ? key.actionId : ids[tick];
+        action = actionId;
+        const id = actionId + "." + e.type + tick;
+        const row = { id, actionId, type:e.type, tick, consumer:"unknown" };
+        if (up) row.pressId = press?.id ?? "unknown";
+        if (pointer) pressed = up ? null : { id };
+        else key = up ? null : row;
+        dispatch = { event:e, row };
+        if (!keep(pointer ? "pointers" : "keys", row)) return;
         const menu = document.querySelector("#hud-menu"), title = document.querySelector("#menu-title");
         const modal = [...document.querySelectorAll(":modal, [aria-modal=true]")].find(visible);
-        const under = document.elementFromPoint(e.clientX, e.clientY);
-        const row = { type: e.type, tick: b.replayTrace.tick, point: [e.clientX, e.clientY],
-            target: name(e.target), targetLabel: label(e.target), under: name(under), underLabel: label(under),
-            captured: e.target.hasPointerCapture(e.pointerId), focus: name(document.activeElement),
-            menu: visible(menu) ? (visible(title) ? title.innerText.slice(0, 64) : "#hud-menu") : null,
-            modal: name(modal), gameModal: b.replayTrace.modal,
-            consumer: "unknown" };
+        Object.assign(row, { target:name(e.target), targetLabel:label(e.target), focus:name(document.activeElement),
+            menu:visible(menu) ? (visible(title) ? title.innerText.slice(0,64) : "#hud-menu") : null,
+            modal:name(modal), gameModal:trace.modal });
+        if (pointer) {
+            const under = document.elementFromPoint(e.clientX, e.clientY);
+            Object.assign(row, { point:[e.clientX,e.clientY], under:name(under), underLabel:label(under),
+                captured:e.target.hasPointerCapture(e.pointerId) });
+        } else row.code = e.code.slice(0,32);
         pending.set(e, row);
-        data.pointers.push(row);
     };
-    for (const type of ["pointerdown", "pointerup"]) addEventListener(type, observe, true);
-    b.replayTrace = {
-        tick, modal: "unknown", remaining: limit,
-        route(e, consumer, key) {
-            const row = pending.get(e);
-            if (row) { row.consumer = consumer; if (key) row.key = key; }
+    const listeners = { pointerdown:observe, pointerup:observe, keydown:observe, keyup:observe, focusin:focus, focusout:focus };
+    for (const [type, fn] of Object.entries(listeners)) addEventListener(type, fn, true);
+    const trace = b.replayTrace = {
+        tick:base, modal:"unknown", remaining:prefix ? 0 : limit,
+        advancing() {
+            action = ids[this.tick];
+            dispatch = null;
         },
-        record({ seed, modal, events, dropped }) {
+        advanced(ticks) {
+            if (ticks) hits.clear();
+            this.tick += ticks;
+        },
+        route(e, consumer, code) {
+            // A focused button can activate on Enter down or Space up.
+            const event = dispatch?.event;
+            const activates = e.type === "click" && e.isTrusted && event?.target === e.target &&
+                ((event.code === "Enter" && event.type === "keydown") || (event.code === "Space" && event.type === "keyup"));
+            const row = event === e || activates ? dispatch.row : null;
+            if (row) { row.consumer = consumer; if (code) row.key = code; }
+            if (e.type === "keyup" || e.repeat || (consumer === "canvas" && e.button !== 0)) return;
+            const slot = code ?? 0;
+            // Two deliveries can collapse into one game hit. Never choose a winner for it.
+            hits.set(slot, !row || hits.has(slot) ? "" : row.id);
+        },
+        origin(code) { return code === -1 ? ids[this.tick] : hits.get(code); },
+        record({ seed, modal, events, dropped, channels }) {
+            if (prefix) return;
+            ++reports;
             data.seed = seed;
             this.modal = modal;
             data.dropped += dropped;
+            if (!channels && dropped) unassigned = true;
+            for (const channel of game) {
+                if (channels?.[channel]?.declared) ++declared[channel];
+                lost[channel] += channels?.[channel]?.dropped ?? 0;
+            }
             for (const event of events) {
-                const group = { command: "commands", notice: "notices", damage: "damage" }[event.kind];
-                if (data[group] === "unknown") data[group] = [];
-                data[group].push({ ...event, order: limit - this.remaining });
-                --this.remaining;
+                const group = groups[event.kind];
+                if (!event.id) {
+                    // Older games reported events without IDs or source links.
+                    const n = legacyOrder.get(event.tick) ?? 0, actionId = ids[this.tick];
+                    legacyOrder.set(event.tick, n + 1);
+                    Object.assign(event, { id:actionId + ".g" + event.tick + "." + n, actionId,
+                        parentId:"unknown", inputId:"unknown" });
+                }
+                data[group].push({ ...event, order:limit - this.remaining-- });
             }
         },
         stop() {
-            for (const type of ["pointerdown", "pointerup"]) removeEventListener(type, observe, true);
+            for (const [type, fn] of Object.entries(listeners)) removeEventListener(type, fn, true);
             for (const [e, row] of pending) row.defaultPrevented = e.defaultPrevented;
+            if (pressed || hits.size) b.traceCarry = { tick:this.tick, pressed, hits };
             delete b.replayTrace;
+            for (const channel of [...dom, ...game]) {
+                const count = data[channel].length, dropped = lost[channel];
+                const observed = dom.includes(channel);
+                let status = "complete";
+                if (dropped) status = "partial";
+                else if (!observed && !reports) status = "unsupported";
+                else if (!observed && (declared[channel] !== reports || unassigned))
+                    status = count || declared[channel] || unassigned ? "partial" : "unknown";
+                if (!count && !dropped && !declared[channel] && !observed) data[channel] = "unknown";
+                data.coverage[channel] = { status, count, dropped:!observed && (!reports || unassigned) ? null : dropped };
+            }
             return data;
         }
     };

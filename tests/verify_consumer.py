@@ -123,12 +123,13 @@ def check_trace():
     point = [640, 372]
     start = [dict(key="v", ticks=1), dict(key="Tab", ticks=1), dict(down=point, ticks=2)]
     finish = [dict(up=point, ticks=1), dict(down=point, ticks=1), dict(up=point, ticks=1)]
+    omit = [start[-1], finish[0], dict(ticks=2)]
     calls = [("play", dict(live=True, trace=True, actions=actions, **options))
-             for actions, options in [(start, {}), (finish, {}), (finish, {"from": 4})]]
+             for actions, options in [(start, {}), (finish, {}), (finish, {"from": 4}), (omit, {"from": 2})]]
     results = program.mcp(calls)
     for result in results:
         assert not result.get("isError"), result["content"][0]
-    first, second, rewind = [json.loads(r["content"][0]["text"]) for r in results]
+    first, second, rewind, branch = [json.loads(r["content"][0]["text"]) for r in results]
     a, b = first["trace"], second["trace"]
     assert not second["live"]["restarted"] and rewind["live"]["same"] and rewind["trace"] == b
     assert b["replay"] == {"trace": True, "actions": start + finish}
@@ -148,7 +149,22 @@ def check_trace():
     assert [(n["winner"], n["priority"], n["other"], n["outcome"]) for n in a["notices"]] == [
         ("Vent now", 9, "Already safe", "displaced"), ("Vent now", 9, "Energy low", "suppressed")]
     assert [(d["tick"], d["source"], d["recipient"], d["amount"], d["cause"]) for d in a["damage"]] == [
-        (3, "pump", "probe", 3, "surge"), (3, "coil", "probe", 2, "heat")]
+        (3, "coil", "probe", 2, "heat"), (3, "pump", "probe", 3, "surge")]
+    press, lift, tab, back = a["keys"]
+    assert press["code"] == "KeyV" and lift["pressId"] == press["id"] == a["commands"][0]["inputId"]
+    assert tab["code"] == "Tab" and back["pressId"] == tab["id"] and back["target"] == "#quality"
+    assert any(f["target"] == "#quality" and f["duringId"] == tab["id"] for f in a["focus"])
+    assert up["pressId"] == down["id"] and release["pressId"] == pick["id"]
+    assert [d["inputId"] for d in a["damage"]] == ["autonomous", down["id"]]
+    assert [n["inputId"] for n in a["notices"]] == [down["id"], "unknown"]
+    assert b["changes"][0]["inputId"] == down["id"]  # The press is in the preceding call.
+    closed, cooled = b["changes"][-2:]
+    assert closed["parentId"] == b["commands"][0]["id"] and cooled["parentId"] == closed["id"]
+    assert cooled["inputId"] == pick["id"] and cooled["after"] == second["frames"][-1]["game"]["heat"]
+    c = branch["trace"]
+    assert branch["live"]["same"] and branch["frames"][-1]["game"]["pressure"]
+    assert c["prefixActions"] == 2 and c["windowActions"] == 3 and c["pointers"][0]["id"] == down["id"]
+    assert c["commands"] == [] and c["coverage"]["commands"] == dict(status="complete", count=0, dropped=0)
     frames = first["frames"]
     assert frames[-1]["banner"] == "Vent now" and [f["game"]["energy"] for f in frames] == [12, 12, 12, 7]
     assert frames[-1]["game"]["pressure"] and not second["frames"][-1]["game"]["pressure"]
@@ -520,6 +536,7 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
                   dict(pointer=[640, 360], ticks=1)]
         live = program.cli("play", "--actions", json.dumps(steps), "--trace")
         assert all(live["trace"][k] == "unknown" for k in ("seed", "commands", "notices", "damage"))
+        assert live["trace"]["coverage"]["commands"]["status"] == "unknown"
         assert live["input"] == "page" and live["frames"][4]["game"] == won["game"], live
         assert any(c["name"].startswith("Play again") and not c["disabled"] for c in live["frames"][4]["controls"])
         assert live["frames"][5]["game"]["phase"] == "play" and live["frames"][5]["game"]["gems"] == 0

@@ -475,9 +475,11 @@ priv fn finish(game: Built, take: Take, dir: str, report: std.json.Value, frames
         let start = at(frames[0],"tick")
         let retry = obj().put("trace",flag(true))
         if !standalone { retry = (move retry).put("live",flag(true)).put("from",start.clone()) }
-        let first = if standalone { 0 } else { pages.len() + 1 - frames.len() }
+        let prefix = pages.len() + 1 - frames.len()
+        let first = if standalone { 0 } else { prefix }
         let replay = (move retry).put("actions",list([pages.at(i) ?? .Null for i in first..pages.len()])).done()
         let context = obj().put("from",start).put("to",at(frames[frames.len()-1],"tick"))
+            .put("prefixActions",count(prefix)).put("windowActions",count(pages.len()-prefix))
             .put("engineRevision", game.workspace.get("revision") ?? text("unknown"))
             .put("htmlSha256",text(game.digest)).put("replaySha256",at(report,"replaySha256")).put("replay",replay).done()
         let saved = put_in(report,"trace",context)
@@ -602,7 +604,7 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     if restarted { l.stop() }
     script.digest = sha256_hex("actions:${list(all.clone()).encode()}")
     for i in 0..script.stops.len() { script.stops[i] += base }
-    let g = if l.game.take() is .Some(open) { open } else { t.start_live(kept, shared)? }
+    let g = if l.game.take() is .Some(open) { open } else { t.start_live(kept, shared, take.trace)? }
     let outcome = try t.live_run(mut g, take, script, all, base, shared)
     // A failed call may have stopped halfway. Its input is dropped, so the next one starts from before it.
     if outcome is .Err(_) { let LiveGame { browser, .. } = move g; browser.quit() }
@@ -620,7 +622,7 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     Reply { data: merged(told, obj().put("live", (move told_live).done()).done()), picture: .Some(picture) }
 }
 /// Builds the current code and repeats the input in a new browser.
-priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value], show: bool) -> LiveGame needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value], show: bool, trace: bool) -> LiveGame needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     if show && (t.vars.get("DISPLAY") ?? "") == "" && (t.vars.get("WAYLAND_DISPLAY") ?? "") == "" { fail play_failed("share opens a window, and this server has no desktop") }
     let built = t.build()?
     if show {
@@ -634,6 +636,8 @@ priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value], show: bool) -> 
     let begun = try {
         let info = browser.begin(Take { quality: "ultra", gpu: built.gpu.clone() }, true, built.html, built.url, "build")?
         if show && browser.evaluate("() => !window.__B3D.share", .Null)?.as_bool() == .Some(true) { fail play_failed("This game's engine is too old for share. Run blood-3d upgrade in its directory") }
+        // Rebuild links stored by the game without returning events from the prefix.
+        if trace && kept.len() > 0 { browser.begin_trace(kept, 0, true)? }
         for i in 0..kept.len() {
             // Draw every step, as the first time, so that the page shows its buttons again.
             let _ = try { browser.act(kept[i], idle(whole(kept[i], "ticks", 0)), list([]), text("lit"))? } catch {
@@ -651,6 +655,7 @@ priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Scri
     g.browser.deadline = t.deadline
     let dir = run_folder(g.built.digest)?
     let walk = Walk {}
+    if take.trace { g.browser.begin_trace(all, base)? }
     let (seen, frames, _) = g.browser.play_on(mut walk, take, script, base, dir)?
     for i in 0..script.stops.len() {
         if at(frames[i], "tick").as_u64() != .Some(script.stops[i]) { fail play_failed("The capture does not match the requested ticks") }
