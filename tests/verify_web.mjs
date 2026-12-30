@@ -434,6 +434,19 @@ try {
     const fired = (await step(0)).game;
     assert.equal(fired.clicks, 1);
     assert.ok(fired.at.every(n => Math.abs(n) < .001), JSON.stringify(fired));
+    // A repeated game sees the button under the player's pointer.
+    await page.mouse.move(50, 180);
+    await page.evaluate(() => window.__B3D.share.start());
+    await lens.hover();
+    await page.waitForFunction(() => window.__B3D.tell().game.hover === 102);
+    const hovers = await page.evaluate(() => {
+      const tape = window.__B3D.share.stop();
+      window.__B3D.advance(1);
+      const away = window.__B3D.tell().game.hover;
+      window.__B3D.share.repeat({ ticks: tape.ticks, tape: tape.log });
+      return [away, window.__B3D.tell().game.hover];
+    });
+    assert.deepEqual(hovers, [0, 102]);
     assert.deepEqual(await page.evaluate(() => Object.keys(localStorage).filter(k =>
       k === "blood-3d.test" || k.startsWith("blood-3d.save."))), []);
     await page.goto("about:blank");

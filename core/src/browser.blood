@@ -246,7 +246,8 @@ fn one_line(s: str) -> str { std.text.join([w.clone() for w in s.replace("\n", "
 
 priv fn Browser.mouse(mut b: Browser, kind: str, point: std.json.Value) needs { std.sys.Clock } fails { Fault } {
     let button = kind != "mouseMoved"
-    let _ = b.call("Input.dispatchMouseEvent", obj().put("type", text(kind)).put("x", point.at(0) ?? .Null).put("y", point.at(1) ?? .Null)
+    // In a shared window the host tells an agent from the player by all four modifiers, or by the side of a key.
+    let _ = b.call("Input.dispatchMouseEvent", obj().put("modifiers", count(if b.visible { 15 } else { 0 })).put("type", text(kind)).put("x", point.at(0) ?? .Null).put("y", point.at(1) ?? .Null)
         .put("button", text(if button { "left" } else { "none" })).put("buttons", count(if kind == "mousePressed" { 1 } else { 0 })).put("clickCount", count(if button { 1 } else { 0 })).done())?
 }
 fn Browser.move_to(mut b: Browser, point: std.json.Value) needs { std.sys.Clock } fails { Fault } { b.mouse("mouseMoved", point)? }
@@ -288,7 +289,7 @@ fn Browser.key(mut b: Browser, key: str, down: bool) needs { std.sys.Clock } fai
         _ => (key.clone(), "${if key[0..1] <= "9" { "Digit" } else { "Key" }}$upper", upper.byte(0).to_u64(), key.clone())
     }
     let o = obj().put("type", text(if !down { "keyUp" } else if typed == "" { "rawKeyDown" } else { "keyDown" }))
-        .put("key", text(name)).put("code", text(code)).put("windowsVirtualKeyCode", count(number))
+        .put("key", text(name)).put("code", text(code)).put("windowsVirtualKeyCode", count(number)).put("location", count(if b.visible { 1 } else { 0 }))
     if down && typed != "" { o = (move o).put("text", text(typed)) }
     let _ = b.call("Input.dispatchKeyEvent", (move o).done())?
 }

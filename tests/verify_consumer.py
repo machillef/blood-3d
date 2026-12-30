@@ -42,16 +42,29 @@ def check_share(play, env):
     assert not seen["live"]["restarted"] and seen["frames"][0]["game"] != opened["frames"][-1]["game"], seen
     # The game went on by itself. Now the agent plays, and a key of the player no longer counts.
     time.sleep(1)
-    player("keydown", "a")
-    took = play({"key": "w", "ticks": 5})
+    done = threading.Event()
+
+    def interfere():
+        while not done.is_set():
+            player("key", "--delay", 5, "a", "click", 1)
+
+    hands = threading.Thread(target=interfere)
+    hands.start()
+    turn = [{"key": "w", "ticks": 1} for _ in range(15)]
+    try:
+        took = play(*turn)
+        free = play({"ticks": 20})
+    finally:
+        done.set()
+        hands.join()
+    assert isinstance(took, dict) and isinstance(free, dict), (took, free)
+    assert took["frames"][-1]["game"] != took["frames"][0]["game"], "the agent's own keys count"
     start = took["live"]["from"]
     assert took["live"]["player"]["ticks"] > 0 and "shared" not in took["live"], took["live"]
-    free = play({"ticks": 20})
-    player("keyup", "a")
-    repeated = play({"key": "w", "ticks": 5}, {"ticks": 20}, **{"from": start})
+    repeated = play(*turn, {"ticks": 20}, **{"from": start})
     assert isinstance(repeated, dict), repeated
     assert repeated["live"]["same"] is True, "the player's input repeats exactly"
-    assert [f["game"] for f in repeated["frames"][1:]] == [took["frames"][-1]["game"], free["frames"][-1]["game"]]
+    assert [repeated["frames"][i]["game"] for i in (-2, -1)] == [took["frames"][-1]["game"], free["frames"][-1]["game"]]
 
 
 def check_live(program, steps, won):
