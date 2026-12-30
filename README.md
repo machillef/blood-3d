@@ -22,7 +22,7 @@ This is enough for models and scenes. To make a game or change the engine, build
 
 ## Build from source
 
-On Linux, install Blood 0.0.27, Git, Clang, LLD (`wasm-ld`), X11 development headers, `curl`, and `unzip`.
+On Linux, install Blood 0.0.28, Git, Clang, LLD (`wasm-ld`), X11 development headers, `curl`, and `unzip`.
 
 ```sh
 tools/build.sh
