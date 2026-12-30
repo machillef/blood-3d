@@ -314,6 +314,7 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let (subjects, pairs) = (word(args, "inspect"), at(args, "pairs").as_bool() == .Some(true))
     if pairs && subjects == "" { fail play_failed("pairs requires inspect") }
     if subjects != "" && subjects.split(",").contains("") { fail play_failed("Expected node IDs in inspect") }
+    let joints = joint_names(args)?
     let script = read_script(args)?
     let name = manifest_value(file_text("game/package.blood")?, "name")
     if !package_name(name) { fail play_failed("Expected a package name in game/package.blood") }
@@ -341,7 +342,7 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     write_file("$dir/report.json", "{\"incomplete\":true,\"htmlSha256\":\"$digest\"}\n")?
     let flags: Vec<str> = []
     for f in if hardware { DESKTOP_GPU } else { SOFTWARE_GPU } { flags.push(f.clone()) }
-    let take = Take { quality: "ultra", subjects: if subjects == "" { [] } else { subjects.split(",") }, without_fx: pairs, without_actors: pairs, gpu }
+    let take = Take { quality: "ultra", subjects: if subjects == "" { [] } else { subjects.split(",") }, joints, without_fx: pairs, without_actors: pairs, gpu }
     let b = Browser.start(program, flags, t.vars, t.deadline)?
     let outcome = try record(mut b, take, script, html, "file://${url_path("${t.root}/$path")}", dir)
     b.quit()
@@ -358,7 +359,7 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
         .put("renderer", at(report, "renderer")).put("sequence", (move sequence).done()).put("frames", list([told(f) for f in frames]))
     if paged {
         let replay = obj().put("actions",at(report,"actions"))
-        for k in ["inspect","pairs"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
+        for k in ["inspect","pairs","joints"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
         result = (move result).put("replay",replay.done())
     }
     result.done()

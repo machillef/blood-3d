@@ -3,12 +3,16 @@
 /// a HUD at a different resolution. Never infer recognition from depth.
 namespace b3d
 
+@derive(Copy)
+priv struct Plant { point: math.Vec3, body: math.Vec3, tick: u64, warned: bool = false }
+
 priv struct ActorSample {
     id: str, node: str, track: u64, tick: u64, image: str, box: std.json.Value
     position: math.Vec3, rotation: math.Vec3, scale: math.Vec3, rig: str
     seen: u64 = 0, edges: u64 = 0, contrast: u64 = 0, fx: u64 = 0, contribution: u64 = 0
     hidden_samples: u64 = 0, since: u64 = 0
     target: Target = Target {}
+    plant: Option<Plant> = .None
 }
 
 priv fn ActorSample.where(a: ActorSample) -> Obj {
@@ -30,11 +34,20 @@ priv struct ActorReview {
     longest: u64 = 0, blocked: std.json.Value = .Null
     faintest: std.json.Value = .Null, contribution: f32 = 256.0
     faint_target: std.json.Value = .Null, target_gap: f32 = 256.0
+    contact: Contact = Contact {}
+}
+
+priv struct Contact {
+    joint: str = "", track: u64 = 0, height: f32 = 0.0, limit: Option<f32> = .None
+    samples: u64 = 0, low: f32 = 0.0, high: f32 = 0.0
+    planted: u64 = 0, pairs: u64 = 0, gaps: u64 = 0
+    drift: f32 = -1.0, worst: std.json.Value = .Null
 }
 
 priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
-    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y")?
-    if v is .Object { keys, values } {
+    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y contact")?
+    for rules in [v.clone(),at(v,"contact")] {
+        let .Object { keys, values } = rules else { continue }
         let seen = Set.new<str>()
         for i in 0..keys.len() {
             if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("actors: null or repeated limit ${keys.get(i)}") }
@@ -72,7 +85,62 @@ priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
             || endpoints[1] < endpoints[0] { fail bad("actors: foot_y needs [lowest, highest] in world metres") }
         r.bottom = .Some((endpoints[0],endpoints[1]))
     }
+    let contact = at(v,"contact")
+    if !contact.is_null() {
+        known(contact,"contact","joint track max_y max_drift")?
+        let joint = word(contact,"joint")
+        let .Some(y) = at(contact,"max_y").as_f64() else { fail bad("contact: supply max_y in world metres") }
+        if joint.trim() == "" || !y.to_f32().is_finite() { fail bad("contact: expected a joint name and finite max_y") }
+        let track = sized(contact,"track",0,1,4294967295)?.to_u64()
+        r.contact = Contact { joint, height: y.to_f32(), track }
+        if contact.get_view("max_drift").is_some() {
+            let d = (at(contact,"max_drift").as_f64() ?? -1.0).to_f32()
+            if !d.is_finite() || d < 0.0 { fail bad("contact: max_drift must be a nonnegative distance in metres") }
+            r.contact.limit = .Some(d)
+        }
+    }
     r
+}
+
+/// Displacement from the first low sample, not the length of a noisy path.
+/// Never bridge a missing actor, unsampled ticks, a lift, hold or cut.
+priv fn ActorReview.observe_contact(mut r: ActorReview, mut a: ActorSample, row: std.json.Value, cut: bool, held: bool) fails { Fault } {
+    let name = r.contact.joint
+    if name == "" || r.contact.track != 0 && a.track != r.contact.track || word(row,"status") == "hidden" { return }
+    let joints = [j.clone() for j in items(at(row,"joints")) if word(j,"name") == name]
+    if joints.len() != 1 || !at(joints[0],"world").is_array() {
+        fail bad("${a.image}: expected one joint '$name' on ${a.node}. Check inspect and joints.")
+    }
+    let point = triple(joints[0],"world",a.image,math.Vec3.ZERO)?
+    if !point.is_finite() { fail bad("${a.image}: invalid position of joint '$name'") }
+    if r.contact.samples == 0 || point.y < r.contact.low { r.contact.low = point.y }
+    if r.contact.samples == 0 || point.y > r.contact.high { r.contact.high = point.y }
+    r.contact.samples += 1
+    if point.y > r.contact.height || held { return }
+    r.contact.planted += 1
+    let plant = Plant { point, body: a.position, tick: a.tick }
+    for b in r.last {
+        if cut || a.id != b.id { continue }
+        if a.tick != b.tick+1 { r.contact.gaps += 1; break }
+        if b.plant is .Some(previous) { plant = previous }
+    }
+    if plant.tick != a.tick {
+        r.contact.pairs += 1
+        let travel = math.Vec2.new(point.x-plant.point.x,point.z-plant.point.z).length()
+        let body = math.Vec2.new(a.position.x-plant.body.x,a.position.z-plant.body.z).length()
+        if !travel.is_finite() || !body.is_finite() { fail bad("${a.image}: invalid contact distance") }
+        let observed = obj().put("joint",text(name)).put("from",count(plant.tick)).put("start",exact3(plant.point)).put("end",exact3(point))
+            .put("drift",exact(travel)).put("bodyTravel",exact(body)).done()
+        if travel > r.contact.drift {
+            r.contact.drift = travel
+            r.contact.worst = joined(a.where().done(),observed)
+        }
+        if !plant.warned && r.contact.limit is .Some(limit) && travel > limit {
+            r.found(a,"contact_drift","horizontal drift <= $limit m since tick ${plant.tick}",move observed,true)
+            plant.warned = true
+        }
+    }
+    a.plant = .Some(plant)
 }
 
 priv fn ActorReview.found(mut r: ActorReview, a: ActorSample, code: str, expected: str, move observed: std.json.Value, heuristic: bool) {
@@ -185,6 +253,7 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
                 }
             }
         }
+        r.observe_contact(mut actors[k],row,cut,held)?
         let a = actors[k]
         if a.seen != whole(row,"visible",w*h+1) || a.seen > full || full > w*h {
             fail bad("$file: ${a.node} coverage disagrees with the mask")
@@ -330,12 +399,20 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
         k if k == "not_submitted" => "Check the draw list and culling against the live track before editing its model."
         k if k == "visibility" || k == "visible_fraction" => "Check hidden flags and the isolated mask before looking at the camera and depth blockers."
         k if k == "faint_target" => "Inspect the composed target under HUD and effects."
+        k if k == "contact_drift" => "Check the contact height and compare joint and body travel on a straight path and a bend."
         _ => "Inspect the first affected tick and adjacent frames against the game rules."
     }
-    obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
+    let out = obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
         .put("firstFindingTick",at(first,"tick")).put("nextCheck",if r.errors > 0 { text(next) } else { .Null })
         .put("zeroVisible",count(r.covered)).put("leastVisible",r.lowest.clone()).put("largestFxChange",r.strongest.clone())
         .put("longestOcclusion",r.blocked.clone())
         .put("leastContribution",r.faintest.clone()).put("leastTargetContribution",r.faint_target.clone())
-        .put("weakestEdge",r.weakest.clone()).put("errors",count(r.errors)).put("findings",list(r.findings.clone())).done()
+        .put("weakestEdge",r.weakest.clone()).put("errors",count(r.errors)).put("findings",list(r.findings.clone()))
+    let c = r.contact
+    if c.joint != "" {
+        if c.pairs == 0 { fail bad("contact: no consecutive low samples. Check joint, track, max_y, cuts and tick spacing.") }
+        out = (move out).put("contact",obj().put("samples",count(c.samples)).put("planted",count(c.planted)).put("pairs",count(c.pairs))
+            .put("gaps",count(c.gaps)).put("minY",exact(c.low)).put("maxY",exact(c.high)).put("worst",c.worst.clone()).done())
+    }
+    out.done()
 }

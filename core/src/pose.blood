@@ -164,12 +164,17 @@ priv fn Model.sample_pose_into(m: Model, n: Node, tick: u64, mut scratch: PoseSc
 /// Detect a frozen rig even when its root keeps moving across the screen.
 /// Hash the sampled local pose, excluding world placement and the clock.
 pub fn Stage.rig_hash(s: Stage, node: u64) -> std.json.Value {
-    let .Some(k) = s.cast.models[node] else { return .Null }
+    s.rig_pose(node).0
+}
+
+/// Inspection uses the very same sampled bones for the hash and joint origins.
+fn Stage.rig_pose(s: Stage, node: u64) -> (std.json.Value, Vec<math.Transform>) {
+    let .Some(k) = s.cast.models[node] else { return (.Null,[]) }
     let (bones, animated) = s.set.lib.models[k].sample_pose(s.scene.nodes[node],s.scene.tick)
-    if !animated { return .Null }
+    if !animated { return (.Null,move bones) }
     let d = Digest {}
     for b in bones { d.place(b) }
-    text(d.hex())
+    (text(d.hex()),move bones)
 }
 
 /// World transforms of glTF nodes whose names start with `prefix`, in

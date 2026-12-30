@@ -118,6 +118,17 @@ pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
     let n = s.scene.nodes[k]
     let world = posed.worlds[k].translation
     let anchor = project(s.scene.camera,w.to_f32()/h.to_f32(),world)
+    let (rig,bones) = s.rig_pose(k)
+    let joints: Vec<std.json.Value> = []
+    if s.cast.models[k] is .Some(index) {
+        let model = s.set.lib.models[index]
+        let seen_joints = Set.new<u64>()
+        for skin in model.skins { for j in skin.joints {
+            if !seen_joints.insert(j) { continue }
+            let point = posed.worlds[k].transform_point3(bones[j].translation)
+            joints.push(obj().put("name",text(model.bones[j].name)).put("world",exact3(point)).done())
+        } }
+    }
     let state = if !posed.shown[k] { "hidden" } else if parts == 0 { "no_opaque_parts" }
         else if full.pixels == 0 { "outside_or_empty" } else if submitted == 0 { "not_submitted" }
         else if seen.pixels == 0 { "occluded" } else { "visible" }
@@ -128,7 +139,7 @@ pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
         .put("world",exact3(world)).put("rotation",exact3(local_angles(n,s.scene.tick))).put("scale",exact3(n.scale))
         .put("anchor",if anchor is .Some(p) { exact3(p) } else { .Null })
         .put("clipTime",if n.clip_time is .Some(t) { exact(t) } else { .Null })
-        .put("rig",s.rig_hash(k)).put("maskColor",hex(mask_rgb(k+1)))
+        .put("rig",rig).put("joints",list(move joints)).put("maskColor",hex(mask_rgb(k+1)))
         .put("isolated",count(full.pixels)).put("isolatedBox",full.rect())
         .put("visible",count(seen.pixels)).put("visibleBox",seen.rect()).put("target",target.json())
         .put("fraction",if full.pixels == 0 { .Null } else { about(seen.pixels.to_f32()/full.pixels.to_f32()) })

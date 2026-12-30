@@ -106,6 +106,7 @@ of `box`. Use a separate run for actors with different expectations.
 | `max_occlusion` | Allow this many consecutive fully blocked samples of a submitted actor. Report the first sample past the limit, once per run. Cuts, missing actors, camera omissions and empty masks break runs. |
 | `anchor_rect` | Keep the projected node origin inside `[left,top,right,bottom]` in normalized viewport coordinates, measured from the top left. This checks the pivot, not the edges of a mesh. |
 | `foot_y` | `[min,max]` for the lowest posed vertex in world metres. Include expected compression or bounce. Use only if mesh bounds are a meaningful contact proxy. |
+| `contact` | Measure a named skin joint during consecutive low samples. Set `joint` and `max_y` in world metres. Optional `track` restricts this rule to one gameplay ID. Optional `max_drift` limits horizontal displacement from the first sample of each contact. |
 | `max_step`, `max_turn`, `max_scale_step` | World distance, largest local Euler component change in degrees (shorter arc), or largest local scale component change per input tick. Each uses the mean step across a sampled interval. |
 | `moving_rig` | When true, require a changed sampled bone pose for each comparable, unheld pair. Use for moving rigs, excluding intentional stepped poses. |
 | `min_edge` | Mean strongest-channel RGB difference across four-connected silhouette edges in the displayed PNG, from 0 to 255. |
@@ -131,8 +132,31 @@ order), including spin and sway at the scene tick. `scale` is local.
 All three retain the sampled float precision. On holds, comparable
 transforms and rig digests must stay still. A full turn between samples
 can look still. Euler components can jump as pitch crosses ±90°.
-Poses cannot show which part of a foot was planted or whether the
-intended material was used.
+
+### A moving rig can still slide
+
+Find a named `joint:true` in the GLB's `inspect` output. Sample every tick
+through one stride. For example, in a game with a walking `hero` and a
+skin joint named `Heel`:
+
+```sh
+blood-3d play --keys '60 w' --at 31,32,33,34,35,36,37,38,39,40 \
+  --inspect hero --joints '["Heel"]' > build/stride.json
+blood-3d sequence "$(jq -r .sequence.report build/stride.json)" \
+  --actors '{"contact":{"joint":"Heel","max_y":0.08,"max_drift":0.03}}'
+```
+
+Calibrate `max_y` from `frames[].coverage.subjects[].joints[].world` in
+the report. Inspect both a lift and a known plant. A pivot can sit above
+the sole. The heuristic assumes level ground and a stationary surface.
+Compare `actors.contact.worst.drift` and `bodyTravel` in XZ on straight
+sections and bends before setting a limit. Both are distances between
+endpoints. Each low interval contributes at most one finding, at the
+first crossing. A lift, missing or hidden actor, gap in ticks, hold
+or cut starts a fresh measurement. Missing or ambiguous joint evidence
+and runs with no consecutive low samples cannot pass. Use `min_visible`
+separately to require a visible actor. This does not test individual
+joint visibility or establish that a foot should be planted.
 
 For example, during a fixed-camera crossing an actor may pass behind a post
 for two samples. Use `{"max_occlusion":2,"anchor_rect":[0.1,0.2,0.9,0.8]}`

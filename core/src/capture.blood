@@ -59,8 +59,13 @@ priv const HIT: str = r##"([x, y]) => {
     return hit?.closest("button")?.innerText || hit?.id || hit?.tagName;
 }"##
 // The mask is in scene pixels from the bottom left. PNGs start at the top.
-priv const OWNERS: str = r##"({ subjects, omit, states }) => {
+priv const OWNERS: str = r##"({ subjects, joints, omit, states }) => {
     const { rgba, ...result } = window.__B3D.inspect(subjects, { omit }), { width, height } = result;
+    for (const row of result.subjects) {
+        if (!joints) delete row.joints;
+        else if (!row.joints) throw new Error("Rebuild the game for joint inspection");
+        else row.joints = row.joints.filter(j => joints.includes(j.name));
+    }
     if (states) return { result };
     const canvas = document.createElement("canvas");
     canvas.width = width;
@@ -94,6 +99,7 @@ struct Take {
     width: u64 = 1280, height: u64 = 720, reduced: bool = false, hud: bool = true
     quality: str = "", views: Vec<str> = ["lit"], clip: std.json.Value = .Null
     subjects: Vec<str> = [], without_fx: bool = false, without_actors: bool = false
+    joints: std.json.Value = .Null
     /// Leave out this node at that reported tick.
     omit: str = "", omit_tick: u64 = 0
     relight: Vec<std.json.Value> = [], ldr: bool = false, half: bool = false
@@ -102,6 +108,20 @@ struct Take {
     frames: u64 = 0, pace: bool = false, live: bool = false, passes: bool = false
     /// A PCI id that must have drawn the pictures, "auto" or "".
     gpu: str = ""
+}
+
+fn joint_names(args: std.json.Value) -> std.json.Value fails { Fault } {
+    let names = at(args,"joints")
+    if names.is_null() { return .Null }
+    if word(args,"inspect") == "" || !names.is_array() || names.len() == 0 || names.len() > 8 {
+        fail bad("joints: use inspect and a list of 1 to 8 joint names")
+    }
+    let seen = Set.new<str>()
+    for v in items(names) {
+        let name = v.as_str() ?? ""
+        if name.trim() == "" || name.len() > 150 || !seen.insert(name.clone()) { fail bad("joints: expected distinct names up to 150 bytes") }
+    }
+    names
 }
 
 /// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields, the frames and the checkpoint.
@@ -171,7 +191,8 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
         let frame = state.clone()
         if take.subjects.len() > 0 {
             let states = take.views.len() == 0
-            let owners = b.evaluate(OWNERS, obj().put("subjects", list([text(s) for s in take.subjects])).put("omit", text(drop)).put("states", flag(states)).done())?
+            let owners = b.evaluate(OWNERS, obj().put("subjects", list([text(s) for s in take.subjects])).put("joints",take.joints.clone())
+                .put("omit", text(drop)).put("states", flag(states)).done())?
             let coverage = at(owners, "result")
             if at(coverage, "subjects").len() > 0 { matched = true }
             if !states {
@@ -237,6 +258,7 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
     if paged { shown = (move shown).put("actions", move actions) }
     if !script.explore.is_null() { shown = (move shown).put("explore",script.explore.clone()) }
     if take.subjects.len() > 0 { shown = (move shown).put("subjects", list([text(s) for s in take.subjects])) }
+    if !take.joints.is_null() { shown = (move shown).put("joints",take.joints.clone()) }
     if !take.clip.is_null() { shown = (move shown).put("clip", take.clip.clone()) }
     if take.relight.len() > 0 { shown = (move shown).put("relight", list(take.relight.clone())) }
     if take.views.len() == 0 { shown = (move shown).put("states", flag(true)) }
@@ -316,6 +338,7 @@ fn read_capture(args: std.json.Value) -> (Take, Script) needs { std.sys.Fs } fai
     wants(!take.half || !take.ldr, "choose --ldr or --half")?
     wants(!has(args, "scene") || has(args, "native"), "--scene names the scene for --native")?
     if has(args, "inspect") { take.subjects = word(args, "inspect").split(",") }
+    take.joints = joint_names(args)?
     let inspects = take.subjects.len() > 0
     wants(!take.subjects.contains(""), "expected node IDs in --inspect")?
     wants(!take.without_actors || inspects && !has(args, "omit"), "--without-actors needs --inspect and no --omit")?
