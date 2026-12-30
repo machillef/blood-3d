@@ -12,6 +12,10 @@ const ON_PIPES: str = r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#
 fn play_failed(says: str) -> Fault {
     Fault { code: "play_failed", says: says.clone(), hint: "Check the inputs and project prerequisites. No capture from this call can be accepted." }
 }
+/// The browser itself failed, which a graphics driver can cause.
+priv fn browser_failed(says: str) -> Fault {
+    Fault { code: "play_failed", says: says.clone(), hint: "Try again. If it repeats, set B3D_SOFTWARE=1 to leave out the desktop GPU." }
+}
 
 /// The browser to use, from B3D_CHROME or the PATH in `vars`.
 fn find_browser(vars: Map<str, str>) -> str needs { std.sys.Fs } fails { Fault } {
@@ -90,12 +94,12 @@ priv fn Browser.gone(mut b: Browser) -> Fault {
     let log = std.bytes.Bytes.new()
     let _ = try b.child.read_stderr_within(mut log, SECOND)
     let says = std.text.from_utf8_lossy(log.view_range(log.len().saturating_sub(2048), log.len()))
-    play_failed("The browser exited. ${says.trim()}")
+    browser_failed("The browser exited. ${says.trim()}")
 }
 /// Reads once and files every complete message.
 priv fn Browser.pump(mut b: Browser, by: u64) needs { std.sys.Clock } fails { Fault } {
     let got = try { b.child.read_stdout_within(mut b.inbox, by.saturating_sub(std.sys.Clock.now()))? } catch {
-        std.sys.IoError { kind, .. } => fail if kind == .TimedOut { play_failed("The browser stopped responding") } else { b.gone() }
+        std.sys.IoError { kind, .. } => fail if kind == .TimedOut { browser_failed("The browser stopped responding") } else { b.gone() }
     }
     if got == 0 { fail b.gone() }
     while std.bytes.find_byte_opt(b.inbox.view_of(), 0) is .Some(end) {
@@ -132,7 +136,7 @@ priv fn Browser.reply(mut b: Browser, id: u64, by: u64) -> std.json.Value needs 
             if at(m, "error").is_object() { fail play_failed("The browser refused: ${word(at(m, "error"), "message")}") }
             return at(m, "result")
         }
-        if b.crashed { fail play_failed("The page crashed") }
+        if b.crashed { fail browser_failed("The page crashed") }
         b.pump(by)?
     }
 }
@@ -191,7 +195,7 @@ fn Browser.open(mut b: Browser, url: str, hash: str, body: [u8]) needs { std.sys
     if went != "" { fail play_failed("Cannot open the game: $went") }
     let _ = b.call("Fetch.disable", .Null)?
     while !b.loaded {
-        if b.crashed { fail play_failed("The page crashed") }
+        if b.crashed { fail browser_failed("The page crashed") }
         b.pump(by)?
     }
 }

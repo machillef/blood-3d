@@ -44,7 +44,7 @@ Scenes and export manifests never replace an existing file that Blood 3D did not
 | Action | Programs |
 | --- | --- |
 | Rule test (`test`) | Blood, Git and Clang |
-| Browser play | Node 20 or later, and Chrome or Chromium. `B3D_CHROME` names another executable. |
+| Browser play | Chrome or Chromium. `B3D_CHROME` names another executable. |
 | First browser build, or after a code change | Clang and `wasm-ld` (package `lld`) |
 
 Run `./build.sh restore` once per game. Browser play uses your graphics card when
