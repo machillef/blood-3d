@@ -85,6 +85,32 @@ priv const REMARK: str = r##"() => {
     delete el.dataset.b3dPlain;
     el.classList.add("marked");
 }"##
+priv const PANEL: str = r##"panel => {
+    const el = document.getElementById("hud-" + panel);
+    if (!el || !el.checkVisibility({opacityProperty:true, visibilityProperty:true})) return {panel, text:""};
+    const text = el.innerText.slice(0,1500), b = el.getBoundingClientRect();
+    const x = Math.max(0,Math.floor(b.left)), y = Math.max(0,Math.floor(b.top));
+    const w = Math.min(innerWidth,Math.ceil(b.right))-x, h = Math.min(innerHeight,Math.ceil(b.bottom))-y;
+    if (!text || w <= 0 || h <= 0) return {panel, text};
+    // Keep panel art and layout. Otherwise an empty plaque with transparent
+    // text can look like a successful response.
+    const style = document.createElement("style");
+    style.dataset.b3dPlainText = "";
+    style.textContent = "#hud-" + panel + ", #hud-" + panel + " * {" +
+        "-webkit-text-fill-color:transparent !important; -webkit-text-stroke-color:transparent !important;" +
+        "text-shadow:none !important; transition:none !important }";
+    document.head.appendChild(style);
+    return {panel, text, box:[x,y,w,h]};
+}"##
+// Keep layout and hit testing fixed. The two paired shots differ only in
+// whether the usual game overlay is composited over the canvas.
+priv const OVERLAY: str = r##"hide => {
+    if (!hide) { document.querySelector("style[data-b3d-clear]").remove(); return; }
+    const style = document.createElement("style");
+    style.dataset.b3dClear = "";
+    style.textContent = "#hud, #world-bars, #world-pops { opacity:0 !important; transition:none !important }";
+    document.head.appendChild(style);
+}"##
 // The mask is in scene pixels from the bottom left. PNGs start at the top.
 priv const OWNERS: str = r##"({ subjects, joints, omit, states }) => {
     const { rgba, ...result } = window.__B3D.inspect(subjects, { omit }), { width, height } = result;
@@ -131,8 +157,8 @@ struct Script {
 struct Take {
     width: u64 = 1280, height: u64 = 720, reduced: bool = false, hud: bool = true
     quality: str = "", views: Vec<str> = ["lit"], clip: std.json.Value = .Null
-    subjects: Vec<str> = [], without_fx: bool = false, without_actors: bool = false
-    joints: std.json.Value = .Null, cue: str = ""
+    subjects: Vec<str> = [], without_fx: bool = false, without_actors: bool = false, clutter: bool = false
+    joints: std.json.Value = .Null, cue: str = "", panel: std.json.Value = .Null
     /// Leave out this node at that reported tick.
     omit: str = "", omit_tick: u64 = 0
     relight: Vec<std.json.Value> = [], ldr: bool = false, half: bool = false
@@ -159,10 +185,12 @@ fn joint_names(args: std.json.Value) -> std.json.Value fails { Fault } {
 }
 
 fn cue_field(args: std.json.Value) -> str fails { Fault } {
-    if !has(args,"cue") { return "" }
+    if !has(args,"cue") && !has(args,"panel") { return "" }
     let field = word(args,"cue")
-    if field.trim() == "" || field.len() > 128 || word(args,"inspect") != "@tracked" || on(args,"states") || on(args,"no-hud") {
-        fail bad("cue: supply a game field with inspect @tracked, lit pictures and the HUD")
+    if has(args,"panel") { check_panel(at(args,"panel"))? }
+    if field.trim() == "" || field.len() > 128 || word(args,"inspect") == "" || !has(args,"panel") && word(args,"inspect") != "@tracked"
+        || on(args,"states") || on(args,"no-hud") {
+        fail bad("cue: supply a game field with inspect (@tracked for marks), lit pictures and the HUD")
     }
     field
 }
@@ -258,16 +286,31 @@ fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8]
             }
         }
         if take.cue != "" {
-            let track = whole(at(state,"game"),take.cue,std.u64.MAX)
-            if track > 4294967295 { fail play_failed("cue: expected a u32 track or zero in game.${take.cue} at tick ${script.stops[i]}") }
-            let cue = b.evaluate(UNMARK,count(track))?
+            let value = at(at(state,"game"),take.cue)
+            let cue = std.json.Value.Null
+            if take.panel.is_null() {
+                let track = value.as_u64() ?? std.u64.MAX
+                if track > 4294967295 { fail play_failed("cue: expected a u32 track or zero in game.${take.cue} at tick ${script.stops[i]}") }
+                cue = b.evaluate(UNMARK,count(track))?
+            } else {
+                if value.is_null() || value.is_object() || value.is_array() { fail play_failed("panel: expected a scalar in game.${take.cue}") }
+                cue = b.evaluate(PANEL,at(take.panel,"name"))?
+            }
             if !at(cue,"box").is_null() {
                 let name = numbered("plain",i)
                 images = (move images).put(name,saved(dir,name,b.screenshot(.Null)?)?)
-                let _ = b.evaluate(REMARK,.Null)?
+                if take.panel.is_null() { let _ = b.evaluate(REMARK,.Null)? }
+                else { let _ = b.evaluate(r#"() => { document.querySelector("style[data-b3d-plain-text]").remove(); }"#,.Null)? }
                 frame = put_in(frame,"withoutMark",text(name))
             }
             frame = put_in(frame,"cue",put_in(cue,"field",text(take.cue)))
+        }
+        if take.clutter {
+            let name = numbered("clear",i)
+            let _ = b.evaluate(OVERLAY,flag(true))?
+            images = (move images).put(name,saved(dir,name,b.screenshot(.Null)?)?)
+            let _ = b.evaluate(OVERLAY,flag(false))?
+            frame = put_in(frame,"withoutHud",text(name))
         }
         if take.without_fx {
             let name = numbered("quiet", i)
@@ -281,6 +324,13 @@ fn record(mut b: Browser, mut walk: Walk, take: Take, script: Script, html: [u8]
             let _ = b.evaluate("omit => { window.__B3D.inspect([], { omit }); }", ids)?
             images = (move images).put(name, saved(dir, name, b.screenshot(.Null)?)?)
             frame = put_in(frame, "withoutActors", text(name))
+            if take.clutter {
+                let bare = numbered("empty",i)
+                let _ = b.evaluate(OVERLAY,flag(true))?
+                images = (move images).put(bare,saved(dir,bare,b.screenshot(.Null)?)?)
+                let _ = b.evaluate(OVERLAY,flag(false))?
+                frame = put_in(frame,"withoutBoth",text(bare))
+            }
         }
         if (take.subjects.len() > 0 || take.without_fx) && b.evaluate("() => window.__B3D.tell()", .Null)?.encode() != state.encode() { fail play_failed("Inspection changed the game's state") }
         if paged {
@@ -403,7 +453,13 @@ fn read_capture(args: std.json.Value) -> (Take, Script) needs { std.sys.Fs } fai
     if has(args, "inspect") { take.subjects = word(args, "inspect").split(",") }
     take.joints = joint_names(args)?
     take.cue = cue_field(args)?
+    take.panel = at(args,"panel")
     let inspects = take.subjects.len() > 0
+    take.clutter = on(args,"clutter")
+    if take.clutter {
+        wants(inspects && take.hud && !has(args,"omit"), "--clutter needs --inspect, the HUD and no --omit")?
+        take.without_actors = true
+    }
     wants(!take.subjects.contains(""), "expected node IDs in --inspect")?
     wants(!take.without_actors || inspects && !has(args, "omit"), "--without-actors needs --inspect and no --omit")?
     if inspects || take.without_fx {

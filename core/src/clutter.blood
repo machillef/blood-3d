@@ -1,0 +1,88 @@
+/// Attribute lost actor contrast to the game's HUD, independently of
+/// depth occlusion. The four images must show the same fixed tick.
+namespace b3d
+
+struct Clutter {
+    node: str = "", track: u64 = 0, delta: u64 = 24
+    samples: u64 = 0, paired: u64 = 0, targets: u64 = 0, missing: u64 = 0
+    camera: std.json.Value = .Null, actor: std.json.Value = .Null, target: std.json.Value = .Null
+}
+
+fn clutter_rule(v: std.json.Value) -> Clutter fails { Fault } {
+    known(v,"clutter","node track delta min_camera min_retained min_target_retained")?
+    for key in ["min_camera","min_retained","min_target_retained"] {
+        if !has(v,key) { continue }
+        let n = at(v,key).as_f64() ?? -1.0
+        if !(n >= 0.0 && n <= 1.0) { fail bad("clutter: $key must be between zero and one") }
+    }
+    let c = Clutter { track: sized(v,"track",0,1,4294967295)?.to_u64(), node: word(v,"node"), delta: sized(v,"delta",24,1,255)?.to_u64() }
+    if has(v,"node") && (c.node.trim() == "" || c.track > 0) { fail bad("clutter: choose one node or track, or omit both") }
+    c
+}
+
+fn review_clutter(mut r: ActorReview, frame: std.json.Value, file: str, lit: image.Image, mask: image.Image,
+                  absent: image.Image, clear: image.Image, empty: image.Image) fails { Fault } {
+    if clear.w != lit.w || clear.h != lit.h || empty.w != lit.w || empty.h != lit.h || absent.w != lit.w || absent.h != lit.h {
+        fail capture_error("$file: mismatched clutter pictures")
+    }
+    let rule = at(r.rules,"clutter")
+    let rows = items(at(at(frame,"coverage"),"subjects"))
+    let (w,h) = (mask.w.to_u64(),mask.h.to_u64())
+    for k in 0..rows.len() {
+        let a = r.last[k]
+        let row = rows[k]
+        if r.clutter.node != "" && r.clutter.node != a.node || r.clutter.track > 0 && r.clutter.track != a.track || !on(row,"shown") { continue }
+        r.clutter.samples += 1
+        let actor = tint(row,"maskColor",file)? ?? 0
+        let full = whole(row,"isolated",0)
+        let (seen,signal,kept,target,inside) = (0u64,0u64,0u64,0u64,0u64)
+        if a.seen > 0 {
+            let b = [p.as_u64() ?? std.u64.MAX for p in items(a.box)]
+            if b.len() != 4 || !inside_image(PixelBox { x: b[0], y: b[1], w: b[2], h: b[3] },w,h) {
+                fail capture_error("$file: invalid isolated box for ${a.node}")
+            }
+            let t = a.target
+            for y in b[1]..b[1]+b[3] { for x in b[0]..b[0]+b[2] {
+                if mask_label(mask,(y*w+x)*4) != actor { continue }
+                seen += 1
+                let i = screen_pixel(x,y,mask,lit)
+                // Camouflaged pixels that never changed on actor removal
+                // cannot demonstrate that the HUD hid anything.
+                if color_gap(clear,i,empty,i) < r.clutter.delta { continue }
+                let visible = color_gap(lit,i,absent,i) >= r.clutter.delta
+                signal += 1
+                if visible { kept += 1 }
+                if x >= t.x && x < t.x+t.side && y >= t.y && y < t.y+t.side {
+                    target += 1
+                    if visible { inside += 1 }
+                }
+            } }
+            if seen != a.seen { fail capture_error("$file: isolated box missed owned pixels") }
+        }
+        let out = a.where().put("isolated",count(full)).put("visible",count(seen)).put("blockedBy",at(row,"blockedBy"))
+            .put("clearPixels",count(signal)).put("lostPixels",count(signal-kept))
+            .put("target",a.target.json()).put("targetClearPixels",count(target)).put("targetLostPixels",count(target-inside))
+            .put("withoutHud",at(frame,"withoutHud")).put("withoutActors",at(frame,"withoutActors")).put("withoutBoth",at(frame,"withoutBoth"))
+        let readings = [("camera",seen,full),("retained",kept,signal),("target_retained",inside,target)]
+        for (key,n,total) in readings {
+            out = (move out).put(key,if total > 0 { std.json.Value.from_f64(n.to_f64()/total.to_f64()) } else { .Null })
+        }
+        let observed = out.done()
+        if signal > 0 { r.clutter.paired += 1 }
+        if target > 0 { r.clutter.targets += 1 }
+        for (key,n,total) in readings {
+            let limit = at(rule,"min_$key").as_f64()
+            if total == 0 {
+                if limit.is_some() { r.clutter.missing += 1 }
+                continue
+            }
+            let ratio = n.to_f64()/total.to_f64()
+            if key == "camera" && ratio < (at(r.clutter.camera,key).as_f64() ?? 2.0) { r.clutter.camera = observed.clone() }
+            if key == "retained" && ratio < (at(r.clutter.actor,key).as_f64() ?? 2.0) { r.clutter.actor = observed.clone() }
+            if key == "target_retained" && ratio < (at(r.clutter.target,key).as_f64() ?? 2.0) { r.clutter.target = observed.clone() }
+            if limit is .Some(minimum) && ratio < minimum {
+                r.issue(a.where(),"clutter_$key","$key >= $minimum",observed.clone(),key != "camera")
+            }
+        }
+    }
+}

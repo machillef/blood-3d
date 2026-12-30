@@ -328,6 +328,8 @@ priv fn desktop_gpu() -> bool needs { std.sys.Fs } {
 priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     let (subjects, pairs) = (word(args, "inspect"), at(args, "pairs").as_bool() == .Some(true))
     if pairs && subjects == "" { fail play_failed("pairs requires inspect") }
+    let clutter = on(args,"clutter")
+    if clutter && subjects == "" { fail play_failed("clutter requires inspect") }
     if subjects != "" && subjects.split(",").contains("") { fail play_failed("Expected node IDs in inspect") }
     let joints = joint_names(args)?
     let cue = cue_field(args)?
@@ -358,19 +360,26 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     write_file("$dir/report.json", "{\"incomplete\":true,\"htmlSha256\":\"$digest\"}\n")?
     let flags: Vec<str> = []
     for f in if hardware { DESKTOP_GPU } else { SOFTWARE_GPU } { flags.push(f.clone()) }
-    let take = Take { quality: "ultra", subjects: if subjects == "" { [] } else { subjects.split(",") }, joints, cue, without_fx: pairs, without_actors: pairs, gpu }
+    let take = Take { quality: "ultra", subjects: if subjects == "" { [] } else { subjects.split(",") }, joints, cue,
+        without_fx: pairs, without_actors: pairs || clutter, clutter, panel: at(args,"panel"), gpu }
     let stamp = obj().put("flags",list([text(f) for f in flags])).put("htmlSha256",text(digest)).put("captureRevision",at(workspace,"revision")).done()
     let (seen,frames,_) = run_trials(program,flags,t.vars,t.deadline,take,script,html,"file://${url_path("${t.root}/$path")}",dir,stamp,true)?
     let report = joined(stamp,seen)
     write_file("$dir/report.json", pretty(report))?
     let sequence = obj().put("report", text("$dir/report.json")).put("ticks", list([count(s) for s in script.stops])).put("html_sha256", text(digest)).put("replay_sha256", at(report,"replaySha256"))
-    if subjects != "" { sequence = (move sequence).put("actors", if take.cue == "" { obj().done() } else { obj().put("cue",text(take.cue)).done() }) }
+    if subjects != "" {
+        let actors = obj()
+        if take.cue != "" { actors = (move actors).put("cue",text(take.cue)) }
+        if !take.panel.is_null() { actors = (move actors).put("panel",take.panel.clone()) }
+        if clutter { actors = (move actors).put("clutter",obj().done()) }
+        sequence = (move sequence).put("actors",actors.done())
+    }
     let paged = report.get_view("actions").is_some()
     let result = obj().put("status", text("measured")).put("workspace", workspace).put("build", at(made, "mode")).put("input", text(if paged { "page" } else { "script" }))
         .put("renderer", at(report, "renderer")).put("sequence", (move sequence).done()).put("frames", list([told(f) for f in frames]))
     if paged {
         let replay = obj().put("actions",at(report,"actions"))
-        for k in ["inspect","pairs","joints","cue","progress"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
+        for k in ["inspect","pairs","joints","cue","panel","clutter","progress"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
         let repeat = replay.done()
         let retry = unchanged_click(repeat,frames)
         if !retry.is_null() { result = (move result).put("unchangedClick",retry) }

@@ -1,0 +1,181 @@
+/// Verify changes to composed pixels against a game field. The event
+/// clock follows the fixed simulation, not CSS or wall time.
+namespace b3d
+
+fn check_panel(v: std.json.Value) fails { Fault } {
+    known(v,"panel","name when contains")?
+    let value = at(v,"when")
+    if !"hint banner menu stats status meter".split(" ").contains(word(v,"name")) || value.is_null() || value.is_object()
+        || value.is_array() || one_line(word(v,"contains")) == "" || word(v,"contains").len() > 256 || v.len() != 3 {
+        fail bad("panel: choose a HUD name, a scalar when value and a short contains string")
+    }
+}
+
+struct CueClock {
+    timed: bool = false, wait: u64 = 0, minimum: u64 = 1
+    last: Option<u64> = .None, expected: u64 = 0
+    start: u64 = 0, anchored: bool = false, arrived: bool = false, failed: bool = false, duration: u64 = 0
+    events: u64 = 0, truncated: u64 = 0, met: u64 = 0
+    slowest: std.json.Value = .Null
+}
+
+/// Return a short previous event, whether a missing cue can still arrive,
+/// and whether this tick crosses the deadline. Never bridge missing ticks.
+fn CueClock.sample(mut c: CueClock, tick: u64, key: u64, present: bool, cut: bool) -> (std.json.Value,bool,bool) {
+    if !c.timed { return (.Null,false,false) }
+    let continuous = !cut && (c.last is .Some(previous) && tick == previous+1)
+    let short = std.json.Value.Null
+    if !continuous || key != c.expected {
+        if c.anchored && !c.failed && c.duration < c.minimum {
+            if !continuous { c.truncated += 1 }
+            else { short = obj().put("eventTick",count(c.start)).put("visibleTicks",count(c.duration)).done() }
+        }
+        c.start = tick
+        c.anchored = continuous && key != 0
+        c.arrived = false
+        c.failed = false
+        c.duration = 0
+        if c.anchored { c.events += 1 }
+        else if key != 0 { c.truncated += 1 }
+    }
+    c.last = .Some(tick)
+    c.expected = key
+    if !c.anchored { return (short,false,false) }
+    if !c.arrived && !present {
+        let late = !c.failed && tick-c.start >= c.wait
+        if late { c.failed = true }
+        return (short,true,late)
+    }
+    if !c.arrived {
+        c.arrived = true
+        if c.slowest.is_null() || tick-c.start > whole(c.slowest,"delay",0) {
+            c.slowest = obj().put("eventTick",count(c.start)).put("firstVisible",count(tick)).put("delay",count(tick-c.start)).done()
+        }
+    }
+    if !present && c.duration < c.minimum { c.failed = true }
+    if present {
+        c.duration += 1
+        if c.duration == c.minimum && !c.failed { c.met += 1 }
+    }
+    (short,false,false)
+}
+
+/// Distance from the centroid of the actual changed pixels to the nearest
+/// visible actor sample, with both measurements in the displayed viewport.
+priv fn cue_distance(row: std.json.Value, mask: image.Image, lit: image.Image, centre: math.Vec2, file: str) -> f32 fails { Fault } {
+    let id = tint(row,"maskColor",file)? ?? 0
+    let (w,h) = (mask.w.to_u64(),mask.h.to_u64())
+    let box = PixelBox { x: 0, y: 0, w, h }
+    let bounds = [n.as_u64() ?? std.u64.MAX for n in items(at(row,"isolatedBox"))]
+    if bounds.len() == 4 {
+        box = PixelBox { x: bounds[0], y: bounds[1], w: bounds[2], h: bounds[3] }
+        if !inside_image(box,w,h) { fail capture_error("$file: invalid actor box for cue") }
+    }
+    let best = 1.0e20f32
+    let owned = 0u64
+    for y in box.y..box.y+box.h { for x in box.x..box.x+box.w {
+        if mask_label(mask,(y*w+x)*4) != id { continue }
+        owned += 1
+        let dx = (x.to_f32()+0.5)*lit.w.to_f32()/w.to_f32()-centre.x
+        let dy = (y.to_f32()+0.5)*lit.h.to_f32()/h.to_f32()-centre.y
+        best = best.min(dx*dx+dy*dy)
+    } }
+    if owned == 0 || owned != whole(row,"visible",0) { fail capture_error("$file: cue ownership disagrees with the mask") }
+    std.f32.sqrt(best)
+}
+
+fn review_cue(mut r: ActorReview, frame: std.json.Value, file: str, lit: image.Image, mask: image.Image,
+              plain: Option<image.Image>, cut: bool) fails { Fault } {
+    let cue = at(frame,"cue")
+    let tick = whole(frame,"tick",0)
+    let panel = at(r.rules,"panel")
+    let marker = panel.is_null()
+    let selected = at(frame,"selected")
+    if word(cue,"field") != r.cue || selected.is_null() || selected.is_object() || selected.is_array() {
+        fail capture_error("$file: expected a scalar in game.${r.cue}")
+    }
+    let track = 0u64
+    let marked = at(cue,"marked")
+    let (active,matches) = (false,false)
+    if marker {
+        track = selected.as_u64() ?? std.u64.MAX
+        let ids = [x for id in items(marked) if id.as_u64() is .Some(x) && x > 0 && x <= 4294967295]
+        if track > 4294967295 || !marked.is_array() || ids.len() != marked.len() {
+            fail capture_error("$file: invalid marker evidence for game.${r.cue}")
+        }
+        active = track != 0
+        matches = active && ids.len() == 1 && ids[0] == track
+    } else {
+        if word(cue,"panel") != word(panel,"name") || at(cue,"text").as_str().is_none() { fail capture_error("$file: missing the requested HUD panel") }
+        active = same_json(selected,at(panel,"when"))
+        let label = std.text.ascii_lower_str(one_line(word(cue,"text")))
+        matches = label.contains(std.text.ascii_lower_str(one_line(word(panel,"contains"))))
+    }
+    let (pixels,sx,sy) = (0u64,0u64,0u64)
+    if plain is .Some(p) {
+        let b = [v.as_u64() ?? std.u64.MAX for v in items(at(cue,"box"))]
+        if marker && !matches || b.len() != 4 || p.w != lit.w || p.h != lit.h { fail capture_error("$file: unexpected cue comparison") }
+        let box = PixelBox { x: b[0], y: b[1], w: b[2], h: b[3] }
+        let width = lit.w.to_u64()
+        if !inside_image(box,width,lit.h.to_u64()) { fail capture_error("$file: cue box outside the picture") }
+        for y in box.y..box.y+box.h { for x in box.x..box.x+box.w {
+            let i = 4*(y*width+x)
+            if color_gap(lit,i,p,i) >= 24 { pixels += 1; sx += x; sy += y }
+        } }
+    } else if !at(cue,"box").is_null() { fail capture_error("$file: missing cue comparison") }
+    let present = matches && pixels >= r.min_cue
+    let key = if marker { track } else if active { 1u64 } else { 0u64 }
+    let (short,pending,late) = r.clock.sample(tick,key,present,cut)
+    let where = obj().put("image",text(file)).put("tick",count(tick))
+    if marker { where = (move where).put("track",count(track)) }
+    if !short.is_null() { r.issue(where.clone(),"cue_short","at least ${r.clock.minimum} visible ticks before event ends",short,false) }
+    if !active && (if marker { marked.len() == 0 } else { !present }) { return }
+    let seen = obj().put("field",text(r.cue)).put("value",selected.clone())
+        .put("changedPixels",if plain.is_some() { count(pixels) } else { .Null })
+        .put("displayBox",at(cue,"box")).put("withoutMark",at(frame,"withoutMark"))
+    let visible = 0u64
+    let actor = std.json.Value.Null
+    if marker {
+        for row in items(at(at(frame,"coverage"),"subjects")) {
+            if active && whole(row,"track",0) == track { actor = row.clone(); visible = whole(row,"visible",0); break }
+        }
+        seen = (move seen).put("marked",marked.clone()).put("scenePixels",count(visible))
+    } else { seen = (move seen).put("panel",at(cue,"panel")).put("text",at(cue,"text")) }
+    let misplaced = false
+    if active && present {
+        let p = math.Vec2.new(sx.to_f32()/pixels.to_f32()+0.5,sy.to_f32()/pixels.to_f32()+0.5)
+        seen = (move seen).put("centre",list([exact(p.x),exact(p.y)]))
+        if marker && visible > 0 {
+            let distance = cue_distance(actor,mask,lit,p,file)?
+            seen = (move seen).put("gap",exact(distance))
+            if distance > r.farthest {
+                r.farthest = distance
+                r.farthest_cue = where.clone().put("gap",exact(distance)).put("displayBox",at(cue,"box")).done()
+            }
+            if at(r.rules,"max_cue_gap").as_f64() is .Some(limit) && distance > limit.to_f32() { misplaced = true }
+        }
+        if r.cue_area is .Some((l,t,u,b)) {
+            let (x,y) = (p.x/lit.w.to_f32(),p.y/lit.h.to_f32())
+            if x < l || x > u || y < t || y > b { misplaced = true }
+        }
+    }
+    let observed = seen.done()
+    if active { r.selections += 1 }
+    if active && plain.is_some() {
+        r.compared += 1
+        if pixels < r.fewest {
+            r.fewest = pixels
+            r.weakest_cue = joined(where.clone().done(),observed)
+        }
+    }
+    if marker && !matches && marked.len() > 0 { r.issue(move where,"cue_owner","marked track matches game.${r.cue}",move observed,false) }
+    else if !active { r.issue(move where,"cue_stale","no cue outside the event",move observed,false) }
+    else if marker && visible == 0 { r.issue(move where,"cue_actor","selected actor visible in camera mask",move observed,false) }
+    else if late { r.issue(move where,"cue_late","visible response within ${r.clock.wait} ticks of ${r.clock.start}",move observed,false) }
+    else if pending { return }
+    else if !marker && !matches { r.issue(move where,"cue_text","HUD contains '${word(panel,"contains")}'",move observed,false) }
+    else if !matches { r.issue(move where,"cue_owner","marked track matches game.${r.cue}",move observed,false) }
+    else if plain.is_none() { r.issue(move where,"cue_hidden","cue has a visible box in the viewport",move observed,false) }
+    else if pixels < r.min_cue { r.issue(move where,"faint_cue","at least ${r.min_cue} changed display pixels",move observed,true) }
+    else if misplaced { r.issue(move where,"cue_position","changed pixels centred within the requested placement limits",move observed,true) }
+}

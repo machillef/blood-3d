@@ -1345,11 +1345,15 @@ class Sequence(Program):
         # On the second tick a panel covers that square, leaving the legs visible.
         report = self.capture([21, 22], lambda i, x, y: (180, 100, 50))
         for i, frame in enumerate(report["frames"]):
-            actor = dict(node="pilot", track=7, maskColor="#ff0000", visible=8, isolated=8,
+            actor = dict(node="pilot", track=7, maskColor="#ff0000", visible=8, isolated=8, shown=True, isolatedBox=[0, 0, 2, 4],
                          submitted=1, world=[0]*3, rotation=[0]*3, scale=[1]*3, target=[0, 0, 2])
             mask, absent = f"ids-{i:04}.png", f"absent-{i:04}.png"
-            frame.update(coverage=dict(width=6, height=4, subjects=[actor], mask=mask), withoutActors=absent)
+            clear, empty = f"clear-{i:04}.png", f"empty-{i:04}.png"
+            frame.update(coverage=dict(width=6, height=4, subjects=[actor], mask=mask), withoutActors=absent,
+                         withoutHud=clear, withoutBoth=empty)
             for name, data in [(mask, png(6, 4, lambda x, y: (255 if x < 2 else 0, 0, 0))),
+                               (clear, png(12, 8, lambda x, y: (180, 100, 50))),
+                               (empty, png(12, 8, lambda x, y: (60, 100, 50))),
                                (absent, png(12, 8, lambda x, y: (180 if i and y < 4 else 60, 100, 50)))]:
                 (self.dir / name).write_bytes(data)
                 report["imageSha256"][name] = hashlib.sha256(data).hexdigest()
@@ -1361,6 +1365,11 @@ class Sequence(Program):
         self.assertEqual((worst["tick"], worst["target"], worst["meanRgbGap"]), (22, [0, 0, 2], 0))
         issue, = result["actors"]["findings"]
         self.assertEqual((issue["code"], issue["tick"], issue["evidence"]), ("faint_target", 22, "heuristic"))
+        review = self.both(actors=dict(clutter=dict(track=7, min_camera=1, min_retained=.5, min_target_retained=.5)))["actors"]
+        issue, = review["findings"]
+        self.assertEqual((issue["code"], issue["tick"]), ("clutter_target_retained", 22))
+        sample = review["clutter"]["leastTargetRetained"]
+        self.assertEqual((sample["camera"], sample["retained"], sample["target_retained"]), (1, .5, 0))
         self.both(ok=False, actors=dict(min_target_contribution=256))
         del report["frames"][0]["withoutActors"]
         self.report.write_text(json.dumps(report))
@@ -1392,6 +1401,12 @@ class Sequence(Program):
         issue, wrong = result["findings"]
         self.assertEqual((issue["code"], issue["tick"], issue["observed"]["scenePixels"]), ("faint_cue", 11, 1))
         self.assertEqual((wrong["code"], wrong["tick"], wrong["observed"]["changedPixels"]), ("cue_owner", 13, None))
+        # The cue can arrive a tick late, but belongs near the selected actor.
+        timed = actors | dict(max_delay=1, min_duration=1, max_cue_gap=3)
+        result = self.both(actors=timed)["actors"]
+        self.assertEqual([i["code"] for i in result["findings"]], ["cue_position", "cue_owner"])
+        self.assertEqual(result["cue"]["timing"]["slowest"], dict(eventTick=11, firstVisible=12, delay=1))
+        self.assertFalse(self.both(actors=timed, cuts=[11])["actors"]["cue"]["timing"]["complete"])
         (self.dir / "plain-0001.png").write_bytes((self.dir / "plain-0002.png").read_bytes())
         self.assertIn("SHA-256", self.both(ok=False, actors=actors)["error"]["says"])
 

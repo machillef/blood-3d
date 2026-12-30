@@ -261,10 +261,10 @@ If the game reports one selected track in `game.focus` (zero for none)
 and uses `HudBar.marked` with the same `track`, try:
 
 ```sh
-build/blood-3d play --actions '[{"pointer":[340,270],"ticks":1},{"ticks":3}]' \
-  --inspect @tracked --cue focus > build/focus.json
+build/blood-3d play --actions '[{"pointer":[340,270],"ticks":1},{"ticks":1},{"ticks":1}]' \
+  --inspect @tracked --cue focus --clutter > build/focus.json
 build/blood-3d sequence "$(jq -r .sequence.report build/focus.json)" \
-  --actors '{"cue":"focus","min_cue":8}'
+  --actors '{"cue":"focus","min_cue":8,"max_delay":1,"min_duration":2,"max_cue_gap":30,"clutter":{"min_camera":0.5}}'
 ```
 
 Use your field and a real click from your replay. In MCP pass the returned
@@ -282,12 +282,69 @@ with no selected sample is inconclusive and returns an error.
 
 `actors.cue.weakest` gives the smallest measured count. Check
 `pairedSamples` against `activeSamples`. With no pair, `changedPixels`
-is null. This
-heuristic counts RGB changes of at least 24 in any 8-bit channel inside
-the bar's box padded by twice its height, clipped to the viewport. Nearby
-animation or CSS transitions can affect it. A displaced marker can pass.
-Check the actual picture for alignment and readability. Custom markers and
-feedback between samples are outside this check.
+is null. The tool counts changes of at least 24 in any 8-bit RGB channel
+inside the bar's box padded by twice its height, clipped to the viewport.
+`farthest.gap` is the distance in **display pixels** from the centre of
+the changed pixels to the nearest visible pixel of the selected actor.
+Choose `max_cue_gap` for the camera scale and design. Use `cue_rect`
+to constrain the centre to a normalized [left, top, right, bottom] box.
+
+For a game message use a scalar event field and a HUD panel. For example,
+if the player expects a banner upon winning, capture the last action with
+its prefix and include a sample just before the win.
+
+```sh
+build/blood-3d play --actions @build/finish.json --inspect hero --cue phase \
+  --panel '{"name":"banner","when":"won","contains":"Victory"}' > build/win.json
+jq '.sequence.actors + {min_cue:20, max_delay:1, min_duration:2}' build/win.json > build/check.json
+build/blood-3d sequence "$(jq -r .sequence.report build/win.json)" --actors @build/check.json
+```
+
+In MCP add the limits to `sequence.actors` on the result from `play`.
+Use any inspected node and one of `banner`, `hint`, `menu`, `status`, `stats`
+or `meter`. A match needs the substring in the panel's displayed text
+(ASCII case-insensitive, collapsed whitespace) and enough changed pixels
+when suppressing its text paint. The comparison covers all panel text.
+A matching message outside the event can trigger `cue_stale`.
+Other text, CSS effects and transitions can affect the count. Check the
+picture for readability. These checks cannot judge the wording, styling
+or meaning of a custom indicator.
+
+Setting either timing limit requires consecutive simulation ticks from
+before each event. The first active tick or a switch to another selected
+track starts the clock. Allow `max_delay` ticks (default 0) to the first
+visible response, then require `min_duration` visible ticks (default 1).
+The cue should persist for the active state. A late arrival still appears
+in `cue.timing.slowest`. Check findings even when `timing.complete` is true.
+An unobserved start, cut or unfinished window can make timing unavailable.
+Events entirely between samples and real-time display latency are unknown.
+
+### Distinguish camera occlusion from a covering HUD
+
+With `--clutter`, capture the same tick with and without the inspected
+actors, each with and without the HUD. Use small windows. For example,
+run `sequence` on the selection capture again with the relevant track.
+
+```sh
+build/blood-3d sequence "$(jq -r .sequence.report build/focus.json)" \
+  --actors '{"clutter":{"track":2,"min_camera":0.6,"min_retained":0.5,"min_target_retained":0.8}}'
+```
+
+Select one `track`, one `node` or all shown subjects. Compare the worst
+samples in `actors.clutter`.
+
+- `leastCamera` gives the visible fraction of the isolated opaque mask
+  and the depth blockers reported by the renderer.
+- `leastRetained` counts owned mask pixels where removing the inspected
+  group changed the picture by at least `delta` (default 24) without the HUD.
+  It reports the fraction still meeting that threshold with the HUD.
+- `leastTargetRetained` repeats that comparison inside the solid target
+  square. A HUD that lets clicks through can still hide the target.
+
+Missing comparison pixels can make a requested limit unavailable. Check
+`complete` and `missing`. Test an individual actor when other inspected
+actors, shadows or effects might influence the result. Low contrast,
+busy backgrounds and subjective clutter still need inspection.
 
 For example, during a fixed-camera crossing an actor may pass behind a post
 for two samples. Use `{"max_occlusion":2,"anchor_rect":[0.1,0.2,0.9,0.8]}`
