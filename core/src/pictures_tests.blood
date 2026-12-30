@@ -1,0 +1,972 @@
+/// Pictures of the built program, measured in pixels. See program_tests.blood for how to run them.
+namespace b3d
+
+const ART: str = "examples/observatory/art"
+/// Members of a scene without light from all around.
+const DIM: str = "'environment':{'ambient':0,'bloom':0}"
+const DARK: str = "'environment':{'ambient':0,'bloom':0},'sun':{'intensity':0}"
+const BLACK: [u8; 3] = [0, 0, 0]
+fn halves(left: [u8; 3], right: [u8; 3]) -> Vec<u8> { paint(8, 8) { x, _ => if x < 4 { left } else { right } } }
+fn reds(row: [Rgb]) -> Vec<i64> { [c.r for c in row] }
+
+@tag("program")
+test "program: what is drawn is what the scene says" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("$BALL,$LOOK")?
+        let first = b.draw(Photo {})?
+        let p = b.look(Photo {})?
+        assert(p.is_size(160, 96))
+        let c = p.at(80, 48)
+        std.test.assert_msg(c.r > 120 && c.r > 2 * c.g && c.r > 2 * c.b, c.says())
+        let sky = p.at(2, 2)
+        std.test.assert_msg(sky.most() - sky.least() < 40 && sky.least() > 150, sky.says())
+        // Down in front of the ball its shadow side meets the floor, away from it the floor is bright.
+        under(p.at(80, 75).sum(), p.at(8, 75).sum())
+        std.test.assert_msg(first == b.draw(Photo { name: "again.png" })?, "two runs draw the same picture")
+        let _ = b.cli("update --id ball --hidden")?
+        let hidden = b.look(Photo {})?.at(80, 48)
+        under(hidden.most() - hidden.least(), 40)
+    }
+}
+
+@tag("program")
+test "program: more passes preserve constant radiance" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // 0.25 adds exactly in half precision. Repeatedly rounding the
+        // neighboring 0.18 panel darkened it by 15 codes after 1024 passes.
+        let panel: fn(str, str) -> str = { x, strength => "{'id':'panel$x','position':[$x,0,0],'shape':{'kind':'box','size':[1,1,0.1]},'material':{'color':'#000000','glow':'#ffffff','strength':$strength,'roughness':1}}" }
+        b.write("'nodes':[${panel("-0.5", "0.25")},${panel("0.5", "0.18")}],'camera':{'eye':[0,0.5,4],'target':[0,0.5,0],'ortho':0.5},'sun':{'intensity':0},'environment':{'ambient':0,'bloom':0,'look':'neutral','exposure':1}")?
+        for passes in [1u64, 1024] {
+            let row = b.look(Photo { w: 64, h: 32, passes })?.row(16)
+            for (x, want) in [(16u64, 126i64), (48u64, 105i64)] { std.test.assert_msg(row[x].gap(Rgb { r: want, g: want, b: want }) <= 1, "$passes passes: ${row[x].says()}, not $want") }
+        }
+    }
+}
+
+@tag("program")
+test "program: a bright translucent panel averages lit and dark samples" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // The blue surface covers half the samples over black. Its per-pass
+        // value exceeds the old 60000 / passes cap, but its average fits.
+        b.write("'nodes':[{'id':'blue','shape':{'kind':'box','size':[4,3,0.1]},'material':{'color':'#000000','glow':'#0000ff','strength':2880,'opacity':0.5,'roughness':1}}],'camera':{'eye':[0,1.5,4],'target':[0,1.5,0],'ortho':0.5},'sun':{'intensity':0},'environment':{'ambient':0,'bloom':0,'look':'neutral','exposure':0.000125,'zenith':'#000000','horizon':'#000000','ground':'#000000'}")?
+        // 2880 * .5 * .000125 = .18 linear blue, about 118 in sRGB.
+        // The last row and column each need a partial compute workgroup.
+        let p = b.look(Photo { w: 65, h: 33, passes: 50 })?
+        for y in [16u64, 32] {
+            for c in p.row(y) {
+                assert(c.r == 0 && c.g == 0)
+                near(c.b, 118, 3)
+            }
+        }
+    }
+}
+
+@tag("program")
+test "program: opaque pipelines preserve winding, cutouts and draw order" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // A skinned board faces +Z. Reflecting X reverses its winding
+        // without reversing its front. Turning it around hides that side.
+        let glow = "'emissiveFactor':[0.55,0,0],'pbrMetallicRoughness':{'metallicFactor':0,'baseColorFactor':[0,0,0,1]}"
+        board("${b.dir}/front.glb", Board { skin: true, material: glow.clone() })?
+        board("${b.dir}/both.glb", Board { material: "'doubleSided':true,$glow" })?
+        board("${b.dir}/cut.glb", Board { material: "'alphaMode':'MASK','alphaCutoff':0.5,'emissiveFactor':[1,0,0],'pbrMetallicRoughness':{'metallicFactor':0,'baseColorFactor':[0,0,0,0.25]}" })?
+        let nodes: Vec<str> = []
+        for (i, name, flip, yaw) in [(0i64, "front", 1i64, 0u64), (1i64, "front", -1i64, 0u64), (2i64, "front", -1i64, 180u64), (3i64, "both", 1i64, 180u64), (4i64, "cut", 1i64, 0u64), (5i64, "front", 1i64, 0u64)] {
+            let clear = if i == 5 { ",'material':{'opacity':0}" } else { "" }
+            nodes.push("{'id':'panel$i','position':[${2 * i - 5},0,0],'scale':[$flip,1,1],'rotation':[0,$yaw,0],'shape':{'kind':'model','file':'$name.glb'}$clear}")
+        }
+        // Same depth, later submission. Sorting by pipeline would let
+        // the green board win over one of the original red faces.
+        for (x, name) in [(-5i64, "both"), (1i64, "front")] { nodes.push("{'id':'late$name','position':[$x,0,0],'material':{'glow':'#00ff00'},'shape':{'kind':'model','file':'$name.glb'}}") }
+        b.write("'nodes':[${std.text.join(nodes, ",")}],'camera':{'eye':[0,1,8],'target':[0,1,0],'ortho':1.5},'sun':{'intensity':0},'environment':{'ambient':0,'bloom':0,'horizon':'#000000','zenith':'#000000','ground':'#000000'}")?
+        let row = b.look(Photo { w: 240, h: 60, passes: 1 })?.row(30)
+        let visible = [true, true, false, true, false, false]
+        for i in 0..visible.len() {
+            let c = row[20 + 40 * i]
+            std.test.assert_msg(c.g + c.b < 10 && (if visible[i] { c.r > 170 } else { c.r < 10 }), "panel $i: ${c.says()}")
+        }
+    }
+}
+
+@tag("program")
+test "program: an offscreen wall casts into an empty view" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // At this angle a 3 m wall beyond the right edge shades the
+        // centre of the floor. Its part must remain in the sun view.
+        b.write("'nodes':[{'id':'wall','position':[4,1.5,0],'shape':{'kind':'box','size':[0.5,3,1],'bevel':0}}],'camera':{'eye':[0,7,1],'target':[0,0,0],'ortho':1.6},'sun':{'azimuth':90,'elevation':25,'shadow_radius':7},'environment':{'ambient':0.1,'bloom':0},'floor':{'show':true,'height':0}")?
+        for passes in [1u64, 4] {
+            let p = b.look(Photo { h: 120, passes })?
+            under(p.at(80, 60).sum(), p.at(80, 16).sum() - 120)
+        }
+    }
+}
+
+/// Glowing blocks before and behind a wall. The first five have a silhouette, with these members in their materials.
+fn behind_wall(own: [str; 5], wall: str = "", more: str = "") -> str {
+    let nodes: Vec<str> = []
+    let places = [("-1.5", "0"), ("-0.5", "0"), ("-0.5", "-0.5"), ("0.5", "2"), ("0.5", "0")]
+    for i in 0u64..5 { nodes.push(marked("actor$i", places[i].0, places[i].1, own[i])) }
+    let block = "'shape':{'kind':'box','size':[0.8,1,0.3],'bevel':0}"
+    "'nodes':[${std.text.join(nodes, ",")},{'id':'plain',$block,'position':[1.5,0,0],'material':{'glow':'#00bb00'}},{'id':'wall','shape':{'kind':'box','size':[5,1,0.2],'bevel':0},'position':[0,0,1],'material':{'glow':'#0000bb'$wall}}$more],'camera':{'eye':[0,0.5,5],'target':[0,0.5,0],'ortho':1.5},$DARK"
+}
+fn marked(id: str, x: str, z: str, own: str) -> str { "{'id':'$id','shape':{'kind':'box','size':[0.8,1,0.3],'bevel':0},'position':[$x,0,$z],'material':{'glow':'#00bb00',$own}}" }
+const RED: str = "'silhouette':'#ff0000'"
+
+@tag("program")
+test "program: silhouettes do not accumulate or cover visible actors" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.write(behind_wall([RED, RED, RED, RED, RED]))?
+        for passes in [1u64, 4] {
+            // One hidden actor, two hidden actors, a visible actor in front
+            // of the other two layers, and an unmarked actor behind the wall.
+            let row = b.look(Photo { w: 200, h: 120, passes })?.row(60)
+            let (single, double, front, wall) = (row[40], row[80], row[120], row[160])
+            over(single.r, 65)
+            over(single.b, 55)
+            under(single.g, 6)
+            near(single.gap(double), 0, 3)
+            over(front.g, 120)
+            under(front.r + front.b, 6)
+            over(wall.b, 120)
+            under(wall.r + wall.g, 6)
+        }
+    }
+}
+
+@tag("program")
+test "program: a silhouette with priority wins" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // Behind the wall, the red priority actor must win even when it
+        // comes after green. Behind another actor, red must still appear.
+        // Protect a visible priority actor from a second priority actor.
+        let first = "'silhouette':'#ff0000','silhouette_priority':true"
+        b.write(behind_wall([RED, "'silhouette':'#00ff00'", first.clone(), RED, first.clone()], "", ",${marked("front", "1.5", "2", first)},${marked("back", "1.5", "-0.5", first)}"))?
+        for passes in [1u64, 4] {
+            let row = b.look(Photo { w: 200, h: 120, passes })?.row(60)
+            let (single, pair, through, front) = (row[40], row[80], row[120], row[160])
+            over(single.r, 65)
+            near(single.gap(pair), 0, 3)
+            over(through.r, 65)
+            over(through.g, 100)
+            under(through.b, 6)
+            over(front.g, 120)
+            under(front.r + front.b, 6)
+        }
+    }
+}
+
+@tag("program")
+test "program: glass is not an opaque silhouette blocker" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.write(behind_wall([RED, RED, RED, RED, RED], ",'opacity':0.5"))?
+        for passes in [1u64, 4] {
+            // The marked green actor contributes through a blue pane. Neither
+            // the glass nor the geometry behind it should add any red tint.
+            let pane = b.look(Photo { w: 200, h: 120, passes })?.row(60)[29..51].to_vec()
+            under(top(reds(pane)), 6)
+            over(top([c.g for c in pane]), 70)
+            over(top([c.b for c in pane]), 70)
+        }
+    }
+}
+
+@tag("program")
+test "program: a spotlight follows its parent" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // 100 pixels per metre at 800x480. A rotated bracket points the
+        // local +X axis down -Z, at a wall two metres from the lamp.
+        b.write("'nodes':[{'id':'bracket','position':[0,0,2],'rotation':[0,90,0]},{'id':'card','position':[0,-2,-0.1],'shape':{'kind':'box','size':[8,4,0.2]},'material':{'color':'#aaaaaa','roughness':0.92}}],'lights':[{'id':'beam','parent':'bracket','position':[0,0,0],'color':'#ffffff','intensity':13,'size':0,'range':7,'spot':{'direction':[2,0,0],'inner':14,'outer':32}}],'camera':{'eye':[0,0,5],'target':[0,0,0],'ortho':2.4},$DARK")?
+        // Inner radius is 50 px, outer radius 125 px.
+        let r = reds(b.look(Photo { w: 800, h: 480, passes: 1 })?.row(240))
+        over(r[400], 135)
+        over(r[450], r[400] - 12)
+        std.test.assert_msg(10 < r[500] && r[500] < r[450] - 25, "${r[500]} between 10 and ${r[450] - 25}")
+        under(std.num.max(top(r[0..267]), top(r[533..800])), 4)
+        near(r[299], r[500], 4)
+    }
+}
+
+@tag("program")
+test "program: rain lands on the coat" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // At tick zero the single drop has passed through the centre of the
+        // scene 110 ms ago. Both halves are glossy, only the left has a coat.
+        b.write("'nodes':[{'id':'storm','position':[-0.3778,-1,-0.5224],'material':{'opacity':0.21},'shape':{'kind':'rain','size':[4,4,4],'speed':4,'drops':1,'seed':1,'splash':0.63}},{'id':'coated','position':[-1,0,0],'shape':{'kind':'plane','size':[2,4]},'material':{'color':'#070607','roughness':1,'clearcoat':1,'coat_roughness':0.167}},{'id':'dry','position':[1,0,0],'shape':{'kind':'plane','size':[2,4]},'material':{'color':'#070607','roughness':0.167}}],'sun':{'intensity':0.44,'azimuth':180,'elevation':45,'size':1.35},'camera':{'eye':[0,5,5],'target':[0,0,0],'ortho':1.2},$DIM")?
+        // At 200 pixels per metre, only the coated half shows the wavefront.
+        let r = reds(b.look(Photo { w: 800, h: 480, passes: 1 })?.row(240)[310..490])
+        over(std.num.min(low(r[0..17]), low(r[94..180])), 190)
+        over([x for x in r[40..87] if x < 85].len().to_i64(), 12)
+    }
+}
+
+@tag("program")
+test "program: water bends rays and filters by travel distance" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // Looking down at 45 degrees. At each depth the image moves down
+        // by cos(45) * tan(refracted angle) * depth rather than sin(45) * depth.
+        let bed: fn(str, str) -> str = { x, depth => "{'id':'strip$depth','shape':{'kind':'plane','size':[1.3,0.22]},'position':[$x,-$depth,0],'material':{'glow':'#c6c6c6'}}" }
+        b.write("'nodes':[{'id':'pool','shape':{'kind':'plane','size':[6,6]},'material':{'color':'#000000','roughness':0.09,'water':{'filter':'#80cbff','caustics':0}}},${bed("-1.5", "0.5")},${bed("0", "1")},${bed("1.5", "2")}],'camera':{'eye':[0,5,5],'target':[0,0,0],'ortho':1.5},$DARK")?
+        for passes in [1u64, 8] {
+            let p = b.look(Photo { w: 200, h: 120, passes })?
+            for (x, depth, red) in [(40u64, 0.5f64, 116i64), (100u64, 1.0f64, 64i64), (160u64, 2.0f64, 6i64)] {
+                let ys = [y for y in 0u64..120 if p.at(x, y).b > 95]
+                assert(ys.len() > 0)
+                let y = (ys[0] + ys[ys.len() - 1]).to_f64() / 2.0
+                let want = 59.5 + 40.0 * 0.75 * depth / (4.0f64 - 2.0 * 0.75 * 0.75).sqrt()
+                std.test.assert_msg((y - want).abs() <= 1.5, "depth $depth: row $y, not $want")
+                // Transmission acts on linear light along the entire refracted ray.
+                let best = p.at(x, ys[0])
+                for y in ys { if p.at(x, y).r > best.r { best = p.at(x, y) } }
+                near(best.r, red, 5)
+                near(best.b, 186, 6)
+            }
+        }
+    }
+}
+
+@tag("program")
+test "program: a prism refracts the backlight" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // An orthographic ray shifts 0.44 m sideways through the tilted plate.
+        // Its exit sees a small lamp outside the entry pixel's tile.
+        b.write("'nodes':[{'id':'window','shape':{'kind':'box','size':[3.8,1.5,1],'bevel':0},'rotation':[0,45,0],'material':{'roughness':0.055,'prism':{'ior':2}}}],'lights':[{'id':'pin','position':[0,0.75,-0.82],'size':0.02,'color':'#ffffff','intensity':0.017,'range':0.19,'shadows':false}],'camera':{'eye':[0,0.75,6],'target':[0,0.75,0],'ortho':0.75},$DARK")?
+        let r = reds(b.look(Photo { passes: 1 })?.row(48))
+        let peak = top(r)
+        over(peak, 175)
+        near((for i in 0..r.len() { if r[i] == peak { break i } } else { 0 }).to_i64(), 108, 2)
+    }
+}
+
+@tag("program")
+test "program: a prism filters by the metre" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let plate: fn(str, str, str) -> str = { x, thick, z => "{'id':'plate$x','shape':{'kind':'box','size':[1,1.5,$thick],'bevel':0},'position':[$x,0,$z],'material':{'roughness':0.12,'prism':{'ior':1,'filter':'#80cbff'}}}" }
+        b.write("'nodes':[${plate("-1.5", "0.5", "0.25")},${plate("0", "1", "0.5")},${plate("1.5", "2", "1")}],'camera':{'eye':[0,0.75,6],'target':[0,0.75,0],'ortho':1.5},'sun':{'intensity':0},'environment':{'bloom':0,'ambient':0.56,'zenith':'#ffffff','horizon':'#ffffff','ground':'#ffffff'}")?
+        let row = b.look(Photo { passes: 1 })?.row(48)
+        // Neutral applied to 0.56 * linear(128 / 255) ** thickness.
+        for (x, red) in [(32u64, 129i64), (80u64, 80i64), (128u64, 14i64)] {
+            near(row[x].r, red, 4)
+            near(row[x].b, 191, 4)
+        }
+    }
+}
+
+@tag("program")
+test "program: the normal of a clear coat can turn away the highlight" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // A black metal catches a white highlight only in the second band.
+        // The others have no coverage, a rough finish or a tilted top layer.
+        let cover = paint(32, 4) { x, _ => [if x >= 8 { 255 } else { 0 }, 255, 0] }
+        let rough = paint(32, 4) { x, _ => [0, if x >= 16 && x < 24 { 255 } else { 38 }, 0] }
+        let normal = paint(32, 4) { x, _ => if x >= 24 { [188, 128, 239] } else { [128, 128, 255] } }
+        board("${b.dir}/coat.glb", Board { images: [cover, rough, normal], material: "'pbrMetallicRoughness':{'baseColorFactor':[0,0,0,1],'metallicFactor':1,'roughnessFactor':1},'extensions':{'KHR_materials_clearcoat':{'clearcoatFactor':1,'clearcoatRoughnessFactor':1,'clearcoatTexture':{'index':0},'clearcoatRoughnessTexture':{'index':1},'clearcoatNormalTexture':{'index':2}}}" })?
+        b.write("'nodes':[{'id':'plate','shape':{'kind':'model','file':'coat.glb'}}],'camera':{'eye':[0,1,7],'target':[0,1,0],'ortho':1.2},'sun':{'intensity':0.35,'azimuth':0,'elevation':1},$DIM")?
+        let row = b.look(Photo { passes: 1 })?.row(48)
+        over(row[70].r, 190)
+        for x in [50u64, 90, 110] { under(row[x].most(), 10) }
+    }
+}
+
+/// A metal plate under two lamps of the same distance. Only the size, and what each says for itself, differs.
+fn reflector(roughness: str, small: str, large: str) -> str {
+    "'nodes':[{'id':'plate','shape':{'kind':'box','size':[7,4,0.08]},'position':[0,-2,0],'material':{'roughness':$roughness,'metallic':1,'color':'#ffffff'}}],'lights':[{'id':'lamp0','position':[-1.6,0,1.34],'color':'#ffffff','range':2.9,$small},{'id':'lamp1','position':[1.6,0,1.34],'color':'#ffffff','range':2.9,$large}],'camera':{'eye':[0,0,7],'target':[0,0,0],'ortho':2.4},$DARK"
+}
+@tag("program")
+test "program: single pass gloss resolves the size of a lamp" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.write(reflector("0.15", "'size':0,'intensity':0.27", "'size':1.2,'intensity':0.27"))?
+        let r = reds(b.look(Photo { passes: 1 })?.row(48))
+        over(r[48], r[112] + 35)
+        under(r[40], 40)
+        over(r[104], 90)
+    }
+}
+@tag("program")
+test "program: a large source on rough metal matches the integral" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // At normal incidence, white metal of roughness one reflects a
+        // hemispherical source like a point of 4 * integral(z/(1+z), 0..1)
+        // times its intensity. That is 4 * (1 - ln 2) here, for an intensity of 2.
+        // Compare the two through the same tone curve.
+        b.write(reflector("1", "'size':0,'intensity':2.4548225555204373,'shadows':false", "'size':2.6,'intensity':2,'shadows':false"))?
+        let r = reds(b.look(Photo { passes: 1 })?.row(48))
+        over(r[48], 45)
+        near(r[48], r[112], 4)
+    }
+}
+
+@tag("program")
+test "program: light and material reach the picture" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'add','id':'ball','shape':{'kind':'sphere','radius':0.5},'material':{'color':'#000000','glow':'#20ff20','strength':2}},$LOOK,$NO_SUN,{'do':'environment','ambient':0,'bloom':0}")?
+        let p = b.look(Photo {})?
+        std.test.assert_msg(p.at(80, 48).g > 180 && p.at(80, 48).r < 150, p.at(80, 48).says())
+        under(p.at(5, 90).most(), 12, "without light the floor is black")
+        let _ = b.cli("light --id lamp --position 0,3,2 --intensity 60")?
+        over(b.look(Photo {})?.at(80, 90).most(), 60)
+        let _ = b.cli("update --id ball --material {'opacity':0.3,'glow':null}")?
+        under(b.look(Photo {})?.at(80, 48).g, 150)
+    }
+}
+
+@tag("program")
+test "program: rim light keeps the centre dark" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'add','id':'ball','shape':{'kind':'sphere','radius':0.5},'material':{'color':'#000000','rim':'#00ccff','rim_strength':2}},$LOOK,$NO_SUN,$EMPTY")?
+        let row = b.look(Photo {})?.row(48)
+        over(row[101].b, row[80].b + 50)
+        under(row[101].r, 35)
+    }
+}
+
+@tag("program")
+test "program: moving albedo with static baked light" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        board("${b.dir}/b.glb", Board { images: [halves(BLACK, [255, 0, 0]), halves(BLACK, [0, 0, 255])], uv1: reversed_uv(), material: "'pbrMetallicRoughness':{'baseColorTexture':{'index':0},'metallicFactor':0},'emissiveFactor':[1,1,1],'emissiveTexture':{'index':1,'texCoord':1}" })?
+        b.start("{'do':'add','id':'board','shape':{'kind':'model','file':'b.glb'},'material':{'scroll':[1,0]}},{'do':'camera','eye':[0,1,6],'target':[0,1,0],'fov':20},{'do':'environment','bloom':0,'floor':{'show':false}}")?
+        let before = b.look(Photo {})?.row(48)
+        let _ = b.cli("step --ticks 30")?
+        let after = b.look(Photo {})?.row(48)
+        // UV1 is reversed. Only red crosses the board at the half-second mark.
+        over(before[60].b, before[100].b + 80)
+        over(after[60].b, after[100].b + 80)
+        over(before[100].r, before[60].r + 80)
+        over(after[60].r, after[100].r + 80)
+    }
+}
+
+@tag("program")
+test "program: the lens keeps only the selected plane sharp" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let strip: fn(str, str, str) -> str = { name, place, size => "{'do':'add','id':'$name','position':[$place],'shape':{'kind':'box','size':[$size]},'material':{'glow':'#ffffff'}}" }
+        b.start("${strip("near", "-1,0.5,0", "0.12,1,0.01")},${strip("far", "2,0,-5", "0.24,2,0.01")},{'do':'camera','eye':[0,1,5],'target':[0,1,0],'aperture':0.9,'fov':30},$EMPTY,$NO_SUN")?
+        // Two equally wide bars as seen by a pinhole. Only the defocused one spreads.
+        for (distance, sharp, soft) in [(0u64, 44u64, 116u64), (10u64, 116u64, 44u64)] {
+            let _ = b.cli("camera --focus $distance")?
+            let r = reds(b.look(Photo { passes: 24 })?.row(48))
+            let width = [[x for x in r[c - 14..c + 14] if x > 20].len().to_i64() for c in [sharp, soft]]
+            std.test.assert_msg(width[0] >= 4 && width[0] < 7, "the sharp bar is ${width[0]} wide")
+            over(width[1], width[0] + 6)
+        }
+    }
+}
+
+@tag("program")
+test "program: a translucent sail takes light from behind" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        board("${b.dir}/sail.glb", Board { material: "'doubleSided':true,'pbrMetallicRoughness':{'metallicFactor':0}" })?
+        b.start("{'do':'add','id':'sail','shape':{'kind':'model','file':'sail.glb'}},{'do':'camera','eye':[0,1,5],'target':[0,1,0]},$EMPTY,{'do':'light','id':'sun','azimuth':180,'elevation':25,'intensity':3}")?
+        under(b.look(Photo { passes: 1 })?.at(80, 48).most(), 4)
+        let _ = b.cli("update --id sail --material {'translucency':0.5,'transmission_color':'#ffa030'}")?
+        let c = b.look(Photo { passes: 1 })?.at(80, 48)
+        over(c.r, 130)
+        over(c.g, c.b * 2)
+        let _ = b.cli("update --id sail --material {'metallic':1}")?
+        under(b.look(Photo { passes: 1 })?.at(80, 48).most(), 4)
+    }
+}
+
+@tag("program")
+test "program: relief on a thin sheet cannot move the shadow receiver behind it" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        board("${b.dir}/cloth.glb", Board { images: [paint(2, 2) { _, _ => [172, 128, 247] }], tangent: true, material: "'normalTexture':{'index':0},'doubleSided':true,'pbrMetallicRoughness':{'metallicFactor':0}" })?
+        // The sun grazes the back of the cloth, but a thread faces the light.
+        b.start("{'do':'add','id':'cloth','shape':{'kind':'model','file':'cloth.glb'},'material':{'translucency':0.53}},{'do':'camera','eye':[0,1,6],'target':[0,1,0]},$EMPTY,{'do':'light','id':'sun','azimuth':98,'elevation':11,'intensity':6,'size':0}")?
+        over(b.look(Photo { passes: 1 })?.at(80, 48).r, 55)
+    }
+}
+
+@tag("program")
+test "program: sun coverage does not set the bias of the sky map" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'add','id':'post','shape':{'kind':'box'},'position':[0,0.5,0]},{'do':'camera','eye':[0,5,3],'target':[0,0,0],'ortho':3},$NO_SUN")?
+        let sky = b.draw(Photo {})?
+        let _ = b.cli("light --id sun --shadow_radius 0.06")?
+        assert(b.draw(Photo {})? == sky)
+    }
+}
+
+@tag("program")
+test "program: sky rays share the lens sample" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'camera','eye':[0,1,0],'target':[0,1,-1],'fov':51},{'do':'environment','zenith':'#ffffff','horizon':'#000000','ground':'#000000','floor':{'show':false},'bloom':0},$NO_SUN")?
+        // A wide aperture focused at one metre spreads the sky below the horizon.
+        under(b.look(Photo { passes: 24 })?.at(80, 52).most(), 4)
+        let _ = b.cli("camera --aperture 0.96")?
+        over(b.look(Photo { passes: 24 })?.at(80, 52).least(), 30)
+    }
+}
+
+@tag("program")
+test "program: emission under glass shifts toward the eye on both axes" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let dot = paint(64, 64) { x, y =>
+            let (dx, dy) = (x.to_f64() - 31.5, y.to_f64() - 31.5)
+            [if dx * dx + dy * dy < 25.0 { 255 } else { 0 }, 0, 0]
+        }
+        board("${b.dir}/b.glb", Board { images: [dot], material: "'emissiveFactor':[1,1,1],'emissiveTexture':{'index':0},'extras':{'blood_glow_depth':0.38}" })?
+        b.start("{'do':'add','id':'gem','shape':{'kind':'model','file':'b.glb'}},{'do':'camera','eye':[2,3,5],'target':[0,1,0],'fov':26},$EMPTY,$NO_SUN")?
+        // From above and right, the ray to the recessed dot crosses the upper right of the glass.
+        for (x, y, sign) in [(2i64, 3i64, 1i64), (-2i64, -1i64, -1i64)] {
+            let _ = b.cli("camera --eye $x,$y,5")?
+            let p = b.look(Photo { passes: 1 })?
+            // Twice the distance from the middle of the picture, to stay in whole numbers.
+            let (n, right, up) = (0i64, 0i64, 0i64)
+            for j in 0u64..96 { for i in 0u64..160 { if p.at(i, j).r > 110 { n += 1; right += sign * (2 * i.to_i64() - 159); up += sign * (95 - 2 * j.to_i64()) } } }
+            over(n, 40)
+            over(right, 8 * n)
+            over(up, 8 * n)
+        }
+    }
+}
+
+const HALF_GREY: str = "{'baseColorFactor':[0.5,0.5,0.5,1],'metallicFactor':0,'roughnessFactor':1}"
+/// The left half of every map is neutral, so the left half of the board must look as if there was none.
+@tag("program")
+test "program: each texture map changes what it should" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let up = [128u8, 128, 255]
+        let bent = "'pbrMetallicRoughness':$HALF_GREY,'normalTexture':{'index':0}"
+        let looks: Vec<(str, Vec<Vec<u8>>, str)> = [
+            ("none", [], "'pbrMetallicRoughness':$HALF_GREY")
+            // Leans to the right by 45 degrees, or up.
+            ("right", [halves(up, [218, 128, 218])], bent.clone())
+            ("up", [halves(up, [128, 218, 218])], bent.clone())
+            ("down", [halves(up, [128, 38, 218])], bent.clone())
+            ("less", [halves(up, [218, 128, 218])], "'pbrMetallicRoughness':$HALF_GREY,'normalTexture':{'index':0,'scale':0.3}")
+            ("metal", [halves([0, 255, 0], [0, 60, 255])], "'pbrMetallicRoughness':{'baseColorFactor':[0.5,0.5,0.5,1],'roughnessFactor':1,'metallicFactor':1,'metallicRoughnessTexture':{'index':0}}")
+            ("glow", [halves(BLACK, [0, 255, 0])], "'pbrMetallicRoughness':$HALF_GREY,'emissiveTexture':{'index':0},'emissiveFactor':[1,1,1]")
+        ]
+        b.start("{'do':'add','id':'board','shape':{'kind':'model','file':'b.glb'}},{'do':'camera','eye':[0,1,6],'target':[0,1,0],'fov':20},{'do':'light','id':'sun','azimuth':60,'elevation':30,'size':0},{'do':'environment','bloom':0,'floor':{'show':false}}")?
+        let right = Map.new<str, Rgb>()
+        let bare = Rgb { r: 0, g: 0, b: 0 }
+        for (name, images, material) in looks {
+            board("${b.dir}/b.glb", Board { images: images.clone(), material: material.clone() })?
+            expect_json(b.raw(["inspect", "${b.dir}/b.glb"])?, "{'not_drawn':[]}")
+            let row = b.look(Photo { name: "$name.png" })?.row(48)
+            if name == "none" { bare = row[60] }
+            std.test.assert_msg(row[60].gap(bare) <= 2, "$name: ${row[60].says()}, not ${bare.says()}")
+            right.insert(name.clone(), row[100])
+        }
+        let light = [right.get(name)?.sum() for name in ["none", "right", "up", "down", "less"]]
+        // The sun stands to the right and above, so leaning to it catches more light. A weaker map leans less.
+        over(light[1], light[4] + 15, "right, less")
+        over(light[4], light[0] + 10, "less, none")
+        over(light[2], light[0] + 10, "up, none")
+        under(light[3], light[0] - 10, "down, none")
+        // The tangents Blender writes for this board, and the ones made without them, give the same picture.
+        for i in 1u64..4 {
+            let (name, images, material) = looks[i]
+            board("${b.dir}/b.glb", Board { images: images.clone(), material: material.clone(), tangent: true })?
+            std.test.assert_msg(b.draw(Photo { name: "given.png" })? == std.sys.Fs.read("${b.dir}/$name.png")?, name)
+        }
+        over(right.get("metal")?.gap(bare), 20)
+        let glow = right.get("glow")?
+        std.test.assert_msg(glow.g > bare.g + 60 && glow.r <= bare.r + 40, glow.says())
+    }
+}
+
+@tag("program")
+test "program: irradiance lights the pigment on a separate UV" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // UV1 runs in the opposite direction to UV0. The red paint receives
+        // 0.6 linear light and green gets about a quarter of that. Keep both
+        // samples below the Neutral highlight roll-off to test purity.
+        let pigment = paint(16, 16) { x, _ => if x < 8 { [250, 1, 1] } else { [1, 250, 1] } }
+        let light = paint(16, 16) { x, _ => grey(if x >= 8 { 255 } else { 137 }) }
+        let shade = paint(16, 16) { x, _ => [if x >= 8 { 64 } else { 192 }, 0, 0] }
+        board("${b.dir}/wall.glb", Board { images: [pigment, light, shade], uv1: reversed_uv(), min_filter: 9729, material: "'occlusionTexture':{'index':2,'texCoord':1},'pbrMetallicRoughness':{'baseColorTexture':{'index':0},'metallicFactor':0},'emissiveFactor':[0.6,0.6,0.6],'emissiveTexture':{'index':1,'texCoord':1},'extras':{'blood_irradiance':true}" })?
+        b.start("{'do':'add','id':'wall','shape':{'kind':'model','file':'wall.glb'}},{'do':'camera','eye':[0,1,7],'target':[0,1,0],'ortho':1.5},$NO_SUN,$EMPTY")?
+        let row = b.look(Photo { passes: 1 })?.row(48)
+        near(row[64].r, 198, 4)
+        near(row[96].g, 106, 4)
+        under(std.num.max(row[64].g, row[96].r), 5)
+    }
+}
+
+@tag("program")
+test "program: reflected irradiance reads the metal texture" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // The factor defaults to one. The map makes the left third stone,
+        // the middle half metallic, and the right third fully metallic.
+        let orm = paint(24, 8) { x, _ => [255, 211, [0u8, 128, 255][x / 8]] }
+        board("${b.dir}/wall.glb", Board { images: [orm, paint(8, 8) { _, _ => grey(255) }], uv1: reversed_uv(), material: "'pbrMetallicRoughness':{'metallicRoughnessTexture':{'index':0}},'emissiveFactor':[0.55,0.55,0.55],'emissiveTexture':{'index':1,'texCoord':1},'extras':{'blood_irradiance':true}" })?
+        b.start("{'do':'add','id':'chart','shape':{'kind':'model','file':'wall.glb'}},{'do':'add','id':'mirror','position':[0,-0.1,1.8],'shape':{'kind':'box','size':[6,0.1,3.5]},'material':{'color':'#ffffff','roughness':0.04,'metallic':1,'mirror_y':0.1}},{'do':'camera','eye':[0,4,6],'target':[0,0,0],'ortho':1.92},$NO_SUN,$EMPTY")?
+        let r = reds(b.look(Photo { passes: 1 })?.row(69))
+        over(r[63], 165, "stone")
+        std.test.assert_msg(120 < r[80] && r[80] < 152, "half metal: ${r[80]}")
+        under(r[97], 9, "metal")
+    }
+}
+
+@tag("program")
+test "program: a linear sampler does not filter across light charts" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // At 32 px/m each horizontal pixel spans eight texels. Only the centre four belong to the red patch.
+        let stripes = paint(512, 64) { x, _ => if x % 8 >= 2 && x % 8 < 6 { [255, 0, 0] } else { [0, 255, 0] } }
+        for filter in [9729u64, 9987] {
+            // Repeat the identical rows to give the mipmapped control an 8x8
+            // footprint. An 8x1 footprint lets anisotropic samplers choose different
+            // tap locations and weight the same red and green stripes unequally.
+            board("${b.dir}/strip$filter.glb", Board { images: [stripes.clone()], uv1: [1.0, 8.0, 0.0, 8.0, 0.0, 0.0, 1.0, 0.0], min_filter: filter, material: "'emissiveFactor':[1,1,1],'emissiveTexture':{'index':0,'texCoord':1}" })?
+        }
+        b.start("{'do':'add','id':'linear','position':[-1.5,0,0],'shape':{'kind':'model','file':'strip9729.glb'}},{'do':'add','id':'mipmapped','position':[1.5,0,0],'shape':{'kind':'model','file':'strip9987.glb'}},{'do':'camera','eye':[0,1,7],'target':[0,1,0],'ortho':1.5},$NO_SUN,$EMPTY")?
+        let row = b.look(Photo { passes: 1 })?.row(48)
+        over(row[32].r - row[32].g, 155)
+        over(std.num.min(row[128].r, row[128].g), 160)
+        near(row[128].r, row[128].g, 7)
+    }
+}
+
+@tag("program")
+test "program: partial MSAA coverage stays inside the light chart" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // Cover one or two MSAA samples without covering the pixel centre.
+        // UV1 spans exactly the four red texels between two green charts.
+        let atlas = paint(8, 4) { x, _ => if x >= 2 && x < 6 { [252, 0, 0] } else { [0, 255, 0] } }
+        board("${b.dir}/edge.glb", Board { images: [atlas], min_filter: 9729, uv1: [0.3125, 0.875, 0.6875, 0.875, 0.6875, 0.125, 0.3125, 0.125], material: "'emissiveFactor':[1,1,1],'emissiveTexture':{'index':0,'texCoord':1}" })?
+        let cards = ["{'do':'add','id':'edge$i','shape':{'kind':'model','file':'edge.glb'},'scale':[${(1.2 + 0.157 * i.to_f64()) / 64.0},1,1],'position':[${(9.108 * i.to_f64() - 70.0) / 32.0},0,0]}" for i in 0u64..16]
+        b.start("${std.text.join(cards, ",")},{'do':'camera','eye':[0,1,7],'target':[0,1,0],'ortho':1.5},$NO_SUN,{'do':'environment','ambient':0,'bloom':0,'exposure':0.7,'floor':{'show':false},'zenith':'#000000','horizon':'#000000'}")?
+        let row = b.look(Photo { passes: 1 })?.row(48)
+        over([c for c in row if c.r > 20].len().to_i64(), 30)
+        under(top([c.g for c in row]), 8)
+    }
+}
+
+@tag("program")
+test "program: an occlusion map dims only the light from all around" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // Red counts. Green and blue belong to other maps that often share the picture.
+        let half = halves([255, 90, 200], [60, 255, 255])
+        b.start("{'do':'add','id':'board','shape':{'kind':'model','file':'b.glb'}},{'do':'camera','eye':[0,1,6],'target':[0,1,0],'fov':20},{'do':'environment','floor':{'show':false}}")?
+        for (light, change) in [("sky", NO_SUN), ("sun", "{'do':'light','id':'sun','azimuth':20,'elevation':30,'size':0,'intensity':2},{'do':'environment','ambient':0}"), ("lamp", "$NO_SUN,{'do':'light','id':'lamp','position':[0,1,3],'intensity':20}")] {
+            b.edit(change)?
+            let (left, right): (Vec<i64>, Vec<i64>) = ([], [])
+            // Without a map, then with one of full, half and no strength.
+            for strength in ["", "1", "0.5", "0"] {
+                let map = if strength == "" { "" } else { ",'occlusionTexture':{'index':0,'strength':$strength}" }
+                board("${b.dir}/b.glb", Board { images: if strength == "" { [] } else { [half.clone()] }, material: "'pbrMetallicRoughness':$HALF_GREY$map" })?
+                expect_json(b.raw(["inspect", "${b.dir}/b.glb"])?, "{'not_drawn':[]}")
+                let row = b.look(Photo {})?.row(48)
+                left.push(row[60].sum())
+                right.push(row[100].sum())
+            }
+            for x in left { near(x, left[0], 4, light) }
+            if light == "sky" {
+                under(right[1], right[2] - 30, "full, less")
+                under(right[2] - 30, right[3] - 60, "less, off")
+                near(right[3], right[0], 4, "off, none")
+            } else {
+                over(right[0], 150, light)
+                for x in right { near(x, right[0], 4, light) }
+            }
+        }
+        // And it survives an export.
+        let _ = b.cli("export --out ${b.dir}/out.glb")?
+        assert(std.text.from_utf8_lossy(std.sys.Fs.read("${b.dir}/out.glb")?).contains("occlusionTexture"))
+    }
+}
+
+const MIRROR: str = "{'do':'add','id':'mirror','position':[0,0,-1],'shape':{'kind':'box','size':[6,4,0.2]},'material':{'color':'#ffffff','metallic':1,'roughness':0}}"
+fn is_red(c: Rgb) -> bool { c.r > 180 && c.b < 60 }
+fn is_blue(c: Rgb) -> bool { c.b > 180 && c.r < 60 }
+
+/// Also things the camera cannot see, with their texture, where they stand now, and never those the scene hides.
+@tag("program")
+test "program: a mirror shows what is in front of it" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let _ = std.sys.Fs.copy_file("$ART/flag.glb", "${b.dir}/flag.glb")?
+        board("${b.dir}/b.glb", Board { images: [halves([255, 0, 0], [0, 0, 255])], material: "'emissiveTexture':{'index':0},'emissiveFactor':[1,1,1],'pbrMetallicRoughness':{'baseColorFactor':[0,0,0,1],'metallicFactor':0}" })?
+        // The sign is behind the camera, facing the mirror.
+        b.start("$MIRROR,{'do':'add','id':'sign','position':[0,0,6],'rotation':[0,180,0],'scale':2,'shape':{'kind':'model','file':'b.glb'}},{'do':'camera','eye':[0,2,4],'target':[0,2,0],'fov':40},$NO_SUN,{'do':'environment','bloom':0,'floor':{'show':false}}")?
+        for passes in [1u64, 16, 70] {
+            let row = b.look(Photo { passes })?.row(48)
+            // From behind the camera the sign's own left is on the other side, and a mirror keeps the sides.
+            std.test.assert_msg(is_blue(row[60]) && is_red(row[100]), "$passes passes: ${row[60].says()} ${row[100].says()}")
+        }
+        let _ = b.cli("update --id sign --position 2.5,0,6")?
+        std.test.assert_msg(is_blue(b.look(Photo {})?.at(100, 48)), "the picture moves with the thing")
+        let _ = b.cli("environment --reflections false")?
+        assert(!is_blue(b.look(Photo {})?.at(100, 48)))
+        let _ = b.cli("environment --reflections true")?
+        let _ = b.cli("update --id sign --hidden")?
+        let hidden = b.look(Photo {})?.row(48)
+        let _ = b.cli("remove --id sign")?
+        let removed = b.look(Photo {})?.row(48)
+        std.test.assert_msg(removed[60].gap(hidden[60]) == 0 && removed[100].gap(hidden[100]) == 0, "what is hidden is in no mirror")
+        // A skin is mirrored in its pose of the moment.
+        let _ = b.cli("add --id flag --position -0.6,0.8,6 --scale 2 --shape {'kind':'model','file':'flag.glb','clip':'Wave'}")?
+        let _ = b.cli("light --id sun --intensity 3 --azimuth 200")?
+        let first = b.draw(Photo { tick: .Some(0) })?
+        std.test.assert_msg((for c in b.look(Photo { tick: .Some(0) })?.all() { if c.r > c.g + 60 { break true } } else { false }), "the red flag is in the mirror")
+        assert(first != b.draw(Photo { name: "b.png", tick: .Some(30) })?)
+        // A rough one mirrors nothing, whatever stands before it.
+        let _ = b.cli("update --id mirror --material {'roughness':0.6}")?
+        let rough = b.draw(Photo {})?
+        let _ = b.cli("environment --reflections false")?
+        assert(rough == b.draw(Photo {})?)
+    }
+}
+
+/// What has joints but no skin stands still, and a skin with a negative scale is mirrored from the side that is seen.
+@tag("program")
+test "program: a mirror shows skins and meshes that only could have one" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        for skin in [false, true] {
+            board("${b.dir}/b.glb", Board { joints: true, skin, material: "'emissiveFactor':[1,0,0],'pbrMetallicRoughness':{'baseColorFactor':[0,0,0,1],'metallicFactor':0}" })?
+            for (scale, turn) in [("2", 180u64), ("[-2,2,2]", 180u64), ("[2,2,-2]", 0u64)] {
+                b.start("{'do':'add','id':'other','position':[0,0,-9],'shape':{'kind':'sphere'}},$MIRROR,{'do':'add','id':'sign','position':[0,0,6],'rotation':[0,$turn,0],'scale':$scale,'shape':{'kind':'model','file':'b.glb'}},{'do':'camera','eye':[0,2,4],'target':[0,2,0],'fov':40},$NO_SUN,$EMPTY")?
+                over(b.look(Photo {})?.at(80, 48).r, 180, "skin $skin, scale $scale")
+                // Its back is not drawn, so it is in no mirror either.
+                let _ = b.cli("update --id sign --rotation 0,${turn + 180},0")?
+                under(b.look(Photo {})?.at(80, 48).r, 20, "skin $skin, scale $scale")
+            }
+        }
+    }
+}
+
+/// Its trees nearly fill the 128 MB that a card can bind, so the buffer has no room to spare.
+@tag("program")
+test "program: a large skin is mirrored and harms no later picture" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let view = "{'do':'camera','eye':[0,2,4],'target':[0,2,0],'fov':40}"
+        board("${b.dir}/skin.glb", Board { skin: true, more: 10 })?
+        let big = Bench { scene: "${b.dir}/big.json", ..b.clone() }
+        big.start("$MIRROR,{'do':'add','id':'big','position':[0,0,-4],'shape':{'kind':'model','file':'skin.glb'}},$view")?
+        b.start("$BALL,$MIRROR,$view")?
+        let alone = b.draw(Photo { passes: 1 })?
+        for r in b.mcp([("render", quoted("{'scene':'${big.scene}','out':'${b.dir}/0.png','width':160,'height':96,'passes':1}")), ("render", quoted("{'scene':'${b.scene}','out':'${b.dir}/1.png','width':160,'height':96,'passes':1}"))])? { std.test.assert_msg(at(r, "isError").as_bool() != .Some(true), said(r).encode()) }
+        assert(alone == std.sys.Fs.read("${b.dir}/1.png")?)
+    }
+}
+
+/// The mean green in a 60 x 36 field in the middle, and how far its pixels lie apart.
+fn Picture.field(p: Picture) -> (f64, i64) {
+    let greens = [p.at(50 + i % 60, 30 + i / 60).g for i in 0u64..2160]
+    let sum = 0i64
+    for g in greens { sum += g }
+    (sum.to_f64() / 2160.0, top(greens) - low(greens))
+}
+/// In a long picture only some passes have rays. Glass must not hide the mirror in just those.
+@tag("program")
+test "program: a mirror behind glass keeps its reflection" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        for (rough, opacity, least) in [(1u64, "0.3", 90.0f64), (0u64, "0.3", 90.0f64), (1u64, "0.7", 25.0f64)] {
+            b.start("$MIRROR,{'do':'add','id':'pane','position':[0,0,1],'shape':{'kind':'box','size':[6,4,0.02]},'material':{'color':'#000000','roughness':$rough,'opacity':$opacity}},{'do':'camera','eye':[0,2,5],'target':[0,2,0],'fov':20},$NO_SUN,{'do':'environment','bloom':0,'floor':{'show':false}}")?
+            let (every, _) = b.look(Photo { passes: 31 })?.field()
+            assert(every > least)
+            for passes in [32u64, 64, 128] {
+                let (some, _) = b.look(Photo { passes })?.field()
+                std.test.assert_msg((some - every).abs() <= 4.0, "roughness $rough, opacity $opacity, $passes passes: $some, not $every")
+            }
+        }
+    }
+}
+
+/// Normals without a length and light beyond what the card can store stay where they are, also with bloom.
+@tag("program")
+test "program: a broken pixel does not spread" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        board("${b.dir}/b.glb", Board { normal: [0.0, 0.0, 0.0] })?
+        for strength in ["1", "1000000"] {
+            b.start("{'do':'add','id':'b','position':[0,-0.5,0],'shape':{'kind':'model','file':'b.glb'},'material':{'roughness':0.1,'glow':'#ffffff','strength':$strength}},{'do':'add','id':'ball','position':[2,0,0],'shape':{'kind':'sphere','radius':0.5},'material':{'color':'#e02020'}},{'do':'camera','eye':[0,0.5,9],'target':[0,0.5,0],'fov':30}")?
+            for passes in [1u64, 64] {
+                let p = b.look(Photo { passes })?
+                over(low([c.sum() for c in p.all()]), 20, "strength $strength, $passes passes")
+                over(p.at(80, 48).least(), 200)
+            }
+        }
+    }
+}
+
+/// Reflections come in one of five passes here, see-through things in a share of all. Both together must still add up.
+@tag("program")
+test "program: a see-through mirror is neither grainy nor too bright" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'add','id':'glass','position':[0,0,0],'shape':{'kind':'box','size':[9,9,0.1]},'material':{'color':'#000000','metallic':0,'roughness':0,'opacity':0.5}},{'do':'camera','eye':[3,4,5],'target':[0,4,0],'fov':20},$NO_SUN,{'do':'environment','zenith':'#ffffff','horizon':'#ffffff','ground':'#ffffff','ambient':6,'bloom':0,'floor':{'show':false}},{'do':'add','id':'back','position':[0,0,-3],'shape':{'kind':'box','size':[30,20,0.1]},'material':{'color':'#000000','roughness':1}}")?
+        let (every, _) = b.look(Photo { passes: 31 })?.field()
+        let (some, grain) = b.look(Photo { passes: 130 })?.field()
+        assert(every > 60.0)
+        std.test.assert_msg((every - some).abs() <= 3.0, "$some, not $every")
+        under(grain, 8, "no grain")
+    }
+}
+
+@tag("program")
+test "program: a smooth floor mirrors what stands on it" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'add','id':'ball','shape':{'kind':'sphere','radius':0.5},'material':{'color':'#000000','glow':'#ff0000'}},{'do':'camera','eye':[0,0.6,5],'target':[0,0.3,0],'fov':35},{'do':'environment','bloom':0,'floor':{'color':'#000000','roughness':0.02}}")?
+        // The mirrored ball stands as deep below the floor as the real one above it.
+        let smooth = b.look(Photo {})?.at(80, 72)
+        over(smooth.r - smooth.g, 25)
+        let _ = b.cli("environment --floor {'roughness':0.8}")?
+        let rough = b.look(Photo {})?.at(80, 72)
+        under(rough.r - rough.g, 5)
+    }
+}
+
+@tag("program")
+test "program: bright things bloom and the rest stays as it was" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'add','id':'ball','shape':{'kind':'sphere','radius':0.5},'material':{'color':'#000000','glow':'#ffd080','strength':12}},$LOOK,$NO_SUN,{'do':'environment','ambient':0,'floor':{'show':false}}")?
+        let some = b.look(Photo {})?.at(106, 48).sum()
+        let _ = b.cli("environment --bloom 4")?
+        let more = b.look(Photo {})?.at(106, 48).sum()
+        let _ = b.cli("environment --bloom 0")?
+        expect_json(js(std.sys.Fs.read_text(b.scene)?), "{'environment':{'bloom':0}}")
+        let none = b.look(Photo {})?.at(106, 48).sum()
+        std.test.assert_msg(none < 6 && none + 8 < some && some < more - 30, "$none $some $more")
+        // Nothing here is brighter than white, so there is nothing to bloom.
+        let _ = b.cli("update --id ball --material {'color':'#808080','glow':null,'strength':null}")?
+        let _ = b.cli("environment --ambient 0.8")?
+        let plain = b.draw(Photo {})?
+        let _ = b.cli("environment --bloom 10")?
+        assert(plain == b.draw(Photo {})?)
+        assert(b.refused("environment --bloom 11", "says")?.contains("between 0 and 10"))
+    }
+}
+
+@tag("program")
+test "program: the colour grade changes light before display" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("$BALL,$LOOK,{'do':'environment','saturation':0}")?
+        let plain = b.look(Photo {})?.at(80, 48)
+        under(plain.most() - plain.least(), 2)
+        let _ = b.cli("environment --saturation 1 --warmth 0.5 --contrast 1.15")?
+        let warm = b.look(Photo {})?.at(80, 48)
+        over(warm.r, 2 * warm.b)
+    }
+}
+
+@tag("program")
+test "program: the filmic look is a choice" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("$BALL,$LOOK")?
+        let (before, plain) = (std.sys.Fs.read_text(b.scene)?, b.draw(Photo {})?)
+        assert(at(at(js(before), "environment"), "look").is_null())
+        let _ = b.cli("environment --look filmic")?
+        let filmic = b.draw(Photo {})?
+        assert(plain != filmic)
+        let c = b.look(Photo {})?.at(80, 48)
+        std.test.assert_msg(2 * c.r > 3 * c.g, "red stays red")
+        let _ = b.cli("environment --look agx")?
+        expect_json(js(std.sys.Fs.read_text(b.scene)?), "{'environment':{'look':'agx'}}")
+        // Native fallback without a web atlas.
+        assert(b.draw(Photo {})? == filmic)
+        let _ = b.cli("environment --look neutral")?
+        assert(std.sys.Fs.read_text(b.scene)? == before && b.draw(Photo {})? == plain)
+        assert(b.refused("environment --look noir", "says")?.contains("neutral"))
+        let wrong = before.replace("\"environment\": {", "\"environment\": {\"reflections\":\"false\",")
+        assert(wrong != before)
+        std.sys.write_text(b.scene, wrong)?
+        assert(b.refused("validate", "says")?.contains("true or false"))
+    }
+}
+
+/// How bright the wall is where the shadow of the post falls.
+fn Bench.behind_post(b: Bench, passes: u64 = 16) -> i64 needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, image.Error } { b.look(Photo { passes })?.at(80, 48).r }
+@tag("program")
+test "program: things block the light of a lamp" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        // From the side, so that the post does not stand before its own shadow.
+        b.start("{'do':'add','id':'wall','position':[0,0,-1],'shape':{'kind':'box','size':[6,4,0.2]},'material':{'color':'#c0c0c0','roughness':1}},{'do':'light','id':'lamp','position':[0,1.5,1.5],'color':'#ffffff','intensity':30,'range':9,'size':0},$NO_SUN,$EMPTY,{'do':'camera','eye':[5,1.5,6],'target':[0,1.5,-0.9],'fov':30}")?
+        let lit = b.behind_post()?
+        over(lit, 90)
+        b.edit("{'do':'add','id':'post','position':[0,0,0.5],'shape':{'kind':'box','size':[0.3,3,0.1]}}")?
+        under(b.behind_post()?, 4)
+        under(b.behind_post(1)?, 4, "a quick look has the shadow too")
+        let _ = b.cli("light --id lamp --shadows false")?
+        over(b.behind_post()?, lit - 4, "a local fill needs no shadow cube")
+        let _ = b.cli("light --id lamp --shadows true")?
+        under(b.behind_post()?, 4)
+        let _ = b.cli("update --id post --material {'glow':'#ffffff'}")?
+        over(b.behind_post()?, lit - 4, "what glows blocks no lamp")
+        let _ = b.cli("update --id post --material null --position 0,0,2")?
+        over(b.behind_post()?, lit - 4, "nothing behind the lamp blocks it")
+        // A second UV set can carry baked light on otherwise solid masonry.
+        board("${b.dir}/stone.glb", Board { images: [paint(4, 4) { _, _ => grey(135) }], uv1: reversed_uv(), material: "'emissiveFactor':[1,1,1],'emissiveTexture':{'index':0,'texCoord':1}" })?
+        b.edit("{'do':'add','id':'stone','position':[0,0,0.5],'scale':[0.3,1.5,1],'shape':{'kind':'model','file':'stone.glb'}}")?
+        under(b.behind_post(1)?, 4, "a baked lighting atlas does not let a lamp shine through")
+        let _ = b.cli("remove --id stone")?
+        // A post a hand's width from the lamp, which may reach far.
+        let _ = b.cli("update --id post --position 0,0,1.4")?
+        for far in [9u64, 100, 100000] {
+            let _ = b.cli("light --id lamp --range $far")?
+            under(b.behind_post()?, 4, "range $far")
+        }
+        let _ = b.cli("light --id lamp --range 9")?
+        let _ = b.cli("update --id post --position 0,0,0.5")?
+        let _ = b.cli("light --id lamp --size 1.5")?
+        let soft = b.behind_post()?
+        std.test.assert_msg(4 < soft && soft < lit - 20, "a large bulb makes a soft shadow, not $soft of $lit")
+        let _ = b.cli("light --id other --position 2,1.5,1.5 --intensity 30 --size 0")?
+        over(b.behind_post()?, 60, "each lamp has its own shadows")
+    }
+}
+
+@tag("program")
+test "program: one session draws scene after scene like new ones" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let _ = std.sys.Fs.copy_file("$ART/plinth.glb", "${b.dir}/plinth.glb")?
+        b.start("$BALL,$LOOK")?
+        let rich = Bench { scene: "${b.dir}/rich.json", ..b.clone() }
+        rich.start("{'do':'add','id':'p','shape':{'kind':'model','file':'plinth.glb'}},{'do':'camera','fit':'p'}")?
+        // Reuse the sums across scenes, bypass them for one pass, then resize.
+        let order = [(true, 96u64, 4u64), (false, 96u64, 4u64), (true, 96u64, 4u64), (true, 96u64, 1u64), (false, 95u64, 3u64)]
+        let calls: Vec<(str, std.json.Value)> = []
+        for i in 0..order.len() {
+            let (first, w, passes) = order[i]
+            calls.push(("render", quoted("{'scene':'${if first { rich.scene } else { b.scene }}','out':'${b.dir}/m$i.png','width':$w,'height':64,'passes':$passes}")))
+        }
+        let _ = b.mcp(calls)?
+        for i in 0..order.len() {
+            let (first, w, passes) = order[i]
+            let photo = Photo { w, h: 64, passes, name: "alone.png" }
+            let alone = if first { rich.draw(photo)? } else { b.draw(photo)? }
+            std.test.assert_msg(alone == std.sys.Fs.read("${b.dir}/m$i.png")?, "picture $i")
+        }
+    }
+}
+
+@tag("program")
+test "program: a falling body is shown at the tick asked for" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'add','id':'ball','position':[0,5,0],'shape':{'kind':'sphere','radius':0.5},'body':{'velocity':[1,0,0]}},$LOOK")?
+        let _ = b.cli("step --ticks 10")?
+        let look = "render --out ${b.dir}/t.png --width 32 --height 32 --passes 1 --tick"
+        let ahead = word(b.cli("$look 40")?, "hash")
+        assert(b.refused("$look 9", "says")?.contains("saved tick 10"))
+        assert(ahead != "" && word(b.cli("step --ticks 30")?, "hash") == ahead)
+    }
+}
+
+@tag("program")
+test "program: a skin moves and a sheet shows all sides" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let _ = std.sys.Fs.copy_file("$ART/flag.glb", "${b.dir}/flag.glb")?
+        b.start("{'do':'add','id':'flag','shape':{'kind':'model','file':'flag.glb','clip':'Wave'}},{'do':'camera','fit':'flag','azimuth':0}")?
+        assert(b.draw(Photo { tick: .Some(0) })? != b.draw(Photo { name: "b.png", tick: .Some(30) })?)
+        // Looking at another tick changes nothing.
+        expect_json(b.cli("open")?, "{'tick':0}")
+        let out = "${b.dir}/sheet.png"
+        expect_json(b.cli("turnaround --out $out --views 6 --columns 3 --width 80 --height 64 --passes 4")?, "{'azimuths':[30,90,150,210,270,330]}")
+        let sheet = Picture { png: image.decode(std.sys.Fs.read(out)?, image.Caps.default())? }
+        assert(sheet.is_size(244, 130))
+        assert(sheet.at(100, 64).least() == 255)
+    }
+}
+
+@tag("program")
+test "program: broken files end in words" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let good = std.sys.Fs.read("$ART/rock.glb")?
+        let magic = good.clone()
+        magic[0] = 120
+        // One attribute points past the last accessor.
+        let lost = good.clone()
+        let key = std.bytes.of_str("\"POSITION\":0")
+        let found = 0u64
+        for i in 0..lost.len() - key.len() { if lost[i..i + key.len()].to_vec() == key { lost[i + key.len() - 1] = 57; found += 1 } }
+        assert(found > 0)
+        let empty: Vec<u8> = []
+        for data in [empty, good[0..50].to_vec(), good[0..good.len() - 9].to_vec(), magic, lost] {
+            std.sys.Fs.write("${b.dir}/m.glb", data.clone())?
+            assert(word(at(b.raw(["inspect", "${b.dir}/m.glb"], "", false)?, "error"), "code") == "bad_glb")
+        }
+        b.start("{'do':'add','id':'m','shape':{'kind':'model','file':'m.glb'}}")?
+        assert(b.refused("render")? == "bad_glb")
+        expect_json(at(b.cli("validate")?, "findings").at(0) ?? .Null, "{'code':'bad_glb'}")
+    }
+}

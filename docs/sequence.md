@@ -457,9 +457,11 @@ The reader keeps a rolling triplet and the first frame. It accepts 2 to
 4096 samples, reports up to 16 MiB, viewport sides up to 8192 pixels and
 PNGs up to 64 MiB and 8,388,608 pixels each.
 
-After building the CLI, run the independent PNG fixtures and CLI/MCP
-comparisons without a browser or GPU:
+The PNG fixtures and CLI/MCP comparisons need no browser, GPU or built
+program. `tools/verify --replay` also builds the CLI and checks one report
+through its command line and its MCP server:
 
 ```sh
-PYTHONPATH=tests python3 -m unittest -v test_program.Sequence test_program.Doors.test_help_names_every_tool
+tools/verify --fast core/src/sequence_tests.blood
+tools/verify --replay
 ```

@@ -86,6 +86,13 @@ class Selection(unittest.TestCase):
         self.assertNotEqual(run.returncode, 0)
         self.assertIn("offline Starter page", run.stderr)
 
+    def test_fast_leaves_out_tests_that_need_a_built_program(self):
+        build = self.root / "tools/build.sh"
+        build.write_text('#!/bin/sh\necho "$@" > words\n')
+        build.chmod(0o755)
+        subprocess.run(["tools/verify", "--fast", "core/"], cwd=self.root, capture_output=True)
+        self.assertEqual((self.root / "words").read_text(), "test --json core/ --skip-tag program\n")
+
     def test_studio_paths_select_studio_check(self):
         (self.root / "studio/ui").mkdir(parents=True)
         (self.root / "tests").mkdir(exist_ok=True)
