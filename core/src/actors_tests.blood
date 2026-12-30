@@ -129,3 +129,44 @@ test "actor holds and limits retain sub-thousandth steps on both sides of a roun
     assert [whole(f,"tick",0) for f in r.findings] == [1u64,1,1,3,3,3]
     for f in r.findings { assert ((at(f,"observed").as_f64() ?? 0.0)-0.0004).abs() < 0.000001 }
 }
+
+test "motion separates a loop from a clip transition and cannot bridge a gap" {
+    let rule = js(r#"{"track":3,"joint":"tip","space":"model","seams":[3]}"#)
+    let m = motion_rule(rule)?
+    let pose = js(r#"{"shown":true,"node":"arm","track":3,"joints":[{"name":"tip","model":[0,0,0]}]}"#)
+    for tick in [0u64,1,3,4] {
+        let playback = obj().put("clip",text(if tick == 4 { "reach" } else { "idle" })).put("length",count(1))
+            .put("time",exact(if tick == 0 { 0.99 } else { 1.0 })).put("phase",exact(if tick == 0 { 0.99 } else { 0.0 })).done()
+        let row = put_in(pose,"playback",playback)
+        let result = m.measure([row],tick,"lit.png",false,false)?
+        if tick == 1 { assert word(result,"boundary") == "loop" }
+        if tick == 4 { assert word(result,"boundary") == "transition" }
+    }
+    assert m.pairs == 2 && m.gaps == 1 && m.triples == 0 && !on(m.summary(rule),"complete")
+}
+
+test "launch estimates need an independent fourth point and edits must agree across parents" {
+    let rule = js(r#"{"a":{"node":"tube"},"b":{"node":"shot"},"spawn":true,"backstep_tolerance":0.001}"#)
+    let tube = js(r#"{"node":"tube","shown":true,"world":[0,0,0]}"#)
+    for end in [16u64,17] {
+        let link = link_rule(rule)?
+        for tick in 0u64..5 {
+            let height = if tick == 4 { end } else { tick*tick }
+            let shot = obj().put("node",text("shot")).put("shown",flag(tick > 0)).put("world",list([count(0),count(height),count(0)])).done()
+            let _ = link.measure(rule,[tube.clone(),shot],tick,"lit.png",false,false)?
+        }
+        if end == 16 { assert link.samples == 1 && link.largest == 0.0 }
+        else { assert link.samples == 0 && link.missing == 1 && !link.rejected.is_null() }
+    }
+    let align = js(r#"{"a":{"node":"tip"},"b":{"node":"shot"},"max_gap":0.01,"adjust":"a","max_shift":0.2}"#)
+    let link = link_rule(align)?
+    for tick in 0u64..2 {
+        let tip = js(r#"{"node":"tip","shown":true,"position":[0,0,0],"world":[0,0,0],"parent":"arm","parentBasis":[[1,0,0],[0,2,0],[0,0,1]]}"#)
+        let shot = js(r#"{"node":"shot","shown":true,"world":[0,0.1,0]}"#)
+        let _ = link.measure(align,[tip,shot],tick,"lit.png",false,false)?
+    }
+    let fix = link.correction(align)
+    assert word(fix,"status") == "proposed" && at(fix,"localDelta").encode() == "[0,0.05,0]"
+    link.fits[1].error.y = -0.1
+    assert word(link.correction(align),"status") == "unavailable"
+}

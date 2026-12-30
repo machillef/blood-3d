@@ -128,6 +128,28 @@ priv fn Model.clip_at(m: Model, name: str, now: f64) -> (Option<u64>, f32) {
     (.None,0.0)
 }
 
+/// Report the clock used by sample_pose_into. An explicit pose bypasses
+/// this clock completely, even if the node still has a clip name.
+fn playback(m: Model, n: Node, tick: u64) -> std.json.Value {
+    if n.bone_poses.len() > 0 && n.bone_poses.len() == m.bones.len() {
+        return obj().put("source",text("pose")).done()
+    }
+    let (name,rate,other,weight) = match n.shape {
+        .Model { clip, speed, blend_clip, blend, .. } => (clip.clone(),speed,blend_clip.clone(),blend)
+        .Biped { clip, speed, blend_clip, blend, .. } => (clip.clone(),speed,blend_clip.clone(),blend)
+        _ => return .Null
+    }
+    let now = if n.clip_time is .Some(t) { t.to_f64() } else { tick.to_f64()/TICKS*rate.to_f64() }
+    let (primary,phase) = m.clip_at(name,now)
+    let .Some(i) = primary else { return .Null }
+    let out = obj().put("source",text(if n.clip_time.is_some() { "instance" } else { "scene" }))
+        .put("clip",text(name)).put("length",exact(m.clips[i].length)).put("phase",exact(phase)).put("time",exact(now.to_f32()))
+    if weight > 0.0 && m.clip_at(other,now).0.is_some() {
+        out = (move out).put("secondary",text(other)).put("blend",exact(weight))
+    }
+    out.done()
+}
+
 /// Instance clip timing, blending and local offsets are shared by mesh
 /// placement and attachment points. The flag marks an animated pose.
 fn Model.sample_pose(m: Model, n: Node, tick: u64) -> (Vec<math.Transform>, bool) {

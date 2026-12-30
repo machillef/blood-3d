@@ -35,6 +35,8 @@ priv struct ActorReview {
     faintest: std.json.Value = .Null, contribution: f32 = 256.0
     faint_target: std.json.Value = .Null, target_gap: f32 = 256.0
     contact: Contact = Contact {}
+    link: ActorLink = ActorLink {}
+    motion: MotionCheck = MotionCheck {}
     cue: str = "", min_cue: u64 = 1, selections: u64 = 0, compared: u64 = 0
     fewest: u64 = std.u64.MAX, weakest_cue: std.json.Value = .Null
 }
@@ -47,8 +49,9 @@ priv struct Contact {
 }
 
 priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
-    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y contact cue min_cue")?
-    for rules in [v.clone(),at(v,"contact")] {
+    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y contact link motion cue min_cue")?
+    let link = at(v,"link")
+    for rules in [v.clone(),at(v,"contact"),link.clone(),at(link,"a"),at(link,"b"),at(v,"motion")] {
         let .Object { keys, values } = rules else { continue }
         let seen = Set.new<str>()
         for i in 0..keys.len() {
@@ -64,6 +67,8 @@ priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
     }
     if !at(v,"moving_rig").is_null() && !at(v,"moving_rig").is_bool() { fail bad("actors: moving_rig must be boolean") }
     let r = ActorReview { rules: v.clone() }
+    if !link.is_null() { r.link = link_rule(link)? }
+    if has(v,"motion") { r.motion = motion_rule(at(v,"motion"))? }
     if !at(v,"cue").is_null() || !at(v,"min_cue").is_null() {
         r.cue = word(v,"cue")
         if r.cue.trim() == "" { fail bad("actors: cue must name the game field holding a selected track") }
@@ -429,6 +434,33 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
             }
         }
     }
+    let motion = at(r.rules,"motion")
+    if !motion.is_null() {
+        let record = r.motion.measure(rows,tick,file,cut,held)?
+        for (key,measurement) in [("min_y","y"),("max_y","y"),("max_step","step"),("max_accel","accel"),("max_axis_turn","axisTurn"),("max_seam","step")] {
+            let .Some(limit) = at(motion,key).as_f64() else { continue }
+            if key == "max_seam" && !has(record,"boundary") { continue }
+            let .Some(value) = at(record,measurement).as_f64() else { continue }
+            if (if key == "min_y" { value.to_f32() < limit.to_f32() } else { value.to_f32() > limit.to_f32() }) {
+                let where = obj().put("tick",count(tick)).put("image",text(file)).put("node",at(record,"node")).put("track",at(record,"track"))
+                r.issue(move where,"motion_$key","$key ${at(motion,key).encode()}",record.clone(),false)
+            }
+        }
+    }
+    let link = at(r.rules,"link")
+    if !link.is_null() {
+        let record = r.link.measure(link,rows,tick,file,cut,held)?
+        if at(record,"gap").as_f64() is .Some(gap) {
+            for key in ["min_gap","max_gap"] {
+                let .Some(limit) = at(link,key).as_f64() else { continue }
+                if (if key == "max_gap" { gap.to_f32() > limit.to_f32() } else { gap.to_f32() < limit.to_f32() }) {
+                    let code = if key == "max_gap" { "link_separation" } else { "link_clearance" }
+                    let where = obj().put("tick",at(record,"tick")).put("image",at(record,"image"))
+                    r.issue(move where,code,"$key ${at(link,key).encode()} m",record.clone(),r.link.bounds || has(link,"backstep_tolerance"))
+                }
+            }
+        }
+    }
     r.last = move actors
 }
 
@@ -443,22 +475,57 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
     if r.pairs == 0 && (!at(r.rules,"max_step").is_null() || !at(r.rules,"max_turn").is_null() || !at(r.rules,"max_scale_step").is_null()) {
         fail bad("actors: no continuous subjects for motion checks")
     }
-    let first = if r.findings.len() > 0 { r.findings[0].clone() } else { std.json.Value.Null }
+    let findings = r.findings.clone()
+    let errors = r.errors
+    let motion = if has(r.rules,"motion") { r.motion.summary(at(r.rules,"motion")) } else { std.json.Value.Null }
+    if !motion.is_null() && !on(motion,"complete") {
+        errors += 1
+        if findings.len() < 32 {
+            findings.push(obj().put("code",text("motion_unobserved")).put("level",text("error")).put("evidence",text("unavailable"))
+                .put("expected",text("Consecutive samples of the same point, including the requested boundaries and axes"))
+                .put("observed",count(r.motion.pairs)).done())
+        }
+    }
+    let link = at(r.rules,"link")
+    let l = r.link
+    let link_gap = l.samples == 0 || l.missing > 0 || l.samples < l.ticks.len()
+    if !link.is_null() && link_gap {
+        errors += 1
+        if findings.len() < 32 {
+            findings.push(obj().put("code",text("link_unobserved")).put("level",text("error")).put("evidence",text("unavailable"))
+                .put("expected",text("Both shown endpoints, unique requested sockets and sampled ticks or consecutive spawn edges"))
+                .put("observed",count(l.samples)).done())
+        }
+    }
+    let first = if findings.len() > 0 { findings[0].clone() } else { std.json.Value.Null }
     let next = match word(first,"code") {
         k if k == "missing_track" => "Check spawn, retirement, track reuse and the inspection selection."
         k if k == "not_submitted" => "Check the draw list and culling against the live track before editing its model."
         k if k == "visibility" || k == "visible_fraction" => "Check hidden flags and the isolated mask before looking at the camera and depth blockers."
         k if k == "faint_target" => "Inspect the composed target under HUD and effects."
         k if k == "contact_drift" => "Check the contact height and compare joint and body travel on a straight path and a bend."
+        k if k.starts_with("link_") => "Check the source and destination in the same pose. A first visible projectile may already have moved."
+        k if k.starts_with("motion_") => "Sample adjacent ticks around the transition. Compare the same point in model and world space."
         k if k.starts_with("cue_") || k == "faint_cue" => "Compare the selected track, camera mask and marked bar with the ordinary bar at the same tick."
         _ => "Inspect the first affected tick and adjacent frames against the game rules."
     }
     let out = obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
-        .put("firstFindingTick",at(first,"tick")).put("nextCheck",if r.errors > 0 { text(next) } else { .Null })
+        .put("firstFindingTick",at(first,"tick")).put("nextCheck",if errors > 0 { text(next) } else { .Null })
         .put("zeroVisible",count(r.covered)).put("leastVisible",r.lowest.clone()).put("largestFxChange",r.strongest.clone())
         .put("longestOcclusion",r.blocked.clone())
         .put("leastContribution",r.faintest.clone()).put("leastTargetContribution",r.faint_target.clone())
-        .put("weakestEdge",r.weakest.clone()).put("errors",count(r.errors)).put("findings",list(r.findings.clone()))
+        .put("weakestEdge",r.weakest.clone()).put("errors",count(errors)).put("findings",list(move findings))
+    if !motion.is_null() { out = (move out).put("motion",motion) }
+    if !link.is_null() {
+        let detail = obj().put("samples",count(l.samples)).put("skipped",count(l.skipped))
+            .put("missing",count(l.missing + l.ticks.len().saturating_sub(l.samples+l.missing)))
+            .put("complete",flag(!link_gap)).put("rule",link.clone()).put("closest",l.closest.clone()).put("farthest",l.farthest.clone())
+        if has(link,"adjust") { detail = (move detail).put("correction",l.correction(link)) }
+        if has(link,"backstep_tolerance") {
+            detail = (move detail).put("estimate",text("One tick back at constant acceleration")).put("rejected",l.rejected.clone())
+        }
+        out = (move out).put("link",detail.done())
+    }
     let c = r.contact
     if r.cue != "" {
         if r.selections == 0 { fail bad("cue: no selected track sampled in game.${r.cue}") }

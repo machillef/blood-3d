@@ -287,10 +287,13 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert live["frames"][5]["game"]["phase"] == "play" and live["frames"][5]["game"]["gems"] == 0
         assert live["frames"][-1]["recipient"] == "gl", live
         assert live["sequence"]["report"] != played["sequence"]["report"]
-        retry = call("play", actions=[{"ticks": 300}], explore={"steps": 1})
+        retry = call("play", actions=[{"ticks": 300}], explore={"steps": 1},
+                     progress={"click": "Play again", "field": "phase", "from": "lost", "to": "play", "within": 4})
         assert [f["game"]["phase"] for f in retry["frames"]] == ["play", "lost", "play"], retry
         assert retry["replay"]["actions"][1] == {"click": "Play again", "ticks": 1}, retry
         assert "phase" in retry["frames"][2]["transition"]["fields"], retry
+        check = retry["progress"]
+        assert check["status"] == "met" and check["input"]["firstTick"] == 301 and not check["idle"]["reached"], check
         preview, = program.mcp([("sequence", {**live["sequence"], "preview": 435})])
         assert preview["content"][1]["mimeType"] == "image/jpeg", preview["content"][0]
         # A state-only replay over an old directory must not endorse stale pictures.

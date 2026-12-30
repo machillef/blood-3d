@@ -94,8 +94,8 @@ in which the same subject was submitted yet fully occluded. It includes
 the blockers at the end of that run. Cuts and missing samples break runs.
 See [how the masks work](rendering.md#inspect-a-moving-actor).
 
-Actor rules apply to all selected subjects in the full frame, independent
-of `box`. Use a separate run for actors with different expectations.
+Actor rules use the full frame, independent of `box`. General limits apply
+to every selected subject. Point checks use their own selectors.
 
 | `actors` key | Expected result |
 | --- | --- |
@@ -107,6 +107,8 @@ of `box`. Use a separate run for actors with different expectations.
 | `anchor_rect` | Keep the projected node origin inside `[left,top,right,bottom]` in normalized viewport coordinates, measured from the top left. This checks the pivot, not the edges of a mesh. |
 | `foot_y` | `[min,max]` for the lowest posed vertex in world metres. Include expected compression or bounce. Use only if mesh bounds are a meaningful contact proxy. |
 | `contact` | Measure a named skin joint during consecutive low samples. Set `joint` and `max_y` in world metres. Optional `track` restricts this rule to one gameplay ID. Optional `max_drift` limits horizontal displacement from the first sample of each contact. |
+| `motion` | Follow one point through consecutive ticks, including loop boundaries and declared transitions. Check `complete` and the measured peaks. |
+| `link` | Compare two points or posed boxes at the same time. Require clearance, check a rigid attachment or measure launch alignment. |
 | `max_step`, `max_turn`, `max_scale_step` | World distance, largest local Euler component change in degrees (shorter arc), or largest local scale component change per input tick. Each uses the mean step across a sampled interval. |
 | `moving_rig` | When true, require a changed sampled bone pose for each comparable, unheld pair. Use for moving rigs, excluding intentional stepped poses. |
 | `min_edge` | Mean strongest-channel RGB difference across four-connected silhouette edges in the displayed PNG, from 0 to 255. |
@@ -157,6 +159,101 @@ or cut starts a fresh measurement. Missing or ambiguous joint evidence
 and runs with no consecutive low samples cannot pass. Use `min_visible`
 separately to require a visible actor. This does not test individual
 joint visibility or establish that a foot should be planted.
+
+### Check motion at a boundary
+
+In the external Starter, hold a direction and check the hero's movement
+and clearance from the hunter in one pass.
+
+```sh
+build/blood-3d play --keys '5 d' --at 0,1,2,3,4,5 --inspect hero,hunter > build/step.json
+build/blood-3d sequence "$(jq -r .sequence.report build/step.json)" \
+  --actors '{"motion":{"node":"hero","max_step":0.08},"link":{"a":{"node":"hero"},"b":{"node":"hunter"},"bounds":true,"min_gap":0}}'
+```
+
+Choose one `node` or one nonzero `track`. Add `joint` for a named glTF
+joint, empty or mesh socket. Include the name in the capture's `joints`
+list (up to eight). On small models `--joints '["*"]'` keeps up to 64
+named transforms per model. Use a short capture and inspect the rows
+under `frames[].coverage.subjects`. Rebuild the game to capture axes,
+sockets, parent placement and `playback`.
+
+For example, with a captured wrist use
+`{"motion":{"track":4,"joint":"Wrist","seams":[62],"max_seam":0.05,"max_accel":0.03}}`.
+Include ticks 60–63. Each seam tick marks the **second** sample of a
+boundary pair. The tool also detects changes of the active clip or
+secondary clip and short primary-clock wraps in either direction.
+Custom poses, large seeks and blend weight changes can need explicit
+seams. Missing ticks, holds, cuts and identity changes break continuity.
+
+* `max_step` and `max_seam` bound point displacement over one tick.
+  `max_accel` bounds the change in displacement vector over three ticks.
+  Use `min_y` and `max_y` for a known range of pivot heights.
+* Positions use world metres. `"space":"model"` isolates a named joint
+  from the actor's movement and scale, in the model's own units.
+  World-only `max_axis_turn` checks the largest angular change of the
+  three posed axes in degrees. Nonuniform scale can affect the result.
+* Check `actors.motion` for the largest step, acceleration, axis turn and
+  seam, with ticks and image names. Check `gaps` and `skipped` too. A pass
+  covers only measured intervals. `motion_unobserved` counts as an error
+  when a requested comparison could not be made.
+
+### Check an attachment or a launch
+
+`link.a` and `link.b` take the same point selectors. For a rigid bone
+give its two joint names and a calibrated `min_gap` and `max_gap` in
+metres. For clearance, `bounds:true` uses posed opaque world boxes.
+Positive gaps measure separation. Negative gaps give the shortest
+axis translation required to separate overlapping boxes. A box overlap
+is only a clipping lead, especially for rotated or concave meshes.
+
+```json
+{"link":{"a":{"node":"turret","joint":"Bore","axis":[0,0,1],"reach":0.2},
+         "b":{"node":"bolt"},"spawn":true,"max_gap":0.01}}
+```
+
+Supply the bore and bolt to `inspect` by scene node ID and `Bore` to
+`joints`. The optional local `axis` is transformed and normalized before
+adding `reach` world metres. Use the actual muzzle socket directly if
+available. By default the check uses all jointly shown samples. Specify
+`ticks` for known events, or `spawn:true` to require a consecutive hidden
+then shown pair for B. Shown refers to the scene flag, independent of
+camera occlusion. A recycled pool slot can change purpose without hiding.
+
+Some games move the projectile once before the first draw. If that
+timing is known, add e.g. `"backstep_tolerance":0.001` with `spawn:true`.
+Capture the hidden tick and four consecutive shown ticks. The first
+three positions estimate the origin one tick earlier under constant
+acceleration. The fourth must agree with the prediction within the
+given distance. Compare `firstShownGap`, `gap` and `residual`. An estimate
+cannot prove spawn timing. For a steering or bouncing shot, instrument
+the game to report the logical origin instead. `link_unobserved` and
+`complete:false` flag insufficient evidence.
+
+### Try a reversible local translation
+
+For a static attachment with a scene-owned position, add
+`"adjust":"a","max_shift":0.2` to a point link with `max_gap`. Name
+the movable node by ID, without a joint. Use independent endpoints.
+The solver converts the error to parent space at each pose, averages
+the translations and projects the result back into every captured
+frame. It needs two complete samples and checks both limits in world
+metres. No edits are made during measurement.
+
+```sh
+jq -e '.actors.link.correction | select(.status=="proposed")' build/review.json > build/fix.json
+jq .changes build/fix.json > build/changes.json
+jq .undo build/fix.json > build/undo.json
+build/blood-3d edit game/scene.json --changes @build/changes.json --dry
+```
+
+Work on a disposable copy. Check that the parent and the old position
+in `undo` still match, the target is independent of the moved hierarchy
+and game code does not overwrite that position. Inspect the dry run.
+Apply by omitting `--dry`. Replay both the original and a new pose,
+check neighbouring clearances, game outcomes and unrelated motion,
+then run `edit` with `@build/undo.json` to restore the position. Keep
+the original file too, since writing JSON can change its formatting.
 
 ### Check a selection in the player camera
 
