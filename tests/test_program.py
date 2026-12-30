@@ -1121,16 +1121,10 @@ class Doors(Program):
         listed = json.loads(subprocess.run([PROGRAM, "mcp"], input=init_lines, capture_output=True, text=True).stdout.splitlines()[1])["result"]["tools"]
         for t in listed:
             self.assertIn(f"\n  {t['name']} ", text)
-        self.assertEqual(len(listed), 23)
+        self.assertEqual(len(listed), 16)
         self.assertFalse(next(t for t in listed if t["name"] == "play")["annotations"]["readOnlyHint"])
-        transform = next(t for t in listed if t["name"] == "transform")["inputSchema"]["properties"]
-        triple = {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}
-        self.assertEqual(transform["grow"]["anyOf"], [triple, {"type": "number"}])
-        self.assertEqual({k: transform["move"][k] for k in triple}, triple)
         for name in ("add", "update"):
-            tool = next(t for t in listed if t["name"] == name)
-            self.assertIn("silhouette_priority", tool["description"] if name == "add" else
-                          tool["inputSchema"]["properties"]["material"]["description"])
+            self.assertIn("silhouette_priority", subprocess.check_output([PROGRAM, "guide", "--topic", name], text=True))
             self.assertIn("silhouette_priority", subprocess.check_output([PROGRAM, name, "--help"], text=True))
         sequence = next(t for t in listed if t["name"] == "sequence")["inputSchema"]
         self.assertEqual(sequence["required"], ["report"])
