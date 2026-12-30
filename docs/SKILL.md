@@ -115,6 +115,6 @@ Drawing needs Vulkan on Linux. Check `stats.card` before increasing passes. See 
 
 ## Check a replay
 
-Run `blood-3d sequence path/to/report.json` on a capture from `tools/web-frame.mjs`. Check `errors` even on success. Inspect the flagged frames and verify input in the running game. See [sequence](sequence.md) for limits and [games](games.md) for building a fresh page.
+Run `blood-3d sequence path/to/report.json` on a capture from `blood-3d capture`. Check `errors` even on success. Inspect the flagged frames and verify input in the running game. See [sequence](sequence.md) for limits and [games](games.md) for building a fresh page.
 
 On failure, read `error.code`, `error.says` and `error.hint`. The [local usage log](rendering.md#local-usage-log) records command names, timing and error codes. Disable it with `BLOOD_3D_NO_LOG=1`.

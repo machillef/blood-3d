@@ -1,7 +1,7 @@
 # Review one rendered replay
 
 ```sh
-node tools/web-frame.mjs dist/starter.html build/walk --size 640x360 --keys "12 w" --at 6,7,8,9,10,11,12
+build/blood-3d capture dist/starter.html build/walk --size 640x360 --keys "12 w" --at 6,7,8,9,10,11,12
 build/blood-3d sequence build/walk/report.json --region centre --box 240,90,160,180
 ```
 
@@ -63,7 +63,7 @@ camera depth and isolated draws at each sample without encoding masks or
 taking screenshots. For example, find the first missing camera submission:
 
 ```sh
-node tools/web-frame.mjs dist/starter.html build/scan --keys '12 a' \
+build/blood-3d capture dist/starter.html build/scan --keys '12 a' \
   --at 8,9,10,11,12 --quality high --inspect hero --omit hero@11 --states
 jq '[.frames[] | select(any(.coverage.subjects[]; .status == "not_submitted")) | .tick]' build/scan/report.json
 ```
@@ -80,7 +80,7 @@ anywhere in the box fails a hold. Use `--no-hud` at capture time if a
 pause menu is supposed to change. Camera moves still change the picture.
 
 ```sh
-node tools/web-frame.mjs dist/starter.html build/actor --keys '12 a' \
+build/blood-3d capture dist/starter.html build/actor --keys '12 a' \
   --at 10,11,12 --quality high --inspect hero --without-fx --without-actors
 build/blood-3d sequence build/actor/report.json --actors '{"min_visible":1}'
 ```
@@ -152,7 +152,7 @@ uncropped frames and keeps one mask and at most one of each paired image at a ti
 
 Pass `--html_sha256` with the expected standalone HTML digest, `--ticks`
 with the exact tick list and `--replay_sha256` with the expected script
-digest to reject a different build, sampling plan or input. `web-frame`
+digest to reject a different build, sampling plan or input. `capture`
 hashes the UTF-8 string passed to `--keys` or the trimmed contents of
 `--script`. For example, `printf %s '12 a' | sha256sum` gives the digest
 of the example above. `html_pinned`, `ticks_pinned` and `replay_pinned`

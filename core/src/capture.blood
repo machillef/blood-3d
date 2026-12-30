@@ -1,0 +1,454 @@
+/// `capture` replays input in a real browser and writes report.json with numbered pictures. `play` shares it.
+/// The JavaScript below runs inside the page, against the `__B3D` object of web/host.
+namespace b3d
+
+// Scripted input must not mix with the desktop's own pointer and keys.
+priv const DEAF: str = r##"() => {
+    for (const type of ["pointermove", "pointerover", "pointerout", "pointerdown", "pointerup", "pointercancel", "click", "wheel", "keydown", "keyup", "blur"])
+        addEventListener(type, e => e.stopImmediatePropagation(), true);
+}"##
+priv const STYLE: str = r##"css => { document.head.appendChild(document.createElement("style")).textContent = css; }"##
+priv const READY: str = r##"async () => {
+    for (const end = performance.now() + 45000; performance.now() < end; await new Promise(r => setTimeout(r, 50)))
+        if (window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error")) return true;
+    return false;
+}"##
+priv const SETUP_PAGE: str = r##"quality => {
+    const canvas = document.querySelector("#gl"), gl = canvas.getContext("webgl2"), b = window.__B3D;
+    if (quality) {
+        b.quality(quality);
+        b.advance(0, true); // The preset changes the canvas on the next draw.
+    }
+    const debug = gl.getExtension("WEBGL_debug_renderer_info");
+    const marks = performance.getEntriesByType("mark").filter(e => e.name.startsWith("b3d."));
+    const colorBuffer = gl.getExtension("EXT_color_buffer_float") ? "float" : gl.getExtension("EXT_color_buffer_half_float") ? "half" : "ldr";
+    canvas.addEventListener("webglcontextlost", () => console.error("WebGL context lost"));
+    return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER), dpr: devicePixelRatio,
+        startupMs: marks.length ? Object.fromEntries(marks.map(e => [e.name.slice(4), +e.startTime.toFixed(2)])) : undefined,
+        viewport: [innerWidth, innerHeight], width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality?.() ?? "default",
+        colorBuffer, hdr: colorBuffer !== "ldr", timer: !!gl.getExtension("EXT_disjoint_timer_query_webgl2") };
+}"##
+priv const ADVANCE: str = r##"({ steps, release, first }) => {
+    const b = window.__B3D;
+    for (const { ticks, down, up, pointer, button } of steps) {
+        for (const k of up) b.key(k, false);
+        for (const k of down) b.key(k, true);
+        if (button !== undefined) {
+            b.click(...pointer, button);
+            if (ticks > 1) b.advance(ticks - 1, false);
+        } else {
+            if (pointer) b.move(...pointer);
+            b.advance(ticks, false);
+        }
+    }
+    for (const k of release) b.key(k, false);
+    if (first) {
+        if (first !== "lit" || b.view) b.view(first);
+        b.advance(0, true);
+    }
+    // A state-only replay may not have drawn this pose at all.
+    return { state: b.tell(), scene: first && b.targets ? b.targets()[2] ?? null : undefined };
+}"##
+priv const VIEW: str = r##"name => {
+    const b = window.__B3D;
+    if (name !== "lit" || b.view) b.view(name);
+    b.advance(0, true);
+}"##
+priv const HIT: str = r##"([x, y]) => {
+    const hit = document.elementFromPoint(x, y);
+    return hit?.closest("button")?.innerText || hit?.id || hit?.tagName;
+}"##
+// The mask is in scene pixels from the bottom left. PNGs start at the top.
+priv const OWNERS: str = r##"({ subjects, omit, states }) => {
+    const { rgba, ...result } = window.__B3D.inspect(subjects, { omit }), { width, height } = result;
+    if (states) return { result };
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d"), image = ctx.createImageData(width, height), stride = width * 4;
+    for (let y = 0; y < height; ++y) image.data.set(rgba.subarray(y * stride, (y + 1) * stride), (height - 1 - y) * stride);
+    ctx.putImageData(image, 0, 0);
+    return { result, png: canvas.toDataURL().split(",")[1] };
+}"##
+priv const LIMIT_COLOUR: str = r##"ldr => {
+    const proto = WebGL2RenderingContext.prototype, get = proto.getExtension;
+    proto.getExtension = function(name) {
+        if (name === "EXT_color_buffer_float" || (ldr && name === "EXT_color_buffer_half_float")) return null;
+        return get.call(this, name);
+    };
+}"##
+// The host publishes its API after the first draw, before our replay.
+priv const MARK_READY: str = r##"() => {
+    Object.defineProperty(window, "__B3D", { configurable: true, set(api) {
+        performance.mark("b3d.ready");
+        Object.defineProperty(window, "__B3D", { value: api, configurable: true, writable: true });
+    } });
+}"##
+priv const SLOT: str = "blood-3d.test"
+
+/// What to do before each sample: `scripted` from keys, or `pages` as real page input.
+struct Script { scripted: Vec<ReplayMove>, pages: Vec<std.json.Value>, stops: Vec<u64>, digest: str }
+
+/// How to show the game and what to keep of each sample.
+struct Take {
+    width: u64 = 1280, height: u64 = 720, reduced: bool = false, hud: bool = true
+    quality: str = "", views: Vec<str> = ["lit"], clip: std.json.Value = .Null
+    subjects: Vec<str> = [], without_fx: bool = false, without_actors: bool = false
+    /// Leave out this node at that reported tick.
+    omit: str = "", omit_tick: u64 = 0
+    relight: Vec<std.json.Value> = [], ldr: bool = false, half: bool = false
+    load: Option<str> = .None, save: str = ""
+    /// Frames to measure after the replay. `pace` leaves out GPU queries.
+    frames: u64 = 0, pace: bool = false, live: bool = false, passes: bool = false
+    /// A PCI id that must have drawn the pictures, "auto" or "".
+    gpu: str = ""
+}
+
+/// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields, the frames and the checkpoint.
+fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    let version = b.version()?
+    b.open_page(take.width, take.height, take.reduced)?
+    let paged = script.pages.len() > 0
+    if !paged { b.init(DEAF, .Null)? }
+    if take.ldr || take.half { b.init(LIMIT_COLOUR, flag(take.ldr))? }
+    if take.load is .Some(value) { b.init("([key, value]) => localStorage.setItem(key, value)", list([text(SLOT), text(value)]))? }
+    if take.frames > 0 {
+        if !take.pace { b.init(TRACK_STORAGE, .Null)? }
+        b.init(MARK_READY, .Null)?
+    }
+    b.open(url, if take.load.is_some() || take.save != "" { "#manual&save" } else { "#manual" }, html)?
+    // A game can set visibility:visible on children of a hidden panel.
+    let css = "${if paged { "" } else { "body * { pointer-events: none !important }" }}${if take.hud { "" } else { "#hud, #world-bars, #world-pops { opacity: 0 !important }" }}"
+    if css != "" { let _ = b.evaluate(STYLE, text(css), b.within(45))? }
+    let ready = b.evaluate(READY, .Null, b.within(50))?.as_bool() == .Some(true)
+    b.no_errors()?
+    if !ready { fail play_failed("The game did not start within 45 seconds") }
+    let info = b.evaluate(SETUP_PAGE, if take.quality == "" { std.json.Value.Null } else { text(take.quality) })?
+    if take.half && word(info, "colorBuffer") == "ldr" { fail play_failed("The browser does not expose EXT_color_buffer_half_float") }
+    let shown = obj()
+    if take.gpu != "" && take.gpu != "auto" {
+        let gpu = drawn_by(b.call("SystemInfo.getInfo", .Null)?, word(info, "renderer"), take.gpu)
+        if at(gpu, "hardware").as_bool() != .Some(true) {
+            write_file("$dir/report.json", pretty(merged(info, obj().put("incomplete", flag(true)).put("gpu", gpu.clone()).done())))?
+            fail play_failed("Hardware WebGL2 unconfirmed: ${word(info, "renderer")} (${word(gpu, "pci")}, expected ${take.gpu})")
+        }
+        shown = (move shown).put("gpu", gpu)
+    }
+
+    let (hands, frames, images, scenes): (Hands, Vec<std.json.Value>, Obj, Vec<std.json.Value>) = (Hands {}, [], obj(), [])
+    let last = script.stops.len() - 1
+    let (omitted, matched) = (false, false)
+    for i in 0..last + 1 {
+        let input = if paged && i > 0 { script.pages[i - 1].clone() } else { std.json.Value.Null }
+        let recipient: std.json.Value = .Null
+        let (click, key) = (word(input, "click"), word(input, "key"))
+        if click != "" {
+            let wanted = one_line(click)
+            let matches = [p.clone() for p in b.buttons()? if p.name.starts_with(wanted)]
+            if matches.len() != 1 { fail play_failed("Expected one visible button starting with $click, found ${matches.len()}") }
+            if matches[0].disabled { fail play_failed("Disabled button: $click") }
+            recipient = text(matches[0].text)
+            b.press(matches[0])?
+        } else if key != "" { b.key(key, true)? }
+        else if input.get_view("move").is_some() || input.get_view("pointer").is_some() {
+            let point = input.get("move") ?? at(input, "pointer")
+            b.move_to(point)?
+            recipient = b.evaluate(HIT, point)?
+            if input.get_view("pointer").is_some() { b.click(point)? }
+        }
+        let span = script.stops[i] - if i > 0 { script.stops[i - 1] } else { 0 }
+        let steps = if !paged { hands.until(script.scripted, span) } else { list([obj().put("ticks", count(span)).put("down", list([])).put("up", list([])).done()]) }
+        let release = if i == last { [count(k.to_u64()) for k in hands.held] } else { [] }
+        let first = if take.views.len() > 0 { text(take.views[0]) } else { std.json.Value.Null }
+        let drawn = b.evaluate(ADVANCE, obj().put("steps", steps).put("release", list(release)).put("first", first).done())?
+        if key != "" { b.key(key, false)? }
+        let state = at(drawn, "state")
+        if (at(state, "reducedMotion").as_bool() == .Some(true)) != take.reduced { fail play_failed("Rebuild the game with motion preferences") }
+        if drawn.get_view("scene").is_some() { scenes.push(at(drawn, "scene")) }
+        let drop = if take.omit != "" && at(state, "tick").as_u64() == .Some(take.omit_tick) { omitted = true; take.omit.clone() } else { "" }
+        let frame = state.clone()
+        if take.subjects.len() > 0 {
+            let states = take.views.len() == 0
+            let owners = b.evaluate(OWNERS, obj().put("subjects", list([text(s) for s in take.subjects])).put("omit", text(drop)).put("states", flag(states)).done())?
+            let coverage = at(owners, "result")
+            if at(coverage, "subjects").len() > 0 { matched = true }
+            if !states {
+                let mask = numbered("ids", i)
+                images = (move images).put(mask, saved(dir, mask, picture_bytes(word(owners, "png"))?)?)
+                coverage = put_in(coverage, "mask", text(mask))
+            }
+            frame = put_in(frame, "coverage", coverage)
+        }
+        for v in 0..take.views.len() {
+            if v > 0 { let _ = b.evaluate(VIEW, text(take.views[v]))? }
+            let name = numbered(take.views[v], i)
+            images = (move images).put(name, saved(dir, name, b.screenshot(take.clip)?)?)
+            for k in 0..take.relight.len() {
+                let _ = b.evaluate("patch => window.__B3D.relight(patch)", take.relight[k])?
+                let lit = name.replace(".png", "-light-${k + 1}.png")
+                images = (move images).put(lit, saved(dir, lit, b.screenshot(take.clip)?)?)
+            }
+        }
+        if take.without_fx {
+            let name = numbered("quiet", i)
+            let _ = b.evaluate("omit => { window.__B3D.inspect([], { quiet: true, omit }); }", text(drop))?
+            images = (move images).put(name, saved(dir, name, b.screenshot(.Null)?)?)
+            frame = put_in(frame, "withoutFx", text(name))
+        }
+        if take.without_actors {
+            let name = numbered("absent", i)
+            let ids = list([at(row, "node") for row in items(at(at(frame, "coverage"), "subjects"))])
+            let _ = b.evaluate("omit => { window.__B3D.inspect([], { omit }); }", ids)?
+            images = (move images).put(name, saved(dir, name, b.screenshot(.Null)?)?)
+            frame = put_in(frame, "withoutActors", text(name))
+        }
+        if (take.subjects.len() > 0 || take.without_fx) && b.evaluate("() => window.__B3D.tell()", .Null)?.encode() != state.encode() { fail play_failed("Inspection changed the game's state") }
+        if paged {
+            let controls: Vec<std.json.Value> = []
+            for p in b.buttons()? {
+                if controls.len() < 32 { controls.push(obj().put("name", text(first_bytes(p.name, 150))).put("disabled", flag(p.disabled)).done()) }
+            }
+            frame = put_in(frame, "controls", list(controls))
+            if !recipient.is_null() { frame = put_in(frame, "recipient", recipient) }
+        }
+        frames.push(frame)
+    }
+    if take.omit != "" && !omitted { fail play_failed("--omit ${take.omit}@${take.omit_tick} did not match a sampled tick") }
+    if take.subjects.len() > 0 && !matched { fail play_failed("No subjects matched in this replay") }
+    let checkpoint = ""
+    if take.save != "" {
+        checkpoint = b.evaluate("key => localStorage.getItem(key)", text(SLOT))?.as_str() ?? ""
+        if checkpoint == "" { fail play_failed("This script has no checkpoint") }
+    }
+    if take.frames > 0 {
+        shown = (move shown).put("profile", b.evaluate(PROFILE, obj().put("count", count(take.frames)).put("passes", flag(take.passes)).put("live", flag(take.live)).put("pace", flag(take.pace)).done())?)
+    }
+    let gl = b.evaluate("() => document.querySelector(\"#gl\").getContext(\"webgl2\").getError()", .Null)?
+    if gl.as_u64() != .Some(0) { fail play_failed("WebGL reported error ${gl.encode()}") }
+    b.no_errors()?
+    shown = (move shown).put("browser", text(version)).put("hud", flag(take.hud)).put("motion", text(if take.reduced { "reduced" } else { "normal" }))
+        .put("replaySha256", text(script.digest)).put("bytes", count(html.len()))
+    if paged { shown = (move shown).put("actions", list(script.pages.clone())) }
+    if take.subjects.len() > 0 { shown = (move shown).put("subjects", list([text(s) for s in take.subjects])) }
+    if !take.clip.is_null() { shown = (move shown).put("clip", take.clip.clone()) }
+    if take.relight.len() > 0 { shown = (move shown).put("relight", list(take.relight.clone())) }
+    if take.views.len() == 0 { shown = (move shown).put("states", flag(true)) }
+    if take.omit != "" { shown = (move shown).put("omit", text("${take.omit}@${take.omit_tick}")) }
+    // The null stays: it says that no checkpoint was loaded.
+    let saved_from = if take.load is .Some(value) { text(sha256_hex(value)) } else { std.json.Value.Null }
+    let seen = (move shown).put("checkpointSha256", saved_from).put("sceneSizes", list(scenes)).put("imageSha256", (move images).done()).put("frames", list(frames.clone())).done()
+    (joined(info, seen), frames, checkpoint)
+}
+fn numbered(view: str, i: u64) -> str { lit_png(i).replace("lit-", "$view-") }
+fn put_in(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value { merged(v, obj().put(key, x.clone()).done()) }
+/// The members of both objects, nulls too.
+fn joined(a: std.json.Value, b: std.json.Value) -> std.json.Value {
+    let o = obj()
+    for v in [a.clone(), b.clone()] {
+        if v is .Object { keys, values } { for i in 0..keys.len() { o = (move o).put(keys.get(i), values.get(i).clone()) } }
+    }
+    (move o).done()
+}
+priv fn Browser.no_errors(b: Browser) fails { Fault } {
+    if b.errors.len() > 0 { fail play_failed("The page reported errors: ${first_bytes(std.text.join(b.errors, "\n"), 4000)}") }
+}
+priv fn saved(dir: str, name: str, bytes: [u8]) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    write_file("$dir/$name", bytes)?
+    text(sha256_hex(bytes))
+}
+
+const SOFTWARE_GPU: [str; 2] = ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+const DESKTOP_GPU: [str; 2] = ["--enable-gpu", "--use-angle=gl-egl"]
+
+priv fn wants(ok: bool, says: str) fails { Fault } { if !ok { fail bad("capture: $says") } }
+priv fn digits(s: str) -> Option<u64> {
+    let t = s.trim()
+    if t == "" || (for i in 0..t.len() { if t.byte(i) < '0' || t.byte(i) > '9' { break true } } else { false }) { return .None }
+    (try std.num.parse_u64(t)).ok()
+}
+priv fn whole_list(s: str, by: str) -> Vec<u64> fails { Fault } {
+    let out: Vec<u64> = []
+    for part in s.split(by) {
+        let .Some(n) = digits(part) else { fail bad("capture: \"$s\" must be whole numbers separated by \"$by\"") }
+        out.push(n)
+    }
+    out
+}
+priv fn positive(args: std.json.Value, key: str, or: u64) -> u64 fails { Fault } {
+    if at(args, key).is_null() { return or }
+    let n = at(args, key).as_u64() ?? 0
+    wants(n > 0, "--$key must be a positive whole number")?
+    n
+}
+priv fn on(args: std.json.Value, key: str) -> bool { at(args, key).as_bool() == .Some(true) }
+priv fn has(args: std.json.Value, key: str) -> bool { !at(args, key).is_null() }
+priv fn read_input(path: str) -> str needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => fail Fault { code: "no_file", says: "cannot read $path" } }
+}
+
+/// The settings and the input of a capture, checked before anything starts.
+fn read_capture(args: std.json.Value) -> (Take, Script) needs { std.sys.Fs } fails { Fault } {
+    let size: Vec<u64> = if has(args, "size") { whole_list(word(args, "size"), "x")? } else { [1280, 720] }
+    wants(size.len() == 2 && size[0] > 0 && size[1] > 0, "--size must be like 1280x720")?
+    let (motion, states) = (word(args, "motion"), on(args, "states"))
+    wants(motion == "" || motion == "normal" || motion == "reduced", "--motion must be normal or reduced")?
+    let take = Take { width: size[0], height: size[1], reduced: motion == "reduced", hud: !on(args, "no-hud"), quality: word(args, "quality"), views: if states { [] } else if has(args, "views") { word(args, "views").split(",") } else { ["lit"] }
+        without_fx: on(args, "without-fx"), without_actors: on(args, "without-actors"), ldr: on(args, "ldr"), half: on(args, "half"), save: word(args, "save"), live: on(args, "live"), passes: on(args, "passes") }
+    for v in take.views { wants(v != "" && (for i in 0..v.len() { if v.byte(i) < 'a' || v.byte(i) > 'z' { break false } } else { true }), "invalid view \"$v\"")? }
+    if has(args, "clip") {
+        let c = whole_list(word(args, "clip"), ",")?
+        wants(!states && c.len() == 4 && c[2] > 0 && c[3] > 0 && c[0] + c[2] <= size[0] && c[1] + c[3] <= size[1], "--clip x,y,width,height must be inside the viewport and requires pictures")?
+        take.clip = obj().put("x", count(c[0])).put("y", count(c[1])).put("width", count(c[2])).put("height", count(c[3])).done()
+    }
+    wants(!has(args, "profile") || !has(args, "pace"), "choose --profile or --pace")?
+    take.pace = has(args, "pace")
+    take.frames = positive(args, if take.pace { "pace" } else { "profile" }, 0)?
+    wants(!take.live || take.frames > 0, "--live needs --profile or --pace")?
+    wants(!take.passes || has(args, "profile"), "--passes needs --profile")?
+    wants(!states || take.frames == 0 && !has(args, "views"), "--states skips pictures and profiling")?
+    wants(!take.half || !take.ldr, "choose --ldr or --half")?
+    wants(!has(args, "scene") || has(args, "native"), "--scene names the scene for --native")?
+    if has(args, "inspect") { take.subjects = word(args, "inspect").split(",") }
+    let inspects = take.subjects.len() > 0
+    wants(!take.subjects.contains(""), "expected node IDs in --inspect")?
+    wants(!take.without_actors || inspects && !has(args, "omit"), "--without-actors needs --inspect and no --omit")?
+    if inspects || take.without_fx {
+        wants(!states || !take.without_actors && !take.without_fx, "paired pictures need a capture without --states")?
+        wants((states || take.views == ["lit"]) && take.frames == 0 && take.clip.is_null() && !has(args, "relight"), "inspect full lit frames apart from profiling, other views, relighting or clips")?
+    }
+    if has(args, "omit") {
+        let parts = word(args, "omit").split("@")
+        let tick = digits(parts[parts.len() - 1])
+        wants(inspects && parts.len() > 1 && tick.is_some(), "--omit NODE@TICK needs --inspect and a whole tick")?
+        take.omit = std.text.join(parts[0..parts.len() - 1].to_vec(), "@")
+        take.omit_tick = tick ?? 0
+        wants(take.omit != "", "--omit NODE@TICK needs a node")?
+    }
+    if has(args, "relight") {
+        take.relight = items((try std.json.Value.parse(read_input(word(args, "relight"))?)).ok() ?? .Null)
+        wants(!states && take.relight.len() > 0, "--relight takes a file with an array of render trials and requires pictures")?
+    }
+    if has(args, "load") { take.load = .Some(read_input(word(args, "load"))?) }
+
+    let sampled = has(args, "at") || has(args, "frames") || has(args, "step")
+    if has(args, "actions") {
+        wants(!sampled && !has(args, "keys") && !has(args, "script") && !has(args, "native") && !states && take.frames == 0, "use --actions alone for a short page replay")?
+        let steps = (try std.json.Value.parse(word(args, "actions"))).ok() ?? .Null
+        page_steps(steps)?
+        return (take, read_script(obj().put("actions", steps).done(), take.width, take.height, true)?)
+    }
+    wants(!has(args, "keys") || !has(args, "script"), "use either --keys or --script")?
+    let keys = if has(args, "script") { read_input(word(args, "script"))?.trim().clone() } else { word(args, "keys") }
+    wants(!has(args, "keys") && !has(args, "script") || keys.trim() != "", "expected a nonempty replay")?
+    let scripted = if keys == "" { [] } else { moves(keys)? }
+    let end: u64 = 0
+    for m in scripted { end += m.ticks }
+    wants(!has(args, "at") || !has(args, "frames") && !has(args, "step"), "--at replaces --frames and --step")?
+    let (frames, step) = (positive(args, "frames", 1)?, positive(args, "step", 1)?)
+    let stops = if has(args, "at") { whole_list(word(args, "at"), ",")? } else { [end + i * step for i in 0..frames] }
+    for i in 0..stops.len() { wants((!has(args, "at") || stops[i] <= end) && (i == 0 || stops[i] > stops[i - 1]), "--at must list increasing offsets within the script")? }
+    let tail = stops[stops.len() - 1].saturating_sub(end)
+    if tail > 0 { scripted.push(ReplayMove { ticks: tail, keys: [], mouse: math.Vec2.new(0.5, 0.5), aimed: false, click: 0 }) }
+    (take, Script { scripted, pages: [], stops, digest: sha256_hex(keys) })
+}
+
+/// Whether two JSON values are equal as numbers, text and members in any order.
+fn same_json(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() { return a.encode() == b.encode() || a.as_f64() == b.as_f64() }
+    if a.len() != b.len() { return false }
+    match a {
+        .Object { keys, values } => {
+            for i in 0..keys.len() { if b.get_view(keys.get(i)).is_none() || !same_json(values.get(i), at(b, keys.get(i))) { return false } }
+            b.is_object()
+        }
+        .List { items } => {
+            for i in 0..items.len() { if !same_json(items.get(i), b.at(i) ?? .Null) { return false } }
+            b.is_array()
+        }
+        _ => a == b
+    }
+}
+/// Replays the same input in the native program and compares each sample.
+priv fn compare_native(args: std.json.Value, take: Take, script: Script, frames: [std.json.Value]) -> std.json.Value needs { std.sys.Fs, std.sys.Process } fails { Fault } {
+    let program = word(args, "native")
+    let keys = if has(args, "script") { read_input(word(args, "script"))?.trim().clone() } else { word(args, "keys") }
+    let parts: Vec<str> = if keys == "" { [] } else { [keys.clone()] }
+    let total: u64 = 0
+    for m in if keys == "" { [] } else { moves(keys)? } { total += m.ticks }
+    let tail = script.stops[script.stops.len() - 1].saturating_sub(total)
+    while tail > 0 { let n = std.num.min(tail, 100000); parts.push("$n"); tail -= n }
+    let cmd = std.sys.command(program)
+    cmd.args = ["--keys", if parts.len() == 0 { "1" } else { std.text.join(parts, ", ") }, "--at", std.text.join(["$s" for s in script.stops], ",")]
+    for (key, value) in [("scene", word(args, "scene")), ("load", word(args, "load")), ("motion", if take.reduced { "reduced" } else { "" })] {
+        if value != "" { cmd.args.push("--$key"); cmd.args.push(value.clone()) }
+    }
+    if take.load is .Some(value) && read_input(word(args, "load"))? != value { fail play_failed("The checkpoint changed while replaying") }
+    let ran = try { std.sys.run_bytes(cmd, 16777216)? } catch { std.sys.IoError { .. } => fail play_failed("Cannot run $program") }
+    let native = (try std.json.Value.parse(std.text.from_utf8_lossy(ran.stdout.view_of()))).ok() ?? .Null
+    if !(ran.status is .Code { code } && code == 0) || !native.is_array() { fail play_failed("$program failed: ${last_bytes(std.text.from_utf8_lossy(ran.stderr.view_of()), 2000)}") }
+    if native.len() != frames.len() { fail play_failed("$program returned ${native.len()} samples, not ${frames.len()}") }
+    // Native rehearsals use 16:9. Other viewports can frame the same pose differently.
+    let cameras = take.width * 9 == take.height * 16
+    for i in 0..frames.len() {
+        let (mine, theirs) = (frames[i].clone(), native.at(i) ?? .Null)
+        if at(mine, "tick").as_u64().is_none() || word(mine, "hash") == "" || mine.get_view("game").is_none() { fail play_failed("Incomplete replay state") }
+        if (at(theirs, "reducedMotion").as_bool() == .Some(true)) != take.reduced { fail play_failed("Native motion preference differs") }
+        for key in ["tick", "sceneTick", "hash", "sprite_hash", "game"] {
+            if !same_json(at(mine, key), at(theirs, key)) { fail play_failed("Native differs at sample $i in $key: ${first_bytes(at(mine, key).encode(), 600)} in the browser, ${first_bytes(at(theirs, key).encode(), 600)} natively") }
+        }
+        if at(mine, "camera").is_null() || at(theirs, "camera").is_null() { cameras = false }
+    }
+    if cameras { for i in 0..frames.len() { if !same_json(at(frames[i], "camera"), at(native.at(i) ?? .Null, "camera")) { fail play_failed("Native camera differs at sample $i") } } }
+    let out = obj().put("nativeMatch", flag(true)).put("cameraMatch", if cameras { flag(true) } else { std.json.Value.Null })
+    // A bare name comes from PATH.
+    if program.contains("/") {
+        let bytes = try { std.sys.Fs.read(program)? } catch { _ => fail play_failed("Cannot read $program") }
+        out = (move out).put("nativeSha256", text(sha256_hex(bytes)))
+    }
+    (move out).done()
+}
+
+/// The command. Its report also goes to stdout, with only the first and last frame.
+fn capture_page(args: std.json.Value) -> std.json.Value needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let (take, script) = read_capture(args)?
+    let (page, dir) = (word(args, "page"), word(args, "out"))
+    let vars = Map.new<str, str>()
+    for (k, v) in std.sys.Env.vars() { vars.insert(k.clone(), v.clone()) }
+    let set = [std.sys.Env.var_non_empty(name) ?? "" for name in ["B3D_GPU", "B3D_SOFTWARE", "B3D_HEADED", "B3D_NO_VSYNC"]]
+    let (gpu, headed) = (std.text.ascii_lower_str(set[0]), set[2] != "")
+    wants(gpu == "" || gpu == "auto" || pci_id(gpu), "expected B3D_GPU=auto or vendor:device in PCI hex")?
+    take.gpu = gpu.clone()
+    let flags: Vec<str> = []
+    // Pixel checks are calibrated on SwiftShader, so the desktop GPU is a choice here.
+    if set[1] != "" || gpu == "" && !headed { for f in SOFTWARE_GPU { flags.push(f.clone()) } }
+    else if gpu != "" && !headed { for f in DESKTOP_GPU { flags.push(f.clone()) } }
+    if set[3] != "" { flags.push("--disable-gpu-vsync") }
+
+    // A rebuild can replace the file. The browser gets the bytes that were hashed.
+    let html = try { std.sys.Fs.read(page)? } catch { _ => fail Fault { code: "no_file", says: "cannot read $page" } }
+    let url = try { std.sys.Fs.resolve(page)? } catch { _ => fail Fault { code: "no_file", says: "cannot read $page" } }
+    let digest = sha256_hex(html)
+    // Once this run starts to write, a failure must not leave an earlier verdict.
+    write_file("$dir/report.json", "{\"incomplete\":true,\"htmlSha256\":\"$digest\"}\n")?
+    let program = find_browser(vars)?
+    let b = Browser.start(program, flags, vars, std.sys.Clock.now() + 21600 * SECOND)?
+    let outcome = try record(mut b, take, script, html, "file://${url_path(url)}", dir)
+    b.quit()
+    let (seen, frames, checkpoint) = outcome?
+    let base = obj().put("flags", list([text(f) for f in flags])).put("htmlSha256", text(digest))
+    if has(args, "note") { base = (move base).put("note", text(word(args, "note"))) }
+    let git = std.sys.command("git")
+    git.args = ["-C", if (try std.sys.Fs.exists("engine/tools")).ok() == .Some(true) { "engine" } else { "." }, "rev-parse", "--verify", "HEAD"]
+    if (try std.sys.run_bytes(git, 4096)).ok() is .Some(r) && r.status is .Code { code } && code == 0 {
+        base = (move base).put("captureRevision", text(std.text.from_utf8_lossy(r.stdout.view_of()).trim()))
+    }
+    if has(args, "native") {
+        seen = joined(seen, compare_native(args, take, script, frames)?)
+    }
+    // --load may name the same file, so a failed run must leave it alone.
+    if take.save != "" { write_file(take.save, checkpoint)? }
+    let report = joined((move base).done(), seen)
+    write_file("$dir/report.json", pretty(report))?
+    if frames.len() < 2 { return report }
+    put_in(report, "frames", list([frames[0].clone(), frames[frames.len() - 1].clone()]))
+}

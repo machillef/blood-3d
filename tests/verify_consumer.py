@@ -261,7 +261,7 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
     assert Path("package.lock").read_bytes() == lock
     run("git", "-C", "engine", "diff", "--exit-code", "HEAD")
     if args.browser:
-        run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
+        run("build/blood-3d", "capture", "dist/probe.html", "build/run",
             "--keys", keys, "--native", "build/probe", "--at", "0,60,185,310,435")
         report = json.loads(Path("build/run/report.json").read_text())
         assert report["htmlSha256"] == hashlib.sha256(original).hexdigest()
@@ -303,7 +303,7 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         Path("build/run/report.json").write_text(json.dumps(report))
         failed = subprocess.run(compare, capture_output=True, text=True)
         assert failed.returncode and "frame 1 has a different sprite hash" in failed.stderr, failed
-        run("node", "engine/tools/web-frame.mjs", "dist/probe.html", "build/run",
+        run("build/blood-3d", "capture", "dist/probe.html", "build/run",
             "--keys", keys, "--states", "--at", "0,60,185,310,435", "--motion", "reduced", "--quality", "medium", "--native", "build/probe")
         reduced = json.loads(Path("build/run/report.json").read_text())
         assert reduced["quality"] == "medium"

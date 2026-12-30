@@ -1,61 +1,5 @@
 /// `play` builds the external game here and replays input in a browser, or runs its rule tests.
-/// The JavaScript below runs inside the page, against the `__B3D` object of web/host.
 namespace b3d
-
-// Scripted input must not mix with the desktop's own pointer and keys.
-priv const DEAF: str = r##"() => {
-    for (const type of ["pointermove", "pointerover", "pointerout", "pointerdown", "pointerup", "pointercancel", "click", "wheel", "keydown", "keyup", "blur"])
-        addEventListener(type, e => e.stopImmediatePropagation(), true);
-}"##
-priv const NO_HOVER: str = r##"() => { document.head.appendChild(document.createElement("style")).textContent = "body * { pointer-events: none !important }"; }"##
-priv const READY: str = r##"async () => {
-    for (const end = performance.now() + 45000; performance.now() < end; await new Promise(r => setTimeout(r, 50)))
-        if (window.__B3D || document.querySelector("#loading-status")?.innerText.startsWith("Error")) return true;
-    return false;
-}"##
-priv const SETUP_PAGE: str = r##"() => {
-    const gl = document.querySelector("#gl").getContext("webgl2"), b = window.__B3D;
-    b.quality("ultra");
-    b.advance(0, true); // The preset changes the canvas on the next draw.
-    const debug = gl.getExtension("WEBGL_debug_renderer_info");
-    document.querySelector("#gl").addEventListener("webglcontextlost", () => console.error("WebGL context lost"));
-    return { renderer: gl.getParameter(debug?.UNMASKED_RENDERER_WEBGL ?? gl.RENDERER), dpr: devicePixelRatio,
-        viewport: [innerWidth, innerHeight], width: gl.drawingBufferWidth, height: gl.drawingBufferHeight, quality: b.quality(),
-        colorBuffer: gl.getExtension("EXT_color_buffer_float") ? "float" : gl.getExtension("EXT_color_buffer_half_float") ? "half" : "ldr" };
-}"##
-priv const ADVANCE: str = r##"({ steps, release }) => {
-    const b = window.__B3D;
-    for (const { ticks, down, up, pointer, button } of steps) {
-        for (const k of up) b.key(k, false);
-        for (const k of down) b.key(k, true);
-        if (button !== undefined) {
-            b.click(...pointer, button);
-            if (ticks > 1) b.advance(ticks - 1, false);
-        } else {
-            if (pointer) b.move(...pointer);
-            b.advance(ticks, false);
-        }
-    }
-    for (const k of release) b.key(k, false);
-    b.view?.("lit");
-    b.advance(0, true);
-    return { state: b.tell(), scene: b.targets?.()[2] ?? null };
-}"##
-priv const HIT: str = r##"([x, y]) => {
-    const hit = document.elementFromPoint(x, y);
-    return hit?.closest("button")?.innerText || hit?.id || hit?.tagName;
-}"##
-// The mask is in scene pixels from the bottom left. PNGs start at the top.
-priv const OWNERS: str = r##"subjects => {
-    const { rgba, ...result } = window.__B3D.inspect(subjects, { omit: "" }), { width, height } = result;
-    const canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    const ctx = canvas.getContext("2d"), image = ctx.createImageData(width, height), stride = width * 4;
-    for (let y = 0; y < height; ++y) image.data.set(rgba.subarray(y * stride, (y + 1) * stride), (height - 1 - y) * stride);
-    ctx.putImageData(image, 0, 0);
-    return { result, png: canvas.toDataURL().split(",")[1] };
-}"##
 
 fn play_game(args: std.json.Value, root: str, vars: Map<str, str>) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     let .Object { keys, values } = args else { fail bad("play expects an object") }
@@ -68,16 +12,8 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>) -> Reply need
     if modes[0] == "test" {
         if keys.len() != 1 || word(args,"test").trim() == "" { fail bad("play: supply just a nonempty test name") }
     } else if modes[0] == "actions" {
-        let steps = items(at(args,"actions"))
-        if steps.len() < 1 || steps.len() > 16 || args.get_view("at").is_some() { fail bad("play: use 1 to 16 actions without at") }
-        for a in steps {
-            let tick = whole(a,"ticks",0)
-            let .Object { keys: fields, .. } = a else { fail bad("play: expected an action object") }
-            if tick == 0 || tick > 600 || fields.len() > 2 || fields.len() == 2 && fields.get(0) == fields.get(1) {
-                fail bad("play: each action needs 1 to 600 ticks and at most one input")
-            }
-            if (try known(a,"action","click key move pointer ticks")) is .Err(_) { fail bad("play: expected click, key, move, pointer or ticks") }
-        }
+        if args.get_view("at").is_some() { fail bad("play: use actions without at") }
+        page_steps(at(args,"actions"))?
     } else {
         let stops = items(at(args,"at"))
         if stops.len() < 2 || stops.len() > 24 { fail bad("play: supply 2 to 24 increasing offsets in at") }
@@ -92,6 +28,20 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>) -> Reply need
     // Every program and page below shares this budget.
     let t = Playtest { root: root.clone(), vars: vars.clone(), deadline: std.sys.Clock.now() + 180 * SECOND }
     Reply { data: if modes[0] == "test" { t.rules(word(args, "test"))? } else { t.browse(args)? } }
+}
+
+/// Checks the shape of page steps. `read_script` checks their values.
+fn page_steps(list: std.json.Value) fails { Fault } {
+    let steps = items(list)
+    if !list.is_array() || steps.len() < 1 || steps.len() > 16 { fail bad("use 1 to 16 actions") }
+    for a in steps {
+        let tick = whole(a,"ticks",0)
+        let .Object { keys: fields, .. } = a else { fail bad("expected an action object") }
+        if tick == 0 || tick > 600 || fields.len() > 2 || fields.len() == 2 && fields.get(0) == fields.get(1) {
+            fail bad("each action needs 1 to 600 ticks and at most one input")
+        }
+        if (try known(a,"action","click key move pointer ticks")) is .Err(_) { fail bad("expected click, key, move, pointer or ticks") }
+    }
 }
 
 /// What a game build and its browser may see of the caller's environment.
@@ -144,7 +94,7 @@ fn manifest_value(body: str, name: str) -> str {
     }
     ""
 }
-priv fn sha256_hex(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
+fn sha256_hex(bytes: [u8]) -> str { std.enc.hex_str(std.crypto.sha256(bytes)) }
 
 /// Refuses a project that is not prepared, and says what this run is measured on.
 priv fn Playtest.workspace(t: Playtest) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
@@ -198,10 +148,8 @@ fn verdict(output: str, ok: bool) -> (str, std.json.Value) {
     (status, (move out).done())
 }
 
-/// What to do before each sample: `scripted` from keys, or `pages` as real page input.
-struct Script { scripted: Vec<ReplayMove>, pages: Vec<std.json.Value>, stops: Vec<u64>, digest: str }
-
-fn read_script(args: std.json.Value) -> Script needs { std.sys.Fs } fails { Fault } {
+/// Points must lie in the page. `play` takes whole pixels, `capture` fractions too.
+fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fractions: bool = false) -> Script needs { std.sys.Fs } fails { Fault } {
     let pages = items(at(args, "actions"))
     if pages.len() > 0 {
         let stops: Vec<u64> = [0]
@@ -210,7 +158,13 @@ fn read_script(args: std.json.Value) -> Script needs { std.sys.Fs } fails { Faul
             for field in ["move", "pointer"] {
                 let xy = at(step, field)
                 if xy.is_null() { continue }
-                if !xy.is_array() || xy.len() != 2 || (at_index(xy, 0) ?? 1280) >= 1280 || (at_index(xy, 1) ?? 720) >= 720 { fail play_failed("Expected a point in the 1280x720 viewport") }
+                let ok = xy.is_array() && xy.len() == 2
+                for i in 0..xy.len() {
+                    let n = xy.at(i) ?? .Null
+                    let end = if i == 0 { width } else { height }
+                    if !((n.as_f64() ?? -1.0) >= 0.0 && (n.as_f64() ?? -1.0) < end.to_f64()) || !fractions && n.as_u64().is_none() { ok = false }
+                }
+                if !ok { fail play_failed("Expected a point in the ${width}x${height} viewport") }
             }
             let (click, key) = (at(step, "click"), at(step, "key"))
             if !click.is_null() && (one_line(click.as_str() ?? "") == "" || (click.as_str() ?? "").len() > 150) { fail play_failed("Expected a button name") }
@@ -234,7 +188,6 @@ fn read_script(args: std.json.Value) -> Script needs { std.sys.Fs } fails { Faul
     if stops[stops.len() - 1] > total { fail play_failed("at must stay within the ${total} ticks of the script") }
     Script { scripted, pages: [], stops, digest: sha256_hex(input) }
 }
-priv fn at_index(v: std.json.Value, i: u64) -> Option<u64> { (v.at(i) ?? .Null).as_u64() }
 
 /// The scripted steps between two samples. A hold that spans a sample stays one press.
 struct Hands { move_index: u64 = 0, used: u64 = 0, held: Vec<u8> = [] }
@@ -296,17 +249,17 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let dir = "build/play-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
     // A failure must not leave a report that looks finished.
     write_file("$dir/report.json", "{\"incomplete\":true,\"htmlSha256\":\"$digest\"}\n")?
-    let flags = if hardware { ["--enable-gpu", "--use-angle=gl-egl"] } else { ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"] }
+    let flags: Vec<str> = []
+    for f in if hardware { DESKTOP_GPU } else { SOFTWARE_GPU } { flags.push(f.clone()) }
+    let take = Take { quality: "ultra", subjects: if subjects == "" { [] } else { subjects.split(",") }, without_fx: pairs, without_actors: pairs, gpu }
     let b = Browser.start(program, flags, t.vars, t.deadline)?
-    let outcome = try record(mut b, script, html, "file://${url_path("${t.root}/$path")}", subjects, pairs, dir, gpu)
+    let outcome = try record(mut b, take, script, html, "file://${url_path("${t.root}/$path")}", dir)
     b.quit()
-    let (seen, frames) = outcome?
+    let (seen, frames, _) = outcome?
     for i in 0..script.stops.len() {
         if at(frames[i], "tick").as_u64() != .Some(script.stops[i]) { fail play_failed("The capture does not match the requested ticks") }
     }
-    let report = merged(obj().put("flags", list([text(f) for f in flags])).put("bytes", count(html.len())).put("htmlSha256", text(digest))
-        .put("replaySha256", text(script.digest)).put("captureRevision", at(workspace, "revision")).put("hud", flag(true)).put("motion", text("normal"))
-        .put("checkpointSha256", .Null).done(), seen)
+    let report = joined(obj().put("flags", list([text(f) for f in flags])).put("htmlSha256", text(digest)).put("captureRevision", at(workspace, "revision")).done(), seen)
     write_file("$dir/report.json", pretty(report))?
     let sequence = obj().put("report", text("$dir/report.json")).put("ticks", list([count(s) for s in script.stops])).put("html_sha256", text(digest)).put("replay_sha256", text(script.digest))
     if subjects != "" { sequence = (move sequence).put("actors", obj().done()) }
@@ -320,13 +273,13 @@ priv fn told(frame: std.json.Value) -> std.json.Value {
     (move o).done()
 }
 /// At most `n` bytes from the start, without splitting a character.
-priv fn first_bytes(s: str, n: u64) -> str {
+fn first_bytes(s: str, n: u64) -> str {
     if s.len() <= n { return s.clone() }
     let end = n
     while end > 0 && s.byte(end) & 0xc0 == 0x80 { end -= 1 }
     s[0..end].clone()
 }
-priv fn last_bytes(s: str, n: u64) -> str {
+fn last_bytes(s: str, n: u64) -> str {
     let from = s.len().saturating_sub(n)
     while from < s.len() && s.byte(from) & 0xc0 == 0x80 { from += 1 }
     s[from..s.len()].clone()
@@ -340,99 +293,8 @@ fn url_path(path: str) -> str {
     }
     out.into_str_lossy()
 }
-priv fn put_in(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value { merged(v, obj().put(key, x.clone()).done()) }
-
-/// Plays the script and saves a picture at each stop. Returns the page's report fields and the frames.
-priv fn record(mut b: Browser, script: Script, html: [u8], url: str, subjects: str, pairs: bool, dir: str, gpu: str) -> (std.json.Value, Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
-    let version = b.version()?
-    b.open_page()?
-    let paged = script.pages.len() > 0
-    if !paged { b.init(DEAF)? }
-    b.open(url, "#manual", html)?
-    if !paged { let _ = b.evaluate(NO_HOVER, .Null)? }
-    let ready = b.evaluate(READY, .Null, b.within(50))?.as_bool() == .Some(true)
-    b.no_errors()?
-    if !ready { fail play_failed("The game did not start within 45 seconds") }
-    let info = b.evaluate(SETUP_PAGE, .Null)?
-    let shown = obj()
-    if gpu != "" && gpu != "auto" { shown = (move shown).put("gpu", confirmed_gpu(b.call("SystemInfo.getInfo", .Null)?, word(info, "renderer"), gpu)?) }
-
-    let (hands, frames, images, scenes): (Hands, Vec<std.json.Value>, Obj, Vec<std.json.Value>) = (Hands {}, [], obj(), [])
-    let last = script.stops.len() - 1
-    for i in 0..last + 1 {
-        let input = if paged && i > 0 { script.pages[i - 1].clone() } else { std.json.Value.Null }
-        let recipient: std.json.Value = .Null
-        let (click, key) = (word(input, "click"), word(input, "key"))
-        if click != "" {
-            let wanted = one_line(click)
-            let matches = [p.clone() for p in b.buttons()? if p.name.starts_with(wanted)]
-            if matches.len() != 1 { fail play_failed("Expected one visible button starting with $click, found ${matches.len()}") }
-            if matches[0].disabled { fail play_failed("Disabled button: $click") }
-            recipient = text(matches[0].text)
-            b.press(matches[0])?
-        } else if key != "" { b.key(key, true)? }
-        else if input.get_view("move").is_some() || input.get_view("pointer").is_some() {
-            let point = input.get("move") ?? at(input, "pointer")
-            b.move_to(point)?
-            recipient = b.evaluate(HIT, point)?
-            if input.get_view("pointer").is_some() { b.click(point)? }
-        }
-        let span = script.stops[i] - if i > 0 { script.stops[i - 1] } else { 0 }
-        let steps = if !paged { hands.until(script.scripted, span) } else { list([obj().put("ticks", count(span)).put("down", list([])).put("up", list([])).done()]) }
-        let release = if i == last { [count(k.to_u64()) for k in hands.held] } else { [] }
-        let drawn = b.evaluate(ADVANCE, obj().put("steps", steps).put("release", list(release)).done())?
-        if key != "" { b.key(key, false)? }
-        let state = at(drawn, "state")
-        if at(state, "reducedMotion").as_bool() == .Some(true) { fail play_failed("The game ignores the motion preference. Rebuild it") }
-        scenes.push(at(drawn, "scene"))
-        let frame = state.clone()
-        if subjects != "" {
-            let owners = b.evaluate(OWNERS, list([text(s) for s in subjects.split(",")]))?
-            let mask = lit_png(i).replace("lit-", "ids-")
-            images = (move images).put(mask, saved(dir, mask, picture_bytes(word(owners, "png"))?)?)
-            frame = put_in(frame, "coverage", put_in(at(owners, "result"), "mask", text(mask)))
-        }
-        images = (move images).put(lit_png(i), saved(dir, lit_png(i), b.screenshot()?)?)
-        if pairs {
-            let (quiet, absent) = (lit_png(i).replace("lit-", "quiet-"), lit_png(i).replace("lit-", "absent-"))
-            let _ = b.evaluate("() => { window.__B3D.inspect([], { quiet: true, omit: \"\" }); }", .Null)?
-            images = (move images).put(quiet, saved(dir, quiet, b.screenshot()?)?)
-            let ids = list([at(row, "node") for row in items(at(at(frame, "coverage"), "subjects"))])
-            let _ = b.evaluate("omit => { window.__B3D.inspect([], { omit }); }", ids)?
-            images = (move images).put(absent, saved(dir, absent, b.screenshot()?)?)
-            frame = merged(frame, obj().put("withoutFx", text(quiet)).put("withoutActors", text(absent)).done())
-        }
-        if subjects != "" && b.evaluate("() => window.__B3D.tell()", .Null)?.encode() != state.encode() { fail play_failed("Inspection changed the game's state") }
-        if paged {
-            let controls: Vec<std.json.Value> = []
-            for p in b.buttons()? {
-                if controls.len() < 32 { controls.push(obj().put("name", text(first_bytes(p.name, 150))).put("disabled", flag(p.disabled)).done()) }
-            }
-            frame = put_in(frame, "controls", list(controls))
-            if !recipient.is_null() { frame = put_in(frame, "recipient", recipient) }
-        }
-        frames.push(frame)
-    }
-    if subjects != "" && !(for f in frames { if at(at(f, "coverage"), "subjects").len() > 0 { break true } } else { false }) { fail play_failed("No subjects matched in this replay") }
-    let gl = b.evaluate("() => document.querySelector(\"#gl\").getContext(\"webgl2\").getError()", .Null)?
-    if gl.as_u64() != .Some(0) { fail play_failed("WebGL reported error ${gl.encode()}") }
-    b.no_errors()?
-    shown = (move shown).put("browser", text(version))
-    if paged { shown = (move shown).put("actions", list(script.pages.clone())) }
-    if subjects != "" { shown = (move shown).put("subjects", list([text(s) for s in subjects.split(",")])) }
-    let seen = (move shown).put("sceneSizes", list(scenes)).put("imageSha256", (move images).done()).put("frames", list(frames.clone())).done()
-    (merged(info, seen), frames)
-}
-priv fn Browser.no_errors(b: Browser) fails { Fault } {
-    if b.errors.len() > 0 { fail play_failed("The page reported errors: ${first_bytes(std.text.join(b.errors, "\n"), 4000)}") }
-}
-priv fn saved(dir: str, name: str, bytes: [u8]) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
-    write_file("$dir/$name", bytes)?
-    text(sha256_hex(bytes))
-}
-
-/// WebGL can succeed on a software renderer, so a named PCI device must be the one that drew.
-fn confirmed_gpu(info: std.json.Value, renderer: str, expected: str) -> std.json.Value fails { Fault } {
+/// WebGL can succeed on a software renderer, so check that a named PCI device drew.
+fn drawn_by(info: std.json.Value, renderer: str, expected: str) -> std.json.Value {
     let gpu = at(info, "gpu")
     let device = at(gpu, "devices").at(0) ?? .Null
     let vendor = match whole(device, "vendorId", 0) { 0x8086 => "Intel", 0x1002 => "AMD", 0x10de => "NVIDIA", _ => "" }
@@ -442,10 +304,9 @@ fn confirmed_gpu(info: std.json.Value, renderer: str, expected: str) -> std.json
     let real = drew.contains("OpenGL") || drew.contains("Vulkan")
     // The page's name for the card leaves out the closing details of the driver.
     let same = renderer != "" && drew.starts_with(renderer[0..renderer.len() - 1])
-    if vendor == "" || whole(device, "deviceId", 0) == 0 || pci != expected || webgl != "enabled" || soft || !real || !same || !renderer.starts_with("ANGLE ($vendor, ") || !drew.starts_with("ANGLE ($vendor, ") {
-        fail play_failed("Hardware WebGL2 unconfirmed: $renderer ($pci, expected $expected)")
-    }
-    obj().put("device", device).put("pci", text(pci)).put("webgl", text(webgl)).put("glRenderer", text(drew)).put("hardware", flag(true)).done()
+    let hardware = vendor != "" && whole(device, "deviceId", 0) > 0 && pci == expected && webgl == "enabled" && !soft && real && same
+        && renderer.starts_with("ANGLE ($vendor, ") && drew.starts_with("ANGLE ($vendor, ")
+    obj().put("device", device).put("pci", text(pci)).put("webgl", text(webgl)).put("glRenderer", text(drew)).put("sandboxed", at(at(gpu, "auxAttributes"), "sandboxed")).put("hardware", flag(hardware)).done()
 }
 fn pci_id(s: str) -> bool {
     s.len() == 9 && (for i in 0..9 {

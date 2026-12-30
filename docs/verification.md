@@ -148,7 +148,7 @@ separate check. No downstream repository participates in CI.
 
 ## Optional Linux hardware capture
 
-`tools/web-frame.mjs` drives installed Chrome or Chromium directly. With
+`blood-3d capture` drives installed Chrome or Chromium directly. With
 `B3D_GPU=auto` it requests the desktop GPU; read `renderer` to see what
 drew the page. A PCI id also checks the expected vendor and device against
 Chromium's primary adapter and the page's ANGLE renderer. It does not
@@ -159,7 +159,7 @@ tools/build-web.sh starter_web games/starter/scene.json starter
 dev=/sys/class/drm/renderD128/device
 vendor=$(cat "$dev/vendor")
 device=$(cat "$dev/device")
-B3D_GPU="${vendor#0x}:${device#0x}" node tools/web-frame.mjs dist/starter.html \
+B3D_GPU="${vendor#0x}:${device#0x}" build/blood-3d capture dist/starter.html \
   build/gpu --keys '12 d' --quality ultra --profile 30 --live --passes
 ```
 
@@ -191,7 +191,7 @@ done
 python3 -m unittest discover -s tests -v
 ```
 
-`play` needs only Chrome or Chromium. `web-frame.mjs` also needs Node. Set
+`play` and `capture` need only Chrome or Chromium. Set
 `B3D_CHROME` to choose the executable. The engine's own host tests
 (`verify_web.mjs`, `verify_sprites.mjs`) also need Playwright. Use a Python environment
 with NumPy and Pillow for image comparison. Desktop Chrome can use

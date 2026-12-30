@@ -1,0 +1,45 @@
+/// Options and comparisons of `capture`. tests/verify_renderer.py runs the command in a browser.
+namespace b3d
+
+priv fn clashes(args: str) -> bool needs { std.sys.Fs } { (try read_capture(js(args))).is_err() }
+
+test "Capture samples from the end of a script or at given offsets" {
+    provide { std.sys.MemFs } {
+        let (take, script) = read_capture(js(r#"{"keys":"10 a, 5","frames":3,"step":4}"#))?
+        assert script.stops == [15, 19, 23] && script.scripted.len() == 3 && take.views == ["lit"] && take.hud
+        // The tail holds nothing.
+        let hands = Hands {}
+        let _ = hands.until(script.scripted, 15)
+        assert at(hands.until(script.scripted, 8).at(0)?, "down").len() == 0
+        assert read_capture(js("{}"))?.1.stops == [0]
+        assert read_capture(js(r#"{"keys":"10 a","at":"0,4,10"}"#))?.1.stops == [0, 4, 10]
+        let (states, _) = read_capture(js(r#"{"states":true,"inspect":"hero","omit":"a@b@12","size":"640x360","motion":"reduced"}"#))?
+        assert states.views.len() == 0 && states.omit == "a@b" && states.omit_tick == 12 && states.width == 640 && states.reduced
+    }
+}
+
+test "Capture accepts page points inside its own viewport" {
+    provide { std.sys.MemFs } {
+        for (size, point, ok) in [("1920x1080", "[1500.5,800]", true), ("640x360", "[639.5,359]", true), ("640x360", "[640,10]", false), ("640x360", "[10,-0.5]", false), ("640x360", "[10]", false)] {
+            let args = obj().put("size", text(size)).put("actions", text("[{\"pointer\":$point,\"ticks\":1}]")).done()
+            assert (try read_capture(args)).is_ok() == ok
+        }
+    }
+}
+
+test "Capture refuses options that contradict each other" {
+    provide { std.sys.MemFs } {
+        for args in [r#"{"keys":"10 a","at":"0,11"}"#, r#"{"keys":"10 a","at":"4,4"}"#, r#"{"keys":"10 a","at":"0,","step":2}"#, r#"{"keys":""}"#, r#"{"keys":"1 a","script":"x"}"#, r#"{"size":"640"}"#, r#"{"size":"0x4"}"#, r#"{"clip":"0,0,1281,4"}"#, r#"{"clip":"0,0,4,4","states":true}"#, r#"{"motion":"slow"}"#, r#"{"profile":0}"#, r#"{"profile":1.5}"#, r#"{"profile":3,"pace":3}"#, r#"{"live":true}"#, r#"{"pace":3,"passes":true}"#, r#"{"states":true,"profile":3}"#, r#"{"states":true,"views":"lit"}"#, r#"{"half":true,"ldr":true}"#, r#"{"scene":"x"}"#, r#"{"views":"lit,../x"}"#, r#"{"inspect":"hero,"}"#, r#"{"inspect":"hero","views":"depth"}"#, r#"{"without-actors":true}"#, r#"{"without-fx":true,"states":true}"#, r#"{"omit":"hero@1"}"#, r#"{"inspect":"hero","omit":"hero"}"#, r#"{"relight":"missing.json"}"#, r#"{"actions":"[]"}"#, r#"{"actions":"[{\"ticks\":1}]","keys":"1 a"}"#, r#"{"actions":"[{\"ticks\":1,\"eval\":\"x\"}]"}"#] {
+            if !clashes(args) { dbg(args.clone()) }
+            assert clashes(args)
+        }
+    }
+}
+
+test "Native and browser states compare as values" {
+    assert same_json(js(r#"{"a":1,"b":[0.5,null]}"#), js(r#"{"b":[5e-1,null],"a":1.0}"#))
+    for other in [r#"{"a":1}"#, r#"{"a":1,"c":[0.5,null]}"#, r#"{"a":1,"b":[0.5,0]}"#, r#"{"a":"1","b":[0.5,null]}"#, "[1,[0.5,null]]"] {
+        assert !same_json(js(r#"{"a":1,"b":[0.5,null]}"#), js(other))
+    }
+    assert !same_json(js("{}"), js("[]"))
+}

@@ -1,4 +1,4 @@
-"""Compare matched web-frame captures. Requires NumPy and Pillow.
+"""Compare matched blood-3d captures. Requires NumPy and Pillow.
 
     python3 tools/compare-frames.py build/reference build/candidate --view lit
 """
@@ -25,7 +25,7 @@ def main():
         args.error("expected a view name and an optional limit between 0 and 255")
     ref, test = [json.loads((p / "report.json").read_text()) for p in (opt.reference, opt.candidate)]
     if ref.get("incomplete") or test.get("incomplete"):
-        args.error("incomplete capture, run web-frame again")
+        args.error("incomplete capture, run blood-3d capture again")
     checked = all("imageSha256" in report for report in (ref, test))
     if not checked and not opt.allow_legacy:
         args.error("missing PNG digests, recapture or pass --allow-legacy for old reports")

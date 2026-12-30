@@ -74,7 +74,8 @@ inputs() {
     find -H "${tools[@]}" -type f -printf 'tool=%p %D:%i:%s:%C@\0' || return 1
     if [[ -n ${BLOOD_ENV:-} ]]; then sha256sum --zero -- "$BLOOD_ENV" || return 1; fi
     find -L . \( -name .git -o -name .blood -o -name node_modules -o -name .venv -o \
-      -path ./build -o -path ./dist -o -path ./engine/build -o -path ./engine/dist \) -prune -o \
+      -path ./build -o -path ./dist -o -path ./engine/build -o -path ./engine/dist -o \
+      -path ./app/wgpu -o -path ./engine/app/wgpu \) -prune -o \
       -type f \( -name '*.blood' -o -name package.lock -o -name '*.c' -o -name '*.h' \
       -o -name build-web.sh -o -name build.sh \) -exec sha256sum --zero {} +
   } | LC_ALL=C sort -z | sha256sum
