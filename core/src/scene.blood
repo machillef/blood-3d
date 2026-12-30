@@ -81,6 +81,8 @@ pub struct Node {
     pub reflection_box: Option<ReflectionBox> = .None
     /// An instance can hold or seek its model clips independently of the global clock.
     pub clip_time: Option<f32> = .None
+    /// The time of `blend_clip`, when it is not that of `clip`.
+    pub blend_clip_time: Option<f32> = .None
     /// Optional game identity for a pooled actor. Runtime inspection only.
     /// Set this on placement, clear it on retirement. Zero means untracked.
     pub track: u32 = 0
@@ -586,7 +588,7 @@ priv fn motion_json(m: Motion) -> std.json.Value {
     (move o).done()
 }
 
-pub const NODE_KEYS: str = "id parent position rotation scale shape material reflection_box clip_time bone_offsets motion body fracture hidden allow"
+pub const NODE_KEYS: str = "id parent position rotation scale shape material reflection_box clip_time blend_clip_time bone_offsets motion body fracture hidden allow"
 pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
     let id = name_of(v, "node")?
     let where = "node $id"
@@ -645,6 +647,7 @@ pub fn read_node(v: std.json.Value) -> Node fails { Fault } {
         id, parent
         position: triple(v, "position", where, math.Vec3.ZERO)?, rotation: triple(v, "rotation", where, math.Vec3.ZERO)?, scale: triple(v, "scale", where, math.Vec3.ONE)?
         clip_time: if at(v, "clip_time").is_null() { .None } else { .Some(number(v, "clip_time", where, 0.0)?) }
+        blend_clip_time: if at(v, "blend_clip_time").is_null() { .None } else { .Some(number(v, "blend_clip_time", where, 0.0)?) }
         shape, fracture, reflection_box, bone_offsets, paint: read_paint(at(v, "material"), where)?
         motion
         body, hidden: bool_of(v, "hidden", where, false)?, allow
@@ -664,6 +667,7 @@ pub fn node_json(n: Node) -> std.json.Value {
         o = (move o).put("reflection_box", obj().put("center", exact3(b.center)).put("size", exact3(b.size)).put("strength", exact(b.strength)).done())
     }
     if n.clip_time is .Some(t) { o = (move o).put("clip_time", exact(t)) }
+    if n.blend_clip_time is .Some(t) { o = (move o).put("blend_clip_time", exact(t)) }
     if n.bone_offsets.len() > 0 {
         o = (move o).put("bone_offsets", list([
             obj().put("bone", text(b.bone)).put("position", exact3(b.position)).put("rotation", exact3(b.rotation)).done()

@@ -295,6 +295,21 @@ test "instances seek a shared clip independently and can return to the scene clo
     assert pose(back,lib,cast).hash != full.hash
 }
 
+priv fn blended(lib: Library, clip: f32, own: Option<f32>, blend: f32) -> str fails { Fault } {
+    let s = Scene { name: "roar", nodes: [Node { id: "a", clip_time: .Some(clip), blend_clip_time: own, shape: Shape.Model { file: "strip.glb", clip: "Bend", blend_clip: "Bend", blend } }] }
+    pose(read_scene(scene_json(s))?,lib,Cast { models: [.Some(0)], troubles: [] }).hash
+}
+test "a blended clip can have its own time" {
+    let lib = Library.new()
+    lib.models.push(read_glb(bending_strip())?)
+    // Fully blended, only the second time counts. Without one, both clips share the first.
+    assert blended(lib, 0.25, .Some(0.5), 1.0)? == blended(lib, 0.5, .None, 1.0)?
+    assert blended(lib, 0.25, .None, 1.0)? != blended(lib, 0.5, .None, 1.0)?
+    // The first clip goes on where it was when the second one starts.
+    assert blended(lib, 0.25, .Some(0.0), 0.0)? == blended(lib, 0.25, .None, 0.0)?
+    assert blended(lib, 0.25, .Some(0.5), 0.5)? != blended(lib, 0.25, .None, 0.5)?
+}
+
 test "rig export preserves the offsets on an animated joint and its parent" {
     let lib = Library.new()
     lib.models.push(read_glb(bending_strip())?)
