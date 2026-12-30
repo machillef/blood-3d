@@ -43,6 +43,8 @@ def check_live(program, steps, won):
 
     rules = Path("game/rules/play.blood")
     source = rules.read_text()
+    page = Path("dist/probe.html")
+    built = page.read_bytes()
     try:
         ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
         server.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
@@ -75,7 +77,9 @@ def check_live(program, steps, won):
         profiles = list(Path(os.environ.get("TMPDIR", "/tmp")).glob(f"b3d-chrome-{server.pid}-*"))
         assert len(profiles) == 1, profiles
     finally:
+        # Later checks compare this page with the native program built from the same rules.
         rules.write_text(source)
+        page.write_bytes(built)
         server.stdin.close()
         assert server.wait(20) == 0
     assert not profiles[0].exists(), "the browser and its profile are gone with the server"
