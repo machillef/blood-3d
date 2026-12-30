@@ -86,7 +86,7 @@ def check_upgrade(program, project, folder):
 
     engine = project / "engine"
     old, origin, lock = git(engine, "rev-parse", "HEAD"), git(engine, "remote", "get-url", "origin"), (project / "package.lock").read_bytes()
-    git(project, "add", "engine", "package.lock", "workspace.blood")
+    git(project, "add", "game", "engine", "package.lock", "workspace.blood")
     git(project, "commit", "-qm", "Start")
     subprocess.run(["git", "clone", "-q", "--no-local", engine, newer], check=True)
     git(newer, "checkout", "-qB", "main")
@@ -99,6 +99,13 @@ def check_upgrade(program, project, folder):
         assert "changes" in upgrade(False)["error"]["says"], "an uncommitted engine is not moved again"
         git(project, "commit", "-qam", "Newer engine")
         assert "already" in upgrade(True)["next"]
+        # A clone without its submodule: Git in the empty folder would find the game itself.
+        bare = Path(folder) / "bare"
+        subprocess.run(["git", "clone", "-q", project, bare], check=True)
+        before = git(bare, "symbolic-ref", "HEAD")
+        ran = subprocess.run([tool / "blood-3d", "upgrade"], cwd=bare, text=True, capture_output=True, timeout=60)
+        assert ran.returncode == 1 and "not checked out" in ran.stdout, ran.stdout
+        assert git(bare, "symbolic-ref", "HEAD") == before
         (newer / "core/src/json.blood").write_text("broken")
         git(newer, "commit", "-qam", "Broken")
         failed = upgrade(False)["error"]
