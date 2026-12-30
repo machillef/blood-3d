@@ -108,6 +108,10 @@ correctness. A sparse sample can miss a one-tick defect. For longer work,
 select short windows. A play call has a 180-second process deadline; after a
 failure discard any partial capture. Keep only the run directories you need.
 
+For [foot drift](sequence.md#a-moving-rig-can-still-slide), add `joints` to
+`play` and `actors.contact` to `sequence`. For [selection feedback](sequence.md#check-a-selection-in-the-player-camera),
+use `inspect:"@tracked"` and `cue` with a game field holding the selected ID.
+
 ## Check a GLB
 
 Start with the original `.glb`. No scene setup is required.

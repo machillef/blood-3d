@@ -58,6 +58,27 @@ priv const HIT: str = r##"([x, y]) => {
     const hit = document.elementFromPoint(x, y);
     return hit?.closest("button")?.innerText || hit?.id || hit?.tagName;
 }"##
+// Keep the ordinary meter, pose, camera and HUD in the comparison. Include
+// space around the border for marks drawn by a pseudo-element.
+priv const UNMARK: str = r##"track => {
+    const bars = [...document.querySelectorAll("#world-bars .wbar.marked[data-track]")];
+    const result = { marked: bars.map(el => Number(el.dataset.track)) };
+    if (!track || bars.length !== 1 || result.marked[0] !== track) return result;
+    const el = bars[0], b = el.getBoundingClientRect();
+    if (!b.width || !b.height || !el.checkVisibility({opacityProperty:true, visibilityProperty:true})) return result;
+    const pad = 2 * b.height;
+    const x = Math.max(0, Math.floor(b.left-pad)), y = Math.max(0, Math.floor(b.top-pad));
+    const right = Math.min(innerWidth, Math.ceil(b.right+pad)), bottom = Math.min(innerHeight, Math.ceil(b.bottom+pad));
+    if (right <= x || bottom <= y) return result;
+    el.classList.remove("marked");
+    el.dataset.b3dPlain = "";
+    return { ...result, box:[x,y,right-x,bottom-y] };
+}"##
+priv const REMARK: str = r##"() => {
+    const el = document.querySelector("#world-bars .wbar[data-b3d-plain]");
+    delete el.dataset.b3dPlain;
+    el.classList.add("marked");
+}"##
 // The mask is in scene pixels from the bottom left. PNGs start at the top.
 priv const OWNERS: str = r##"({ subjects, joints, omit, states }) => {
     const { rgba, ...result } = window.__B3D.inspect(subjects, { omit }), { width, height } = result;
@@ -99,7 +120,7 @@ struct Take {
     width: u64 = 1280, height: u64 = 720, reduced: bool = false, hud: bool = true
     quality: str = "", views: Vec<str> = ["lit"], clip: std.json.Value = .Null
     subjects: Vec<str> = [], without_fx: bool = false, without_actors: bool = false
-    joints: std.json.Value = .Null
+    joints: std.json.Value = .Null, cue: str = ""
     /// Leave out this node at that reported tick.
     omit: str = "", omit_tick: u64 = 0
     relight: Vec<std.json.Value> = [], ldr: bool = false, half: bool = false
@@ -122,6 +143,15 @@ fn joint_names(args: std.json.Value) -> std.json.Value fails { Fault } {
         if name.trim() == "" || name.len() > 150 || !seen.insert(name.clone()) { fail bad("joints: expected distinct names up to 150 bytes") }
     }
     names
+}
+
+fn cue_field(args: std.json.Value) -> str fails { Fault } {
+    if !has(args,"cue") { return "" }
+    let field = word(args,"cue")
+    if field.trim() == "" || field.len() > 128 || word(args,"inspect") != "@tracked" || on(args,"states") || on(args,"no-hud") {
+        fail bad("cue: supply a game field with inspect @tracked, lit pictures and the HUD")
+    }
+    field
 }
 
 /// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields, the frames and the checkpoint.
@@ -211,6 +241,18 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
                 let lit = name.replace(".png", "-light-${k + 1}.png")
                 images = (move images).put(lit, saved(dir, lit, b.screenshot(take.clip)?)?)
             }
+        }
+        if take.cue != "" {
+            let track = whole(at(state,"game"),take.cue,std.u64.MAX)
+            if track > 4294967295 { fail play_failed("cue: expected a u32 track or zero in game.${take.cue} at tick ${script.stops[i]}") }
+            let cue = b.evaluate(UNMARK,count(track))?
+            if !at(cue,"box").is_null() {
+                let name = numbered("plain",i)
+                images = (move images).put(name,saved(dir,name,b.screenshot(.Null)?)?)
+                let _ = b.evaluate(REMARK,.Null)?
+                frame = put_in(frame,"withoutMark",text(name))
+            }
+            frame = put_in(frame,"cue",put_in(cue,"field",text(take.cue)))
         }
         if take.without_fx {
             let name = numbered("quiet", i)
@@ -339,6 +381,7 @@ fn read_capture(args: std.json.Value) -> (Take, Script) needs { std.sys.Fs } fai
     wants(!has(args, "scene") || has(args, "native"), "--scene names the scene for --native")?
     if has(args, "inspect") { take.subjects = word(args, "inspect").split(",") }
     take.joints = joint_names(args)?
+    take.cue = cue_field(args)?
     let inspects = take.subjects.len() > 0
     wants(!take.subjects.contains(""), "expected node IDs in --inspect")?
     wants(!take.without_actors || inspects && !has(args, "omit"), "--without-actors needs --inspect and no --omit")?

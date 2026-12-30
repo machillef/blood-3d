@@ -140,9 +140,9 @@ through one stride. For example, in a game with a walking `hero` and a
 skin joint named `Heel`:
 
 ```sh
-blood-3d play --keys '60 w' --at 31,32,33,34,35,36,37,38,39,40 \
+build/blood-3d play --keys '60 w' --at 31,32,33,34,35,36,37,38,39,40 \
   --inspect hero --joints '["Heel"]' > build/stride.json
-blood-3d sequence "$(jq -r .sequence.report build/stride.json)" \
+build/blood-3d sequence "$(jq -r .sequence.report build/stride.json)" \
   --actors '{"contact":{"joint":"Heel","max_y":0.08,"max_drift":0.03}}'
 ```
 
@@ -157,6 +157,37 @@ or cut starts a fresh measurement. Missing or ambiguous joint evidence
 and runs with no consecutive low samples cannot pass. Use `min_visible`
 separately to require a visible actor. This does not test individual
 joint visibility or establish that a foot should be planted.
+
+### Check a selection in the player camera
+
+If the game reports one selected track in `game.focus` (zero for none)
+and uses `HudBar.marked` with the same `track`, try:
+
+```sh
+build/blood-3d play --actions '[{"pointer":[340,270],"ticks":1},{"ticks":3}]' \
+  --inspect @tracked --cue focus > build/focus.json
+build/blood-3d sequence "$(jq -r .sequence.report build/focus.json)" \
+  --actors '{"cue":"focus","min_cue":8}'
+```
+
+Use your field and a real click from your replay. In MCP pass the returned
+`sequence` arguments unchanged for the default minimum of one pixel. A run
+with no selected sample is inconclusive and returns an error.
+
+- `cue_owner` means the tracked marked bars disagree with the field,
+  including a stale mark after clearing selection.
+- `cue_actor` means the selected actor owns no opaque scene pixels in the
+  camera mask. Use `pairs` and contribution checks for a HUD covering a body.
+- `faint_cue` means the marked bar was hidden or too few display pixels
+  changed when only the marked class was removed. Compare the lit and
+  `plain-` PNGs at the same tick. The ordinary meter stays in the picture.
+
+`actors.cue.weakest` gives the smallest count during selection. This
+heuristic counts RGB changes of at least 24 in any 8-bit channel inside
+the bar's box padded by twice its height, clipped to the viewport. Nearby
+animation or CSS transitions can affect it. A displaced marker can pass.
+Check the actual picture for alignment and readability. Custom markers and
+feedback between samples are outside this check.
 
 For example, during a fixed-camera crossing an actor may pass behind a post
 for two samples. Use `{"max_occlusion":2,"anchor_rect":[0.1,0.2,0.9,0.8]}`

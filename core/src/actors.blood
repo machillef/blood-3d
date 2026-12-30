@@ -35,6 +35,8 @@ priv struct ActorReview {
     faintest: std.json.Value = .Null, contribution: f32 = 256.0
     faint_target: std.json.Value = .Null, target_gap: f32 = 256.0
     contact: Contact = Contact {}
+    cue: str = "", min_cue: u64 = 1, selections: u64 = 0
+    fewest: u64 = std.u64.MAX, weakest_cue: std.json.Value = .Null
 }
 
 priv struct Contact {
@@ -45,7 +47,7 @@ priv struct Contact {
 }
 
 priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
-    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y contact")?
+    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y contact cue min_cue")?
     for rules in [v.clone(),at(v,"contact")] {
         let .Object { keys, values } = rules else { continue }
         let seen = Set.new<str>()
@@ -62,6 +64,11 @@ priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
     }
     if !at(v,"moving_rig").is_null() && !at(v,"moving_rig").is_bool() { fail bad("actors: moving_rig must be boolean") }
     let r = ActorReview { rules: v.clone() }
+    if !at(v,"cue").is_null() || !at(v,"min_cue").is_null() {
+        r.cue = word(v,"cue")
+        if r.cue.trim() == "" { fail bad("actors: cue must name the game field holding a selected track") }
+        r.min_cue = sized(v,"min_cue",1,1,8388608)?.to_u64()
+    }
     if !at(v,"anchor_rect").is_null() {
         let rect = at(v,"anchor_rect")
         let edges = [x.to_f32() for n in items(rect) if n.as_f64() is .Some(x) && x >= 0.0 && x <= 1.0]
@@ -144,11 +151,55 @@ priv fn ActorReview.observe_contact(mut r: ActorReview, mut a: ActorSample, row:
 }
 
 priv fn ActorReview.found(mut r: ActorReview, a: ActorSample, code: str, expected: str, move observed: std.json.Value, heuristic: bool) {
+    r.issue(a.where(),code,expected,move observed,heuristic)
+}
+priv fn ActorReview.issue(mut r: ActorReview, move where: Obj, code: str, expected: str, move observed: std.json.Value, heuristic: bool) {
     r.errors += 1
     if r.findings.len() < 32 {
-        r.findings.push(a.where().put("code",text(code)).put("expected",text(expected)).put("observed",move observed)
+        r.findings.push((move where).put("code",text(code)).put("expected",text(expected)).put("observed",move observed)
             .put("level",text("error")).put("evidence",text(if heuristic { "heuristic" } else { "measured" })).done())
     }
+}
+
+/// Check one selected track against the camera mask and the contribution
+/// of its marked style to the composed page at the same simulation tick.
+priv fn review_cue(mut r: ActorReview, frame: std.json.Value, file: str, lit: image.Image, plain: Option<image.Image>) fails { Fault } {
+    let cue = at(frame,"cue")
+    let track = whole(frame,"selected",std.u64.MAX)
+    let marked = at(cue,"marked")
+    let ids = [id.as_u64() ?? 0 for id in items(marked)]
+    if word(cue,"field") != r.cue || track > 4294967295 || !marked.is_array() || ids.contains(0) {
+        fail capture_error("$file: invalid marker evidence for game.${r.cue}")
+    }
+    let matches = track > 0 && ids.len() == 1 && ids[0] == track
+    let pixels = 0u64
+    if plain is .Some(p) {
+        let b = [v.as_u64() ?? std.u64.MAX for v in items(at(cue,"box"))]
+        if !matches || b.len() != 4 { fail capture_error("$file: unexpected marker comparison") }
+        let box = PixelBox { x: b[0], y: b[1], w: b[2], h: b[3] }
+        let width = lit.w.to_u64()
+        if !inside_image(box,width,lit.h.to_u64()) { fail capture_error("$file: marker box outside the picture") }
+        for y in box.y..box.y+box.h { for x in box.x..box.x+box.w {
+            let i = 4*(y*width+x)
+            if color_gap(lit,i,p,i) >= 24 { pixels += 1 }
+        } }
+    } else if !at(cue,"box").is_null() { fail capture_error("$file: missing ordinary bar comparison") }
+    if track == 0 && ids.len() == 0 { return }
+    let visible = 0u64
+    for a in r.last { if a.track == track { visible = a.seen } }
+    let where = obj().put("image",text(file)).put("track",count(track)).put("tick",at(frame,"tick"))
+    let observed = obj().put("field",text(r.cue)).put("marked",marked).put("scenePixels",count(visible)).put("changedPixels",count(pixels))
+        .put("displayBox",at(cue,"box")).put("withoutMark",at(frame,"withoutMark")).done()
+    if track > 0 {
+        r.selections += 1
+        if pixels < r.fewest {
+            r.fewest = pixels
+            r.weakest_cue = joined(where.clone().done(),observed)
+        }
+    }
+    if !matches { r.issue(move where,"cue_owner","marked track matches game.${r.cue}",move observed,false) }
+    else if visible == 0 { r.issue(move where,"cue_actor","selected actor visible in camera mask",move observed,false) }
+    else if pixels < r.min_cue { r.issue(move where,"faint_cue","at least ${r.min_cue} changed display pixels",move observed,true) }
 }
 
 /// Difference of displayed colours, in 8-bit channel levels. The strongest
@@ -214,12 +265,8 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
     }
     for track in r.required {
         if ids.contains("track:$track") { continue }
-        r.errors += 1
-        if r.findings.len() < 32 {
-            r.findings.push(obj().put("tick",count(tick)).put("track",count(track)).put("image",text(file))
-                .put("code",text("missing_track")).put("expected",text("one inspected subject with this ID"))
-                .put("observed",count(0)).put("level",text("error")).put("evidence",text("measured")).done())
-        }
+        r.issue(obj().put("tick",count(tick)).put("track",count(track)).put("image",text(file)),
+            "missing_track","one inspected subject with this ID",count(0),false)
     }
     let squares = Squares { row: Vec.filled(w+1,(0u32,0u64)), diagonal: (0,0) }
     for y in 0..h {
@@ -400,6 +447,7 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
         k if k == "visibility" || k == "visible_fraction" => "Check hidden flags and the isolated mask before looking at the camera and depth blockers."
         k if k == "faint_target" => "Inspect the composed target under HUD and effects."
         k if k == "contact_drift" => "Check the contact height and compare joint and body travel on a straight path and a bend."
+        k if k == "cue_owner" || k == "cue_actor" || k == "faint_cue" => "Compare the selected track, camera mask and marked bar with the ordinary bar at the same tick."
         _ => "Inspect the first affected tick and adjacent frames against the game rules."
     }
     let out = obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
@@ -409,6 +457,10 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
         .put("leastContribution",r.faintest.clone()).put("leastTargetContribution",r.faint_target.clone())
         .put("weakestEdge",r.weakest.clone()).put("errors",count(r.errors)).put("findings",list(r.findings.clone()))
     let c = r.contact
+    if r.cue != "" {
+        if r.selections == 0 { fail bad("cue: no selected track sampled in game.${r.cue}") }
+        out = (move out).put("cue",obj().put("activeSamples",count(r.selections)).put("weakest",r.weakest_cue.clone()).done())
+    }
     if c.joint != "" {
         if c.pairs == 0 { fail bad("contact: no consecutive low samples. Check joint, track, max_y, cuts and tick spacing.") }
         out = (move out).put("contact",obj().put("samples",count(c.samples)).put("planted",count(c.planted)).put("pairs",count(c.pairs))

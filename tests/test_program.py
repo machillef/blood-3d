@@ -1366,6 +1366,32 @@ class Sequence(Program):
         self.report.write_text(json.dumps(report))
         self.assertIn("--without-actors", self.both(ok=False, actors=dict(min_target_contribution=1))["error"]["says"])
 
+    def test_selection_must_change_the_marked_bar_in_the_composed_picture(self):
+        report = self.capture([10, 11, 12], lambda i, x, y: (120, 80, 50))
+        for i, frame in enumerate(report["frames"]):
+            actor = dict(node="pilot", track=7, maskColor="#ff0000", visible=1, isolated=1,
+                         submitted=1, world=[0]*3, rotation=[0]*3, scale=[1]*3)
+            mask = f"ids-{i:04}.png"
+            frame.update(coverage=dict(width=1, height=1, subjects=[actor], mask=mask),
+                         game=dict(focus=7 if i else 0), cue=dict(field="focus", marked=[7] if i else []))
+            images = {mask: png(1, 1, lambda x, y: (255, 0, 0))}
+            if i:
+                frame["cue"]["box"] = [2, 0, 4, 1]
+                frame["withoutMark"] = f"plain-{i:04}.png"
+                # Only the second selection changes pixels inside the marker box.
+                images[frame["withoutMark"]] = png(12, 8, lambda x, y: (20 if i == 2 or y else 120, 80, 50))
+            for name, data in images.items():
+                (self.dir / name).write_bytes(data)
+                report["imageSha256"][name] = hashlib.sha256(data).hexdigest()
+        self.report.write_text(json.dumps(report))
+        actors = dict(cue="focus", min_cue=4)
+        result = self.both(actors=actors)["actors"]
+        self.assertEqual(result["cue"]["activeSamples"], 2)
+        issue, = result["findings"]
+        self.assertEqual((issue["code"], issue["tick"], issue["observed"]["scenePixels"]), ("faint_cue", 11, 1))
+        (self.dir / "plain-0001.png").write_bytes((self.dir / "plain-0002.png").read_bytes())
+        self.assertIn("SHA-256", self.both(ok=False, actors=actors)["error"]["says"])
+
     def test_unusable_reports_and_leftover_images(self):
         report = self.capture([2, 4, 6], lambda i, x, y: (i, i, i))
         for text in ('{"incomplete":true}', '{"frames":', json.dumps(report).replace('"tick": 2', '"tick": 1, "tick": 2'),

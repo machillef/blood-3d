@@ -4,7 +4,7 @@ namespace b3d
 
 @derive(Copy)
 priv struct PixelBox { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
-priv fn PixelBox.inside(b: PixelBox, w: u64, h: u64) -> bool {
+priv fn inside_image(b: PixelBox, w: u64, h: u64) -> bool {
     b.x < w && b.y < h && b.w > 0 && b.h > 0 && b.w <= w - b.x && b.h <= h - b.y
 }
 priv fn PixelBox.json(b: PixelBox) -> std.json.Value { list([count(b.x), count(b.y), count(b.w), count(b.h)]) }
@@ -42,7 +42,9 @@ priv struct Capture {
     ticks: Vec<u64>, digests: Map<str, str>, clip: PixelBox, html: str, replay: str
     inspected: Vec<std.json.Value> = []
 }
-priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails { Fault } {
+priv fn capture(path: str, rules: std.json.Value) -> Capture needs { std.sys.Fs } fails { Fault } {
+    let actors = !rules.is_null()
+    let field = word(rules,"cue")
     let doc = try { std.json.Doc.parse_bytes(capture_bytes(path, 16777216)?)? } catch {
         std.json.Bad { at, .. } => fail capture_error("$path is not valid JSON near byte $at")
         _ => ?
@@ -78,7 +80,15 @@ priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails {
                 fail capture_error("tick $tick: expected $mask")
             }
             let evidence = obj().put("tick",count(tick)).put("coverage",c.to_value())
-            for (key,prefix) in [("withoutFx","quiet-"),("withoutActors","absent-")] {
+            if field != "" {
+                let .Some(game) = frame.get("game") else { fail capture_error("tick $tick: missing game state") }
+                let .Some(cue) = frame.get("cue") else { fail capture_error("tick $tick: recapture with --cue $field") }
+                capture_object(game,"game at tick $tick")?
+                capture_object(cue,"cue at tick $tick")?
+                let .Some(track) = game.get(field) else { fail capture_error("tick $tick: missing game.$field") }
+                evidence = (move evidence).put("selected",track.to_value()).put("cue",cue.to_value())
+            }
+            for (key,prefix) in [("withoutFx","quiet-"),("withoutActors","absent-"),("withoutMark","plain-")] {
                 let .Some(q) = frame.get(key) else { continue }
                 let name = lit_png(i).replace("lit-",prefix)
                 if (q.as_str() ?? "") != name { fail capture_error("tick $tick: expected $name") }
@@ -100,7 +110,7 @@ priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails {
         let box = c.to_value()
         clip = PixelBox { x: whole(box, "x", width), y: whole(box, "y", height), w: whole(box, "width", 0), h: whole(box, "height", 0) }
     }
-    if !clip.inside(width, height) || clip.w * clip.h > 8388608 { fail capture_error("capture must lie inside the viewport and have at most 8388608 pixels") }
+    if !inside_image(clip,width,height) || clip.w * clip.h > 8388608 { fail capture_error("capture must lie inside the viewport and have at most 8388608 pixels") }
 
     let html = if root.get("htmlSha256") is .Some(d) { d.as_str() ?? "" } else { "" }
     let replay = if root.get("replaySha256") is .Some(d) { d.as_str() ?? "" } else { "" }
@@ -119,7 +129,7 @@ priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails {
         let name = field.key_str()
         if !name.ends_with(".png") || name.contains("-light-") { continue }
         if name.starts_with("lit-") { pictures += 1 }
-        else if !actors || !(name.starts_with("ids-") || name.starts_with("quiet-") || name.starts_with("absent-")) { continue }
+        else if !actors || !(name.starts_with("ids-") || name.starts_with("quiet-") || name.starts_with("absent-") || name.starts_with("plain-")) { continue }
         if digests.contains(name) { fail capture_error("duplicate imageSha256 for $name") }
         digests.insert(name, field.value.as_str() ?? "")
     }
@@ -212,6 +222,10 @@ priv fn measure(c: Capture, dir: str, box: PixelBox, side: u64, cut: [bool], hel
             let quiet: Option<image.Image> = if word(frame,"withoutFx") == "" { .None } else { .Some(c.png(dir,i,name.replace("lit-","quiet-"))?) }
             let absent: Option<image.Image> = if word(frame,"withoutActors") == "" { .None } else { .Some(c.png(dir,i,name.replace("lit-","absent-"))?) }
             review_actors(mut actors,frame,name,lit,mask,quiet,absent,cut[i],held[i])?
+            if actors.cue != "" {
+                let plain: Option<image.Image> = if word(frame,"withoutMark") == "" { .None } else { .Some(c.png(dir,i,numbered("plain",i))?) }
+                review_cue(mut actors,frame,name,lit,plain)?
+            }
         }
         let now = lit.pixels
         let (mean, contrast) = box.levels(width, now)
@@ -339,7 +353,7 @@ fn sequence_reply(args: std.json.Value) -> Reply needs { std.sys.Fs } fails { Fa
     let path = word(args, "report")
     let stamp = stamp_of(path)
     let actors = at(args,"actors")
-    let c = capture(path,!actors.is_null())?
+    let c = capture(path,actors)?
     let expect = limits(args)?
     let html_pinned = args.get_view("html_sha256").is_some()
     if html_pinned && word(args, "html_sha256") != c.html { fail capture_error("htmlSha256 differs from the expected build") }
@@ -362,7 +376,7 @@ fn sequence_reply(args: std.json.Value) -> Reply needs { std.sys.Fs } fails { Fa
         let b = [v.as_u64() ?? std.u64.MAX for v in items(at(args, "box"))]
         if b.len() != 4 { fail bad("sequence: box must be [x,y,width,height]") }
         box = PixelBox { x: b[0], y: b[1], w: b[2], h: b[3] }
-        if !box.inside(c.clip.w, c.clip.h) { fail bad("sequence: box must be in whole pixels inside the ${c.clip.w}x${c.clip.h} picture") }
+        if !inside_image(box,c.clip.w,c.clip.h) { fail bad("sequence: box must be in whole pixels inside the ${c.clip.w}x${c.clip.h} picture") }
     }
     let side = sized(args, "tile", 32, 4, 8192)?.to_u64()
     let cuts = items(at(args, "cuts"))
