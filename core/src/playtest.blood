@@ -242,7 +242,16 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
             stops.push(stops[stops.len() - 1] + whole(step, "ticks", 0))
         }
         if !plan.is_null() {
-            if has(plan,"goal") { check_goal(plan,args)? }
+            if has(plan,"diagnose") {
+                known(plan,"explore","diagnose steps ticks budget seed fields reset shortcuts")?
+                if !on(plan,"diagnose") || has(args,"load") || has(args,"save") || has(args,"omit") || has(args,"no-hud") {
+                    fail bad("explore: use diagnose:true in a fresh game with its HUD")
+                }
+                let _ = sized(plan,"budget",48,1,128)?
+                if has(plan,"reset") && !page_key(word(plan,"reset")) { fail bad("explore: reset needs a supported key") }
+                let rule = at(args,"progress")
+                if has(rule,"step") || has(rule,"track") { fail bad("diagnose: supply a progress rule on a button or shortcut without a fixed step") }
+            } else if has(plan,"goal") { check_goal(plan,args)? }
             else { known(plan,"explore","steps ticks seed keys routes fields targets shortcuts then_keys")? }
             let seen = Set.new<str>()
             if plan is .Object { keys, values } {
@@ -250,12 +259,13 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
                     if !seen.insert(keys.get(i).clone()) || values.get(i).is_null() { fail bad("explore: null or repeated field") }
                 }
             }
-            let steps = sized(plan,"steps",if has(plan,"goal") { 16-pages.len() } else { 4 },1,16)?.to_u64()
+            let steps = sized(plan,"steps",if has(plan,"goal") { 16-pages.len() } else if on(plan,"diagnose") { 8 } else { 4 },1,16)?.to_u64()
             let ticks = sized(plan,"ticks",1,1,600)?.to_u64()
             let routes = sized(plan,"routes",1,1,6)?.to_u64()
             let tail = at(plan,"then_keys")
             if !tail.is_null() && !tail.is_array() { fail bad("explore: then_keys needs a list of supported keys") }
             let total = pages.len() + steps + tail.len()
+            if has(plan,"diagnose") && total>15 { fail bad("diagnose: leave room for one wait after the last decision") }
             if total > 16 || total * routes > 48 { fail bad("explore: keep all inputs within 16 per route and 48 total") }
             for v in items(tail) {
                 if !page_key(v.as_str() ?? "") { fail bad("explore: unsupported key in then_keys") }
@@ -397,6 +407,7 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
         if !retry.is_null() { result = (move result).put("unchangedClick",retry) }
         result = (move result).put("replay",repeat)
         if !at(report,"search").is_null() { result = (move result).put("search",at(report,"search")) }
+        if has(report,"diagnosis") { result=(move result).put("diagnosis",at(report,"diagnosis")) }
         if !at(report,"walk").is_null() { result = (move result).put("walk",at(report,"walk")) }
         if has(report,"timing") { result = (move result).put("timing",at(report,"timing")) }
         if !at(report,"progress").is_null() { result = (move result).put("progress",at(report,"progress")) }

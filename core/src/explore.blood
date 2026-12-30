@@ -147,6 +147,8 @@ fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, tak
               needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     let (script,search) = if has(requested.explore,"goal") {
         find_route(program,flags,vars,deadline,take,requested,html,url,dir)?
+    } else if on(requested.explore,"diagnose") {
+        diagnose(program,flags,vars,deadline,take,requested,html,url,dir)?
     } else { (requested.clone(),std.json.Value.Null) }
     let walk = Walk {}
     let routes: Vec<std.json.Value> = []
@@ -252,7 +254,10 @@ fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, tak
     if !script.timing.is_null() {
         main = put_in(main,"timing",probe_timing(program,flags,vars,deadline,take,script,first,html,url,dir,stamp)?)
     }
-    if !search.is_null() {
+    if on(requested.explore,"diagnose") {
+        let summary=classify(search,first,at(main,"progress"))
+        main=put_in(put_in(main,"explore",requested.explore.clone()),"diagnosis",summary)
+    } else if !search.is_null() {
         let verified = same_json(at(search,"expected"),at(first[first.len()-1],"game"))
         let summary = put_in(search,"reproduced",flag(verified))
         if !verified { summary = put_in(summary,"status",text("replayDiverged")) }

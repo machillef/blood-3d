@@ -300,10 +300,17 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         # Find the restart without supplying the label. A fresh replay must
         # agree with the walk on the three selected game-state samples.
         found = call("play", actions=[{"ticks": 300}], states=True,
-                     explore={"goal": {"phase": "play"}, "steps": 1, "budget": 1})
+                     explore={"goal": {"phase": "play"}, "steps": 1, "budget": 1, "adaptive": True})
         assert found["search"]["status"] == "met" and found["search"]["reproduced"], found
         compared = call("sequence", report=found["report"], compare={"report": retry["report"], "fields": ["phase"]})
         assert compared["samples"] == 3 and compared["differentSamples"] == 0, compared
+        # Deliberately ask for the wrong contract. The change must happen
+        # on input and remain absent in the independent idle control.
+        diagnosed = call("play", actions=[{"ticks": 300}], states=True,
+                         explore={"diagnose": True, "steps": 1, "budget": 1},
+                         progress={"click": "Play again", "field": "phase", "stable": True, "within": 1})
+        assert diagnosed["diagnosis"]["status"] == "contractViolation", diagnosed
+        assert diagnosed["diagnosis"]["reproduced"] and not diagnosed["progress"]["idle"]["changed"], diagnosed
         preview, = program.mcp([("sequence", {**live["sequence"], "preview": 435})])
         assert preview["content"][1]["mimeType"] == "image/jpeg", preview["content"][0]
         # A state-only replay over an old directory must not endorse stale pictures.

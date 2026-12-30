@@ -186,6 +186,49 @@ lead. Its `replay` ends just after the first click. Confirm that a response
 was expected and allow for delays. Remove unrelated actions and shorten
 waits only if the same precondition and failure recur.
 
+### Investigate the controls without a route
+
+Use a fresh HUD. An optional `actions` prefix can bring up the first
+buttons. Only set `reset` if one key restores the opening in one tick.
+Without it each branch starts in a separate browser profile.
+
+```sh
+build/blood-3d play --states \
+  --explore '{"diagnose":true,"steps":8,"ticks":90,"budget":48}' > build/probe.json
+jq '{diagnosis,replay}' build/probe.json
+jq '.replay.actions' build/probe.json | build/blood-3d play --actions -
+```
+
+Use the same `explore` object with MCP `play` or CLI `capture` on an
+offline page. Check `diagnosis.status`, `reproduced` and the two action
+lists in `witness` and `reference` when present.
+
+* The search tries different captions and pairs of enabled buttons.
+  If a timed action returns a counter to its opening value, it looks
+  for a larger excursion and tries the action again. It samples after
+  one tick and after the selected window. If controls disappear, it
+  allows a second window of idle time. See `probes`, `delayed` and `retry`.
+* A `hypothesis` needs two reproducible paths. Look for a transition
+  still in its entered state after waiting, a phrase in the control
+  label that stopped matching a previously observed result, or an
+  unchanged click that responds to its advertised shortcut. Use
+  `shortcuts:true` to also test responsive buttons against one-tick taps.
+  Caption matching uses literal space-delimited text with ASCII case
+  folding. Intentional endings, timing and context can explain a contrast.
+* To check an actual requirement, add a separate `progress` rule, e.g.
+  `{"click":"Open","field":"mode","to":"inside","within":90}`.
+  The search chooses the step. Use a click prefix or advertised key.
+  A `contractViolation` requires the per-tick input and idle replays
+  described below. Check `progress.status` for the sampled step.
+  The contract comes from the caller, never from the inferred contrasts.
+* A divergent replay or an `inconclusive` search cannot certify a build.
+  No visible buttons, hidden controls, omitted fields or a slow transition
+  can limit coverage. Use the goal search for held keys and movement.
+  Defaults above allow up to 15 inputs including any prefix plus one
+  final wait. Budget counts new choices, taps and extra waits, up to 128.
+  Prefix replays, a backwards deletion pass and clean confirmations
+  cost extra. Check `stop`, `reductionTrials` and `plannedTicks`.
+
 ### Search for an observed outcome
 
 Start with one observation. Choose scalar `game` fields and controls the
@@ -220,6 +263,13 @@ documented reset key.
   Search keeps shorter arrivals at the same controls, score and selected
   state. Without `fields` it uses all of `game`. Omitting a changing clock
   can save work or conflate different timing windows.
+* Add `adaptive:true` to compare sibling choices early and keep alternate
+  paths available when a preference stalls or the route approaches the
+  input limit. A retry balances preferences by their observed ranges,
+  still preferring more satisfied goals. Inspect `search.retry` for the
+  partial path. With explicit `keys` and no `holds`, the search tries
+  the chosen `ticks`, half and double within 1–600 ticks. It offers a
+  wait of the original duration unless given specific waits.
 * Each branch replays from the opening in a new browser profile unless
   `reset` names a key that restores the initial `game` in one tick. This
   shortcut cannot rule out hidden state. The final result always comes
