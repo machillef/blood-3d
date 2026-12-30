@@ -1,0 +1,490 @@
+/// The built program through its command line, its MCP server and its log. See program_tests.blood for how to run them.
+namespace b3d
+
+/// A program that is still running, read one line at a time.
+struct Talk { child: std.sys.IoChild, inbox: std.bytes.Bytes }
+fn Bench.talk(b: Bench, args: [str]) -> Talk needs { std.sys.Process } fails { std.sys.IoError } { Talk { child: std.sys.spawn_io(b.words(b.program, args), std.sys.SpawnOptions.piped())?, inbox: std.bytes.Bytes.new() } }
+/// The next line as JSON. It must come within a minute.
+fn Talk.line(mut t: Talk) -> std.json.Value fails { std.sys.IoError } {
+    while std.bytes.find_byte_opt(t.inbox.view_of(), 10).is_none() { if t.child.read_stdout_within(mut t.inbox, 60 * SECOND)? == 0 { return .Null } }
+    let end = std.bytes.find_byte_opt(t.inbox.view_of(), 10) ?? 0
+    let v = js(std.text.from_utf8_lossy(t.inbox.view_range(0, end)))
+    t.inbox.consume(end + 1)
+    v
+}
+fn Talk.stop(move t: Talk) needs { std.sys.Process } { let Talk { child, .. } = move t; child.abort() }
+/// The game next to the program, with these arguments.
+fn Bench.game(b: Bench, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let all: Vec<str> = ["--scene", "games/lamplighter/scene.json"]
+    for a in args { all.push(a.clone()) }
+    run_to_end(b.words(beside(folder(b.program), "lamplighter"), all))?
+}
+
+@tag("program")
+test "program: seeking a storm matches stepping it through MCP" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let changes = "{'do':'add','id':'sea','shape':{'kind':'water','size':[6,5],'seed':27}},{'do':'add','id':'rain','shape':{'kind':'rain','drops':80,'splash':0.17},'material':{'opacity':0.4}},{'do':'add','id':'tree','shape':{'kind':'tree','height':2},'position':[-1,0,-1]},{'do':'add','id':'case','shape':{'kind':'box'},'fracture':{'tick':12,'seed':8}},{'do':'add','id':'arc','shape':{'kind':'bolt','forks':4},'rotation':[-90,0,0]},{'do':'camera','eye':[0,0.5,4],'target':[0,0.5,0],'fov':30,'intro':{'from':{'eye':[3,2,5]},'via':[[1,2,4]],'ticks':70}},{'do':'environment','floor':{'show':false}}"
+        b.start(changes)?
+        let shot = b.draw(Photo { name: "seek.png", passes: 2, tick: .Some(31) })?
+        assert(shot != b.draw(Photo { name: "start.png", passes: 2 })?)
+        let other = "${b.dir}/other.json"
+        let calls = [("open", quoted("{'scene':'$other','new':true}")), ("edit", quoted("{'scene':'$other','changes':[$changes]}")), ("step", quoted("{'scene':'$other','ticks':31}")), ("render", quoted("{'scene':'$other','width':160,'height':96,'passes':2,'out':'${b.dir}/step.png'}"))]
+        for r in b.mcp(calls)? { std.test.assert_msg(at(r, "isError").as_bool() != .Some(true), said(r).encode()) }
+        assert(std.sys.Fs.read("${b.dir}/step.png")? == shot)
+        let _ = b.cli("step --ticks 31")?
+        assert(std.sys.Fs.read_text(other)? == std.sys.Fs.read_text(b.scene)?)
+    }
+}
+
+const DOOR_STEPS: [(str, str); 16] = [
+    ("open", "'new':true,'name':'two doors'")
+    ("add", "'id':'rock','shape':{'kind':'model','file':'rock.glb'},'scale':2,'bone_offsets':[{'bone':'rock','rotation':[0,19,0]}],'reflection_box':{'center':[0,1,0],'size':[8,3,6]}")
+    ("add", "'id':'spring','shape':{'kind':'plane','size':[2,3]},'position':[6,0,1],'material':{'water':{'filter':'#4795ad','caustics':0.38},'mirror_y':0.0}")
+    ("add", "'id':'top','shape':{'kind':'box','size':[0.3,0.3,0.3],'bevel':0.03},'on':'rock','material':{'prism':{'ior':1.5,'filter':'#cdeeff'}},'motion':[{'kind':'spin','amount':90}]")
+    ("edit", "'changes':[{'do':'transform','id':'top','turn':[0,10,0]},{'do':'update','id':'rock','material':{'color':'#667788','silhouette':'#ff9748','silhouette_priority':true}},{'do':'add','id':'ball','shape':{'kind':'sphere','radius':0.5},'material':{'color':'#e02020'}},{'do':'transform','id':'ball','move':[2,1,0]},{'do':'update','id':'ball','material':{'translucency':0.3,'transmission_color':'#d07744','clearcoat':0.8,'coat_roughness':0.2}}]")
+    ("camera", "'fit':'scene','azimuth':40,'aperture':0.16,'focus':6")
+    ("light", "'id':'sun','elevation':25,'shadow_center':[1,0,0],'shadow_radius':4")
+    ("light", "'id':'firefly','parent':'top','position':[1,1,1],'range':3,'shadows':false,'spot':{'direction':[0,-2,1],'inner':8,'outer':16}")
+    ("light", "'id':'firefly','spot':{'outer':28}")
+    ("environment", "'fog':[8,40],'look':'filmic','bloom':2,'floor':{'roughness':0.2},'bloom_threshold':1.2,'contrast':1.1,'warmth':-0.3,'saturation':0.9,'probe':1,'contact':0.5,'haze':0.01,'haze_height':2.6,'clouds':0.4")
+    ("step", "'ticks':45"), ("validate", ""), ("inspect", ""), ("remove", "'id':'ball'")
+    ("render", "'width':200,'height':120,'passes':8"), ("turnaround", "'width':80,'height':60,'passes':4")
+]
+/// The answers and the files of all steps, with the folder and the time taken out.
+fn Bench.door(b: Bench, home: str, mcp: bool) -> (str, Vec<Vec<u8>>) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(home)?
+    let _ = std.sys.Fs.copy_file("$ART/rock.glb", "$home/rock.glb")?
+    let calls: Vec<(str, std.json.Value)> = []
+    for (name, args) in DOOR_STEPS {
+        let more = if name == "render" || name == "turnaround" { ",'out':'$home/$name.png'" } else { "" }
+        calls.push((name.clone(), quoted("{'scene':'$home/s.json'$more${if args == "" { "" } else { "," }}$args}")))
+    }
+    // The last one fails, since the name is taken.
+    calls.push(("add", quoted("{'scene':'$home/s.json','id':'top'}")))
+    let answers: Vec<str> = []
+    if mcp {
+        let results = b.mcp(calls)?
+        for r in results { answers.push(merged(said(r), quoted("{'stats':null}")).encode()) }
+        expect_json(at(results[14], "content"), "[{'type':'text'},{'type':'image'}]")
+        expect_json(results[calls.len() - 1], "{'isError':true}")
+    } else {
+        for i in 0..calls.len() {
+            let words: Vec<str> = [calls[i].0.clone(), "$home/s.json"]
+            words.append_move(options(merged(calls[i].1, quoted("{'scene':null}"))))
+            answers.push(merged(b.raw(words, "", i + 1 < calls.len())?, quoted("{'stats':null}")).encode())
+        }
+    }
+    let files = [std.sys.Fs.read("$home/$f")? for f in ["s.json", "render.png", "turnaround.png"]]
+    (std.text.join(answers, "\n").replace(home, ""), files)
+}
+@tag("program")
+test "program: MCP and the command line do the same" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let (mine, my_files) = b.door("${b.dir}/cli", false)?
+        let (theirs, their_files) = b.door("${b.dir}/mcp", true)?
+        std.test.assert_eq_str("answers", mine, theirs)
+        std.test.assert_msg(my_files == their_files, "the scene file and both pictures are the same, byte for byte")
+        let paint = [at(n, "material") for n in items(at(js(std.text.from_utf8_lossy(my_files[0])), "nodes")) if word(n, "id") == "rock"]
+        expect_json(paint[0], "{'silhouette':'#ff9748','silhouette_priority':true}")
+    }
+}
+
+@tag("program")
+test "program: help names every tool" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let help = run_to_end(b.words(b.program, ["--help"]))?.stdout
+        for example in ["inspect actor.glb", "render scene.json", "sequence report.json"] { assert(help.contains("blood-3d $example")) }
+        let list = "${hello("2025-11-25")}{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}\n"
+        let listed = items(at(at(js(run_to_end(b.words(b.program, ["mcp"]), list)?.stdout.split("\n")[1]), "result"), "tools"))
+        assert(listed.len() == 16)
+        let by_name = Map.new<str, std.json.Value>()
+        for t in listed {
+            std.test.assert_msg(help.contains("\n  ${word(t, "name")} "), word(t, "name"))
+            by_name.insert(word(t, "name"), t.clone())
+        }
+        expect_json(by_name.get("play")?, "{'annotations':{'readOnlyHint':false}}")
+        for name in ["add", "update"] {
+            assert(run_to_end(b.words(b.program, ["guide", "--topic", name.clone()]))?.stdout.contains("silhouette_priority"))
+            assert(run_to_end(b.words(b.program, [name.clone(), "--help"]))?.stdout.contains("silhouette_priority"))
+        }
+        let sequence = at(by_name.get("sequence")?, "inputSchema")
+        expect_json(sequence, "{'required':['report'],'properties':{'expect':{'type':'object'},'box':{'type':'array'}}}")
+        let usage = run_to_end(b.words(b.program, ["sequence", "--help"]))?.stdout
+        assert(usage.starts_with("blood-3d sequence REPORT") && usage.contains("min_target_contribution"))
+        assert(word(at(at(sequence, "properties"), "actors"), "description").contains("min_target_contribution"))
+        if at(sequence, "properties") is .Object { keys, .. } { for i in 0..keys.len() { std.test.assert_msg(usage.contains("\n  ${keys.get(i)} "), keys.get(i)) } }
+        for (name, first, second) in [("watch", "times number", "passes number"), ("view", "frames number", "Drag to turn"), ("pace", "frames number", "rays flag")] {
+            for flag in ["--help", "-h"] {
+                let o = run_to_end(b.words(b.program, [name.clone(), flag.clone()]))?
+                std.test.assert_msg(exit_code(o) == 0 && o.stdout.starts_with("blood-3d $name SCENE") && o.stdout.contains(first) && o.stdout.contains(second), o.stdout)
+            }
+        }
+    }
+}
+
+/// Each reply must arrive while stdin stays open, not when it closes.
+@tag("program")
+test "program: MCP replies before stdin closes" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let t = b.talk(["mcp"])?
+        defer Talk.stop(move t)
+        t.child.write_all(std.bytes.of_str(hello("2025-11-25")))?
+        expect_json(t.line()?, "{'id':0,'result':{'protocolVersion':'2025-11-25','serverInfo':{'name':'blood-3d'}}}")
+        t.child.write_all(std.bytes.of_str(tool_call(1, "guide", quoted("{}"))))?
+        let reply = t.line()?
+        expect_json(reply, "{'id':1}")
+        let result = at(reply, "result")
+        assert(at(result, "isError").as_bool() != .Some(true))
+        assert(word(at(result, "content").at(0) ?? .Null, "text").contains("Y is up"))
+        t.child.close_stdin()
+        assert(t.child.wait_within(10 * SECOND)? is .Some(.Code { code: 0 }))
+    }
+}
+
+/// The rules of sequence are in sequence_tests.blood. This is only the way to them, on real files.
+@tag("program")
+test "program: sequence answers the same through both doors" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let hashes: Vec<str> = []
+        for i in 0u64..3 {
+            let png = paint(12, 8) { _, _ => grey([40u8, 90, 40][i]) }
+            hashes.push("'${lit_png(i)}':'${digest(png)}'")
+            std.sys.Fs.write("${b.dir}/${lit_png(i)}", png)?
+        }
+        let report = "${b.dir}/report.json"
+        std.sys.write_text(report, quoted("{'viewport':[12,8],'htmlSha256':'${"a".repeat(64)}','frames':[{'tick':3},{'tick':4},{'tick':5}],'imageSha256':{${std.text.join(hashes, ",")}}}").encode())?
+        let words = ["sequence", report.clone(), "--expect", "{\"max_pop\":49}"]
+        let call = ("sequence", quoted("{'report':'$report','expect':{'max_pop':49}}"))
+        let mine = b.raw(words)?
+        expect_json(mine, "{'errors':1,'metrics':{'max_pop':{'value':50,'tick':4}}}")
+        let theirs = b.mcp([call.clone()])?[0]
+        assert(at(theirs, "isError").as_bool() != .Some(true) && said(theirs).encode() == mine.encode())
+        std.sys.Fs.write("${b.dir}/${lit_png(1)}", std.sys.Fs.read("${b.dir}/${lit_png(0)}")?)?
+        let refused = b.raw(words, "", false)?
+        expect_json(refused, "{'error':{'code':'bad_capture'}}")
+        let refused_too = b.mcp([call])?[0]
+        assert(at(refused_too, "isError").as_bool() == .Some(true) && said(refused_too).encode() == refused.encode())
+    }
+}
+
+/// The same bench, with a usage log of its own.
+fn Bench.logged(b: Bench) -> Bench {
+    let vars = Map.new<str, str>()
+    for (k, v) in b.vars.entries() { if !k.starts_with("BLOOD_3D_") { vars.insert(k.clone(), v.clone()) } }
+    vars.insert("XDG_STATE_HOME", "${b.dir}/state")
+    Bench { vars, ..b.clone() }
+}
+fn Bench.having(b: Bench, key: str, value: str) -> Bench { let c = b.clone(); c.vars.insert(key.clone(), value.clone()); c }
+fn Bench.log(b: Bench) -> str { "${b.dir}/state/blood-3d/usage.jsonl" }
+fn Bench.logs(b: Bench) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } { [js(l) for l in std.sys.Fs.read_text(b.log())?.lines() if l != ""] }
+
+@tag("program")
+test "program: both doors write the same private lines" {
+    provide { std.sys.Host } {
+        let b = bench()?.logged()
+        defer b.clear()
+        let start = std.sys.Clock.wall().ns / 1000000
+        let steps = [("open", "{'new':true}", ""), ("validate", "{}", ""), ("add", "{'nope':'1'}", "bad_argument"), ("open", "{'new':true}", "scene_exists"), ("private words", "{}", "bad_command"), ("guide", "{}", "")]
+        let want: Vec<str> = []
+        let calls: Vec<(str, std.json.Value)> = []
+        for (name, args, err) in steps {
+            let words: Vec<str> = [name.clone()]
+            if name != "guide" { words.push(b.scene.clone()) }
+            words.append_move(options(quoted(args)))
+            let o = run_to_end(b.words(b.program, words))?
+            std.test.assert_msg(exit_code(o) == (if err == "" { 0 } else { 1 }), o.stdout)
+            want.push("cli ${if err == "bad_command" { "unknown" } else { name }} ${err == ""} $err")
+            if err != "bad_command" { calls.push((name.clone(), if name == "guide" { quoted(args) } else { merged(quoted(args), quoted("{'scene':'${b.scene}'}")) })) }
+        }
+        for (name, _, err) in steps { if err != "bad_command" { want.push("mcp $name ${err == ""} $err") } }
+        std.sys.Fs.remove(b.scene)?
+        let _ = b.mcp(calls)?
+        let unknown = run_to_end(b.words(b.program, ["mcp"]), "${hello("2025-11-25")}${tool_call(1, "private words", quoted("{}"))}")?
+        expect_json(js(unknown.stdout.split("\n")[1]), "{'error':{'code':-32602}}")
+        let rows = b.logs()?
+        std.test.assert_eq_str("log", std.text.join(["${word(r, "surface")} ${word(r, "cmd")} ${at(r, "ok").encode()} ${word(r, "err")}" for r in rows], "\n"), std.text.join(want, "\n"))
+        let end = std.sys.Clock.wall().ns / 1000000
+        for r in rows {
+            if r is .Object { keys, .. } { assert(std.text.join([keys.get(i).clone() for i in 0..keys.len()], " ") == "ts tool surface cmd ms ok err") }
+            let ts = at(r, "ts").as_i64() ?? 0
+            assert(start - 1 <= ts && ts <= end + 1 && whole(r, "ms", 60000) < 60000)
+        }
+        let body = std.sys.Fs.read_text(b.log())?
+        assert(!body.contains("private") && !body.contains(b.dir))
+        assert(std.sys.Fs.stat(folder(b.log()))?.mode & 511 == 448 && std.sys.Fs.stat(b.log())?.mode & 511 == 384)
+    }
+}
+
+@tag("program")
+test "program: the log can be turned off or moved" {
+    provide { std.sys.Host } {
+        let b = bench()?.logged()
+        defer b.clear()
+        let moved = "${b.dir}/x/u.jsonl"
+        let off = b.having("BLOOD_3D_NO_LOG", "1")
+        for quiet in [off.clone(), off.having("BLOOD_3D_LOG_FILE", moved)] {
+            assert(quiet.refused("open")? == "no_file")
+            let _ = quiet.mcp([("guide", quoted("{}"))])?
+        }
+        assert(std.sys.Fs.list(b.dir)?.len() == 0)
+        let _ = b.having("BLOOD_3D_LOG_FILE", moved).cli("open --new")?
+        expect_json(js(std.sys.Fs.read_text(moved)?), "{'cmd':'open'}")
+        assert(!std.sys.Fs.exists(b.log())?)
+    }
+}
+
+@tag("program")
+test "program: a log that cannot be written changes nothing" {
+    provide { std.sys.Host } {
+        let b = bench()?.logged()
+        defer b.clear()
+        let _ = b.cli("open --new")?
+        let want = b.cli("validate")?.encode()
+        assert(exit_code(run_to_end(b.words("mkfifo", ["${b.dir}/pipe"]))?) == 0)
+        std.sys.Fs.create_dir_mode("${b.dir}/closed", 320)?
+        for bad in [b.dir.clone(), "${b.scene}/u.jsonl", "${b.dir}/pipe", "${b.dir}/closed/u.jsonl", "/dev/full"] {
+            let cmd = b.having("BLOOD_3D_LOG_FILE", bad).words(b.program, ["validate", b.scene.clone()])
+            cmd.timeout_ns = 10 * SECOND
+            let o = run_to_end(cmd)?
+            std.test.assert_msg(exit_code(o) == 0 && js(o.stdout).encode() == want && o.stderr == "", "$bad: ${o.stdout}${o.stderr}")
+        }
+    }
+}
+
+@tag("program")
+test "program: calls at the same time all get a whole line" {
+    provide { std.sys.Host } {
+        let b = bench()?.logged()
+        defer b.clear()
+        let input = hello()
+        for i in 1u64..=100 { input.push(tool_call(i, "guide", quoted("{}"))) }
+        std.sys.write_text("${b.dir}/calls", input)?
+        // Six sessions of 100 calls against six shells of 20 commands each.
+        let jobs: Vec<std.sys.Command> = []
+        for _ in 0u64..6 {
+            jobs.push(b.words("sh", ["-c", "\"$0\" mcp < \"$1\"", b.program.clone(), "${b.dir}/calls"]))
+            jobs.push(b.words("sh", ["-c", "for i in $(seq 20); do \"$0\" open \"$1\"; done; true", b.program.clone(), "${b.dir}/none.json"]))
+        }
+        for o in std.sys.run_batch(jobs, 12)? { assert(exit_code(o) == 0) }
+        let rows = b.logs()?
+        assert(rows.len() == 720)
+        assert([0u8 for r in rows if word(r, "surface") == "mcp"].len() == 600)
+        expect_json(b.raw(["usage"])?, "{'calls':720,'mcp':600,'errors':{'no_file':120}}")
+    }
+}
+
+@tag("program")
+test "program: usage is the same through both doors" {
+    provide { std.sys.Host } {
+        let b = bench()?.logged()
+        defer b.clear()
+        std.sys.Fs.make_dir_all(folder(b.log()))?
+        let now = std.sys.Clock.wall().ns / 1000000
+        // Older than the newest 16 MB, so it is not counted. The part of it that is still read is cut off at the end of the line.
+        let body = "#".repeat(16777216)
+        body.push("\n")
+        for (days, surface, cmd, ms, err) in [(0i64, "cli", "render", 900u64, ""), (0i64, "mcp", "render", 100u64, ""), (1i64, "mcp", "add", 1u64, "id_taken"), (5i64, "mcp", "add", 3u64, ""), (40i64, "cli", "open", 2u64, "")] {
+            body.push(row((now - days * 86400000 - 1000).to_u64(), surface, cmd, ms, err))
+        }
+        std.sys.write_text(b.log(), body)?
+        let quiet = b.having("BLOOD_3D_NO_LOG", "1")
+        for (args, calls) in [("{}", 5u64), ("{'days':7}", 4u64), ("{'days':0.5}", 2u64)] {
+            let words: Vec<str> = ["usage"]
+            words.append_move(options(quoted(args)))
+            let mine = quiet.raw(words)?
+            std.test.assert_eq_str("usage $args", mine.encode(), said(quiet.mcp([("usage", quoted(args))])?[0]).encode())
+            expect_json(mine, "{'calls':$calls}")
+            if calls == 2 { expect_json(mine, "{'commands':[{'cmd':'render','calls':2,'failed':0,'errors':{},'median_ms':100,'p95_ms':900}]}") }
+        }
+    }
+}
+
+@tag("program")
+test "program: watch and view write one line, and without a display the window says so" {
+    provide { std.sys.Host } {
+        let b = bench()?.logged()
+        defer b.clear()
+        let quiet = b.having("BLOOD_3D_NO_LOG", "1")
+        quiet.start(BALL)?
+        let _ = b.cli("watch --out ${b.dir}/w.png --width 32 --height 32 --passes 1 --times 1")?
+        b.vars.remove("DISPLAY")
+        assert(b.refused("view")? == "no_display")
+        expect_json(list(b.logs()?), "[{'cmd':'watch','err':''},{'cmd':'view','err':'no_display'}]")
+    }
+}
+
+@tag("program")
+test "program: watch draws again after a save and survives a broken one" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let _ = std.sys.Fs.copy_file("$ART/rock.glb", "${b.dir}/m.glb")?
+        b.start("{'do':'add','id':'m','shape':{'kind':'model','file':'m.glb'}}")?
+        let t = b.talk(["watch", b.scene.clone(), "--out", "${b.dir}/w.png", "--width", "64", "--height", "64", "--passes", "2", "--times", "3"])?
+        defer Talk.stop(move t)
+        let first = word(t.line()?, "hash")
+        std.sys.write_text("${b.dir}/m.glb", "half a file")?
+        expect_json(t.line()?, "{'error':{'code':'bad_glb'}}")
+        let _ = std.sys.Fs.copy_file("$ART/bench.glb", "${b.dir}/new.glb")?
+        std.sys.Fs.rename("${b.dir}/new.glb", "${b.dir}/m.glb")?
+        assert(first != "" && word(t.line()?, "hash") == first)
+        assert(t.child.wait_within(10 * SECOND)? is .Some(.Code { code: 0 }))
+        assert(std.sys.Fs.stat("${b.dir}/w.png")?.len > 500)
+    }
+}
+
+@tag("program")
+test "program: pace measures and leaves the scene alone" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start(BALL)?
+        let before = std.sys.Fs.read_text(b.scene)?
+        let mine = b.cli("pace --frames 5 --width 160 --height 96")?
+        let result = b.mcp([("pace", quoted("{'scene':'${b.scene}','frames':5,'width':160,'height':96}"))])?[0]
+        assert(at(result, "isError").as_bool() != .Some(true))
+        let theirs = said(result)
+        for got in [mine.clone(), theirs.clone()] {
+            expect_json(got, "{'frames':5,'width':160,'height':96}")
+            let (frame, slow, rate) = (at(got, "frame_ms").as_f64() ?? 0.0, at(got, "slow_frame_ms").as_f64() ?? 0.0, at(got, "fps").as_f64() ?? 0.0)
+            std.test.assert_msg(0.0 < frame && frame <= slow && rate > 0.0, got.encode())
+        }
+        if mine is .Object { keys, .. } { assert(theirs.len() == mine.len()); for i in 0..keys.len() { std.test.assert_msg(theirs.get_view(keys.get(i)).is_some(), keys.get(i)) } }
+        for field in ["scene", "card"] { assert(word(mine, field) == word(theirs, field)) }
+        assert(std.sys.Fs.read_text(b.scene)? == before)
+    }
+}
+
+@tag("program")
+test "program: a game plays the same from a script every time" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let keys = "40 w, 1 e, 40 w, 1 e, 80 a, 20 w, 1 e, 200"
+        let first = b.game(["--keys", keys.clone(), "--out", "${b.dir}/won.png"])?
+        std.test.assert_msg(exit_code(first) == 0, "${first.stdout}${first.stderr}")
+        expect_json(js(first.stdout), "{'game':{'won':true}}")
+        assert(b.game(["--keys", keys])?.stdout == first.stdout)
+        assert(image.decode(std.sys.Fs.read("${b.dir}/won.png")?, image.Caps.default())?.w == 1280)
+    }
+}
+
+@tag("program")
+test "program: bad flags are refused without hanging" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start(BALL)?
+        // watch rejects invalid --times and missing scenes immediately.
+        assert(b.refused("watch --times 0")? == "bad_argument")
+        expect_json(b.raw(["watch", "${b.dir}/missing.json", "--times", "1"], "", false)?, "{'error':{'code':'no_file'}}")
+        // mcp --help prints help instead of blocking on stdin; guide rejects extra args.
+        let help = run_to_end(b.words(b.program, ["mcp", "--help"]))?
+        assert(exit_code(help) == 0 && help.stdout.contains("MCP"))
+        expect_json(b.raw(["guide", "extra"], "", false)?, "{'error':{'code':'bad_argument'}}")
+        // --help as a flag value is kept as data, not intercepted as help.
+        let _ = b.cli("add --id --help")?
+        assert(at(b.cli("open")?, "nodes").encode().contains("\"--help\""))
+        // view and game binaries reject invalid --frames and empty --keys.
+        assert(b.refused("view --frames abc")? == "bad_argument")
+        let bad: [Vec<str>; 4] = [["--keys", ""], ["--frames", "abc"], ["--motion", "slow"], ["--motion", "normal", "--motion", "reduced"]]
+        for args in bad {
+            let o = b.game(args)?
+            assert(exit_code(o) == 1)
+            expect_json(js(o.stdout), "{'error':{'code':'bad_argument'}}")
+        }
+        // MCP distinguishes JSON parse error (-32700) from valid non-object (-32600).
+        let raw = run_to_end(b.words(b.program, ["mcp"]), "not json\n123\n")?.stdout
+        expect_json(list([js(l) for l in raw.lines() if l != ""]), "[{'error':{'code':-32700}},{'error':{'code':-32600}}]")
+    }
+}
+
+@tag("program")
+test "program: the unreal preset exports a level and its manifest" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'add','id':'spawn','position':[1,0,2]},{'do':'add','id':'crystal','position':[0,0.5,0],'shape':{'kind':'box','size':[0.4,0.8,0.4]},'motion':[{'kind':'spin','axis':[0,1,0],'amount':180}]},{'do':'light','id':'torch','position':[0,2,0],'color':'#ffaa44','intensity':12,'range':8},{'do':'light','id':'beam','parent':'crystal','position':[1,2,3],'spot':{'direction':[0,-4,0],'inner':15,'outer':90}}")?
+        let res = b.cli("export --out ${b.dir}/level.glb --preset unreal")?
+        expect_json(res, "{'rig':true}")
+        let raw = std.sys.Fs.read("${b.dir}/level.glb")?
+        let n = raw[12].to_u64() + 256 * raw[13].to_u64() + 65536 * raw[14].to_u64()
+        let gltf = js(std.text.from_utf8_lossy(raw[20..20 + n]))
+        assert(at(gltf, "cameras").len() == 1 && at(gltf, "animations").len() == 1)
+        let lights = at(at(at(gltf, "extensions"), "KHR_lights_punctual"), "lights")
+        expect_json(lights, "[{'type':'directional'},{'type':'point'},{'type':'spot'}]")
+        let spot = at(lights.at(2)?, "spot")
+        let (inner, outer) = (at(spot, "innerConeAngle").as_f64() ?? 0.0, at(spot, "outerConeAngle").as_f64() ?? 9.0)
+        assert((inner - 0.2617993878).abs() < 0.0000001 && outer <= 1.5707963267948966)
+        let nodes = items(at(gltf, "nodes"))
+        let beam = for i in 0..nodes.len() { if word(nodes[i], "name") == "beam" { break i } } else { nodes.len() }
+        assert(beam < nodes.len())
+        let parent = [n.clone() for n in nodes if word(n, "name") == "crystal"][0]
+        assert([0u8 for c in items(at(parent, "children")) if c.as_u64() == .Some(beam)].len() == 1)
+        let matrix = items(at(nodes[beam], "matrix"))
+        expect_json(list(matrix[8..11].to_vec()), "[0,1,0]")
+        expect_json(list(matrix[12..15].to_vec()), "[1,2,3]")
+        let manifest = js(std.sys.Fs.read_text(word(res, "manifest"))?)
+        expect_json(manifest, "{'blood3d_manifest':1,'preset':'unreal'}")
+        assert([0u8 for m in items(at(manifest, "nodes")) if word(m, "kind") == "marker"].len() > 0)
+    }
+}
+
+@tag("program")
+test "program: audit is the same through both doors" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let glb = "examples/yard/art/lantern.glb"
+        let mine = b.raw(["audit", glb.clone(), "--preset", "unreal"])?
+        std.test.assert_eq_str("audit", mine.encode(), said(b.mcp([("audit", quoted("{'scene':'$glb','preset':'unreal'}"))])?[0]).encode())
+        expect_json(mine, "{'pass':true}")
+        assert(whole(at(mine, "stats"), "triangles", 0) > 0)
+    }
+}
+
+@tag("program")
+test "program: a filmstrip shows the motion in one sheet" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'add','id':'arm','position':[0,0.5,0],'shape':{'kind':'box','size':[1.2,0.25,0.25]},'material':{'color':'#e07030'},'motion':[{'kind':'spin','axis':[0,1,0],'amount':180}]},{'do':'camera','fit':'scene','azimuth':30,'elevation':25}")?
+        let out = "${b.dir}/strip.png"
+        let data = b.cli("filmstrip --out $out --frames 4 --columns 2 --width 80 --height 60 --passes 4")?
+        expect_json(data, "{'width':162,'height':122,'frames':4}")
+        let hashes = items(at(data, "hashes"))
+        assert(hashes.len() == 4 && hashes[0].encode() != hashes[1].encode())
+        let sheet = Picture { png: image.decode(std.sys.Fs.read(out)?, image.Caps.default())? }
+        assert(sheet.is_size(162, 122))
+        // The first frame, left, and the second, right, must visibly differ as the arm rotates.
+        assert(for i in 0u64..2400 { let (x, y) = (10 + i % 60, 10 + i / 60); if sheet.at(x, y).gap(sheet.at(x + 82, y)) > 0 { break true } } else { false })
+    }
+}
+
+@tag("program")
+test "program: a filmstrip follows the whole intro even after a box breaks" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        b.start("{'do':'add','id':'crate','shape':{'kind':'box'},'fracture':{'tick':40}},{'do':'camera','eye':[0,0.5,4],'target':[0,0.5,0],'fov':30,'intro':{'from':{'eye':[-3,1,4]},'via':[[0,3,4]],'ticks':180}}")?
+        let out = "${b.dir}/strip.png"
+        let line = "filmstrip --out $out --frames 3 --columns 3 --width 80 --height 60 --passes 2"
+        expect_json(b.cli(line)?, "{'times':[0,1.5,3]}")
+        let sheet = Picture { png: image.decode(std.sys.Fs.read(out)?, image.Caps.default())? }
+        for i in 0u64..3 {
+            let frame = b.look(Photo { w: 80, h: 60, passes: 2, tick: .Some(90 * i) })?
+            std.test.assert_msg(!(for k in 0u64..4800 { if sheet.at(82 * i + k % 80, k / 80).gap(frame.at(k % 80, k / 80)) > 0 { break true } } else { false }), "frame $i")
+        }
+        let _ = b.cli("$line --node crate --to 3")?
+    }
+}

@@ -331,9 +331,11 @@ with tempfile.TemporaryDirectory() as folder:
     assert answer["isError"] and "Install the packages clang and lld" in answer["content"][0]["text"], answer
     assert selected["workspace"]["revision"] == head.decode().strip()
     assert selected["workspace"]["lockSha256"] == hashlib.sha256(lock).hexdigest()
-    # Reuse the consumer's fresh binary for the headless CLI/MCP regressions.
-    subprocess.run([sys.executable, ROOT / "tests/test_program.py", "Sequence", "-v"],
-                   env={**os.environ, "B3D": str(Path(program.PROGRAM).resolve())}, check=True)
+    # Reuse the consumer's fresh binary for the headless CLI/MCP regression.
+    subprocess.run([ROOT / "tools/build.sh", "test", "core/src/doors_tests.blood", "-k", "program: sequence"],
+                   env={**os.environ, "B3D": str(Path(program.PROGRAM).resolve()), "BLOOD_NO_VERDICT_CACHE": "1",
+                        # Blood keeps a store per workspace, and this is not the game's.
+                        "BLOOD_DB": os.environ["BLOOD_DB"] + "-engine"}, check=True)
     scene = "game/scene.json"
     before = Path(scene).read_bytes()
     valid, duplicate = program.mcp([("validate", {"scene": scene}), ("add", {"scene": scene, "id": "hero"})])
