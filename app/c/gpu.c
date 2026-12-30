@@ -150,13 +150,16 @@ uint32_t b3d_texture(uint32_t slot, uint32_t data, uint32_t w, uint32_t h, uint3
 void b3d_forget(void);
 void b3d_close(void);
 
-// Writes the name of the card into `name` and returns its length. `window` draws to the window of window.c.
-uint32_t b3d_open(uint32_t window, const char *wgsl, size_t len, char *name, size_t room) {
+// Writes the name of the card into `name` and returns its length. With a display it draws to that X11 window.
+uint32_t b3d_open(void *display, uint64_t window, const char *wgsl, size_t len, char *name, size_t room) {
   static char card[200];
   if (!device) {
     instance = wgpuCreateInstance(NULL);
     if (!instance) return fail("wgpu failed to start");
-    if (window && !(surface = b3d_surface(instance))) { b3d_close(); return fail("no X11 display for a window"); }
+    if (display) {
+      WGPUSurfaceSourceXlibWindow x = {.chain.sType = WGPUSType_SurfaceSourceXlibWindow, .display = display, .window = window};
+      if (!(surface = wgpuInstanceCreateSurface(instance, &(WGPUSurfaceDescriptor){.nextInChain = &x.chain}))) { b3d_close(); return fail("cannot draw into this window"); }
+    }
     wgpuInstanceRequestAdapter(instance, &(WGPURequestAdapterOptions){.compatibleSurface = surface, .backendType = WGPUBackendType_Vulkan, .powerPreference = WGPUPowerPreference_HighPerformance, .forceFallbackAdapter = getenv("B3D_SOFTWARE") != NULL}, (WGPURequestAdapterCallbackInfo){.mode = WGPUCallbackMode_AllowSpontaneous, .callback = got_adapter});
     if (!adapter) { b3d_close(); return fail("no Vulkan graphics card"); }
     WGPUAdapterInfo info = {0};

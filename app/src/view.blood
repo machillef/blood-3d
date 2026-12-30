@@ -1,27 +1,8 @@
 /// The live window: look around, play the scene, and see saved changes at once. It never writes to the scene file.
 namespace b3d_app
 
-@repr(C, nopad) @derive(abi.C, Copy)
-pub struct WindowEvents {
-    pub turn_x: f32 = 0.0, pub turn_y: f32 = 0.0
-    pub slide_x: f32 = 0.0, pub slide_y: f32 = 0.0
-    pub wheel: f32 = 0.0, pub last_key: u32 = 0
-    pub width: f32 = 0.0, pub height: f32 = 0.0
-    pub pointer_x: f32 = 0.0, pub pointer_y: f32 = 0.0
-    pub buttons: u32 = 0, pub pressed: u32 = 0
-    /// Games stop at a button edge (1) or focus loss (-1) before draining more events.
-    pub edge: i32 = 0
-}
-
-pub extern service Window {
-    fn open(title: [u8], w: u32, h: u32) -> u32 = "b3d_window"
-    fn events(mut out: WindowEvents, game_mode: u32) -> u32 = "b3d_events"
-    fn keys(mut out: [u8]) = "b3d_keys"
-    fn close() = "b3d_window_close"
-}
-
 /// The usage log gets one line, with the time to the first picture.
-pub fn view(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Card, Window } {
+fn view(args: [str], mut window: XWindow) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Card, Window } {
     let (began, log) = (std.sys.Clock.now(), b3d.Log.here())
     let given = try {
         let t = b3d.door("view")?
@@ -36,10 +17,10 @@ pub fn view(args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, s
         if n == 0 || n > 100000000 { log.note("cli", "view", began, "bad_argument"); return b3d.sorry("bad_argument", "view: \"frames\" must be a whole number from 1 to 100000000", "") }
         n
     }
-    if Window.open("blood-3d $path", 1280, 720) == 0 { log.note("cli", "view", began, "no_display"); return b3d.sorry("no_display", "there is no X11 display for a window", "Use render or watch instead.") }
-    provide { Wgpu(1) } {
+    if !window.open("blood-3d $path", 1280, 720) { log.note("cli", "view", began, "no_display"); return b3d.sorry("no_display", "there is no X11 display for a window", "Use render or watch instead.") }
+    provide { Wgpu(window.display, window.id) } {
         let shown: u64 = 0
-        try { live(path, frames, log, began, mut shown)?; 0 } catch { b3d.Fault { code, says, hint } => { if shown == 0 { log.note("cli", "view", began, code) }; b3d.sorry(code, says, hint) } }
+        try { live(mut window, path, frames, log, began, mut shown)?; 0 } catch { b3d.Fault { code, says, hint } => { if shown == 0 { log.note("cli", "view", began, code) }; b3d.sorry(code, says, hint) } }
     }
 }
 
@@ -49,7 +30,7 @@ priv fn view_passes(w: u32, h: u32, playing: bool) -> u32 {
     if playing || w.to_u64() * h.to_u64() > 16777216 { 1 } else { 24 }
 }
 
-priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, b3d.Gpu, Window } fails { b3d.Fault } {
+priv fn live(mut window: XWindow, path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, b3d.Gpu, Window } fails { b3d.Fault } {
     let s = b3d.Session.new()
     let scene = b3d.load(path)?
     let start = scene.clone()
@@ -63,7 +44,7 @@ priv fn live(path: str, frames: u64, log: b3d.Log, began: u64, mut shown: u64) n
     let (playing, still) = (true, 0u32)
     let (before, looked, debt) = (std.perf.now_ns(), std.perf.now_ns(), 0u64)
     b3d.say("${b3d.KEYS}\n", 0)
-    while Window.events(mut input, 0) != 0 {
+    while window.events(mut input, false) {
         let now = std.perf.now_ns()
         debt = std.num.min(debt + (now - before), 100000000)
         before = now

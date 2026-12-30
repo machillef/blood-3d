@@ -1,0 +1,147 @@
+/// One X11 window: it opens, reports the mouse and keys, and closes. Games decide what they mean.
+namespace b3d_app
+
+@derive(Copy)
+pub struct WindowEvents {
+    pub turn_x: f32 = 0.0, pub turn_y: f32 = 0.0
+    pub slide_x: f32 = 0.0, pub slide_y: f32 = 0.0
+    pub wheel: f32 = 0.0, pub last_key: u32 = 0
+    pub width: f32 = 0.0, pub height: f32 = 0.0
+    pub pointer_x: f32 = 0.0, pub pointer_y: f32 = 0.0
+    pub buttons: u32 = 0, pub pressed: u32 = 0
+    /// Games stop at a button edge (1) or focus loss (-1) before draining more events.
+    pub edge: i32 = 0
+}
+
+@repr(transparent) @derive(Copy)
+pub struct XDisplay { priv raw: u64 }
+/// XEvent is a union as large as 24 longs. `XEvent.int` reads one of its 32-bit fields.
+@repr(C) @derive(Copy)
+pub struct XEvent { priv words: [u64; 24] }
+priv fn XEvent.int(e: XEvent, i: u64) -> i32 {
+    let n = (e.words[i / 2] >> (i % 2 * 32) & 0xffffffff).to_i64()
+    (if n > 0x7fffffff { n - 0x100000000 } else { n }).to_i32()
+}
+
+/// The libX11 functions that the window needs.
+pub extern service Window {
+    fn open(@ptr name: Option<[u8]>) -> Option<XDisplay> = "XOpenDisplay"
+    fn close(d: XDisplay) -> i32 = "XCloseDisplay"
+    fn root(d: XDisplay) -> u64 = "XDefaultRootWindow"
+    fn create(d: XDisplay, parent: u64, x: i32, y: i32, w: u32, h: u32, border: u32, border_color: u64, background: u64) -> u64 = "XCreateSimpleWindow"
+    fn title(d: XDisplay, window: u64, @ptr name: [u8]) -> i32 = "XStoreName"
+    fn atom(d: XDisplay, @ptr name: [u8], only_if_exists: i32) -> u64 = "XInternAtom"
+    fn protocols(d: XDisplay, window: u64, @ptr atoms: [u64], n: i32) -> i32 = "XSetWMProtocols"
+    fn select(d: XDisplay, window: u64, mask: i64) -> i32 = "XSelectInput"
+    fn detect_repeat(d: XDisplay, on: i32, @ptr supported: Option<[i32]>) -> i32 = "XkbSetDetectableAutoRepeat"
+    fn map(d: XDisplay, window: u64) -> i32 = "XMapWindow"
+    fn sync(d: XDisplay, discard: i32) -> i32 = "XSync"
+    fn pending(d: XDisplay) -> i32 = "XPending"
+    fn next(d: XDisplay, mut e: XEvent) -> i32 = "XNextEvent"
+    fn key(mut e: XEvent, index: i32) -> u64 = "XLookupKeysym"
+}
+
+/// What the events of X.h are called there.
+priv const KEY_PRESS: i32 = 2
+priv const KEY_RELEASE: i32 = 3
+priv const BUTTON_PRESS: i32 = 4
+priv const BUTTON_RELEASE: i32 = 5
+priv const MOTION: i32 = 6
+priv const ENTER: i32 = 7
+priv const LEAVE: i32 = 8
+priv const FOCUS_OUT: i32 = 10
+priv const CONFIGURE: i32 = 22
+priv const CLIENT_MESSAGE: i32 = 33
+/// Keys, buttons, enter, leave, motion, structure and focus.
+priv const WANTED_EVENTS: i64 = 0x22007f
+
+pub struct XWindow {
+    priv display: Option<XDisplay> = .None, priv id: u64 = 0, priv quit: u64 = 0
+    priv width: i32 = 0, priv height: i32 = 0, priv x: i32 = 0, priv y: i32 = 0, priv buttons: u32 = 0
+    /// Bit 0: down. Bit 1: pressed since `keys` last looked.
+    priv held: [u8; 256] = [0; 256]
+}
+
+fn XWindow.open(mut w: XWindow, title: str, width: u32, height: u32) -> bool needs { Window } {
+    let .Some(d) = Window.open(.None) else { return false }
+    w.display = .Some(d)
+    w.width = width.to_i32()
+    w.height = height.to_i32()
+    w.id = Window.create(d, Window.root(d), 0, 0, width, height, 0, 0, 0)
+    let _ = Window.title(d, w.id, "$title\0")
+    w.quit = Window.atom(d, "WM_DELETE_WINDOW\0", 0)
+    let _ = Window.protocols(d, w.id, [w.quit], 1)
+    let _ = Window.select(d, w.id, WANTED_EVENTS)
+    // A key that is held down must not look as if it were let go again and again.
+    let _ = Window.detect_repeat(d, 1, .None)
+    let _ = Window.map(d, w.id)
+    let _ = Window.sync(d, 0)
+    true
+}
+
+fn XWindow.close(mut w: XWindow) needs { Window } {
+    if w.display is .Some(d) { let _ = Window.close(d) }
+    w = XWindow {}
+}
+
+/// The keys since the last call, with the numbers of `b3d.Input`.
+fn XWindow.keys(mut w: XWindow, mut out: [u8; 256]) {
+    out = w.held
+    for i in 0..256u64 { w.held[i] &= 1 }
+}
+
+/// Drains the events into `out`. Returns false when the window should close.
+/// Games drain again after each edge, so a later move in the queue cannot retarget a press.
+fn XWindow.events(mut w: XWindow, mut out: WindowEvents, game: bool) -> bool needs { Window } {
+    let .Some(d) = w.display else { return false }
+    out = WindowEvents {}
+    while out.edge == 0 && Window.pending(d) != 0 {
+        let e = XEvent { words: [0; 24] }
+        let _ = Window.next(d, mut e)
+        let kind = e.int(0)
+        let sym = if kind == KEY_PRESS || kind == KEY_RELEASE { Window.key(mut e, 0) } else { 0 }
+        if !w.take(e, sym, game, mut out) { return false }
+    }
+    out.width = w.width.to_f32()
+    out.height = w.height.to_f32()
+    out.pointer_x = w.x.to_f32()
+    out.pointer_y = w.y.to_f32()
+    out.buttons = w.buttons
+    true
+}
+
+/// Applies one event. `sym` is the X11 name of its key.
+fn XWindow.take(mut w: XWindow, e: XEvent, sym: u64, game: bool, mut out: WindowEvents) -> bool {
+    // Pointer and key events share these places.
+    let (kind, x, y, state, button) = (e.int(0), e.int(16), e.int(17), e.int(20), e.int(21))
+    if kind == CLIENT_MESSAGE && e.words[7] == w.quit { return false }
+    if kind == CONFIGURE { w.width = e.int(14); w.height = e.int(15) }
+    if kind == KEY_PRESS || kind == KEY_RELEASE {
+        let down = kind == KEY_PRESS
+        if down && sym == 0xff1b && !game { return false } // Escape closes the scene viewer.
+        let k = match sym { 0xff1b => 27, 0xff0d => 13, 0xff8d => 13, _ => sym }
+        if down && k < 256 { out.last_key = k.to_u32() }
+        k = match sym { 0xff51 => 1, 0xff53 => 2, 0xff52 => 3, 0xff54 => 4, 0xffe1 => 5, 0xffe2 => 5, _ => k }
+        if k < 256 { w.held[k] = if !down { w.held[k] & 2 } else if w.held[k] & 1 != 0 { w.held[k] } else { 3 } }
+    }
+    // The release goes to another window, so nothing would ever let go.
+    if kind == FOCUS_OUT { w.held = [0; 256]; w.buttons = 0; if game { out.edge = -1 } }
+    if game && (kind == ENTER || kind == LEAVE) { w.x = x; w.y = y }
+    if kind == BUTTON_PRESS || kind == BUTTON_RELEASE {
+        let down = kind == BUTTON_PRESS
+        let bit: u32 = match button { 1 => 1, 3 => 2, 2 => 4, _ => 0 }
+        if down && bit != 0 { w.buttons |= bit; out.pressed |= bit; w.x = x; w.y = y }
+        if !down { w.buttons &= ~bit }
+        if down && button == 4 { out.wheel += 1.0 }
+        if down && button == 5 { out.wheel -= 1.0 }
+        if game { w.x = x; w.y = y; out.edge = 1 }
+    }
+    if kind == MOTION {
+        let (dx, dy) = ((x - w.x).to_f32(), (y - w.y).to_f32())
+        // Middle or right slides, left turns.
+        if state & 0x600 != 0 { out.slide_x += dx; out.slide_y += dy } else if state & 0x100 != 0 { out.turn_x += dx; out.turn_y += dy }
+        w.x = x
+        w.y = y
+    }
+    true
+}
