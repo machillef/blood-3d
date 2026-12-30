@@ -15,15 +15,66 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import zlib
 
 import test_program as program
 from verify_installer import verify_installer
 from test_program import ROOT, board, png
 
+def check_share(play, env):
+    """A player holds a real key in the window. The agent sees it, takes over and repeats it."""
+    def player(*words):
+        return subprocess.check_output(["xdotool", *map(str, words)], env=env, text=True, timeout=30).split()
+
+    opened = play(share=True, **{"from": 0})
+    assert isinstance(opened, dict), opened
+    assert opened["live"]["shared"] and opened["live"]["tick"] == 1, opened["live"]
+    window = player("search", "--sync", "--onlyvisible", "--name", "Probe")[-1]
+    player("windowfocus", window, "mousemove", 640, 500, "keydown", "d")
+    time.sleep(4)
+    player("keyup", "d")
+    time.sleep(1)
+    seen = play(share=True)
+    assert isinstance(seen, dict), seen
+    events = [e[1:3] for e in seen["live"]["player"]["events"]]
+    assert ["key_down", 100] in events and ["key_up", 100] in events, seen["live"]
+    assert not seen["live"]["restarted"] and seen["frames"][0]["game"] != opened["frames"][-1]["game"], seen
+    # The game went on by itself. Now the agent plays, and a key of the player no longer counts.
+    time.sleep(1)
+    done = threading.Event()
+
+    def interfere():
+        while not done.is_set():
+            player("key", "--delay", 5, "a", "click", 1)
+
+    hands = threading.Thread(target=interfere)
+    hands.start()
+    turn = [{"key": "w", "ticks": 1} for _ in range(15)]
+    try:
+        took = play(*turn)
+        free = play({"ticks": 20})
+    finally:
+        done.set()
+        hands.join()
+    assert isinstance(took, dict) and isinstance(free, dict), (took, free)
+    assert took["frames"][-1]["game"] != took["frames"][0]["game"], "the agent's own keys count"
+    start = took["live"]["from"]
+    assert took["live"]["player"]["ticks"] > 0 and "shared" not in took["live"], took["live"]
+    repeated = play(*turn, {"ticks": 20}, **{"from": start})
+    assert isinstance(repeated, dict), repeated
+    assert repeated["live"]["same"] is True, "the player's input repeats exactly"
+    assert [repeated["frames"][i]["game"] for i in (-2, -1)] == [took["frames"][-1]["game"], free["frames"][-1]["game"]]
+
+
 def check_live(program, steps, won):
     """One MCP server keeps a game open, and brings it back after a code change."""
-    server = subprocess.Popen([program.PROGRAM, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    # A screen of its own, so that the shared window never opens on a desktop.
+    screen = subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0", "1920x1080x24", "-nolisten", "tcp"],
+                              stdout=subprocess.PIPE, text=True)
+    env = {**os.environ, "DISPLAY": ":" + screen.stdout.readline().strip(), "B3D_SOFTWARE": "1"}
+    env.pop("WAYLAND_DISPLAY", None)
+    server = subprocess.Popen([program.PROGRAM, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env)
     ids = iter(range(1, 1000))
 
     def ask(method, params):
@@ -43,7 +94,7 @@ def check_live(program, steps, won):
         return answer["result"]
 
     def play(*actions, **more):
-        result = ask("tools/call", {"name": "play", "arguments": {"live": True, "actions": list(actions), **more}})
+        result = ask("tools/call", {"name": "play", "arguments": {"live": True, **({"actions": list(actions)} if actions else {}), **more}})
         text = result["content"][0]["text"]
         if result.get("isError"):
             return text
@@ -78,6 +129,9 @@ def check_live(program, steps, won):
         back = play(*steps[2:4], **{"from": 185})
         assert back["live"] == {"from": 185, "tick": 435, "restarted": True, "same": True}, back["live"]
         assert back["frames"][-1]["game"] == won, back
+        check_share(play, env)
+        play(*steps[:4], **{"from": 0})
+        play({"ticks": 1}, **{"from": 185})
         scene = Path("game/scene.json")
         view = scene.read_bytes()
         moved = json.loads(view)
@@ -103,7 +157,10 @@ def check_live(program, steps, won):
         rules.write_text(source)
         page.write_bytes(built)
         server.stdin.close()
-        assert server.wait(20) == 0
+        ended = server.wait(20)
+        screen.kill()
+        screen.communicate()
+        assert ended == 0
     assert not profiles[0].exists(), "the browser and its profile are gone with the server"
 
 

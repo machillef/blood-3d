@@ -93,6 +93,15 @@ game no longer stands as it did at that tick. `from` 0 starts over. A call that
 fails drops only its own input. The game closes with a browser `play` without
 `live`, with the server, or after an hour.
 
+To play together, ask the user and send `{"live":true,"share":true}`. The game
+opens in a window with sound and runs at its own speed. Send the same again to
+see their picture and `live.player`, their recent keys and clicks, while they
+play on. A live call with actions takes over: the window then ignores the
+player until the next `share`. Every key and pointer move is recorded with its
+tick, so when the user reports a fault, go back with `from` and step through it.
+With `share`, `from` hands the game over at that tick. If the user closes the
+window, the input since the last look is lost. This needs a desktop.
+
 Omit `live` for exploration, timing, progress checks, repairs and
 state-only captures. These need fresh inputs or do not return pictures.
 Use the recorded actions to switch between the two workflows.

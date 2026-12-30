@@ -8,6 +8,12 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>, mut live_game
         if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("play: null or repeated field") }
     }
     let modes = [k.clone() for k in ["keys","script","actions","test"] if args.get_view(k).is_some() || k == "actions" && args.get_view("explore").is_some()]
+    let share = at(args, "share").as_bool() == .Some(true)
+    if share {
+        if modes.len() > 0 || at(args, "live").as_bool() != .Some(true) { fail bad("play: share needs live, and takes the place of actions") }
+        // One tick gives the agent two pictures and the buttons.
+        return play_game(merged(args, obj().put("share", .Null).put("shared", flag(true)).put("actions", list([obj().put("ticks", count(1)).done()])).done()), root, vars, mut live_game)?
+    }
     if modes.len() != 1 { fail bad("play: choose keys, script, actions/explore or test") }
     if modes[0] == "test" {
         if keys.len() != 1 || word(args,"test").trim() == "" { fail bad("play: supply just a nonempty test name") }
@@ -125,7 +131,7 @@ fn unchanged_click(replay: std.json.Value, frames: [std.json.Value]) -> std.json
 /// What a game build and its browser may see of the caller's environment.
 fn play_vars() -> Map<str, str> needs { std.sys.Env } {
     let out = Map.new<str, str>()
-    for name in "HOME LANG LD_LIBRARY_PATH TMPDIR XDG_RUNTIME_DIR XDG_CACHE_HOME BLOOD_DB BLOOD_JOBS BLOOD_CC BLOOD_WASM_LD BLOOD_PKG_CACHE BLOOD_STD_STORE B3D_CHROME B3D_GPU B3D_SOFTWARE".split(" ") {
+    for name in "HOME LANG DISPLAY WAYLAND_DISPLAY XAUTHORITY LD_LIBRARY_PATH TMPDIR XDG_RUNTIME_DIR XDG_CACHE_HOME BLOOD_DB BLOOD_JOBS BLOOD_CC BLOOD_WASM_LD BLOOD_PKG_CACHE BLOOD_STD_STORE B3D_CHROME B3D_GPU B3D_SOFTWARE".split(" ") {
         if std.sys.Env.var_non_empty(name) is .Some(v) { out.insert(name.clone(), v) }
     }
     // Desktop clients can start servers without the shell's PATH.
@@ -496,6 +502,36 @@ fn Live.close(mut l: Live) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } 
 priv fn Live.stop(mut l: Live) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if l.game.take() is .Some(g) { let LiveGame { browser, .. } = move g; browser.quit() }
 }
+/// Holds on to an open game. There is no other: the callers took it out.
+priv fn Live.keep(mut l: Live, move g: LiveGame) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let old = move l.game
+    l.game = .Some(g)
+    if move old is .Some(x) { let LiveGame { browser, .. } = move x; browser.quit() }
+}
+/// Stops a shared game and adds what the player did to the input. Returns a summary, or null if nobody played.
+priv fn Live.hear(mut l: Live, deadline: u64) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let g = if l.game.take() is .Some(open) { open } else { return .Null }
+    if !g.browser.visible { l.keep(g); return .Null }
+    g.browser.deadline = deadline
+    let heard = try g.browser.evaluate("() => window.__B3D.share.stop()", .Null)
+    match move heard {
+        .Ok(tape) => {
+            l.keep(g)
+            let ticks = whole(tape, "ticks", 0)
+            if tape.is_null() || ticks == 0 { return .Null }
+            let log = items(at(tape, "log"))
+            l.pages.push(obj().put("ticks", count(ticks)).put("tape", list(log.clone())).done())
+            let keys = [e.clone() for e in log if ((e.at(1) ?? .Null).as_str() ?? "") != "pointer_move"]
+            let recent = [keys[i].clone() for i in keys.len().saturating_sub(40)..keys.len()]
+            obj().put("ticks", count(ticks)).put("events", list(recent)).done()
+        }
+        .Err(fault) => {
+            let LiveGame { browser, .. } = move g
+            browser.quit()
+            fail Fault { code: "play_failed", says: "The shared game closed, and the input since the last look is lost. ${fault.says}", hint: "Call play with live or share again. The game returns to tick ${length(l.pages)}." }
+        }
+    }
+}
 /// What the same input always gives. Timing and what a call asked to measure are left out.
 fn standing(frame: std.json.Value) -> str {
     let o = obj()
@@ -509,7 +545,14 @@ fn first_ticks(pages: [std.json.Value], ticks: u64) -> Vec<std.json.Value> {
     for p in pages {
         if left == 0 { break }
         let n = std.num.min(left, whole(p, "ticks", 0))
-        out.push(merged(p, obj().put("ticks", count(n)).done()))
+        let part = merged(p, obj().put("ticks", count(n)).done())
+        if n < whole(p, "ticks", 0) && at(p, "tape").is_array() {
+            // Let go of every key where the player's input is cut.
+            let log = [e.clone() for e in items(at(p, "tape")) if ((e.at(0) ?? .Null).as_u64() ?? n) < n]
+            log.push(list([count(n), text("blur")]))
+            part = merged(part, obj().put("tape", list(log)).done())
+        }
+        out.push(part)
         left -= n
     }
     out
@@ -519,29 +562,29 @@ fn first_ticks(pages: [std.json.Value], ticks: u64) -> Vec<std.json.Value> {
 priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     let take = read_take(args)?
     let script = read_script(args)?
+    let shared = at(args, "shared").as_bool() == .Some(true)
+    let player = l.hear(t.deadline)?
     let end = length(l.pages)
     let base = at(args, "from").as_u64() ?? end
     if base > end { fail bad("play: from must be 0 to $end, the ticks played so far") }
     let kept = first_ticks(l.pages, base)
     let all = kept.clone()
     for p in script.pages { all.push(p.clone()) }
-    if all.len() > 1000 || length(all) > 100000 { fail bad("play: a live game holds 1000 actions and 100000 ticks. Go back with from") }
-    let restarted = args.get_view("from").is_some() || l.game.is_none()
+    if all.len() > 1000 || length(all) > 216000 { fail bad("play: a live game holds 1000 actions and an hour of ticks. Go back with from") }
+    let hidden = l.game is .Some(g) && !g.browser.visible
+    let restarted = args.get_view("from").is_some() || l.game.is_none() || shared && hidden
     if restarted { l.stop() }
     script.digest = sha256_hex("actions:${list(all.clone()).encode()}")
     for i in 0..script.stops.len() { script.stops[i] += base }
-    let g = if l.game.take() is .Some(open) { open } else { t.start_live(kept)? }
-    let outcome = try t.live_run(mut g, take, script, all, base)
+    let g = if l.game.take() is .Some(open) { open } else { t.start_live(kept, shared)? }
+    let outcome = try t.live_run(mut g, take, script, all, base, shared)
     // A failed call may have stopped halfway. Its input is dropped, so the next one starts from before it.
     if outcome is .Err(_) { let LiveGame { browser, .. } = move g; browser.quit() }
-    else {
-        let old = move l.game
-        l.game = .Some(g)
-        // Taken above, so there is none. The compiler wants every browser accounted for.
-        if move old is .Some(x) { let LiveGame { browser, .. } = move x; browser.quit() }
-    }
+    else { l.keep(g) }
     let (told, frames, picture) = outcome?
     let told_live = obj().put("from", count(base)).put("tick", count(length(all))).put("restarted", flag(restarted))
+    if shared { told_live = (move told_live).put("shared", flag(true)) }
+    if !player.is_null() { told_live = (move told_live).put("player", player) }
     if restarted && base > 0 && (try l.stood.get(base)).ok() is .Some(old) { told_live = (move told_live).put("same", flag(old == standing(frames[0]))) }
     l.pages = all
     let stood = Map.new<u64, str>()
@@ -551,8 +594,14 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     Reply { data: merged(told, obj().put("live", (move told_live).done()).done()), picture: .Some(picture) }
 }
 /// Builds the current code and repeats the input in a new browser.
-priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value]) -> LiveGame needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value], show: bool) -> LiveGame needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    if show && (t.vars.get("DISPLAY") ?? "") == "" && (t.vars.get("WAYLAND_DISPLAY") ?? "") == "" { fail play_failed("share opens a window, and this server has no desktop") }
     let built = t.build()?
+    if show {
+        // A window draws with the desktop's own graphics.
+        if built.flags[0] == DESKTOP_GPU[0] { built.flags = [] }
+        built.flags.push(PLAYER_WINDOW.clone())
+    }
     // An unused browser closes itself after an hour. Each call still has its own limit.
     let browser = Browser.start(built.program, built.flags, t.vars, std.sys.Clock.now() + 3600 * SECOND)?
     browser.deadline = t.deadline
@@ -571,7 +620,7 @@ priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value]) -> LiveGame nee
         .Err(fault) => { browser.quit(); fail fault }
     }
 }
-priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Script, all: [std.json.Value], base: u64) -> (std.json.Value, Vec<std.json.Value>, image.Image) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Script, all: [std.json.Value], base: u64, shared: bool) -> (std.json.Value, Vec<std.json.Value>, image.Image) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     g.browser.deadline = t.deadline
     let dir = run_folder(g.built.digest)?
     let walk = Walk {}
@@ -585,6 +634,7 @@ priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Scri
     let told = finish(g.built, take, dir, report, frames)?.done()
     let last = lit_png(frames.len() - 1)
     let picture = try { image.png_decode(std.sys.Fs.read("$dir/$last")?, image.Caps { max_pixels: 8388608 }, .Libpng)? } catch { _ => fail play_failed("Cannot read $dir/$last") }
+    if shared { let _ = g.browser.evaluate("() => window.__B3D.share.start()", .Null)? }
     (told, frames, picture)
 }
 /// The part of a frame an agent reads. The report keeps the rest.
