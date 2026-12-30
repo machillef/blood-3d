@@ -232,7 +232,7 @@ reflections if the scene uses them. Baked illumination remains fixed.
 
 `nodes` can address each **current** node ID once. `position`, `rotation`,
 `scale` and `hidden` replace local values; `clip_time` seeks a model in
-seconds (`null` releases the override). `material` merges with the current
+seconds and `blend_clip_time` its blended clip alone (`null` releases either). `material` merges with the current
 instance paint; use `null` to clear a property. Shape, parent and game
 state stay fixed. A pooled node can represent a different actor on a later
 tick. Static reflection captures, HUD anchors, game hit areas and effects
