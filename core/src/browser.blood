@@ -1,0 +1,276 @@
+/// Drives an installed Chrome or Chromium over a private pipe, one call at a time.
+/// The browser exits when the pipe closes, even if this process is killed.
+namespace b3d
+
+const SECOND: u64 = 1000000000
+const BROWSERS: str = "google-chrome-stable google-chrome chromium chromium-browser helium-browser brave-browser vivaldi-stable"
+// Keep captures repeatable: no first run pages, background work or throttling.
+const BROWSER_FLAGS: str = "--remote-debugging-pipe --no-first-run --no-default-browser-check --disable-extensions --disable-background-networking --disable-component-update --disable-default-apps --disable-sync --disable-field-trial-config --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-dev-shm-usage --force-color-profile=srgb --font-render-hinting=none --hide-scrollbars --mute-audio --password-store=basic --headless=new"
+// The browser talks on descriptors 3 and 4, next to the three every program has.
+const ON_PIPES: str = r#"exec "$@" 3<&0 4>&1 </dev/null >/dev/null"#
+
+fn play_failed(says: str) -> Fault {
+    Fault { code: "play_failed", says: says.clone(), hint: "Check the inputs and project prerequisites. No capture from this call can be accepted." }
+}
+
+/// The browser to use, from B3D_CHROME or the PATH in `vars`.
+fn find_browser(vars: Map<str, str>) -> str needs { std.sys.Fs } fails { Fault } {
+    let chosen = vars.get("B3D_CHROME") ?? ""
+    if chosen != "" { return chosen }
+    for name in BROWSERS.split(" ") {
+        for dir in (vars.get("PATH") ?? "").split(":") {
+            let path = "${if dir == "" { "." } else { dir }}/$name"
+            if (try std.sys.Fs.stat(path)).ok() is .Some(s) && s.kind == .File && s.mode & 0o111 != 0 { return path }
+        }
+    }
+    fail play_failed("Install Chrome or Chromium, or set B3D_CHROME to its executable")
+}
+
+/// One browser with one offline page.
+struct Browser {
+    child: std.sys.IoChild
+    profile: str
+    /// Nothing waits past this time.
+    deadline: u64
+    inbox: std.bytes.Bytes
+    replies: Map<u64, std.json.Value>
+    last: u64 = 0
+    session: str = ""
+    paused: str = ""
+    loaded: bool = false
+    crashed: bool = false
+    /// Page errors, console errors and attempts to use the network.
+    errors: Vec<str>
+}
+
+/// The caller must `quit` the browser, also after a failure.
+fn Browser.start(program: str, flags: [str], vars: Map<str, str>, deadline: u64) -> Browser needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let profile = "${vars.get("TMPDIR") ?? "/tmp"}/b3d-chrome-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", ON_PIPES, "sh", program.clone()]
+    for f in BROWSER_FLAGS.split(" ") { cmd.args.push(f.clone()) }
+    for f in flags { cmd.args.push(f.clone()) }
+    cmd.args.push("--user-data-dir=$profile")
+    cmd.args.push("about:blank")
+    cmd.env = .Some(entries(vars))
+    try { std.sys.Fs.create_dir(profile)? } catch { std.sys.IoError { .. } => fail play_failed("Cannot create a browser profile in $profile") }
+    let child = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { std.sys.IoError { .. } => {
+        let _ = try std.sys.Fs.remove_tree(profile)
+        fail play_failed("Cannot start $program")
+    } }
+    Browser { child, profile, deadline, inbox: std.bytes.Bytes.new(), replies: Map.new<u64, std.json.Value>(), errors: [] }
+}
+fn entries(vars: Map<str, str>) -> Vec<str> { ["$k=$v" for (k, v) in vars.entries()] }
+
+fn Browser.quit(move b: Browser) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = try b.post("Browser.close", .Null)
+    let Browser { child, profile, .. } = move b
+    let _ = try child.wait_within(5 * SECOND)
+    // Helpers can outlive the main process. The group holds only our browser.
+    child.abort()
+    for _ in 0..10 {
+        if (try std.sys.Fs.remove_tree(profile)).is_ok() { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100000000 })
+    }
+}
+
+/// Sends one request and returns its number.
+fn Browser.post(mut b: Browser, method: str, params: std.json.Value) -> u64 fails { Fault } {
+    b.last += 1
+    let o = obj().put("id", count(b.last)).put("method", text(method))
+    if !params.is_null() { o = (move o).put("params", params.clone()) }
+    let whole_browser = method.starts_with("Browser.") || method.starts_with("Target.") || method.starts_with("SystemInfo.")
+    if !whole_browser { o = (move o).put("sessionId", text(b.session)) }
+    let line = (move o).done().encode()
+    line.push("\0")
+    try { b.child.write_all(line)? } catch { std.sys.IoError { .. } => fail b.gone() }
+    b.last
+}
+priv fn Browser.gone(mut b: Browser) -> Fault {
+    let log = std.bytes.Bytes.new()
+    let _ = try b.child.read_stderr_within(mut log, SECOND)
+    let says = std.text.from_utf8_lossy(log.view_range(log.len().saturating_sub(2048), log.len()))
+    play_failed("The browser exited. ${says.trim()}")
+}
+/// Reads once and files every complete message.
+priv fn Browser.pump(mut b: Browser, by: u64) needs { std.sys.Clock } fails { Fault } {
+    let got = try { b.child.read_stdout_within(mut b.inbox, by.saturating_sub(std.sys.Clock.now()))? } catch {
+        std.sys.IoError { kind, .. } => fail if kind == .TimedOut { play_failed("The browser stopped responding") } else { b.gone() }
+    }
+    if got == 0 { fail b.gone() }
+    while std.bytes.find_byte_opt(b.inbox.view_of(), 0) is .Some(end) {
+        let v = try { std.json.Value.parse(std.text.from_utf8_lossy(b.inbox.view_range(0, end)))? } catch { std.json.Bad { .. } => fail play_failed("Cannot read the browser's answer") }
+        b.inbox.consume(end + 1)
+        if at(v, "id").as_u64() is .Some(id) { b.replies.insert(id, v) } else { b.event(word(v, "method"), at(v, "params")) }
+    }
+}
+fn Browser.event(mut b: Browser, method: str, p: std.json.Value) {
+    match method {
+        "Fetch.requestPaused" => b.paused = word(p, "requestId")
+        "Page.loadEventFired" => b.loaded = true
+        "Inspector.targetCrashed" => b.crashed = true
+        "Runtime.exceptionThrown" => b.errors.push(thrown(at(p, "exceptionDetails")))
+        "Runtime.consoleAPICalled" => if word(p, "type") == "error" || word(p, "type") == "assert" {
+            b.errors.push(std.text.join([spoken(a) for a in items(at(p, "args"))], " "))
+        }
+        "Log.entryAdded" => if word(at(p, "entry"), "level") == "error" { b.errors.push(word(at(p, "entry"), "text")) }
+        "Network.requestWillBeSent" => {
+            let url = word(at(p, "request"), "url")
+            if url.starts_with("http:") || url.starts_with("https:") { b.errors.push(url) }
+        }
+        _ => {}
+    }
+}
+priv fn thrown(e: std.json.Value) -> str { if word(at(e, "exception"), "description") == "" { word(e, "text") } else { word(at(e, "exception"), "description") } }
+priv fn spoken(a: std.json.Value) -> str {
+    let v = at(a, "value")
+    if v is .Str { value } { value.clone() } else if !v.is_null() { v.encode() } else if word(a, "description") != "" { word(a, "description") } else { word(a, "type") }
+}
+priv fn Browser.reply(mut b: Browser, id: u64, by: u64) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    loop {
+        if b.replies.remove(id) is .Some(m) {
+            if at(m, "error").is_object() { fail play_failed("The browser refused: ${word(at(m, "error"), "message")}") }
+            return at(m, "result")
+        }
+        if b.crashed { fail play_failed("The page crashed") }
+        b.pump(by)?
+    }
+}
+fn Browser.call(mut b: Browser, method: str, params: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    let id = b.post(method, params)?
+    b.reply(id, b.deadline)?
+}
+/// The earlier of `seconds` from now and the deadline.
+priv fn Browser.within(b: Browser, seconds: u64) -> u64 needs { std.sys.Clock } { std.num.min(b.deadline, std.sys.Clock.now() + seconds * SECOND) }
+
+fn Browser.version(mut b: Browser) -> str needs { std.sys.Clock } fails { Fault } {
+    let id = b.post("Browser.getVersion", .Null)?
+    let parts = word(b.reply(id, b.within(30))?, "product").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+fn js_value(v: std.json.Value) -> std.json.Value fails { Fault } {
+    if at(v, "exceptionDetails").is_object() { fail play_failed(thrown(at(v, "exceptionDetails"))) }
+    at(at(v, "result"), "value")
+}
+/// Calls the JavaScript function `js` in the page and waits for its promise.
+fn Browser.evaluate(mut b: Browser, js: str, arg: std.json.Value) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    js_value(b.call("Runtime.evaluate", obj().put("expression", text("($js)(${arg.encode()})")).put("awaitPromise", flag(true)).put("returnByValue", flag(true)).done())?)?
+}
+
+/// Prepares the page: 1280x720, offline, focused and with normal motion.
+fn Browser.open_page(mut b: Browser) needs { std.sys.Clock } fails { Fault } {
+    let target = at(b.call("Target.createTarget", obj().put("url", text("about:blank")).done())?, "targetId")
+    b.session = word(b.call("Target.attachToTarget", obj().put("targetId", target).put("flatten", flag(true)).done())?, "sessionId")
+    for domain in ["Page", "Runtime", "Log", "Network", "Inspector"] { let _ = b.call("$domain.enable", .Null)? }
+    for (method, params) in [
+        ("Network.emulateNetworkConditions", r#"{"offline":true,"latency":0,"downloadThroughput":-1,"uploadThroughput":-1}"#)
+        ("Emulation.setDeviceMetricsOverride", r#"{"width":1280,"height":720,"deviceScaleFactor":1,"mobile":false}"#)
+        ("Emulation.setFocusEmulationEnabled", r#"{"enabled":true}"#)
+        ("Emulation.setEmulatedMedia", r#"{"features":[{"name":"prefers-reduced-motion","value":"no-preference"},{"name":"prefers-color-scheme","value":"light"}]}"#)
+    ] { let _ = b.call(method, (try std.json.Value.parse(params)).ok() ?? .Null)? }
+}
+/// Runs the function `js` before any script of the next page.
+fn Browser.init(mut b: Browser, js: str) needs { std.sys.Clock } fails { Fault } {
+    let _ = b.call("Page.addScriptToEvaluateOnNewDocument", obj().put("source", text("($js)()")).done())?
+}
+/// Opens `url` with `body` in place of the file behind it, and waits for its load event.
+fn Browser.open(mut b: Browser, url: str, hash: str, body: [u8]) needs { std.sys.Clock } fails { Fault } {
+    let by = b.within(45)
+    let pattern = url.replace("\\", "\\\\").replace("*", "\\*").replace("?", "\\?")
+    let _ = b.call("Fetch.enable", obj().put("patterns", list([obj().put("urlPattern", text(pattern)).done()])).done())?
+    b.loaded = false
+    let going = b.post("Page.navigate", obj().put("url", text("$url$hash")).done())?
+    while b.paused == "" && !b.replies.contains(going) { b.pump(by)? }
+    if b.paused != "" {
+        let html = list([obj().put("name", text("Content-Type")).put("value", text("text/html")).done()])
+        let _ = b.call("Fetch.fulfillRequest", obj().put("requestId", text(b.paused)).put("responseCode", count(200)).put("responseHeaders", html).put("body", text(std.enc.base64_str(body, std.enc.Base64.Standard))).done())?
+        b.paused = ""
+    }
+    let went = word(b.reply(going, by)?, "errorText")
+    if went != "" { fail play_failed("Cannot open the game: $went") }
+    let _ = b.call("Fetch.disable", .Null)?
+    while !b.loaded {
+        if b.crashed { fail play_failed("The page crashed") }
+        b.pump(by)?
+    }
+}
+
+/// A visible button with the name Chromium exposes to assistive technology.
+struct PageButton { name: str, text: str, disabled: bool, handle: str }
+priv fn Browser.on(mut b: Browser, handle: str, js: str) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    js_value(b.call("Runtime.callFunctionOn", obj().put("objectId", text(handle)).put("functionDeclaration", text(js)).put("awaitPromise", flag(true)).put("returnByValue", flag(true)).done())?)?
+}
+fn Browser.buttons(mut b: Browser) -> Vec<PageButton> needs { std.sys.Clock } fails { Fault } {
+    let page = at(at(b.call("Runtime.evaluate", obj().put("expression", text("document")).done())?, "result"), "objectId")
+    let nodes = at(b.call("Accessibility.queryAXTree", obj().put("objectId", page).put("role", text("button")).done())?, "nodes")
+    let found: Vec<PageButton> = []
+    for n in items(nodes) {
+        if at(n, "ignored").as_bool() == .Some(true) { continue }
+        let handle = word(at(b.call("DOM.resolveNode", obj().put("backendNodeId", at(n, "backendDOMNodeId")).done())?, "object"), "objectId")
+        let seen = b.on(handle, r#"function() {
+            const r = this.getBoundingClientRect();
+            return r.width > 0 && r.height > 0 && this.checkVisibility({ visibilityProperty: true }) ? this.innerText : null;
+        }"#)?
+        if seen.is_null() { continue }
+        let disabled = for p in items(at(n, "properties")) { if word(p, "name") == "disabled" { break at(at(p, "value"), "value").as_bool() == .Some(true) } } else { false }
+        found.push(PageButton { name: one_line(word(at(n, "name"), "value")), text: seen.as_str() ?? "", disabled, handle })
+    }
+    found
+}
+fn one_line(s: str) -> str { std.text.join([w.clone() for w in s.replace("\n", " ").replace("\t", " ").replace("\u{a0}", " ").split(" ") if w != ""], " ") }
+
+priv fn Browser.mouse(mut b: Browser, kind: str, point: std.json.Value) needs { std.sys.Clock } fails { Fault } {
+    let button = kind != "mouseMoved"
+    let _ = b.call("Input.dispatchMouseEvent", obj().put("type", text(kind)).put("x", point.at(0) ?? .Null).put("y", point.at(1) ?? .Null)
+        .put("button", text(if button { "left" } else { "none" })).put("buttons", count(if kind == "mousePressed" { 1 } else { 0 })).put("clickCount", count(if button { 1 } else { 0 })).done())?
+}
+fn Browser.move_to(mut b: Browser, point: std.json.Value) needs { std.sys.Clock } fails { Fault } { b.mouse("mouseMoved", point)? }
+fn Browser.click(mut b: Browser, point: std.json.Value) needs { std.sys.Clock } fails { Fault } {
+    for kind in ["mouseMoved", "mousePressed", "mouseReleased"] { b.mouse(kind, point)? }
+}
+/// Clicks the centre once the button holds still and nothing covers it.
+fn Browser.press(mut b: Browser, button: PageButton) needs { std.sys.Clock } fails { Fault } {
+    let point = b.on(button.handle, r#"async function() {
+        const centre = () => { const r = this.getBoundingClientRect(); return [r.x + r.width/2, r.y + r.height/2]; };
+        for (const end = performance.now() + 3000; performance.now() < end; ) {
+            this.scrollIntoView({ block: "nearest", inline: "nearest" });
+            const before = centre();
+            await new Promise(requestAnimationFrame);
+            const now = centre(), hit = document.elementFromPoint(...now);
+            if (before.join() === now.join() && this.contains(hit)) return now;
+        }
+        return null;
+    }"#)?
+    if point.is_null() { fail play_failed("Covered or moving button: ${button.name}") }
+    b.click(point)?
+}
+/// Whether `key` names a key that `Browser.key` can press.
+fn page_key(key: str) -> bool {
+    key.len() == 1 && (key[0..1] >= "a" && key[0..1] <= "z" || key[0..1] >= "0" && key[0..1] <= "9")
+        || "Space Enter Tab Escape ArrowLeft ArrowUp ArrowRight ArrowDown".split(" ").contains(key)
+}
+fn Browser.key(mut b: Browser, key: str, down: bool) needs { std.sys.Clock } fails { Fault } {
+    let upper = std.text.ascii_upper_str(key)
+    let (name, code, number, typed): (str, str, u64, str) = match key {
+        "Space" => (" ", key.clone(), 32, " ")
+        "Enter" => (key.clone(), key.clone(), 13, "\r")
+        "Tab" => (key.clone(), key.clone(), 9, "")
+        "Escape" => (key.clone(), key.clone(), 27, "")
+        "ArrowLeft" => (key.clone(), key.clone(), 37, "")
+        "ArrowUp" => (key.clone(), key.clone(), 38, "")
+        "ArrowRight" => (key.clone(), key.clone(), 39, "")
+        "ArrowDown" => (key.clone(), key.clone(), 40, "")
+        _ => (key.clone(), "${if key[0..1] <= "9" { "Digit" } else { "Key" }}$upper", upper.byte(0).to_u64(), key.clone())
+    }
+    let o = obj().put("type", text(if !down { "keyUp" } else if typed == "" { "rawKeyDown" } else { "keyDown" }))
+        .put("key", text(name)).put("code", text(code)).put("windowsVirtualKeyCode", count(number))
+    if down && typed != "" { o = (move o).put("text", text(typed)) }
+    let _ = b.call("Input.dispatchKeyEvent", (move o).done())?
+}
+fn Browser.screenshot(mut b: Browser) -> Vec<u8> needs { std.sys.Clock } fails { Fault } {
+    picture_bytes(word(b.call("Page.captureScreenshot", obj().put("format", text("png")).done())?, "data"))?
+}
+fn picture_bytes(data: str) -> Vec<u8> fails { Fault } {
+    try { std.enc.base64_decode_vec(data, std.enc.Base64.Standard)? } catch { std.Malformed { .. } => fail play_failed("The browser sent a broken picture") }
+}

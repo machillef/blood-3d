@@ -1,0 +1,56 @@
+/// Input, verdicts and page events of `play`. tests/verify_consumer.py runs the whole command in a browser.
+namespace b3d
+
+priv fn keys(at: str) -> std.json.Value { js("{\"keys\":\"3 a, 2 ad, 4\",\"at\":$at}") }
+
+test "A hold that spans a sample stays one press" {
+    provide { std.sys.MemFs } {
+        let script = read_script(keys("[0,1,4,9]"))?
+        assert script.stops == [0, 1, 4, 9] && script.digest.len() == 64
+        let hands = Hands {}
+        assert hands.until(script.scripted, 0).len() == 0
+        let first = hands.until(script.scripted, 1)
+        assert at(first.at(0)?, "down").encode() == "[97]" && at(first.at(0)?, "pointer").len() == 2
+        // Two more ticks of `a`, then `d` joins it.
+        let second = hands.until(script.scripted, 3)
+        assert second.len() == 2 && at(second.at(0)?, "down").len() == 0 && at(second.at(0)?, "pointer").is_null()
+        assert at(second.at(1)?, "down").encode() == "[100]" && at(second.at(1)?, "up").len() == 0
+        let third = hands.until(script.scripted, 5)
+        assert at(third.at(1)?, "up").len() == 2 && at(third.at(1)?, "ticks").as_u64() == .Some(4) && hands.held.len() == 0
+        assert (try read_script(keys("[0,10]"))).is_err()
+    }
+}
+
+test "Page steps accept known keys, button names and points in the viewport" {
+    provide { std.sys.MemFs } {
+        let good = read_script(js(r#"{"actions":[{"click":" Start  game ","ticks":2},{"key":"ArrowUp","ticks":3},{"pointer":[1279,719],"ticks":1}]}"#))?
+        assert good.stops == [0, 2, 5, 6] && good.pages.len() == 3
+        for step in [r#"{"key":"A","ticks":1}"#, r#"{"key":"F5","ticks":1}"#, r#"{"key":"","ticks":1}"#, r#"{"click":"  ","ticks":1}"#, r#"{"click":3,"ticks":1}"#, r#"{"move":[1280,0],"ticks":1}"#, r#"{"move":[-1,0],"ticks":1}"#, r#"{"pointer":[1.5,0],"ticks":1}"#, r#"{"pointer":[1],"ticks":1}"#] {
+            assert (try read_script(js("{\"actions\":[$step]}"))).is_err()
+        }
+        std.sys.Fs.make_dir_all("game")?
+        for path in ["../outside.keys", "game/../outside.keys", "game/sub/x.keys", "game/x.txt", "game/missing.keys"] {
+            assert (try read_script(js("{\"script\":\"$path\",\"at\":[0,1]}"))).is_err()
+        }
+    }
+}
+
+test "Only a complete run of matching tests passes" {
+    let line = "ok: picked=2 executed=2 passed=2, failed=0 skipped=0 refused=0\n"
+    let (status, counts) = verdict(line, true)
+    assert status == "passed" && at(counts, "executed").as_u64() == .Some(2)
+    assert verdict(line, false).0 == "inconclusive" && verdict("", true).0 == "inconclusive"
+    assert verdict(line.replace("picked=2", "picked=3"), true).0 == "inconclusive"
+    assert verdict(line.replace("skipped=0", "skipped=1"), true).0 == "inconclusive"
+    assert verdict(line.replace("failed=0", "failed=1"), false).0 == "failed"
+}
+
+test "Names, paths and hardware evidence are read exactly" {
+    assert one_line(" Play\n  again\u{a0}1 ") == "Play again 1" && url_path("/a b/é#?.html") == "/a%20b/%C3%A9%23%3F.html"
+    assert first_bytes("aé", 2) == "a" && last_bytes("éa", 2) == "a"
+    assert manifest_value("Package {\n    // name: \"no\"\n    name: \"probe\"\n}", "name") == "probe"
+    let info = r#"{"gpu":{"devices":[{"vendorId":4098,"deviceId":29663}],"featureStatus":{"webgl":"enabled"},"auxAttributes":{"glRenderer":"ANGLE (AMD, Radeon, OpenGL ES 3.2)"}}}"#
+    let amd = "ANGLE (AMD, Radeon, OpenGL ES 3.2)"
+    assert at(confirmed_gpu(js(info), amd, "1002:73df")?, "hardware").as_bool() == .Some(true)
+    assert (try confirmed_gpu(js(info), amd, "10de:73df")).is_err() && (try confirmed_gpu(js(info), "ANGLE (Google, SwiftShader)", "1002:73df")).is_err()
+}

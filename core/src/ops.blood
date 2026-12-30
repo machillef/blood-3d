@@ -7,12 +7,15 @@ pub struct Session {
     pub lib: Library, pub sent: Sent, pub log: Log
     /// Set by `mcp --read-only`: no project files are written and no project code runs.
     pub read_only: bool = false
+    /// The environment games are built and played with.
+    vars: Map<str, str> = Map.new<str, str>()
 }
 pub fn Session.new() -> Session { Session { lib: Library.new(), sent: Sent.new(), log: Log {} } }
 
 fn Session.here() -> Session needs { std.sys.Env, std.sys.Fs } {
     let s = Session.new()
     s.log = Log.here()
+    s.vars = play_vars()
     s
 }
 
@@ -63,14 +66,14 @@ fn dispatch(mut s: Session, name: str, args: std.json.Value) -> Reply needs { st
     if name != "play" { return run(mut s,name,args)? }
     fits(args,tool(name)?,"")?
     let root = (try std.sys.Fs.resolve(".")).ok() ?? ""
-    if root == "" || (try std.sys.Fs.resolve("engine/tools/play.mjs")).ok() != .Some("$root/engine/tools/play.mjs") {
-        fail Fault { code: "play_unavailable", says: "The local engine driver is missing or redirected.", hint: "Restore the pinned engine." }
+    if root == "" || (try std.sys.Fs.resolve("engine/tools/build.sh")).ok() != .Some("$root/engine/tools/build.sh") {
+        fail Fault { code: "play_unavailable", says: "The local engine is missing or redirected.", hint: "Restore the pinned engine." }
     }
     let project = project_guide()
     if at(project,"playEnabled").as_bool() != .Some(true) {
         fail Fault { code: "play_unavailable", says: word(project,"start"), hint: "Call guide with topic project for missing files." }
     }
-    play_game(args)?
+    play_game(args, root, s.vars)?
 }
 
 pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, Gpu } fails { Fault } {
