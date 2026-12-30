@@ -316,11 +316,11 @@ fn Live.close(mut l: Live) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } 
 priv fn Live.stop(mut l: Live) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
     if l.game.take() is .Some(g) { let LiveGame { browser, .. } = move g; browser.quit() }
 }
-/// The pose, camera, sprites and rules of a frame, without what a call asked to measure.
+/// What the same input always gives. Timing and what a call asked to measure are left out.
 fn standing(frame: std.json.Value) -> str {
     let o = obj()
-    for key in ["coverage", "controls", "recipient", "withoutFx", "withoutActors"] { o = (move o).put(key, .Null) }
-    merged(frame, (move o).done()).encode()
+    for key in ["tick", "sceneTick", "hash", "camera", "sprite_hash", "game", "title", "status", "banner"] { o = (move o).put(key, at(frame, key)) }
+    (move o).done().encode()
 }
 fn length(pages: [std.json.Value]) -> u64 { let n: u64 = 0; for p in pages { n += whole(p, "ticks", 0) }; n }
 /// The input of the first `ticks`. The last step can end early.
@@ -397,7 +397,7 @@ priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Scri
     let (seen, frames, _) = g.browser.play_on(take, script, base, dir)?
     // The digest covers the whole input, so the report keeps all of it.
     let whole_input = obj().put("actions", list(all.to_vec())).put("from", count(base)).done()
-    let told = finish(g.built, take, script, dir, joined(joined(g.info, seen), whole_input), frames)?.done()
+    let told = finish(g.built, take, script, dir, joined(g.info, merged(seen, whole_input)), frames)?.done()
     let last = lit_png(frames.len() - 1)
     let picture = try { image.png_decode(std.sys.Fs.read("$dir/$last")?, image.Caps { max_pixels: 8388608 }, .Libpng)? } catch { _ => fail play_failed("Cannot read $dir/$last") }
     (told, frames, picture)
