@@ -11,13 +11,19 @@ ROOT = Path(__file__).resolve().parent.parent
 PLAY = """
 import ctypes as c, sys
 lib = c.CDLL(sys.argv[1])
-device = (c.c_uint64 * 6)()
+device = (c.c_uint64 * 1)()
 lib.b3d_sound_write.argtypes = [c.c_void_p, c.POINTER(c.c_int16), c.c_size_t]
 block = (c.c_int16 * 1600)(*range(-800, 800))
 opened = lib.b3d_sound_open(device)
 print(opened, lib.b3d_sound_open(device), lib.b3d_sound_write(device, block, 1600), lib.b3d_sound_write(device, block, 3))
+copy = (c.c_uint64 * 1)(*device)
 lib.b3d_sound_close(device)
 print(any(device), lib.b3d_sound_write(device, block, 2))
+lib.b3d_sound_close(device)
+again = lib.b3d_sound_open(device)
+print(lib.b3d_sound_write(copy, block, 2))
+lib.b3d_sound_close(copy)  # A copy of a closed device must not reach the new one.
+print(again, lib.b3d_sound_write(device, block, 1600))
 lib.b3d_sound_close(device)
 """
 
@@ -46,12 +52,12 @@ class Sound(unittest.TestCase):
     def test_samples_reach_the_device_unchanged(self):
         out = self.dir / "out.raw"
         said = self.play('pcm.!default { type file slave.pcm { type null } file "%s" format raw }\n' % out)
-        self.assertEqual(said, ["1", "1", "800", "-1", "False", "-1"])
+        self.assertEqual(said, ["1", "1", "800", "-1", "False", "-1", "-1", "1", "800"])
         self.assertEqual(out.read_bytes(), b"".join(n.to_bytes(2, "little", signed=True) for n in range(-800, 800)))
 
     def test_a_missing_device_stays_off_quietly(self):
         said = self.play("pcm.!default { type hw card 77 }\n")
-        self.assertEqual(said, ["0", "0", "-1", "-1", "False", "-1"])
+        self.assertEqual(said, ["0", "0", "-1", "-1", "False", "-1", "-1", "0", "-1"])
 
 
 if __name__ == "__main__":

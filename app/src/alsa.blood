@@ -1,9 +1,13 @@
 /// Optional ALSA playback, loaded at run time. The game loop owns one stream that never blocks.
 namespace b3d_app
 
-/// The open stream and the libasound functions it needs. All zero when closed.
+/// Names the open stream, or nothing when zero. Closing it also ends every copy of the name.
 @repr(C) @derive(Copy)
-pub struct SoundDevice { priv lib: u64 = 0, priv pcm: u64 = 0, priv writei: u64 = 0, priv prepare: u64 = 0, priv drop: u64 = 0, priv close: u64 = 0 }
+pub struct SoundDevice { priv id: u64 = 0 }
+
+/// The open stream and the libasound functions it needs. Only the functions below see it.
+@derive(Copy)
+priv struct Stream { lib: u64 = 0, pcm: u64 = 0, writei: u64 = 0, prepare: u64 = 0, drop: u64 = 0, close: u64 = 0 }
 
 /// The exported functions below, so a game can provide them without raw memory access.
 pub extern service SoundOutput {
@@ -13,21 +17,34 @@ pub extern service SoundOutput {
 }
 
 @export("b3d_sound_open") pub fn sound_open(mut d: SoundDevice) -> u32 {
-    provide { std.Unsafe } { provide { Library, Pcm, OwnSymbols } { open_device(mut d) } }
-    if d.pcm != 0 { 1 } else { 0 }
+    if stream(d).is_some() { return 1 }
+    d = SoundDevice {}
+    provide { std.Unsafe } { provide { Library, Pcm, OwnSymbols } {
+        let s = open_stream()
+        if s.pcm == 0 { return 0 }
+        match std.hot.try_box_new(s) {
+            .Ok(id) => { d.id = id; 1 }
+            .Err(_) => { close_stream(s); 0 }
+        }
+    } }
 }
 /// Returns the frames written. It retries an underrun once and never waits for room.
 @export("b3d_sound_write") pub fn sound_write(d: SoundDevice, pcm: [i16]) -> i32 {
-    if d.pcm == 0 || pcm.len() % 2 != 0 || pcm.len() > 3200 { return -1 }
+    let .Some(s) = stream(d) else { return -1 }
+    if pcm.len() % 2 != 0 || pcm.len() > 3200 { return -1 }
     provide { std.Unsafe } { provide { Pcm } {
-        let n = Pcm.write(d.writei, d.pcm, pcm, pcm.len() / 2)
-        if n == -EPIPE && Pcm.call(d.prepare, d.pcm) == 0 { n = Pcm.write(d.writei, d.pcm, pcm, pcm.len() / 2) }
+        let n = Pcm.write(s.writei, s.pcm, pcm, pcm.len() / 2)
+        if n == -EPIPE && Pcm.call(s.prepare, s.pcm) == 0 { n = Pcm.write(s.writei, s.pcm, pcm, pcm.len() / 2) }
         if n == -EAGAIN || n == -EINTR { 0 } else if n < 0 { -1 } else { n.to_i32() }
     } }
 }
 @export("b3d_sound_close") pub fn sound_close(mut d: SoundDevice) {
-    provide { std.Unsafe } { provide { Library, Pcm } { close_device(mut d) } }
+    if stream(d) is .Some(s) && std.hot.try_box_drop<Stream>(d.id) {
+        provide { std.Unsafe } { provide { Library, Pcm } { close_stream(s) } }
+    }
+    d = SoundDevice {}
 }
+priv fn stream(d: SoundDevice) -> Option<Stream> { std.hot.try_with_box<Stream, Stream>(d.id, |s| s) }
 
 priv const EINTR: i64 = 4
 priv const EAGAIN: i64 = 11
@@ -53,10 +70,10 @@ priv extern service OwnSymbols {
 /// ALSA prints its own errors otherwise. The last argument is a va_list, which C passes as a pointer here.
 @c_fn("b3d_sound_quiet") fn sound_quiet(file: u64, line: i32, name: u64, code: i32, format: u64, args: u64) {}
 
-priv fn open_device(mut d: SoundDevice) needs { Library, Pcm, OwnSymbols, std.Unsafe } {
-    if d.pcm != 0 { return }
+priv fn open_stream() -> Stream needs { Library, Pcm, OwnSymbols, std.Unsafe } {
+    let d = Stream {}
     d.lib = Library.open(c"libasound.so.2", RTLD_NOW)
-    if d.lib == 0 { return }
+    if d.lib == 0 { return d }
     let open = Library.find(d.lib, c"snd_pcm_open")
     let params = Library.find(d.lib, c"snd_pcm_set_params")
     let log_with = Library.find(d.lib, c"snd_lib_error_set_local")
@@ -73,13 +90,13 @@ priv fn open_device(mut d: SoundDevice) needs { Library, Pcm, OwnSymbols, std.Un
         }
         let _ = Pcm.log_with(log_with, before)
     }
-    if d.pcm == 0 { close_device(mut d) }
+    if d.pcm == 0 { close_stream(d) }
+    d
 }
-priv fn close_device(mut d: SoundDevice) needs { Library, Pcm, std.Unsafe } {
+priv fn close_stream(d: Stream) needs { Library, Pcm, std.Unsafe } {
     if d.pcm != 0 {
         let _ = Pcm.call(d.drop, d.pcm)
         let _ = Pcm.call(d.close, d.pcm)
     }
     if d.lib != 0 { let _ = Library.close(d.lib) }
-    d = SoundDevice {}
 }
