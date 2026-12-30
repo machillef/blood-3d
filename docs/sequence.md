@@ -109,6 +109,7 @@ to every selected subject. Point checks use their own selectors.
 | `contact` | Measure a named skin joint during consecutive low samples. Set `joint` and `max_y` in world metres. Optional `track` restricts this rule to one gameplay ID. Optional `max_drift` limits horizontal displacement from the first sample of each contact. |
 | `motion` | Follow one point through consecutive ticks, including loop boundaries and declared transitions. Check `complete` and the measured peaks. |
 | `link` | Compare two points or posed boxes at the same time. Require clearance, check a rigid attachment or measure launch alignment. |
+| `signal` | Require an inspected node to contribute pixels, optionally in a display colour range, during a game event. |
 | `max_step`, `max_turn`, `max_scale_step` | World distance, largest local Euler component change in degrees (shorter arc), or largest local scale component change per input tick. Each uses the mean step across a sampled interval. |
 | `moving_rig` | When true, require a changed sampled bone pose for each comparable, unheld pair. Use for moving rigs, excluding intentional stepped poses. |
 | `min_edge` | Mean strongest-channel RGB difference across four-connected silhouette edges in the displayed PNG, from 0 to 255. |
@@ -253,6 +254,40 @@ cannot prove spawn timing. For a steering or bouncing shot, instrument
 the game to report the logical origin instead. `link_unobserved` and
 `complete:false` flag insufficient evidence.
 
+### Measure the part that moves
+
+A rotating mesh can have its origin far from its axle. Supply a local
+`offset` to `motion` or a `link` endpoint to follow a particular point.
+For example, `{"motion":{"node":"cart","joint":"Hub","offset":[0,0.3,0]}}`
+uses the captured axes, including scale, to report world motion of a
+point 0.3 local units above the socket. Use one joint or the node.
+For point links, the offset applies before any world-space `reach`.
+
+For a sphere against another sphere or an oriented box, request
+`solids:true` instead of `bounds`. New captures record the dimensions
+of plain boxes and spheres. A positive gap means clearance. A negative
+gap is the translation distance to separate the two solids, negated.
+Name the contact interval and acceptable gap range for intentional
+contact. A zero-overlap rule can flag every tick of a correct attachment.
+
+```json
+{"link":{"a":{"node":"ball"},"b":{"node":"board"},"solids":true,
+         "min_gap":0.02,"adjust":"b","direction":[1,0,0],"max_shift":0.4}}
+```
+
+* For older captures, models and rounded shapes, provide a local
+  `radius` or full box `size` on the endpoint. Results mark these as
+  proxies. The default centre is half a height above the base.
+  Supply `offset` for a different local centre, e.g. on a socket.
+  Shear, nonuniform sphere scale and unsupported pairs leave gaps
+  in the evidence. Tests cover sampled poses only.
+* Omit the last three options above for measurement alone. For a
+  scene-owned position, specify one allowed direction in parent space
+  and a shift cap in world metres. The proposal finds a common exit
+  from the violating poses and rechecks previously clear samples.
+  See `actors.link.correction.predictedMinGap`. Recheck the actual
+  edit in the game, including nearby objects and other routes.
+
 ### Try a reversible local translation
 
 For a static attachment with a scene-owned position, add
@@ -343,6 +378,25 @@ An unobserved start, cut or unfinished window can make timing unavailable.
 Events entirely between samples and real-time display latency are unknown.
 
 ### Distinguish camera occlusion from a covering HUD
+
+For an in-world indicator, capture with `--inspect beacon --pairs` in
+`play` or `--inspect beacon --without-actors` in `capture`. Use an
+explicit contract from the game. For example, a lit beacon should
+contribute a visible blue patch while the route is available.
+
+```json
+{"signal":{"node":"beacon","field":"available","when":true,
+           "color":"#4080ff","tolerance":40,"min_pixels":12}}
+```
+
+Only owned scene samples that change by at least `delta` (default 24
+in any displayed RGB channel on actor removal) count. Optional
+`color` and `tolerance` test each final channel, including HUD and
+lighting. The default tolerance is 24. Use `max_pixels` for an
+upper bound. Check `least` for depth ownership, change and colour
+matches, and `complete` for missing observations. A visible object
+can still show the wrong colour. These counts depend on resolution
+and the removal group. They do not establish player recognition.
 
 With `--clutter`, capture the same tick with and without the inspected
 actors, each with and without the HUD. Use small windows. For example,

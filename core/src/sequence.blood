@@ -45,6 +45,7 @@ priv struct Capture {
 priv fn capture(path: str, rules: std.json.Value) -> Capture needs { std.sys.Fs } fails { Fault } {
     let actors = !rules.is_null()
     let field = word(rules,"cue")
+    let indicator = word(at(rules,"signal"),"field")
     let doc = try { std.json.Doc.parse_bytes(capture_bytes(path, 16777216)?)? } catch {
         std.json.Bad { at, .. } => fail capture_error("$path is not valid JSON near byte $at")
         _ => ?
@@ -80,6 +81,11 @@ priv fn capture(path: str, rules: std.json.Value) -> Capture needs { std.sys.Fs 
                 fail capture_error("tick $tick: expected $mask")
             }
             let evidence = obj().put("tick",count(tick)).put("coverage",c.to_value())
+            if indicator!="" {
+                let .Some(game)=frame.get("game") else { fail capture_error("tick $tick: missing game state") }
+                capture_object(game,"game at tick $tick")?
+                if game.get(indicator) is .Some(value) { evidence=(move evidence).put("signalValue",value.to_value()) }
+            }
             if field != "" {
                 let .Some(game) = frame.get("game") else { fail capture_error("tick $tick: missing game state") }
                 let .Some(cue) = frame.get("cue") else { fail capture_error("tick $tick: recapture with --cue $field") }

@@ -272,14 +272,16 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert report["cameraMatch"] and report["nativeMatch"] and report["frames"][-1]["game"] == won["game"]
         # A stale standalone page must never be replayed, even when the game sources are unchanged.
         page.write_bytes(b"stale")
-        played = call("play", keys=keys, at=[0, 60, 185, 310, 435], inspect="hero", cue="phase",
+        played = call("play", keys=keys, at=[0, 60, 185, 310, 435], inspect="hero", pairs=True, cue="phase",
                       panel={"name": "menu", "when": "won", "contains": "Victory"})
         assert played["input"] == "script" and played["frames"][-1]["game"] == won["game"], played
         assert played["sequence"]["html_sha256"] == hashlib.sha256(page.read_bytes()).hexdigest()
         assert played["sequence"]["replay_sha256"] == report["replaySha256"]
+        played["sequence"]["actors"]["signal"] = {"node": "hero", "field": "phase", "when": "play"}
         reviewed = call("sequence", **played["sequence"])
         assert reviewed["errors"] == 0 and reviewed["actors"]["samples"] == 5, reviewed
         assert reviewed["actors"]["cue"]["weakest"]["changedPixels"] > 0, reviewed
+        assert reviewed["actors"]["signal"]["least"]["matched"] > 0, reviewed
         steps = [dict(key=k, ticks=t) for k, t in zip("awds", [60, 125, 125, 125])]
         steps += [dict(click="Play again", ticks=1), dict(move=[640, 360], ticks=1),
                   dict(pointer=[640, 360], ticks=1)]

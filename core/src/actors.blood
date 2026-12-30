@@ -41,6 +41,7 @@ struct ActorReview {
     link: ActorLink = ActorLink {}
     motion: MotionCheck = MotionCheck {}
     clutter: Clutter = Clutter {}
+    signal: Signal = Signal {}
     cue: str = "", min_cue: u64 = 1, selections: u64 = 0, compared: u64 = 0
     clock: CueClock = CueClock {}
     cue_area: Option<(f32,f32,f32,f32)> = .None
@@ -58,9 +59,9 @@ priv struct Contact {
 }
 
 priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
-    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y contact link motion cue min_cue clutter panel min_duration max_delay max_cue_gap cue_rect")?
+    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y contact link motion cue min_cue clutter signal panel min_duration max_delay max_cue_gap cue_rect")?
     let link = at(v,"link")
-    for rules in [v.clone(),at(v,"contact"),link.clone(),at(link,"a"),at(link,"b"),at(v,"motion"),at(v,"clutter"),at(v,"panel")] {
+    for rules in [v.clone(),at(v,"contact"),link.clone(),at(link,"a"),at(link,"b"),at(v,"motion"),at(v,"clutter"),at(v,"signal"),at(v,"panel")] {
         let .Object { keys, values } = rules else { continue }
         let seen = Set.new<str>()
         for i in 0..keys.len() {
@@ -79,6 +80,7 @@ priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
     if !link.is_null() { r.link = link_rule(link)? }
     if has(v,"motion") { r.motion = motion_rule(at(v,"motion"))? }
     if has(v,"clutter") { r.clutter = clutter_rule(at(v,"clutter"))? }
+    if has(v,"signal") { r.signal = signal_rule(at(v,"signal"))? }
     if has(v,"cue") || has(v,"min_cue") || has(v,"panel") || has(v,"min_duration") || has(v,"max_delay") || has(v,"max_cue_gap") || has(v,"cue_rect") {
         if has(v,"panel") { check_panel(at(v,"panel"))? }
         r.clock.timed = has(v,"max_delay") || has(v,"min_duration")
@@ -269,6 +271,17 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
         r.issue(obj().put("tick",count(tick)).put("track",count(track)).put("image",text(file)),
             "missing_track","one inspected subject with this ID",count(0),false)
     }
+    let active=r.signal.node!="" && same_json(at(frame,"signalValue"),r.signal.when)
+    let subject=actors.len()
+    if r.signal.node!="" {
+        if absent.is_none() { fail bad("signal: capture paired actor removal pictures") }
+        if !has(frame,"signalValue") { r.signal.missing+=1 }
+        if active {
+            for i in 0..actors.len() { if actors[i].node==r.signal.node { subject=i } }
+            if subject==actors.len() { r.signal.missing+=1 }
+        }
+    }
+    let (changed,matched)=(0u64,0u64)
     let squares = Squares { row: Vec.filled(w+1,(0u32,0u64)), diagonal: (0,0) }
     for y in 0..h {
         for x in 0..w {
@@ -279,12 +292,31 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
             let i = screen_pixel(x,y,mask,lit)
             actors[k].seen += 1
             if quiet is .Some(q) { actors[k].fx += color_gap(lit,i,q,i) }
-            if absent is .Some(bg) { actors[k].contribution += color_gap(lit,i,bg,i) }
+            if absent is .Some(bg) {
+                let gap=color_gap(lit,i,bg,i)
+                actors[k].contribution+=gap
+                if k==subject && gap>=r.signal.delta {
+                    changed+=1
+                    if r.signal.matches(lit,i) { matched+=1 }
+                }
+            }
             for (u,v) in [(x+1,y),(x,y+1),(if x > 0 { x-1 } else { w },y),(x,if y > 0 { y-1 } else { h })] {
                 if u >= w || v >= h || mask_label(mask,(v*w+u)*4) == c { continue }
                 actors[k].edges += 1
                 actors[k].contrast += color_gap(lit,i,lit,screen_pixel(u,v,mask,lit))
             }
+        }
+    }
+    if subject<actors.len() {
+        let a=actors[subject]
+        let observed=a.where().put("field",text(r.signal.field)).put("value",r.signal.when.clone())
+            .put("shown",at(rows[subject],"shown")).put("isolated",at(rows[subject],"isolated"))
+            .put("owned",count(a.seen)).put("changed",count(changed)).put("matched",count(matched))
+            .put("blockedBy",at(rows[subject],"blockedBy")).put("absent",at(frame,"withoutActors")).done()
+        r.signal.samples+=1
+        if matched<whole(r.signal.least,"matched",std.u64.MAX) { r.signal.least=observed.clone() }
+        if matched<r.signal.minimum || matched>r.signal.maximum {
+            r.issue(a.where(),"signal_pixels","Matching scene samples within the supplied signal limits",move observed,false)
         }
     }
     for k in 0..actors.len() {
@@ -450,7 +482,7 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
                 if (if key == "max_gap" { gap.to_f32() > limit.to_f32() } else { gap.to_f32() < limit.to_f32() }) {
                     let code = if key == "max_gap" { "link_separation" } else { "link_clearance" }
                     let where = obj().put("tick",at(record,"tick")).put("image",at(record,"image"))
-                    r.issue(move where,code,"$key ${at(link,key).encode()} m",record.clone(),r.link.bounds || has(link,"backstep_tolerance"))
+                    r.issue(move where,code,"$key ${at(link,key).encode()} m",record.clone(),r.link.bounds || on(record,"proxy") || has(link,"backstep_tolerance"))
                 }
             }
         }
@@ -471,6 +503,14 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
     }
     let findings = r.findings.clone()
     let errors = r.errors
+    let signal_gap=r.signal.samples==0 || r.signal.missing>0
+    if has(r.rules,"signal") && signal_gap {
+        errors+=1
+        if findings.len()<32 {
+            findings.push(obj().put("code",text("signal_unobserved")).put("level",text("error")).put("evidence",text("unavailable"))
+                .put("expected",text("An observed event and its inspected signal")).put("observed",count(r.signal.samples)).done())
+        }
+    }
     let clock = r.clock
     let timing_gap = clock.timed && (clock.events == 0 || clock.truncated > 0 || clock.anchored && !clock.failed && clock.duration < clock.minimum)
     if timing_gap {
@@ -531,6 +571,10 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
         .put("leastContribution",r.faintest.clone()).put("leastTargetContribution",r.faint_target.clone())
         .put("weakestEdge",r.weakest.clone()).put("errors",count(errors)).put("findings",list(move findings))
     if !motion.is_null() { out = (move out).put("motion",motion) }
+    if has(r.rules,"signal") {
+        out=(move out).put("signal",obj().put("rule",at(r.rules,"signal")).put("samples",count(r.signal.samples))
+            .put("complete",flag(!signal_gap)).put("least",r.signal.least.clone()).done())
+    }
     if has(r.rules,"clutter") {
         let detail = obj().put("samples",count(overlay.samples)).put("complete",flag(!clutter_gap)).put("delta",count(overlay.delta))
             .put("paired",count(overlay.paired)).put("targets",count(overlay.targets)).put("missing",count(overlay.missing))

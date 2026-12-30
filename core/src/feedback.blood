@@ -179,3 +179,35 @@ fn review_cue(mut r: ActorReview, frame: std.json.Value, file: str, lit: image.I
     else if pixels < r.min_cue { r.issue(move where,"faint_cue","at least ${r.min_cue} changed display pixels",move observed,true) }
     else if misplaced { r.issue(move where,"cue_position","changed pixels centred within the requested placement limits",move observed,true) }
 }
+
+/// A world-space indicator needs both ownership and a contribution
+/// to final colour, after the HUD. Counts are at scene-mask resolution.
+struct Signal {
+    node: str = "", field: str = "", when: std.json.Value = .Null
+    color: Option<u32> = .None, tolerance: u64 = 0, delta: u64 = 0
+    minimum: u64 = 1, maximum: u64 = 8388608
+    samples: u64 = 0, missing: u64 = 0, least: std.json.Value = .Null
+}
+
+fn signal_rule(v: std.json.Value) -> Signal fails { Fault } {
+    known(v,"signal","node field when min_pixels max_pixels delta color tolerance")?
+    let s=Signal { node:word(v,"node"), field:word(v,"field"), when:at(v,"when"), color:tint(v,"color","signal")?,
+        tolerance:sized(v,"tolerance",24,0,255)?.to_u64(), delta:sized(v,"delta",24,1,255)?.to_u64(),
+        minimum:sized(v,"min_pixels",if has(v,"max_pixels") { 0 } else { 1 },0,8388608)?.to_u64(),
+        maximum:sized(v,"max_pixels",8388608,0,8388608)?.to_u64() }
+    if s.node.trim()=="" || s.field.trim()=="" || s.when.is_null() || s.when.is_array() || s.when.is_object() ||
+        s.minimum>s.maximum || s.minimum==0 && !has(v,"max_pixels") || has(v,"tolerance") && s.color.is_none() {
+        fail bad("signal: use a node, field, scalar when, ordered pixel limits and optional display color with tolerance")
+    }
+    s
+}
+
+fn Signal.matches(s: Signal, lit: image.Image, i: u64) -> bool {
+    let .Some(rgb)=s.color else { return true }
+    for k in 0u64..3 {
+        let reference=(rgb.to_u64()>>(16-8*k))&255
+        let value=lit.pixels[i+k].to_u64()
+        if reference>value+s.tolerance || value>reference+s.tolerance { return false }
+    }
+    true
+}

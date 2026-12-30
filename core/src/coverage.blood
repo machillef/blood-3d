@@ -150,7 +150,12 @@ pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
     let state = if !posed.shown[k] { "hidden" } else if parts == 0 { "no_opaque_parts" }
         else if full.pixels == 0 { "outside_or_empty" } else if submitted == 0 { "not_submitted" }
         else if seen.pixels == 0 { "occluded" } else { "visible" }
-    obj().put("node",text(n.id)).put("track",count(n.track.to_u64())).put("shown",flag(posed.shown[k]))
+    let out=obj().put("node",text(n.id)).put("track",count(n.track.to_u64())).put("shown",flag(posed.shown[k]))
+    // Keep the local primitive even when its draw has no world AABB.
+    // A rounded box or model needs an explicit proxy for clearance.
+    if n.shape is .Sphere { .. } { out=(move out).put("solid",shape_json(n.shape)) }
+    if n.shape is .Box { bevel, .. } && bevel==0.0 { out=(move out).put("solid",shape_json(n.shape)) }
+    (move out)
         .put("status",text(state)).put("readPixels",count(alone.len()))
         .put("bounds",if some(bounds) { obj().put("min",exact3(bounds.min)).put("max",exact3(bounds.max)).done() } else { .Null })
         .put("opaqueParts",count(parts)).put("submitted",count(submitted))

@@ -19,12 +19,15 @@ struct MotionCheck {
 }
 
 fn motion_rule(v: std.json.Value) -> MotionCheck fails { Fault } {
-    known(v,"motion","track node joint space min_y max_y max_step max_accel max_axis_turn max_length_step max_seam seams")?
+    known(v,"motion","track node joint offset space min_y max_y max_step max_accel max_axis_turn max_length_step max_seam seams")?
     let m = MotionCheck { anchor: anchor_rule(v,"motion")?, model_space: word(v,"space") == "model" }
     if has(v,"space") && word(v,"space") != "world" && (!m.model_space || m.anchor.joint == "") {
         fail bad("motion: use world or model (requires a joint or socket)")
     }
     if has(v,"max_length_step") && m.anchor.joint == "" { fail bad("motion: max_length_step needs a joint name or *") }
+    if has(v,"offset") && (m.model_space || m.anchor.joint=="*" || has(v,"max_length_step")) {
+        fail bad("motion: offset needs a single point in world space without a parent-length rule")
+    }
     for name in ["min_y","max_y","max_step","max_accel","max_axis_turn","max_seam","max_length_step"] {
         if !has(v,name) { continue }
         let .Some(x) = at(v,name).as_f64() else { fail bad("motion: $name must be a number") }
@@ -93,10 +96,14 @@ fn MotionCheck.measure(mut m: MotionCheck, rows: [std.json.Value], tick: u64, fi
     for j in 0..points.len() {
         let sample = points[j]
         let point = triple(sample,field,"motion",math.Vec3.ZERO)?
+        let basis: Option<math.Transform>=if m.model_space { .None } else { measured_basis(sample,"basis")? }
+        if m.anchor.offset is .Some(v) {
+            let .Some(t)=basis else { m.previous.clear(); m.missing+=1; return [] }
+            point=point.add(t.transform_vector3(v))
+        }
         if !point.is_finite() { fail bad("$file: non-finite motion point") }
-        let here = MotionFrame { tick, track: whole(row,"track",0), point, playback: at(row,"playback") }
-        if !m.model_space { here.axes = measured_basis(sample,"basis")? }
-        if select != "" && has(sample,"parent") {
+        let here = MotionFrame { tick, track: whole(row,"track",0), point, playback: at(row,"playback"), axes:basis }
+        if select != "" && has(sample,"parent") && m.anchor.offset.is_none() {
             let length = (at(sample,if m.model_space { "modelLength" } else { "worldLength" }).as_f64() ?? -1.0).to_f32()
             if !length.is_finite() || length < 0.0 { fail capture_error("$file: invalid joint length") }
             here.length = .Some(length)

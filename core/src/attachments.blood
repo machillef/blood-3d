@@ -5,6 +5,7 @@ namespace b3d
 struct Anchor {
     node: str = "", track: u64 = 0, joint: str = ""
     axis: math.Vec3 = math.Vec3.ZERO, reach: f32 = 0.0
+    offset: Option<math.Vec3> = .None
 }
 
 fn anchor_rule(v: std.json.Value, name: str) -> Anchor fails { Fault } {
@@ -18,6 +19,11 @@ fn anchor_rule(v: std.json.Value, name: str) -> Anchor fails { Fault } {
         if !selector.axis.is_finite() || selector.axis.length() <= 0.0 || !selector.reach.is_finite() || selector.reach <= 0.0 {
             fail bad("$name: use a nonzero local axis and a positive world reach in metres")
         }
+    }
+    if has(v,"offset") {
+        let offset=triple(v,"offset",name,math.Vec3.ZERO)?
+        if !offset.is_finite() { fail bad("$name: offset needs three finite local coordinates") }
+        selector.offset=.Some(offset)
     }
     selector
 }
@@ -37,21 +43,24 @@ fn measured_basis(row: std.json.Value, key: str) -> Option<math.Transform> fails
     .Some(math.Transform.from_cols(cols[0],cols[1],cols[2],math.Vec3.ZERO))
 }
 
-fn Anchor.point(p: Anchor, row: std.json.Value, model_space: bool = false) -> Option<math.Vec3> fails { Fault } {
-    let at_point = row.clone()
-    if p.joint != "" {
-        let found = [j.clone() for j in items(at(row,"joints")) if word(j,"name") == p.joint]
-        if found.len() != 1 { return .None }
-        at_point = found[0].clone()
-    }
-    let field = if model_space { "model" } else { "world" }
-    if !has(at_point,field) { return .None }
-    let position = triple(at_point,field,"capture",math.Vec3.ZERO)?
-    if p.reach > 0.0 {
+fn Anchor.pose(p: Anchor, row: std.json.Value) -> std.json.Value {
+    if p.joint=="" { return row.clone() }
+    let found = [j.clone() for j in items(at(row,"joints")) if word(j,"name") == p.joint]
+    if found.len()==1 { found[0].clone() } else { .Null }
+}
+
+fn Anchor.point(p: Anchor, row: std.json.Value) -> Option<math.Vec3> fails { Fault } {
+    let at_point=p.pose(row)
+    if !has(at_point,"world") { return .None }
+    let position = triple(at_point,"world","capture",math.Vec3.ZERO)?
+    if p.offset.is_some() || p.reach > 0.0 {
         let .Some(t) = measured_basis(at_point,"basis")? else { return .None }
-        let direction = t.transform_vector3(p.axis).normalize_or_zero()
-        if direction == math.Vec3.ZERO { return .None }
-        position = position.add(direction.scale(p.reach))
+        if p.offset is .Some(v) { position=position.add(t.transform_vector3(v)) }
+        if p.reach>0.0 {
+            let direction = t.transform_vector3(p.axis).normalize_or_zero()
+            if direction == math.Vec3.ZERO { return .None }
+            position = position.add(direction.scale(p.reach))
+        }
     }
     if !position.is_finite() { fail bad("capture: invalid point on ${word(row,"node")}") }
     .Some(position)
@@ -77,6 +86,7 @@ struct Flight {
 struct ActorLink {
     a: Anchor = Anchor {}, b: Anchor = Anchor {}
     bounds: bool = false, spawn: bool = false, ticks: Vec<u64> = []
+    solids: bool = false, direction: math.Vec3 = math.Vec3.ZERO, clearances: Vec<Clearance> = []
     previous: Option<(u64,bool)> = .None
     samples: u64 = 0, missing: u64 = 0, skipped: u64 = 0
     smallest: f32 = 0.0, largest: f32 = 0.0
@@ -86,13 +96,32 @@ struct ActorLink {
 }
 
 fn link_rule(v: std.json.Value) -> ActorLink fails { Fault } {
-    known(v,"link","a b min_gap max_gap bounds spawn ticks backstep_tolerance adjust max_shift")?
-    for key in ["a","b"] { known(at(v,key),"link.$key","node track joint axis reach")? }
-    for key in ["spawn","bounds"] { if has(v,key) && !at(v,key).is_bool() { fail bad("link: $key must be boolean") } }
+    known(v,"link","a b min_gap max_gap bounds solids spawn ticks backstep_tolerance adjust max_shift direction")?
+    for key in ["a","b"] {
+        let fields=if on(v,"solids") { "node track joint offset size radius" } else { "node track joint offset axis reach" }
+        known(at(v,key),"link.$key",fields)?
+    }
+    for key in ["spawn","bounds","solids"] { if has(v,key) && !at(v,key).is_bool() { fail bad("link: $key must be boolean") } }
     let link = ActorLink { a: anchor_rule(at(v,"a"),"link.a")?, b: anchor_rule(at(v,"b"),"link.b")?,
-        bounds: on(v,"bounds"), spawn: on(v,"spawn") }
-    if link.bounds && (link.a.joint != "" || link.b.joint != "" || link.a.reach > 0.0 || link.b.reach > 0.0) {
-        fail bad("link: bounds compares entire subjects. Omit joint, axis and reach.")
+        bounds: on(v,"bounds"), solids:on(v,"solids"), spawn: on(v,"spawn") }
+    if link.bounds && (link.a.joint != "" || link.b.joint != "" || link.a.reach > 0.0 || link.b.reach > 0.0
+        || link.a.offset.is_some() || link.b.offset.is_some()) {
+        fail bad("link: bounds compares entire subjects. Omit joint, offset, axis and reach.")
+    }
+    if link.solids {
+        if link.bounds || link.spawn { fail bad("link: solids uses sampled poses without bounds or spawn") }
+        for side in ["a","b"] {
+            let p=at(v,side)
+            if has(p,"size") && has(p,"radius") { fail bad("link: supply one proxy shape per subject") }
+            if has(p,"size") {
+                let size=triple(p,"size",side,math.Vec3.ZERO)?
+                if !size.is_finite() || size.x<=0.0 || size.y<=0.0 || size.z<=0.0 { fail bad("link: size needs three positive dimensions") }
+            } else if has(p,"radius") {
+                let r=(at(p,"radius").as_f64() ?? 0.0).to_f32()
+                if !r.is_finite() || r<=0.0 { fail bad("link: expected a positive radius") }
+            } else if has(p,"joint") || has(p,"offset") { fail bad("link: a socket or custom centre needs an explicit size or radius") }
+        }
+        if has(at(v,"a"),"size") && has(at(v,"b"),"size") { fail bad("link: solids requires at least one sphere") }
     }
     if has(v,"backstep_tolerance") {
         let tolerance = (at(v,"backstep_tolerance").as_f64() ?? -1.0).to_f32()
@@ -112,18 +141,25 @@ fn link_rule(v: std.json.Value) -> ActorLink fails { Fault } {
     for key in ["min_gap","max_gap"] {
         if !has(v,key) { continue }
         let .Some(x) = at(v,key).as_f64() else { fail bad("link: $key must be a distance") }
-        if !x.to_f32().is_finite() || !link.bounds && x < 0.0 { fail bad("link: invalid $key") }
+        if !x.to_f32().is_finite() || !link.bounds && !link.solids && x < 0.0 { fail bad("link: invalid $key") }
     }
     if at(v,"min_gap").as_f64() is .Some(lo) && at(v,"max_gap").as_f64() is .Some(hi) && lo > hi {
         fail bad("link: min_gap exceeds max_gap")
     }
-    if has(v,"adjust") || has(v,"max_shift") {
+    if has(v,"adjust") || has(v,"max_shift") || has(v,"direction") {
         let side = word(v,"adjust")
         let distance = (at(v,"max_shift").as_f64() ?? 0.0).to_f32()
         let anchor = at(v,side)
-        if side != "a" && side != "b" || word(anchor,"node") == "" || has(anchor,"joint") || link.bounds
-            || has(v,"min_gap") || !has(v,"max_gap") || distance <= 0.0 || !distance.is_finite() {
-            fail bad("link: adjust a or b by node ID, with max_gap and a positive max_shift. Only point alignment is supported.")
+        if side != "a" && side != "b" || word(anchor,"node") == "" || has(anchor,"joint") || link.bounds || distance <= 0.0 || !distance.is_finite() {
+            fail bad("link: adjust a or b by node ID with a positive max_shift and no joint or bounds")
+        }
+        if link.solids {
+            link.direction=triple(v,"direction","link",math.Vec3.ZERO)?.normalize_or_zero()
+            if !link.direction.is_finite() || link.direction==math.Vec3.ZERO || (at(v,"min_gap").as_f64() ?? -1.0)<0.0 || has(v,"max_gap") {
+                fail bad("link: clearance needs one local direction and a nonnegative min_gap only")
+            }
+        } else if has(v,"direction") || has(v,"min_gap") || !has(v,"max_gap") {
+            fail bad("link: point alignment needs max_gap without min_gap or direction")
         }
     }
     link
@@ -173,7 +209,25 @@ fn ActorLink.measure(mut link: ActorLink, v: std.json.Value, rows: [std.json.Val
     }
     let result = obj().put("tick",count(tick)).put("image",text(file)).put("a",at(a,"node")).put("b",at(b,"node"))
     let gap = 0.0f32
-    if link.bounds {
+    if link.solids {
+        let .Some(x)=link.a.solid(a,at(v,"a"))? else { link.missing+=1; return .Null }
+        let .Some(y)=link.b.solid(b,at(v,"b"))? else { link.missing+=1; return .Null }
+        if x.radius==0.0 && y.radius==0.0 { link.missing+=1; return .Null }
+        gap=x.gap(y)
+        result=(move result).put("centerA",exact3(x.center)).put("centerB",exact3(y.center))
+            .put("proxy",flag(x.proxy || y.proxy))
+        if has(v,"adjust") {
+            let first=word(v,"adjust")=="a"
+            let row=if first { a.clone() } else { b.clone() }
+            let other=if first { b.clone() } else { a.clone() }
+            if has(row,"position") && has(row,"parent") && word(row,"node")!=word(other,"node")
+                && word(row,"node")!=word(other,"parent") && measured_basis(row,"parentBasis")? is .Some(parent) {
+                link.clearances.push(Clearance { position:triple(row,"position",file,math.Vec3.ZERO)?, parent:word(row,"parent"),
+                    basis:parent, moving:if first { x.clone() } else { y.clone() },
+                    fixed:if first { y.clone() } else { x.clone() } })
+            }
+        }
+    } else if link.bounds {
         let boxes: Vec<math.Aabb> = []
         for row in [a.clone(),b.clone()] {
             let box = at(row,"bounds")
@@ -223,6 +277,7 @@ priv fn ActorLink.accept(mut link: ActorLink, result: std.json.Value, gap: f32) 
 /// predicted residual back in each world frame before suggesting an edit.
 /// The caller still has to confirm the scene owns this static position.
 fn ActorLink.correction(link: ActorLink, rule: std.json.Value) -> std.json.Value {
+    if link.solids { return link.separate(rule) }
     let out = obj().put("samples",count(link.samples))
     let limit = (at(rule,"max_gap").as_f64() ?? 0.0).to_f32()
     let cap = (at(rule,"max_shift").as_f64() ?? 0.0).to_f32()

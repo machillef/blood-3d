@@ -181,3 +181,21 @@ test "launch estimates need an independent fourth point and edits must agree acr
     link.fits[1].error.y = -0.1
     assert word(link.correction(align),"status") == "unavailable"
 }
+
+test "A moving sphere needs clearance from the rotated face at every sampled pose" {
+    let s=actor_stage(r#"{"id":"ball","shape":{"kind":"sphere","radius":0.25}},
+        {"id":"wall","position":[0.375,0,0],"rotation":[0,90,0],"shape":{"kind":"box","size":[2,1,0.5]}}"#)?
+    let rule=js(r#"{"a":{"node":"ball"},"b":{"node":"wall"},"solids":true,
+        "min_gap":0.05,"adjust":"b","direction":[1,0,0],"max_shift":0.2}"#)
+    let link=link_rule(rule)?
+    for tick in 0u64..2 {
+        s.scene.nodes[0].position.x=if tick==0 { -0.5 } else { 0.0 }
+        let posed=pose(s.scene,s.set.lib,s.cast)
+        let rows=[s.coverage(posed,k,1,1,[1],[1],[0,0,1,1],nothing(),1,1) for k in 0..2]
+        let _=link.measure(rule,rows,tick,"lit.png",false,false)?
+    }
+    assert (link.smallest+0.125).abs()<0.00001 && (link.largest-0.375).abs()<0.00001
+    let fix=link.correction(rule)
+    assert word(fix,"status")=="proposed" && ((at(fix,"maxShift").as_f64() ?? 0.0)-0.175).abs()<0.0001
+    assert word(link.correction(put_in(rule,"max_shift",exact(0.1))),"status")=="unavailable"
+}
