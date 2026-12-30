@@ -163,7 +163,7 @@ try {
     // Exercise the host imports with a synthetic bank on a separate audio clock.
     const audio = await browser.newPage();
     await audio.setContent(readFileSync(new URL("../web/host/index.html", import.meta.url), "utf8"));
-    const host = readFileSync(new URL("../web/host/host.js", import.meta.url), "utf8");
+    const host = ["gl.js", "host.js"].map(name => readFileSync(new URL(`../web/host/${name}`, import.meta.url), "utf8")).join("");
     await audio.addScriptTag({ content: host.split("boot().catch")[0] });
     const mix = await audio.evaluate(async () => {
       // 100 ms of mono PCM with distinct files so decodeAudioData can detach each input.

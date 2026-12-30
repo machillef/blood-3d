@@ -151,6 +151,49 @@ function fixture(rig, clips) {
     json, words(bytes, 0x004e4942), ...data]);
 }
 
+// Runs in the page. It drives the visible controls and reads the state that Blood reports.
+function installDriver() {
+  const report = () => window.__B3D_STUDIO.report();
+  const click = (sel) => {
+    const el = document.querySelector(sel);
+    if (!el || el.disabled) throw new Error(`Cannot click ${sel}`);
+    el.click();
+  };
+  const settle = async () => {
+    while (report().busy) await new Promise((resolve) => setTimeout(resolve, 5));
+    const { error, folderError, assets } = report();
+    return { ok: !error && !folderError, error: error || folderError, count: assets.length };
+  };
+  window.studioTest = {
+    getState: report,
+    getAssets: () => report().assets,
+    getFolders: () => report().folders,
+    getCacheStats: () => report().cache,
+    getRecipe: () => report().recipe,
+    tell: () => report().tell,
+    setParam: (key, value) => window.__B3D_STUDIO.setParam(key, value),
+    selectAsset(id) {
+      click(`[data-asset="${report().assets.findIndex((a) => a.id === id)}"]`);
+      return settle();
+    },
+    addFolder(dir) {
+      const input = document.getElementById("folder-path-input");
+      input.value = dir;
+      input.dispatchEvent(new Event("input"));
+      click("#btn-add-folder");
+      return settle();
+    },
+    removeFolder(dir) {
+      click(`[data-folder="${report().folders.findIndex((f) => f.path === dir)}"]`);
+      return settle();
+    },
+    refreshCatalog() {
+      click("#btn-refresh");
+      return settle();
+    },
+  };
+}
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -579,7 +622,7 @@ async function main() {
     await cdp.send("Network.enable");
 
     // Software WebGL spends minutes on Ultra. These checks compare motion and state, not finish.
-    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: "window.B3D_QUALITY = 0" });
+    await cdp.send("Page.addScriptToEvaluateOnNewDocument", { source: `window.B3D_QUALITY = 0; (${installDriver})()` });
 
     // 1. Navigate and wait for Studio ready state.
     await cdp.send("Page.navigate", { url: startup.url });
@@ -587,7 +630,7 @@ async function main() {
       cdp,
       "Studio boot (tell().game, .asset-card list, hidden loading banner)",
       `(() => {
-        const s = window.__B3D_STUDIO;
+        const s = window.studioTest;
         if (!s) return false;
         const t = s.tell();
         const cards = document.querySelectorAll('.asset-card').length;
@@ -598,7 +641,7 @@ async function main() {
     );
 
     const catalogInfo = await cdp.evalJs(`(() => {
-      const assets = window.__B3D_STUDIO.getAssets();
+      const assets = window.studioTest.getAssets();
       const builtinCount = assets.filter(a => a.id.startsWith("builtin:")).length;
       const nonBuiltinCount = assets.length - builtinCount;
       return { total: assets.length, builtinCount, nonBuiltinCount };
@@ -633,22 +676,22 @@ async function main() {
         return el;
       };
       const v1 = click('#view-seg [data-view="1"]');
-      const viewAfter = window.__B3D_STUDIO.getState().view;
+      const viewAfter = window.studioTest.getState().view;
       const v1Checked = v1.getAttribute('aria-checked');
 
       click('#check-seg [data-check="1"]');
-      const checkValues = window.__B3D_STUDIO.getState().check;
+      const checkValues = window.studioTest.getState().check;
       click('#check-seg [data-check="2"]');
-      const checkSil = window.__B3D_STUDIO.getState().check;
+      const checkSil = window.studioTest.getState().check;
       click('#check-seg [data-check="0"]');
-      const checkColor = window.__B3D_STUDIO.getState().check;
+      const checkColor = window.studioTest.getState().check;
 
       const slider = document.getElementById('slider-arm-space');
       const fill = document.getElementById('fill-arm-space');
       if (!slider || !fill) throw new Error('Missing arm-space slider or fill');
       slider.value = '0.25';
       slider.dispatchEvent(new Event('input', { bubbles: true }));
-      const armSpace = window.__B3D_STUDIO.getState().arm_space;
+      const armSpace = window.studioTest.getState().arm_space;
       const fillTransform = fill.style.transform || '';
 
       return { viewAfter, v1Checked, checkValues, checkSil, checkColor, armSpace, fillTransform };
@@ -666,7 +709,7 @@ async function main() {
 
     const cacheRes = await cdp.evalJs(
       `(async () => {
-        const s = window.__B3D_STUDIO;
+        const s = window.studioTest;
         const assets = s.getAssets();
         const first = assets[0];
         const second = assets[1];
@@ -682,7 +725,7 @@ async function main() {
     );
     assert(cacheRes.stats.hits >= 1, `Expected GLB cache hit >= 1, got: ${JSON.stringify(cacheRes)}`);
 
-    const recipeMd = await cdp.evalJs(`window.__B3D_STUDIO.getRecipe()`);
+    const recipeMd = await cdp.evalJs(`window.studioTest.getRecipe()`);
     assert(typeof recipeMd === "string" && recipeMd.length > 0, "getRecipe() returned empty output");
     const jsonMatch = recipeMd.match(/```json\n([\s\S]+?)\n```/);
     assert(Boolean(jsonMatch), "getRecipe() missing fenced json block");
@@ -697,7 +740,7 @@ async function main() {
     // 4. Exercise live Folder API: add examples/observatory, verify saved, refresh, remove.
     const folderRes = await cdp.evalJs(
       `(async (targetDir) => {
-        const s = window.__B3D_STUDIO;
+        const s = window.studioTest;
         const added = await s.addFolder(targetDir);
         if (!added?.ok) throw new Error('addFolder failed: ' + JSON.stringify(added));
         const afterAdd = s.getFolders();
@@ -722,7 +765,7 @@ async function main() {
 
     const empty = makeTemp("studio-empty-");
     await cdp.evalJs(`(async dir => {
-      const s = window.__B3D_STUDIO;
+      const s = window.studioTest;
       if (!(await s.addFolder(dir)).ok || s.getAssets().length || s.getState().ready ||
           document.querySelector('#empty-library').classList.contains('hidden') || s.getRecipe()) {
         throw new Error('Empty library retained a sample or the previous selection');
@@ -738,7 +781,7 @@ async function main() {
       cdp,
       "Studio ready before screenshot",
       `(() => {
-        const t = window.__B3D_STUDIO?.tell();
+        const t = window.studioTest?.tell();
         const loading = document.getElementById('viewport-loading');
         return Boolean(t && t.game && loading && loading.classList.contains('hidden'));
       })()`,
@@ -848,10 +891,10 @@ async function main() {
     for (const [rig, count] of cases) {
       fs.writeFileSync(path.join(fixtures, `${rig}${count}.glb`), fixture(rig, count));
     }
-    const added = await cdp.evalJs(`window.__B3D_STUDIO.addFolder(${JSON.stringify(fixtures)})`);
+    const added = await cdp.evalJs(`window.studioTest.addFolder(${JSON.stringify(fixtures)})`);
     assert(added.ok, "Cannot mount clip fixtures");
     const ui = (code) => cdp.evalJs(`(async () => {
-      const s = window.__B3D_STUDIO;
+      const s = window.studioTest;
       const click = selector => document.querySelector(selector).click();
       const seek = t => {
         const input = document.querySelector('#timeline');
@@ -929,14 +972,14 @@ async function main() {
     fs.writeFileSync(path.join(fixtures,"throw.glb"),fixture("action",1));
     const other = makeTemp("studio-elsewhere-");
     fs.writeFileSync(path.join(other,"static0.glb"),fixture("static",0));
-    assert((await cdp.evalJs(`window.__B3D_STUDIO.addFolder(${JSON.stringify(other)})`)).ok, "Cannot mount second project");
+    assert((await cdp.evalJs(`window.studioTest.addFolder(${JSON.stringify(other)})`)).ok, "Cannot mount second project");
     await ui(`const parts = s.getAssets().filter(a=>a.name==='static0');
       await s.selectAsset(parts.find(a=>a.project!==${JSON.stringify(project)}).id);
       if (document.querySelector('#action-links button')) throw new Error('Action leaked across projects');
       await s.selectAsset(parts.find(a=>a.project===${JSON.stringify(project)}).id);
       click('#action-links button')`);
-    await waitForCondition(cdp, "recorded action", `window.__B3D_STUDIO.getState().ready &&
-      window.__B3D_STUDIO.getState().asset.category === 'Actions' && !!document.querySelector('#action-events button')`);
+    await waitForCondition(cdp, "recorded action", `window.studioTest.getState().ready &&
+      window.studioTest.getState().asset.category === 'Actions' && !!document.querySelector('#action-events button')`);
     await ui(`click('#action-events button'); const g = s.tell().game;
       if (!g.paused || Math.round(g.time*60)!==22 || !s.getRecipe().includes('"role": "Dart"')) throw new Error('Release missed');
       click('#btn-save-a')`);
@@ -951,16 +994,16 @@ async function main() {
     await ui(`click('[data-slot="A"]')`);
     assert(Math.abs(await center("release-recall") - release) < .25, "Action recall lost release pose");
     await ui(`click('#action-links button')`);
-    await waitForCondition(cdp, "back to arm", `window.__B3D_STUDIO.getState().ready &&
-      window.__B3D_STUDIO.getState().asset.name === 'rigid1' && !!document.querySelector('#action-links button')`);
+    await waitForCondition(cdp, "back to arm", `window.studioTest.getState().ready &&
+      window.studioTest.getState().asset.name === 'rigid1' && !!document.querySelector('#action-links button')`);
     report.steps.action = {before, release, flight, impact};
-    assert((await cdp.evalJs(`window.__B3D_STUDIO.removeFolder(${JSON.stringify(other)})`)).ok, "Cannot unmount second project");
+    assert((await cdp.evalJs(`window.studioTest.removeFolder(${JSON.stringify(other)})`)).ok, "Cannot unmount second project");
     const checkF3D = Boolean(bundle) || process.env.B3D_STUDIO_F3D === "1";
     const chooseRenderer = value => ui(`const r = document.querySelector('#renderer');
       r.value = '${value}'; r.dispatchEvent(new Event('change'))`);
     const switchRenderer = async value => {
       await chooseRenderer(value);
-      const result = await waitForCondition(cdp, `${value} viewport`, `window.__B3D_STUDIO.getState().renderer === '${value}' ||
+      const result = await waitForCondition(cdp, `${value} viewport`, `window.studioTest.getState().renderer === '${value}' ||
         document.querySelector('#viewport-error-text').textContent`);
       assert(result === true, `${value}: ${result}`);
     };
@@ -1005,7 +1048,7 @@ async function main() {
           }`).toString("base64"),
       });
       await cdp.send("Fetch.disable");
-      await waitForCondition(cdp, "F3D startup retry", `window.__B3D_STUDIO.getState().renderer === 'F3D'`);
+      await waitForCondition(cdp, "F3D startup retry", `window.studioTest.getState().renderer === 'F3D'`);
       // Drive the real host at 60 Hz across the switch, even on a slow CI GPU.
       const ticks = await ui(`
         const raf = window.requestAnimationFrame.bind(window);
@@ -1068,7 +1111,7 @@ async function main() {
       report.steps.motion[name] = { start, end };
       if (rig === "rigid") {
         await ui("click('#loop'); seek(.99); click('#btn-play-pause')");
-        await waitForCondition(cdp, "hold final key", "window.__B3D_STUDIO.tell().game.paused");
+        await waitForCondition(cdp, "hold final key", "window.studioTest.tell().game.paused");
         assert(Math.abs(await center("once") - end) < .25, "Playback missed the last key");
         await ui(`click('#loop'); seek(.99); click('#btn-play-pause');
           for (let i=0; i<20 && s.tell().game.time>.9; i++) await new Promise(requestAnimationFrame);
@@ -1125,7 +1168,7 @@ async function main() {
     const recall = async (slot, name, time, az, el, distance) => {
       await ui(`click('${slot === "match" ? "#match-a" : `[data-slot="${slot}"]`}')`);
       await waitForCondition(cdp, `recall ${slot}`, `(() => {
-        const state = window.__B3D_STUDIO.getState();
+        const state = window.studioTest.getState();
         return state.ready && state.activeSlot === '${slot === "match" ? "B" : slot}' && state.asset.name === '${name}';
       })()`);
       const g = await ui("return s.tell().game");
