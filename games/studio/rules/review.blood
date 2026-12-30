@@ -1,0 +1,216 @@
+/// What a review records about a model, and the text it hands to an agent.
+namespace studio_rules
+
+pub struct ActionPart { role: str, file: str }
+pub struct ActionEvent { name: str, frame: u64 }
+
+/// What a GLB says about itself. Only explicit project declarations describe the origin.
+/// The generator field identifies the exporter, even when it mentions a modeling application.
+pub struct GlbFacts {
+    modeling: str = "Unknown"
+    animation: str = "Unknown"
+    execution: str = "Unknown"
+    exporter: str = "Unknown"
+    action: bool = false
+    parts: Vec<ActionPart> = []
+    events: Vec<ActionEvent> = []
+    materials: Vec<str> = []
+    textures: u64 = 0
+    images: u64 = 0
+    /// Needs files beside it.
+    external: bool = false
+    morph: bool = false
+}
+
+priv fn declared(v: std.json.Value, key: str) -> str {
+    let s = b3d.word(v, key).trim()
+    if s == "" { "Unknown" } else { s }
+}
+
+pub fn read_facts(glb: [u8]) -> Option<GlbFacts> {
+    if glb.len() < 20 { return .None }
+    let size = glb[12].to_u64() | (glb[13].to_u64() << 8) | (glb[14].to_u64() << 16) | (glb[15].to_u64() << 24)
+    if size > glb.len() - 20 { return .None }
+    let .Ok(doc) = try std.json.Value.parse_bytes(glb[20..20 + size]) else { return .None }
+    let asset = b3d.at(doc, "asset")
+    let own = b3d.at(b3d.at(asset, "extras"), "bloodStudio")
+    let clips = b3d.items(b3d.at(doc, "animations"))
+    let out = GlbFacts {
+        modeling: declared(own, "modeling")
+        animation: declared(own, "animation")
+        execution: declared(own, "execution")
+        exporter: declared(asset, "generator")
+        textures: b3d.at(doc, "textures").len()
+    }
+    let materials = b3d.items(b3d.at(doc, "materials"))
+    for i in 0..materials.len() {
+        let name = b3d.word(materials[i], "name")
+        out.materials.push(if name == "" { "Material ${i + 1}" } else { name })
+    }
+    let images = b3d.items(b3d.at(doc, "images"))
+    out.images = images.len()
+    for list in [images, b3d.items(b3d.at(doc, "buffers"))] {
+        for x in list {
+            let uri = b3d.word(x, "uri")
+            if uri != "" && !uri.starts_with("data:") { out.external = true }
+        }
+    }
+    for c in clips { for ch in b3d.items(b3d.at(c, "channels")) {
+        if b3d.word(b3d.at(ch, "target"), "path") == "weights" { out.morph = true }
+    } }
+    let take = b3d.at(own, "action")
+    if num(take, "version") == 1.0 && clips.len() == 1 && b3d.at(take, "parts").is_array() {
+        out.action = true
+        for p in b3d.items(b3d.at(take, "parts")) {
+            if out.parts.len() == 128 { break }
+            if b3d.at(p, "role").as_str() is .Some(role) && b3d.at(p, "file").as_str() is .Some(file) { out.parts.push(ActionPart { role, file }) }
+        }
+        for e in b3d.items(b3d.at(take, "events")) {
+            if out.events.len() == 256 { break }
+            if b3d.at(e, "name").as_str() is .Some(name) && b3d.at(e, "frame").as_u64() is .Some(frame) { out.events.push(ActionEvent { name, frame }) }
+        }
+    }
+    .Some(out)
+}
+
+/// Brings very large and very small models to the size of the stage.
+pub fn stage_scale(a: Asset) -> f64 {
+    let h = a.height_m
+    if h > 0.0 && (a.rig == "humanoid" || h < 0.35 || h > 4.0) { (1.85 / h).max(0.1).min(20.0) } else { 1.0 }
+}
+
+/// The stage sets the light, the floor and the camera itself.
+pub fn stage_scene(a: Asset) -> str {
+    let size = number(stage_scale(a))
+    b3d.obj().put("blood3d", b3d.count(1)).put("name", b3d.text(a.name))
+        .put("nodes", b3d.list([b3d.obj()
+            .put("id", b3d.text("actor"))
+            .put("scale", b3d.list([size.clone(), size.clone(), size]))
+            .put("shape", b3d.obj().put("kind", b3d.text("model")).put("file", b3d.text("asset.glb")).done())
+            .put("allow", b3d.list([b3d.text("overlap"), b3d.text("floating")]))
+            .done()]))
+        .done().encode()
+}
+
+/// What the review keeps for each model.
+pub struct Settings {
+    /// 0 in place, 1 travel.
+    motion: u64 = 0
+    /// Blood's own gait. It plays when no embedded clip is chosen.
+    preset: u64 = 0
+    clip: Option<u64> = .None
+    speed: f64 = 1.0
+    posture: u64 = 0
+    /// -0.5 tight to 0.5 wide.
+    space: f64 = 0.0
+    /// Percent.
+    swing: f64 = 100.0
+    ground: f64 = 0.0
+    note: str = ""
+    decision: str = ""
+}
+
+pub fn Settings.for_asset(a: Asset) -> Settings {
+    Settings { preset: if a.rig == "humanoid" { 2 } else { 0 }, clip: if a.clips.len() > 0 { .Some(0) } else { .None } }
+}
+
+/// How every model is shown.
+@derive(Copy)
+pub struct Look { view: u64 = 0, check: u64 = 0, scale_ref: bool = false, backdrop: u64 = 0, looping: bool = true, depth: bool = false }
+
+const VIEWS: [(str, str); 4] = [("studio_3_4", "Studio 3/4"), ("in_game_iso", "Isometric"), ("side", "Side"), ("front", "Front")]
+const CHECKS: [(str, str); 3] = [("color", "Color"), ("values", "Values"), ("silhouette", "Silhouette")]
+const GAITS: [(str, str); 6] = [("shuffle", "Shuffle"), ("natural", "Natural"), ("heroic", "Heroic"), ("heavy", "Heavy"), ("stalk", "Stalk"), ("idle", "Idle")]
+const POSTURES: [(str, str); 5] = [("relaxed", "Relaxed"), ("brute", "Brute"), ("zombie", "Zombie"), ("guard", "Guard"), ("native", "Native")]
+
+priv fn text_or_null(s: str) -> std.json.Value { if s == "" { .Null } else { b3d.text(s) } }
+
+/// Short instructions, followed by `blood3d.studio_recipe.v1`. `game` is what the stage tells.
+pub fn recipe(a: Asset, s: Settings, look: Look, external: bool, game: std.json.Value) -> str {
+    let renderer = if external { "F3D" } else { "Blood" }
+    let facts = a.facts.clone() ?? GlbFacts {}
+    let clip = if s.clip is .Some(i) && i < a.clips.len() { a.clips[i].clone() } else { "" }
+    let human = a.rig == "humanoid"
+    let moves = human || a.clips.len() > 0
+    let (gait, gait_label) = GAITS[std.num.min(s.preset, 5)]
+    let walk = if clip != "" { clip.clone() } else { gait.clone() }
+    let check = if external { 0 } else { std.num.min(look.check, 2) }
+    let depth = external && look.depth
+    let travels = moves && !external
+    let arms = human && clip == ""
+    let (posture, posture_label) = POSTURES[std.num.min(s.posture, 4)]
+    let (view, view_label) = VIEWS[std.num.min(look.view, 3)]
+    let swing = s.swing.round()
+    let camera = b3d.at(game, "camera")
+
+    let animation: std.json.Value = .Null
+    if moves {
+        let playing = b3d.word(game, "walk")
+        animation = b3d.obj()
+            .put("source", b3d.text(if clip != "" { "embedded" } else { "retargeted" }))
+            .put("clip", b3d.text(if playing != "" { playing } else { walk }))
+            .put("index", if s.clip is .Some(i) { b3d.count(i) } else { .Null })
+            .put("time", b3d.at(game, "time")).put("duration", b3d.at(game, "duration"))
+            .put("paused", b3d.at(game, "paused")).put("loop", b3d.at(game, "loop"))
+            .put("ground_m_s", if travels && clip != "" { b3d.at(game, "ground_speed") } else { .Null })
+            .put("position", if travels { b3d.at(game, "position") } else { .Null })
+            .put("grid_scroll", if travels { b3d.at(game, "grid_scroll") } else { .Null })
+            .done()
+    }
+    let origin = [("modeling", facts.modeling.clone()), ("animation", facts.animation.clone()),
+        ("execution", facts.execution.clone()), ("exporter", facts.exporter.clone())]
+    let provenance = b3d.obj()
+    for (key, value) in origin { provenance = (move provenance).put(key, b3d.text(value)) }
+    let asset = b3d.obj()
+        .put("id", b3d.text(a.id)).put("name", b3d.text(a.name)).put("project", b3d.text(a.project))
+        .put("category", b3d.text(a.category)).put("tags", b3d.list([b3d.text(t) for t in a.tags]))
+        .put("rig", b3d.text(a.rig)).put("filename", text_or_null(a.filename)).put("digest", text_or_null(a.digest))
+        .put("provenance", (move provenance).done())
+    if facts.action {
+        asset = (move asset).put("action", b3d.obj().put("version", b3d.count(1))
+            .put("parts", b3d.list([b3d.obj().put("role", b3d.text(p.role)).put("file", b3d.text(p.file)).done() for p in facts.parts]))
+            .put("events", b3d.list([b3d.obj().put("name", b3d.text(e.name)).put("frame", b3d.count(e.frame)).done() for e in facts.events]))
+            .done())
+    }
+    let json = b3d.obj()
+        .put("schema", b3d.text("blood3d.studio_recipe.v1"))
+        .put("asset", (move asset).done())
+        .put("walk", if moves { b3d.text(walk) } else { .Null })
+        .put("speed", number(hundredths(s.speed)))
+        .put("motion", if travels { b3d.text(if s.motion == 0 { "treadmill" } else { "track" }) } else { .Null })
+        .put("arms", if arms {
+            b3d.obj().put("posture", b3d.text(posture)).put("space", number(hundredths(s.space))).put("swing", number(hundredths(swing / 100.0))).done()
+        } else { .Null })
+        .put("view", b3d.text(view)).put("check", b3d.text(CHECKS[check].0)).put("note", b3d.text(s.note.trim()))
+        .put("decision", text_or_null(s.decision)).put("renderer", b3d.text(renderer)).put("depth", b3d.flag(depth))
+        .put("camera", camera.clone()).put("scale", b3d.at(game, "scale")).put("backdrop", b3d.at(game, "backdrop"))
+        .put("scale_ref", b3d.flag(look.scale_ref && check != 2 && !external))
+        .put("animation", animation)
+        .done().encode()
+
+    let head = if s.decision == "" { "Update character look/animation for ${a.name} (${a.project}):" } else { "${s.decision}: ${a.name} (${a.project})" }
+    let lines: Vec<str> = [head]
+    if a.filename != "" { lines.push("- File: ${a.filename}") }
+    lines.push("- Renderer: $renderer${if depth { " · Depth" } else { "" }} · Scale: ${b3d.at(game, "scale").encode()}×")
+    if !moves {
+        lines.push("- Rig: Static mesh (orbit, scale, and lighting check)")
+    } else {
+        let source = if clip != "" { "embedded" } else { "retargeted" }
+        lines.push("- $source: ${if clip != "" { clip.clone() } else { gait_label.clone() }} · Speed: ${fixed(s.speed, 2)}×")
+        let state = if yes(game, "paused") { "Paused" } else { "Playing" }
+        lines.push("- ${fixed(num(game, "time"), 3)} / ${fixed(num(game, "duration"), 3)} s · $state · ${if yes(game, "loop") { "Loop" } else { "Once" }}")
+        if travels {
+            let how = if s.motion != 0 { "Travel preview" } else if arms { "Treadmill" } else { "In place" }
+            let speed = if clip != "" { " · ${b3d.at(game, "ground_speed").encode()} m/s" } else { "" }
+            lines.push("- Studio preview: $how$speed (gameplay excluded)")
+        }
+    }
+    if arms { lines.push("- Arms: $posture_label · Space: ${if s.space >= 0.0 { "+" } else { "" }}${fixed(s.space, 2)} · Swing: ${fixed(swing, 0)}%") }
+    lines.push("- View: $view_label · Check: ${if depth { "Depth" } else { CHECKS[check].1 }}")
+    lines.push("- Camera: ${fixed(num(camera, "azimuth"), 1)}° azimuth, ${fixed(num(camera, "elevation"), 1)}° elevation, ${fixed(num(camera, "distance"), 3)} m")
+    for (key, value) in origin { if value != "Unknown" { lines.push("- $key: $value") } }
+    if s.note.trim() != "" { lines.push("- Note: ${s.note.trim()}") }
+    "${std.text.join(lines, "\n")}\n\n```json\n${std.json.format_pretty(json) ?? json}\n```"
+}
+
+priv fn hundredths(x: f64) -> f64 { (x * 100.0).round() / 100.0 }

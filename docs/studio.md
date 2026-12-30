@@ -196,7 +196,7 @@ archive and notice checksums. Upstream binaries stay out of Git.
 After building with the launcher, stop it and run:
 
 ```sh
-tools/verify --fast games/studio/rules/play_tests.blood studio/src/studio_tests.blood
+tools/verify --fast games/studio/ studio/src/studio_tests.blood
 node tests/verify_studio_smoke.mjs --out build/studio-smoke
 # With the optional package installed:
 B3D_STUDIO_F3D=1 node tests/verify_studio_smoke.mjs --out build/studio-f3d

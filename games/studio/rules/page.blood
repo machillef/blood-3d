@@ -1,0 +1,105 @@
+/// What the Studio controller asks of the page and of the 3D view.
+/// The browser supplies both. Tests supply their own, so the controller runs without one.
+namespace studio_rules
+
+pub struct Request {
+    /// The answer carries this name. A new request replaces an unanswered one with the same name.
+    id: str
+    method: str = "GET"
+    url: str
+    headers: std.json.Value = .Null
+    body: str = ""
+    /// Send this dropped file instead of `body`.
+    file: Option<u64> = .None
+    /// Keep the received bytes under this name.
+    keep: str = ""
+}
+
+pub service Page {
+    fn html(sel: str, markup: str) -> ()
+    fn text(sel: str, words: str) -> ()
+    fn flag(sel: str, class: str, on: bool) -> ()
+    fn attr(sel: str, name: str, value: str) -> ()
+    /// Sets a property of an element, such as `disabled` or `value`.
+    fn set(sel: str, name: str, value: std.json.Value) -> ()
+    fn style(sel: str, name: str, value: str) -> ()
+    /// Calls a method of an element without arguments, such as `focus`.
+    fn act(sel: str, method: str) -> ()
+    /// Reports each matching element of the asset list once, when it comes near the visible part.
+    fn watch(sel: str) -> ()
+    fn request(r: Request) -> ()
+    fn cancel(id: str) -> ()
+    /// Bytes that a request kept.
+    fn kept(key: str) -> Vec<u8>
+    fn forget(key: str) -> ()
+    fn copy(words: str) -> ()
+    fn save(key: str, value: str) -> ()
+    fn recall(key: str) -> str
+    /// Opens kept bytes in F3D. The answer carries the ticket.
+    fn f3d_open(ticket: u32, key: str, asset: std.json.Value, clip: i32) -> ()
+    fn f3d_draw(pose: [f32]) -> ()
+    fn f3d_close() -> ()
+}
+
+/// The parts of the running stage that change every frame.
+@derive(Copy)
+pub struct Pose { time: f32 = 0.0, duration: f32 = 0.0, paused: bool = false, camera: b3d.Camera = b3d.Camera {} }
+
+pub service Viewport {
+    /// Opens a model. Returns what went wrong, or nothing.
+    fn load(glb: [u8], scene: str) -> str
+    fn param(key: u32, value: f64) -> ()
+    fn trigger(cmd: u32) -> ()
+    fn tell() -> std.json.Value
+    fn pose() -> Pose
+}
+
+/// Keys of `Play.set_param`.
+pub const VIEW: u32 = 1
+pub const CHECK: u32 = 2
+pub const MOTION: u32 = 3
+pub const WALK: u32 = 4
+pub const SPEED: u32 = 5
+pub const POSTURE: u32 = 6
+pub const ARM_SPACE: u32 = 7
+pub const ARM_SWING: u32 = 8
+pub const PAUSED: u32 = 9
+pub const SCALE_REF: u32 = 10
+pub const BACKDROP: u32 = 11
+pub const SEEK: u32 = 12
+pub const LOOP: u32 = 13
+pub const GROUND: u32 = 14
+pub const AZIMUTH: u32 = 15
+pub const ELEVATION: u32 = 16
+pub const DISTANCE: u32 = 17
+pub const ORTHO: u32 = 18
+
+/// Text for an element or a quoted attribute. Names come from other people's files.
+pub fn esc(s: str) -> str {
+    s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "&#39;").replace("\"", "&quot;")
+}
+
+pub fn fixed(x: f64, places: u64) -> str { std.text.fmt_f64_fixed(x, places) }
+
+/// Whole numbers without a fraction, as other JSON writers print them.
+pub fn number(x: f64) -> std.json.Value {
+    if x == x.round() && x.abs() < 1.0e15 { std.json.Value.from_i64(x.to_i64()) } else { std.json.Value.from_f64(x) }
+}
+
+pub fn num(v: std.json.Value, key: str) -> f64 {
+    let .Some(x) = v.get_view(key) else { return 0.0 }
+    x.as_f64() ?? 0.0
+}
+
+pub fn yes(v: std.json.Value, key: str) -> bool { b3d.at(v, key).as_bool() ?? false }
+pub fn words(v: std.json.Value) -> Vec<str> { [x.as_str() ?? "" for x in b3d.items(v)] }
+
+pub fn thousands(n: u64) -> str {
+    let digits = std.text.show(n)
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}

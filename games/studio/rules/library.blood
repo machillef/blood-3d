@@ -1,0 +1,246 @@
+/// The asset library: what the server lists, how it is filtered and how the cards are written.
+namespace studio_rules
+
+pub struct Asset {
+    id: str = ""
+    name: str = "Untitled"
+    filename: str = ""
+    project: str = "Uploaded"
+    category: str = "Models"
+    tags: Vec<str> = []
+    rig: str = "static"
+    height_m: f64 = 0.0
+    tris: u64 = 0
+    clips: Vec<str> = []
+    thumb: str = ""
+    path: str = ""
+    /// Files that a recorded action names.
+    action_files: Vec<str> = []
+    digest: str = ""
+    facts: Option<GlbFacts> = .None
+}
+
+/// Assets are remembered by path. Their ids change when the folders are scanned again.
+pub fn Asset.key(a: Asset) -> str { if a.path != "" { a.path.clone() } else { a.id.clone() } }
+
+pub struct Folder { path: str, source: str, count: u64 }
+
+pub struct Filter {
+    search: str = ""
+    project: str = ""
+    category: str = ""
+    tag: str = ""
+    rig: str = "all"
+}
+
+pub fn known_rig(rig: str) -> str {
+    match rig { "humanoid" | "custom" | "rigid" => rig.clone(), _ => "static" }
+}
+
+priv fn or(s: str, other: str) -> str { if s != "" { s.clone() } else { other.clone() } }
+
+pub fn read_asset(v: std.json.Value) -> Asset {
+    let id = b3d.word(v, "id")
+    let tags: Vec<str> = []
+    for t in words(b3d.at(v, "tags")) { if t != "" && !tags.contains(t) { tags.push(t.clone()) } }
+    Asset {
+        name: or(b3d.word(v, "name"), or(id, "Untitled"))
+        filename: b3d.word(v, "filename")
+        project: or(b3d.word(v, "project"), "Uploaded")
+        category: or(b3d.word(v, "category"), "Models")
+        tags
+        rig: known_rig(b3d.word(v, "rig"))
+        height_m: num(v, "height_m")
+        tris: b3d.whole(v, "triangles", 0)
+        clips: [c.clone() for c in words(b3d.at(v, "clips"))]
+        thumb: b3d.word(v, "thumb_url")
+        path: b3d.word(v, "path")
+        action_files: words(b3d.at(v, "action_files"))
+        id
+    }
+}
+
+pub fn read_folder(v: std.json.Value) -> Folder {
+    let source = b3d.word(v, "source")
+    Folder {
+        path: b3d.word(v, "path")
+        source: if source == "saved" || source == "cli" { source } else { "auto" }
+        count: b3d.whole(v, "count", 0)
+    }
+}
+
+/// Sorts without regard to case, and `bat2` before `bat10`.
+pub fn natural(s: str) -> str {
+    let low = std.text.lower(s)
+    let out = std.bytes.Bytes.with_capacity(low.len() + 16)
+    let i: u64 = 0
+    while i < low.len() {
+        let end = i
+        while end < low.len() && low.byte(end) >= 48 && low.byte(end) <= 57 { end += 1 }
+        if end == i { out.push_byte(low.byte(i)); i += 1; continue }
+        for _ in (end - i)..12 { out.push_byte(48) }
+        while i < end { out.push_byte(low.byte(i)); i += 1 }
+    }
+    out.to_str() ?? low
+}
+
+/// The choices of one filter with their counts, and the choice that is still possible.
+pub fn options(values: [str], label: str, current: str) -> (str, str) {
+    let names: Vec<str> = []
+    let counts: Map<str, u64> = Map.new()
+    for v in values {
+        let n = counts.get(v) ?? 0
+        if n == 0 { names.push(v.clone()) }
+        let _ = counts.insert(v.clone(), n + 1)
+    }
+    names.sort_by_key(|n| -> str { natural(n) })
+    let out = "<option value=''>${esc(label)}</option>"
+    for n in names { out.push("<option value='${esc(n)}'>${esc(n)} (${counts.get(n) ?? 0})</option>") }
+    (out, if counts.contains(current) { current.clone() } else { "" })
+}
+
+pub struct Choices { projects: str, categories: str, tags: str, rigs: str, shown: Vec<u64> }
+
+/// Narrows the library from left to right. A choice that no longer exists is dropped.
+pub fn Filter.apply(mut f: Filter, assets: [Asset]) -> Choices {
+    let all: Vec<u64> = [i for i in 0..assets.len()]
+    let (projects, project) = options([assets[i].project.clone() for i in all], "All projects (${all.len()})", f.project)
+    f.project = project
+    let mine = [i for i in all if f.project == "" || assets[i].project == f.project]
+    let (categories, category) = options([assets[i].category.clone() for i in mine], "All categories (${mine.len()})", f.category)
+    f.category = category
+    let group = [i for i in mine if f.category == "" || assets[i].category == f.category]
+    let labels: Vec<str> = []
+    for i in group { for t in assets[i].tags { labels.push(t.clone()) } }
+    let (tags, tag) = options(labels, "All tags", f.tag)
+    f.tag = tag
+    let wanted = std.text.split_whitespace(std.text.lower(f.search))
+    let pool: Vec<u64> = []
+    for i in group {
+        let a = assets[i]
+        if f.tag != "" && !a.tags.contains(f.tag) { continue }
+        let hay = std.text.lower("${a.name} ${a.project} ${a.category} ${a.rig} ${a.id} ${std.text.join(a.tags, " ")}")
+        if wanted.any(|w| { !hay.contains(w) }) { continue }
+        pool.push(i)
+    }
+    let rigs = "<option value='all'>All rigs (${pool.len()})</option>"
+    for rig in ["humanoid", "custom", "rigid", "static"] {
+        let n: u64 = 0
+        for i in pool { if assets[i].rig == rig { n += 1 } }
+        rigs.push("<option value='$rig'>${rig_label(rig)} ($n)</option>")
+    }
+    let shown = [i for i in pool if f.rig == "all" || assets[i].rig == f.rig]
+    shown.sort_by_key(|i| -> str {
+        "${natural(assets[i].project)}\t${natural(assets[i].category)}\t${natural(assets[i].name)}"
+    })
+    Choices { projects, categories, tags, rigs, shown }
+}
+
+/// Whether the list is narrowed inside a project. Every group with a match is open then.
+pub fn Filter.narrow(f: Filter) -> bool {
+    f.search.trim() != "" || f.category != "" || f.tag != "" || f.rig != "all"
+}
+
+pub fn rig_label(rig: str) -> str {
+    match rig { "humanoid" => "Humanoid", "custom" => "Custom", "rigid" => "Rigid", _ => "Static" }
+}
+
+const FIGURE: str = r#"<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="3.5" r="1.75" stroke="currentColor" stroke-width="1.5"/><path d="M5 7.25H11M8 6.25V10.5M8 10.5L5.75 13.75M8 10.5L10.25 13.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>"#
+const JOINTS: str = r#"<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="3.25" r="1.5" stroke="currentColor" stroke-width="1.5"/><circle cx="3.5" cy="12" r="1.5" stroke="currentColor" stroke-width="1.5"/><circle cx="12.5" cy="12" r="1.5" stroke="currentColor" stroke-width="1.5"/><path d="M7.2 4.6L4.3 10.6M8.8 4.6L11.7 10.6M5 12H11" stroke="currentColor" stroke-width="1.3"/></svg>"#
+const CUBE: str = r#"<svg viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2L13.25 5V11L8 14L2.75 11V5L8 2Z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M8 8L13.25 5M8 8V14M8 8L2.75 5" stroke="currentColor" stroke-width="1.3" opacity="0.65"/></svg>"#
+
+pub fn rig_icon(rig: str) -> str {
+    match rig { "humanoid" => FIGURE, "custom" => JOINTS, _ => CUBE }
+}
+
+/// One category of one project, as the list shows it.
+pub struct Group { key: str, open: bool, assets: Vec<u64> }
+
+/// Writes the list. `opened` holds what the user opened or closed before.
+pub fn grid(assets: [Asset], shown: [u64], f: Filter, opened: Map<str, bool>, selected: str) -> (str, Vec<Group>) {
+    if shown.len() == 0 { return ("<div class='asset-empty'>No matching assets</div>", []) }
+    let groups: Vec<Group> = []
+    for i in shown {
+        let key = "${assets[i].project}\t${assets[i].category}"
+        if groups.len() == 0 || groups[groups.len() - 1].key != key {
+            let open = f.narrow() || (opened.get(key) ?? (shown.len() <= 12 || groups.len() == 0))
+            groups.push(Group { key, open, assets: [] })
+        }
+        groups[groups.len() - 1].assets.push(i)
+    }
+    let out = ""
+    let project = ""
+    for g in 0..groups.len() {
+        let first = assets[groups[g].assets[0]]
+        if f.project == "" && (g == 0 || first.project != project) { out.push("<h3 class='library-project'>${esc(first.project)}</h3>") }
+        project = first.project.clone()
+        let open = if groups[g].open { " open" } else { "" }
+        out.push("<details data-group='$g'$open><summary>${esc(first.category)}<span>${groups[g].assets.len()}</span></summary>")
+        out.push("<div class='asset-group' role='listbox' aria-label='${esc(first.project)}: ${esc(first.category)}'>")
+        for i in groups[g].assets { out.push(card(assets[i], i, selected)) }
+        out.push("</div></details>")
+    }
+    (out, groups)
+}
+
+pub fn no_thumb(rig: str) -> str { "<div class='asset-thumb-fallback'>${rig_icon(rig)}</div>" }
+
+priv fn card(a: Asset, i: u64, selected: str) -> str {
+    let on = a.id == selected
+    let tags = std.text.join(a.tags, " · ")
+    let title = "${a.project} · ${a.category} · ${a.name}"
+    if tags != "" { title.push(" · $tags"); tags = "<span class='asset-tags'>${esc(tags)}</span>" }
+    let picture = if a.thumb == "" { no_thumb(a.rig) } else { "<img class='asset-thumb' alt='${esc(a.name)}' data-thumb='$i'>" }
+    let mark = if on { " selected" } else { "" }
+    let out = "<button type='button' class='asset-card$mark' data-asset='$i' role='option' aria-selected='$on' title='${esc(title)}'>"
+    out.push("<div class='asset-thumb-wrap'>$picture<div class='asset-thumb-scrim'></div>")
+    out.push("<span class='rig-badge rig-${a.rig} rig-xs'>${rig_icon(a.rig)}<span>${rig_label(a.rig)}</span></span></div>")
+    out.push("<div class='asset-meta'><span class='asset-name'>${esc(a.name)}</span>$tags</div></button>")
+    out
+}
+
+pub fn file_name(path: str) -> str {
+    let parts = [p.clone() for p in path.replace("\\", "/").split("/") if p != ""]
+    if parts.len() == 0 { path.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+/// The end of a path that fits a narrow list.
+pub fn short_path(path: str) -> str {
+    if path.len() <= 34 { return path.clone() }
+    let parts = [p.clone() for p in path.replace("\\", "/").split("/") if p != ""]
+    if parts.len() >= 2 {
+        let tail = "${parts[parts.len() - 2]}/${parts[parts.len() - 1]}"
+        if tail.len() <= 32 { return "…/$tail" }
+    }
+    let start = path.len() - 33
+    // Never cut a character in two.
+    while start < path.len() && (path.byte(start) & 192) == 128 { start += 1 }
+    "…${path[start..path.len()]}"
+}
+
+/// A path without the parts that say nothing about the asset.
+pub fn shown_path(a: Asset) -> str {
+    let raw = a.key()
+    let inside = try raw.split_once("/projects/")
+    if inside is .Ok(p) { return p.after.clone() }
+    let parts = [p.clone() for p in raw.split("/") if p != ""]
+    let n = parts.len()
+    if raw.contains("/") && n > 3 { "${parts[n - 3]}/${parts[n - 2]}/${parts[n - 1]}" } else { raw }
+}
+
+pub fn folder_rows(folders: [Folder]) -> str {
+    let out = ""
+    for i in 0..folders.len() {
+        let f = folders[i]
+        let (name, path) = (esc(file_name(f.path)), esc(f.path))
+        out.push("<div class='folder-item'><div class='folder-item-meta'><span class='folder-name' title='$path'>$name</span>")
+        out.push("<span class='folder-path' title='$path'>${esc(short_path(f.path))}</span></div><span class='folder-item-count'>${f.count}</span>")
+        out.push(match f.source {
+            "saved" => "<button type='button' class='folder-remove-btn' data-folder='$i' title='Remove $path' aria-label='Remove $name'>×</button>"
+            "cli" => "<span class='folder-source-pill'>CLI</span>"
+            _ => "<span class='folder-source-pill'>Auto</span>"
+        })
+        out.push("</div>")
+    }
+    out
+}

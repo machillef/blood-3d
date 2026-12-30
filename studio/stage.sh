@@ -6,7 +6,7 @@ mkdir "$dest"
 mkdir -p "$dest/ui/node_modules/f3d" "$dest/licenses"
 cp build/b3d-studio build/studio.wasm README.md LICENSE CREDITS.md docs/studio.md "$dest/"
 cp studio/launch.sh "$dest/blood-studio"
-cp studio/ui/{index.html,studio.css,studio.js,studio-host.js,studio-f3d.js} "$dest/ui/"
+cp studio/ui/{index.html,studio.css,studio.js,studio-f3d.js} web/host/gl.js "$dest/ui/"
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

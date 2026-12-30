@@ -1,0 +1,1101 @@
+/// The Studio controller: every button, list and shortcut around the 3D view.
+/// It keeps the state, tells the page what to show and drives the stage through `Viewport`.
+namespace studio_rules
+
+const KEPT_MODELS: u64 = 16
+const THUMBS_AT_ONCE: u64 = 2
+const LEFT_WIDTH: str = "blood-studio.left-w"
+const RIGHT_WIDTH: str = "blood-studio.right-w"
+
+/// Modifiers of an event.
+pub const CTRL: u32 = 1
+pub const IN_TEXT: u32 = 2
+pub const OPEN: u32 = 4
+
+/// A saved side of the A/B comparison.
+pub struct Snapshot {
+    id: str
+    name: str
+    clip: str
+    time: f64
+    duration: f64
+    scale: f64
+    azimuth: f64
+    elevation: f64
+    distance: f64
+    ortho: f64
+    external: bool
+    look: Look
+    settings: Settings
+}
+
+/// Dropped files on their way to the server, one at a time.
+struct Uploads { names: Vec<str> = [], at: u64 = 0, first: str = "", errors: Vec<str> = [] }
+
+pub struct Desk {
+    token: str = ""
+    pub assets: Vec<Asset> = []
+    pub folders: Vec<Folder> = []
+    vault: bool = false
+    picker: bool = false
+    filter: Filter = Filter {}
+    groups: Vec<Group> = []
+    opened: Map<str, bool> = Map.new()
+    pub selected: str = ""
+    /// The stage shows the selected model.
+    pub ready: bool = false
+    pub now: Settings = Settings {}
+    pub look: Look = Look {}
+    pub paused: bool = false
+    remembered: Map<str, Settings> = Map.new()
+    info: std.json.Value = .Null
+    pub a: Option<Snapshot> = .None
+    pub b: Option<Snapshot> = .None
+    pub slot: str = ""
+    match_a: bool = false
+    /// Restore this side once its model is open.
+    recall: str = ""
+    /// F3D draws instead of Blood.
+    pub external: bool = false
+    opening: bool = false
+    ticket: u32 = 0
+    /// Return to F3D once the next model is open.
+    reopen: bool = false
+    /// Models whose bytes the page still holds, oldest first.
+    kept: Vec<str> = []
+    pub hits: u64 = 0
+    pub misses: u64 = 0
+    waiting: Vec<str> = []
+    thumbs: Vec<u64> = []
+    thumbs_loading: u64 = 0
+    thumbs_on: bool = false
+    uploads: Uploads = Uploads {}
+    folder_path: str = ""
+    folders_open: bool = false
+    /// Select this asset after the next scan.
+    want: str = ""
+    pub error: str = ""
+    pub folder_error: str = ""
+    now_ms: f64 = 0.0
+    clock_ms: f64 = 0.0
+    copied_until: f64 = 0.0
+}
+
+fn on(b: bool) -> std.json.Value { .Bool { value: b } }
+fn hide(sel: str, hidden: bool) needs { Page } { Page.flag(sel, "hidden", hidden) }
+
+/// Marks the chosen button of a row. Its buttons carry `data-<name>` from 0.
+fn choose(name: str, count: u64, chosen: Option<u64>) needs { Page } {
+    for i in 0..count {
+        let active = chosen is .Some(c) && c == i
+        Page.flag("[data-$name='$i']", "active", active)
+        Page.attr("[data-$name='$i']", "aria-checked", "$active")
+    }
+}
+
+fn index(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+fn decimal(s: str, other: f64) -> f64 { std.num.parse_f64(s) ?? other }
+
+pub fn Desk.open(token: str) -> Desk needs { Page } {
+    for (key, name) in [(LEFT_WIDTH, "--left-w"), (RIGHT_WIDTH, "--right-w")] {
+        let w = decimal(Page.recall(key), 0.0)
+        if w >= 200.0 && w <= 520.0 { Page.style("#studio-shell", name, "${fixed(w, 0)}px") }
+    }
+    let d = Desk { token: token.clone() }
+    d.ask("assets", "GET", "/api/assets", "")
+    d.inspect()
+    d
+}
+
+fn Desk.headers(d: Desk) -> b3d.Obj { b3d.obj().put("X-Studio-Token", b3d.text(d.token)) }
+
+fn Desk.ask(mut d: Desk, id: str, method: str, url: str, body: str) needs { Page } {
+    let headers = d.headers()
+    if body != "" { headers = (move headers).put("Content-Type", b3d.text("application/json")) }
+    d.expect(id)
+    Page.request(Request { id: id.clone(), method: method.clone(), url: url.clone(), headers: (move headers).done(), body: body.clone() })
+}
+
+/// A repeated request replaces the first one, so only one answer comes.
+fn Desk.expect(mut d: Desk, id: str) { if !d.waiting.contains(id) { d.waiting.push(id.clone()) } }
+
+/// Whether an answer, a model or a renderer is still on its way.
+pub fn Desk.busy(d: Desk) -> bool { d.waiting.len() > 0 || d.opening }
+
+fn Desk.current(d: Desk) -> Option<u64> { d.assets.find_index(|a| { a.id == d.selected }) }
+fn Desk.asset(d: Desk) -> Asset {
+    if d.current() is .Some(i) { d.assets[i].clone() } else { Asset { name: "—" } }
+}
+
+fn Desk.fail_with(mut d: Desk, says: str) needs { Page } {
+    d.error = says.clone()
+    Page.text("#viewport-error-text", says)
+    hide("#viewport-error", says == "")
+}
+fn Desk.folder_fault(mut d: Desk, says: str) needs { Page } {
+    d.folder_error = says.clone()
+    Page.text("#folder-error", says)
+    hide("#folder-error", says == "")
+}
+fn loading(label: str) needs { Page } {
+    if label != "" { Page.text("#viewport-loading-text", label) }
+    hide("#viewport-loading", label == "")
+}
+
+// The library
+
+fn Desk.list(mut d: Desk) needs { Page } {
+    let c = d.filter.apply(d.assets)
+    for (id, markup, value) in [
+        ("#project-filter", c.projects, d.filter.project.clone()), ("#category-filter", c.categories, d.filter.category.clone()),
+        ("#tag-filter", c.tags, d.filter.tag.clone()), ("#rig-filters", c.rigs, d.filter.rig.clone()),
+    ] {
+        Page.html(id, markup)
+        Page.set(id, "value", b3d.text(value))
+        Page.flag(id, "filtered", value != "" && value != "all")
+        Page.set(id, "disabled", on(markup.split("<option").len() < 3))
+    }
+    let (markup, groups) = grid(d.assets, c.shown, d.filter, d.opened, d.selected)
+    d.groups = groups
+    d.thumbs.clear()
+    d.thumbs_loading = 0
+    Page.html("#asset-grid", markup)
+    Page.watch("#asset-grid [data-thumb]")
+}
+
+fn Desk.show_folders(d: Desk) needs { Page } {
+    Page.text("#folder-count", "${d.folders.len()}")
+    hide("#folder-count", d.folders.len() == 0)
+    hide("#btn-browse-folder", !d.picker)
+    hide("#folder-empty", d.folders.len() > 0 || d.vault)
+    Page.html("#folder-list", folder_rows(d.folders))
+}
+
+/// Pictures wait while a model is on its way: the server answers one request at a time.
+fn Desk.load_thumbs(mut d: Desk) needs { Page } {
+    if !d.thumbs_on || d.waiting.contains("asset") { return }
+    while d.thumbs_loading < THUMBS_AT_ONCE && d.thumbs.len() > 0 {
+        let i = d.thumbs.remove(0) ?? 0
+        if i >= d.assets.len() { continue }
+        let url = d.assets[i].thumb.clone()
+        if url == "" { continue }
+        url.push(if url.contains("?") { "&token=" } else { "?token=" })
+        std.url.encode_component(mut url, d.token)
+        d.thumbs_loading += 1
+        Page.attr("[data-thumb='$i']", "src", url)
+    }
+}
+
+fn Desk.start_thumbs(mut d: Desk) needs { Page } { d.thumbs_on = true; d.load_thumbs() }
+
+/// Takes a new list from the server. The open model stays selected when it is still there.
+fn Desk.take_catalog(mut d: Desk, v: std.json.Value) needs { Page, Viewport } {
+    let before = if d.current() is .Some(i) { d.assets[i].path.clone() } else { "" }
+    d.use_blood()
+    d.remember()
+    for key in d.kept { Page.forget(key) }
+    d.kept.clear()
+    d.ready = false
+    d.a = .None
+    d.b = .None
+    d.slot = ""
+    d.recall = ""
+    d.assets = [read_asset(x) for x in b3d.items(b3d.at(v, "assets"))]
+    d.folders = [read_folder(x) for x in b3d.items(b3d.at(v, "folders"))]
+    d.vault = yes(v, "vault_available")
+    d.picker = yes(v, "picker_supported")
+    let next: u64 = 0
+    for i in 0..d.assets.len() {
+        if before != "" && d.assets[i].path == before { next = i }
+    }
+    for i in 0..d.assets.len() {
+        if d.want != "" && d.assets[i].id == d.want { next = i }
+    }
+    d.want = ""
+    d.selected = if d.assets.len() > 0 { d.assets[next].id.clone() } else { "" }
+    hide("#empty-library", d.assets.len() > 0)
+    d.show_folders()
+    d.list()
+    if d.assets.len() > 0 { d.select(next, false); return }
+    Page.cancel("asset")
+    d.waiting.retain(|w| { w != "asset" })
+    Page.style("#gl", "visibility", "hidden")
+    loading("")
+    d.inspect()
+    d.start_thumbs()
+}
+
+fn Desk.remember(mut d: Desk) {
+    if !d.ready { return }
+    if d.current() is .Some(i) { let _ = d.remembered.insert(d.assets[i].key(), d.now.clone()) }
+}
+
+fn Desk.select(mut d: Desk, i: u64, scroll: bool) needs { Page, Viewport } {
+    if i >= d.assets.len() { return }
+    d.reopen = d.external
+    d.use_blood()
+    d.remember()
+    d.ready = false
+    d.selected = d.assets[i].id.clone()
+    d.now = d.remembered.get(d.assets[i].key()) ?? Settings.for_asset(d.assets[i])
+    if d.assets[i].rig != "humanoid" && d.now.posture == 4 { d.now.posture = 0 }
+    d.slot = ""
+    d.fail_with("")
+    Page.style("#gl", "visibility", "hidden")
+    hide("#copy-fallback", true)
+    Page.set("#director-note", "value", b3d.text(d.now.note))
+    Page.set("#decision", "value", b3d.text(d.now.decision))
+    Page.flag(".asset-card", "selected", false)
+    Page.attr(".asset-card", "aria-selected", "false")
+    Page.flag("[data-asset='$i']", "selected", true)
+    Page.attr("[data-asset='$i']", "aria-selected", "true")
+    if scroll {
+        for g in 0..d.groups.len() { if d.groups[g].assets.contains(i) {
+            d.groups[g].open = true
+            Page.set("[data-group='$g']", "open", on(true))
+        } }
+        Page.act("[data-asset='$i']", "scrollIntoView")
+    }
+    d.inspect()
+
+    Page.cancel("asset")
+    d.waiting.retain(|w| { w != "asset" })
+    let id = d.selected.clone()
+    if d.kept.contains(id) {
+        d.hits += 1
+        d.kept.retain(|k| { k != id })
+        d.kept.push(id.clone())
+        loading("")
+        d.show_model(Page.kept(id))
+        return
+    }
+    d.misses += 1
+    loading("Loading ${d.assets[i].name}…")
+    let url = "/api/asset/"
+    std.url.encode_component(mut url, id)
+    d.expect("asset")
+    Page.request(Request { id: "asset", url, headers: d.headers().done(), keep: id })
+}
+
+fn Desk.take_model(mut d: Desk, status: u32, headers: std.json.Value, bytes: [u8]) needs { Page, Viewport } {
+    loading("")
+    let .Some(i) = d.current() else { return }
+    if status != 200 {
+        d.fail_with("${d.assets[i].name}: ${fault(status, bytes)}")
+        d.recall = ""
+        d.start_thumbs()
+        return
+    }
+    let rig = b3d.word(headers, "x-asset-rig")
+    if rig != "" && rig != d.assets[i].rig { d.assets[i].rig = known_rig(rig); d.list() }
+    let height = decimal(b3d.word(headers, "x-asset-height"), 0.0)
+    if height > 0.0 { d.assets[i].height_m = height }
+    d.assets[i].digest = b3d.word(headers, "etag").replace("\"", "")
+    d.assets[i].facts = read_facts(bytes)
+    d.kept.push(d.selected.clone())
+    while d.kept.len() > KEPT_MODELS { Page.forget(d.kept.remove(0) ?? "") }
+    d.show_model(bytes)
+}
+
+fn Desk.show_model(mut d: Desk, glb: [u8]) needs { Page, Viewport } {
+    let .Some(i) = d.current() else { return }
+    let says = Viewport.load(glb, stage_scene(d.assets[i]))
+    if says != "" {
+        d.fail_with("${d.assets[i].name}: $says")
+        d.recall = ""
+        d.start_thumbs()
+        return
+    }
+    d.info = b3d.at(Viewport.tell(), "game")
+    d.assets[i].tris = b3d.whole(d.info, "triangles", 0)
+    d.assets[i].rig = b3d.word(d.info, "rig")
+    d.assets[i].clips = words(b3d.at(d.info, "native_clips"))
+    let count = d.assets[i].clips.len()
+    let recorded = d.assets[i].facts is .Some(f) && f.action
+    let fits = match d.now.clip { .Some(c) => c < count, .None => d.assets[i].rig == "humanoid" }
+    if recorded || !fits { d.now.clip = if count > 0 { .Some(0) } else { .None } }
+    d.push_all()
+    d.ready = true
+    Page.style("#gl", "visibility", "")
+    d.inspect()
+    d.tick_clock()
+    if d.recall != "" { d.restore() } else if d.reopen && d.may_leave_blood() { d.use_f3d() }
+    d.start_thumbs()
+}
+
+/// Up and down go through the cards of the open categories.
+fn Desk.step(mut d: Desk, down: bool) needs { Page, Viewport } {
+    let cards: Vec<u64> = []
+    for g in d.groups { if g.open { for i in g.assets { cards.push(i) } } }
+    if cards.len() == 0 { return }
+    let next = match cards.find_index(|i| { d.assets[i].id == d.selected }) {
+        .None => 0
+        .Some(at) => if down { std.num.min(at + 1, cards.len() - 1) } else if at > 0 { at - 1 } else { 0 }
+    }
+    if d.assets[cards[next]].id != d.selected { d.select(cards[next], true) }
+}
+
+// Folders and dropped files
+
+fn Desk.add_folder(mut d: Desk, path: str) needs { Page } {
+    let clean = path.trim()
+    if clean == "" {
+        d.folder_fault("Enter a folder path to connect.")
+        Page.act("#folder-path-input", "focus")
+        return
+    }
+    d.folder_fault("")
+    Page.set("#btn-add-folder", "disabled", on(true))
+    d.ask("add-folder", "POST", "/api/folders", b3d.obj().put("path", b3d.text(clean)).done().encode())
+}
+
+/// Files that the user dropped on the window. The page holds them, in this order.
+pub fn Desk.dropped(mut d: Desk, names: [str], others: bool) needs { Page } {
+    if names.len() == 0 {
+        d.fail_with(if others { "Only .glb (glTF 2.0 binary) files are supported." } else { "No .glb files found in dropped folder." })
+        return
+    }
+    d.fail_with("")
+    d.uploads = Uploads { names: names.to_vec() }
+    d.upload()
+}
+
+fn Desk.upload(mut d: Desk) needs { Page } {
+    let (at, all) = (d.uploads.at, d.uploads.names.len())
+    let name = d.uploads.names[at].clone()
+    loading(if all > 1 { "Uploading ${at + 1}/$all…" } else { "Uploading $name…" })
+    d.expect("upload")
+    Page.request(Request {
+        id: "upload", method: "POST", url: "/api/upload", file: .Some(at)
+        headers: d.headers().put("Content-Type", b3d.text("model/gltf-binary")).put("X-Filename", b3d.text(name)).done()
+    })
+}
+
+fn Desk.uploaded(mut d: Desk, status: u32, bytes: [u8]) needs { Page } {
+    if status == 200 {
+        let id = b3d.word(read(bytes), "id")
+        if d.uploads.first == "" { d.uploads.first = id }
+    } else {
+        d.uploads.errors.push("${d.uploads.names[d.uploads.at]}: ${fault(status, bytes)}")
+    }
+    d.uploads.at += 1
+    if d.uploads.at < d.uploads.names.len() { d.upload(); return }
+    loading("")
+    if d.uploads.first != "" {
+        d.want = d.uploads.first.clone()
+        d.ask("refresh", "POST", "/api/refresh", "")
+    } else { d.report_uploads() }
+}
+
+fn Desk.report_uploads(mut d: Desk) needs { Page } {
+    let n = d.uploads.errors.len()
+    if n > 0 { d.fail_with(if n == 1 { d.uploads.errors[0].clone() } else { "$n file(s) skipped: ${d.uploads.errors[0]}" }) }
+    d.uploads = Uploads {}
+}
+
+fn read(bytes: [u8]) -> std.json.Value { std.json.Value.parse_bytes(bytes) ?? .Null }
+
+/// What the server says about a refused request. Status 0 means that there was no answer.
+fn fault(status: u32, bytes: [u8]) -> str {
+    if status == 0 { return std.text.from_utf8_lossy(bytes) }
+    let v = read(bytes)
+    let (error, hint) = (b3d.word(v, "error"), b3d.word(v, "hint"))
+    if hint != "" { hint } else if error != "" { error } else { "HTTP $status" }
+}
+
+/// An answer to `Page.request` or `Page.copy`.
+pub fn Desk.reply(mut d: Desk, id: str, status: u32, headers: std.json.Value, bytes: [u8]) needs { Page, Viewport } {
+    let ok = status == 200
+    if d.waiting.find_index(|w| { w == id }) is .Some(at) { let _ = d.waiting.try_remove(at) }
+    match id {
+        "asset" => { d.take_model(status, headers, bytes) }
+        "upload" => { d.uploaded(status, bytes) }
+        "assets" => {
+            d.take_catalog(read(bytes))
+            if !ok { d.fail_with("Could not read the library: ${fault(status, bytes)}") }
+        }
+        "refresh" => {
+            Page.flag("#btn-refresh", "is-spinning", false)
+            Page.set("#btn-refresh", "disabled", on(false))
+            if ok { d.take_catalog(read(bytes)) } else { d.want = ""; d.fail_with("Refresh failed: ${fault(status, bytes)}") }
+            d.report_uploads()
+        }
+        "add-folder" | "remove-folder" => {
+            Page.set("#btn-add-folder", "disabled", on(false))
+            if !ok { d.folder_fault(fault(status, bytes)); return }
+            if id == "add-folder" { d.folder_path = ""; Page.set("#folder-path-input", "value", b3d.text("")) }
+            d.take_catalog(read(bytes))
+        }
+        "pick-folder" => {
+            Page.set("#btn-browse-folder", "disabled", on(false))
+            if !ok { d.folder_fault("Folder picker failed: ${fault(status, bytes)}"); return }
+            let v = read(bytes)
+            if !yes(v, "supported") { d.picker = false; d.show_folders(); return }
+            let path = b3d.word(v, "path")
+            if !yes(v, "cancelled") && path != "" { d.add_folder(path) }
+        }
+        "copy" => {
+            if ok {
+                d.copied_until = d.now_ms + 2000.0
+                d.show_copied(true)
+                hide("#copy-fallback", true)
+                return
+            }
+            Page.set("#copy-fallback-text", "value", b3d.text(d.recipe()))
+            hide("#copy-fallback", false)
+            Page.act("#copy-fallback-text", "focus")
+            Page.act("#copy-fallback-text", "select")
+        }
+        _ => {}
+    }
+}
+
+fn Desk.show_copied(d: Desk, done: bool) needs { Page } {
+    Page.flag("#btn-copy-recipe", "copied", done)
+    hide("#icon-copy", done)
+    hide("#icon-check", !done)
+    Page.text("#copy-label", if done { "Copied recipe!" } else { "Copy for Agent" })
+}
+
+// The stage
+
+fn Desk.procedural(d: Desk) -> bool { d.asset().rig == "humanoid" && d.now.clip.is_none() }
+/// F3D knows only the clips of the file and draws in perspective.
+fn Desk.may_leave_blood(d: Desk) -> bool { d.ready && !d.procedural() && d.look.view != 1 }
+fn Desk.duration(d: Desk) -> f64 {
+    let lengths = b3d.items(b3d.at(d.info, "durations"))
+    if d.now.clip is .Some(i) && i < lengths.len() { lengths[i].as_f64() ?? 0.0 } else { 0.0 }
+}
+fn Desk.playable(d: Desk) -> bool { d.ready && (d.procedural() || d.duration() > 0.0) }
+
+/// Embedded clips follow the six gaits of a humanoid.
+fn Desk.walk(d: Desk) -> u64 {
+    match d.now.clip { .Some(i) => if d.asset().rig == "humanoid" { 6 + i } else { i }, .None => d.now.preset }
+}
+
+/// F3D shows the file alone, so the additions of the stage wait until it closes.
+fn Desk.push_additions(d: Desk) needs { Viewport } {
+    let blood = !d.external
+    Viewport.param(MOTION, if blood { d.now.motion.to_f64() } else { 0.0 })
+    Viewport.param(GROUND, if blood { d.now.ground } else { 0.0 })
+    Viewport.param(CHECK, if blood { d.look.check.to_f64() } else { 0.0 })
+    Viewport.param(SCALE_REF, if blood && d.look.scale_ref { 1.0 } else { 0.0 })
+}
+
+fn Desk.push_all(d: Desk) needs { Viewport } {
+    Viewport.param(VIEW, d.look.view.to_f64())
+    d.push_additions()
+    Viewport.param(WALK, d.walk().to_f64())
+    Viewport.param(SPEED, d.now.speed)
+    Viewport.param(POSTURE, d.now.posture.to_f64())
+    Viewport.param(ARM_SPACE, d.now.space)
+    Viewport.param(ARM_SWING, d.now.swing / 100.0)
+    Viewport.param(PAUSED, if d.paused { 1.0 } else { 0.0 })
+    Viewport.param(BACKDROP, d.look.backdrop.to_f64())
+    Viewport.param(LOOP, if d.look.looping { 1.0 } else { 0.0 })
+}
+
+fn Desk.use_blood(mut d: Desk) needs { Page, Viewport } {
+    let was = d.external
+    d.ticket += 1
+    d.opening = false
+    d.external = false
+    d.look.depth = false
+    Page.f3d_close()
+    hide("#f3d", true)
+    if was && d.ready { d.push_additions() }
+}
+
+fn Desk.use_f3d(mut d: Desk) needs { Page } {
+    let a = d.asset()
+    d.ticket += 1
+    d.opening = true
+    d.fail_with("")
+    Page.set("#renderer", "disabled", on(true))
+    loading("Opening F3D…")
+    let external = a.facts is .Some(f) && f.external
+    let asset = b3d.obj().put("id", b3d.text(a.id)).put("digest", b3d.text(a.digest))
+        .put("external", b3d.flag(external)).put("clips", b3d.list([b3d.text(c) for c in a.clips])).done()
+    Page.f3d_open(d.ticket, a.id, asset, if d.now.clip is .Some(i) { i.to_i32() } else { -1 })
+}
+
+/// F3D is ready, or it failed. It can also fail later, while drawing.
+pub fn Desk.viewer(mut d: Desk, ticket: u32, says: str) needs { Page, Viewport } {
+    if ticket != d.ticket { return }
+    let opening = d.opening
+    d.opening = false
+    if opening { loading("") }
+    if says == "" {
+        d.external = true
+        d.push_additions()
+        hide("#f3d", false)
+        d.inspect()
+        return
+    }
+    d.use_blood()
+    d.inspect()
+    d.fail_with(if opening { "F3D unavailable: $says. Check the local f3d@4.0.1 installation. Using Blood." } else { says })
+}
+
+fn Desk.play_clip(mut d: Desk, clip: Option<u64>, preset: u64) needs { Page, Viewport } {
+    if !d.ready { return }
+    d.now.preset = preset
+    d.now.clip = clip
+    d.slot = ""
+    Viewport.param(WALK, d.walk().to_f64())
+    d.tick_clock()
+    if d.external { d.use_f3d() }
+    d.inspect()
+}
+
+fn Desk.seek(mut d: Desk, time: f64, paused: bool) needs { Page, Viewport } {
+    d.paused = paused
+    d.slot = ""
+    Viewport.param(PAUSED, if paused { 1.0 } else { 0.0 })
+    Viewport.param(SEEK, time)
+    d.tick_clock()
+    d.inspect()
+}
+
+fn Desk.step_frame(mut d: Desk, by: f64) needs { Page, Viewport } {
+    let time = Viewport.pose().time.to_f64()
+    let recorded = d.asset().facts is .Some(f) && f.action
+    d.seek(if recorded { ((time * 60.0).round() + by) / 60.0 } else { time + by / 60.0 }, true)
+}
+
+fn Desk.play_pause(mut d: Desk) needs { Page, Viewport } {
+    if !d.playable() { return }
+    let p = Viewport.pose()
+    if d.paused && p.time >= p.duration { d.seek(0.0, false); return }
+    d.paused = !d.paused
+    Viewport.param(PAUSED, if d.paused { 1.0 } else { 0.0 })
+    d.inspect()
+}
+
+/// After each animation frame, with the time of the page.
+pub fn Desk.frame(mut d: Desk, now_ms: f64) needs { Page, Viewport } {
+    d.now_ms = now_ms
+    if d.copied_until > 0.0 && now_ms >= d.copied_until { d.copied_until = 0.0; d.show_copied(false) }
+    if !d.ready { return }
+    if d.external || now_ms - d.clock_ms >= 50.0 { d.clock_ms = now_ms; d.tick_clock() }
+    if !d.external { return }
+    let p = Viewport.pose()
+    Page.f3d_draw([p.time, p.duration, p.camera.eye.x, p.camera.eye.y, p.camera.eye.z,
+        p.camera.target.x, p.camera.target.y, p.camera.target.z, p.camera.fov,
+        num(d.info, "scale").to_f32(), num(d.info, "sole").to_f32(), d.look.backdrop.to_f32(), if d.look.depth { 1.0 } else { 0.0 }])
+}
+
+fn Desk.tick_clock(mut d: Desk) needs { Page, Viewport } {
+    if !d.ready { return }
+    let p = Viewport.pose()
+    if p.paused != d.paused { d.paused = p.paused; d.inspect() }
+    Page.set("#timeline", "max", b3d.exact(p.duration))
+    Page.set("#timeline", "value", b3d.exact(p.time))
+    Page.text("#elapsed", fixed(p.time.to_f64(), 3))
+    Page.text("#duration", "${fixed(p.duration.to_f64(), 3)} s")
+}
+
+pub fn Desk.recipe(d: Desk) -> str needs { Viewport } {
+    if !d.ready { return "" }
+    recipe(d.asset(), d.now, d.look, d.external, b3d.at(Viewport.tell(), "game"))
+}
+
+// Compare
+
+fn Desk.snapshot(d: Desk) -> Snapshot needs { Viewport } {
+    let game = b3d.at(Viewport.tell(), "game")
+    let camera = b3d.at(game, "camera")
+    Snapshot {
+        id: d.selected.clone(), name: d.asset().name, clip: b3d.word(game, "walk")
+        time: num(game, "time"), duration: num(game, "duration"), scale: num(game, "scale")
+        azimuth: num(camera, "azimuth"), elevation: num(camera, "elevation"), distance: num(camera, "distance"), ortho: num(camera, "ortho")
+        external: d.external, look: d.look, settings: d.now.clone()
+    }
+}
+
+fn Desk.saved(d: Desk, slot: str) -> Option<Snapshot> { if slot == "A" { d.a.clone() } else { d.b.clone() } }
+
+fn Desk.recall_slot(mut d: Desk, slot: str) needs { Page, Viewport } {
+    let .Some(s) = d.saved(slot) else { return }
+    d.recall = slot.clone()
+    if d.ready && d.selected == s.id { d.restore(); return }
+    if d.assets.find_index(|a| { a.id == s.id }) is .Some(i) { d.select(i, true) } else { d.recall = "" }
+}
+
+fn Desk.restore(mut d: Desk) needs { Page, Viewport } {
+    let slot = std.mem.take(mut d.recall)
+    let .Some(s) = d.saved(slot) else { return }
+    if s.id != d.selected { return }
+    d.use_blood()
+    // The note and the decision belong to the model, not to the moment.
+    d.now = Settings { note: d.now.note.clone(), decision: d.now.decision.clone(), ..s.settings.clone() }
+    d.look = s.look
+    let (time, az, el, zoom) = (s.time, s.azimuth, s.elevation, 1.0f64)
+    let (dist, ortho) = (s.distance, s.ortho)
+    if slot == "B" && d.match_a && d.a is .Some(r) {
+        d.look = Look { looping: s.look.looping, ..r.look }
+        if r.duration > 0.0 { time = s.duration * r.time / r.duration }
+        zoom = s.scale / r.scale
+        az = r.azimuth
+        el = r.elevation
+        dist = r.distance
+        ortho = r.ortho
+    }
+    d.paused = true
+    d.slot = slot
+    d.push_all()
+    Viewport.param(SEEK, time)
+    Viewport.param(AZIMUTH, az)
+    Viewport.param(ELEVATION, el)
+    Viewport.param(DISTANCE, dist * zoom)
+    if ortho > 0.0 { Viewport.param(ORTHO, ortho * zoom) }
+    d.tick_clock()
+    if s.external { let depth = d.look.depth; d.use_f3d(); d.look.depth = depth }
+    d.inspect()
+}
+
+// The inspector
+
+fn badge(sel: str, rig: str, small: bool) needs { Page } {
+    Page.attr(sel, "class", "rig-badge rig-$rig${if small { " rig-xs" } else { "" }}")
+    Page.html(sel, "${rig_icon(rig)}<span>${rig_label(rig)}</span>")
+}
+
+fn capital(s: str) -> str { if s == "" { "" } else { "${std.text.upper(s[0..1])}${s[1..s.len()]}" } }
+
+fn Desk.show_facts(d: Desk, a: Asset) needs { Page } {
+    Page.text("#asset-project", if d.current().is_some() { a.project.clone() } else { "" })
+    Page.text("#source-file", if a.filename != "" { a.filename.clone() } else { a.name.clone() })
+    if !d.ready { Page.text("#geometry", ""); Page.html("#facts", ""); return }
+    let joints = b3d.whole(d.info, "joints", 0)
+    Page.text("#geometry", "${thousands(a.tris)} tris · ${thousands(b3d.whole(d.info, "vertices", 0))} vertices · $joints joints")
+    let f = a.facts ?? GlbFacts {}
+    let size: Vec<str> = [fixed(x.as_f64() ?? 0.0, 3) for x in b3d.items(b3d.at(d.info, "dimensions"))]
+    let names = if f.materials.len() > 0 { std.text.join(f.materials, ", ") } else { "None" }
+    let rows = ""
+    for (title, value) in [
+        ("Size (m)", std.text.join(size, " × "))
+        ("Stage scale", "${fixed(num(d.info, "scale"), 3)}×")
+        ("Skeleton", if joints > 0 { "${a.rig} · $joints joints" } else { "None" })
+        ("Materials", "${f.materials.len()} · $names")
+        ("Textures", "${f.textures} · ${f.images} images")
+        ("modeling", f.modeling.clone()), ("animation", f.animation.clone()), ("execution", f.execution.clone()), ("exporter", f.exporter.clone())
+    ] { rows.push("<dt>${capital(title)}</dt><dd>${esc(value)}</dd>") }
+    Page.html("#facts", rows)
+}
+
+fn Desk.named(d: Desk, project: str, file: str) -> Vec<u64> {
+    [i for i in 0..d.assets.len() if d.assets[i].project == project && d.assets[i].filename == file]
+}
+
+/// Links between a recorded action and the models that take part in it, within one project.
+fn Desk.show_actions(d: Desk, a: Asset) needs { Page } {
+    let (links, events) = ("", "")
+    let recorded = a.facts is .Some(f) && f.action
+    if a.facts is .Some(f) && f.action {
+        let seen: Vec<str> = []
+        for p in f.parts {
+            if p.file != "" { if seen.contains(p.file) { continue }; seen.push(p.file.clone()) }
+            let label = if p.file == "" { p.role.clone() } else { "${p.role} · ${without_glb(p.file)}" }
+            let found = if p.file == "" { [] } else { d.named(a.project, p.file) }
+            links.push(if found.len() == 1 && d.assets[found[0]].id != a.id {
+                "<button class='pill-option' data-open='${found[0]}' title='${esc(p.file)}'>${esc(label)}</button>"
+            } else { "<button class='pill-option' disabled title='No unique source in this project'>${esc(label)}</button>" })
+        }
+        let last = (d.duration() * 60.0).round()
+        for e in f.events {
+            if !d.ready || e.frame.to_f64() > last { continue }
+            let at = e.frame.to_f64() / 60.0
+            events.push("<button class='pill-option' data-frame='${e.frame}' title='Frame ${e.frame} · ${fixed(at, 3)} s'>${esc(e.name)} · ${e.frame}</button>")
+        }
+    } else if a.filename != "" && d.named(a.project, a.filename).len() == 1 {
+        for i in 0..d.assets.len() {
+            let o = d.assets[i]
+            if o.project != a.project || o.id == a.id || !o.action_files.contains(a.filename) { continue }
+            let label = if o.clips.len() > 0 { o.clips[0].clone() } else { o.name.clone() }
+            links.push("<button class='pill-option' data-open='$i' title='${esc(o.filename)}'>${esc(label)}</button>")
+        }
+    }
+    Page.text("#action-title", if recorded { "Participants" } else { "Actions" })
+    Page.html("#action-links", links)
+    Page.html("#action-events", events)
+    hide("#section-actions", links == "" && events == "")
+}
+
+fn without_glb(name: str) -> str {
+    if std.text.lower(name).ends_with(".glb") { name[0..name.len() - 4].clone() } else { name.clone() }
+}
+
+fn Desk.show_clips(d: Desk, a: Asset) needs { Page } {
+    hide("#native-clips-wrap", a.clips.len() == 0)
+    hide("#posture-native", a.clips.len() == 0 || a.rig != "humanoid")
+    let lengths = if d.ready { b3d.items(b3d.at(d.info, "durations")) } else { [] }
+    let out = ""
+    for i in 0..a.clips.len() {
+        let active = d.now.clip is .Some(c) && c == i
+        let length = if i < lengths.len() { " · ${fixed(lengths[i].as_f64() ?? 0.0, 3)} s" } else { "" }
+        out.push("<button type='button' class='pill-option${if active { " active" } else { "" }}' data-clip='$i' role='radio' aria-checked='$active'>${esc(a.clips[i])}$length</button>")
+    }
+    Page.html("#native-clips-list", out)
+}
+
+fn fill(sel: str, from: f64, size: f64) needs { Page } {
+    Page.style(sel, "transform", "translateX(${fixed(from * 100.0, 2)}%) scaleX(${fixed(size.max(0.0).min(1.0), 4)})")
+}
+
+fn Desk.show_sliders(d: Desk) needs { Page } {
+    let s = d.now
+    Page.set("#slider-speed", "value", number(s.speed))
+    Page.text("#val-speed", "${fixed(s.speed, 2)}×")
+    fill("#fill-speed", 0.0, (s.speed - 0.25) / 1.75)
+    Page.set("#slider-arm-space", "value", number(s.space))
+    Page.text("#val-arm-space", "${if s.space > 0.0 { "+" } else { "" }}${fixed(s.space, 2)}")
+    let half = s.space.abs().min(0.5)
+    fill("#fill-arm-space", if s.space < 0.0 { 0.5 - half } else { 0.5 }, half)
+    Page.set("#slider-arm-swing", "value", number(s.swing))
+    Page.text("#val-arm-swing", "${fixed(s.swing, 0)}%")
+    fill("#fill-arm-swing", 0.0, s.swing / 150.0)
+}
+
+/// Brings everything around the view in line with the state.
+fn Desk.inspect(d: Desk) needs { Page } {
+    let a = d.asset()
+    let recorded = a.facts is .Some(f) && f.action
+    let human = a.rig == "humanoid" && !recorded
+    let still = !human && a.clips.len() == 0
+    let (external, procedural, playable) = (d.external, human && d.now.clip.is_none(), d.playable() && !still)
+    d.show_facts(a)
+    d.show_actions(a)
+    Page.set("#renderer", "value", b3d.text(if external { "F3D" } else { "Blood" }))
+    let fixed_renderer = !d.may_leave_blood()
+    Page.set("#renderer", "disabled", on(fixed_renderer))
+    Page.set("#renderer", "title", b3d.text(if fixed_renderer { "F3D requires a GLB in perspective view with no retargeting" } else { "Compare renderers" }))
+    hide("#depth", !external)
+    Page.attr("#depth", "aria-pressed", "${d.look.depth}")
+    Page.set("[data-view='1']", "disabled", on(external))
+    Page.set("[data-check]", "disabled", on(external))
+    hide("#transport", !playable)
+    hide("#section-speed", !playable)
+    Page.attr("#loop", "aria-pressed", "${d.look.looping}")
+    Page.set("#btn-play-pause", "disabled", on(!playable))
+    for sel in ["#btn-save-a", "#btn-save-b", "#btn-copy-recipe"] { Page.set(sel, "disabled", on(!d.ready)) }
+
+    Page.text("#top-asset-name", a.name)
+    badge("#top-rig-badge", a.rig, false)
+    Page.text("#status-asset-id", if d.current().is_some() { shown_path(a) } else { "—" })
+    Page.set("#status-asset-id", "title", b3d.text(a.key()))
+    badge("#status-rig-badge", a.rig, true)
+    let height = if a.height_m > 0.0 { fixed(a.height_m, 2) } else { "—" }
+    Page.text("#status-metrics", "$height m · ${if a.tris > 0 { thousands(a.tris) } else { "—" }} tris")
+
+    let check = if external { 0 } else { d.look.check }
+    choose("view", 4, .Some(d.look.view))
+    choose("check", 3, .Some(check))
+    Page.set("#btn-scale-ref", "disabled", on(check == 2 || external))
+    Page.attr("#btn-scale-ref", "aria-pressed", "${d.look.scale_ref && check != 2 && !external}")
+    Page.text("#backdrop-label", match d.look.backdrop { 0 => "Mid", 1 => "Light", _ => "Dark" })
+    Page.set("#btn-backdrop", "disabled", on(check == 2))
+    hide("#icon-pause", d.paused)
+    hide("#icon-play", !d.paused)
+    Page.text("#play-pause-label", if d.paused { "Play" } else { "Pause" })
+    Page.attr("#btn-play-pause", "aria-pressed", "${d.paused}")
+
+    hide("#humanoid-motion-list", !human || external)
+    hide("#preset-source", !human || external)
+    hide("#static-motion-note", !still)
+    hide("#motion-mode-row", external || !playable || recorded)
+    Page.text("#motion-caption", if d.now.clip.is_some() { "Embedded GLB" } else { "" })
+    Page.text("[data-motion='0']", if procedural { "Treadmill" } else { "In place" })
+    hide("#ground-row", d.now.clip.is_none() || d.now.motion == 0 || external || !playable)
+    Page.set("#ground-speed", "value", number(d.now.ground))
+    let grid = if procedural { "Calibrated gait" } else if d.now.motion != 0 { "Travel with following camera" } else { "Fixed grid · Original clip" }
+    Page.text("#preview-note",
+        if a.facts is .Some(f) && f.morph { "Morph targets unsupported in Blood." }
+        else if recorded { "Recorded action · 60 fps. Event buttons pause on the recorded frame." }
+        else if external { "F3D · Source GLB only. No gameplay or Studio grid." }
+        else if still { "" }
+        else if !playable { "No playable transform tracks." }
+        else { "$grid · 0.5 m grid. Studio preview only; gameplay excluded." })
+    choose("walk", 6, if d.now.clip.is_none() { .Some(d.now.preset) } else { .None })
+    choose("motion", 2, .Some(d.now.motion))
+    Page.set("#btn-hit", "disabled", on(!procedural))
+    hide("#btn-hit", !procedural)
+    d.show_clips(a)
+    hide("#section-arms", !procedural)
+    choose("posture", 5, .Some(d.now.posture))
+    d.show_sliders()
+    let keys = "↑↓ Switch${if playable { " · Space Pause" } else { "" }} · V View${if external { "" } else { " · C Check" }}${if procedural { " · H Hit" } else { "" }}"
+    Page.text("#shortcut-bar", keys)
+    d.show_slots()
+}
+
+fn Desk.show_slots(d: Desk) needs { Page } {
+    let lines: Vec<str> = []
+    for (slot, saved) in [("A", d.a.clone()), ("B", d.b.clone())] {
+        let active = d.slot == slot
+        let sel = "[data-slot='$slot']"
+        Page.set(sel, "disabled", on(saved.is_none()))
+        Page.flag(sel, "active", active)
+        Page.attr(sel, "aria-checked", "$active")
+        Page.flag("#btn-save-${std.text.lower(slot)}", "saved", saved.is_some())
+        if saved is .Some(s) {
+            lines.push("$slot  ${s.name} · ${if s.clip != "" { s.clip.clone() } else { "Static" }} · ${fixed(s.time, 3)} s · ${if s.external { "F3D" } else { "Blood" }}")
+        }
+    }
+    Page.text("#slot-names", std.text.join(lines, "\n"))
+    Page.text("#compare-status", if d.slot != "" { "Viewing ${d.slot}" } else {
+        match (d.a.is_some(), d.b.is_some()) { (true, true) => "A & B ready", (true, false) => "A saved", (false, true) => "B saved", _ => "" }
+    })
+    hide("#match-row", !d.comparable())
+    Page.set("#match-a", "checked", on(d.match_a && d.comparable()))
+}
+
+fn Desk.comparable(d: Desk) -> bool { d.a is .Some(a) && d.b is .Some(b) && a.external == b.external }
+
+// What the user does
+
+/// One event of the page. `name` is the first data attribute of the element, or its id, and `value`
+/// goes with it. For a key they are the key and the id of the focused element.
+/// Returns whether the browser should leave its own reaction out.
+pub fn Desk.event(mut d: Desk, kind: str, name: str, value: str, mods: u32) -> bool needs { Page, Viewport } {
+    match kind {
+        "click" => { d.click(name, value) }
+        "input" => { d.typed(name, value) }
+        "change" => { d.changed(name, value) }
+        "keydown" => { return d.key(name, value, mods) }
+        "dblclick" => { d.reset_control(name) }
+        "toggle" => {
+            let g = index(value)
+            if name != "group" || g >= d.groups.len() { return false }
+            d.groups[g].open = mods & OPEN != 0
+            if !d.filter.narrow() { let _ = d.opened.insert(d.groups[g].key.clone(), d.groups[g].open) }
+        }
+        "drag" => { d.resize_pane(name, value) }
+        "visible" => { d.thumbs.push(index(value)); d.load_thumbs() }
+        "load" | "error" => {
+            if name != "thumb" { return false }
+            if d.thumbs_loading > 0 { d.thumbs_loading -= 1 }
+            let i = index(value)
+            if kind == "error" && i < d.assets.len() {
+                Page.set("[data-thumb='$i']", "outerHTML", b3d.text(no_thumb(d.assets[i].rig)))
+            }
+            d.load_thumbs()
+        }
+        _ => {}
+    }
+    false
+}
+
+fn Desk.click(mut d: Desk, name: str, value: str) needs { Page, Viewport } {
+    match name {
+        "asset" => { d.select(index(value), false) }
+        "open" => { d.select(index(value), true) }
+        "view" => { d.show_view(index(value)) }
+        "check" => { d.show_check(index(value)) }
+        "walk" => { d.play_clip(.None, index(value)) }
+        "clip" => { d.play_clip(.Some(index(value)), d.now.preset) }
+        "frame" => { d.seek(index(value).to_f64() / 60.0, true) }
+        "slot" => { d.recall_slot(value) }
+        "folder" => {
+            let i = index(value)
+            if i >= d.folders.len() { return }
+            d.folder_fault("")
+            d.ask("remove-folder", "DELETE", "/api/folders", b3d.obj().put("path", b3d.text(d.folders[i].path)).done().encode())
+        }
+        "motion" => {
+            d.now.motion = index(value)
+            if d.now.motion != 0 && d.now.clip.is_some() && d.now.ground == 0.0 {
+                d.now.ground = 1.0
+                Viewport.param(GROUND, 1.0)
+            }
+            d.slot = ""
+            Viewport.param(MOTION, d.now.motion.to_f64())
+            d.inspect()
+        }
+        "posture" => {
+            d.now.posture = index(value)
+            d.slot = ""
+            Viewport.param(POSTURE, d.now.posture.to_f64())
+            d.inspect()
+        }
+        "btn-scale-ref" => {
+            d.look.scale_ref = !d.look.scale_ref
+            Viewport.param(SCALE_REF, if d.look.scale_ref { 1.0 } else { 0.0 })
+            d.inspect()
+        }
+        "btn-backdrop" => {
+            d.look.backdrop = (d.look.backdrop + 1) % 3
+            Viewport.param(BACKDROP, d.look.backdrop.to_f64())
+            d.inspect()
+        }
+        "btn-reset-view" => { Viewport.trigger(2) }
+        "btn-hit" => { Viewport.trigger(1) }
+        "btn-dismiss-error" => { d.fail_with("") }
+        "btn-play-pause" => { d.play_pause() }
+        "previous-frame" => { d.step_frame(-1.0) }
+        "next-frame" => { d.step_frame(1.0) }
+        "restart" => { d.seek(0.0, d.paused) }
+        "loop" => {
+            d.look.looping = !d.look.looping
+            Viewport.param(LOOP, if d.look.looping { 1.0 } else { 0.0 })
+            d.inspect()
+        }
+        "depth" => { d.look.depth = !d.look.depth; Page.attr("#depth", "aria-pressed", "${d.look.depth}") }
+        "btn-save-a" => { d.a = .Some(d.snapshot()); d.slot = "A"; d.show_slots() }
+        "btn-save-b" => { d.b = .Some(d.snapshot()); d.slot = "B"; d.show_slots() }
+        "btn-copy-recipe" => { let text = d.recipe(); if text != "" { Page.copy(text) } }
+        "btn-folders" => {
+            let opening = d.toggle_folders()
+            if opening { Page.act("#folder-path-input", "focus") }
+        }
+        "btn-add-folder" => { d.add_folder(d.folder_path) }
+        "btn-browse-folder" => {
+            d.folder_fault("")
+            Page.set("#btn-browse-folder", "disabled", on(true))
+            d.ask("pick-folder", "POST", "/api/pick-folder", "")
+        }
+        "btn-refresh" => {
+            Page.flag("#btn-refresh", "is-spinning", true)
+            Page.set("#btn-refresh", "disabled", on(true))
+            d.ask("refresh", "POST", "/api/refresh", "")
+        }
+        _ => {}
+    }
+}
+
+fn Desk.toggle_folders(mut d: Desk) -> bool needs { Page } {
+    d.folders_open = !d.folders_open
+    hide("#folder-panel", !d.folders_open)
+    Page.attr("#btn-folders", "aria-expanded", "${d.folders_open}")
+    d.folders_open
+}
+
+fn Desk.show_view(mut d: Desk, view: u64) needs { Page, Viewport } {
+    d.look.view = view
+    d.slot = ""
+    Viewport.param(VIEW, view.to_f64())
+    d.inspect()
+}
+
+fn Desk.show_check(mut d: Desk, check: u64) needs { Page, Viewport } {
+    d.look.check = check
+    d.slot = ""
+    Viewport.param(CHECK, check.to_f64())
+    d.inspect()
+}
+
+fn Desk.typed(mut d: Desk, name: str, value: str) needs { Page, Viewport } {
+    match name {
+        "asset-search" => { d.filter.search = value.clone(); d.list() }
+        "folder-path-input" => { d.folder_path = value.clone(); if d.folder_error != "" { d.folder_fault("") } }
+        "director-note" => { d.now.note = value.clone() }
+        "timeline" => { d.seek(decimal(value, 0.0), true) }
+        "slider-speed" => { d.slide(SPEED, decimal(value, 1.0)) }
+        "slider-arm-space" => { d.slide(ARM_SPACE, decimal(value, 0.0)) }
+        "slider-arm-swing" => { d.slide(ARM_SWING, decimal(value, 100.0)) }
+        _ => {}
+    }
+}
+
+fn Desk.slide(mut d: Desk, key: u32, value: f64) needs { Page, Viewport } {
+    if key == SPEED { d.now.speed = value } else if key == ARM_SPACE { d.now.space = value } else { d.now.swing = value }
+    d.slot = ""
+    Viewport.param(key, if key == ARM_SWING { value / 100.0 } else { value })
+    d.show_sliders()
+}
+
+fn Desk.changed(mut d: Desk, name: str, value: str) needs { Page, Viewport } {
+    match name {
+        "project-filter" => { d.filter = Filter { search: d.filter.search.clone(), project: value.clone() }; d.list() }
+        "category-filter" => {
+            d.filter = Filter { search: d.filter.search.clone(), project: d.filter.project.clone(), category: value.clone() }
+            d.list()
+        }
+        "tag-filter" => { d.filter.tag = value.clone(); d.list() }
+        "rig-filters" => { d.filter.rig = value.clone(); d.list() }
+        "decision" => { d.now.decision = value.clone() }
+        "match-a" => { d.match_a = value == "true"; d.recall_slot("B") }
+        "ground-speed" => {
+            d.now.ground = decimal(value, 0.0).max(0.0).min(20.0)
+            Viewport.param(GROUND, d.now.ground)
+            d.inspect()
+        }
+        "renderer" => {
+            d.slot = ""
+            if value == "F3D" { d.use_f3d() } else { d.use_blood(); d.inspect() }
+        }
+        _ => {}
+    }
+}
+
+fn Desk.reset_control(mut d: Desk, name: str) needs { Page, Viewport } {
+    match name {
+        "slider-speed" => { d.slide(SPEED, 1.0) }
+        "slider-arm-space" => { d.slide(ARM_SPACE, 0.0) }
+        "slider-arm-swing" => { d.slide(ARM_SWING, 100.0) }
+        "split-left" => { Page.style("#studio-shell", "--left-w", ""); Page.save(LEFT_WIDTH, "") }
+        "split-right" => { Page.style("#studio-shell", "--right-w", ""); Page.save(RIGHT_WIDTH, "") }
+        _ => {}
+    }
+}
+
+/// `value` is the distance of the pointer from the outer edge of the pane.
+fn Desk.resize_pane(mut d: Desk, name: str, value: str) needs { Page } {
+    let left = name == "split-left"
+    let w = decimal(value, 280.0).round().max(if left { 210.0 } else { 250.0 }).min(500.0)
+    Page.style("#studio-shell", if left { "--left-w" } else { "--right-w" }, "${fixed(w, 0)}px")
+    Page.save(if left { LEFT_WIDTH } else { RIGHT_WIDTH }, fixed(w, 0))
+}
+
+fn Desk.key(mut d: Desk, key: str, focused: str, mods: u32) -> bool needs { Page, Viewport } {
+    let low = std.text.lower(key)
+    if mods & CTRL != 0 {
+        if low != "f" { return false }
+        Page.act("#asset-search", "focus")
+        Page.act("#asset-search", "select")
+        return true
+    }
+    if mods & IN_TEXT != 0 {
+        if key == "Escape" { Page.act(":focus", "blur") }
+        if key != "Enter" || focused != "folder-path-input" { return false }
+        d.add_folder(d.folder_path)
+        return true
+    }
+    match low {
+        "/" => { Page.act("#asset-search", "focus"); return true }
+        "arrowup" => { d.step(false); return true }
+        "arrowdown" => { d.step(true); return true }
+        " " => { d.play_pause(); return true }
+        "v" => {
+            let next = (d.look.view + 1) % 4
+            d.show_view(if d.external && next == 1 { 2 } else { next })
+        }
+        "c" => { if !d.external { d.show_check((d.look.check + 1) % 3) } }
+        "h" => { if d.procedural() { Viewport.trigger(1) } }
+        "r" => { Viewport.trigger(2) }
+        "1" | "2" | "3" | "4" | "5" => {
+            let a = d.asset()
+            let recorded = a.facts is .Some(f) && f.action
+            if a.rig == "humanoid" && !recorded && !d.external { d.play_clip(.None, index(low) - 1) }
+        }
+        _ => {}
+    }
+    false
+}
+
+/// The state as JSON, for checks in a real browser.
+pub fn Desk.report(d: Desk) -> std.json.Value needs { Viewport } {
+    let a = d.asset()
+    b3d.obj()
+        .put("busy", b3d.flag(d.busy())).put("ready", b3d.flag(d.ready)).put("error", b3d.text(d.error)).put("folderError", b3d.text(d.folder_error))
+        .put("renderer", b3d.text(if d.external { "F3D" } else { "Blood" })).put("activeSlot", b3d.text(d.slot))
+        .put("view", b3d.count(d.look.view)).put("check", b3d.count(d.look.check)).put("arm_space", number(d.now.space))
+        .put("selected", b3d.text(d.selected))
+        .put("asset", b3d.obj().put("name", b3d.text(a.name)).put("category", b3d.text(a.category)).done())
+        .put("assets", b3d.list([b3d.obj().put("id", b3d.text(x.id)).put("name", b3d.text(x.name)).put("project", b3d.text(x.project)).done() for x in d.assets]))
+        .put("folders", b3d.list([b3d.obj().put("path", b3d.text(f.path)).put("source", b3d.text(f.source)).put("count", b3d.count(f.count)).done() for f in d.folders]))
+        .put("cache", b3d.obj().put("size", b3d.count(d.kept.len())).put("hits", b3d.count(d.hits)).put("misses", b3d.count(d.misses)).done())
+        .put("recipe", b3d.text(d.recipe()))
+        .put("tell", Viewport.tell())
+        .done()
+}

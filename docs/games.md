@@ -127,7 +127,7 @@ browser console, open its URL with `#manual` and call `__B3D.tell()`.
 ### Repack after an asset edit
 
 Run `./build.sh web` once. After editing the scene, lighting, materials,
-GLBs, HUD, sounds or the engine's browser template or `host.js`, run:
+GLBs, HUD, sounds or the engine's browser files in `web/host`, run:
 
 ```sh
 unset B3D_DIR_ONLY

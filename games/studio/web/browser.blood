@@ -1,0 +1,106 @@
+/// The page and the stage as the browser supplies them. `studio/ui/studio.js` implements `Host`.
+namespace studio_web
+
+pub extern service Host {
+    fn html(sel: [u8], markup: [u8]) = "dom_html";
+    fn text(sel: [u8], words: [u8]) = "dom_text";
+    fn flag(sel: [u8], class: [u8], on: bool) = "dom_flag";
+    fn attr(sel: [u8], name: [u8], value: [u8]) = "dom_attr";
+    fn set(sel: [u8], name: [u8], json: [u8]) = "dom_set";
+    fn style(sel: [u8], name: [u8], value: [u8]) = "dom_style";
+    fn act(sel: [u8], method: [u8]) = "dom_act";
+    fn watch(sel: [u8]) = "dom_watch";
+    fn request(json: [u8]) = "dom_request";
+    fn cancel(id: [u8]) = "dom_cancel";
+    /// Copies as much as fits and returns the full size.
+    fn kept(key: [u8], mut dest: [u8]) -> u32 = "dom_kept";
+    fn forget(key: [u8]) = "dom_forget";
+    fn copy(words: [u8]) = "dom_copy";
+    fn save(key: [u8], value: [u8]) = "dom_save";
+    fn recall(key: [u8], mut dest: [u8]) -> u32 = "dom_recall";
+    fn f3d_open(ticket: u32, key: [u8], asset: [u8], clip: i32) = "dom_f3d_open";
+    fn f3d_draw(pose: [f32]) = "dom_f3d_draw";
+    fn f3d_close() = "dom_f3d_close";
+}
+
+fn b(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+pub layer Browser: studio_rules.Page needs { Host } {
+    fn html(sel: str, markup: str) { Host.html(b(sel), b(markup)) }
+    fn text(sel: str, words: str) { Host.text(b(sel), b(words)) }
+    fn flag(sel: str, class: str, on: bool) { Host.flag(b(sel), b(class), on) }
+    fn attr(sel: str, name: str, value: str) { Host.attr(b(sel), b(name), b(value)) }
+    fn set(sel: str, name: str, value: std.json.Value) { let json = value.encode(); Host.set(b(sel), b(name), b(json)) }
+    fn style(sel: str, name: str, value: str) { Host.style(b(sel), b(name), b(value)) }
+    fn act(sel: str, method: str) { Host.act(b(sel), b(method)) }
+    fn watch(sel: str) { Host.watch(b(sel)) }
+    fn request(r: studio_rules.Request) {
+        let json = b3d.obj().put("id", b3d.text(r.id)).put("method", b3d.text(r.method)).put("url", b3d.text(r.url))
+            .put("headers", r.headers.clone()).put("body", b3d.text(r.body)).put("keep", b3d.text(r.keep))
+            .put("file", if r.file is .Some(i) { b3d.count(i) } else { .Null })
+            .done().encode()
+        Host.request(b(json))
+    }
+    fn cancel(id: str) { Host.cancel(b(id)) }
+    fn kept(key: str) -> Vec<u8> {
+        let out: Vec<u8> = []
+        out = Vec.filled(Host.kept(b(key), mut out).to_u64(), 0u8)
+        let _ = Host.kept(b(key), mut out)
+        out
+    }
+    fn forget(key: str) { Host.forget(b(key)) }
+    fn copy(words: str) { Host.copy(b(words)) }
+    fn save(key: str, value: str) { Host.save(b(key), b(value)) }
+    fn recall(key: str) -> str {
+        let out: Vec<u8> = Vec.filled(64, 0u8)
+        let n = std.num.min(Host.recall(b(key), mut out).to_u64(), 64)
+        std.text.from_utf8_lossy(out[0..n])
+    }
+    fn f3d_open(ticket: u32, key: str, asset: std.json.Value, clip: i32) { let json = asset.encode(); Host.f3d_open(ticket, b(key), b(json), clip) }
+    fn f3d_draw(pose: [f32]) { Host.f3d_draw(pose) }
+    fn f3d_close() { Host.f3d_close() }
+}
+
+fn load_model(app: u64, glb: [u8], scene: str) -> str needs { b3d_web.Gl, b3d_web.Page, b3d_web.Audio } {
+    b3d_web.run_mut<studio_rules.Play, str>(app, |mut a| -> str {
+        a.clear_mounts()
+        a.mount(b("asset.glb"), glb)
+        a.mount(b("scene.json"), b(scene))
+        if a.start(b("scene.json")) == 1 { "" } else { a.error_msg.clone() }
+    })
+}
+
+fn set_stage(app: u64, key: u32, value: f64) {
+    b3d_web.run_mut<studio_rules.Play, ()>(app, |mut a| {
+        let _ = a.with_game(|mut st, mut g| { g.set_param(mut st, key, value.to_f32()) })
+    })
+}
+
+fn trigger_stage(app: u64, cmd: u32) {
+    b3d_web.run_mut<studio_rules.Play, ()>(app, |mut a| {
+        let _ = a.with_game(|mut st, mut g| { g.trigger(mut st, cmd) })
+    })
+}
+
+fn tell_stage(app: u64) -> std.json.Value {
+    b3d_web.run_mut<studio_rules.Play, std.json.Value>(app, |mut a| -> std.json.Value {
+        a.with_game(|mut _st, mut g| -> std.json.Value { b3d.obj().put("game", g.tell()).done() }) ?? .Null
+    })
+}
+
+fn stage_pose(app: u64) -> studio_rules.Pose {
+    b3d_web.run_mut<studio_rules.Play, studio_rules.Pose>(app, |mut a| -> studio_rules.Pose {
+        a.with_game(|mut st, mut g| -> studio_rules.Pose {
+            studio_rules.Pose { time: g.custom_time, duration: g.duration, paused: g.paused, camera: st.scene.camera }
+        }) ?? studio_rules.Pose {}
+    })
+}
+
+/// A layer cannot hold closures that capture, so the work is in the functions above.
+pub layer Stage(app: u64): studio_rules.Viewport needs { b3d_web.Gl, b3d_web.Page, b3d_web.Audio } {
+    fn load(glb: [u8], scene: str) -> str { load_model(app, glb, scene) }
+    fn param(key: u32, value: f64) { set_stage(app, key, value) }
+    fn trigger(cmd: u32) { trigger_stage(app, cmd) }
+    fn tell() -> std.json.Value { tell_stage(app) }
+    fn pose() -> studio_rules.Pose { stage_pose(app) }
+}
