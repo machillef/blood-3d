@@ -127,22 +127,36 @@ and takes a branch that is new or so far only tried on a longer path.
 `untried` lists up
 to 12 more choices and where to resume (one-based route, then action count).
 The run stops early if no branch qualifies. Limits are 1–6 routes, 16 actions
-per route including the prefix, 48 total and 1–600 ticks per step (default 1).
+per route including the prefix and any final keys, 48 total and 1–600 ticks
+per step (default 1).
 Check the first route in `frames` and others in `walk.routes[].report`.
 Standalone HTML also accepts `capture PAGE DIR --explore '…'` without a build.
 
+To see if the same shortcut still works in another mode, use a short
+list of `then_keys` from the game's instructions. For example, in a game
+where `e` uses an item, try
+`{"steps":1,"routes":4,"fields":["items"],"then_keys":["e"]}`.
+This takes one discovered action per route, then presses `e` in each
+resulting state. Every key in this list is pressed in order for `ticks`
+ticks, even when no matching button is visible. Only try inputs that are
+safe in every mode, on a disposable game.
+
 With scalar `fields`, look at `walk.contrasts` for up to six pairs of
-short replays. Check `basis` before running the suggested probes.
+short replays. Each pair has `reference` and `candidate` with route numbers,
+observed values and replayable probes. Check `basis` before using them.
 
 * `missingButtons` compares the same control, menu and selected fields
   before a choice. One path offered another button. The other ended on
   a different value with no actionable buttons, even after an extra wait.
   This can catch a broken transition even when both paths changed state.
-  Compare `withButtons.replay` and `withoutButtons.replay`. The latter
-  gets the same goal and time to respond as the former in the probe.
+  Both probes get the same goal and time to respond.
   A game may legitimately switch to keyboard control or a cutscene.
-* `sameControl` and `sharedWait` offer `changed.replay` and
-  `unchanged.replay`. A button and its shortcut can have different effects.
+* `unlistedShortcut` means the same key caused the same observed change
+  with and without an actionable button advertising it. The candidate
+  tests the hypothesis that the field should stay unchanged without
+  the button. Global shortcuts can be intentional.
+* `sameControl` and `sharedWait` compare a change to a sample that stayed
+  put. A button and its shortcut can have different effects.
   Two actions can also enter the same waiting state. One leaves it while
   the other stays there for at least one more sample. The comparison uses
   the same starting field value and input duration.
@@ -151,11 +165,7 @@ Send both replays to `play` to check the suggested transition against
 idle time. For example, probe the first pair in the CLI:
 
 ```sh
-branches="changed unchanged"
-if jq -e '.walk.contrasts[0].basis == "missingButtons"' build/routes.json >/dev/null; then
-  branches="withButtons withoutButtons"
-fi
-for branch in $branches; do
+for branch in reference candidate; do
   jq -e --arg b "$branch" '.walk.contrasts[0][$b].replay' build/routes.json > build/probe.json || break
   build/blood-3d play --actions "$(jq -c .actions build/probe.json)" \
     --progress "$(jq -c .progress build/probe.json)" > "build/$branch.json"

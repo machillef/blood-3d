@@ -242,7 +242,7 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
             stops.push(stops[stops.len() - 1] + whole(step, "ticks", 0))
         }
         if !plan.is_null() {
-            known(plan,"explore","steps ticks seed keys routes fields targets shortcuts")?
+            known(plan,"explore","steps ticks seed keys routes fields targets shortcuts then_keys")?
             let seen = Set.new<str>()
             if plan is .Object { keys, values } {
                 for i in 0..keys.len() {
@@ -252,7 +252,13 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
             let steps = sized(plan,"steps",4,1,16)?.to_u64()
             let ticks = sized(plan,"ticks",1,1,600)?.to_u64()
             let routes = sized(plan,"routes",1,1,6)?.to_u64()
-            if (steps + pages.len()) * routes > 48 { fail bad("explore: keep the total budget within 48 steps") }
+            let tail = at(plan,"then_keys")
+            if !tail.is_null() && !tail.is_array() { fail bad("explore: then_keys needs a list of supported keys") }
+            let total = pages.len() + steps + tail.len()
+            if total > 16 || total * routes > 48 { fail bad("explore: keep all inputs within 16 per route and 48 total") }
+            for v in items(tail) {
+                if !page_key(v.as_str() ?? "") { fail bad("explore: unsupported key in then_keys") }
+            }
             for key in ["targets","shortcuts"] {
                 if !at(plan,key).is_null() && !at(plan,key).is_bool() { fail bad("explore: $key must be boolean") }
             }
@@ -264,7 +270,6 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
                 if name.trim() == "" || name.len() > 128 { fail bad("explore: expected game field names") }
             }
             let _ = sized(plan,"seed",0,0,4294967295)?
-            if steps + pages.len() > 16 { fail bad("play: use at most 16 actions and exploration steps combined") }
             let extra = at(plan,"keys")
             if !extra.is_null() && (!extra.is_array() || extra.len() > 16) { fail bad("explore: keys must list at most 16 keys") }
             let distinct = Set.new<str>()
@@ -272,7 +277,7 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
                 let key = v.as_str() ?? ""
                 if !page_key(key) || !distinct.insert(key.clone()) { fail bad("explore: expected distinct supported keys") }
             }
-            for _ in 0..steps { stops.push(stops[stops.len()-1] + ticks) }
+            for _ in pages.len()..total { stops.push(stops[stops.len()-1] + ticks) }
         }
         let progress = at(args,"progress")
         if !progress.is_null() { check_progress_rule(progress,args)? }

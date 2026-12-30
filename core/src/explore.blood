@@ -36,6 +36,11 @@ fn page_targets(mut b: Browser, coverage: std.json.Value, take: Take) -> std.jso
     list([put_in(candidates[i],"actionable",hits.at(i) ?? flag(false)) for i in 0..candidates.len()])
 }
 
+fn control_key(c: std.json.Value) -> str {
+    let key = word(c,"shortcut")
+    if key.len() == 1 { std.text.ascii_lower_str(key) } else { key }
+}
+
 fn next_action(mut walk: Walk, plan: std.json.Value, here: std.json.Value) -> std.json.Value fails { Fault } {
     let options: Vec<Choice> = []
     let keys = Set.new<str>()
@@ -43,8 +48,7 @@ fn next_action(mut walk: Walk, plan: std.json.Value, here: std.json.Value) -> st
         if !on(c,"actionable") { continue }
         let name = word(c,"name")
         options.push(Choice { id: "click:$name", input: obj().put("click",text(name)).done() })
-        let shortcut = word(c,"shortcut")
-        let key = if shortcut.len() == 1 { std.text.ascii_lower_str(shortcut) } else { shortcut.clone() }
+        let key = control_key(c)
         if on(plan,"shortcuts") && page_key(key) && keys.insert(key.clone()) {
             options.push(Choice { id: "key:$key", input: obj().put("key",text(key)).done() })
         }
@@ -184,7 +188,7 @@ fn run_trials(program: str, flags: [str], vars: Map<str,str>, deadline: u64, tak
                 let f = frames[j]
                 if j >= script.pages.len() {
                     let step = j-script.pages.len()
-                    if step == walk.path.len() || walk.path[step].choice != "wait" {
+                    if step >= walk.path.len() || walk.path[step].choice != "wait" {
                         if since < j {
                             // A menu returning after a wait is different from
                             // reaching the end of our budget with no controls.

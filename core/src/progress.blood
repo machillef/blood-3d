@@ -161,15 +161,16 @@ fn observe_trials(mut trials: Vec<Trial>, route: u64, fields: [std.json.Value], 
         let page = actions[i]
         let key = word(page,"key")
         if !has(page,"click") && key == "" { continue }
-        let label = ""
+        let (label,ambiguous) = ("",false)
         for c in items(at(frames[i],"controls")) {
             if !on(c,"actionable") { continue }
             let name = word(c,"name")
-            if (if key == "" { name.starts_with(one_line(word(page,"click"))) } else { std.text.ascii_lower_str(word(c,"shortcut")) == key }) {
-                if label != "" { label = ""; break }
+            if (if key == "" { name.starts_with(one_line(word(page,"click"))) } else { control_key(c) == key }) {
+                if label != "" { ambiguous = true; break }
                 label = name.clone()
             }
         }
+        if ambiguous { continue }
         let context = sha256_hex(list([at(frames[i],"menu"),at(frames[i],"controls"),
             list([at(at(frames[i],"game"),f.as_str() ?? "") for f in fields])]).encode())
         for f in fields {
@@ -199,19 +200,27 @@ priv fn Trial.probe(t: Trial, goal: std.json.Value, within: u64) -> std.json.Val
     let page = t.actions[t.step-1]
     let trigger = if has(page,"click") { "click" } else { "key" }
     let rule = obj().put(trigger,at(page,trigger)).put("field",text(t.field)).put("from",t.before.clone())
-        .put("to",goal.clone()).put("within",count(within)).put("step",count(t.step)).done()
-    obj().put("route",count(t.route)).put("observed",t.last.clone()).put("elapsed",count(t.elapsed))
-        .put("replay",obj().put("actions",list(t.actions.clone())).put("progress",rule).done()).done()
+        .put("within",count(within)).put("step",count(t.step))
+    if goal.is_null() { rule = (move rule).put("stable",flag(true)) }
+    else { rule = (move rule).put("to",goal.clone()) }
+    obj().put("route",count(t.route)).put("control",text(t.label)).put("observed",t.last.clone()).put("elapsed",count(t.elapsed))
+        .put("replay",obj().put("actions",list(t.actions.clone())).put("progress",rule.done()).done()).done()
 }
 
 fn contrasts(trials: [Trial]) -> std.json.Value {
     let out: Vec<std.json.Value> = []
     let offered = Set.new<str>()
     for a in trials { for b in trials {
-        if a.field != b.field || !same_json(a.before,b.before) || same_json(a.last,b.last) { continue }
+        if a.field != b.field || !same_json(a.before,b.before) { continue }
         let ticks = whole(a.actions[a.step-1],"ticks",0)
         if ticks != whole(b.actions[b.step-1],"ticks",0) { continue }
         let button = a.label != "" && a.label == b.label
+        // The same key can still spend a resource after its button goes
+        // away. Offer a stability probe so the caller can test that rule.
+        let key = word(a.actions[a.step-1],"key")
+        let unlisted = key != "" && key == word(b.actions[b.step-1],"key") && a.label != "" && b.label == ""
+            && !same_json(a.before,a.entered) && same_json(a.entered,b.entered)
+        if !unlisted && same_json(a.last,b.last) { continue }
         // A broken transition can change both the score and the phase.
         // Compare with a matching choice that still offers a way forward.
         let missing = button && a.context == b.context && a.ready && !b.ready &&
@@ -219,15 +228,15 @@ fn contrasts(trials: [Trial]) -> std.json.Value {
         let control = button && same_json(b.before,b.entered)
         let waiting = (control || !same_json(a.before,a.entered)) && same_json(a.entered,b.entered) &&
             !same_json(a.entered,a.last) && b.elapsed > a.elapsed
-        if !missing && (b.last_change != ticks || !waiting && !control) { continue }
-        let within = if missing { b.elapsed } else if waiting { a.elapsed } else { ticks }
-        let target = if missing || waiting { a.last.clone() } else { a.entered.clone() }
+        if !unlisted && !missing && (b.last_change != ticks || !waiting && !control) { continue }
+        let within = if unlisted { ticks } else if missing { b.elapsed } else if waiting { a.elapsed } else { ticks }
+        let target = if !unlisted && (missing || waiting) { a.last.clone() } else { a.entered.clone() }
         if same_json(target,b.before) { continue }
         let id = list([count(b.route),count(b.step),text(b.field),target.clone()]).encode()
         if !offered.insert(id) { continue }
-        out.push(obj().put("field",text(a.field)).put("basis",text(if missing { "missingButtons" } else if waiting { "sharedWait" } else { "sameControl" }))
-            .put(if missing { "withButtons" } else { "changed" },a.probe(target,within))
-            .put(if missing { "withoutButtons" } else { "unchanged" },b.probe(target,within)).done())
+        let basis = if unlisted { "unlistedShortcut" } else if missing { "missingButtons" } else if waiting { "sharedWait" } else { "sameControl" }
+        out.push(obj().put("field",text(a.field)).put("basis",text(basis)).put("reference",a.probe(target,within))
+            .put("candidate",b.probe(if unlisted { .Null } else { target.clone() },within)).done())
         if out.len() == 6 { return list(move out) }
     } }
     list(move out)
