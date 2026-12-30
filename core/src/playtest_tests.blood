@@ -94,6 +94,21 @@ test "Missing controls need a shared transition and a returning reference" {
     assert s.cause=="controlsDidNotReturn" && s.difference=="mode"
 }
 
+test "A different untried transition precedes reselecting the same option" {
+    let a=js(r#"{"game":{"n":1},"controls":[{"name":"A","actionable":true},{"name":"B","actionable":true}]}"#)
+    let b=put_in(a,"game",js(r#"{"n":2}"#))
+    let s=Survey {}
+    s.offer(js("{}"),.Null,Observation { after:a.clone() },"")?
+    let .Some(first)=s.pick() else { assert false; return }
+    let _=s.pick()
+    s.offer(js("{}"),.Null,Observation { label:first.label,before:a,after:b.clone() },first.id)?
+    let .Some(other)=s.pick() else { assert false; return }
+    let .Some(again)=s.pick() else { assert false; return }
+    assert other.label=="B" && !other.repeated && again.label=="A" && again.repeated
+    s.compare(Observation { label:again.label,before:b.clone(),first:b.clone(),after:b },false,again.repeated)
+    assert s.unchanged==1 && s.menus.len()==0 && s.cause==""
+}
+
 test "An enabled menu choice can lose the response observed on a different visit" {
     let lobby=js(r#"{"game":{"room":"lobby","round":1},"controls":[{"name":"Join","actionable":true}]}"#)
     let next=js(r#"{"game":{"room":"table","round":1},"controls":[{"name":"Leave","actionable":true}]}"#)

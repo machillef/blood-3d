@@ -208,6 +208,12 @@ lists in `witness` and `reference` when present.
   for a larger excursion and tries the action again. It samples after
   one tick and after the selected window. If controls disappear, it
   allows a second window of idle time. See `probes`, `delayed` and `retry`.
+* When the same set of buttons remains after a press, the search
+  favours an untried pair over an immediate repeat. A probe with
+  `repeat:true` and no observed change may simply reselect the current
+  option. It does not establish a missing response. Use `shortcuts:true`
+  to request the extra tap anyway, or supply a `progress` requirement.
+  The first visit alone cannot tell which option was already selected.
 * A `hypothesis` needs two reproducible paths. Look for a transition
   still in its entered state after waiting, a phrase in the control
   label that stopped matching a previously observed result, or an

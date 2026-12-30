@@ -6,7 +6,7 @@ struct ProbeSite {
     path: Vec<std.json.Value>, before: std.json.Value, group: str, previous: str
 }
 struct ButtonTrial {
-    site: u64, id: str, label: str, key: str, asked: bool, used: bool = false
+    site: u64, id: str, label: str, key: str, asked: bool, repeated: bool, used: bool = false
 }
 struct Observation {
     actions: Vec<std.json.Value> = [], before: std.json.Value = .Null
@@ -46,7 +46,7 @@ priv fn observe_page(mut b: Browser) -> std.json.Value needs { std.sys.Clock } f
     obj().put("tick",at(state,"tick")).put("game",at(state,"game")).put("controls",page_controls(mut b)?).done()
 }
 
-priv fn Survey.offer(mut s: Survey, plan: std.json.Value, rule: std.json.Value, seen: Observation, previous: str) fails { Fault } {
+fn Survey.offer(mut s: Survey, plan: std.json.Value, rule: std.json.Value, seen: Observation, previous: str) fails { Fault } {
     let before = seen.after
     let game = at(before,"game")
     let projection: Vec<std.json.Value> = []
@@ -71,7 +71,8 @@ priv fn Survey.offer(mut s: Survey, plan: std.json.Value, rule: std.json.Value, 
             else { obj().put("click",text(label)).done() }
         let asked = !rule.is_null() && triggered(rule,action,before)
         ids.push(id.clone())
-        rows.push(ButtonTrial { site:s.sites.len(), id, label, key, asked })
+        let repeated=previous==id && label==seen.label && same_json(at(seen.before,"controls"),at(before,"controls"))
+        rows.push(ButtonTrial { site:s.sites.len(), id, label, key, asked, repeated })
     }
     if rows.len()==0 { return }
     let group = sha256_hex(list([text(id) for id in ids]).encode())
@@ -81,7 +82,7 @@ priv fn Survey.offer(mut s: Survey, plan: std.json.Value, rule: std.json.Value, 
 
 /// Prefer new combinations of controls and preceding actions. Comparing
 /// enabled shortcuts avoids treating a changing numeric caption as progress.
-priv fn Survey.pick(mut s: Survey) -> Option<ButtonTrial> {
+fn Survey.pick(mut s: Survey) -> Option<ButtonTrial> {
     let pick = s.buttons.len()
     let least = std.u64.MAX
     for i in 0..s.buttons.len() {
@@ -90,6 +91,9 @@ priv fn Survey.pick(mut s: Survey) -> Option<ButtonTrial> {
         let site = s.sites[opt.site]
         let local = s.counts.get("${site.group}:${opt.id}") ?? 0
         let pair = s.counts.get("${site.previous}:${opt.id}") ?? 0
+        // A second press on an unchanged menu might just reselect
+        // the current option. Try a different unobserved pair first.
+        if opt.repeated && !opt.asked && pair==0 { pair=1 }
         let visits = s.counts.get(opt.id) ?? 0
         // Prefer untried pairs, even when a menu lost or gained buttons.
         // Each counter is at most 128. Explicit triggers take precedence.
@@ -245,9 +249,12 @@ priv fn Survey.menu(mut s: Survey, seen: Observation, inert: bool) {
     s.menus.push(seen.clone())
 }
 
-fn Survey.compare(mut s: Survey, seen: Observation, alternative: bool) {
+fn Survey.compare(mut s: Survey, seen: Observation, alternative: bool, repeated: bool = false) {
     let inert = same_result(seen.before,seen.after)
-    if inert { s.unchanged+=1 }
+    if inert {
+        s.unchanged+=1
+        if repeated && same_result(seen.before,seen.first) && (!alternative || same_result(s.clicked.before,s.clicked.after)) { return }
+    }
     if alternative {
         let click = s.clicked
         // Compare taps with taps. Different motion on a held key is not
@@ -364,6 +371,7 @@ priv fn Survey.try_button(mut s: Survey, mut b: Browser, plan: std.json.Value, r
         let result=obj().put("after",count(site.path.len())).put("button",text(choice.label))
             .put("input",text(if key=="" { "click" } else { key })).put("ticks",count(span))
             .put("readyOnTap",flag(ready(seen.first))).put("readyAtEnd",flag(ready(seen.after)))
+        if choice.repeated { result=(move result).put("repeat",flag(true)) }
         if choice.asked {
             s.matches+=1
             result=(move result).put("response",seen.outcome.clone())
@@ -388,9 +396,9 @@ priv fn Survey.try_button(mut s: Survey, mut b: Browser, plan: std.json.Value, r
                 }
                 if !comparable { s.pending+=1 }
             }
-            if comparable { s.compare(seen,alt) }
+            if comparable { s.compare(seen,alt,choice.repeated) }
             if !alt && choice.key!="" && ready(seen.after) && seen.actions.len()==site.path.len()+1
-                && (same_result(before,seen.after) || on(plan,"shortcuts")) {
+                && (!choice.repeated && same_result(before,seen.after) || on(plan,"shortcuts")) {
                 s.shortcut=.Some(choice.clone())
                 s.clicked=seen.clone()
             }
