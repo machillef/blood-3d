@@ -124,11 +124,13 @@ def check_trace():
     start = [dict(key="v", ticks=1), dict(key="Tab", ticks=1), dict(down=point, ticks=2)]
     finish = [dict(up=point, ticks=1), dict(down=point, ticks=1), dict(up=point, ticks=1)]
     omit = [start[-1], finish[0], dict(ticks=2)]
-    overflow = [dict(down=point, ticks=1), dict(up=point, ticks=39), dict(key="v", ticks=1)]
+    # The omitted gesture left the valve open. Fill the budget with heat changes before venting.
+    overflow = [dict(ticks=32), dict(key="v", ticks=1)]
     calls = [("play", dict(live=True, trace=True, actions=actions, **options))
              for actions, options in [(start, {}), (finish, {}), (finish, {"from": 4}),
-                                      (omit, {"from": 2}), (overflow, {"from": 2})]]
-    results = program.mcp(calls)
+                                      (omit, {"from": 2}), (overflow, {})]]
+    # One process timeout covers five rendered turns and two rewinds on software WebGL.
+    results = program.mcp(calls, timeout=240)
     for result in results:
         assert not result.get("isError"), result["content"][0]
     first, second, rewind, branch, long_turn = [json.loads(r["content"][0]["text"]) for r in results]
@@ -169,9 +171,10 @@ def check_trace():
     assert c["prefixActions"] == 2 and c["windowActions"] == 3 and c["pointers"][0]["id"] == down["id"]
     assert c["commands"] == [] and c["coverage"]["commands"] == dict(status="complete", count=0, dropped=0)
     partial = long_turn["trace"]
+    assert not long_turn["live"]["restarted"] and partial["from"] == c["to"]
     assert not long_turn["frames"][-1]["game"]["pressure"] and partial["commands"] == []
     assert partial["coverage"]["commands"] == dict(status="partial", count=0, dropped=1)
-    assert partial["coverage"]["changes"]["dropped"] == 14 and partial["dropped"] == 15
+    assert partial["coverage"]["changes"] == dict(status="partial", count=32, dropped=2) and partial["dropped"] == 3
     assert partial["coverage"]["damage"]["status"] == "complete"
     frames = first["frames"]
     assert frames[-1]["banner"] == "Vent now" and [f["game"]["energy"] for f in frames] == [12, 12, 12, 7]
