@@ -104,8 +104,8 @@ struct Take {
     gpu: str = ""
 }
 
-/// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields and the frames.
-fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+/// Plays the script in `b` and saves the pictures in `dir`. Returns the page's report fields, the frames and the checkpoint.
+fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let version = b.version()?
     b.open_page(take.width, take.height, take.reduced)?
     let paged = script.pages.len() > 0
@@ -215,10 +215,10 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
     }
     if take.omit != "" && !omitted { fail play_failed("--omit ${take.omit}@${take.omit_tick} did not match a sampled tick") }
     if take.subjects.len() > 0 && !matched { fail play_failed("No subjects matched in this replay") }
+    let checkpoint = ""
     if take.save != "" {
-        let value = b.evaluate("key => localStorage.getItem(key)", text(SLOT))?.as_str() ?? ""
-        if value == "" { fail play_failed("This script has no checkpoint") }
-        write_file(take.save, value)?
+        checkpoint = b.evaluate("key => localStorage.getItem(key)", text(SLOT))?.as_str() ?? ""
+        if checkpoint == "" { fail play_failed("This script has no checkpoint") }
     }
     if take.frames > 0 {
         shown = (move shown).put("profile", b.evaluate(PROFILE, obj().put("count", count(take.frames)).put("passes", flag(take.passes)).put("live", flag(take.live)).put("pace", flag(take.pace)).done())?)
@@ -237,7 +237,7 @@ fn record(mut b: Browser, take: Take, script: Script, html: [u8], url: str, dir:
     // The null stays: it says that no checkpoint was loaded.
     let saved_from = if take.load is .Some(value) { text(sha256_hex(value)) } else { std.json.Value.Null }
     let seen = (move shown).put("checkpointSha256", saved_from).put("sceneSizes", list(scenes)).put("imageSha256", (move images).done()).put("frames", list(frames.clone())).done()
-    (joined(info, seen), frames)
+    (joined(info, seen), frames, checkpoint)
 }
 fn numbered(view: str, i: u64) -> str { lit_png(i).replace("lit-", "$view-") }
 fn put_in(v: std.json.Value, key: str, x: std.json.Value) -> std.json.Value { merged(v, obj().put(key, x.clone()).done()) }
@@ -335,7 +335,7 @@ fn read_capture(args: std.json.Value) -> (Take, Script) needs { std.sys.Fs } fai
         wants(!sampled && !has(args, "keys") && !has(args, "script") && !has(args, "native") && !states && take.frames == 0, "use --actions alone for a short page replay")?
         let steps = (try std.json.Value.parse(word(args, "actions"))).ok() ?? .Null
         page_steps(steps)?
-        return (take, read_script(obj().put("actions", steps).done())?)
+        return (take, read_script(obj().put("actions", steps).done(), take.width, take.height, true)?)
     }
     wants(!has(args, "keys") || !has(args, "script"), "use either --keys or --script")?
     let keys = if has(args, "script") { read_input(word(args, "script"))?.trim().clone() } else { word(args, "keys") }
@@ -428,13 +428,13 @@ fn capture_page(args: std.json.Value) -> std.json.Value needs { std.sys.Env, std
     let html = try { std.sys.Fs.read(page)? } catch { _ => fail Fault { code: "no_file", says: "cannot read $page" } }
     let url = try { std.sys.Fs.resolve(page)? } catch { _ => fail Fault { code: "no_file", says: "cannot read $page" } }
     let digest = sha256_hex(html)
-    let program = find_browser(vars)?
     // Once this run starts to write, a failure must not leave an earlier verdict.
     write_file("$dir/report.json", "{\"incomplete\":true,\"htmlSha256\":\"$digest\"}\n")?
+    let program = find_browser(vars)?
     let b = Browser.start(program, flags, vars, std.sys.Clock.now() + 21600 * SECOND)?
     let outcome = try record(mut b, take, script, html, "file://${url_path(url)}", dir)
     b.quit()
-    let (seen, frames) = outcome?
+    let (seen, frames, checkpoint) = outcome?
     let base = obj().put("flags", list([text(f) for f in flags])).put("htmlSha256", text(digest))
     if has(args, "note") { base = (move base).put("note", text(word(args, "note"))) }
     let git = std.sys.command("git")
@@ -445,6 +445,8 @@ fn capture_page(args: std.json.Value) -> std.json.Value needs { std.sys.Env, std
     if has(args, "native") {
         seen = joined(seen, compare_native(args, take, script, frames)?)
     }
+    // --load may name the same file, so a failed run must leave it alone.
+    if take.save != "" { write_file(take.save, checkpoint)? }
     let report = joined((move base).done(), seen)
     write_file("$dir/report.json", pretty(report))?
     if frames.len() < 2 { return report }

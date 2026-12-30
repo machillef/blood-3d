@@ -148,7 +148,8 @@ fn verdict(output: str, ok: bool) -> (str, std.json.Value) {
     (status, (move out).done())
 }
 
-fn read_script(args: std.json.Value) -> Script needs { std.sys.Fs } fails { Fault } {
+/// Points must lie in the page. `play` takes whole pixels, `capture` fractions too.
+fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fractions: bool = false) -> Script needs { std.sys.Fs } fails { Fault } {
     let pages = items(at(args, "actions"))
     if pages.len() > 0 {
         let stops: Vec<u64> = [0]
@@ -157,7 +158,13 @@ fn read_script(args: std.json.Value) -> Script needs { std.sys.Fs } fails { Faul
             for field in ["move", "pointer"] {
                 let xy = at(step, field)
                 if xy.is_null() { continue }
-                if !xy.is_array() || xy.len() != 2 || (at_index(xy, 0) ?? 1280) >= 1280 || (at_index(xy, 1) ?? 720) >= 720 { fail play_failed("Expected a point in the 1280x720 viewport") }
+                let ok = xy.is_array() && xy.len() == 2
+                for i in 0..xy.len() {
+                    let n = xy.at(i) ?? .Null
+                    let end = if i == 0 { width } else { height }
+                    if !((n.as_f64() ?? -1.0) >= 0.0 && (n.as_f64() ?? -1.0) < end.to_f64()) || !fractions && n.as_u64().is_none() { ok = false }
+                }
+                if !ok { fail play_failed("Expected a point in the ${width}x${height} viewport") }
             }
             let (click, key) = (at(step, "click"), at(step, "key"))
             if !click.is_null() && (one_line(click.as_str() ?? "") == "" || (click.as_str() ?? "").len() > 150) { fail play_failed("Expected a button name") }
@@ -181,7 +188,6 @@ fn read_script(args: std.json.Value) -> Script needs { std.sys.Fs } fails { Faul
     if stops[stops.len() - 1] > total { fail play_failed("at must stay within the ${total} ticks of the script") }
     Script { scripted, pages: [], stops, digest: sha256_hex(input) }
 }
-priv fn at_index(v: std.json.Value, i: u64) -> Option<u64> { (v.at(i) ?? .Null).as_u64() }
 
 /// The scripted steps between two samples. A hold that spans a sample stays one press.
 struct Hands { move_index: u64 = 0, used: u64 = 0, held: Vec<u8> = [] }
@@ -249,7 +255,7 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let b = Browser.start(program, flags, t.vars, t.deadline)?
     let outcome = try record(mut b, take, script, html, "file://${url_path("${t.root}/$path")}", dir)
     b.quit()
-    let (seen, frames) = outcome?
+    let (seen, frames, _) = outcome?
     for i in 0..script.stops.len() {
         if at(frames[i], "tick").as_u64() != .Some(script.stops[i]) { fail play_failed("The capture does not match the requested ticks") }
     }
