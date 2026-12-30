@@ -38,8 +38,7 @@ error; documentation-only changes print `none`.
 | --- | --- |
 | `app/` | App Blood tests and CLI/MCP replay |
 | `games/` | Example Blood tests; Starter also selects template and smoke |
-| `web/`, `pack/`, frame capture, comparison or renderer tests | Starter smoke |
-| `tests/test_program.py` | Replay and smoke |
+| `web/`, `pack/`, frame capture, comparison or renderer tests and their shared scenes | Starter smoke |
 | `tests/quality/` | Auto model |
 | Project generator or its tests | Template tests |
 | Core, workspace or other inputs | All Blood tests, model, selection, template, replay and smoke |
@@ -47,10 +46,18 @@ error; documentation-only changes print `none`.
 These local commands help reproduce failures. The hosted consumer job
 exercises a committed checkout as a dependency on every PR.
 
-`tools/verify --replay` builds only the CLI and runs the `Sequence`
-cases through both CLI and MCP, including swapped images, stale reports,
-occlusion and freeze detection. CI reuses the CLI built by the standalone
-consumer for these checks.
+`tools/verify --replay` builds only the CLI and checks a sequence report
+and a swapped image through its command line and MCP server. The rules for
+stale reports, occlusion and freezes run in memory with the other Blood
+tests. CI reuses the CLI built by the standalone consumer for this check.
+
+`tools/verify --program` builds the CLI and Lamplighter and runs the Blood
+tests with the tag `program`. They start the program as a person or an agent
+does, then [measure its pictures](../core/src/pictures_tests.blood) and
+[compare both doors](../core/src/doors_tests.blood). They need a Vulkan
+driver. Every other run leaves them out with `--skip-tag program`. After a
+build, one can run alone: `tools/build.sh test core/ -k "the lens keeps"`.
+Set `B3D` to test another binary.
 
 `tools/verify --smoke` builds a fresh offline Starter and runs six
 [renderer tests](../tests/verify_renderer.py): one missing draw at tick 11
@@ -121,7 +128,7 @@ consumer's browser checks. Run lint and the full renderer suite separately.
 ```sh
 tools/build.sh check
 python3 tests/test_verify.py
-BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test
+BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test --skip-tag program
 tools/verify --model
 python3 -m unittest tests/test_studio_ui.py tests/test_anim_studio.py
 bash -n tools/blood-studio.sh
@@ -188,6 +195,7 @@ adds every example game.
 for target in blood-3d lamplighter sunfin tempest; do
   B3D_TARGET="$target" tools/build.sh || exit 1
 done
+tools/verify --program
 python3 -m unittest discover -s tests -v
 ```
 

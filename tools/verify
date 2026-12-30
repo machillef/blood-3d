@@ -42,14 +42,12 @@ def changed_checks(base):
             if path.startswith("games/starter/"):
                 checks.update(("smoke", "template"))
         elif path.startswith(("web/", "pack/")) or path in {
-                "tools/compare-frames.py", "tests/verify_renderer.py"}:
+                "tools/compare-frames.py", "tests/test_program.py", "tests/verify_renderer.py"}:
             checks.add("smoke")
         elif path.startswith("tests/quality/"):
             checks.add("model")
         elif path in {"tools/new-game.sh", "tests/test_new_game.py"}:
             checks.add("template")
-        elif path == "tests/test_program.py":
-            checks.update(("replay", "smoke"))
         elif path.startswith("studio/") or path in {
                 "tools/blood-studio.sh", "tools/anim-studio.sh",
                 "tests/test_studio_ui.py", "tests/test_anim_studio.py",
@@ -67,7 +65,8 @@ parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group(required=True)
 mode.add_argument("--changed", nargs="?", const="origin/main", metavar="BASE", help="select checks since the merge base")
 parser.add_argument("--plan", action="store_true", help="print the --changed selection without running it")
-mode.add_argument("--replay", action="store_true", help="build the CLI and check sequence reports through CLI and MCP")
+mode.add_argument("--replay", action="store_true", help="build the CLI and check a sequence report through CLI and MCP")
+mode.add_argument("--program", action="store_true", help="build the CLI and Lamplighter and run them from outside (needs Vulkan)")
 mode.add_argument("--smoke", action="store_true", help="build Starter and run short WebGL checks")
 mode.add_argument("--studio", action="store_true", help="run Blood Studio unit tests and shell syntax check")
 mode.add_argument("--fast", nargs="+", metavar="TARGET", help="Blood test files or directories")
@@ -131,7 +130,7 @@ elif args.pre_pr:
     subprocess.run(["git", "rev-parse", "HEAD"], check=True)
     subprocess.run(["tools/build.sh", "check"], check=True)
 else:
-    checks = {name for name in ("fast", "model", "smoke", "replay", "studio") if getattr(args, name)}
+    checks = {name for name in ("fast", "model", "program", "smoke", "replay", "studio") if getattr(args, name)}
 
 
 def blood_tests(folder, targets, **env):
@@ -157,7 +156,8 @@ os.environ["BLOOD_NO_VERDICT_CACHE"] = "1"
 if "selection" in checks:
     subprocess.run([sys.executable, "tests/test_verify.py"], check=True)
 if checks & {"blood", "fast", "app", "games"}:
-    blood_tests(".", args.fast or [p + "/" for p in ("app", "games") if p in checks])
+    # Tests of the built program have their own mode.
+    blood_tests(".", args.fast or [p + "/" for p in ("app", "games") if p in checks] + ["--skip-tag", "program"])
 
 if "model" in checks:
     # Blood reserves even test-only dependency names across a workspace.
@@ -182,10 +182,12 @@ if "studio" in checks:
     subprocess.run([sys.executable, "-m", "unittest",
                     "tests/test_studio_ui.py", "tests/test_anim_studio.py"], check=True)
     subprocess.run(["bash", "-n", "tools/blood-studio.sh"], check=True)
-if "replay" in checks:
-    subprocess.run(["tools/build.sh"], env={**os.environ, "B3D_TARGET": "blood-3d"}, check=True)
+if checks & {"program", "replay"}:
+    for target in ("blood-3d", "lamplighter") if "program" in checks else ("blood-3d",):
+        subprocess.run(["tools/build.sh"], env={**os.environ, "B3D_TARGET": target}, check=True)
     os.environ.pop("B3D", None)
-    subprocess.run([sys.executable, "tests/test_program.py", "Sequence", "-v"], check=True)
+    blood_tests(".", ["core/", "--tag", "program", "--timeout", "600"] if "program" in checks else
+                ["core/src/doors_tests.blood", "-k", "program: sequence"])
 if "smoke" in checks:
     os.environ.pop("B3D_DIR_ONLY", None)
     build = subprocess.check_output(["tools/build-web.sh", "starter_web", "games/starter/scene.json", "starter"])
