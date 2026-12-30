@@ -3,7 +3,7 @@ namespace b3d
 
 fn project_guide(read_only: bool = false) -> std.json.Value needs { std.sys.Fs } {
     let missing: Vec<std.json.Value> = []
-    for path in ["workspace.blood","package.lock","game/package.blood","game/scene.json","engine/workspace.blood","engine/tools/play.mjs"] {
+    for path in ["workspace.blood","package.lock","game/package.blood","game/scene.json","engine/workspace.blood","engine/tools/build.sh"] {
         if !((try std.sys.Fs.exists(path)).ok() ?? false) { missing.push(text(path)) }
     }
     let assets: Vec<std.json.Value> = []
@@ -45,7 +45,7 @@ fn project_guide(read_only: bool = false) -> std.json.Value needs { std.sys.Fs }
         else if !workspace.contains("\"game/rules\"") { "Start from an external game's root directory." }
         else if engine == "" { "Restore the pinned engine submodule first." }
         else if !aligned { "Check the workspace toolchain and package.lock against the engine's Blood version." }
-        else if missing.len() > 0 { "Check the missing game or engine files. Use an engine with play support." }
+        else if missing.len() > 0 { "Check the missing game or engine files. Restore the pinned engine." }
         else if scene.is_none() { "Validate game/scene.json first." }
         else { "This server is read-only. Reinstall without --read-only to use play." }
     obj().put("entry",text("game/scene.json")).put("sceneLoaded",flag(scene.is_some()))
@@ -53,56 +53,6 @@ fn project_guide(read_only: bool = false) -> std.json.Value needs { std.sys.Fs }
         .put("assets",list(move assets)).put("scripts",list([text(p) for p in scripts]))
         .put("ruleTests",list([text(t) for t in tests]))
         .put("inspect",text("Pass an asset's scene to inspect for all clips and joints; filmstrip previews a clip."))
-        .put("build",text("play repacks or rebuilds the offline game. Browser play needs Node and Chrome or Chromium. Rule tests and builds need Clang, web builds also wasm-ld."))
+        .put("build",text("play repacks or rebuilds the offline game. Browser play needs Chrome or Chromium. Rule tests and builds need Clang, web builds also wasm-ld."))
         .put("review",text("Call sequence with the returned arguments. Check errors even on success. Use preview for the first affected tick.")).done()
-}
-
-fn play_game(args: std.json.Value) -> Reply needs { std.sys.Process } fails { Fault } {
-    let .Object { keys, values } = args else { fail bad("play expects an object") }
-    let seen = Set.new<str>()
-    for i in 0..keys.len() {
-        if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("play: null or repeated field") }
-    }
-    let modes = [k.clone() for k in ["keys","script","actions","test"] if args.get_view(k).is_some()]
-    if modes.len() != 1 { fail bad("play: choose exactly one of keys, script, actions or test") }
-    if modes[0] == "test" {
-        if keys.len() != 1 || word(args,"test").trim() == "" { fail bad("play: supply just a nonempty test name") }
-    } else if modes[0] == "actions" {
-        let steps = items(at(args,"actions"))
-        if steps.len() < 1 || steps.len() > 16 || args.get_view("at").is_some() { fail bad("play: use 1 to 16 actions without at") }
-        for a in steps {
-            let tick = whole(a,"ticks",0)
-            let .Object { keys: fields, .. } = a else { fail bad("play: expected an action object") }
-            if tick == 0 || tick > 600 || fields.len() > 2 || fields.len() == 2 && fields.get(0) == fields.get(1) {
-                fail bad("play: each action needs 1 to 600 ticks and at most one input")
-            }
-            if (try known(a,"action","click key move pointer ticks")) is .Err(_) { fail bad("play: expected click, key, move, pointer or ticks") }
-        }
-    } else {
-        let stops = items(at(args,"at"))
-        if stops.len() < 2 || stops.len() > 24 { fail bad("play: supply 2 to 24 increasing offsets in at") }
-        let previous = 0u64
-        for i in 0..stops.len() {
-            let tick = stops[i].as_u64() ?? 100001
-            if tick > 100000 || i > 0 && tick <= previous { fail bad("play: expected increasing whole offsets from 0 to 100000") }
-            previous = tick
-        }
-    }
-    let request = args.encode()
-    if request.len() > 16384 { fail bad("play: request exceeds 16 KiB; use a game replay") }
-    let cmd = std.sys.command("node")
-    cmd.args = ["engine/tools/play.mjs",request]
-    cmd.timeout_ns = 180000000000u64
-    let result = try { std.sys.run_bytes(cmd,1048576)? } catch {
-        std.sys.IoError { .. } => fail Fault { code: "play_unavailable", says: "Cannot complete the game driver.", hint: "Check Node, the build environment and the 180 second deadline." }
-    }
-    let data = (try std.json.Value.parse(std.text.from_utf8_lossy(result.stdout.view_of()))).ok() ?? .Null
-    if !(result.status is .Code { code } && code == 0) || !data.is_object() {
-        fail Fault { code: "play_failed", says: "The game driver did not complete.", hint: "Check engine/tools/play.mjs and Node in this checkout." }
-    }
-    if at(data,"error").is_object() {
-        let e = at(data,"error")
-        fail Fault { code: word(e,"code"), says: word(e,"says"), hint: word(e,"hint") }
-    }
-    Reply { data }
 }

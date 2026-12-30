@@ -191,7 +191,7 @@ done
 python3 -m unittest discover -s tests -v
 ```
 
-`web-frame.mjs` and `play` need only Node and Chrome or Chromium. Set
+`play` needs only Chrome or Chromium. `web-frame.mjs` also needs Node. Set
 `B3D_CHROME` to choose the executable. The engine's own host tests
 (`verify_web.mjs`, `verify_sprites.mjs`) also need Playwright. Use a Python environment
 with NumPy and Pillow for image comparison. Desktop Chrome can use
