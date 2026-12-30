@@ -18,10 +18,14 @@ def verify_installer(project):
         return json.loads(Path("opencode.json").read_text())["mcp"]["servers"]["blood-3d"]["command"]
 
     def server(*requests):
-        lines = [json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params})
-                 for i, (method, params) in enumerate(requests)]
+        lines = [
+            json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "0.1"}}}),
+            json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        ]
+        lines += [json.dumps({"jsonrpc": "2.0", "id": i + 1, "method": method, "params": params})
+                  for i, (method, params) in enumerate(requests)]
         p = subprocess.run(command(), input="\n".join(lines) + "\n", text=True, capture_output=True, timeout=20, check=True)
-        return [json.loads(line)["result"] for line in p.stdout.splitlines()]
+        return [json.loads(line)["result"] for line in p.stdout.splitlines()[1:]]
 
     def calls(*requests):
         answers = server(*[("tools/call", {"name": name, "arguments": args}) for name, args in requests])

@@ -66,11 +66,16 @@ def main():
         rows.append(("validate, whole process", f"{median(run('validate', SCENE)[0] for _ in range(5)) * 1e3:.0f} ms"))
         # One MCP session keeps the card and the models, so later pictures only pay for drawing.
         with subprocess.Popen([PROGRAM, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as p:
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "bench", "version": "0.1"}}}) + "\n")
+            p.stdin.flush()
+            assert "result" in json.loads(p.stdout.readline())
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            p.stdin.flush()
             for passes in (1, 64):
                 took = []
                 for i in range(5):
                     start = time.perf_counter()
-                    p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "render", "arguments": {"scene": str(SCENE), "out": out, "passes": passes}}}) + "\n")
+                    p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": "render", "arguments": {"scene": str(SCENE), "out": out, "passes": passes}}}) + "\n")
                     p.stdin.flush()
                     assert not json.loads(p.stdout.readline())["result"].get("isError")
                     took.append(time.perf_counter() - start)

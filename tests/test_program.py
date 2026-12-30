@@ -1149,6 +1149,36 @@ class Doors(Program):
                 for w in words:
                     self.assertIn(w, r.stdout)
 
+    def test_live_stdio_replies_before_stdin_closes(self):
+        # Each reply must arrive while stdin stays open, not buffered until EOF.
+        p = subprocess.Popen([PROGRAM, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        timer = threading.Timer(15, p.kill)
+        timer.start()
+        try:
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "test", "version": "0.1"}}}) + "\n")
+            p.stdin.flush()
+            init = json.loads(p.stdout.readline())
+            self.assertEqual(init["id"], 0)
+            self.assertEqual(init["result"]["protocolVersion"], "2025-11-25")
+            self.assertEqual(init["result"]["serverInfo"]["name"], "blood-3d")
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+            p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "guide", "arguments": {}}}) + "\n")
+            p.stdin.flush()
+            reply = json.loads(p.stdout.readline())
+            self.assertEqual(reply["id"], 1)
+            self.assertFalse(reply["result"].get("isError", False))
+            self.assertIn("Y is up", reply["result"]["content"][0]["text"])
+            p.stdin.close()
+            self.assertEqual(p.wait(timeout=10), 0)
+        finally:
+            timer.cancel()
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=5)
+            p.stdout.close()
+            if p.stdin and not p.stdin.closed:
+                p.stdin.close()
+
 
 class Sequence(Program):
     def capture(self, ticks, pixel, size=(12, 8), **extra):
