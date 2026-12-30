@@ -1,0 +1,246 @@
+/// In-memory MCP protocol tests over `mcp.testing` (`Pair`, `ready_session`, `feed_one`).
+namespace b3d
+
+priv fn modern_meta() -> str {
+    "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}}"
+}
+
+priv fn make_pair(read_only: bool = false, legacy: bool = false) -> (mcp.testing.Pair, mcp.skills.Registry, mcp.CachePolicy) fails { Fault } {
+    let srv = McpServer.new(read_only)?
+    let mode: mcp.client.ProtocolMode = if legacy { .Legacy } else { .Auto }
+    let cfg = mcp.client.Client.Config {
+        client: mcp.Implementation { name: "test-client", version: "0.1" },
+        mode,
+    }
+    let client = try { mcp.client.Client.new(move cfg)? } catch { err => fail bad(err.message) }
+    (mcp.testing.Pair.new(move client, move srv.protocol), srv.skills, srv.cache)
+}
+
+test "mcp handshake negotiates 2025-11-25, instructions, and skills capability" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, NoGpu } {
+        let (pair, _, _) = make_pair(false, true)?
+        assert pair.client.start()? is .Some
+        let boot = pair.pump()
+        assert boot.server_events.len() == 1 && boot.server_events[0] is .Initialized
+        assert boot.client_events.len() == 1 && boot.client_events[0] is .Ready { era: .Handshake, .. }
+        assert pair.client.protocol_version() == .Some("2025-11-25")
+        assert pair.client.instructions() == .Some(WELCOME)
+        let caps = pair.client.capabilities()
+        assert caps is .Some(c) && mcp.skills.server_supports(c) is .Some
+        // Read-only appends the access notice.
+        let (ro, _, _) = make_pair(true, true)?
+        assert ro.client.start()? is .Some
+        let _ = ro.pump()
+        assert ro.client.instructions() == .Some("$WELCOME$READ_ONLY_NOTE")
+    }
+}
+
+test "mcp modern 2026-07-28 server/discover carries cache metadata and capabilities" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, NoGpu } {
+        let (pair, _, _) = make_pair(false, false)?
+        assert pair.client.start()? is .Some
+        let boot = pair.pump()
+        assert boot.client_events.len() == 1
+        let .Ready { version, era, discover: .Some(disc) } = boot.client_events[0] else {
+            assert false
+            return
+        }
+        assert version == "2026-07-28" && era is .Modern
+        assert disc.supported_versions == ["2026-07-28"]
+        assert disc.cache == .Some(mcp.client.CacheHint { ttl_ms: 0, scope: .Public })
+        assert disc.instructions == .Some(WELCOME)
+        assert mcp.skills.server_supports(disc.capabilities) is .Some
+        // Read-only uses private cache scope.
+        let (ro, _, _) = make_pair(true, false)?
+        assert ro.client.start()? is .Some
+        let ro_boot = ro.pump()
+        let .Ready { discover: .Some(ro_disc), .. } = ro_boot.client_events[0] else {
+            assert false
+            return
+        }
+        assert ro_disc.cache == .Some(mcp.client.CacheHint { ttl_ms: 0, scope: .Private })
+        assert ro_disc.instructions == .Some("$WELCOME$READ_ONLY_NOTE")
+    }
+}
+
+test "mcp modern requests work statelessly with _meta and return serverInfo" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, NoGpu } {
+        let srv = McpServer.new(false)?
+        let session = Session.new()
+        let disc = mcp_exchange(mut srv, mut session, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{${modern_meta()}}}")
+        let res = at(disc, "result")
+        assert word(res, "resultType") == "complete"
+        assert word(res, "cacheScope") == "public" && at(res, "ttlMs").as_u64() == .Some(0)
+        assert word(at(at(res, "_meta"), "io.modelcontextprotocol/serverInfo"), "name") == "blood-3d"
+        // Stateless tools/call without initialize succeeds.
+        let call = mcp_exchange(mut srv, mut session, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"guide\",\"arguments\":{},${modern_meta()}}}")
+        let call_res = at(call, "result")
+        assert word(call_res, "resultType") == "complete"
+        assert at(call_res, "isError").is_null()
+        assert word(at(call_res, "content").at(0) ?? .Null, "text").contains("Y is up")
+    }
+}
+
+test "mcp tools/list, tools/call normal, error, and read-only filtering and refusal" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, NoGpu } {
+        let srv = McpServer.new(false)?
+        let s = Session.new()
+        let _ = mcp.testing.ready_session(mut srv.protocol)
+        let listed = at(at(mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"), "result"), "tools")
+        assert listed.len() == tools().len()
+        // Check annotations: play has openWorldHint:true, edit has destructiveHint:true, validate is read-only.
+        for i in 0..listed.len() {
+            let item = listed.at(i) ?? .Null
+            let name = word(item, "name")
+            let ann = at(item, "annotations")
+            if name == "play" {
+                assert at(ann, "openWorldHint").as_bool() == .Some(true)
+                assert at(ann, "readOnlyHint").as_bool() == .Some(false)
+            } else if name == "edit" {
+                assert at(ann, "destructiveHint").as_bool() == .Some(true)
+                assert at(ann, "readOnlyHint").as_bool() == .Some(false)
+            } else if name == "validate" {
+                assert at(ann, "readOnlyHint").as_bool() == .Some(true)
+                assert at(ann, "destructiveHint").as_bool() == .Some(false)
+            }
+        }
+        // Normal call and error call.
+        let ok = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"open\",\"arguments\":{\"scene\":\"/scene.json\",\"new\":true}}}")
+        assert at(at(ok, "result"), "isError").is_null()
+        let err = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"open\",\"arguments\":{\"scene\":\"/missing.json\"}}}")
+        assert at(at(err, "result"), "isError").as_bool() == .Some(true)
+        assert word(at(js(word(at(at(err, "result"), "content").at(0) ?? .Null, "text")), "error"), "code") == "no_file"
+        // Unknown tool returns protocol -32602.
+        let unk = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":{}}}")
+        assert at(at(unk, "error"), "code").as_i64() == .Some(-32602)
+
+        // Read-only server hides mutating tools and strips out/new arguments.
+        let ro_srv = McpServer.new(true)?
+        let ro_s = Session.new()
+        ro_s.read_only = true
+        let _ = mcp.testing.ready_session(mut ro_srv.protocol)
+        let ro_listed = at(at(mcp_exchange(mut ro_srv, mut ro_s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}"), "result"), "tools")
+        assert ro_listed.len() == 11
+        for i in 0..ro_listed.len() {
+            let item = ro_listed.at(i) ?? .Null
+            let name = word(item, "name")
+            assert reads(name)
+            assert at(at(item, "annotations"), "readOnlyHint").as_bool() == .Some(true)
+            let props = at(at(item, "inputSchema"), "properties")
+            assert props.get_view("out").is_none() && props.get_view("new").is_none()
+            if name == "open" { assert word(item, "description") == "Read a scene." }
+        }
+        // Calling a mutating tool or passing new/out is refused with read_only.
+        for (id, call_json) in [
+            (3u64, "{\"name\":\"step\",\"arguments\":{\"scene\":\"/scene.json\",\"ticks\":1}}"),
+            (4, "{\"name\":\"play\",\"arguments\":{\"test\":\"x\"}}"),
+            (5, "{\"name\":\"open\",\"arguments\":{\"scene\":\"/other.json\",\"new\":true}}"),
+        ] {
+            let refused = mcp_exchange(mut ro_srv, mut ro_s, "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":$call_json}")
+            assert at(at(refused, "result"), "isError").as_bool() == .Some(true)
+            assert word(at(js(word(at(at(refused, "result"), "content").at(0) ?? .Null, "text")), "error"), "code") == "read_only"
+        }
+    }
+}
+
+test "mcp skills/list, skills/get, resources/list, and resources/read" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, NoGpu } {
+        let srv = McpServer.new(false)?
+        let s = Session.new()
+        let _ = mcp.testing.ready_session(mut srv.protocol)
+        // resources/list and resources/templates/list
+        let rlist = at(mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/list\"}"), "result")
+        let resources = at(rlist, "resources")
+        assert resources.len() == 3
+        let tlist = at(mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/templates/list\"}"), "result")
+        assert at(tlist, "resourceTemplates").len() == 0
+        // skills/list
+        let slist = at(mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"skills/list\"}"), "result")
+        let listed_skills = at(slist, "skills")
+        assert listed_skills.len() == 3
+        for (i, want_name) in [(0u64, "game"), (1, "model"), (2, "scene")] {
+            let uri = "skill://blood-3d/$want_name/SKILL.md"
+            let entry = listed_skills.at(i) ?? .Null
+            assert word(entry, "uri") == uri
+            assert word(at(entry, "frontmatter"), "name") == want_name
+            let r_item = resources.at(i) ?? .Null
+            assert word(r_item, "uri") == uri && word(r_item, "mimeType") == "text/markdown"
+            // skills/get
+            let sget = at(mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":${10 + i},\"method\":\"skills/get\",\"params\":{\"uri\":\"$uri\"}}"), "result")
+            assert word(at(sget, "skill"), "uri") == uri
+            // resources/read
+            let rread = at(mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":${20 + i},\"method\":\"resources/read\",\"params\":{\"uri\":\"$uri\"}}"), "result")
+            let file = at(rread, "contents").at(0) ?? .Null
+            assert word(file, "uri") == uri && word(file, "mimeType") == "text/markdown"
+            let body = word(file, "text")
+            assert body.starts_with("---\nname: $want_name\n")
+            let manifest_file = at(entry, "resources").at(0) ?? .Null
+            let bytes = std.bytes.of_str(body)
+            assert at(manifest_file, "size").as_u64() == .Some(bytes.len())
+            assert word(manifest_file, "digest") == mcp.skills.digest_sha256(bytes)
+        }
+        // Unknown skill URI on skills/get returns -32602; resources/read returns -32002 (legacy) and -32602 (modern).
+        let bad_get = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"skills/get\",\"params\":{\"uri\":\"skill://blood-3d/nope/SKILL.md\"}}")
+        assert at(at(bad_get, "error"), "code").as_i64() == .Some(-32602)
+        let bad_read = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"resources/read\",\"params\":{\"uri\":\"skill://blood-3d/nope/SKILL.md\"}}")
+        assert at(at(bad_read, "error"), "code").as_i64() == .Some(-32002)
+        let mod_srv = McpServer.new(false)?
+        let bad_mod_read = mcp_exchange(mut mod_srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"skill://blood-3d/nope/SKILL.md\",${modern_meta()}}}")
+        assert at(at(bad_mod_read, "error"), "code").as_i64() == .Some(-32602)
+    }
+}
+
+test "mcp protocol errors: -32601, -32700, -32600 for id null, and -32022" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, NoGpu } {
+        let srv = McpServer.new(false)?
+        let s = Session.new()
+        // Pre-handshake legacy request fails with -32600.
+        let early = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")
+        assert at(at(early, "error"), "code").as_i64() == .Some(-32600)
+        // Invalid JSON -> -32700.
+        let bad_json = mcp_exchange(mut srv, mut s, "{not json")
+        assert at(at(bad_json, "error"), "code").as_i64() == .Some(-32700)
+        // Non-object JSON -> -32600.
+        let non_obj = mcp_exchange(mut srv, mut s, "123")
+        assert at(at(non_obj, "error"), "code").as_i64() == .Some(-32600)
+        // id: null rejected with -32600.
+        let null_id = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}")
+        assert at(at(null_id, "error"), "code").as_i64() == .Some(-32600)
+        // Unsupported modern version -> -32022.
+        let bad_ver = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"server/discover\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2020-01-01\",\"io.modelcontextprotocol/clientCapabilities\":{}}}}")
+        assert at(at(bad_ver, "error"), "code").as_i64() == .Some(-32022)
+        assert word(at(at(bad_ver, "error"), "data"), "requested") == "2020-01-01"
+        // Unknown method after initialize -> -32601.
+        let _ = mcp.testing.ready_session(mut srv.protocol)
+        let unk = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown/method\"}")
+        assert at(at(unk, "error"), "code").as_i64() == .Some(-32601)
+        // Unknown method in modern mode -> -32601.
+        let mod_srv = McpServer.new(false)?
+        let mod_unk = mcp_exchange(mut mod_srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"unknown/method\",\"params\":{${modern_meta()}}}")
+        assert at(at(mod_unk, "error"), "code").as_i64() == .Some(-32601)
+    }
+}
+
+test "mcp sequence preview returns a JPEG image content block" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test, NoGpu } {
+        let img = image.Image { w: 4, h: 4, pixels: Vec.filled(64, 128u8) }
+        let png_bytes = image.png_encode(img)?
+        let digest = std.enc.hex_str(std.crypto.sha256(png_bytes))
+        std.sys.Fs.make_dir_all("/cap")?
+        std.sys.Fs.write("/cap/lit-0000.png", png_bytes.clone())?
+        std.sys.Fs.write("/cap/lit-0001.png", png_bytes)?
+        let html_sha = "0000000000000000000000000000000000000000000000000000000000000000"
+        let report = "{\"viewport\":[4,4],\"htmlSha256\":\"$html_sha\",\"frames\":[{\"tick\":0,\"hash\":\"a\",\"game\":{}},{\"tick\":1,\"hash\":\"a\",\"game\":{}}],\"imageSha256\":{\"lit-0000.png\":\"$digest\",\"lit-0001.png\":\"$digest\"}}"
+        std.sys.Fs.write_atomic("/cap/report.json", report)?
+        let srv = McpServer.new(false)?
+        let s = Session.new()
+        let _ = mcp.testing.ready_session(mut srv.protocol)
+        let ans = mcp_exchange(mut srv, mut s, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"sequence\",\"arguments\":{\"report\":\"/cap/report.json\",\"preview\":0}}}")
+        let content = at(at(ans, "result"), "content")
+        assert content.len() == 2
+        assert word(content.at(0) ?? .Null, "type") == "text"
+        let pic = content.at(1) ?? .Null
+        assert word(pic, "type") == "image" && word(pic, "mimeType") == "image/jpeg"
+        assert word(pic, "data").len() > 0
+    }
+}
