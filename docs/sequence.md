@@ -389,6 +389,10 @@ contribute a visible blue patch while the route is available.
            "color":"#4080ff","tolerance":40,"min_pixels":12}}
 ```
 
+Use `"every":true` in place of both `field` and `when` to require
+contribution on every sampled frame, including the opening. Reserve
+that check for objects which should always be in view.
+
 Only owned scene samples that change by at least `delta` (default 24
 in any displayed RGB channel on actor removal) count. Optional
 `color` and `tolerance` test each final channel, including HUD and

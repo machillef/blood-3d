@@ -116,6 +116,23 @@ test "A repair must match one scene payload and preserve neighbouring subjects" 
     assert !preserved([before.clone()],[put_in(before,"game",js(r#"{"ok":false}"#))],"target")
 }
 
+test "An automatic holdout needs a real fork and a distinct response" {
+    let start=js(r#"{"game":{"part":0}}"#)
+    let left=js(r#"{"game":{"part":1}}"#)
+    let right=js(r#"{"game":{"part":2}}"#)
+    let a=[js(r#"{"click":"West","ticks":5}"#)]
+    let b=[js(r#"{"click":"East","ticks":5}"#)]
+    assert independent_fork([start.clone(),left.clone()],[start.clone(),right],a,b)
+    assert !independent_fork([start.clone(),left.clone()],[start.clone(),left.clone()],a,b)
+    assert !independent_fork([start.clone(),left],[start.clone(),start],a,b)
+    provide { std.sys.MemFs } {
+        let walk=js(r#"{"explore":{"routes":2},"repair":{"reference":"build/approved.json"}}"#)
+        assert repair_input(walk)?.is_none()
+        assert (try repair_input(put_in(walk,"actions",list(a.to_vec())))).is_err()
+        assert (try repair_input(put_in(walk,"repair",js(r#"{"reference":"build/../scene.json"}"#)))).is_err()
+    }
+}
+
 test "A deliberate wait aligns the same decisions and localizes the first change" {
     let initial = js(r#"{"tick":0,"game":{"phase":"idle","time":0}}"#)
     let ready = js(r#"{"tick":5,"game":{"phase":"ready","time":5}}"#)

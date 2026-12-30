@@ -355,7 +355,7 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let cue = cue_field(args)?
     let script = read_script(args)?
     let repair=at(args,"repair")
-    let holdout: Option<Script>=if repair.is_null() { .None } else { .Some(repair_input(args)?) }
+    let holdout: Option<Script>=if repair.is_null() { .None } else { repair_input(args)? }
     let name = manifest_value(file_text("game/package.blood")?, "name")
     if !package_name(name) { fail play_failed("Expected a package name in game/package.blood") }
     let workspace = t.workspace()?
@@ -376,6 +376,17 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let html = try { std.sys.Fs.read(path)? } catch { _ => fail play_failed("Cannot read $path") }
     let digest = sha256_hex(html)
     if word(made, "html") != path || word(made, "htmlSha256") != digest { fail play_failed("Missing or stale standalone build") }
+    let approved: std.json.Value=.Null
+    if has(repair,"reference") {
+        approved=visibility_reference(repair,name)?
+        subjects=word(approved,"node")
+        if subjects!="" {
+            pairs=true
+            let signal=obj().put("node",text(subjects)).put("every",flag(true))
+                .put("min_pixels",count(whole(repair,"min_pixels",1))).done()
+            repair=obj().put("signal",signal).done()
+        } else { repair=.Null }
+    }
 
     let dir = "build/play-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
     // A failure must not leave a report that looks finished.
@@ -400,15 +411,17 @@ priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value nee
     let paged = report.get_view("actions").is_some()
     let result = obj().put("status", text("measured")).put("workspace", workspace).put("build", at(made, "mode")).put("input", text(if paged { "page" } else { "script" }))
         .put("renderer", at(report, "renderer")).put("frames", list([told(f) for f in frames]))
-    if holdout is .Some(control) {
-        let trial=RepairTrial { program,flags,vars:t.vars.clone(),deadline:t.deadline,take:take.clone(),url,stamp,dir:dir.clone(),rule:repair }
-        result=(move result).put("repair",trial.check(name,script,control,frames,digest)?)
-    }
+    if !repair.is_null() {
+        let trial=RepairTrial { program,flags,vars:t.vars.clone(),deadline:t.deadline,take:take.clone(),url,stamp,dir:dir.clone(),rule:repair,approved:approved.clone() }
+        let tested=trial.check(name,holdout,report,frames,digest)?
+        result=(move result).put("repair",if approved.is_null() { tested.clone() } else { joined(approved,tested) })
+    } else if !approved.is_null() { result=(move result).put("repair",approved) }
     if states { result = (move result).put("report",text("$dir/report.json")).put("states",flag(true)) }
     else { result = (move result).put("sequence",(move sequence).done()) }
     if paged {
         let replay = obj().put("actions",at(report,"actions"))
         for k in ["inspect","pairs","joints","cue","panel","clutter"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
+        if has(at(args,"repair"),"reference") && subjects!="" { replay=(move replay).put("inspect",text(subjects)).put("pairs",flag(true)) }
         if has(args,"progress") { replay=(move replay).put("progress",at(at(report,"progress"),"rule")) }
         let repeat = replay.done()
         let retry = unchanged_click(repeat,frames)

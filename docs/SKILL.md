@@ -373,6 +373,37 @@ to separate depth occlusion from a HUD hiding the target.
 
 ### Try a correction on a disposable page
 
+If you have a trusted build from before a suspected visibility
+regression, save its **packed** scene, for example
+`cp dist/<game>/scene.json build/approved.json`, before rebuilding.
+Keep the asset files and game rules fixed. In the current workspace run
+
+```sh
+build/blood-3d play --explore '{"routes":2,"steps":3,"ticks":90}' \
+  --repair '{"reference":"build/approved.json"}' > build/trial.json
+jq '.repair | {status,reason,node,actions,holdoutActions,proposal,page}' build/trial.json
+```
+
+In MCP pass the same `explore` and `repair` objects to `play`. This
+authorizes just one operation. Restore a newly hidden leaf if revealing
+it reproduces the complete approved scene bytes. Supply a regular file
+directly in `build/`. The tool takes the node ID from the difference,
+uses real enabled controls and reserves another branch for verification.
+It checks that both branches actually did different things, that the
+object was hidden on both and that its pixels contribute in **every**
+sample after the edit. Set `repair.min_pixels` for a stronger requirement
+than one qualifying pixel. `unchanged` means the packed scene already
+matches. More than one change or insufficient evidence blocks the trial.
+
+The reference supplies intent. It cannot authorize a code or asset
+revert. Matching scene bytes alone cannot rule out a changed model,
+camera script or occlusion elsewhere. This mode inspects the restored
+part. To require specific neighbours or event conditions, use the
+explicit checks below. Either way, inspect the independent pictures
+and keep the original scene.
+
+#### Supply your own measurements
+
 Use an external game you trust. First establish a clearance, attachment
 or [signal](sequence.md#distinguish-camera-occlusion-from-a-covering-hud)
 requirement. Choose an independent route before requesting the repair.
@@ -393,6 +424,12 @@ In MCP pass `inspect`, `actions` and `repair` to `play`. Keep both action
 lists short. Each route runs in a fresh profile before and after the
 edit, sharing the ordinary play deadline. Only the first route informs
 the proposal.
+
+For these explicit rules, you can also replace both `actions` and
+`repair.holdout` with the two-route `explore` object above. It accepts
+only `routes:2`, `steps`, `ticks` and an optional `seed`. Both clicks at
+the first fork must change the observed state or offered controls, with
+different outcomes. The trial replays the chosen inputs after the edit.
 
 * Use a [point or clearance link](sequence.md#measure-the-part-that-moves)
   with `adjust` for one scene-owned position. For an accidentally hidden

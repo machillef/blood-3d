@@ -190,14 +190,16 @@ struct Signal {
 }
 
 fn signal_rule(v: std.json.Value) -> Signal fails { Fault } {
-    known(v,"signal","node field when min_pixels max_pixels delta color tolerance")?
+    known(v,"signal","node field when every min_pixels max_pixels delta color tolerance")?
     let s=Signal { node:word(v,"node"), field:word(v,"field"), when:at(v,"when"), color:tint(v,"color","signal")?,
         tolerance:sized(v,"tolerance",24,0,255)?.to_u64(), delta:sized(v,"delta",24,1,255)?.to_u64(),
         minimum:sized(v,"min_pixels",if has(v,"max_pixels") { 0 } else { 1 },0,8388608)?.to_u64(),
         maximum:sized(v,"max_pixels",8388608,0,8388608)?.to_u64() }
-    if s.node.trim()=="" || s.field.trim()=="" || s.when.is_null() || s.when.is_array() || s.when.is_object() ||
+    let active=if has(v,"every") { on(v,"every") && !has(v,"field") && !has(v,"when") }
+        else { s.field.trim()!="" && !s.when.is_null() && !s.when.is_array() && !s.when.is_object() }
+    if s.node.trim()=="" || !active ||
         s.minimum>s.maximum || s.minimum==0 && !has(v,"max_pixels") || has(v,"tolerance") && s.color.is_none() {
-        fail bad("signal: use a node, field, scalar when, ordered pixel limits and optional display color with tolerance")
+        fail bad("signal: use a node, every:true or field and scalar when, ordered pixel limits and optional display color with tolerance")
     }
     s
 }
