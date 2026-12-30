@@ -17,34 +17,40 @@ pub extern service SoundOutput {
 }
 
 @export("b3d_sound_open") pub fn sound_open(mut d: SoundDevice) -> u32 {
-    if stream(d).is_some() { return 1 }
-    d = SoundDevice {}
-    provide { std.Unsafe } { provide { Library, Pcm, OwnSymbols } {
+    provide { std.Unsafe } { provide { Library, Pcm, OwnSymbols, Heap } {
+        if stream(d).pcm != 0 { return 1 }
+        d = SoundDevice {}
         let s = open_stream()
         if s.pcm == 0 { return 0 }
-        match std.hot.try_box_new(s) {
-            .Ok(id) => { d.id = id; 1 }
-            .Err(_) => { close_stream(s); 0 }
-        }
+        // These few bytes outlive the stream on purpose, so a copy of a closed device finds zeros here.
+        d.id = Heap.take(1, std.mem.size_of<Stream>())
+        if d.id == 0 { close_stream(s); return 0 }
+        std.ffi.MutPtr.from_raw<Stream>(d.id).write(s)
+        1
     } }
 }
 /// Returns the frames written. It retries an underrun once and never waits for room.
 @export("b3d_sound_write") pub fn sound_write(d: SoundDevice, pcm: [i16]) -> i32 {
-    let .Some(s) = stream(d) else { return -1 }
     if pcm.len() % 2 != 0 || pcm.len() > 3200 { return -1 }
     provide { std.Unsafe } { provide { Pcm } {
+        let s = stream(d)
+        if s.pcm == 0 { return -1 }
         let n = Pcm.write(s.writei, s.pcm, pcm, pcm.len() / 2)
         if n == -EPIPE && Pcm.call(s.prepare, s.pcm) == 0 { n = Pcm.write(s.writei, s.pcm, pcm, pcm.len() / 2) }
         if n == -EAGAIN || n == -EINTR { 0 } else if n < 0 { -1 } else { n.to_i32() }
     } }
 }
 @export("b3d_sound_close") pub fn sound_close(mut d: SoundDevice) {
-    if stream(d) is .Some(s) && std.hot.try_box_drop<Stream>(d.id) {
-        provide { std.Unsafe } { provide { Library, Pcm } { close_stream(s) } }
-    }
+    provide { std.Unsafe } { provide { Library, Pcm } {
+        let s = stream(d)
+        if s.pcm != 0 {
+            std.ffi.MutPtr.from_raw<Stream>(d.id).write(Stream {})
+            close_stream(s)
+        }
+    } }
     d = SoundDevice {}
 }
-priv fn stream(d: SoundDevice) -> Option<Stream> { std.hot.try_with_box<Stream, Stream>(d.id, |s| s) }
+priv fn stream(d: SoundDevice) -> Stream needs { std.Unsafe } { if d.id == 0 { Stream {} } else { std.ffi.Ptr.from_raw<Stream>(d.id).read() } }
 
 priv const EINTR: i64 = 4
 priv const EAGAIN: i64 = 11
@@ -56,6 +62,7 @@ priv extern service Library {
     fn find(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
     fn close(lib: u64) -> i32 = "dlclose"
 }
+priv extern service Heap { fn take(count: u64, size: u64) -> u64 = "calloc" }
 /// Calls through the stable libasound.so.2 ABI. `f` is a function found by name.
 priv extern service Pcm {
     @indirect fn open(f: u64, mut pcm: u64, name: std.ffi.CStr, stream: i32, mode: i32) -> i32
