@@ -82,7 +82,7 @@ fn Browser.quit(move b: Browser) needs { std.sys.Fs, std.sys.Clock, std.sys.Proc
 }
 
 /// Sends one request and returns its number.
-fn Browser.post(mut b: Browser, method: str, params: std.json.Value) -> u64 fails { Fault } {
+fn Browser.post(mut b: Browser, method: str, params: std.json.Value) -> u64 needs { std.sys.Clock } fails { Fault } {
     b.last += 1
     let o = obj().put("id", count(b.last)).put("method", text(method))
     if !params.is_null() { o = (move o).put("params", params.clone()) }
@@ -90,7 +90,17 @@ fn Browser.post(mut b: Browser, method: str, params: std.json.Value) -> u64 fail
     if !whole_browser { o = (move o).put("sessionId", text(b.session)) }
     let line = (move o).done().encode()
     line.push("\0")
-    try { b.child.write_all(line)? } catch { std.sys.IoError { .. } => fail b.gone() }
+    let (bytes, sent) = (std.bytes.of_str(line), 0u64)
+    while sent < bytes.len() {
+        let full = try { sent += b.child.write_some(bytes[sent..bytes.len()])?; false } catch {
+            std.sys.IoError { kind, .. } => if kind == .WouldBlock { true } else { fail b.gone() }
+        }
+        if !full { continue }
+        if std.sys.Clock.now() >= b.deadline { fail browser_failed("The browser stopped responding") }
+        // It may be waiting for us to read before it reads on.
+        let closed = try { b.child.read_stdout_within(mut b.inbox, 2000000)? == 0 } catch { std.sys.IoError { kind, .. } => kind != .TimedOut }
+        if closed { fail b.gone() }
+    }
     b.last
 }
 priv fn Browser.gone(mut b: Browser) -> Fault {
@@ -99,16 +109,18 @@ priv fn Browser.gone(mut b: Browser) -> Fault {
     let says = std.text.from_utf8_lossy(log.view_range(log.len().saturating_sub(2048), log.len()))
     browser_failed("The browser exited. ${says.trim()}")
 }
-/// Reads once and files every complete message.
+/// Files every complete message, after a read if none is waiting.
 priv fn Browser.pump(mut b: Browser, by: u64) needs { std.sys.Clock } fails { Fault } {
     if b.crashed { fail browser_failed("The page crashed") }
     let now = std.sys.Clock.now()
     // A page that keeps sending events must not outlast the limit.
     if now >= by { fail browser_failed("The browser stopped responding") }
-    let got = try { b.child.read_stdout_within(mut b.inbox, by - now)? } catch {
-        std.sys.IoError { kind, .. } => fail if kind == .TimedOut { browser_failed("The browser stopped responding") } else { b.gone() }
+    if std.bytes.find_byte_opt(b.inbox.view_of(), 0).is_none() {
+        let got = try { b.child.read_stdout_within(mut b.inbox, by - now)? } catch {
+            std.sys.IoError { kind, .. } => fail if kind == .TimedOut { browser_failed("The browser stopped responding") } else { b.gone() }
+        }
+        if got == 0 { fail b.gone() }
     }
-    if got == 0 { fail b.gone() }
     while std.bytes.find_byte_opt(b.inbox.view_of(), 0) is .Some(end) {
         let v = try { std.json.Value.parse(std.text.from_utf8_lossy(b.inbox.view_range(0, end)))? } catch { std.json.Bad { .. } => fail play_failed("Cannot read the browser's answer") }
         b.inbox.consume(end + 1)

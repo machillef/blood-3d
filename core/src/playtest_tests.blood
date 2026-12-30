@@ -42,6 +42,34 @@ test "Page steps accept known keys, button names and points in the viewport" {
     }
 }
 
+test "A live game goes back to any tick of its input" {
+    let pages = [js(r#"{"click":"Start","ticks":2}"#), js(r#"{"key":"d","ticks":10}"#), js(r#"{"ticks":3}"#)]
+    assert length(pages) == 15 && first_ticks(pages, 0).len() == 0 && first_ticks(pages, 2).len() == 1
+    // Inside a hold the key stays, for fewer ticks.
+    let part = first_ticks(pages, 7)
+    assert part.len() == 2 && length(part) == 7 && word(part[1], "key") == "d" && whole(part[1], "ticks", 0) == 5
+    // A moved camera is a change. Timing and what a call measured are not.
+    let frame = js(r#"{"tick":7,"hash":"a","camera":{"eye":[0,1,2]},"game":{"gems":1}}"#)
+    assert standing(frame) == standing(merged(frame, js(r#"{"coverage":{},"controls":[],"recipient":"gl","tick_ms":0.7,"fps":59}"#)))
+    assert standing(frame) != standing(merged(frame, js(r#"{"camera":{"eye":[0,1,3]}}"#)))
+    assert list(first_ticks(pages, 15)).encode() == list(pages.to_vec()).encode()
+}
+
+test "Live play needs actions, and from needs a live game" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Process.Test } {
+        let live = Live.new()
+        for (args, says) in [
+            (r#"{"live":true,"test":"x"}"#, "just a nonempty test name"), (r#"{"live":true,"keys":"3 a","at":[0,1]}"#, "live takes actions")
+            (r#"{"from":0,"actions":[{"ticks":1}]}"#, "needs live"), (r#"{"live":true,"from":1.5,"actions":[{"ticks":1}]}"#, "whole tick")
+            (r#"{"live":true,"from":1,"actions":[{"ticks":1}]}"#, "from must be 0 to 0")
+        ] {
+            let told = try { let _ = play_game(js(args), "/", Map.new<str, str>(), mut live)?; "" } catch { Fault { says: s, .. } => s }
+            assert told.contains(says)
+        }
+        live.quit()
+    }
+}
+
 test "Only a complete run of matching tests passes" {
     let line = "ok: picked=2 executed=2 passed=2, failed=0 skipped=0 refused=0\n"
     let (status, counts) = verdict(line, true)

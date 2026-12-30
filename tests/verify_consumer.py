@@ -9,15 +9,103 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import zlib
 
 import test_program as program
 from verify_installer import verify_installer
 from test_program import ROOT, board, png
+
+def check_live(program, steps, won):
+    """One MCP server keeps a game open, and brings it back after a code change."""
+    server = subprocess.Popen([program.PROGRAM, "mcp"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    ids = iter(range(1, 1000))
+
+    def ask(method, params):
+        number = next(ids)
+        server.stdin.write(json.dumps({"jsonrpc": "2.0", "id": number, "method": method, "params": params}) + "\n")
+        server.stdin.flush()
+        # A play call ends within 180 seconds. Killing the server ends the read.
+        timer = threading.Timer(240, server.kill)
+        timer.start()
+        try:
+            line = server.stdout.readline()
+        finally:
+            timer.cancel()
+        assert line, f"no answer to {method}"
+        answer = json.loads(line)
+        assert answer["id"] == number, answer
+        return answer["result"]
+
+    def play(*actions, **more):
+        result = ask("tools/call", {"name": "play", "arguments": {"live": True, "actions": list(actions), **more}})
+        text = result["content"][0]["text"]
+        if result.get("isError"):
+            return text
+        assert result["content"][1]["mimeType"] == "image/jpeg", text
+        return json.loads(text)
+
+    rules = Path("game/rules/play.blood")
+    source = rules.read_text()
+    page = Path("dist/probe.html")
+    built = page.read_bytes()
+    try:
+        ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
+        server.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
+        first = play(steps[0])
+        assert first["live"] == {"from": 0, "tick": 60, "restarted": True}, first["live"]
+        second = play(steps[1])
+        assert second["live"] == {"from": 60, "tick": 185, "restarted": False}, second["live"]
+        assert second["frames"][0]["game"] == first["frames"][-1]["game"], second
+        # The same input in separate calls ends like the input in one call.
+        third = play(*steps[2:4])
+        assert third["frames"][-1]["tick"] == 435 and third["frames"][-1]["game"] == won, third
+        report = json.loads(Path(third["sequence"]["report"]).read_text())
+        assert [f["tick"] for f in report["frames"]] == [185, 310, 435]
+        assert report["actions"] == steps[:4] and report["from"] == 185, report["actions"]
+        checked = ask("tools/call", {"name": "sequence", "arguments": third["sequence"]})
+        assert json.loads(checked["content"][0]["text"])["errors"] == 0, checked
+        # A mistake costs only its own call.
+        assert "Expected one visible button" in play({"click": "No such button", "ticks": 1})
+        again = play({"ticks": 1})
+        assert again["live"] == {"from": 435, "tick": 436, "restarted": True, "same": True}, again["live"]
+        # Back in time, also into changed rules.
+        back = play(*steps[2:4], **{"from": 185})
+        assert back["live"] == {"from": 185, "tick": 435, "restarted": True, "same": True}, back["live"]
+        assert back["frames"][-1]["game"] == won, back
+        scene = Path("game/scene.json")
+        view = scene.read_bytes()
+        moved = json.loads(view)
+        moved["sun"] = {**moved.get("sun", {}), "azimuth": 10}
+        moved["nodes"].append({"id": "extra", "position": [0, 30, 0], "shape": {"kind": "box"}, "allow": ["floating"]})
+        scene.write_text(json.dumps(moved))
+        try:
+            other = play({"ticks": 1}, **{"from": 185})
+        finally:
+            scene.write_bytes(view)
+        assert other["live"]["same"] is False and other["frames"][0]["game"] == second["frames"][-1]["game"], other
+        assert play(*steps[2:4], **{"from": 185})["live"]["same"] is False, "compared with the changed scene"
+        speed = re.search(r"const SPEED: f32 = ([0-9.]+)", source)
+        assert speed, "the generated game names its speed"
+        rules.write_text(source.replace(speed[0], f"const SPEED: f32 = {float(speed[1]) / 2}"))
+        changed = play({"ticks": 1}, **{"from": 185})
+        assert changed["live"]["same"] is False and changed["frames"][0]["game"] != second["frames"][-1]["game"], changed
+        assert "from must be 0 to 186" in play({"ticks": 1}, **{"from": 187})
+        profiles = list(Path(os.environ.get("TMPDIR", "/tmp")).glob(f"b3d-chrome-{server.pid}-*"))
+        assert len(profiles) == 1, profiles
+    finally:
+        # Later checks compare this page with the native program built from the same rules.
+        rules.write_text(source)
+        page.write_bytes(built)
+        server.stdin.close()
+        assert server.wait(20) == 0
+    assert not profiles[0].exists(), "the browser and its profile are gone with the server"
+
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--browser", action="store_true")
@@ -289,6 +377,7 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert live["sequence"]["report"] != played["sequence"]["report"]
         preview, = program.mcp([("sequence", {**live["sequence"], "preview": 435})])
         assert preview["content"][1]["mimeType"] == "image/jpeg", preview["content"][0]
+        check_live(program, steps, won["game"])
         # A state-only replay over an old directory must not endorse stale pictures.
         shutil.copytree("build/run", "build/before")
         compare = [sys.executable, "engine/tools/compare-frames.py", "build/before", "build/run", "--limit", "0"]
