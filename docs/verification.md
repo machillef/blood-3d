@@ -305,14 +305,12 @@ window `blur` listener in a fresh copy. Expect `walker at 16`.
 
 ## Publish a release
 
-1. Set `VERSION` in `core/src/cli.blood`, merge, and wait for CI on `main`.
-2. Tag that commit. The tag's message becomes the release notes.
+In one PR, raise `VERSION` in `core/src/cli.blood` and rewrite
+`.github/release-notes.md` under a `# VERSION` heading. **Merging it publishes
+the release.** Once CI passes on `main`, the workflow builds without a cache,
+starts both packages without Blood on `PATH`, attests them, tags the commit
+and publishes. It then installs the release with the README command.
 
-```sh
-git tag -a v0.1.0 && git push origin v0.1.0
-```
-
-The workflow refuses another version or a commit without a passed CI run on
-`main`, so it does not repeat those tests. It builds without a cache, starts
-both packages without Blood on `PATH`, attests them and publishes. Run it by
-hand, or change its files in a PR, for a dry run that publishes nothing.
+Other merges publish nothing, because their version already has a tag. A PR
+that touches the release files, or a manual run, only builds and tests the
+packages.

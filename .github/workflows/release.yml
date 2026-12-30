@@ -1,40 +1,55 @@
-# A version tag on a tested main commit becomes a GitHub release. Without a tag this is a dry run.
+# Merging a new VERSION publishes it once CI passes on main. PRs and manual runs only build and test the packages.
 name: Release
 on:
-  push:
-    tags: ["v*"]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
   workflow_dispatch:
   pull_request:
-    paths: [.github/workflows/release.yml, studio/launch.sh, studio/stage.sh]
+    paths: [.github/workflows/release.yml, .github/release-notes.md, core/src/cli.blood, studio/launch.sh, studio/stage.sh]
+concurrency:
+  group: release-${{ github.event_name }}-${{ github.ref }}
 permissions:
   contents: read
 env:
   BLOOD: 0.0.26
   BLOOD_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
 jobs:
+  plan:
+    # A newer commit on main has its own CI run, so leave the release to that one.
+    if: >-
+      github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      new: ${{ steps.version.outputs.new }}
+    steps:
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare VERSION with the published releases
+        id: version
+        run: |
+          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' core/src/cli.blood)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z.]+)?$ ]] || { echo "::error::Cannot read VERSION in core/src/cli.blood"; exit 1; }
+          tag=$(git ls-remote --tags origin "refs/tags/v$version")
+          if [[ -z $tag ]]; then
+            [[ $(head -1 .github/release-notes.md) == "# $version" ]] || { echo "::error::Start .github/release-notes.md with '# $version'"; exit 1; }
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "new=$([[ -z $tag ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
   build:
+    needs: plan
+    if: github.event_name != 'workflow_run' || needs.plan.outputs.new == 'true'
     # The oldest runner with a new enough Clang, so the programs start on more distributions.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
-    permissions:
-      contents: read
-      actions: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Require release notes, the program's version and a tested main commit
-        if: github.ref_type == 'tag'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          grep -qxF "pub const VERSION: str = \"${GITHUB_REF_NAME#v}\"" core/src/cli.blood ||
-            { echo "::error::$GITHUB_REF_NAME does not match VERSION in core/src/cli.blood"; exit 1; }
-          [[ $(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq .object.type) == tag ]] ||
-            { echo "::error::Use an annotated tag (git tag -a). Its message becomes the release notes"; exit 1; }
-          # CI already ran every test and the Studio bundle on this commit. Do not repeat them here.
-          passed=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?head_sha=$GITHUB_SHA&event=push&branch=main&status=success" --jq .total_count)
-          (( passed > 0 )) || { echo "::error::Wait for CI to pass on main at $GITHUB_SHA, then run this job again"; exit 1; }
+      - *checkout
       - name: Install Blood
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
@@ -91,10 +106,12 @@ jobs:
           path: |
             release/*.tar.gz
             release/SHA256SUMS.txt
+            .github/release-notes.md
+          include-hidden-files: true
   publish:
     # Only this job can write, and it runs no project code.
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: build
+    if: github.event_name == 'workflow_run'
+    needs: [plan, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -107,13 +124,34 @@ jobs:
           name: release
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
-          subject-path: "*.tar.gz"
-      - name: Publish with the tag's message as notes
+          subject-path: release/*.tar.gz
+      - name: Tag and publish
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
-          flags=(--verify-tag --title "Blood 3D ${GITHUB_REF_NAME#v}")
-          if [[ $GITHUB_REF_NAME == *-* ]]; then flags+=(--prerelease); fi
-          gh api "repos/$GH_REPO/git/tags/$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq .object.sha)" --jq .message > notes.md
-          gh release create "$GITHUB_REF_NAME" "${flags[@]}" --notes-file notes.md *.tar.gz SHA256SUMS.txt
+          flags=(--target "$GITHUB_SHA" --title "Blood 3D $VERSION")
+          if [[ $VERSION == *-* ]]; then flags+=(--prerelease); fi
+          tail -n +2 .github/release-notes.md > notes.md
+          gh release create "v$VERSION" "${flags[@]}" --notes-file notes.md release/*.tar.gz release/SHA256SUMS.txt
+  install:
+    # A prerelease never becomes the latest download.
+    if: ${{ !contains(needs.plan.outputs.version, '-') }}
+    needs: [plan, publish]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - *checkout
+      - name: Install the published release as the README says
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          sed -n '/^(cd "$(mktemp/,/^  cp -r/p' README.md > "$RUNNER_TEMP/install.sh"
+          grep releases/latest/download "$RUNNER_TEMP/install.sh"
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libx11-6
+          bash -e "$RUNNER_TEMP/install.sh"
+          program=~/.local/share/blood-3d/blood-3d
+          [[ $("$program" --version) == "blood-3d $VERSION" ]]
+          mkdir "$RUNNER_TEMP/project" && cd "$RUNNER_TEMP/project"
+          "$program" install-mcp --clients claude
