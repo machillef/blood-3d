@@ -32,8 +32,8 @@ priv fn newgame_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.s
     }
 }
 
-priv fn newgame_room() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
-    let room = std.r#test.TempDir.with_prefix("newgame")?.keep()
+priv fn newgame_room(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let room = "$base/engine"
     std.sys.Fs.make_dir_all(std.path.join(room, "tools"))?
     std.sys.Fs.make_dir_all(std.path.join(room, "games"))?
     for name in ["tools/new-game.sh", "tools/new-game.blood", "tools/build.sh", "workspace.blood"] {
@@ -44,7 +44,9 @@ priv fn newgame_room() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.
 }
 
 priv fn newgame_make(room: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    newgame_command("${room}/tools/new-game.sh", args)?
+    let words: Vec<str> = ["BLOOD_DB=$room/.blood", "$room/tools/new-game.sh"]
+    words.append_move(args.to_vec())
+    newgame_command("/usr/bin/env", words)?
 }
 
 priv fn newgame_collect(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -86,7 +88,9 @@ priv fn newgame_refuses(room: str, args: [str], before: str) needs { std.sys.Fs,
 @tag("new_game")
 test "newgame_makes_a_game_with_its_own_names" {
     provide { std.sys.Host } {
-        let room = newgame_room()?
+        let temp = std.r#test.TempDir.with_prefix("newgame")?
+        defer temp.close_quiet()
+        let room = newgame_room(temp.path())?
         let title = "Moon Runner: It's a starter 2!"
         let done = newgame_make(room, ["moonrunner", title.clone()])?
         std.test.assert_msg(newgame_exit(done) == 0, done.stderr)
@@ -110,8 +114,11 @@ test "newgame_makes_a_game_with_its_own_names" {
 @tag("new_game")
 test "newgame_external_refuses_engine_and_nonempty_projects" {
     provide { std.sys.Host } {
-        let room = newgame_room()?
-        let target = std.r#test.TempDir.with_prefix("newgame-target")?.keep()
+        let temp = std.r#test.TempDir.with_prefix("newgame")?
+        defer temp.close_quiet()
+        let room = newgame_room(temp.path())?
+        let target = "${temp.path()}/outside"
+        std.sys.Fs.create_dir(target.clone())?
         std.sys.write_text(std.path.join(target, "notes"), "keep")?
         for path in [std.path.join(room, "inside"), target.clone()] {
             let result = newgame_make(room, ["--external", path.clone(), "skier", "Skier"])?
@@ -134,7 +141,9 @@ test "newgame_external_refuses_engine_and_nonempty_projects" {
 @tag("new_game")
 test "newgame_refuses_and_changes_nothing" {
     provide { std.sys.Host } {
-        let room = newgame_room()?
+        let temp = std.r#test.TempDir.with_prefix("newgame")?
+        defer temp.close_quiet()
+        let room = newgame_room(temp.path())?
         let before = newgame_read(std.path.join(room, "workspace.blood"))?
         newgame_refuses(room, [], before)?
         newgame_refuses(room, ["one"], before)?

@@ -1,6 +1,12 @@
 // Measure the built program on the showcase scene and print a Markdown table.
 struct Fault { says: str, code: u8 = 1 }
 struct RunInfo { seconds: f64, peak_mb: f64, value: std.json.Value }
+@derive(std.Json)
+struct RenderArgs { scene: str, out: str, passes: u64 }
+@derive(std.Json)
+struct ToolCall { name: str, arguments: RenderArgs }
+@derive(std.Json)
+struct Request { jsonrpc: str, id: u64, method: str, params: ToolCall }
 fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(s))? }
 fn fmt(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, decimals) }
 fn median(mut values: Vec<f64>) -> f64 {
@@ -81,7 +87,9 @@ fn mcp_rows(program: str, scene: str, out: str) -> Vec<(str, str)> needs { std.s
         let took: Vec<f64> = []
         for i in 0..5u64 {
             let start = std.perf.now_ns()
-            write_line(mut child, r##"{"jsonrpc":"2.0","id":ID,"method":"tools/call","params":{"name":"render","arguments":{"scene":"SCENE","out":"OUT","passes":PASSES}}}"##.replace("ID", "${i + 1}").replace("SCENE", scene.clone()).replace("OUT", out.clone()).replace("PASSES", "$passes"))?
+            let args = RenderArgs { scene: scene.clone(), out: out.clone(), passes }
+            let call = ToolCall { name: "render", arguments: args }
+            write_line(mut child, std.json.encode<Request>(Request { jsonrpc: "2.0", id: i + 1, method: "tools/call", params: call }))?
             let res = need(std.json.Value.parse(read_line(mut child, mut inbox)?)?, "result")?
             if res.get_view("isError") is .Some(x) && x.to_owned().as_bool() == .Some(true) { fail Fault { says: "mcp render failed", code: 1 } }
             took.push((std.perf.now_ns() - start).to_f64() / 1_000_000_000.0)
@@ -127,7 +135,8 @@ fn bench() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio
     }
     for (name, path, parent) in [("The observatory", scene.clone(), "$root/examples/observatory"), ("The yard", "$root/examples/yard/yard.json", "$root/examples/yard")] {
         let raw = std.sys.Fs.read_text(path.clone())?
-        let doc = std.json.Value.parse(raw.replace("\"art/", "\"$parent/art/"))?
+        let prefix = std.json.encode<str>("$parent/art/")
+        let doc = std.json.Value.parse(raw.replace("\"art/", prefix[0..prefix.len() - 1]))?
         let changed = set_key(move need(doc.clone(), "environment")?, "reflections", .Bool { value: false })?
         std.sys.write_text("$base/plain.json", set_key(move doc, "environment", changed)?.encode())?
         let with: Vec<RunInfo> = []
