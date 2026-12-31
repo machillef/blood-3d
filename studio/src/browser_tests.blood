@@ -62,20 +62,23 @@ priv fn disk<T>(move r: Result<T, std.sys.IoError>) -> T fails { b3d.Fault } {
 /// A Studio with its own settings and models, and a browser on its page.
 struct Desk { b: b3d.Browser, server: std.sys.IoChild, dir: str, origin: str, shots: str }
 
-priv fn desk() -> Desk needs { std.sys.Host } fails { b3d.Fault } {
+priv fn desk(examples: bool) -> Desk needs { std.sys.Host } fails { b3d.Fault } {
     let dir = try { std.r#test.TempDir.with_prefix("b3d-studio-test")?.keep() } catch { _ => fail b3d.play_failed("No temporary folder") }
     let vars = Map.new<str, str>()
     for (k, v) in std.sys.Env.vars() { vars.insert(k.clone(), v.clone()) }
     vars.insert("XDG_CONFIG_HOME", "$dir/config")
     vars.insert("XDG_CACHE_HOME", "$dir/cache")
-    for folder in ["config/blood-3d", "cache", PROJECT, "elsewhere", "empty"] { disk(try std.sys.Fs.make_dir_all("$dir/$folder"))? }
+    for folder in ["config/blood-3d", "cache", PROJECT, "elsewhere", "empty", "first"] { disk(try std.sys.Fs.make_dir_all("$dir/$folder"))? }
     disk(try std.sys.write_text("$dir/config/blood-3d/studio-library.json", "{\"$PROJECT\":${r##"{"rigid1.glb":{"category":"Machines","tags":["brass","pennant"]},"custom1.glb":{"category":"Machines","tags":["brass"]},"custom2.glb":{"category":"Creatures","tags":["winged"]}}"##}}"))?
     for (rig, clips) in MODELS { disk(try std.sys.Fs.write("$dir/$PROJECT/$rig$clips.glb", pennant(rig, clips)))? }
+    // Without a folder the examples show first, and their pictures could still load after a test replaces them.
+    disk(try std.sys.Fs.write("$dir/first/first.glb", pennant("rigid", 1)))?
 
     let bundle = std.sys.Env.var_non_empty("B3D_STUDIO_BUNDLE")
     let (built, ui) = if bundle is .Some(b) { (b.clone(), "$b/ui") } else { ("build", "studio/ui") }
     let cmd = std.sys.command("$built/b3d-studio")
     cmd.args = ["--port", "0", "--no-vault", "--print-url", "--ui-dir", ui, "--wasm", "$built/studio.wasm"]
+    if !examples { cmd.args.push("$dir/first") }
     cmd.env = .Some(b3d.entries(vars))
     // Ends a server that a killed test leaves behind.
     cmd.timeout_ns = 600 * b3d.SECOND
@@ -110,7 +113,7 @@ priv fn visit(mut b: b3d.Browser, url: str) needs { std.sys.Host } fails { b3d.F
     let _ = b.call("Network.emulateNetworkConditions", (try std.json.Value.parse(r##"{"offline":false,"latency":0,"downloadThroughput":-1,"uploadThroughput":-1}"##)).ok() ?? .Null)?
     b.init(DRIVER, .Null)?
     let _ = b.call("Page.navigate", b3d.obj().put("url", b3d.text(url)).done())?
-    let _ = b.evaluate("() => window.studioTest.until('Studio', () => studioTest.game() && studioTest.$('.asset-card') && !studioTest.shown('#viewport-loading'))", .Null)?
+    let _ = b.evaluate("() => window.studioTest.until('Studio', () => studioTest.game() && studioTest.$('.asset-thumb')?.naturalWidth && !studioTest.shown('#viewport-loading'))", .Null)?
 }
 /// Closes everything. The page must have had no error and no request outside its own server.
 priv fn Desk.shut(move d: Desk) -> str needs { std.sys.Host } {
@@ -234,7 +237,7 @@ priv fn pennant(rig: str, clips: u64) -> Vec<u8> {
 
 enum Part { LibraryAndControls, Filters, Action, Clips, Compared, F3dClips, F3dTrouble }
 priv fn in_studio(part: Part) needs { std.sys.Host, std.test.Asserts } fails { b3d.Fault } {
-    let opened = try desk()
+    let opened = try desk(part is .LibraryAndControls)
     std.test.assert_msg(opened.is_ok(), if opened is .Err(e) { e.says.clone() } else { "" })
     let d = (move opened)?
     let outcome = match part {
@@ -259,6 +262,7 @@ priv fn library_and_controls(mut d: Desk) needs { std.sys.Host } fails { b3d.Fau
         const { assets } = report();
         check(assets.length > 1 && !assets.some(a => a.id.startsWith("builtin:")), "Examples missing or removed samples returned");
         await until("thumbnails", () => [...document.querySelectorAll(".asset-card img.asset-thumb")].filter(i => i.complete && i.naturalWidth > 0).length > 2
+            && [...document.querySelectorAll("img.asset-thumb[src]")].every(i => i.complete)
             && performance.getEntriesByType("resource").filter(e => e.name.includes("/api/thumb/") && e.responseStatus === 200).length > 2);
         check(click('#view-seg [data-view="1"]').getAttribute("aria-checked") === "true" && report().view === 1, "View switch");
         for (const i of [1, 2, 0]) { click(`#check-seg [data-check="${i}"]`); check(report().check === i, `Check switch ${i}`); }
