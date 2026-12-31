@@ -24,7 +24,9 @@ cd ../moonrunner
 The script uses the engine's committed HEAD, including when seeding the
 submodule from a local checkout. Use an engine revision others can fetch
 before sharing your game. Commit `game/`, `workspace.blood`, `package.lock`,
-`build.sh`, `.gitignore`, `.gitmodules` and the `engine` gitlink together.
+`build.sh`, `.gitignore`, `.gitmodules`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`
+and the `engine` gitlink together. The last two Markdown files import the
+playtesting instructions from `AGENTS.md`.
 After a fresh game clone, start at `./build.sh restore`. The web build
 and pure checks can run without fetching the native SDK once the
 submodule is initialized.
