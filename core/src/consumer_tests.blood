@@ -31,7 +31,7 @@ fn consumer_bench() -> ConsumerBench needs { std.sys.Env, std.sys.Fs } fails { s
 fn ConsumerBench.clear(b: ConsumerBench) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.remove_tree(b.folder)
 }
-fn ConsumerBench.spawn(b: ConsumerBench, program: str, args: [str] = [], cwd: str = "", changes: [(str, str)] = [], timeout: u64 = 0, input: str = "") -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+fn ConsumerBench.command(b: ConsumerBench, program: str, args: [str], cwd: str, changes: [(str, str)], timeout: u64) -> std.sys.Command {
     let cmd = std.sys.command(program)
     cmd.args = args.to_vec()
     cmd.cwd = if cwd == "" { b.dir.clone() } else { cwd.clone() }
@@ -41,6 +41,10 @@ fn ConsumerBench.spawn(b: ConsumerBench, program: str, args: [str] = [], cwd: st
     }
     cmd.env = .Some(["$k=$v" for (k, v) in vars.entries()])
     cmd.timeout_ns = timeout * SECOND
+    cmd
+}
+fn ConsumerBench.spawn(b: ConsumerBench, program: str, args: [str] = [], cwd: str = "", changes: [(str, str)] = [], timeout: u64 = 0, input: str = "") -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = b.command(program, args, cwd, changes, timeout)
     let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
     let _ = try child.write_all(std.bytes.of_str(input))
     child.close_stdin()
@@ -462,7 +466,15 @@ fn consumer_guide_play(b: ConsumerBench, head: str, lock: [u8]) needs { std.sys.
     assert(at(checked, "errors").as_u64() == .Some(0) && at(checked, "warnings").as_u64() == .Some(0) && same_json(checked, said(pair[0])))
     assert(word(at(error, "error"), "code") == "id_taken" && at(pair[1], "isError").as_bool() == .Some(true) && same_json(error, said(pair[1])) && std.sys.Fs.read(scene_path.clone())? == before_scene)
 }
-fn consumer_round_trip(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+fn consumer_project(b: ConsumerBench) -> str needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = b.expect("${b.root}/tools/new-game.sh", ["--external", b.dir.clone(), "probe", "Probe"], 0, b.root.clone())?
+    let head = b.git(b.root.clone(), ["rev-parse", "HEAD"])?
+    let listed = b.git(b.dir.clone(), ["ls-files", "-s", "engine"])?
+    assert(head == b.git("${b.dir}/engine", ["rev-parse", "HEAD"])? && listed.starts_with("160000 $head"))
+    let _ = b.expect("${b.dir}/build.sh", ["restore"])?
+    head
+}
+fn consumer_round_trip(b: ConsumerBench) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let _ = b.cli(["open", "build/marker.json", "--new"])?
     let _ = b.cli(["add", "build/marker.json", "--id", "marker", "--shape", r#"{"kind":"cylinder","radius":0.24,"height":1.4}"#, "--material", r##"{"color":"#278eaf"}"##])?
     let _ = b.cli(["export", "build/marker.json", "--out", "game/marker.glb"])?
@@ -474,6 +486,7 @@ fn consumer_round_trip(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, st
     let won = js(b.expect("${b.dir}/build/probe", ["--keys", keys])?.stdout)
     std.test.assert_msg(at(won, "tick").as_u64() == .Some(435) && word(at(won, "game"), "phase") == "won" && at(at(won, "game"), "gems").as_u64() == .Some(4), won.encode())
     let _ = b.expect("${b.dir}/build.sh", ["web"])?
+    won
 }
 fn consumer_bundle(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let html = consumer_text("${b.dir}/dist/probe.html")?
@@ -575,12 +588,8 @@ test "consumer: external game, installer, upgrade, replay and repack" {
     provide { std.sys.Host } {
         let b = consumer_bench()?
         defer b.clear()
-        let _ = b.expect("${b.root}/tools/new-game.sh", ["--external", b.dir.clone(), "probe", "Probe"], 0, b.root.clone())?
-        let head = b.git(b.root.clone(), ["rev-parse", "HEAD"])?
-        let listed = b.git(b.dir.clone(), ["ls-files", "-s", "engine"])?
-        assert(head == b.git("${b.dir}/engine", ["rev-parse", "HEAD"])? && listed.starts_with("160000 $head"))
+        let head = consumer_project(b)?
         let lock = std.sys.Fs.read("${b.dir}/package.lock")?
-        let _ = b.expect("${b.dir}/build.sh", ["restore"])?
         let _ = b.expect("${b.dir}/build.sh", ["check"])?
         let _ = b.expect("${b.dir}/build.sh", ["test"])?
         // Blood probes the compiler before deciding whether it can reuse native objects.
@@ -592,7 +601,7 @@ test "consumer: external game, installer, upgrade, replay and repack" {
         consumer_upgrade(b, lock)?
         consumer_protocol(b)?
         consumer_guide_play(b, head, lock)?
-        consumer_round_trip(b)?
+        let _ = consumer_round_trip(b)?
         consumer_bundle(b)?
         consumer_repack(b, lock)?
     }
