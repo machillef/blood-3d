@@ -48,7 +48,8 @@ fn ConsumerBench.spawn(b: ConsumerBench, program: str, args: [str] = [], cwd: st
 }
 fn ConsumerBench.expect(b: ConsumerBench, program: str, args: [str] = [], code: u8 = 0, cwd: str = "", changes: [(str, str)] = [], timeout: u64 = 0, input: str = "") -> std.sys.Output needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let o = b.spawn(program, args, cwd, changes, timeout, input)?
-    std.test.assert_msg(o.status == std.sys.Exit.Code { code: code }, "$program ${std.text.join(args.to_vec(), " ")}\n  exit $code: ${o.stdout}${o.stderr}")
+    let got = match o.status { .Code { code } => "$code", .Signal { number } => "signal $number", .Unknown => "unknown" }
+    std.test.assert_msg(o.status == std.sys.Exit.Code { code: code }, "$program ${std.text.join(args.to_vec(), " ")}\n  exit $code, got $got: ${o.stdout}${o.stderr}")
     o
 }
 fn ConsumerBench.cli(b: ConsumerBench, args: [str], ok: bool = true) -> std.json.Value needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
@@ -198,7 +199,7 @@ fn consumer_installer(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std
     let nodes = at(res[1], "nodes")
     assert(at(res[0], "playEnabled").as_bool() == .Some(true) && nodes.is_array() && nodes.len() == 0 && word(res[3], "scene") == "copy.json")
     for i in 4..7 {
-        assert(word(at(res[i], "error"), "code") == "not_replaced")
+        std.test.assert_msg(word(at(res[i], "error"), "code") == "not_replaced", res[i].encode())
     }
     assert(std.sys.Fs.read(oc.clone())? == before[3] && !(std.sys.Fs.exists("${b.dir}/art/marker.glb")?))
     let again = b.calls([
@@ -233,7 +234,7 @@ fn consumer_installer(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std
     ])?
     assert(at(ro[0], "playEnabled").as_bool() == .Some(false) && at(ro[1], "errors").as_u64() == .Some(0))
     for i in 2..ro.len() {
-        assert(word(at(ro[i], "error"), "code") == "read_only")
+        std.test.assert_msg(word(at(ro[i], "error"), "code") == "read_only", ro[i].encode())
     }
     assert(std.sys.Fs.read(scene_path.clone())? == source && !(std.sys.Fs.exists("${b.dir}/art/new.json")?) && !(std.sys.Fs.exists("${b.dir}/art/out.png")?))
     let _ = consumer_install(b, [], true)?
@@ -297,10 +298,10 @@ fn consumer_upgrade(b: ConsumerBench, lock: [u8]) needs { std.sys.Fs, std.sys.Pr
     defer consumer_upgrade_back(b, origin, old, lock)
     let moved = js(b.expect("$tool/blood-3d", ["upgrade"], 0, "", [], 1800)?.stdout)
     let newer_head = b.git(newer.clone(), ["rev-parse", "HEAD"])?
-    assert(word(moved, "from") == old && word(moved, "engine") == newer_head && newer_head == b.git(engine.clone(), ["rev-parse", "HEAD"])?)
+    std.test.assert_msg(word(moved, "from") == old && word(moved, "engine") == newer_head && newer_head == b.git(engine.clone(), ["rev-parse", "HEAD"])?, moved.encode())
     assert(b.git(b.dir.clone(), ["ls-files", "-s", "engine"])?.contains(word(moved, "engine")))
     let refused = js(b.expect("$tool/blood-3d", ["upgrade"], 1, "", [], 1800)?.stdout)
-    assert(word(at(refused, "error"), "says").contains("changes"))
+    std.test.assert_msg(word(at(refused, "error"), "says").contains("changes"), refused.encode())
     let _ = b.git(b.dir.clone(), ["commit", "-qam", "Newer engine"])?
     assert(word(js(b.expect("$tool/blood-3d", ["upgrade"], 0, "", [], 1800)?.stdout), "next").contains("already"))
     // A clone without its submodule: Git in the empty folder would find the game itself.
@@ -308,12 +309,12 @@ fn consumer_upgrade(b: ConsumerBench, lock: [u8]) needs { std.sys.Fs, std.sys.Pr
     let _ = b.expect("git", ["clone", "-q", b.dir.clone(), bare.clone()])?
     let before = b.git(bare.clone(), ["symbolic-ref", "HEAD"])?
     let ran = b.spawn("$tool/blood-3d", ["upgrade"], bare.clone(), [], 60)?
-    assert(ran.status is .Code { code: 1 } && ran.stdout.contains("not checked out"))
+    std.test.assert_msg(ran.status is .Code { code: 1 } && ran.stdout.contains("not checked out"), "${ran.stdout}${ran.stderr}")
     assert(b.git(bare.clone(), ["symbolic-ref", "HEAD"])? == before)
     std.sys.write_text("$newer/core/src/json.blood", "broken")?
     let _ = b.git(newer.clone(), ["commit", "-qam", "Broken"])?
     let failed = at(js(b.expect("$tool/blood-3d", ["upgrade"], 1, "", [], 1800)?.stdout), "error")
-    assert(word(failed, "says").contains("check failed") && word(failed, "hint").contains("back on"))
+    std.test.assert_msg(word(failed, "says").contains("check failed") && word(failed, "hint").contains("back on"), failed.encode())
     assert(b.git(engine.clone(), ["rev-parse", "HEAD"])? == word(moved, "engine") && b.git(b.dir.clone(), ["status", "--porcelain", "-uno"])? == "")
 }
 fn ConsumerBench.outputs(b: ConsumerBench) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -332,20 +333,20 @@ fn ConsumerBench.repack(b: ConsumerBench, expected_error: str, changes: [(str, s
     let previous = b.outputs()?
     let o = b.expect("${b.dir}/build.sh", ["web", "--repack"], if expected_error == "" { 0 } else { 1 }, "", changes, 60)?
     let leftovers: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("${b.dir}/dist")? if e.name.starts_with(".web-")]
-    assert(leftovers.len() == 0)
+    std.test.assert_msg(leftovers.len() == 0, "${std.text.join(leftovers, " ")}\n${o.stdout}${o.stderr}")
     let now = b.outputs()?
     let result = js(o.stdout)
     if expected_error != "" {
-        assert(now == previous && word(at(result, "error"), "code") == expected_error)
+        std.test.assert_msg(now == previous && word(at(result, "error"), "code") == expected_error, "${o.stdout}${o.stderr}")
         return
     }
-    assert(word(result, "mode") == "repack" && word(result, "directory") == "dist/probe")
+    std.test.assert_msg(word(result, "mode") == "repack" && word(result, "directory") == "dist/probe", "${o.stdout}${o.stderr}")
     let prior = previous.lookup("probe.html")
     let page = now.lookup("probe.html")
     if std.slice.any(changes, { c => c == ("B3D_DIR_ONLY", "1") }) {
-        assert(at(result, "html").is_null() && at(result, "htmlSha256").is_null() && prior.is_some() && page == prior)
+        std.test.assert_msg(at(result, "html").is_null() && at(result, "htmlSha256").is_null() && prior.is_some() && page == prior, "${o.stdout}${o.stderr}")
     } else {
-        assert(word(result, "html") == "dist/probe.html" && page.is_some() && word(result, "htmlSha256") == (page ?? ""))
+        std.test.assert_msg(word(result, "html") == "dist/probe.html" && page.is_some() && word(result, "htmlSha256") == (page ?? ""), "${o.stdout}${o.stderr}")
     }
 }
 fn consumer_protocol(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
@@ -440,7 +441,7 @@ fn consumer_guide_play(b: ConsumerBench, head: str, lock: [u8]) needs { std.sys.
     }
     assert(word(b.call("play", quoted("{'test':'not an existing game test'}"))?, "status") == "inconclusive")
     let selected = b.call("play", quoted("{'test':'standing still loses'}"))?
-    assert(word(selected, "status") == "passed" && whole(at(selected, "counts"), "executed", 0) == 1)
+    std.test.assert_msg(word(selected, "status") == "passed" && whole(at(selected, "counts"), "executed", 0) == 1, selected.encode())
     let no_clang = b.mcp_env([("play", quoted("{'test':'standing still loses'}"))], 120, [("BLOOD_CC", "/missing/clang")])?
     let no_clang_text = word(at(no_clang[0], "content").at(0) ?? .Null, "text")
     assert(at(no_clang[0], "isError").as_bool() == .Some(true) && no_clang_text.contains("Install the packages clang and lld"))
@@ -467,11 +468,11 @@ fn consumer_round_trip(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, st
     let _ = b.cli(["export", "build/marker.json", "--out", "game/marker.glb"])?
     let audited = b.cli(["audit", "game/marker.glb"])?
     let added = b.cli(["add", "game/scene.json", "--id", "beacon", "--position", "[-6,0,0]", "--shape", r##"{"kind":"model","file":"marker.glb"}"##])?
-    assert(at(audited, "pass").as_bool() == .Some(true) && at(added, "errors").as_u64() == .Some(0) && at(added, "warnings").as_u64() == .Some(0))
+    std.test.assert_msg(at(audited, "pass").as_bool() == .Some(true) && at(added, "errors").as_u64() == .Some(0) && at(added, "warnings").as_u64() == .Some(0), "${audited.encode()} ${added.encode()}")
     let _ = b.expect("${b.dir}/build.sh")?
     let keys = "60 a, 125 w, 125 d, 125 s"
     let won = js(b.expect("${b.dir}/build/probe", ["--keys", keys])?.stdout)
-    assert(at(won, "tick").as_u64() == .Some(435) && word(at(won, "game"), "phase") == "won" && at(at(won, "game"), "gems").as_u64() == .Some(4))
+    std.test.assert_msg(at(won, "tick").as_u64() == .Some(435) && word(at(won, "game"), "phase") == "won" && at(at(won, "game"), "gems").as_u64() == .Some(4), won.encode())
     let _ = b.expect("${b.dir}/build.sh", ["web"])?
 }
 fn consumer_bundle(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
