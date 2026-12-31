@@ -1,0 +1,336 @@
+/// Compare matched blood-3d captures: per-frame pixel error and motion against a reference.
+namespace b3d
+
+struct CfFault { says: str, code: u8 }
+struct CfOpt { reference: str, candidate: str, view: str, art: bool, matched: bool, allow_legacy: bool, limit: Option<f64> }
+const CF_USAGE: str = "usage: tools/compare-frames.sh REFERENCE CANDIDATE [--view NAME] [--art] [--matched] [--allow-legacy] [--limit N]"
+
+fn cf_fault(says: str, code: u8) -> CfFault { CfFault { says: says.clone(), code } }
+fn cf_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { return .Some(x.to_owned()) }
+    .None
+}
+fn cf_has(v: std.json.Value, key: str) -> bool { v.get_view(key).is_some() }
+fn cf_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    match (a, b) {
+        (.Object { keys: ak, values: av }, .Object { keys: bk, values: bv }) => {
+            if ak.len() != bk.len() { return false }
+            for i in 0..ak.len() {
+                let found = false
+                for j in 0..bk.len() {
+                    if bk.get(j) == ak.get(i) { found = cf_eq(av.get(i), bv.get(j)); break }
+                }
+                if !found { return false }
+            }
+            true
+        },
+        (.List { items: ai }, .List { items: bi }) => {
+            if ai.len() != bi.len() { return false }
+            for i in 0..ai.len() { if !cf_eq(ai.get(i), bi.get(i)) { return false } }
+            true
+        },
+        (.Number { value: an }, .Number { value: bn }) => {
+            if an.text == bn.text { return true }
+            match ((try std.num.parse_f64(an.text)).ok(), (try std.num.parse_f64(bn.text)).ok()) {
+                (.Some(x), .Some(y)) => x == y,
+                _ => false,
+            }
+        },
+        _ => a == b,
+    }
+}
+fn cf_opt_eq(a: Option<std.json.Value>, b: Option<std.json.Value>) -> bool {
+    match (a, b) { (.Some(x), .Some(y)) => cf_eq(x, y), (.None, .None) => true, _ => false }
+}
+fn cf_is_alpha(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for b in std.bytes.of_str(s) { if !((b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)) { return false } }
+    true
+}
+fn cf_parse(args: [str]) -> CfOpt needs { std.sys.Stdio } fails { CfFault } {
+    let o = CfOpt { reference: "", candidate: "", view: "lit", art: false, matched: false, allow_legacy: false, limit: .None }
+    let pos: Vec<str> = []
+    let i: u64 = 0
+    let options = true
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if options && a == "--" { options = false; continue }
+        if options && (a == "-h" || a == "--help") {
+            let _ = try { std.sys.Stdio.write_out(std.bytes.of_str("${CF_USAGE}\n"))? } catch { std.sys.IoError { .. } => () }
+            fail cf_fault("", 0)
+        }
+        if !options || !a.starts_with("-") || a == "-" { pos.push(a); continue }
+        if a == "--art" { o.art = true; continue }
+        if a == "--matched" { o.matched = true; continue }
+        if a == "--allow-legacy" { o.allow_legacy = true; continue }
+        let val = if a.starts_with("--view=") { a[7..a.len()].clone() }
+            else if a.starts_with("--limit=") { a[8..a.len()].clone() }
+            else if a == "--view" || a == "--limit" {
+                if i >= args.len() { fail cf_fault("expected one argument after $a", 2) }
+                let v = args[i].clone(); i += 1; v
+            } else { fail cf_fault("unrecognized argument: $a", 2) }
+        if a.starts_with("--view") { o.view = val }
+        else {
+            match (try std.num.parse_f64(val)).ok() {
+                .Some(x) => o.limit = .Some(x),
+                .None => fail cf_fault("invalid limit value: '$val'", 2),
+            }
+        }
+    }
+    if pos.len() != 2 { fail cf_fault("expected REFERENCE and CANDIDATE folders", 2) }
+    o.reference = pos[0].clone()
+    o.candidate = pos[1].clone()
+    if !cf_is_alpha(o.view) || (o.limit is .Some(x) && !(x >= 0.0 && x <= 255.0)) {
+        fail cf_fault("expected a view name and an optional limit between 0 and 255", 2)
+    }
+    o
+}
+
+fn cf_val(xs: [f32], prev: [f32], mode: u8, i: u64) -> f32 {
+    if mode == 0 { return xs[i].abs() }
+    if mode == 1 { let d = xs[i]; return d * d }
+    let d = xs[i] - prev[i]
+    d * d
+}
+// NumPy's float32 pairwise sum, so mean and rms print the same numbers.
+fn cf_sum(xs: [f32], prev: [f32], mode: u8, start: u64, n: u64) -> f32 {
+    if n < 8 {
+        let s: f32 = 0.0
+        for i in 0..n { s += cf_val(xs, prev, mode, start + i) }
+        return s
+    }
+    if n <= 128 {
+        let r: [f32; 8] = [cf_val(xs, prev, mode, start), cf_val(xs, prev, mode, start + 1), cf_val(xs, prev, mode, start + 2), cf_val(xs, prev, mode, start + 3), cf_val(xs, prev, mode, start + 4), cf_val(xs, prev, mode, start + 5), cf_val(xs, prev, mode, start + 6), cf_val(xs, prev, mode, start + 7)]
+        let i: u64 = 8
+        let limit: u64 = n - n % 8
+        while i < limit {
+            r[0] += cf_val(xs, prev, mode, start + i); r[1] += cf_val(xs, prev, mode, start + i + 1)
+            r[2] += cf_val(xs, prev, mode, start + i + 2); r[3] += cf_val(xs, prev, mode, start + i + 3)
+            r[4] += cf_val(xs, prev, mode, start + i + 4); r[5] += cf_val(xs, prev, mode, start + i + 5)
+            r[6] += cf_val(xs, prev, mode, start + i + 6); r[7] += cf_val(xs, prev, mode, start + i + 7)
+            i += 8
+        }
+        let s: f32 = ((r[0] + r[1]) + (r[2] + r[3])) + ((r[4] + r[5]) + (r[6] + r[7]))
+        while i < n { s += cf_val(xs, prev, mode, start + i); i += 1 }
+        return s
+    }
+    let n2: u64 = n / 2
+    let half: u64 = n2 - n2 % 8
+    cf_sum(xs, prev, mode, start, half) + cf_sum(xs, prev, mode, start + half, n - half)
+}
+fn cf_path(cwd: str, p: str) -> str {
+    if p.starts_with("/") || cwd == "" { p.clone() } else { std.path.join(cwd, p) }
+}
+fn cf_read(path: str) -> str needs { std.sys.Fs } fails { CfFault } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fail cf_fault("cannot read $path", 1),
+        std.Malformed { .. } => fail cf_fault("invalid UTF-8 in $path", 1),
+    }
+}
+fn cf_report(cwd: str, folder: str) -> std.json.Value needs { std.sys.Fs } fails { CfFault } {
+    let path = std.path.join(folder, "report.json")
+    let raw = cf_read(cf_path(cwd, path))?
+    try { std.json.Value.parse(raw)? } catch { e => fail cf_fault("$path is not valid JSON: $e", 1) }
+}
+fn cf_load(path: str, what: str) -> image.Image needs { std.sys.Fs } fails { CfFault } {
+    let bytes = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail cf_fault("cannot read $path", 1),
+    }
+    try { image.decode(bytes, image.Caps.default())? } catch { e => fail cf_fault("cannot decode $what ($path): $e", 1) }
+}
+fn cf_frame_name(view: str, i: u64) -> str {
+    let digits = std.text.show(i)
+    let out = "$view-"
+    for _ in 0..(if digits.len() < 4 { 4 - digits.len() } else { 0 }) { out.push("0") }
+    out.push(digits)
+    out.push(".png")
+    out
+}
+fn cf_nodes(frame: std.json.Value, i: u64) -> Set<str> fails { CfFault } {
+    let cov = match cf_get(frame, "coverage") { .Some(x) => x, .None => fail cf_fault("--matched needs actor coverage at frame $i", 2) }
+    let subs = match cf_get(cov, "subjects") { .Some(x) => x, .None => fail cf_fault("--matched needs actor coverage at frame $i", 2) }
+    if !subs.is_array() { fail cf_fault("--matched needs actor coverage at frame $i", 2) }
+    let out = Set.new<str>()
+    for row in items(subs) {
+        let name = match cf_get(row, "node") { .Some(x) => x.as_str() ?? "", .None => "" }
+        if name == "" { fail cf_fault("coverage subject is missing node", 1) }
+        let _ = out.insert(name)
+    }
+    out
+}
+
+fn cf_compare(o: CfOpt, cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CfFault } {
+    let ref = cf_report(cwd, o.reference)?
+    let cand = cf_report(cwd, o.candidate)?
+    if at(ref, "incomplete").as_bool() == .Some(true) || at(cand, "incomplete").as_bool() == .Some(true) {
+        fail cf_fault("incomplete capture, run blood-3d capture again", 2)
+    }
+    let checked = cf_has(ref, "imageSha256") && cf_has(cand, "imageSha256")
+    if !checked && !o.allow_legacy {
+        fail cf_fault("missing PNG digests, recapture or pass --allow-legacy for old reports", 2)
+    }
+    if o.matched {
+        let sizes_ok = cf_has(ref, "sceneSizes") && cf_has(cand, "sceneSizes")
+            && at(ref, "sceneSizes").len() == at(ref, "frames").len() && at(cand, "sceneSizes").len() == at(cand, "frames").len()
+        if !checked || !sizes_ok {
+            fail cf_fault("--matched needs captures with PNG digests and per-frame scene sizes", 2)
+        }
+        for key in ["replaySha256", "checkpointSha256", "motion", "browser", "renderer", "flags", "quality", "colorBuffer", "dpr", "viewport", "width", "height", "sceneSizes", "hud"] {
+            if !cf_has(ref, key) || !cf_has(cand, key) || !cf_eq(at(ref, key), at(cand, key)) {
+                fail cf_fault("--matched needs matching $key", 2)
+            }
+        }
+        if !cf_opt_eq(cf_get(ref, "omit"), cf_get(cand, "omit")) {
+            fail cf_fault("--matched needs matching omit settings", 2)
+        }
+        if word(cand, "quality") == "auto" { fail cf_fault("--matched needs a fixed quality preset", 2) }
+    }
+    let tv = items(at(cand, "viewport"))
+    let rv = items(at(ref, "viewport"))
+    if tv.len() != 2 || rv.len() != 2 { fail cf_fault("invalid viewport in report", 1) }
+    let w: u64 = tv[0].as_u64() ?? 0
+    let h: u64 = tv[1].as_u64() ?? 0
+    if w == 0 || h == 0 { fail cf_fault("invalid viewport in report", 1) }
+    let scale: u64 = (rv[0].as_u64() ?? 0) / w
+    if scale < 1 || rv[0].as_u64() != .Some(w * scale) || rv[1].as_u64() != .Some(h * scale) {
+        fail cf_fault("the reference viewport must be the same size or an integer multiple", 2)
+    }
+    let rh = (cf_get(ref, "hud") ?? std.json.Value.Null).as_bool() ?? true
+    let th = (cf_get(cand, "hud") ?? std.json.Value.Null).as_bool() ?? true
+    if rh != th { fail cf_fault("use matching HUD settings", 2) }
+    let clip = cf_get(cand, "clip") ?? obj().put("x", count(0)).put("y", count(0)).put("width", count(w)).put("height", count(h)).done()
+    let ref_clip = cf_get(ref, "clip") ?? obj().put("x", count(0)).put("y", count(0)).put("width", count(w * scale)).put("height", count(h * scale)).done()
+    let (ck, cv) = match clip { .Object { keys: keys, values: values } => (keys, values), _ => fail cf_fault("the clips cover different areas", 2) }
+    let (rk, rv) = match ref_clip { .Object { keys: keys, values: values } => (keys, values), _ => fail cf_fault("the clips cover different areas", 2) }
+    if ck.len() != rk.len() { fail cf_fault("the clips cover different areas", 2) }
+    for i in 0..ck.len() {
+        let want = (cv.get(i).as_u64() ?? 0) * scale
+        let ok = false
+        for j in 0..rk.len() {
+            if rk.get(j) == ck.get(i) && (rv.get(j).as_u64() ?? std.u64.MAX) == want { ok = true; break }
+        }
+        if !ok { fail cf_fault("the clips cover different areas", 2) }
+    }
+    for i in 0..ck.len() {
+        if ck.get(i) == "width" { w = cv.get(i).as_u64() ?? 0 }
+        if ck.get(i) == "height" { h = cv.get(i).as_u64() ?? 0 }
+    }
+    if w == 0 || h == 0 { fail cf_fault("the clips cover different areas", 2) }
+    let rlist = items(at(ref, "frames"))
+    let clist = items(at(cand, "frames"))
+    if clist.len() == 0 || rlist.len() != clist.len() {
+        fail cf_fault("frame counts must match", 2)
+    }
+    let rows: Vec<std.json.Value> = []
+    let previous: Vec<f32> = []
+    let has_previous = false
+    let has_camera = true
+    let worst: f32 = 0.0
+    let block_f: f32 = (scale * scale).to_f32()
+    for i in 0..rlist.len() {
+        let a = rlist[i]
+        let b = clist[i]
+        let atick = match cf_get(a, "tick") { .Some(x) => x, .None => fail cf_fault("frame $i is missing tick", 1) }
+        let btick = match cf_get(b, "tick") { .Some(x) => x, .None => fail cf_fault("frame $i is missing tick", 1) }
+        let agame = match cf_get(a, "game") { .Some(x) => x, .None => fail cf_fault("frame $i is missing game", 1) }
+        let bgame = match cf_get(b, "game") { .Some(x) => x, .None => fail cf_fault("frame $i is missing game", 1) }
+        if !cf_eq(atick, btick) || !cf_eq(agame, bgame) { fail cf_fault("frame $i has a different tick or game state", 2) }
+        if !o.art {
+            let ah = match cf_get(a, "hash") { .Some(x) => x, .None => fail cf_fault("frame $i is missing hash", 1) }
+            let bh = match cf_get(b, "hash") { .Some(x) => x, .None => fail cf_fault("frame $i is missing hash", 1) }
+            if !cf_eq(ah, bh) { fail cf_fault("frame $i has a different pose hash", 2) }
+            if !cf_opt_eq(cf_get(a, "sprite_hash"), cf_get(b, "sprite_hash")) { fail cf_fault("frame $i has a different sprite hash", 2) }
+        }
+        if o.matched && o.view == "absent" {
+            let left = cf_nodes(a, i)?
+            let right = cf_nodes(b, i)?
+            let same = left.len() == right.len()
+            if same { for n in left.items_view() { if !right.contains(n.clone()) { same = false; break } } }
+            if !same { fail cf_fault("--matched needs matching omitted actors at frame $i", 2) }
+        }
+        if cf_has(a, "camera") && cf_has(b, "camera") {
+            if !cf_eq(at(a, "camera"), at(b, "camera")) { fail cf_fault("frame $i has a different camera", 2) }
+        } else {
+            has_camera = false
+            if o.matched { fail cf_fault("--matched needs camera data at frame $i", 2) }
+        }
+        let frame = cf_frame_name(o.view, i)
+        for folder in [o.reference.clone(), o.candidate.clone()] {
+            let report = if folder == o.reference { ref.clone() } else { cand.clone() }
+            if !cf_has(report, "imageSha256") { continue }
+            let hashes = at(report, "imageSha256")
+            let digest = (cf_get(hashes, frame.clone()) ?? std.json.Value.Null).as_str() ?? ""
+            if digest == "" { fail cf_fault("$folder/$frame was not captured in this run", 2) }
+            let shown = std.path.join(folder.clone(), frame.clone())
+            let full = std.path.join(cf_path(cwd, folder), frame.clone())
+            let actual = try { std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(full)?)) } catch { std.sys.IoError { .. } => "" }
+            if actual != digest { fail cf_fault("$shown is missing or changed since capture", 2) }
+        }
+        let orig = cf_load(std.path.join(cf_path(cwd, o.reference), frame), "reference frame")?
+        let cur = cf_load(std.path.join(cf_path(cwd, o.candidate), frame), "candidate frame")?
+        if orig.w.to_u64() != w * scale || orig.h.to_u64() != h * scale || cur.w.to_u64() != w || cur.h.to_u64() != h {
+            fail cf_fault("$frame size disagrees with its report", 2)
+        }
+        let ow = orig.w.to_u64()
+        let cw = cur.w.to_u64()
+        let delta: Vec<f32> = Vec.with_capacity(w * h * 3)
+        for y in 0..h {
+            for x in 0..w {
+                let sr: f32 = 0.0
+                let sg: f32 = 0.0
+                let sb: f32 = 0.0
+                for dy in 0..scale {
+                    for dx in 0..scale {
+                        let idx = ((y * scale + dy) * ow + x * scale + dx) * 4
+                        sr += orig.pixels[idx].to_f32()
+                        sg += orig.pixels[idx + 1].to_f32()
+                        sb += orig.pixels[idx + 2].to_f32()
+                    }
+                }
+                let ci = (y * cw + x) * 4
+                delta.push(cur.pixels[ci].to_f32() - sr / block_f)
+                delta.push(cur.pixels[ci + 1].to_f32() - sg / block_f)
+                delta.push(cur.pixels[ci + 2].to_f32() - sb / block_f)
+            }
+        }
+        let n: u64 = delta.len()
+        let total: f32 = n.to_f32()
+        let mean = cf_sum(delta, previous, 0, 0, n) / total
+        let rms = (cf_sum(delta, previous, 1, 0, n) / total).sqrt()
+        let peak: f32 = 0.0
+        let changed: u64 = 0
+        for p in 0..w * h {
+            let m = std.f32.max(delta[p * 3].abs(), std.f32.max(delta[p * 3 + 1].abs(), delta[p * 3 + 2].abs()))
+            if m > 0.0 { changed += 1 }
+            peak = std.f32.max(peak, m)
+        }
+        let row = obj().put("tick", atick).put("mean", std.json.Value.from_f64(mean.to_f64())).put("peak", std.json.Value.from_f64(peak.to_f64())).put("rms", std.json.Value.from_f64(rms.to_f64())).put("changed", count(changed))
+        if has_previous {
+            let motion = (cf_sum(delta, previous, 2, 0, n) / total).sqrt()
+            row = (move row).put("motionRms", std.json.Value.from_f64(motion.to_f64()))
+        }
+        rows.push((move row).done())
+        worst = std.f32.max(worst, peak)
+        previous = move delta
+        has_previous = true
+    }
+    let result = (move obj().put("scale", count(scale)).put("cameraChecked", flag(has_camera)).put("imagesChecked", flag(checked)).put("settingsChecked", flag(o.matched)).put("frames", list(move rows))).done()
+    let pretty = try { std.json.format_pretty(result.encode())? } catch { e => fail cf_fault("cannot format output: $e", 1) }
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$pretty\n"))? } catch { std.sys.IoError { .. } => fail cf_fault("cannot write output", 1) }
+    if o.limit is .Some(limit) && worst.to_f64() > limit { return 1 }
+    0
+}
+
+fn cf_run(args: [str], cwd: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { CfFault } {
+    let o = cf_parse(args)?
+    cf_compare(o, cwd)?
+}
+
+pub fn compare_frames_main(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let cwd = std.sys.Env.var("B3D_CWD") ?? ((try std.sys.Fs.resolve(".")).ok() ?? ".")
+    match (try cf_run(args, cwd)) {
+        .Ok(code) => code,
+        .Err(e) => { if e.says != "" { std.sys.Stdio.eprintln("compare-frames: ${e.says}") }; e.code },
+    }
+}
