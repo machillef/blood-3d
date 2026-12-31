@@ -80,7 +80,7 @@ build/blood-3d capture dist/tempest.html build/pick --native build/tempest \
   --keys "1 _, 2 @0.263:0.536, 4 @0.263:0.536:left, 100" --at 3,4,7,107
 ```
 
-The optional comparison script uses NumPy and Pillow. It checks the
+The [Blood comparison tool](../core/src/compare_frames.blood) checks the
 framing, pose and game state before reporting errors in displayed RGB
 units. For new artwork use `--art` to allow pose changes. Older games
 may omit camera data. Check `cameraChecked` in the report. A larger

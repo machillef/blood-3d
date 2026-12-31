@@ -38,7 +38,7 @@ error; documentation-only changes print `none`.
 | --- | --- |
 | `app/` | App Blood tests and CLI/MCP replay |
 | `games/` | Example Blood tests; Starter also selects template and smoke |
-| `web/`, `pack/`, frame capture, comparison or renderer tests and their shared scenes | Starter smoke |
+| `web/`, `pack/`, web builds, frame comparison or WebGL tests | Starter smoke and web build checks |
 | `tests/quality/` | Auto model |
 | Project generator or its tests | Template tests |
 | Core, workspace or other inputs | All Blood tests, model, selection, template, replay and smoke |
@@ -59,7 +59,8 @@ driver. Every other run leaves them out with `--skip-tag program`. After a
 build, one can run alone: `tools/build.sh test core/ -k "the lens keeps"`.
 Set `B3D` to test another binary.
 
-`tools/verify --smoke` builds a fresh offline Starter and runs six
+`tools/verify --smoke` tests [web build and rollback](../core/src/build_web_tests.blood),
+builds a fresh offline Starter and runs six
 [renderer tests](../core/src/webgl_tests.blood): one missing draw at tick 11
 with unchanged pose, matching the omitted actor across captures, and
 refusing a stale frame on failed relighting, checking one application
@@ -132,13 +133,13 @@ tools/build.sh test core/src/verify_tests.blood
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test --skip-tag program
 tools/verify --model
 tools/build.sh test core/src/new_game_tests.blood
-python3 tests/verify_consumer.py
+BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_tests.blood --timeout 900
 ```
 
 These are the headless CI checks. Check the number of executed tests.
 A narrow Blood selection can miss callers. The first two commands
 need no native SDK. The consumer test needs native build tools, X11
-headers, `wasm-ld`, Git, Python 3.11+ and access to the pinned downloads.
+headers, `wasm-ld`, Git and access to the pinned downloads.
 It [registers the MCP server](mcp.md) for four clients in the new game,
 upgrades an older entry and calls the registered command with full and
 read-only access. `--browser` plays the game in Chrome through `play`.
@@ -147,7 +148,8 @@ The consumer test seeds a submodule from **committed HEAD** in a new
 directory outside the checkout. Commit changes you want to exercise there.
 It checks the gitlink and lock, compiles the scene tools and both game
 hosts, and verifies CLI and MCP agreement on validation and a rejected
-edit. It creates a GLB, adds it to the game, plays a native win and
+edit. It creates a GLB, checks that saved copies of the scene still
+reference that model through relative, absolute and linked paths, plays a native win and
 decodes the offline bundle to compare the compiled Wasm, scene and asset
 with their directory counterparts. Browser execution is a
 separate check. No downstream repository participates in CI.
@@ -198,20 +200,21 @@ tools/verify --program
 tools/build.sh test core/src/window_tests.blood --timeout 600
 ```
 
-`play`, `capture` and the browser tests need only Chrome or Chromium. Set
-`B3D_CHROME` to choose the executable. Use a Python environment
-with NumPy and Pillow for image comparison. Desktop Chrome can use
+`play`, `capture` and the browser tests use Chrome or Chromium. Set
+`B3D_CHROME` to choose the executable. The live and shared browser tests
+also use Xvfb and xdotool. Desktop Chrome can use
 `B3D_HEADED=1` with a display. Headless defaults to SwiftShader.
 Record the renderer from the report when comparing runs.
 
 ```sh
 tools/verify --webgl
 tools/verify --host
-python3 tests/verify_consumer.py --browser
+BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blood --tag consumer_play --timeout 900
 ```
 
-`--browser play`, `explore`, `live`, `share`, `trace` or `host` runs one part of
-the browser checks without the headless ones, as CI does. Plain `--browser` runs everything.
+Replace `consumer_play` with `consumer_explore`, `consumer_live`, `consumer_share`,
+`consumer_trace` or `consumer_host` for the other CI jobs. Each builds a fresh
+external game. `tools/verify --pre-pr --browser` runs all six plus the headless checks and smoke.
 
 For changes to sprites, also run the [Sunfin checks](sprites.md#sunfin).
 They cover a standalone 2D canvas and a mixed 3D/sprite frame, including
@@ -228,9 +231,9 @@ the first draw after a WebGL context reset.
   and the host mixer with synthetic PCM. Tempest compares a strike with
   native. The renderer suite uses small
   generated scenes and the starter Wasm to sample the displayed pixels.
-- `--browser` first compares the generated game with native at five
+- `consumer_play` compares the generated game with native at five
   offsets. It also checks that a state-only run cannot reuse old PNGs.
-  Then it uses [a small fixture](../tests/probe.blood) with the same
+  `consumer_trace` and `consumer_host` use [a small fixture](../tests/probe.blood) with the same
   public entry points. A button changes focus. A pointer projected onto
   the deck creates a shock wave and a checkpoint. The test uses the
   real scene, a generated textured GLB, lights, a silhouette and water.

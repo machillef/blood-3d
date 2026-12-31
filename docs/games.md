@@ -145,9 +145,14 @@ Run one web build at a time per workspace. All games share `build/b3d-pack`.
 Read the JSON on stdout and check the exit status. Success reports
 `mode` (`build` or `repack`), `directory`, `html` and `htmlSha256`.
 With `B3D_DIR_ONLY=1` the last two are `null` and any old HTML is untouched.
-If a rename fails or the script catches `HUP`, `INT` or `TERM` during
-publication, it restores the previous outputs. An interrupted first
-publication leaves neither a directory nor an offline page.
+Before publication, `HUP`, `INT` or `TERM` received by the Blood script
+stops the build with `interrupted` and leaves the published game untouched.
+Send signals to the process group: `blood run` only forwards `TERM` reliably.
+Once renames begin, the script finishes publication or rolls back a failed
+rename. The offline page is replaced last. If the old bundle cannot be
+restored, the script keeps the staging directory and prints its path to stderr.
+After upgrading from the shell builder, build once without `--repack` to
+write the new fingerprint.
 On failure, `error.code` describes the problem. Fix a missing asset and
 retry. For `stale_build`, run the normal web build. It always compiles
 and records the package, workspace sources (including new files), lock,
