@@ -45,7 +45,7 @@ priv fn meshopt_view(root: std.json.DocNode, bin: [u8], v: std.json.DocNode, x: 
     }
     let start = natural(x, "byteOffset", what, .Some(0))?
     let end = start + natural(x, "byteLength", what, .None)?
-    if natural(x, "buffer", what, .None)? != 0 || end > bin.len() {
+    if end > bin.len() {
         fail broken("$what: meshopt stream must be inside the GLB binary buffer")
     }
     let mode: u32 = match (if x.get("mode") is .Some(m) { m.as_str() ?? "" } else { "" }) {
@@ -62,17 +62,26 @@ priv fn meshopt_view(root: std.json.DocNode, bin: [u8], v: std.json.DocNode, x: 
     move data
 }
 
-fn glb_streams(root: std.json.DocNode, bin: [u8], required: [str]) -> GlbStreams from { bin } fails { Fault } {
+fn glb_streams(root: std.json.DocNode, bin: [u8], required: Vec<str>) -> GlbStreams from { bin } fails { Fault } {
     let s = GlbStreams { bin, size: bin.len(), views: Map.new(), attributes: Map.new(), uses: Map.new(), shared: Map.new(), remaining: DECODE_LIMIT }
     let (ext, khr) = (false, false)
     for i in 0..size_of(root, "bufferViews") {
         let v = element(member(root, "bufferViews")?, i)?
         let .Some(extensions) = v.get("extensions") else { continue }
+        if extensions.get(EXT_MESHOPT).is_some() && extensions.get(KHR_MESHOPT).is_some() {
+            fail broken("bufferView $i specifies both meshopt extensions")
+        }
         for codec in [EXT_MESHOPT, KHR_MESHOPT] {
             let .Some(x) = extensions.get(codec) else { continue }
-            if s.views.get_view(i).is_some() { fail broken("bufferView $i specifies both meshopt extensions") }
             if s.views.len() == 0 { s.size = embedded_size(root, bin, codec)? }
             let what = "bufferView $i ($codec)"
+            // A separate optional stream is unavailable offline. Use its
+            // ordinary embedded view, checking the range before accepting it.
+            if natural(x, "buffer", what, .None)? != 0 {
+                if required.contains(codec) { fail broken("$what: required meshopt data must be embedded") }
+                let _ = s.section(root, i)?
+                continue
+            }
             let size = natural(v, "byteLength", what, .None)?
             s.reserve(size, what)?
             let data = meshopt_view(root, bin[..s.size], v, x, size, what)?
@@ -91,6 +100,22 @@ fn glb_streams(root: std.json.DocNode, bin: [u8], required: [str]) -> GlbStreams
             let mode = natural(p, "mode", DRACO, .Some(4))?
             if mode != 4 && mode != 5 { fail broken("mesh $i part $j: Draco needs triangles or a triangle strip") }
             let id = natural(d, "bufferView", DRACO, .None)?
+            let v = element(member(root, "bufferViews")?, id)?
+            if s.views.get_view(id).is_none() && natural(v, "buffer", DRACO, .None)? != 0 {
+                if required.contains(DRACO) { fail broken("mesh $i part $j: required Draco data must be embedded") }
+                s.size = embedded_size(root, bin, DRACO)?
+                // Unbacked accessors normally mean zeroes. They cannot
+                // replace missing compressed geometry.
+                let mapping = member(d, "attributes")?
+                let it = mapping.fields()
+                while it.next(mapping) is .Some(field) {
+                    let a = natural(member(p, "attributes")?, field.key_str(), DRACO, .None)?
+                    if element(member(root, "accessors")?, a)?.get("bufferView").is_none() {
+                        fail broken("mesh $i part $j: no embedded Draco fallback for accessor $a")
+                    }
+                }
+                continue
+            }
             let uses = s.uses.lookup(id) ?? 0
             s.uses.insert(id, uses + 1)
         }
@@ -118,8 +143,62 @@ priv fn draco_count(data: [u8], mut at: u64) -> u64 fails { Fault } {
     fail broken("truncated or invalid Draco count")
 }
 
-priv fn draco_mesh(data: [u8], faces: u64, points: u64, fields: u64, what: str) -> blood_draco.DecodedMesh fails { Fault } {
+// Only walk length-prefixed framing. Needle decodes every field, including
+// those absent from the primitive's mapping. No entropy or geometry decoding
+// belongs here. For entropy-coded connectivity the field table offset isn't
+// known without decoding: each possible field needs at least six bytes and
+// can contain at most sixteen components.
+priv fn draco_components(data: [u8], mut at: u64, faces: u64, points: u64, layers: u64) -> u64 fails { Fault } {
+    let surface = data[8] == 1
+    if surface {
+        if data[11] == 2 { return (data.len() - at) / 6 * 16 }
+        let _ = draco_count(data, mut at)? // connectivity symbols
+        let _ = draco_count(data, mut at)? // splits
+        let events = draco_count(data, mut at)?
+        if events > faces { fail broken("invalid Draco split count") }
+        for _ in 0..events * 2 { let _ = draco_count(data, mut at)? }
+        at += (events + 7) / 8
+        // Connectivity bits, face starts, then one seam stream per layer.
+        for i in 0..layers + 2 {
+            if i > 0 { at += 1 }
+            let size = draco_count(data, mut at)?
+            at += size
+        }
+    } else {
+        if at >= data.len() { fail broken("truncated Draco indices") }
+        if data[at] == 0 { return (data.len() - at) / 6 * 16 }
+        at += 1
+        if points >= 65536 && points < 2097152 {
+            for _ in 0..faces * 3 { let _ = draco_count(data, mut at)? }
+        } else {
+            at += faces * 3 * (if points < 256 { 1 } else if points < 65536 { 2 } else { 4 })
+        }
+    }
+    if at >= data.len() { fail broken("missing Draco field table") }
+    let groups = data[at].to_u64()
+    at += 1
+    if surface { at += groups * 3 }
+    let (fields, lanes) = (0u64, 0u64)
+    for _ in 0..groups {
+        let count = draco_count(data, mut at)?
+        fields += count
+        if fields > 32 { fail broken("Draco field table exceeds the decoder working budget") }
+        for _ in 0..count {
+            if at + 4 > data.len() { fail broken("truncated Draco field") }
+            lanes += data[at + 2].to_u64()
+            at += 4
+            let _ = draco_count(data, mut at)? // unique ID
+        }
+        at += count // coding method for each field
+    }
+    lanes
+}
+
+priv fn draco_mesh(data: [u8], faces: u64, points: u64, what: str) -> blood_draco.DecodedMesh fails { Fault } {
     if data.len() < 14 || !data[..5].eq(b"DRACO") { fail broken("$what: damaged Draco header") }
+    if data[5] != 2 || data[6] != 2 || data[7] != 1 || data[8] > 1 || (data[10] & 128) != 0 {
+        fail broken("$what: expected a Draco 2.2 mesh without metadata")
+    }
     let at = if data[8] == 0 { 11u64 } else { 12u64 }
     let first = draco_count(data, mut at)?
     let second = draco_count(data, mut at)?
@@ -127,22 +206,30 @@ priv fn draco_mesh(data: [u8], faces: u64, points: u64, fields: u64, what: str) 
     if data[8] == 0 {
         if first != faces || second != points { fail broken("$what: sequential Draco face or point count disagrees with its accessor") }
     } else {
-        if second != faces || at >= data.len() { fail broken("$what: invalid Draco surface or face count") }
+        if second != faces || at >= data.len() || (data[11] != 0 && data[11] != 2) { fail broken("$what: invalid Draco surface or face count") }
         layers = data[at].to_u64()
+        at += 1
     }
-    // Estimate corner tables, seam layers, point maps and attribute deltas.
-    if layers > 16 || faces * (128 + layers * 64) + points * (64 + fields * 32) > 268435456 {
+    // A split surface may have a distinct row at every corner. Its actual
+    // point count isn't known until the connectivity has been read.
+    let rows = if data[8] == 0 { points } else { faces * 3 }
+    let lanes = draco_components(data, mut at, faces, points, layers)?
+    if layers > 16 || faces * (128 + layers * 64) + rows * (64 + lanes * 8) > 268435456 {
         fail broken("$what: Draco surface exceeds the decoder working budget")
     }
     let .Some(mesh) = blood_draco.decode(data, faces) else { fail broken("$what: damaged or unsupported Draco 2.2 mesh") }
+    if mesh.fields.len() > 32 { fail broken("$what: Draco field table exceeds the decoder working budget") }
     move mesh
 }
 
+@derive(Copy)
 priv struct DracoField { id: u64, uid: u64, component: u32, lanes: u64, stride: u64 }
 
 fn GlbStreams.draco(mut s: GlbStreams, root: std.json.DocNode, p: std.json.DocNode, attrs: std.json.DocNode, points: u64, corners: u64, what: str) -> Option<Vec<u32>> fails { Fault } {
     let .Some(extensions) = p.get("extensions") else { return .None }
     let .Some(d) = extensions.get(DRACO) else { return .None }
+    let view_id = natural(d, "bufferView", DRACO, .None)?
+    let .Some(uses) = s.uses.lookup(view_id) else { return .None }
     if points == 0 || corners == 0 || corners % 3 != 0 || corners > 3000000 {
         fail broken("$what: expected up to one million Draco triangles")
     }
@@ -173,10 +260,9 @@ fn GlbStreams.draco(mut s: GlbStreams, root: std.json.DocNode, p: std.json.DocNo
         s.reserve(points * bytes * lanes, what)?
         requests.push(DracoField { id, uid, component: component.to_u32(), lanes, stride: bytes * lanes })
     }
-    let view_id = natural(d, "bufferView", DRACO, .None)?
     let mesh = if s.shared.remove(view_id) is .Some(previous) { move previous } else {
         let data = s.section(root, view_id)?
-        draco_mesh(data, corners / 3, points, mapping.len(), what)?
+        draco_mesh(data, corners / 3, points, what)?
     }
     if mesh.points != points || mesh.indices.len() != corners { fail broken("$what: Draco counts disagree with the accessors") }
     for v in mesh.indices { if v >= limit { fail broken("$what: Draco index $v does not fit its accessor") } }
@@ -193,7 +279,6 @@ fn GlbStreams.draco(mut s: GlbStreams, root: std.json.DocNode, p: std.json.DocNo
         if !mesh.write(field, r.component, r.lanes, r.stride, mut bytes) { fail broken("$what: Draco attribute ${r.uid} disagrees with accessor ${r.id}") }
         s.attributes.insert(r.id, move bytes)
     }
-    let uses = s.uses.lookup(view_id) ?? 1
     if uses > 1 {
         let indices = mesh.indices.clone()
         s.uses.insert(view_id, uses - 1)

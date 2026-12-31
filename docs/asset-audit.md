@@ -47,16 +47,21 @@ Loading does not require an encoder, network access, a worker or a disk cache.
   meshes (sequential and Edgebreaker). Attribute IDs come from the
   extension's mapping. Other attributes can use ordinary or Meshopt
   views. A sequential mesh may have unreferenced points.
-- A supported extension takes precedence over fallback data. A damaged
-  stream fails the load with `bad_glb`. `KHR_mesh_quantization` uses
+- An embedded stream takes precedence over fallback data. A damaged
+  stream fails the load with `bad_glb`. When an optional stream lives
+  in a separate buffer the loader uses the ordinary embedded fallback.
+  No external buffer is fetched. `KHR_mesh_quantization` uses
   the same integer and normalization rules with or without compression.
   Existing limits still apply: four skin influences per vertex, no sparse
   accessors and no morph target playback. Export writes ordinary GLB.
 - Allow up to 128 MiB per file for decoded Meshopt views and Draco
   outputs together (including 32-bit indices). Each Draco primitive is
-  limited to one million triangles, 32 mapped attributes, 16 seam layers
-  and a 256 MiB working-size estimate based on faces, points, attributes
-  and layers. These checks bound expansion separately from the preset's
+  limited to one million triangles, 32 fields, 16 seam layers and a
+  256 MiB working-size estimate. The estimate includes fields omitted
+  from the mapping. For entropy-coded sequential indices and context-coded
+  Edgebreaker connectivity, the field table cannot be located without
+  decoding. A conservative bound from the stream length can reject large
+  files of these subtypes. These checks bound expansion separately from the preset's
   triangle and texture budgets. They do not cap total process memory.
 
 `source` checks the supplied bytes. A complete source check can still

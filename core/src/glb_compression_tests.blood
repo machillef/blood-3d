@@ -131,6 +131,39 @@ test "compressed GLB: a Draco strip already returns a face list" {
     assert m.triangles() == 4 && m.meshes[0].parts[0].verts == read_glb(bending_strip())?.meshes[0].parts[0].verts
 }
 
+test "compressed GLB: embedded fallbacks work offline when optional streams are external" {
+    let plain = bending_strip()
+    let original = read_glb(plain)?.meshes[0].parts[0].verts
+    let external = compressed_change(plain, "}],\"bufferViews\":[", "},{\"byteLength\":72,\"uri\":\"unavailable.bin\"}],\"bufferViews\":[")
+    for codec in [EXT_MESHOPT, KHR_MESHOPT, DRACO] {
+        let input = compressed_change(external, "\"buffers\":", "\"extensionsUsed\":[\"$codec\"],\"buffers\":")
+        let optional = if codec == DRACO {
+            let views = compressed_change(input, "],\"accessors\":[", ",{\"buffer\":1,\"byteLength\":72}],\"accessors\":[")
+            compressed_change(views, "\"mode\":5", "\"mode\":5,\"extensions\":{\"$codec\":{\"bufferView\":9,\"attributes\":{\"POSITION\":7}}}")
+        } else {
+            compressed_change(input, "\"byteLength\":72}", "\"byteLength\":72,\"extensions\":{\"$codec\":{\"buffer\":1,\"byteLength\":72,\"count\":6,\"byteStride\":12,\"mode\":\"ATTRIBUTES\"}}}")
+        }
+        assert read_glb(optional)?.meshes[0].parts[0].verts == original
+        let required = compressed_change(optional, "\"extensionsUsed\":", "\"extensionsRequired\":[\"$codec\"],\"extensionsUsed\":")
+        assert complaint(required).contains("embedded")
+    }
+}
+
+test "compressed GLB: the Draco working budget includes fields outside the mapping" {
+    // One referenced position and 32 unreferenced scalar fields. The stream
+    // is small enough for the decoder, but outside the engine field limit.
+    let data: Vec<u8> = [68,82,65,67,79,2,2,1,0,0,0,1,3,1,0,1,2,1,33,0,9,3,0,13]
+    for i in 0u8..32 { for b in [4u8,2,1,0,20+i] { data.push(b) } }
+    for _ in 0..33u64 { data.push(0) }
+    for v in [0.0f32,0.0,0.0, 2.0,0.0,0.0, 0.0,1.0,0.0] { data.push_u32_le(v.to_bits()) }
+    for _ in 0..96u64 { data.push(0) }
+    assert blood_draco.decode(data, 1).is_some()
+    let file = pack_glb("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"mesh\":0}],\"buffers\":[{\"byteLength\":${data.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":${data.len()}}],
+        \"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":3}],
+        \"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"extensions\":{\"$DRACO\":{\"bufferView\":0,\"attributes\":{\"POSITION\":13}}}}]}]}", data)
+    assert complaint(file).contains("working budget")
+}
+
 test "compressed GLB: reject invalid ranges, mismatched sizes and excessive expansion" {
     let mesh = compressed_strip(EXT_MESHOPT)
     let draco = compressed_strip(DRACO)
