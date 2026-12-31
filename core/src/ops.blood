@@ -19,7 +19,11 @@ pub fn Session.here() -> Session needs { std.sys.Env, std.sys.Fs } {
     s
 }
 
-pub struct Reply { pub data: std.json.Value, pub picture: Option<image.Image> = .None }
+pub struct Reply {
+    pub data: std.json.Value, pub picture: Option<image.Image> = .None
+    /// An engine failure with a completed source report still uses the error channel.
+    pub error_code: str = ""
+}
 
 pub fn folder(path: str) -> str { std.path.parent(path) ?? "" }
 
@@ -61,8 +65,22 @@ priv fn reads_only(name: str, args: std.json.Value) fails { Fault } {
 
 const WIDE: f32 = 16.0 / 9.0
 
-fn dispatch(mut s: Session, mut live: Live, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } fails { Fault } {
+fn dispatch(mut s: Session, mut live: Live, name: str, args: std.json.Value, validate_source: Option<fn([u8]) -> std.json.Value>) -> Reply needs { std.sys.Fs, std.sys.Clock, std.sys.Process, Gpu } fails { Fault } {
     if s.read_only { reads_only(name, args)? }
+    // The validator belongs to the host. Session is also part of the game's
+    // reloadable state, which must never contain a callback.
+    if name == "audit" && word(args, "scene").ends_with(".glb") && validate_source is .Some(check_source) {
+        fits(args, tool(name)?, "")?
+        let path = word(args, "scene")
+        // Use one snapshot even in a long-lived MCP session. Loading can
+        // normalize fields or reject the container altogether.
+        let bytes = std.sys.Fs.read(path) catch { _ => fail Fault { code: "no_file", says: "cannot read $path" } }
+        let source = obj().put("source", check_source(bytes).clone()).done()
+        let model = try { read_glb(bytes)? } catch { Fault { code, says, hint } => {
+            return Reply { data: merged(problem(code, "$path: $says", hint), source), error_code: code }
+        } }
+        return Reply { data: merged(audit_glb(path, model, word(args, "preset"))?, source) }
+    }
     if name != "play" { return run(mut s,name,args)? }
     fits(args,tool(name)?,"")?
     let root = (try std.sys.Fs.resolve(".")).ok() ?? ""

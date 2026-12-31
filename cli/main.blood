@@ -1,6 +1,23 @@
 /// The program entry point for blood-3d.
 namespace b3d_cli
 
+/// Validate only the supplied bytes. A model cannot request reads of other files.
+priv fn validate_source(bytes: [u8]) -> std.json.Value {
+    let report = gltf_validate.validate(bytes, [], gltf_validate.Options {})
+    let issues: Vec<std.json.Value> = []
+    for issue in report.issues {
+        let item = b3d.obj().put("code", b3d.text(issue.code)).put("severity", b3d.text(issue.severity.name()))
+            .put("message", b3d.text(issue.message))
+        if issue.offset is .Some(n) { item = (move item).put("offset", b3d.count(n)) }
+        else { item = (move item).put("pointer", b3d.text(issue.pointer)) }
+        issues.push((move item).done())
+    }
+    b3d.obj().put("errors", b3d.count(report.errors)).put("warnings", b3d.count(report.warnings))
+        .put("infos", b3d.count(report.infos)).put("hints", b3d.count(report.hints))
+        .put("partial", b3d.flag(report.partial)).put("cut", b3d.flag(report.is_truncated()))
+        .put("issues", b3d.list(move issues)).done()
+}
+
 priv fn serve_mcp(read_only: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Process, b3d.Gpu } {
     let session = b3d.Session.here()
     session.read_only = read_only
@@ -11,7 +28,7 @@ priv fn serve_mcp(read_only: bool) -> u8 needs { std.sys.Env, std.sys.Stdio, std
         // Close the open game on every way out.
         let ended = try {
             while runner.next(mut srv.protocol)? is .Some(event) {
-                srv.handle_event(mut session, mut live, move event)
+                srv.handle_event(mut session, mut live, move event, .Some(validate_source))
                 if !runner.flush(mut srv.protocol)? { break }
             }
         }
@@ -32,6 +49,6 @@ pub fn main() -> u8 {
             b3d_app.Card.close(card)
             return code
         }
-        b3d_app.run_cli()
+        b3d_app.run_cli(.Some(validate_source))
     }
 }

@@ -479,6 +479,7 @@ fn consumer_marker(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.te
     let _ = b.cli(["add", "build/marker.json", "--id", "marker", "--shape", r#"{"kind":"cylinder","radius":0.24,"height":1.4}"#, "--material", r##"{"color":"#278eaf"}"##])?
     let _ = b.cli(["export", "build/marker.json", "--out", "game/marker.glb"])?
     let audited = b.cli(["audit", "game/marker.glb"])?
+    assert(at(at(audited, "source"), "cut").as_bool() == .Some(false))
     let added = b.cli(["add", "game/scene.json", "--id", "beacon", "--position", "[-6,0,0]", "--shape", r##"{"kind":"model","file":"marker.glb"}"##])?
     std.test.assert_msg(at(audited, "pass").as_bool() == .Some(true) && at(added, "errors").as_u64() == .Some(0) && at(added, "warnings").as_u64() == .Some(0), "${audited.encode()} ${added.encode()}")
 }
@@ -610,7 +611,10 @@ test "consumer: external game, installer, upgrade and replay" {
         }
         let unknown = b.expect("${b.dir}/build.sh", [], 1, "", [("B3D_TARGET", "missing")])?
         assert unknown.stderr.contains("Unknown native target: missing")
-        let _ = b.expect("${b.dir}/build.sh", ["check"])?
+        let checked = js(b.expect("${b.dir}/build.sh", ["check", "--json", "--color", "never"])?.stdout)
+        assert(at(checked, "ok").as_bool() == .Some(true))
+        let focused = js(b.expect("${b.dir}/build.sh", ["check", "--json", "game/rules/"])?.stdout)
+        assert(whole(focused, "defs", 0) > 0 && whole(focused, "defs", 0) < whole(checked, "defs", 0))
         let _ = b.expect("${b.dir}/build.sh", ["test"])?
         // Blood probes the compiler before deciding whether it can reuse native objects.
         let cc = b.vars.get("BLOOD_CC") ?? "clang"

@@ -55,9 +55,10 @@ fn wgpu(engine: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail, std.
 fn build() -> u8 needs { std.sys.Host } fails { Fail, std.sys.IoError } {
     let engine = std.sys.Fs.resolve(env("B3D_ENGINE", "."))?
     let args = std.os.args()
+    let external = args.len() > 0 && args[0] == "--game"
     let targets: Vec<(str,str)> = [("b3d_cli","blood-3d")]
     let filter = env("B3D_TARGET")
-    if args.len() > 0 && args[0] == "--game" {
+    if external {
         if args.len() < 2 || args[1] == "" { fail Fail { says: "expected a game package name" } }
         let name = args[1].clone()
         for i in 0..name.len() {
@@ -102,6 +103,24 @@ fn build() -> u8 needs { std.sys.Host } fails { Fail, std.sys.IoError } {
         command = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=${env("BLOOD_MEMORY", "6G")}", "-p", "MemorySwapMax=0", "nice"]
     }
     if args.len() > 0 {
+        // Check every local definition and its dependencies. Unscoped Blood
+        // 0.0.28 also checks unused upstream APIs (including gltf.dedup).
+        // Global options can precede or follow the verb. Leave a user's
+        // explicit target alone, including when they pass --json.
+        let (workspace_check, value) = (false, false)
+        for arg in args {
+            if value { value = false; continue }
+            if arg.starts_with("-") {
+                value = ["--db", "--slot", "--store-branch", "--color", "--format", "--self-profile-trace"].to_vec().contains(arg)
+                continue
+            }
+            if workspace_check || arg != "check" { workspace_check = false; break }
+            workspace_check = true
+        }
+        if workspace_check && !value {
+            if external { args.append_move(["engine/", "game/"].to_vec()) }
+            else { args.append_move(["core/", "app/", "cli/", "web/", "pack/", "games/"].to_vec()) }
+        }
         if args[0] == "test" && std.sys.Fs.exists("$engine/app/package.blood")? {
             let dir = std.path.parent(wgpu(engine)?) ?? ""
             let old = env("LD_LIBRARY_PATH")
