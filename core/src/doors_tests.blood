@@ -450,6 +450,22 @@ test "program: audit is the same through both doors" {
         std.test.assert_eq_str("audit", mine.encode(), said(b.mcp([("audit", quoted("{'scene':'$glb','preset':'unreal'}"))])?[0]).encode())
         expect_json(mine, "{'pass':true}")
         assert(whole(at(mine, "stats"), "triangles", 0) > 0)
+        expect_json(at(mine, "source"), "{'cut':false,'partial':false}")
+        // This triangle draws, but its POSITION accessor lacks required min/max.
+        let path = "${b.dir}/source.glb"
+        std.sys.Fs.write(path, triangle(PLAIN, "[{\"mesh\":0}]"))?
+        let report = b.raw(["audit", path.clone(), "--preset", "web"])?
+        expect_json(report, "{'pass':true,'errors':0,'preset':'web'}")
+        let source = at(report, "source")
+        assert(whole(source, "errors", 0) > 0 && at(source, "issues").encode().contains("POSITION_ACCESSOR_WITHOUT_BOUNDS"))
+        // Source evidence survives a load error, including on the MCP error channel.
+        std.sys.Fs.write(path, b"glTF")?
+        let failed = b.raw(["audit", path.clone()], "", false)?
+        assert(word(at(failed, "error"), "code") == "bad_glb")
+        assert(whole(at(failed, "source"), "errors", 0) > 0)
+        let result = b.mcp([("audit", obj().put("scene", text(path)).done())])?[0]
+        assert(at(result, "isError").as_bool() == .Some(true))
+        std.test.assert_eq_str("load error", failed.encode(), said(result).encode())
     }
 }
 

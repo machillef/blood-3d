@@ -623,7 +623,9 @@ blood-3d filmstrip actor.glb --clip Walk --frames 8 --out walk.png
 ```
 
 Use an actual clip name from `inspect`. Open the sheet to judge the motion.
-Choose `general`, `unreal` or `web` for `audit`. Check `pass` and findings.
+Choose `general`, `unreal` or `web` for `audit`. Read `source.issues` even
+when loading fails. Check `source.errors`, `partial` and `cut` separately
+from engine `pass` and `findings`.
 Inspect unsupported features before re-export, then verify the actual import.
 See [asset checks](asset-audit.md) for budgets, rigs and material limits.
 

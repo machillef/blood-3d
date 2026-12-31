@@ -10,7 +10,27 @@ Use `general` (default) for a first check, including a Unity handoff.
 `unreal` changes budgets and treats non-uniform rig scale at rest as an
 error. `web` checks smaller budgets and power-of-two textures. All three
 return the same `handoff` evidence through the CLI and MCP. `pass` means
-zero audit errors. Verify the import in the destination project.
+zero engine audit errors. Verify the import in the destination project.
+
+## Check the original bytes
+
+The CLI and MCP validate a standalone GLB before loading the same bytes.
+`source` reports `errors`, `warnings`, `infos`, `hints`, `partial`, `cut`
+and `issues`. Each issue has a `code`, `severity`, `message` and either
+a JSON `pointer` or a byte `offset`. Only embedded resources are available.
+No side files or URLs are opened. Scene audits retain their existing format.
+
+A complete source check requires `partial: false` and `cut: false` (at most
+1,000 issues are listed). Check `errors` even on exit 0: the engine can
+accept a damaged asset. A loader failure still returns `error`, exits 1
+and sets MCP `isError`; read the accompanying `source` report. A missing file
+has no report. The preset affects only the engine results.
+
+Only the CLI package uses `gltf_validate` and `gltf` from
+[Needle v0.1.0](https://github.com/needle-tools/blood-3d-formats/tree/743b8de1b84009b2f185819ad72fe412a41a4245).
+`blood pkg fetch` primes the cache; `blood pkg fetch --offline --frozen`
+checks it. The packaged CLI includes Needle's MIT license. Neither codec
+packages nor their third-party notices apply to this validator.
 
 Read `findings` on the **input** first. For example, `gltf_feature` can
 identify a dropped UV set, ignored texture transform, shape key or extra

@@ -7,6 +7,8 @@ pub struct Session {
     pub lib: Library, pub sent: Sent, pub log: Log
     /// Set by `mcp --read-only`: no project files are written and no project code runs.
     pub read_only: bool = false
+    /// Supplied by the CLI host only. Games have no validator dependency.
+    pub validate_source: Option<fn([u8]) -> std.json.Value> = .None
     /// The environment games are built and played with.
     vars: Map<str, str> = Map.new<str, str>()
 }
@@ -19,7 +21,11 @@ pub fn Session.here() -> Session needs { std.sys.Env, std.sys.Fs } {
     s
 }
 
-pub struct Reply { pub data: std.json.Value, pub picture: Option<image.Image> = .None }
+pub struct Reply {
+    pub data: std.json.Value, pub picture: Option<image.Image> = .None
+    /// An engine failure with a completed source report still uses the error channel.
+    pub error_code: str = ""
+}
 
 pub fn folder(path: str) -> str { std.path.parent(path) ?? "" }
 
@@ -92,7 +98,20 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
     if name == "sequence" { return sequence_reply(args)? }
     if name == "usage" { return Reply { data: s.log.sum(at(args, "days").as_f64())? } }
     if name == "inspect" && path.ends_with(".glb") { return Reply { data: inside_model(path, s.lib.models[s.lib.file(path)?]) } }
-    if name == "audit" && path.ends_with(".glb") { return Reply { data: audit_glb(path, s.lib.models[s.lib.file(path)?], word(args, "preset"))? } }
+    if name == "audit" && path.ends_with(".glb") {
+        let preset = word(args, "preset")
+        let .Some(check_source) = s.validate_source else {
+            return Reply { data: audit_glb(path, s.lib.models[s.lib.file(path)?], preset)? }
+        }
+        // Take one snapshot even in a long-lived MCP session. The engine may
+        // reject the container or normalize fields that the validator needs.
+        let bytes = std.sys.Fs.read(path) catch { _ => fail Fault { code: "no_file", says: "cannot read $path" } }
+        let source = obj().put("source", check_source(bytes).clone()).done()
+        let model = try { read_glb(bytes)? } catch { Fault { code, says, hint } => {
+            return Reply { data: merged(problem(code, "$path: $says", hint), source), error_code: code }
+        } }
+        return Reply { data: merged(audit_glb(path, model, preset)?, source) }
+    }
     if name == "filmstrip" && path.ends_with(".glb") { return filmstrip_glb(mut s, path, args)? }
     if name == "open" && at(args, "new").as_bool() == .Some(true) {
         if (try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) { fail Fault { code: "scene_exists", says: "$path already exists", hint: "Leave out new to open it, or pick another file name." } }
