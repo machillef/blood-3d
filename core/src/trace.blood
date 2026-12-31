@@ -141,6 +141,33 @@ fn Browser.begin_trace(mut b: Browser, pages: [std.json.Value], base: u64, prefi
     let _ = b.evaluate(START_TRACE, obj().put("base",count(base)).put("ids",ids.done()).put("prefix",flag(prefix)).done())?
 }
 
+/// Page events are observable even if the game predates the trace API. For
+/// game events, distinguish an empty report from a missing or partial one.
+fn trace_report(raw: std.json.Value) -> std.json.Value {
+    let data = at(raw, "data")
+    let reports = whole(raw, "reports", 0)
+    let unassigned = on(raw, "unassigned")
+    let coverage = obj()
+    for channel in ["pointers", "keys", "focus", "commands", "notices", "damage", "changes"] {
+        let observed = channel == "pointers" || channel == "keys" || channel == "focus"
+        let n = at(data, channel).len()
+        let dropped = whole(at(raw, "lost"), channel, 0)
+        let declared = whole(at(raw, "declared"), channel, 0)
+        let status = if dropped > 0 { "partial" }
+            else if observed { "complete" }
+            else if reports == 0 { "unsupported" }
+            else if declared == reports && !unassigned { "complete" }
+            else if n > 0 || declared > 0 || unassigned { "partial" }
+            else { "unknown" }
+        if !observed && n == 0 && dropped == 0 && declared == 0 {
+            data = put_in(data, channel, text("unknown"))
+        }
+        let lost = if !observed && (reports == 0 || unassigned) { std.json.Value.Null } else { count(dropped) }
+        coverage = (move coverage).put(channel, obj().put("status", text(status)).put("count", count(n)).put("dropped", lost).done())
+    }
+    put_in(data, "coverage", coverage.done())
+}
+
 // Observe delivery separately from game decisions. Replaying a prefix rebuilds
 // the current press and any saved links, with no prefix rows or drops in the result.
 const START_TRACE: str = r##"({base, ids, prefix}) => {
@@ -153,7 +180,7 @@ const START_TRACE: str = r##"({base, ids, prefix}) => {
     const focusOrder = new Map(), legacyOrder = new Map();
     const dom = ["pointers", "keys", "focus"];
     const groups = { command:"commands", notice:"notices", damage:"damage", state:"changes" };
-    const data = { seed:"unknown", dropped:0, coverage:{} };
+    const data = { seed:"unknown", dropped:0 };
     const game = Object.values(groups), declared = {}, lost = {};
     let reports = 0, unassigned = false;
     for (const channel of [...dom, ...game]) {
@@ -261,18 +288,7 @@ const START_TRACE: str = r##"({base, ids, prefix}) => {
             for (const [e, row] of pending) row.defaultPrevented = e.defaultPrevented;
             if (pressed || hits.size) b.traceCarry = { tick:this.tick, pressed, hits };
             delete b.replayTrace;
-            for (const channel of [...dom, ...game]) {
-                const count = data[channel].length, dropped = lost[channel];
-                const observed = dom.includes(channel);
-                let status = "complete";
-                if (dropped) status = "partial";
-                else if (!observed && !reports) status = "unsupported";
-                else if (!observed && (declared[channel] !== reports || unassigned))
-                    status = count || declared[channel] || unassigned ? "partial" : "unknown";
-                if (!count && !dropped && !declared[channel] && !observed) data[channel] = "unknown";
-                data.coverage[channel] = { status, count, dropped:!observed && (!reports || unassigned) ? null : dropped };
-            }
-            return data;
+            return { data, reports, declared, lost, unassigned };
         }
     };
 }"##
