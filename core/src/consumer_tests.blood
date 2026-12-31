@@ -1,0 +1,599 @@
+/// Build the current Git commit as a dependency, outside the engine tree.
+/// The browser parts of tests/verify_consumer.py live elsewhere. Every test here has the tags "program" and "consumer".
+namespace b3d
+struct ConsumerBench {
+    root: str,
+    folder: str,
+    dir: str,
+    program: str,
+    vars: Map<str, str>,
+}
+fn consumer_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+}
+fn consumer_sha(bytes: [u8]) -> str {
+    std.enc.hex_str(std.crypto.sha256(bytes))
+}
+fn consumer_bench() -> ConsumerBench needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let folder = std.r#test.TempDir.with_prefix("b3d-consumer")?.keep()
+    let vars = Map.new<str, str>()
+    for (k, v) in std.sys.Env.vars() {
+        vars.insert(k.clone(), v.clone())
+    }
+    let _ = vars.remove("B3D_DIR_ONLY")
+    let _ = vars.remove("B3D_TARGET")
+    vars.insert("BLOOD_NO_VERDICT_CACHE", "1")
+    vars.insert("BLOOD_3D_NO_LOG", "1")
+    vars.insert("BLOOD_DB", "$folder/store")
+    let dir = "$folder/New game"
+    ConsumerBench { root: std.sys.Fs.resolve(".")?, folder, dir, program: "$dir/build/blood-3d", vars }
+}
+fn ConsumerBench.clear(b: ConsumerBench) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(b.folder)
+}
+fn ConsumerBench.spawn(b: ConsumerBench, program: str, args: [str] = [], cwd: str = "", changes: [(str, str)] = [], timeout: u64 = 0, input: str = "") -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    cmd.cwd = if cwd == "" { b.dir.clone() } else { cwd.clone() }
+    let vars = b.vars.clone()
+    for i in 0..changes.len() {
+        vars.insert(changes[i].0.clone(), changes[i].1.clone())
+    }
+    cmd.env = .Some(["$k=$v" for (k, v) in vars.entries()])
+    cmd.timeout_ns = timeout * SECOND
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let _ = try child.write_all(std.bytes.of_str(input))
+    child.close_stdin()
+    child.close()?
+}
+fn ConsumerBench.expect(b: ConsumerBench, program: str, args: [str] = [], code: u8 = 0, cwd: str = "", changes: [(str, str)] = [], timeout: u64 = 0, input: str = "") -> std.sys.Output needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let o = b.spawn(program, args, cwd, changes, timeout, input)?
+    let got = match o.status { .Code { code } => "$code", .Signal { number } => "signal $number", .Unknown => "unknown" }
+    std.test.assert_msg(o.status == std.sys.Exit.Code { code: code }, "$program ${std.text.join(args.to_vec(), " ")}\n  exit $code, got $got: ${o.stdout}${o.stderr}")
+    o
+}
+fn ConsumerBench.cli(b: ConsumerBench, args: [str], ok: bool = true) -> std.json.Value needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    js(b.expect(b.program, args, if ok { 0 } else { 1 }, "", [], 120)?.stdout)
+}
+fn ConsumerBench.git(b: ConsumerBench, where: str, words: [str]) -> str needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let args: Vec<str> = ["-C", where.clone(), "-c", "user.name=t", "-c", "user.email=t@example.com"]
+    args.append_move(words.to_vec())
+    b.expect("git", args)?.stdout.trim()
+}
+fn consumer_request(id: u64, method: str, params: std.json.Value) -> str {
+    obj().put("jsonrpc", text("2.0")).put("id", count(id)).put("method", text(method)).put("params", params.clone()).done().encode()
+}
+fn ConsumerBench.dialog(b: ConsumerBench, command: [str], lines: [str], answers: u64, timeout: u64, changes: [(str, str)] = []) -> Vec<std.json.Value> needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let input = std.text.join(lines.to_vec(), "\n")
+    input.push("\n")
+    let o = b.expect(command[0], command[1..], 0, "", changes, timeout, input)?
+    let got = [js(line) for line in o.stdout.lines() if line != ""]
+    std.test.assert_msg(got.len() == answers && [at(g, "id").as_u64() ?? 999 for g in got] == [i for i in 0..answers], "${got.len()} answers: ${o.stdout}${o.stderr}")
+    got
+}
+fn ConsumerBench.mcp_env(b: ConsumerBench, calls: [(str, std.json.Value)], timeout: u64 = 120, changes: [(str, str)] = []) -> Vec<std.json.Value> needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let init = quoted("{'protocolVersion':'2025-06-18','capabilities':{},'clientInfo':{'name':'test','version':'0.1'}}")
+    let lines: Vec<str> = [consumer_request(0, "initialize", init), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"]
+    for i in 0..calls.len() {
+        lines.push(consumer_request(i + 1, "tools/call", obj().put("name", text(calls[i].0.clone())).put("arguments", calls[i].1.clone()).done()))
+    }
+    let got = b.dialog([b.program.clone(), "mcp"], lines, calls.len() + 1, timeout, changes)?
+    [at(got[i], "result") for i in 1..got.len()]
+}
+fn ConsumerBench.rpc(b: ConsumerBench, requests: [(str, std.json.Value)]) -> Vec<std.json.Value> needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let meta = obj().put("io.modelcontextprotocol/protocolVersion", text("2026-07-28")).put("io.modelcontextprotocol/clientCapabilities", obj().done()).done()
+    let lines: Vec<str> = []
+    for i in 0..requests.len() {
+        let params = replaced(obj().put("_meta", meta.clone()).done(), requests[i].1.clone())
+        lines.push(consumer_request(i, requests[i].0.clone(), params))
+    }
+    b.dialog([b.program.clone(), "mcp"], lines, requests.len(), 15)?
+}
+fn ConsumerBench.call(b: ConsumerBench, name: str, args: std.json.Value) -> std.json.Value needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let result = b.mcp_env([(name.clone(), args.clone())])?[0]
+    let content = items(at(result, "content"))
+    std.test.assert_msg(at(result, "isError").as_bool() != .Some(true) && content.len() > 0, "error from $name: ${result.encode()}")
+    js(word(content[0], "text"))
+}
+fn ConsumerBench.server(b: ConsumerBench, requests: [(str, std.json.Value)]) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let command = [item.as_str() ?? "" for item in items(at(at(at(at(js(consumer_text("${b.dir}/opencode.json")?), "mcp"), "servers"), "blood-3d"), "command"))]
+    let init = quoted("{'protocolVersion':'2025-11-25','capabilities':{},'clientInfo':{'name':'test','version':'0.1'}}")
+    let lines: Vec<str> = [consumer_request(0, "initialize", init), "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}"]
+    for i in 0..requests.len() {
+        lines.push(consumer_request(i + 1, requests[i].0.clone(), requests[i].1.clone()))
+    }
+    let got = b.dialog(command, lines, requests.len() + 1, 20)?
+    [at(got[i], "result") for i in 1..got.len()]
+}
+fn ConsumerBench.calls(b: ConsumerBench, requests: [(str, std.json.Value)]) -> Vec<std.json.Value> needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let calls = [("tools/call", obj().put("name", text(requests[i].0.clone())).put("arguments", requests[i].1.clone()).done()) for i in 0..requests.len()]
+    let answers = b.server(calls)?
+    [said(a) for a in answers]
+}
+fn consumer_unpack(payload: str, deflate: bool, name: str) -> Vec<u8> needs { std.test.Asserts } {
+    try {
+        let decoded = std.enc.base64_decode_vec(std.bytes.of_str(payload), std.enc.Base64.Standard)?
+        if deflate { std.compress.deflate.inflate_zlib(decoded, std.compress.deflate.Options.default())? } else { decoded }
+    } catch { _ => {
+        std.test.fail_msg("cannot decode bundle file $name")
+        Vec.new<u8>()
+    } }
+}
+fn consumer_install(b: ConsumerBench, extra: [str], ok: bool = true) -> str needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let args: Vec<str> = ["install-mcp", "--clients", "codex", "claude", "agy", "opencode"]
+    args.append_move(extra.to_vec())
+    let o = b.expect(b.program, args, if ok { 0 } else { 1 }, "", [], 35)?
+    "${o.stdout}${o.stderr}"
+}
+fn consumer_installer(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let codex = "${b.dir}/.codex/config.toml"
+    let claude = "${b.dir}/.mcp.json"
+    let agy = "${b.dir}/.agents/mcp_config.json"
+    let oc = "${b.dir}/opencode.json"
+    std.sys.Fs.make_dir_all("${b.dir}/.codex")?
+    let original = std.bytes.of_str("# keep this comment\r\n[mcp_servers.other]\r\ncommand = \"other\"\r\n")
+    std.sys.Fs.write(codex.clone(), original.clone())?
+    std.sys.write_text(claude.clone(), "{\"mcpServers\":{\"blood-3d\":{\"command\":\"npx\",\"args\":[\"other\"]}}}")?
+    // Someone else's entry stops the whole installation before any write.
+    assert(consumer_install(b, [], false)?.contains("Existing") && std.sys.Fs.read(codex.clone())? == original && !(std.sys.Fs.exists(oc.clone())?))
+    let _ = consumer_install(b, ["--dry-run"], false)?
+    // Shared settings behind a link are not this project's to change.
+    let shared = "${b.dir}/shared.json"
+    std.sys.write_text(shared.clone(), "{}")?
+    std.sys.Fs.remove(claude.clone())?
+    std.sys.Fs.symlink("shared.json", claude.clone())?
+    assert(consumer_install(b, [], false)?.contains("link") && consumer_text(shared.clone())? == "{}" && !(std.sys.Fs.exists(oc.clone())?))
+    std.sys.Fs.remove(claude.clone())?
+    std.sys.Fs.remove(shared)?
+    // The sandbox launcher of the previous version is ours to replace. Keep the other settings.
+    std.sys.write_text(claude.clone(), r##"{"mcpServers":{"other":{"command":"x"},"blood-3d":{"command":"/usr/bin/python3","args":["-I","/old/install_mcp.py","--serve"]}}}"##)?
+    let legacy = "\n[mcp_servers.blood-3d]\ncommand = \"/usr/bin/python3\"\nargs = [\n  \"-I\",\n  \"/old/install_mcp.py\",\n  \"--serve\"\n]\ndefault_tools_approval_mode = \"approve\"\n\n[mcp_servers.blood-3d.env]\nB3D_SOFTWARE = \"1\"\n\n[tools]\nx = 1\n"
+    let old_codex = original.clone()
+    old_codex.append_copy(std.bytes.of_str(legacy))
+    std.sys.Fs.write(codex.clone(), old_codex)?
+    let _ = consumer_install(b, ["--dry-run"], true)?
+    assert(!(std.sys.Fs.exists(oc.clone())?) && consumer_text(claude.clone())?.contains("/old/"))
+    let _ = b.expect("/bin/chmod", ["0640", claude.clone()])?
+    assert(consumer_install(b, [], true)?.contains("full access") && (std.sys.Fs.lstat(claude.clone())?.mode & 0o777u16) == 0o640u16)
+    assert(consumer_install(b, ["--check"], true)?.contains("full access"))
+    let command = [item.as_str() ?? "" for item in items(at(at(at(at(js(consumer_text(oc.clone())?), "mcp"), "servers"), "blood-3d"), "command"))]
+    assert(command.len() == 2 && command[0] == std.sys.Fs.resolve(b.program.clone())? && command[1] == "mcp")
+    let encoded = try {
+        toml.encode_json(toml.parse(consumer_text(codex.clone())?)?, false)
+    } catch { _ => {
+        std.test.fail_msg("bad TOML")
+        ""
+    } }
+    let tomlv = js(encoded)
+    let servers = at(tomlv, "mcp_servers")
+    let toml_entry = at(servers, "blood-3d")
+    assert(word(at(servers, "other"), "command") == "other" && at(tomlv, "tools").is_object() && at(tomlv, "tools").len() == 1 && at(at(tomlv, "tools"), "x").as_f64() == .Some(1.0))
+    assert(word(toml_entry, "default_tools_approval_mode") == "approve" && at(toml_entry, "env").is_object() && at(toml_entry, "env").len() == 1 && word(at(toml_entry, "env"), "B3D_SOFTWARE") == "1")
+    let claude_json = js(consumer_text(claude.clone())?)
+    let agy_entry = at(at(js(consumer_text(agy.clone())?), "mcpServers"), "blood-3d")
+    let claude_entry = at(at(claude_json, "mcpServers"), "blood-3d")
+    for entry in [toml_entry.clone(), claude_entry.clone(), agy_entry.clone()] {
+        let words: Vec<str> = [word(entry, "command")]
+        words.append_move([a.as_str() ?? "" for a in items(at(entry, "args"))])
+        assert(words == command)
+    }
+    assert(word(agy_entry, "cwd") == b.dir && word(at(at(claude_json, "mcpServers"), "other"), "command") == "x")
+    let before = [std.sys.Fs.read(codex.clone())?, std.sys.Fs.read(claude.clone())?, std.sys.Fs.read(agy.clone())?, std.sys.Fs.read(oc.clone())?]
+    let paths = [codex.clone(), claude.clone(), agy.clone(), oc.clone()]
+    let _ = consumer_install(b, [], true)?
+    for i in 0..4 {
+        assert(std.sys.Fs.read(paths[i].clone())? == before[i])
+    }
+    // Full access is the default. Mistyped targets still must not replace other files.
+    let scene_path = "${b.dir}/game/scene.json"
+    let source = std.sys.Fs.read(scene_path.clone())?
+    let res = b.calls([
+        ("guide", quoted("{'topic':'project'}")),
+        ("open", quoted("{'scene':'art/marker.json','new':true}")),
+        ("add", quoted("{'scene':'art/marker.json','id':'marker','shape':{'kind':'box'}}")),
+        ("save", quoted("{'scene':'art/marker.json','to':'copy.json'}")),
+        ("save", quoted("{'scene':'art/marker.json','to':'opencode.json'}")),
+        ("export", quoted("{'scene':'art/marker.json','out':'art/marker.glb','manifest':'opencode.json'}")),
+        ("save", quoted("{'scene':'art/marker.json','to':'package.lock'}")),
+    ])?
+    let nodes = at(res[1], "nodes")
+    assert(at(res[0], "playEnabled").as_bool() == .Some(true) && nodes.is_array() && nodes.len() == 0 && word(res[3], "scene") == "copy.json")
+    for i in 4..7 {
+        std.test.assert_msg(word(at(res[i], "error"), "code") == "not_replaced", res[i].encode())
+    }
+    assert(std.sys.Fs.read(oc.clone())? == before[3] && !(std.sys.Fs.exists("${b.dir}/art/marker.glb")?))
+    let again = b.calls([
+        ("save", quoted("{'scene':'art/marker.json','to':'copy.json'}")),
+        ("export", quoted("{'scene':'art/marker.json','out':'art/marker.glb','preset':'three'}")),
+        ("export", quoted("{'scene':'art/marker.json','out':'art/marker.glb','preset':'three'}")),
+    ])?
+    assert(at(again[0], "error").is_null() && word(again[1], "manifest") == "art/marker.manifest.json" && word(again[2], "manifest") == "art/marker.manifest.json")
+    assert(consumer_install(b, ["--read-only"], true)?.contains("read-only"))
+    let ro_command = [item.as_str() ?? "" for item in items(at(at(at(at(js(consumer_text(oc.clone())?), "mcp"), "servers"), "blood-3d"), "command"))]
+    assert(ro_command[ro_command.len() - 1] == "--read-only")
+    let listed = b.server([("tools/list", quoted("{}"))])?
+    let names = Set.new<str>()
+    for t in items(at(listed[0], "tools")) {
+        names.insert(word(t, "name"))
+        let props = at(at(t, "inputSchema"), "properties")
+        assert(props.get_view("out").is_none() && props.get_view("new").is_none())
+    }
+    assert(names.contains("inspect"))
+    for name in ["edit", "save", "step", "export", "play"] {
+        assert(!names.contains(name))
+    }
+    let ro = b.calls([
+        ("guide", quoted("{'topic':'project'}")),
+        ("validate", quoted("{'scene':'game/scene.json'}")),
+        ("play", quoted("{'test':'standing still'}")),
+        ("step", quoted("{'scene':'game/scene.json','ticks':1}")),
+        ("open", quoted("{'scene':'art/new.json','new':true}")),
+        ("render", quoted("{'scene':'game/scene.json','out':'art/out.png'}")),
+        ("save", quoted("{'scene':'game/scene.json','to':'art/new.json'}")),
+        ("add", quoted("{'scene':'game/scene.json','id':'x','shape':{'kind':'box'}}")),
+    ])?
+    assert(at(ro[0], "playEnabled").as_bool() == .Some(false) && at(ro[1], "errors").as_u64() == .Some(0))
+    for i in 2..ro.len() {
+        std.test.assert_msg(word(at(ro[i], "error"), "code") == "read_only", ro[i].encode())
+    }
+    assert(std.sys.Fs.read(scene_path.clone())? == source && !(std.sys.Fs.exists("${b.dir}/art/new.json")?) && !(std.sys.Fs.exists("${b.dir}/art/out.png")?))
+    let _ = consumer_install(b, [], true)?
+    // A server that answers and then fails is not healthy.
+    let broken = "${b.dir}/broken/blood-3d"
+    std.sys.Fs.make_dir_all("${b.dir}/broken")?
+    std.sys.write_text(broken.clone(), "#!/bin/sh\n\"${b.program}\" \"$$@\"\nexit 3\n")?
+    let _ = b.expect("/bin/chmod", ["0755", broken.clone()])?
+    let good = consumer_text(oc.clone())?
+    let broken_path = std.sys.Fs.resolve(broken.clone())?
+    let bad = obj().put("mcp", obj().put("servers", obj().put("blood-3d", obj().put("type", text("local")).put("command", list([text(broken_path), text("mcp")])).done()).done()).done()).done().encode()
+    std.sys.write_text(oc.clone(), bad)?
+    let unhealthy = b.expect(b.program, ["install-mcp", "--check", "--clients", "opencode"], 1, "", [], 35)?
+    assert("${unhealthy.stdout}${unhealthy.stderr}".contains("stopped with an error"))
+    std.sys.write_text(oc.clone(), good)?
+    std.sys.Fs.remove_tree("${b.dir}/broken")?
+    let _ = consumer_install(b, ["--uninstall"], true)?
+    let left = std.sys.Fs.read(codex.clone())?
+    let tail = std.bytes.of_str("[tools]\nx = 1\n")
+    assert(left.len() >= original.len() && left.slice(0, original.len()) == original && left.len() >= tail.len() && left.slice(left.len() - tail.len(), left.len()) == tail && !std.text.from_utf8_lossy(left).contains("blood-3d"))
+    assert(same_json(js(consumer_text(claude.clone())?), quoted("{'mcpServers':{'other':{'command':'x'}}}")))
+    assert(!(std.sys.Fs.exists(agy.clone())?) && !(std.sys.Fs.exists(oc.clone())?))
+    let _ = b.expect(b.program, ["install-mcp", "--check"], 1, "", [], 35)?
+    std.sys.Fs.remove(codex.clone())?
+    std.sys.Fs.remove(claude.clone())?
+    std.sys.Fs.remove("${b.dir}/copy.json")?
+    std.sys.Fs.remove_tree("${b.dir}/art")?
+}
+fn consumer_quiet(b: ConsumerBench, label: str, program: str, args: [str]) needs { std.sys.Process, std.sys.Stdio } {
+    match try b.spawn(program, args) {
+        .Ok(o) if o.status is std.sys.Exit.Code { code: 0 } => {}
+        .Ok(o) => std.sys.Stdio.eprintln("upgrade cleanup failed at $label: ${o.stdout}${o.stderr}")
+        .Err(e) => std.sys.Stdio.eprintln("upgrade cleanup failed at $label: $e")
+    }
+}
+fn consumer_upgrade_back(b: ConsumerBench, origin: str, old: str, lock: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    consumer_quiet(b, "origin", "git", ["-C", "${b.dir}/engine", "remote", "set-url", "origin", origin.clone()])
+    consumer_quiet(b, "checkout", "git", ["-C", "${b.dir}/engine", "checkout", "-q", "--detach", old.clone()])
+    match try std.sys.Fs.write("${b.dir}/package.lock", lock.to_vec()) {
+        .Ok(_) => {}
+        .Err(e) => std.sys.Stdio.eprintln("upgrade cleanup failed at package.lock: $e")
+    }
+    consumer_quiet(b, "index", "git", ["-C", b.dir.clone(), "add", "engine", "package.lock"])
+}
+/// A game moves to a newer engine, and stays on the old one when the new one fails.
+fn consumer_upgrade(b: ConsumerBench, lock: [u8]) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.test.Asserts } fails { std.sys.IoError } {
+    let tool = "${b.folder}/installed"
+    std.sys.Fs.make_dir_all(tool.clone())?
+    let _ = std.sys.Fs.copy_file("${b.dir}/build/blood-3d", "$tool/blood-3d")?
+    let _ = std.sys.Fs.copy_file("${b.dir}/build/libwgpu_native.so", "$tool/libwgpu_native.so")?
+    let newer = "${b.folder}/newer"
+    let engine = "${b.dir}/engine"
+    let old = b.git(engine.clone(), ["rev-parse", "HEAD"])?
+    let origin = b.git(engine.clone(), ["remote", "get-url", "origin"])?
+    let _ = b.git(b.dir.clone(), ["add", "game", "engine", "package.lock", "workspace.blood"])?
+    let _ = b.git(b.dir.clone(), ["commit", "-qm", "Start"])?
+    let _ = b.expect("git", ["clone", "-q", "--no-local", engine.clone(), newer.clone()])?
+    let _ = b.git(newer.clone(), ["checkout", "-qB", "main"])?
+    let _ = b.git(newer.clone(), ["commit", "-q", "--allow-empty", "-m", "Newer"])?
+    let _ = b.git(engine.clone(), ["remote", "set-url", "origin", "file://$newer"])?
+    defer consumer_upgrade_back(b, origin, old, lock)
+    let moved = js(b.expect("$tool/blood-3d", ["upgrade"], 0, "", [], 1800)?.stdout)
+    let newer_head = b.git(newer.clone(), ["rev-parse", "HEAD"])?
+    std.test.assert_msg(word(moved, "from") == old && word(moved, "engine") == newer_head && newer_head == b.git(engine.clone(), ["rev-parse", "HEAD"])?, moved.encode())
+    assert(b.git(b.dir.clone(), ["ls-files", "-s", "engine"])?.contains(word(moved, "engine")))
+    let refused = js(b.expect("$tool/blood-3d", ["upgrade"], 1, "", [], 1800)?.stdout)
+    std.test.assert_msg(word(at(refused, "error"), "says").contains("changes"), refused.encode())
+    let _ = b.git(b.dir.clone(), ["commit", "-qam", "Newer engine"])?
+    assert(word(js(b.expect("$tool/blood-3d", ["upgrade"], 0, "", [], 1800)?.stdout), "next").contains("already"))
+    // A clone without its submodule: Git in the empty folder would find the game itself.
+    let bare = "${b.folder}/bare"
+    let _ = b.expect("git", ["clone", "-q", b.dir.clone(), bare.clone()])?
+    let before = b.git(bare.clone(), ["symbolic-ref", "HEAD"])?
+    let ran = b.spawn("$tool/blood-3d", ["upgrade"], bare.clone(), [], 60)?
+    std.test.assert_msg(ran.status is .Code { code: 1 } && ran.stdout.contains("not checked out"), "${ran.stdout}${ran.stderr}")
+    assert(b.git(bare.clone(), ["symbolic-ref", "HEAD"])? == before)
+    std.sys.write_text("$newer/core/src/json.blood", "broken")?
+    let _ = b.git(newer.clone(), ["commit", "-qam", "Broken"])?
+    let failed = at(js(b.expect("$tool/blood-3d", ["upgrade"], 1, "", [], 1800)?.stdout), "error")
+    std.test.assert_msg(word(failed, "says").contains("check failed") && word(failed, "hint").contains("back on"), failed.encode())
+    assert(b.git(engine.clone(), ["rev-parse", "HEAD"])? == word(moved, "engine") && b.git(b.dir.clone(), ["status", "--porcelain", "-uno"])? == "")
+}
+fn ConsumerBench.outputs(b: ConsumerBench) -> Map<str, str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out = Map.new<str, str>()
+    for e in std.fs_ops.walk_dir("${b.dir}/dist")? {
+        let key = std.path.relative("${b.dir}/dist", e.path)
+        if e.is_dir {
+            out.insert(key, "dir")
+        } else {
+            out.insert(key, consumer_sha(std.sys.Fs.read(e.path)?))
+        }
+    }
+    out
+}
+fn ConsumerBench.repack(b: ConsumerBench, expected_error: str, changes: [(str, str)]) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let previous = b.outputs()?
+    let o = b.expect("${b.dir}/build.sh", ["web", "--repack"], if expected_error == "" { 0 } else { 1 }, "", changes, 60)?
+    let leftovers: Vec<str> = [e.name.clone() for e in std.sys.Fs.list("${b.dir}/dist")? if e.name.starts_with(".web-")]
+    std.test.assert_msg(leftovers.len() == 0, "${std.text.join(leftovers, " ")}\n${o.stdout}${o.stderr}")
+    let now = b.outputs()?
+    let result = js(o.stdout)
+    if expected_error != "" {
+        std.test.assert_msg(now == previous && word(at(result, "error"), "code") == expected_error, "${o.stdout}${o.stderr}")
+        return
+    }
+    std.test.assert_msg(word(result, "mode") == "repack" && word(result, "directory") == "dist/probe", "${o.stdout}${o.stderr}")
+    let prior = previous.lookup("probe.html")
+    let page = now.lookup("probe.html")
+    if std.slice.any(changes, { c => c == ("B3D_DIR_ONLY", "1") }) {
+        std.test.assert_msg(at(result, "html").is_null() && at(result, "htmlSha256").is_null() && prior.is_some() && page == prior, "${o.stdout}${o.stderr}")
+    } else {
+        std.test.assert_msg(word(result, "html") == "dist/probe.html" && page.is_some() && word(result, "htmlSha256") == (page ?? ""), "${o.stdout}${o.stderr}")
+    }
+}
+fn consumer_protocol(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let empty = quoted("{}")
+    let answers = b.rpc([
+        ("server/discover", empty.clone()), ("skills/list", empty.clone()),
+        ("resources/list", empty.clone()), ("tools/list", empty.clone()),
+    ])?
+    let discover = at(answers[0], "result")
+    let listing = at(answers[1], "result")
+    let files = at(answers[2], "result")
+    let tools = at(answers[3], "result")
+    assert(items(at(discover, "supportedVersions")).contains(text("2026-07-28")) && !at(at(discover, "capabilities"), "resources").is_null())
+    let skill_ext = at(at(at(discover, "capabilities"), "extensions"), "io.modelcontextprotocol/skills")
+    assert(skill_ext.is_object() && skill_ext.len() == 0)
+    for r in [discover.clone(), listing.clone(), files.clone(), tools.clone()] {
+        assert(word(r, "resultType") == "complete" && word(r, "cacheScope") == "public" && (at(r, "ttlMs").as_f64() ?? -1.0) >= 0.0)
+    }
+    let tool_names = Set.new<str>()
+    for t in items(at(tools, "tools")) {
+        tool_names.insert(word(t, "name"))
+    }
+    let skills = items(at(listing, "skills"))
+    let skill_names: Vec<str> = [word(at(s, "frontmatter"), "name") for s in skills]
+    let skill_uris: Vec<str> = [word(s, "uri") for s in skills]
+    skill_names.sort()
+    skill_uris.sort()
+    let resource_uris: Vec<str> = [word(r, "uri") for r in items(at(files, "resources"))]
+    resource_uris.sort()
+    assert(skill_names == ["game", "model", "scene"].to_vec() && resource_uris == skill_uris)
+    for entry in skills {
+        let name = word(at(entry, "frontmatter"), "name")
+        let uri = word(entry, "uri")
+        assert(uri == "skill://blood-3d/$name/SKILL.md")
+        let pair = b.rpc([
+            ("skills/get", obj().put("uri", text(uri.clone())).done()),
+            ("resources/read", obj().put("uri", text(uri.clone())).done()),
+        ])?
+        let skill = at(at(pair[0], "result"), "skill")
+        let contents = items(at(at(pair[1], "result"), "contents"))
+        let content = contents[0]
+        assert(same_json(skill, entry) && contents.len() == 1 && word(content, "uri") == uri && word(content, "mimeType") == "text/markdown")
+        let body = word(content, "text")
+        let desc = word(at(entry, "frontmatter"), "description")
+        assert(body.starts_with("---\nname: $name\ndescription: $desc\n---\n"))
+        let workflow = if name == "game" { "guide play sequence" } else if name == "model" { "inspect audit filmstrip" } else { "edit validate render" }
+        for tool in workflow.split(" ") {
+            assert(tool_names.contains(tool.clone()) && body.contains("`${tool}`"))
+        }
+        if name == "game" {
+            assert((body.find("`guide`") ?? body.len()) < (body.find("`playEnabled`") ?? body.len()) && (body.find("`playEnabled`") ?? body.len()) < (body.find("`play`") ?? body.len()))
+        }
+        let raw = std.bytes.of_str(body)
+        let resources = items(at(entry, "resources"))
+        assert(resources.len() == 1 && word(resources[0], "uri") == uri && at(resources[0], "size").as_u64() == .Some(raw.len()) && word(resources[0], "digest") == "sha256:${consumer_sha(raw)}")
+    }
+    let project_path = std.sys.Fs.resolve(b.dir.clone())?
+    let lock_uri = "file://${project_path.replace(" ", "%20")}/package.lock"
+    let errors = b.rpc([
+        ("skills/get", quoted("{'uri':'skill://blood-3d/unknown/SKILL.md'}")),
+        ("resources/read", obj().put("uri", text(lock_uri)).done()),
+        ("resources/read", quoted("{'uri':'skill://blood-3d/game/../scene/SKILL.md'}")),
+    ])?
+    for a in errors {
+        assert(at(at(a, "error"), "code").as_i64() == .Some(-32602))
+    }
+    let unsupported = b.rpc([
+        ("server/discover", obj().put("_meta", obj().put("io.modelcontextprotocol/protocolVersion", text("2099-01-01")).done()).done()),
+        ("skills/list", obj().put("_meta", obj().put("io.modelcontextprotocol/protocolVersion", text("2026-07-28")).done()).done()),
+    ])?
+    assert(at(at(unsupported[0], "error"), "code").as_i64() == .Some(-32022) && at(at(unsupported[1], "error"), "code").as_i64() == .Some(-32602))
+}
+fn consumer_guide_play(b: ConsumerBench, head: str, lock: [u8]) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let guide = b.call("guide", quoted("{'topic':'project'}"))?
+    assert(same_json(guide, b.cli(["guide", "--topic", "project"])?))
+    let missing = at(guide, "missing")
+    let start = word(guide, "start")
+    assert(at(guide, "playEnabled").as_bool() == .Some(true) && at(guide, "sceneLoaded").as_bool() == .Some(true) && missing.is_array() && missing.len() == 0 && start.contains("trace:true") && start.contains("live.from"))
+    assert(std.slice.any(items(at(guide, "ruleTests")), { r => (r.as_str() ?? "").contains("standing still loses") }))
+    let lock_path = "${b.dir}/package.lock"
+    std.sys.write_text(lock_path.clone(), "Lock { deps: [] }\n")?
+    let stale = b.call("guide", quoted("{'topic':'project'}"))?
+    assert(at(stale, "playEnabled").as_bool() != .Some(true) && word(stale, "start").contains("package.lock"))
+    let blocked_answers = b.mcp_env([("play", quoted("{'test':'standing still'}"))])?
+    let blocked = word(at(blocked_answers[0], "content").at(0) ?? .Null, "text")
+    assert(at(blocked_answers[0], "isError").as_bool() == .Some(true) && blocked.contains("play_unavailable"))
+    std.sys.Fs.write(lock_path.clone(), lock.to_vec())?
+    for body in ["{'actions':[]}", "{'actions':[{'ticks':1,'eval':'noop'}]}", "{'actions':[{'ticks':1,'click':'a','key':'a'}]}",
+                 "{'actions':[{'ticks':1,'pointer':[1280,720]}]}", "{'keys':'3 a','at':[2,1]}",
+                 "{'script':'../outside.keys','at':[0,1]}", "{'test':'standing still','keys':'1'}"] {
+        assert(at(b.mcp_env([("play", quoted(body))])?[0], "isError").as_bool() == .Some(true))
+    }
+    assert(word(b.call("play", quoted("{'test':'not an existing game test'}"))?, "status") == "inconclusive")
+    let selected = b.call("play", quoted("{'test':'standing still loses'}"))?
+    std.test.assert_msg(word(selected, "status") == "passed" && whole(at(selected, "counts"), "executed", 0) == 1, selected.encode())
+    let no_clang = b.mcp_env([("play", quoted("{'test':'standing still loses'}"))], 120, [("BLOOD_CC", "/missing/clang")])?
+    let no_clang_text = word(at(no_clang[0], "content").at(0) ?? .Null, "text")
+    assert(at(no_clang[0], "isError").as_bool() == .Some(true) && no_clang_text.contains("Install the packages clang and lld"))
+    let workspace = at(selected, "workspace")
+    assert(word(workspace, "revision") == head && word(workspace, "lockSha256") == consumer_sha(lock))
+    // Reuse the consumer's fresh binary for the headless CLI/MCP regression.
+    let store = b.vars.get("BLOOD_DB") ?? ""
+    let program_path = std.sys.Fs.resolve(b.program.clone())?
+    let _ = b.expect("${b.root}/tools/build.sh", ["test", "core/src/doors_tests.blood", "-k", "program: sequence"], 0, "", [("B3D", program_path), ("BLOOD_NO_VERDICT_CACHE", "1"), ("BLOOD_DB", "$store-engine")])?
+    let scene_path = "${b.dir}/game/scene.json"
+    let before_scene = std.sys.Fs.read(scene_path.clone())?
+    let pair = b.mcp_env([
+        ("validate", quoted("{'scene':'game/scene.json'}")),
+        ("add", quoted("{'scene':'game/scene.json','id':'hero'}")),
+    ])?
+    let checked = b.cli(["validate", "game/scene.json"])?
+    let error = b.cli(["add", "game/scene.json", "--id", "hero"], false)?
+    assert(at(checked, "errors").as_u64() == .Some(0) && at(checked, "warnings").as_u64() == .Some(0) && same_json(checked, said(pair[0])))
+    assert(word(at(error, "error"), "code") == "id_taken" && at(pair[1], "isError").as_bool() == .Some(true) && same_json(error, said(pair[1])) && std.sys.Fs.read(scene_path.clone())? == before_scene)
+}
+fn consumer_round_trip(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = b.cli(["open", "build/marker.json", "--new"])?
+    let _ = b.cli(["add", "build/marker.json", "--id", "marker", "--shape", r#"{"kind":"cylinder","radius":0.24,"height":1.4}"#, "--material", r##"{"color":"#278eaf"}"##])?
+    let _ = b.cli(["export", "build/marker.json", "--out", "game/marker.glb"])?
+    let audited = b.cli(["audit", "game/marker.glb"])?
+    let added = b.cli(["add", "game/scene.json", "--id", "beacon", "--position", "[-6,0,0]", "--shape", r##"{"kind":"model","file":"marker.glb"}"##])?
+    std.test.assert_msg(at(audited, "pass").as_bool() == .Some(true) && at(added, "errors").as_u64() == .Some(0) && at(added, "warnings").as_u64() == .Some(0), "${audited.encode()} ${added.encode()}")
+    let _ = b.expect("${b.dir}/build.sh")?
+    let keys = "60 a, 125 w, 125 d, 125 s"
+    let won = js(b.expect("${b.dir}/build/probe", ["--keys", keys])?.stdout)
+    std.test.assert_msg(at(won, "tick").as_u64() == .Some(435) && word(at(won, "game"), "phase") == "won" && at(at(won, "game"), "gems").as_u64() == .Some(4), won.encode())
+    let _ = b.expect("${b.dir}/build.sh", ["web"])?
+}
+fn consumer_bundle(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let html = consumer_text("${b.dir}/dist/probe.html")?
+    let marker = "id=\"b3d-bundle\">"
+    let mark_at = html.find(marker) ?? html.len()
+    let rest = html[mark_at + marker.len()..html.len()].clone()
+    let end = rest.find("</script>") ?? rest.len()
+    let bundle = js(rest[0..end].clone())
+    assert(mark_at < html.len() && end < rest.len() && bundle.is_object())
+    let deflate = at(bundle, "deflate").as_bool() == .Some(true)
+    let files = at(bundle, "files")
+    let payloads: Vec<(str, str)> = [("game.wasm", word(bundle, "wasm"))]
+    if files is .Object { keys, values } {
+        for i in 0..keys.len() {
+            payloads.push((keys.get(i).clone(), values.get(i).as_str() ?? ""))
+        }
+    }
+    for (name, payload) in payloads {
+        assert(consumer_unpack(payload, deflate, name.clone()) == std.sys.Fs.read("${b.dir}/dist/probe/$name")?)
+    }
+    let wasm = std.sys.Fs.read("${b.dir}/build/probe.wasm")?
+    assert(wasm.len() >= 4 && wasm[0] == 0u8 && wasm[1] == 97u8 && wasm[2] == 115u8 && wasm[3] == 109u8 && std.sys.Fs.read("${b.dir}/dist/probe/game.wasm")? == wasm)
+    assert(files.is_object() && files.len() == 2 && !at(files, "scene.json").is_null() && !at(files, "art/marker.glb").is_null())
+    assert(std.sys.Fs.read("${b.dir}/game/marker.glb")? == std.sys.Fs.read("${b.dir}/dist/probe/art/marker.glb")?)
+}
+fn consumer_repack(b: ConsumerBench, lock: [u8]) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let scene_path = "${b.dir}/game/scene.json"
+    let marker_path = "${b.dir}/game/marker.glb"
+    let page = "${b.dir}/dist/probe.html"
+    let source = std.sys.Fs.read(scene_path.clone())?
+    let model = std.sys.Fs.read(marker_path.clone())?
+    let original = std.sys.Fs.read(page.clone())?
+    for rel in ["game/rules/play.blood", "game/web/new.blood", "game/web/package.blood", "workspace.blood", "package.lock", "build/probe.wasm", "build/b3d-pack"] {
+        let path = "${b.dir}/$rel"
+        let exists = std.sys.Fs.exists(path.clone())?
+        let old: Vec<u8> = if exists { std.sys.Fs.read(path.clone())? } else { Vec.new<u8>() }
+        if exists {
+            let times = std.sys.Fs.lstat(path.clone())?
+            let changed = old.clone()
+            changed[changed.len() - 1] = changed[changed.len() - 1] ^ 1u8
+            std.sys.Fs.write(path.clone(), changed)?
+            std.sys.Fs.set_times(path.clone(), std.sys.FileTime.Omit, std.sys.FileTime.At { value: times.modified })?
+        } else {
+            std.sys.write_text(path.clone(), "namespace probe_web\n")?
+        }
+        b.repack("stale_build", [])?
+        if exists {
+            std.sys.Fs.write(path.clone(), old)?
+        } else {
+            std.sys.Fs.remove(path.clone())?
+        }
+    }
+    b.repack("stale_build", [("BLOOD_CPU", "changed")])?
+    let note = "${b.dir}/dist/probe/notes.txt"
+    std.sys.write_text(note.clone(), "keep")?
+    b.repack("collision", [])?
+    std.sys.Fs.remove(note)?
+    std.sys.Fs.remove(marker_path.clone())?
+    b.repack("no_file", [])?
+    board(marker_path.clone(), Board { material: "'pbrMetallicRoughness':{'baseColorFactor':[1,0,0,1]}" })?
+    let scene_value = js(std.text.from_utf8_lossy(source))
+    let sun = merged(at(scene_value, "sun"), obj().put("intensity", std.json.Value.from_f64(4.25)).done())
+    std.sys.write_text(scene_path.clone(), merged(scene_value, obj().put("sun", sun).done()).encode())?
+    let shim = "${b.dir}/build/mv"
+    std.sys.write_text(shim.clone(), "#!/bin/bash\nset -e\nif [[ $${2##*/} == \"$$STOP_AT\" && $$FAULT == fail ]]; then exit 1; fi\ncommand -p mv \"$$@\"\nif [[ $${2##*/} == \"$$STOP_AT\" ]]; then kill -s \"$$FAULT\" \"$$PPID\"; fi\n")?
+    let _ = b.expect("/bin/chmod", ["0755", shim.clone()])?
+    let shim_dir = std.path.parent(std.sys.Fs.resolve(shim.clone())?) ?? ""
+    let path = "$shim_dir:${b.vars.get("PATH") ?? ""}"
+    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "game"), ("FAULT", "TERM")])?
+    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "probe"), ("FAULT", "TERM")])?
+    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "game.html"), ("FAULT", "INT")])?
+    b.repack("publish", [("PATH", path.clone()), ("STOP_AT", "game.html"), ("FAULT", "fail")])?
+    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "game"), ("FAULT", "TERM"), ("B3D_DIR_ONLY", "1")])?
+    std.sys.Fs.rename("${b.dir}/dist/probe", "${b.dir}/dist/other")?
+    std.sys.Fs.rename(page.clone(), "${b.dir}/dist/other.html")?
+    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "game"), ("FAULT", "TERM")])?
+    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "game.html"), ("FAULT", "HUP")])?
+    b.repack("publish", [("PATH", path.clone()), ("STOP_AT", "game.html"), ("FAULT", "fail")])?
+    std.sys.Fs.rename("${b.dir}/dist/other", "${b.dir}/dist/probe")?
+    std.sys.Fs.rename("${b.dir}/dist/other.html", page.clone())?
+    b.repack("", [("B3D_DIR_ONLY", "1")])?
+    let scene_json = js(consumer_text("${b.dir}/dist/probe/scene.json")?)
+    let packed_marker = std.sys.Fs.read("${b.dir}/dist/probe/art/marker.glb")?
+    assert(at(at(scene_json, "sun"), "intensity").as_f64() == .Some(4.25) && packed_marker == std.sys.Fs.read(marker_path.clone())? && packed_marker != model)
+    b.repack("", [])?
+    assert(std.sys.Fs.read(page.clone())? != original)
+    let fast = b.outputs()?
+    let _ = b.expect("${b.dir}/build.sh", ["web"])?
+    assert(fast == b.outputs()?)
+    std.sys.Fs.write(scene_path.clone(), source)?
+    std.sys.Fs.write(marker_path.clone(), model)?
+    b.repack("", [])?
+    assert(std.sys.Fs.read(page.clone())? == original && std.sys.Fs.read("${b.dir}/package.lock")? == lock)
+    let _ = b.expect("git", ["-C", "engine", "diff", "--exit-code", "HEAD"])?
+}
+@tag("program")
+@tag("consumer")
+test "consumer: external game, installer, upgrade, replay and repack" {
+    provide { std.sys.Host } {
+        let b = consumer_bench()?
+        defer b.clear()
+        let _ = b.expect("${b.root}/tools/new-game.sh", ["--external", b.dir.clone(), "probe", "Probe"], 0, b.root.clone())?
+        let head = b.git(b.root.clone(), ["rev-parse", "HEAD"])?
+        let listed = b.git(b.dir.clone(), ["ls-files", "-s", "engine"])?
+        assert(head == b.git("${b.dir}/engine", ["rev-parse", "HEAD"])? && listed.starts_with("160000 $head"))
+        let lock = std.sys.Fs.read("${b.dir}/package.lock")?
+        let _ = b.expect("${b.dir}/build.sh", ["restore"])?
+        let _ = b.expect("${b.dir}/build.sh", ["check"])?
+        let _ = b.expect("${b.dir}/build.sh", ["test"])?
+        // Blood probes the compiler before deciding whether it can reuse native objects.
+        let cc = b.vars.get("BLOOD_CC") ?? "clang"
+        let _ = b.expect("${b.dir}/engine/tools/cc", ["-v"], 0, "", [("B3D_CC", cc.clone())])?
+        let _ = b.expect("${b.dir}/engine/tools/cc", ["-v", "--target=x86_64-unknown-linux-gnu"], 0, "", [("B3D_CC", cc)])?
+        let _ = b.expect("${b.dir}/build.sh", ["cli"])?
+        consumer_installer(b)?
+        consumer_upgrade(b, lock)?
+        consumer_protocol(b)?
+        consumer_guide_play(b, head, lock)?
+        consumer_round_trip(b)?
+        consumer_bundle(b)?
+        consumer_repack(b, lock)?
+    }
+}
