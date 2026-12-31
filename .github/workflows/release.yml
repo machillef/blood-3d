@@ -54,14 +54,16 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install Blood
+      - &install-blood
+        name: Install Blood
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
           echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c
           mkdir "$RUNNER_TEMP/blood"
           tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
-      - name: Install build dependencies
+      - &install-deps
+        name: Install build dependencies
         run: |
           if ! command -v wasm-ld || ! test -f /usr/include/X11/Xlib.h; then
             sudo apt-get update -qq
@@ -109,6 +111,27 @@ jobs:
             release/SHA256SUMS.txt
             .github/release-notes.md
           include-hidden-files: true
+  rewind-control:
+    if: github.event_name == 'workflow_dispatch' && !inputs.rehearse && needs.plan.outputs.new == 'false'
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - *checkout
+      - *install-blood
+      - *install-deps
+      - name: Verify that the replay test catches lost history on a second rewind
+        shell: bash
+        run: |
+          sed -i 's/if k < base { stood.insert/if k < base \&\& !restarted { stood.insert/' core/src/playtest.blood
+          git -c user.name=Fixture -c user.email=test@example.invalid commit -qm 'Discard earlier samples on restart' core/src/playtest.blood
+          export B3D_CHROME=$(command -v google-chrome)
+          if BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blood --tag consumer_trace --timeout 900 > "$RUNNER_TEMP/test.log" 2>&1; then
+            echo "::error::Lost rewind history went undetected"
+            exit 1
+          fi
+          tail -c 1600 "$RUNNER_TEMP/test.log"
+          grep -Fq 'Rewind lost or changed the tick 2 sample' "$RUNNER_TEMP/test.log"
   publish:
     # Only this job can write, and it runs no project code.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.new == 'true'
