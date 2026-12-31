@@ -1,0 +1,256 @@
+/// Checks for tools/verify. Every test here has the tags "program" and "verify".
+namespace b3d
+fn verify_run(program: str, args: [str], cwd: str) -> (i64, str, str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.cwd = cwd.clone()
+    for a in args { cmd.args.push(a.clone()) }
+    let o = std.sys.run_bytes(cmd, 0)?
+    let code = match o.status { .Code { code } => code.to_i64(), .Signal { number } => -(number.to_i64()), .Unknown => -999 }
+    (code, std.text.from_utf8_lossy(o.stdout.view_of()), std.text.from_utf8_lossy(o.stderr.view_of()))
+}
+
+fn verify_git(root: str, args: [str]) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let (code, out, err) = verify_run("git", args, root)?
+    std.test.assert_msg(code == 0, "git failed: $out$err")
+}
+
+fn verify_write(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text(path, body)? }
+fn verify_chmod(path: str) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let (code, out, err) = verify_run("/bin/chmod", ["+x", path.clone()], ".")?
+    std.test.assert_msg(code == 0, "chmod failed: $out$err")
+}
+
+fn verify_fixture(root: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$root/tools")?
+    let _ = std.sys.Fs.copy_file("tools/verify", "$root/tools/verify")?
+    let _ = std.sys.Fs.copy_file("tools/verify.blood", "$root/tools/verify.blood")?
+}
+
+fn verify_commit(root: str, msg: str) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    verify_git(root, ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", msg.clone()])?
+}
+
+fn verify_selection_fixture(root: str) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    for name in ["tools", "app", "web", "games/starter", "docs"] { std.sys.Fs.make_dir_all("$root/$name")? }
+    verify_fixture(root)?
+    verify_write("$root/app/main.blood", "")?
+    verify_write("$root/web/host.js", "")?
+    verify_git(root, ["init", "-q", "-b", "main"])?
+    verify_git(root, ["add", "."])?
+    verify_commit(root, "fixture")?
+    verify_git(root, ["switch", "-qc", "edit"])?
+}
+
+fn verify_plan(root: str) -> str needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let (code, out, err) = verify_run("$root/tools/verify", ["--changed", "main", "--plan"], root)?
+    std.test.assert_msg(code == 0, "plan failed: $out$err")
+    out.trim().clone()
+}
+
+fn verify_evidence(root: str, report: str, rc: i64, ok: bool, needle: str) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    verify_write("$root/report.json", report)?
+    verify_write("$root/rc.txt", "$rc")?
+    let (code, out, err) = verify_run("$root/tools/verify", ["--fast", "core/"], root)?
+    if ok { std.test.assert_msg(code == 0 && out.contains(needle), "expected success: $out$err") }
+    else { std.test.assert_msg(code != 0 && err.contains("Blood test evidence missing or invalid") && (needle == "" || err.contains(needle)), "wrong evidence: $err") }
+}
+
+fn verify_blood_fixture(root: str) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    verify_fixture(root)?
+    verify_write("$root/tools/build.sh", "#!/bin/sh\ncat report.json\nexit $(cat rc.txt)\n")?
+    verify_chmod("$root/tools/build.sh")?
+}
+
+@tag("program")
+@tag("verify")
+test "verify_engine_and_example_packages" {
+    provide { std.sys.Host } {
+        let games = ["starter", "lamplighter", "sunstone", "sunfin", "tempest"]
+        let packages = Set.new<str>()
+        for p in ["core", "app", "cli", "web", "pack"] { packages.insert(p.clone()) }
+        for game in games { for part in ["", "/rules", "/web"] { packages.insert("games/$game$part") } }
+        let workspace = std.sys.Fs.read_text("workspace.blood")?
+        let mark = workspace.find("members:") ?? 0
+        let pieces = workspace[mark..workspace.len()].clone().split("\"")
+        let members = Set.new<str>()
+        for i in 0..pieces.len() { if i % 2 == 1 { members.insert(pieces[i].clone()) } }
+        std.test.assert_msg(members.len() == packages.len(), "members differ")
+        for p in packages.items_view() { std.test.assert_msg(members.contains(p.clone()), "missing member $p") }
+        let found = Set.new<str>()
+        for entry in std.sys.Fs.list("games")? { if entry.kind is .Dir && std.sys.Fs.exists("games/${entry.name}/package.blood")? { found.insert(entry.name.clone()) } }
+        std.test.assert_msg(found.len() == games.len(), "games differ")
+        for game in games { std.test.assert_msg(found.contains(game), "missing game $game") }
+        let ws = std.sys.Fs.read_text("workspace.blood")?
+        let at = ws.find("toolchain: \"") ?? 0
+        let rest = ws[at + 12..ws.len()].clone()
+        let pin = rest[0..rest.find("\"") ?? 0].clone()
+        std.test.assert_msg(std.sys.Fs.read_text("tests/quality/workspace.blood")?.contains("toolchain: \"$pin\""), "quality pin differs")
+        for name in ["ci", "release"] {
+            let wanted = "  BLOOD: $pin"
+            let ok = for line in std.sys.Fs.read_text(".github/workflows/$name.yml")?.lines() { if line == wanted { break true } } else { false }
+            std.test.assert_msg(ok, "$name workflow is not pinned")
+        }
+    }
+}
+
+@tag("program")
+@tag("verify")
+test "verify_union_includes_branch_index_worktree_and_untracked_changes" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("verify-test")?
+        defer temp.close_quiet()
+        let root = temp.path().clone()
+        verify_selection_fixture(root)?
+        verify_write("$root/web/my file.js", "")?
+        std.test.assert_msg(verify_plan(root)? == "Selected: smoke", "space path")
+        std.sys.Fs.remove("$root/web/my file.js")?
+        verify_git(root, ["mv", "web/host.js", "docs/old.js"])?
+        verify_commit(root, "move")?
+        let got = verify_plan(root)?
+        std.test.assert_msg(got == "Selected: smoke", got)
+        verify_write("$root/games/starter/scene.json", "")?
+        verify_git(root, ["add", "games"])?
+        std.sys.Fs.remove("$root/app/main.blood")?
+        let got = verify_plan(root)?
+        std.test.assert_msg(got == "Selected: app games replay smoke template", got)
+        verify_write("$root/new\ninput", "")?
+        let got = verify_plan(root)?
+        std.test.assert_msg(got == "Selected: blood model replay selection smoke template", got)
+        std.sys.Fs.remove("$root/new\ninput")?
+        std.sys.Fs.make_dir_all("$root/studio/ui")?
+        verify_write("$root/studio/ui/studio.js", "x")?
+        let got = verify_plan(root)?
+        std.test.assert_msg(got == "Selected: blood model replay selection smoke template", got)
+    }
+}
+
+@tag("program")
+@tag("verify")
+test "verify_docs_only_and_unknown_base" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("verify-test")?
+        defer temp.close_quiet()
+        let root = temp.path().clone()
+        verify_selection_fixture(root)?
+        verify_write("$root/docs/guide.md", "")?
+        std.test.assert_msg(verify_plan(root)? == "Selected: none (no code changes)", "docs selected checks")
+        let (code, _, _) = verify_run("$root/tools/verify", ["--changed", "missing", "--plan"], root)?
+        std.test.assert_msg(code != 0, "unknown base must fail")
+    }
+}
+
+@tag("program")
+@tag("verify")
+test "verify_web_edit_rejects_a_stale_page_before_browser_startup" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("verify-test")?
+        defer temp.close_quiet()
+        let root = temp.path().clone()
+        verify_selection_fixture(root)?
+        verify_write("$root/tools/build-web.sh", "#!/bin/sh\necho '{\"html\":\"dist/starter.html\",\"htmlSha256\":\"stale\"}'\n")?
+        verify_chmod("$root/tools/build-web.sh")?
+        verify_write("$root/.gitignore", "dist/\n")?
+        verify_git(root, ["add", "tools", ".gitignore"])?
+        verify_commit(root, "build")?
+        std.sys.Fs.make_dir_all("$root/dist")?
+        verify_write("$root/dist/starter.html", "previous build")?
+        verify_write("$root/web/host.js", "changed")?
+        let (code, _, err) = verify_run("$root/tools/verify", ["--changed", "HEAD"], root)?
+        std.test.assert_msg(code != 0 && err.contains("offline Starter page"), err)
+    }
+}
+
+@tag("program")
+@tag("verify")
+test "verify_fast_leaves_out_tests_that_need_a_built_program" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("verify-test")?
+        defer temp.close_quiet()
+        let root = temp.path().clone()
+        verify_fixture(root)?
+        verify_write("$root/tools/build.sh", "#!/bin/sh\necho \"$@\" > words\n")?
+        verify_chmod("$root/tools/build.sh")?
+        let _ = verify_run("$root/tools/verify", ["--fast", "core/"], root)?
+        std.test.assert_msg(std.sys.Fs.read_text("$root/words")? == "test --json core/ --skip-tag program\n", "wrong fast command")
+    }
+}
+
+@tag("program")
+@tag("verify")
+test "verify_blood_test_evidence_must_be_complete" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("verify-test")?
+        defer temp.close_quiet()
+        let root = temp.path().clone()
+        verify_blood_fixture(root)?
+        let good = r##"{"ok":true,"picked":1,"executed":1,"cached":0,"passed":1,"failed":0,"skipped":0,"refused":0,"choices":[{"name":"one"}]}"##
+        verify_evidence(root, good, 0, true, "one\nBlood: picked=1 executed=1 cached=0 passed=1 failed=0 skipped=0 refused=0")?
+        verify_evidence(root, r##"{"ok":false,"picked":1,"executed":1,"cached":0,"passed":1,"failed":0,"skipped":0,"refused":0,"choices":[]}"##, 0, false, "failed or incomplete test run (exit 0)")?
+        verify_evidence(root, r##"{"ok":true,"picked":0,"executed":0,"cached":0,"passed":0,"failed":0,"skipped":0,"refused":0,"choices":[]}"##, 0, false, "failed or incomplete test run (exit 0)")?
+        verify_evidence(root, r##"{"ok":true,"picked":2,"executed":1,"cached":0,"passed":1,"failed":0,"skipped":0,"refused":0,"choices":[]}"##, 0, false, "failed or incomplete test run (exit 0)")?
+        verify_evidence(root, r##"{"ok":true,"picked":1,"executed":1,"cached":1,"passed":1,"failed":0,"skipped":0,"refused":0,"choices":[]}"##, 0, false, "failed or incomplete test run (exit 0)")?
+        verify_evidence(root, r##"{"ok":true,"picked":1,"executed":1,"cached":0,"passed":1,"failed":1,"skipped":0,"refused":0,"choices":[]}"##, 0, false, "failed or incomplete test run (exit 0)")?
+        verify_evidence(root, r##"{"ok":true,"picked":1,"executed":1,"cached":0,"passed":1,"failed":0,"skipped":1,"refused":0,"choices":[]}"##, 0, false, "failed or incomplete test run (exit 0)")?
+        verify_evidence(root, r##"{"ok":true,"picked":1,"executed":1,"cached":0,"passed":1,"failed":0,"skipped":0,"refused":1,"choices":[]}"##, 0, false, "failed or incomplete test run (exit 0)")?
+        verify_evidence(root, good, 1, false, "failed or incomplete test run (exit 1)")?
+        verify_evidence(root, "not json", 0, false, "")?
+        verify_evidence(root, r##"{"ok":true,"picked":1.0,"executed":1,"cached":0,"passed":1,"failed":0,"skipped":0,"refused":0,"choices":[]}"##, 0, false, "")?
+        verify_evidence(root, r##"{"ok":true,"picked":true,"executed":1,"cached":0,"passed":1,"failed":0,"skipped":0,"refused":0,"choices":[]}"##, 0, false, "")?
+    }
+}
+
+@tag("program")
+@tag("verify")
+test "verify_lint_reports_and_comparison" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("verify-test")?
+        defer temp.close_quiet()
+        let root = temp.path().clone()
+        verify_fixture(root)?
+        verify_write("$root/tools/build.sh", "#!/bin/sh\ncat report.json\nexit $(cat rc.txt)\n")?
+        verify_chmod("$root/tools/build.sh")?
+        let clean = r##"{"schema_version":1,"count":0,"errors":0,"warnings":0,"advice":0,"findings":[]}"##
+        verify_write("$root/report.json", clean)?
+        verify_write("$root/rc.txt", "0")?
+        let (code, out, err) = verify_run("$root/tools/verify", ["--lint"], root)?
+        std.test.assert_msg(code == 0 && out.contains("Advisory lint: 0 warnings, 0 advice, 0 errors") && err == "", "$out$err")
+        let warn = r##"{"schema_version":1,"count":1,"errors":0,"warnings":1,"advice":0,"findings":[{"severity":"warning","rule":"r1","span":{"file":"core/a.blood","line":10,"snippet":"s"},"def_name":"f","message":"m1"}]}"##
+        verify_write("$root/report.json", warn)?
+        verify_write("$root/rc.txt", "1")?
+        verify_write("$root/saved.json", warn)?
+        let (code, out, err) = verify_run("$root/tools/verify", ["--lint", "saved.json"], root)?
+        std.test.assert_msg(code == 0 && out.contains("core/a.blood:10 r1: m1") && out.contains("0 new warnings, 0 removed") && !out.contains("NEW "), "$out$err")
+        let other = r##"{"schema_version":1,"count":1,"errors":0,"warnings":1,"advice":0,"findings":[{"severity":"warning","rule":"r1","span":{"file":"core/a.blood","line":10,"snippet":"old"},"def_name":"f","message":"m1"}]}"##
+        verify_write("$root/saved.json", other)?
+        let (_, out, _) = verify_run("$root/tools/verify", ["--lint", "saved.json"], root)?
+        std.test.assert_msg(out.contains("NEW core/a.blood:10 r1: m1") && out.contains("1 new warnings, 1 removed"), "new warning: $out")
+        verify_write("$root/report.json", "not json")?
+        verify_write("$root/rc.txt", "0")?
+        let (code, _, err) = verify_run("$root/tools/verify", ["--lint"], root)?
+        std.test.assert_msg(code != 0 && err.contains("not json\nLint unavailable:"), "bad lint JSON: $err")
+        verify_write("$root/report.json", clean)?
+        let (code, _, err) = verify_run("$root/tools/verify", ["--lint", "missing.json"], root)?
+        std.test.assert_msg(code != 0 && err.contains("Lint comparison unavailable:") && err.contains("cannot read"), "missing saved lint: $err")
+        verify_write("$root/rc.txt", "1")?
+        let (code, _, err) = verify_run("$root/tools/verify", ["--lint"], root)?
+        std.test.assert_msg(code != 0 && err.contains("unexpected lint exit 1"), "lint exit: $err")
+    }
+}
+
+@tag("program")
+@tag("verify")
+test "verify_argument_errors" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("verify-test")?
+        defer temp.close_quiet()
+        let root = temp.path().clone()
+        verify_fixture(root)?
+        let (code, out, err) = verify_run("$root/tools/verify", ["--help"], root)?
+        std.test.assert_msg(code == 0 && out.starts_with("usage: verify") && err == "", "$out$err")
+        for line in "\n--changed --replay\n--plan --replay\n--changed --plan --browser\n--fast\n--replay --bad".lines() {
+            let args = line.split(" ")
+            let (code, _, err) = verify_run("$root/tools/verify", args, root)?
+            std.test.assert_msg(code == 2 && err.contains("verify: error:"), "bad args: $err")
+        }
+    }
+}

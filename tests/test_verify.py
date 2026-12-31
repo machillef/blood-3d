@@ -36,6 +36,7 @@ class Selection(unittest.TestCase):
         for name in ("tools", "app", "web", "games/starter", "docs"):
             (self.root / name).mkdir(parents=True)
         shutil.copy(ROOT / "tools/verify", self.root / "tools")
+        shutil.copy(ROOT / "tools/verify.blood", self.root / "tools")
         (self.root / "app/main.blood").touch()
         (self.root / "web/host.js").touch()
         self.git("init", "-q", "-b", "main")
