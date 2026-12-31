@@ -118,7 +118,7 @@ test merge with its first parent. On main and across toolchain changes
 it reports only the current findings. Warnings do not block a merge.
 
 For audio and WebGL event ordering, see the optional
-[TLA+ model and Tear reproducer](../tests/lifecycle/README.md).
+[TLA+ model](../tests/lifecycle/README.md).
 
 ## No graphics device
 
