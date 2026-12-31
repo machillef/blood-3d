@@ -1,5 +1,4 @@
 // Creates a game from games/starter, in this workspace or in a new external repository.
-
 const RESERVED: str = " std core app web pack math image main test as break const continue defer effect else enum extern fails false fn for if impl in let match mut namespace needs priv provide pub return self struct trait true type use where while "
 const REPO: str = "https://github.com/machillef/blood-3d.git"
 const BUILD_SH: str = r##"#!/bin/bash
@@ -11,17 +10,8 @@ exec engine/tools/build.sh --game NAME "$@"
 "##
 
 fn warn(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
-
-fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))?
-}
-
-fn show(o: std.sys.Output) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    if o.stdout != "" { std.sys.Stdio.write_out(std.bytes.of_str(o.stdout))? }
-    if o.stderr != "" { std.sys.Stdio.write_err_bytes(std.bytes.of_str(o.stderr))? }
-}
-
-fn exit_code(o: std.sys.Output) -> u8 {
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))? }
+fn code(o: std.sys.Output) -> u8 {
     match o.status {
         .Code { code } => code,
         .Signal { number } => if number <= 127 { 128 + number } else { 255 },
@@ -29,197 +19,88 @@ fn exit_code(o: std.sys.Output) -> u8 {
     }
 }
 
-fn run(program: str, args: [str], cwd: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
-    let cmd = std.sys.command(program)
-    for a in args { cmd.args.push(a.clone()) }
-    cmd.cwd = cwd.clone()
-    std.sys.Process.run_status(cmd)?
-}
-
-fn run_showing(program: str, args: [str], cwd: str) -> u8 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
-    let o = run(program, args, cwd)?
-    show(o)?
-    exit_code(o)
-}
-
-fn strip_end_newlines(s: str) -> str {
-    let end = s.len()
-    while end > 0 && s.byte(end - 1) == 10u8 { end -= 1 }
-    s[0..end].clone()
-}
-
-fn base_name(p: str) -> str {
-    let i = p.len()
-    while i > 0 {
-        i -= 1
-        if p.byte(i) == 47u8 { return p[i + 1..p.len()].clone() }
-    }
-    p.clone()
+fn run(program: str, args: [str], cwd: str, show_stdout: bool = true) -> std.sys.Output needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let c = std.sys.command(program)
+    for a in args { c.args.push(a.clone()) }
+    c.cwd = cwd.clone()
+    let o = std.sys.Process.run_status(c)?
+    if show_stdout && o.stdout != "" { std.sys.Stdio.write_out(std.bytes.of_str(o.stdout))? }
+    if o.stderr != "" { std.sys.Stdio.write_err_bytes(std.bytes.of_str(o.stderr))? }
+    o
 }
 
 fn valid_name(s: str) -> bool {
-    if s.len() < 2 || s.len() > 31 { return false }
-    let first = s.byte(0)
-    if first < 97u8 || first > 122u8 { return false }
+    if s.len() < 2 || s.len() > 31 || !std.text.is_ascii_lower(s.byte(0)) { return false }
     for i in 1..s.len() {
         let b = s.byte(i)
-        if !((b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8) || b == 95u8) { return false }
+        if !(std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == 95u8) { return false }
     }
     true
-}
-
-fn alnum(b: u8) -> bool {
-    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || (b >= 48u8 && b <= 57u8)
 }
 
 fn valid_title(s: str) -> bool {
-    if s.len() == 0 || !alnum(s.byte(0)) { return false }
+    if s.len() == 0 || !std.text.is_ascii_alnum(s.byte(0)) { return false }
     for i in 1..s.len() {
         let b = s.byte(i)
-        if !(alnum(b) || b == 32u8 || b == 39u8 || b == 33u8 || b == 58u8 || b == 44u8 || b == 46u8 || b == 45u8) {
-            return false
-        }
+        if !(std.text.is_ascii_alnum(b) || b == 32u8 || b == 39u8 || b == 33u8 || b == 58u8 || b == 44u8 || b == 46u8 || b == 45u8) { return false }
     }
     true
 }
 
-fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
-}
+fn read_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.text.from_utf8_lossy(std.sys.Fs.read(path)?) }
 
-fn write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+/// Creates a file with mode 0666 masked by the process umask, or truncates it keeping its mode.
+fn write(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreateTrunc, 0o666)?
     defer std.sys.Fs.close_quiet(move fd)
     std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
 }
 
-fn write_new(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
-    write_file(path, text)?
-    let fd = std.sys.Fs.open(path, .ReadWrite)?
-    defer std.sys.Fs.close_quiet(move fd)
-    std.sys.set_file_mode(fd, mode)?
-}
-
-fn parse_octal(s: str) -> u32 {
-    let value = 0u32
-    for i in 0..s.len() {
-        let b = s.byte(i)
-        if b < 48u8 || b > 55u8 { return value }
-        value = value * 8u32 + (b - 48u8).to_u32()
-    }
-    value
-}
-
-fn read_umask(engine: str) -> u32 needs { std.sys.Process } fails { std.sys.IoError } {
-    let o = run("sh", ["-c", "umask"], engine)?
-    if exit_code(o) != 0 { return 0o022 }
-    let value = parse_octal(strip_end_newlines(o.stdout))
-    if value == 0 && !strip_end_newlines(o.stdout).contains("0") { return 0o022 }
-    value
-}
-
-fn grep_package(path: str, needle: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    if !std.sys.Fs.exists(path)? { return false }
-    let st = std.sys.Fs.lstat(path)?
-    if st.kind is .Dir {
-        for e in std.sys.Fs.list(path)? {
-            if grep_package(std.path.join(path, e.name), needle)? { return true }
-        }
-        return false
-    }
-    if st.kind is .File && base_name(path) == "package.blood" {
-        if read_text(path)?.contains(needle) { return true }
+fn package_has(dir: str, needle: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !std.sys.Fs.exists(dir)? { return false }
+    for e in std.fs_ops.walk_dir(dir)? {
+        if !e.is_dir && (std.path.file_name(e.path) ?? "") == "package.blood" && read_text(e.path)?.contains(needle) { return true }
     }
     false
 }
 
 fn copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let st = std.sys.Fs.lstat(src)?
-    if st.kind is .Dir {
-        std.sys.Fs.create_dir_mode(dst, st.mode.to_u32() & 0o777)?
-        for e in std.sys.Fs.list(src)? {
-            copy_tree(std.path.join(src, e.name), std.path.join(dst, e.name))?
-        }
-    } else if st.kind is .File {
-        let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {})?
+    std.sys.Fs.create_dir_mode(dst, std.sys.Fs.lstat(src)?.mode.to_u32() & 0o777)?
+    for e in std.fs_ops.walk_dir(src)? {
+        let to = std.path.join(dst, e.path[src.len() + 1..e.path.len()].clone())
+        let es = std.sys.Fs.lstat(e.path)?
+        if es.kind is .Dir { std.sys.Fs.create_dir_mode(to, es.mode.to_u32() & 0o777)? }
+        else if es.kind is .File { let _ = std.sys.Fs.copy_file_with(e.path, to, std.sys.CopyOptions {})? }
     }
 }
 
 fn rewrite_game(dir: str, game: str, name: str, title: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let st = std.sys.Fs.lstat(dir)?
-    if st.kind is .Dir {
-        for e in std.sys.Fs.list(dir)? {
-            rewrite_game(std.path.join(dir, e.name), game, name, title)?
-        }
-        return
+    for e in std.fs_ops.walk_dir(dir)? {
+        if e.is_dir { continue }
+        let leaf = std.path.file_name(e.path) ?? ""
+        if !(leaf.ends_with(".blood") || leaf == "scene.json") || !(std.sys.Fs.lstat(e.path)?.kind is .File) { continue }
+        let raw = read_text(e.path)?
+        let text = raw[0..std.text.rskip_bytes(raw, raw.len, { b => b == 10u8 })].clone()
+        let text = text.replace("games/starter/", "$game/").replace("starter", name).replace("Starter", title)
+        write(e.path.clone(), "$text\n")?
     }
-    if st.kind is .File {
-        let leaf = base_name(dir)
-        if leaf.ends_with(".blood") || leaf == "scene.json" {
-            let text = strip_end_newlines(read_text(dir)?)
-            let text = text.replace("games/starter/", "$game/")
-            let text = text.replace("starter", name)
-            let text = text.replace("Starter", title)
-            write_file(dir, "$text\n")?
-        }
-    }
-}
-
-fn pin_line(line: str) -> bool {
-    let i = 0u64
-    while i < line.len() && line.byte(i) == 32u8 { i += 1 }
-    if i == 0 { return false }
-    let rest = line[i..line.len()].clone()
-    let head = "toolchain: \""
-    if !rest.starts_with(head) || !rest.ends_with("\"") || rest.len() <= head.len() { return false }
-    let inner = rest[head.len()..rest.len() - 1].clone()
-    let parts = inner.split(".")
-    if parts.len() != 3 { return false }
-    for p in parts {
-        if p.len() == 0 { return false }
-        for j in 0..p.len() {
-            let b = p.byte(j)
-            if b < 48u8 || b > 57u8 { return false }
-        }
-    }
-    true
 }
 
 fn pinned_toolchain(text: str) -> Option<str> {
-    let matches: Vec<str> = []
-    for line in text.lines() {
-        if pin_line(line) { matches.push(line.clone()) }
-    }
-    if matches.len() == 0 { return .None }
-    .Some(std.text.join(matches, "\n"))
-}
-
-fn replace_first(s: str, from: str, to: str) -> str {
-    let idx = try { s.find(from)? } catch { _ => return s.clone() }
-    let prefix = s[0..idx]
-    let suffix = s[idx + from.len()..s.len()]
-    "${prefix}${to}${suffix}"
+    for line in text.lines() { if line.trim().starts_with("toolchain:") { return .Some(line.clone()) } }
+    .None
 }
 
 fn new_game() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     let engine = std.sys.Env.var("B3D_ENGINE") ?? ""
-    let prog = std.sys.Env.var("B3D_ARGV0") ?? "tools/new-game.sh"
     let dest = ""
     let base_i = 0u64
     if args.len() > 0 && args[0] == "--external" {
-        if args.len() < 2 || args[1] == "" {
-            warn("$prog: line 6: 2: expected an empty destination directory")
-            return 1
-        }
-        let resolved = run("realpath", ["-m", "--", args[1].clone()], engine)?
-        let code = exit_code(resolved)
-        if code != 0 {
-            if resolved.stdout != "" { std.sys.Stdio.write_out(std.bytes.of_str(resolved.stdout))? }
-            if resolved.stderr != "" { std.sys.Stdio.write_err_bytes(std.bytes.of_str(resolved.stderr))? }
-            return code
-        }
-        dest = strip_end_newlines(resolved.stdout)
+        if args.len() < 2 || args[1] == "" { warn("Expected an empty destination directory after --external."); return 1 }
+        let resolved = run("realpath", ["-m", "--", args[1].clone()], engine, false)?
+        if code(resolved) != 0 { return code(resolved) }
+        dest = resolved.stdout.trim_matches("\n")
         base_i = 2
     }
     let count = args.len() - base_i
@@ -227,29 +108,19 @@ fn new_game() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.St
     let title = if count > 1 { args[base_i + 1].clone() } else { "" }
     let external = dest != ""
     if count != 2 || !valid_name(name) || !valid_title(title) {
-        warn("usage: $prog [--external DIR] <name> <title>   (name: small letters, digits and _, title: letters, digits, spaces and ' ! : , . -)")
+        warn("usage: tools/new-game.sh [--external DIR] <name> <title>   (name: small letters, digits and _, title: letters, digits, spaces and ' ! : , . -)")
         return 1
     }
-    if RESERVED.contains(" $name ") {
-        warn("\"$name\" is a reserved word. Pick another name.")
-        return 1
-    }
+    if RESERVED.contains(" $name ") { warn("\"$name\" is a reserved word. Pick another name."); return 1 }
     let packages: Vec<str> = ["core", "app", "cli", "web", "pack"]
     if !external { packages.push("games") }
-    let taken_names: Vec<str> = [name.clone(), "${name}_rules", "${name}_web"]
-    for taken in taken_names {
-        let hit = false
-        if !external && std.sys.Fs.exists(std.path.join(engine, "games/$name"))? { hit = true }
+    for taken in [name.clone(), "${name}_rules", "${name}_web"] {
+        let hit = !external && std.sys.Fs.exists(std.path.join(engine, "games/$name"))?
         if !hit {
             let needle = "name: \"${taken}\""
-            for pkg in packages {
-                if grep_package(std.path.join(engine, pkg), needle)? { hit = true; break }
-            }
+            for pkg in packages { if package_has(std.path.join(engine, pkg), needle)? { hit = true; break } }
         }
-        if hit {
-            warn("\"$name\" is taken. Pick another name.")
-            return 1
-        }
+        if hit { warn("\"$name\" is taken. Pick another name."); return 1 }
     }
 
     let game = if external { "game" } else { "games/$name" }
@@ -257,115 +128,65 @@ fn new_game() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.St
     let base = if external { dest.clone() } else { engine.clone() }
     let revision = ""
     if external {
-        if std.sys.which("blood", .AllowScripts) is .None {
-            warn("Install Blood before creating a project.")
-            return 1
-        }
+        if std.sys.which("blood", .AllowScripts) is .None { warn("Install Blood before creating a project."); return 1 }
         let inside = dest == engine || dest.starts_with("${engine}/")
         let nonempty = false
         if std.sys.Fs.exists(dest)? {
-            let dst = std.sys.Fs.lstat(dest)?
-            if !(dst.kind is .Dir) {
-                nonempty = true
-            } else {
-                for e in std.sys.Fs.list(dest)? {
-                    if e.name != ".git" { nonempty = true; break }
-                }
-            }
+            let st = std.sys.Fs.lstat(dest)?
+            nonempty = !(st.kind is .Dir)
+            if st.kind is .Dir { for e in std.sys.Fs.list(dest)? { if e.name != ".git" { nonempty = true; break } } }
         }
-        if inside || nonempty {
-            warn("Choose an empty directory outside the engine.")
-            return 1
-        }
+        if inside || nonempty { warn("Choose an empty directory outside the engine."); return 1 }
         let git_dir = std.path.join(dest, ".git")
         if std.sys.Fs.exists(git_dir)? {
-            let gst = std.sys.Fs.lstat(git_dir)?
-            let bad = !(gst.kind is .Dir)
+            let bad = !(std.sys.Fs.lstat(git_dir)?.kind is .Dir)
             if !bad {
-                let head = run("git", ["-C", dest.clone(), "rev-parse", "--verify", "-q", "HEAD"], engine)?
-                if head.stderr != "" { std.sys.Stdio.write_err_bytes(std.bytes.of_str(head.stderr))? }
-                if exit_code(head) == 0 {
-                    bad = true
-                } else {
-                    let diff = run("git", ["-C", dest.clone(), "diff", "--cached", "--quiet"], engine)?
-                    show(diff)?
-                    if exit_code(diff) != 0 { bad = true }
-                }
+                let head = run("git", ["-C", dest.clone(), "rev-parse", "--verify", "-q", "HEAD"], engine, false)?
+                if code(head) == 0 { bad = true }
+                else if code(run("git", ["-C", dest.clone(), "diff", "--cached", "--quiet"], engine)?) != 0 { bad = true }
             }
-            if bad {
-                warn("Use an empty directory or a fresh git init with an empty index.")
-                return 1
-            }
+            if bad { warn("Use an empty directory or a fresh git init with an empty index."); return 1 }
         }
-        let rev_out = run("git", ["rev-parse", "--verify", "HEAD"], engine)?
-        if rev_out.stderr != "" { std.sys.Stdio.write_err_bytes(std.bytes.of_str(rev_out.stderr))? }
-        if exit_code(rev_out) != 0 {
-            if rev_out.stdout != "" { std.sys.Stdio.write_out(std.bytes.of_str(rev_out.stdout))? }
-            return exit_code(rev_out)
-        }
-        revision = strip_end_newlines(rev_out.stdout)
+        let rev = run("git", ["rev-parse", "--verify", "HEAD"], engine, false)?
+        if code(rev) != 0 { return code(rev) }
+        revision = rev.stdout.trim_matches("\n")
         std.sys.Fs.make_dir_all(dest)?
-        if !std.sys.Fs.exists(git_dir)? {
-            let code = run_showing("git", ["init", "-q", "-b", "main", dest.clone()], engine)?
-            if code != 0 { return code }
-        }
-        let code = run_showing("git", ["-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local", "--depth", "1", engine.clone(), std.path.join(dest, "engine")], engine)?
-        if code != 0 { return code }
-        let code = run_showing("git", ["-C", "engine", "switch", "--quiet", "--detach", revision.clone()], dest)?
-        if code != 0 { return code }
-        let code = run_showing("git", ["-C", "engine", "remote", "set-url", "origin", REPO], dest)?
-        if code != 0 { return code }
-        let code = run_showing("git", ["-C", "engine", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"], dest)?
-        if code != 0 { return code }
-        let code = run_showing("git", ["submodule", "add", "-q", REPO, "engine"], dest)?
-        if code != 0 { return code }
-        let code = run_showing("git", ["config", "-f", ".gitmodules", "submodule.engine.shallow", "true"], dest)?
-        if code != 0 { return code }
-        let code = run_showing("git", ["add", ".gitmodules"], dest)?
-        if code != 0 { return code }
-        let code = run_showing("git", ["submodule", "absorbgitdirs", "engine"], dest)?
-        if code != 0 { return code }
-        let pinned = read_text(std.path.join(dest, "engine/workspace.blood"))?
-        let pin = match pinned_toolchain(pinned) {
-            .Some(p) => p,
-            .None => return 1,
-        }
+        let steps: Vec<(str, Vec<str>)> = []
+        if !std.sys.Fs.exists(git_dir)? { steps.push((engine.clone(), ["init", "-q", "-b", "main", dest.clone()])) }
+        steps.push((engine.clone(), ["-c", "advice.detachedHead=false", "clone", "--quiet", "--no-local", "--depth", "1", engine.clone(), std.path.join(dest, "engine")]))
+        steps.push((dest.clone(), ["-C", "engine", "switch", "--quiet", "--detach", revision.clone()]))
+        steps.push((dest.clone(), ["-C", "engine", "remote", "set-url", "origin", REPO]))
+        steps.push((dest.clone(), ["-C", "engine", "config", "--replace-all", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]))
+        steps.push((dest.clone(), ["submodule", "add", "-q", REPO, "engine"]))
+        steps.push((dest.clone(), ["config", "-f", ".gitmodules", "submodule.engine.shallow", "true"]))
+        steps.push((dest.clone(), ["add", ".gitmodules"]))
+        steps.push((dest.clone(), ["submodule", "absorbgitdirs", "engine"]))
+        for (cwd, git_args) in steps { let c = code(run("git", git_args, cwd)?); if c != 0 { return c } }
+        let .Some(pin) = pinned_toolchain(read_text(std.path.join(dest, "engine/workspace.blood"))?) else { return 1 }
         let ws = "Workspace {\n${pin}\n    members: [\n        \"engine/core\", \"engine/app\", \"engine/cli\", \"engine/web\", \"engine/pack\"\n        \"game\", \"game/rules\", \"game/web\"\n    ]\n}\n"
-        let mode = 0o666 & (0o777 - (read_umask(engine)? & 0o777))
-        write_new(std.path.join(dest, "workspace.blood"), ws, mode)?
-        write_new(std.path.join(dest, "build.sh"), BUILD_SH.replace("NAME", name), mode)?
-        let code = run_showing("chmod", ["+x", "build.sh"], dest)?
-        if code != 0 { return code }
-        write_new(std.path.join(dest, ".gitignore"), "build/\ndist/\n.blood/\nnode_modules/\n", mode)?
+        write(std.path.join(dest, "workspace.blood"), ws)?
+        write(std.path.join(dest, "build.sh"), BUILD_SH.replace("NAME", name))?
+        let chmod = code(run("chmod", ["+x", "build.sh"], dest)?)
+        if chmod != 0 { return chmod }
+        write(std.path.join(dest, ".gitignore"), "build/\ndist/\n.blood/\nnode_modules/\n")?
     }
 
     copy_tree(std.path.join(base, starter), std.path.join(base, game))?
     rewrite_game(std.path.join(base, game), game, name, title)?
 
     if external {
-        let code = run_showing("blood", ["pkg", "lock"], dest)?
-        if code != 0 { return code }
+        let c = code(run("blood", ["pkg", "lock"], dest)?)
+        if c != 0 { return c }
         say("Created $dest with blood-3d $revision. Commit the generated files, .gitmodules and engine together.")?
         say("From the game directory run ./build.sh test, ./build.sh web or ./build.sh")?
     } else {
         let path = std.path.join(engine, "workspace.blood")
-        let before = read_text(path)?
         let insert = "\"games/starter/web\", \"games/$name\", \"games/$name/rules\", \"games/$name/web\""
-        write_file(path, replace_first(before, "\"games/starter/web\"", insert))?
+        write(path, read_text(path)?.replace("\"games/starter/web\"", insert))?
         say("games/$name is ready. The rules are in games/$name/rules/play.blood, the world in games/$name/scene.json.")?
         say("In the browser: tools/build-web.sh ${name}_web games/$name/scene.json $name \"$title\" && open dist/$name.html")?
     }
     0
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host } {
-        match try { new_game()? } {
-            .Ok(code) => code,
-            .Err(e) => {
-                std.sys.Stdio.eprintln("new-game: $e")
-                1
-            }
-        }
-    }
-}
+pub fn main() -> u8 { provide { std.sys.Host } { new_game() ?? 1 } }
