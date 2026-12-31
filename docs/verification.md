@@ -6,6 +6,12 @@ Use a new output directory for each baseline. `verify_tests.blood` checks
 workspace membership, game targets and Blood pins. The core tool table test
 checks the shared CLI/MCP command names. See [scope rules](../AGENTS.md).
 
+Use `tools/build.sh check` (external game: `./build.sh check`). It selects
+the local packages and checks their dependency closure. Bare `blood check`
+on 0.0.28 also checks unused third-party definitions and rejects
+`gltf.Gltf.dedup` in Needle v0.1.0 (`to_owned` on `u64`). Validation does
+not call that editing API. No cached package source is patched.
+
 ## GitHub Actions
 
 PRs do not start workflows. For a full check of a pushed branch, choose
