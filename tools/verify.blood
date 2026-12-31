@@ -1,18 +1,25 @@
 /// Select engine checks from a Git diff or run a specific verification mode.
 namespace verify
 const USAGE: str = "usage: verify MODE [options]\n  --changed [BASE]  --plan  --replay  --program  --smoke  --webgl  --host\n  --fast TARGET...  --model  --pre-pr [--browser]  --lint [BASE_JSON]\n"
+
 struct Fail { says: str, code: u8 = 1 }
 struct Options { mode: str, changed: Option<str>, lint: Option<str>, fast: Vec<str>, plan: bool, browser: bool }
+
 @derive(std.Json)
 struct Choice { name: str }
+
 @derive(std.Json)
 struct TestReport { ok: bool, picked: u64, executed: u64, cached: u64, passed: u64, failed: u64, skipped: u64, refused: u64, choices: Option<Vec<Choice>> }
+
 @derive(std.Json)
 struct Bundle { html: str, @std.Json(rename: "htmlSha256") html_sha256: str }
+
 @derive(std.Json)
 struct LintSpan { file: str, line: u64, snippet: str }
+
 @derive(std.Json)
 struct LintFinding { severity: str, rule: str, span: LintSpan, def_name: str, message: str }
+
 @derive(std.Json)
 struct LintReport { schema_version: u64, count: u64, errors: u64, warnings: u64, advice: u64, findings: Vec<LintFinding> }
 fn out(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
@@ -23,7 +30,8 @@ fn parse_args(args: [str]) -> Options needs { std.sys.Stdio } fails { Fail } {
     let modes = ["changed", "replay", "program", "smoke", "webgl", "host", "fast", "model", "pre-pr", "lint"]
     let i: u64 = 0
     while i < args.len() {
-        let a = args[i].clone(); i += 1
+        let a = args[i].clone()
+        i += 1
         if a == "-h" || a == "--help" { out(USAGE); fail Fail { says: "", code: 0 } }
         if a == "--plan" { o.plan = true; continue }
         if a == "--browser" { o.browser = true; continue }
@@ -36,8 +44,10 @@ fn parse_args(args: [str]) -> Options needs { std.sys.Stdio } fails { Fail } {
         } else if mode == "lint" {
             if i < args.len() && !args[i].starts_with("-") { o.lint = .Some(args[i].clone()); i += 1 } else { o.lint = .Some("") }
         } else if mode == "fast" {
-            let targets: Vec<str> = []; while i < args.len() && !args[i].starts_with("-") { targets.push(args[i].clone()); i += 1 }
-            if targets.len() == 0 { parser_error("--fast needs a target")? }; o.fast = targets
+            let targets: Vec<str> = []
+            while i < args.len() && !args[i].starts_with("-") { targets.push(args[i].clone()); i += 1 }
+            if targets.len() == 0 { parser_error("--fast needs a target")? }
+            o.fast = targets
         }
     }
     if o.mode == "" { parser_error("one mode is required")? }
@@ -45,29 +55,43 @@ fn parse_args(args: [str]) -> Options needs { std.sys.Stdio } fails { Fail } {
     if o.plan && o.changed.is_none() { parser_error("--plan requires --changed")? }
     o
 }
+
 fn env_list(env: Map<str, str>) -> Vec<str> { let out: Vec<str> = []; for (k, v) in env.entries() { out.push("$k=$v") }; out }
 fn with_env(env: Map<str, str>, key: str, value: str) -> Map<str, str> { let copy = env.clone(); copy.insert(key.clone(), value.clone()); copy }
 fn code_of(s: std.sys.Exit) -> i64 { match s { .Code { code } => code.to_i64(), .Signal { number } => -(number.to_i64()), .Unknown => -999 } }
 fn run(program: str, args: [str], cwd: str, env: Map<str, str>, capture: bool) -> (i64, str) needs { std.sys.Host } fails { Fail } {
-    let cmd = std.sys.command(program); for a in args { cmd.args.push(a.clone()) }
-    cmd.cwd = cwd.clone(); cmd.env = .Some(env_list(env))
-    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: if capture { .Capture } else { .Inherit }, stderr: .Inherit, own_group: true, reset_sigpipe: true }
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env_list(env))
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: if capture { .Capture } else { .Inherit }, stderr: .Inherit, own_group: false, reset_sigpipe: true }
     let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot run $path" } }
     let result = try { child.close()? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot wait for $path" } }
     (code_of(result.status), result.stdout)
 }
+
 fn checked(program: str, args: [str], cwd: str, env: Map<str, str>) needs { std.sys.Host } fails { Fail } {
-    let (code, _) = run(program, args, cwd, env, false)?; if code != 0 { fail Fail { says: "$program failed (exit $code)" } }
+    let (code, _) = run(program, args, cwd, env, false)?
+    if code != 0 { fail Fail { says: "$program failed (exit $code)" } }
 }
-fn add_path(mut checks: Set<str>, path: str) {
-    if path == "" || path.starts_with("docs/") || path == "README.md" || path == "LICENSE" || path == "AGENTS.md" || path == "CLAUDE.md" || path == "GEMINI.md" { return }
-    if path.starts_with("app/") { let _ = checks.insert("app".clone()); let _ = checks.insert("replay".clone()) }
-    else if path.starts_with("games/") { let _ = checks.insert("games".clone()); if path.starts_with("games/starter/") { let _ = checks.insert("smoke".clone()); let _ = checks.insert("template".clone()) } } else if path.starts_with("web/") || path.starts_with("pack/") || path == "tools/compare-frames.py" || path == "tests/test_program.py" || path == "core/src/webgl_tests.blood" {
-        let _ = checks.insert("smoke".clone())
-    } else if path.starts_with("tests/quality/") { let _ = checks.insert("model".clone()) }
-    else if path == "tools/new-game.sh" || path == "tests/test_new_game.py" { let _ = checks.insert("template".clone()) }
-    else { for n in ["blood", "model", "replay", "selection", "smoke", "template"] { let _ = checks.insert(n.clone()) } }
+
+/// The checks for one changed path.
+fn checks_for(path: str) -> Vec<str> {
+    if path.starts_with("docs/") { return [] }
+    if path.starts_with("app/") { return ["app", "replay"] }
+    if path.starts_with("games/starter/") { return ["games", "smoke", "template"] }
+    if path.starts_with("games/") { return ["games"] }
+    if path.starts_with("web/") || path.starts_with("pack/") { return ["smoke"] }
+    if path.starts_with("tests/quality/") { return ["model"] }
+    match path {
+        "" | "README.md" | "LICENSE" | "AGENTS.md" | "CLAUDE.md" | "GEMINI.md" => []
+        "tools/compare-frames.py" | "tests/test_program.py" | "core/src/webgl_tests.blood" => ["smoke"]
+        "tools/new-game.sh" | "tools/new-game.blood" | "tests/test_new_game.py" => ["template"]
+        // Core is shared by both hosts. Be conservative for unknown inputs too.
+        _ => ["blood", "model", "replay", "selection", "smoke", "template"]
+    }
 }
+
 fn changed_checks(base: str, root: str, env: Map<str, str>) -> Set<str> needs { std.sys.Host } fails { Fail } {
     let (code, out) = run("git", ["merge-base", "--", base.clone(), "HEAD"], root, env, true)?
     if code != 0 { fail Fail { says: "git merge-base failed (exit $code)" } }
@@ -81,12 +105,13 @@ fn changed_checks(base: str, root: str, env: Map<str, str>) -> Set<str> needs { 
     let begin: u64 = 0
     for i in 0..paths.len() {
         if paths.byte(i) != 0 { continue }
-        add_path(mut checks, paths[begin..i].clone())
+        for name in checks_for(paths[begin..i].clone()) { checks.insert(name.clone()) }
         begin = i + 1
     }
     if checks.contains("blood") { let _ = checks.remove("app"); let _ = checks.remove("games") }
     checks
 }
+
 fn sorted_names(checks: Set<str>) -> str { let names: Vec<str> = []; for n in checks.items_view() { names.push(n.clone()) }; names.sort(); std.text.join(names, " ") }
 fn has_any(checks: Set<str>, names: [str]) -> bool { for n in names { if checks.contains(n.clone()) { return true } }; false }
 fn evidence(raw: str, msg: str) -> Fail needs { std.sys.Stdio } { err(raw); Fail { says: "Blood test evidence missing or invalid: $msg" } }
@@ -105,6 +130,7 @@ fn blood_tests(folder: str, targets: [str], env: Map<str, str>) needs { std.sys.
     let complete = code == 0 && report.ok && report.picked > 0 && report.executed == report.picked && report.passed == report.picked && report.cached == 0 && report.failed == 0 && report.skipped == 0 && report.refused == 0
     if !complete { fail evidence(raw, "failed or incomplete test run (exit $code)") }
 }
+
 fn warnings(report: LintReport) -> Vec<LintFinding> fails { Fail } {
     let current: Vec<LintFinding> = []
     let advice: u64 = 0
@@ -116,27 +142,34 @@ fn warnings(report: LintReport) -> Vec<LintFinding> fails { Fail } {
     if !valid { fail Fail { says: "incomplete lint report or lint errors" } }
     current
 }
+
 fn lint_check(code: i64, raw: str) -> (LintReport, Vec<LintFinding>) fails { Fail } {
     let report = try { std.json.decode<LintReport>(raw)? } catch { e => fail Fail { says: "$e" } }
     let current = warnings(report)?
     if code != (if current.len() > 0 { 1 } else { 0 }) { fail Fail { says: "unexpected lint exit $code" } }
     (report, current)
 }
+
 fn fingerprint(f: LintFinding) -> str {
     let key = "${f.rule.len()}:${f.rule}${f.span.file.len()}:${f.span.file}${f.def_name.len()}:${f.def_name}"
-    key.push("${f.span.snippet.len()}:${f.span.snippet}${f.message.len()}:${f.message}"); key
+    key.push("${f.span.snippet.len()}:${f.span.snippet}${f.message.len()}:${f.message}")
+    key
 }
+
 fn saved_report(path: str) -> LintReport needs { std.sys.Host } fails { Fail } {
     let raw = try { std.sys.Fs.read_text(path)? } catch {
         std.sys.IoError { path, .. } => fail Fail { says: "cannot read $path" }, std.Malformed { .. } => fail Fail { says: "invalid UTF-8 in $path" },
     }
     try { std.json.decode<LintReport>(raw)? } catch { e => fail Fail { says: "$e" } }
 }
+
 fn lint_run(path: str, root: str, env: Map<str, str>) -> u8 needs { std.sys.Host } fails { Fail } {
     let (code, raw) = run("tools/build.sh", ["lint", "--json", "core/", "app/", "cli/", "web/", "pack/", "games/"], root, env, true)?
-    let checked = try { lint_check(code, raw)? } catch { e => { err(raw); fail Fail { says: "Lint unavailable: ${e.says}" } } }; let (report, current) = checked
+    let checked = try { lint_check(code, raw)? } catch { e => { err(raw); fail Fail { says: "Lint unavailable: ${e.says}" } } }
+    let (report, current) = checked
     out("Advisory lint: ${current.len()} warnings, ${report.advice} advice, 0 errors\n")
-    let remaining = Map.new<str, u64>(); let total: u64 = 0
+    let remaining = Map.new<str, u64>()
+    let total: u64 = 0
     if path != "" {
         let saved = try { saved_report(path)? } catch { e => fail Fail { says: "Lint comparison unavailable: ${e.says}" } }
         let old = try { warnings(saved)? } catch { e => fail Fail { says: "Lint comparison unavailable: ${e.says}" } }
@@ -147,7 +180,8 @@ fn lint_run(path: str, root: str, env: Map<str, str>) -> u8 needs { std.sys.Host
             total += 1
         }
     }
-    let fresh: u64 = 0; let left = total
+    let fresh: u64 = 0
+    let left = total
     for finding in current {
         let key = fingerprint(finding)
         let had = remaining.lookup(key.clone()) ?? 0
@@ -159,33 +193,48 @@ fn lint_run(path: str, root: str, env: Map<str, str>) -> u8 needs { std.sys.Host
     if path != "" { out("$fresh new warnings, $left removed\n") }
     0
 }
+
 fn mkdir(path: str) needs { std.sys.Host } fails { Fail } { let _ = try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot create directory $path" } } }
 fn copy(from: str, to: str) needs { std.sys.Host } fails { Fail } { let _ = try { std.sys.Fs.copy_file(from, to)? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot copy $path" } } }
 fn copy_tree(from: str, to: str) needs { std.sys.Host } fails { Fail } {
     let pending: Vec<(str, str)> = [(from.clone(), to.clone())]
     while pending.len() > 0 {
-        let last = pending.len() - 1; let src = pending[last].0.clone(); let dst = pending[last].1.clone(); pending.truncate(last)
+        let last = pending.len() - 1
+        let src = pending[last].0.clone()
+        let dst = pending[last].1.clone()
+        pending.truncate(last)
         mkdir(dst)?
         let entries = try { std.sys.Fs.list(src)? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot list $path" } }
         for entry in entries {
-            let child = "$src/${entry.name}"; let target = "$dst/${entry.name}"
+            let child = "$src/${entry.name}"
+            let target = "$dst/${entry.name}"
             if entry.kind is .Dir { pending.push((child, target)) } else if entry.kind is .File { copy(child, target)? }
         }
     }
 }
+
 fn model_check(root: str, env: Map<str, str>) needs { std.sys.Host } fails { Fail } {
     let temp = try { std.r#test.TempDir.with_prefix("tmp")? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot make temporary directory in $path" } }
-    let base = temp.path().clone(); defer temp.close_quiet(); let work = "$base/workspace"
-    mkdir(work)?; copy("$root/tests/quality/workspace.blood", "$work/workspace.blood")?; copy("$root/tests/quality/package.lock", "$work/package.lock")?
-    copy_tree("$root/tests/quality/model", "$work/model")?; copy_tree("$root/core", "$work/core")?; mkdir("$work/tools")?; copy("$root/tools/build.sh", "$work/tools/build.sh")?
+    let base = temp.path().clone()
+    defer temp.close_quiet()
+    let work = "$base/workspace"
+    mkdir(work)?
+    copy("$root/tests/quality/workspace.blood", "$work/workspace.blood")?
+    copy("$root/tests/quality/package.lock", "$work/package.lock")?
+    copy_tree("$root/tests/quality/model", "$work/model")?
+    copy_tree("$root/core", "$work/core")?
+    mkdir("$work/tools")?
+    copy("$root/tools/build.sh", "$work/tools/build.sh")?
     blood_tests(work, ["model/pace_tests.blood"], with_env(env, "BLOOD_DB", "$base/store"))?
 }
+
 fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
     let o = parse_args(std.os.args())?
     let root = std.sys.Env.var("B3D_ENGINE") ?? ((try std.sys.Fs.resolve(".")).ok() ?? ".")
     let cwd = (try std.sys.Fs.resolve(".")).ok() ?? ""
     let lint_path = match o.lint { .Some(p) => if p == "" { "" } else if p.starts_with("/") { p.clone() } else { "$cwd/$p" }, .None => "" }
-    let env = Map.new<str, str>(); for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
+    let env = Map.new<str, str>()
+    for (k, v) in std.sys.Env.vars() { env.insert(k.clone(), v.clone()) }
     if o.lint is .Some(_) { return lint_run(lint_path, root, env)? }
     let checks = Set.new<str>()
     if o.changed is .Some(base) {
@@ -194,7 +243,8 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
         out("Selected: ${if names == "" { "none (no code changes)" } else { names }}\n")
         if o.plan || checks.len() == 0 { return 0 }
     } else if o.mode == "pre-pr" {
-        for name in ["blood", "model", "selection", "template"] { checks.insert(name.clone()) }; if o.browser { checks.insert("smoke".clone()) }
+        for name in ["blood", "model", "selection", "template"] { checks.insert(name.clone()) }
+        if o.browser { checks.insert("smoke") }
         let (code, status) = run("git", ["status", "--porcelain"], root, env, true)?
         if code != 0 { fail Fail { says: "git status failed (exit $code)" } }
         if status.len() > 0 { fail Fail { says: "Commit changes first: the consumer checks committed HEAD only." } }
@@ -203,14 +253,17 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
     } else {
         checks.insert(o.mode.clone())
     }
-    env.insert("BLOOD_NO_VERDICT_CACHE".clone(), "1".clone())
+    env.insert("BLOOD_NO_VERDICT_CACHE", "1")
     if checks.contains("selection") { checked("python3", ["tests/test_verify.py"], root, env)? }
     if has_any(checks, ["blood", "fast", "app", "games"]) {
         let targets: Vec<str> = []
         if o.fast.len() > 0 { for target in o.fast { targets.push(target.clone()) } } else {
-            if checks.contains("app") { targets.push("app/".clone()) }; if checks.contains("games") { targets.push("games/".clone()) }
+            if checks.contains("app") { targets.push("app/") }
+            if checks.contains("games") { targets.push("games/") }
         }
-        targets.push("--skip-tag".clone()); targets.push("program".clone()); blood_tests(root, targets, env)?
+        targets.push("--skip-tag")
+        targets.push("program")
+        blood_tests(root, targets, env)?
     }
     if checks.contains("model") { model_check(root, env)? }
     if checks.contains("template") { checked("python3", ["tests/test_new_game.py"], root, env)? }
@@ -231,14 +284,14 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
         if bundle.html != "dist/starter.html" || bundle.html_sha256 != digest { fail Fail { says: "Smoke requires the offline Starter page from this build." } }
         out("${raw.trim()}\n")
         if !checks.contains("replay") { checked("tools/build.sh", [], root, with_env(env, "B3D_TARGET", "blood-3d"))? }
-        if env.get_view("BLOOD_JOBS").is_none() { env.insert("BLOOD_JOBS".clone(), "2".clone()) }
+        if env.get_view("BLOOD_JOBS").is_none() { env.insert("BLOOD_JOBS", "2") }
         blood_tests(root, ["core/src/webgl_tests.blood", "--tag", if checks.contains("webgl") { "webgl" } else { "smoke" }, "--timeout", "600"], env)?
     }
     if checks.contains("host") {
         let _ = env.remove("B3D_DIR_ONLY")
         for game in ["starter", "lamplighter", "sunstone", "tempest", "sunfin"] { checked("tools/build-web.sh", ["${game}_web", "games/$game/scene.json", game.clone()], root, env)? }
         for target in ["blood-3d", "tempest"] { checked("tools/build.sh", [], root, with_env(env, "B3D_TARGET", target.clone()))? }
-        if env.get_view("BLOOD_JOBS").is_none() { env.insert("BLOOD_JOBS".clone(), "2".clone()) }
+        if env.get_view("BLOOD_JOBS").is_none() { env.insert("BLOOD_JOBS", "2") }
         blood_tests(root, ["core/src/host_tests.blood", "--tag", "host", "--timeout", "600"], env)?
     }
     if o.mode == "pre-pr" {
@@ -247,6 +300,7 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
     }
     0
 }
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         try { run_tool()? } catch { Fail { says, code } => { if says != "" { err(says) }; code } }
