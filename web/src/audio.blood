@@ -3,6 +3,23 @@ namespace b3d_web
 
 priv const VOICE_CAP: u64 = 32
 
+/// Fill the one-second Web Audio noise buffer once, on the first gesture.
+@export("b3d_web_noise")
+pub fn noise(seed: u64, mut samples: [f32]) {
+    let rng = std.rand.seeded(seed)
+    for i in 0..samples.len() { samples[i] = rng.range_f32(-1.0, 1.0) }
+}
+
+priv fn play_cue(c: b3d.Cue) needs { Audio } {
+    if !c.gain.is_finite() || c.gain <= 0.0 || !c.pan.is_finite() || !c.dur.is_finite() || c.dur <= 0.0 { return }
+    if !c.freq0.is_finite() || !c.freq1.is_finite() { return }
+    let wave = if c.kind == .Noise { -1 } else { c.wave.to_i32() }
+    let hz = c.freq0.to_f64().max(if c.kind == .Noise { 80.0 } else { 20.0 })
+    let seconds = c.dur.to_f64()
+    Audio.cue(wave, hz, c.freq1.to_f64().max(20.0), seconds.max(0.01), seconds + 0.02,
+        (c.gain.to_f64() * 0.35).max(0.0001), c.pan.to_f64().max(-1.0).min(1.0))
+}
+
 priv struct SoundMeta {
     id: str
     polyphony: u64 = 16
@@ -109,10 +126,10 @@ pub fn audio_end(policy: u64, slot: u32) {
 
 @export("b3d_web_audio_duck")
 pub fn audio_duck(policy: u64) -> f64 {
-    if policy == 0 { return 0.0 }
+    if policy == 0 { return 1.0 }
     std.hot.with_box<AudioMixer, f64>(policy, |m| -> f64 {
-        let most = 0.0
+        let most = 0.0f64
         for v in m.voices { most = most.max(m.sounds[v.sound].duck) }
-        most
+        10.0f64.pow(-most / 20.0)
     })
 }

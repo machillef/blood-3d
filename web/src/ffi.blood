@@ -28,8 +28,8 @@ pub extern service Gl {
     /// Upload b3d's packed geometry (14 u32 words/vertex + u32 indices).
     fn upload_streams(verts: [u32], index: [u32], attributes: [u32]) = "gl_upload_mesh";
     fn draw_elements(count: i32, first_index: i32, base_vertex: i32, instances: i32) = "gl_draw_elements";
-    /// Draws soft spots in one go. Each has 12 floats: place and size, light and cover, way of flight and seed.
-    fn motes(rows: [f32], count: i32) = "gl_motes";
+    /// One vec4 per attribute, repeated for each instance.
+    fn instances(rows: [f32], attributes: i32, vertices: i32, count: i32) = "gl_instances";
     fn has_texture(slot: u32) -> bool = "gl_has_texture";
     fn draw_arrays(mode: u32, first: i32, count: i32) = "gl_drawArrays";
     /// Upload RGBA8 texture with explicit format, filters, wrap and anisotropy (0 skips).
@@ -59,8 +59,10 @@ pub extern service Gl {
     fn target_default() = "gl_target_default";
     /// 0 canvas, 1 sun, 2 HDR, 7-8 contact shade, 9-12 bloom, 13 display colour, 14 environment, 15 half depth, 27 lamp shadows.
     fn target_plan(slot: i32, w: i32, h: i32, layout: [u32], borrow_depth: i32) = "gl_target_plan";
-    /// Bind the indicated attachment, or 5 for joints and 6 for scene depth.
-    fn bind_fbo_tex(unit: i32, kind: i32) = "gl_bind_fbo_tex";
+    fn bind_fbo_tex(unit: i32, kind: i32) = "gl_bind_color";
+    fn bind_depth(unit: i32, kind: i32) = "gl_bind_depth";
+    fn bind_raw(unit: i32, kind: i32) = "gl_bind_raw";
+    fn bind_joints(unit: i32) = "gl_bind_joints";
     fn mipmap(unit: i32) = "gl_mipmap";
 }
 
@@ -99,10 +101,8 @@ pub extern service Page {
 /// WebAudio bridge: made-up tones, and the sounds of the game.
 pub extern service Audio {
     fn unlock() = "audio_unlock";
-    /// Synthesize a pitched tone: wave (0=sine, 1=triangle, 2=saw, 3=square), freq0 -> freq1 Hz, dur sec, gain, pan (-1..1).
-    fn tone(wave: i32, freq0: f64, freq1: f64, dur: f64, gain: f64, pan: f64) = "audio_tone";
-    /// Synthesize filtered noise burst: cutoff Hz, dur sec, gain, pan (-1..1).
-    fn noise(cutoff: f64, dur: f64, gain: f64, pan: f64) = "audio_noise";
+    /// Schedule a bandpass noise burst (-1) or oscillator (0..3) and its gain envelope.
+    fn cue(wave: i32, hz: f64, end_hz: f64, decay: f64, stop: f64, gain: f64, pan: f64) = "audio_cue";
     /// Plays a sound of the game by name. A sound with several takes never gives the same one twice in a row.
     fn play(id: [u8], gain: f64, pan: f64, rate: f64) = "audio_play";
     /// Fades to another piece of music, or to silence when the name is empty.

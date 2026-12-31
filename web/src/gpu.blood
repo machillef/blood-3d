@@ -23,7 +23,6 @@ priv const TRIANGLES: u32 = 4
 priv const FLOOR_VERTICES: i32 = 3 * 3 * 6 // FLOOR_VS, same grid in both passes
 priv const SHADOW: i32 = 1
 priv const SCENE: i32 = 2
-priv const DEPTH: i32 = 6
 priv const RAW_SHADE: i32 = 7
 priv const CONTACT: i32 = 8
 priv const BLOOM: i32 = 9
@@ -40,7 +39,6 @@ priv const SUPERSAMPLED: i32 = 20
 priv const FOCUS_BASE: i32 = 21
 priv const FOCUS: i32 = 22
 priv const OVERLAY: i32 = 23
-priv const CASTERS: i32 = 24
 priv const LOCAL: i32 = 25
 priv const FACES: i32 = 26
 priv const CUBES: i32 = 27
@@ -69,6 +67,11 @@ priv const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0
 priv const GL_COMPARE_REF_TO_TEXTURE: u32 = 0x884E
 priv const JOINT_IDENTITY: [f32; 12] = [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0]
 priv const WHITE_PIXEL: [u8; 4] = [255,255,255,255]
+
+/// Sprites, decals, particles and distortion all stream three vec4s per quad.
+priv fn draw_quads(rows: [f32]) needs { Gl } {
+    Gl.instances(rows, 3, 6, (rows.len() / 12).to_i32())
+}
 
 priv struct TargetLayout {
     color_format: u32 = 0
@@ -370,7 +373,7 @@ priv fn contacts(progs: Progs, v: View, g: [f32]) needs { Gl } {
     Gl.uniform_int("u_footprint", v.footprint)
     lens(g)
     Gl.uniform_int("u_depth", 0)
-    Gl.bind_fbo_tex(0, DEPTH)
+    Gl.bind_depth(0, SCENE)
     Gl.draw_arrays(TRIANGLES, 0, 3)
     target(RAW_SHADE, w, h)
     Gl.use_program(progs.contact)
@@ -383,7 +386,7 @@ priv fn contacts(progs: Progs, v: View, g: [f32]) needs { Gl } {
     Gl.uniform_int("u_casters", 12)
     Gl.uniform_int("u_sun_map", 5)
     Gl.bind_fbo_tex(5, SHADOW)
-    Gl.bind_fbo_tex(12, CASTERS)
+    Gl.bind_raw(12, SHADOW)
     Gl.uniform_vec4("u_shadow", v.map.to_f64(), v.penumbra.to_f64(), 0.0, 0.0)
     lens(g)
     Gl.uniform_int("u_depth", 0)
@@ -413,7 +416,7 @@ priv fn scatter(mut progs: Progs, v: View, g: [f32], tiles: [f32]) needs { Gl } 
     }
     target(HAZE, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
     Gl.use_program(progs.haze)
-    Gl.bind_fbo_tex(0, DEPTH)
+    Gl.bind_depth(0, SCENE)
     Gl.uniform_int("u_depth", 0)
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_mat4("u_sun_vp", g[16..32])
@@ -455,7 +458,7 @@ priv fn focus(mut progs: Progs, c: b3d.Camera, v: View, g: [f32]) -> [f32; 4] ne
     Gl.uniform_int("u_scene", 0)
     Gl.bind_fbo_tex(0, SCENE)
     Gl.uniform_int("u_depth", 1)
-    Gl.bind_fbo_tex(1, DEPTH)
+    Gl.bind_depth(1, SCENE)
     Gl.draw_arrays(TRIANGLES, 0, 3)
     target(FOCUS,w,h)
     Gl.use_program(progs.focus)
@@ -565,7 +568,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     } else { Gl.release(LOCAL) }
     let g = p.globals
     let seen = b3d.visible(p.bounds,g[0..16])
-    let study = read_study(stage.scene)
+    let study = read_study(stage.scene, view)
     for k in study.omit { seen = [n for n in seen if !stage.scene.under(posed.draws[n].node,k)] }
     // A very thin buried face can leak single pixels at grazing angles.
     // Cull only in the main perspective view, with the eye over the finite
@@ -586,7 +589,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     Gl.disable(BLEND)
     Gl.disable(CULL_FACE)
     Gl.clear(DEPTH_BIT)
-    Gl.bind_fbo_tex(6, 5)
+    Gl.bind_joints(6)
     shapes(progs, p, b3d.visible(p.bounds,g[16..32]), true)
     if quality >= 2 && (view == 0 || view == 7 || view == 9 || view == 10) {
         v.rows = lamp_maps(mut progs,p,stage,posed,quality,limit)
@@ -680,7 +683,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     if v.contact > 0.0 || v.penumbra > 0.0 { contacts(progs, v, g) } else { Gl.release(HALF_DEPTH); Gl.release(RAW_SHADE); Gl.release(CONTACT) }
 
     Gl.bind_fbo_tex(5, SHADOW)
-    Gl.bind_fbo_tex(6, 5)
+    Gl.bind_joints(6)
     Gl.bind_fbo_tex(7, CONTACT)
     Gl.bind_fbo_tex(8, PROBE)
     Gl.bind_fbo_tex(13, LOCAL)
@@ -924,7 +927,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
         lamps(g,v,tiles)
         u4("u_zenith",g,68)
         u4("u_ray_z",g,100)
-        Gl.bind_fbo_tex(6, DEPTH)
+        Gl.bind_depth(6, SCENE)
         Gl.uniform_int("u_depth", 6)
         output_gain(v)
         Gl.uniform_mat4("u_view_proj", g[0..16])
@@ -933,7 +936,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
         Gl.enable(BLEND)
         Gl.blend_func(ONE, ONE_MINUS_SRC_ALPHA)
         Gl.depth_mask(false)
-        Gl.motes(motes, (motes.len() / 12).to_i32())
+        draw_quads(motes)
         Gl.disable(BLEND)
     }
     Gl.depth_mask(true)
@@ -1004,7 +1007,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     Gl.uniform_int("u_warp", 0)
     u4("u_circle", circle, 0)
     Gl.uniform_int("u_depth", 3)
-    Gl.bind_fbo_tex(3, DEPTH)
+    Gl.bind_depth(3, SCENE)
     Gl.uniform_int("u_defocus", 4)
     Gl.bind_fbo_tex(4, FOCUS)
     Gl.uniform_int("u_output", if zoom > 1.0 { 1 } else if view == 0 && !aa { 2 } else { 0 })
@@ -1022,7 +1025,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
         if warps.len() > 0 {
             Gl.uniform_int("u_warp", 1)
             Gl.uniform_mat4("u_view_proj", g[0..16])
-            Gl.motes(warps, (warps.len()/12).to_i32())
+            draw_quads(warps)
         }
     }
     if aa {
@@ -1130,7 +1133,7 @@ priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
     Gl.disable(BLEND)
     Gl.disable(CULL_FACE)
     Gl.clear(DEPTH_BIT)
-    Gl.bind_fbo_tex(6,5)
+    Gl.bind_joints(6)
     shapes(progs, p, b3d.visible(p.bounds,p.globals[16..32]), true)
     target(FACES,96*6,96)
     Gl.clear_color(0.0,0.0,0.0,0.0)

@@ -136,6 +136,12 @@ pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl
     1
 }
 
+/// Limit supersampling cost on high-density screens, independently of the CSS HUD.
+@export("b3d_web_pixels")
+pub fn pixels(css: i32, density: f64) -> i32 {
+    (css.to_f64() * density.min(1.5)).max(1.0).floor().to_i32()
+}
+
 pub fn App.resize<G: b3d.Game>(mut a: App<G>, w: i32, h: i32) {
     a.width = if w > 1 { w.to_u32() } else { 1 }
     a.height = if h > 1 { h.to_u32() } else { 1 }
@@ -232,15 +238,12 @@ priv fn App.step_one<G: b3d.Game>(mut a: App<G>) needs { Page, Audio } {
     let t1 = Page.now_ms()
     a.tick_ms_ema = if a.tick_ms_ema == 0.0 { t1 - t0 } else { a.tick_ms_ema * 0.9 + (t1 - t0) * 0.1 }
     if !a.muted {
-        for c in a.stages[0].cues {
-            match c.kind {
-                .Tone => Audio.tone(c.wave.to_i32(), c.freq0.to_f64(), c.freq1.to_f64(), c.dur.to_f64(), c.gain.to_f64(), c.pan.to_f64())
-                .Noise => Audio.noise(c.freq0.to_f64(), c.dur.to_f64(), c.gain.to_f64(), c.pan.to_f64())
-            }
-        }
+        for c in a.stages[0].cues { play_cue(c) }
     }
     a.stages[0].cues.clear()
-    for p in a.stages[0].samples { Audio.play(p.id, p.gain.to_f64(), p.pan.to_f64(), p.rate.max(0.25).min(4.0).to_f64()) }
+    for p in a.stages[0].samples {
+        Audio.play(p.id, p.gain.to_f64(), p.pan.max(-1.0).min(1.0).to_f64(), p.rate.max(0.25).min(4.0).to_f64())
+    }
     a.stages[0].samples.clear()
     if a.stages[0].music != a.music { a.music = a.stages[0].music.clone(); Audio.music(a.music) }
 }

@@ -128,7 +128,9 @@ browser console, open its URL with `#manual` and call `__B3D.tell()`.
 
 ### Repack after an asset edit
 
-Run `./build.sh web` once. After editing the scene, lighting, materials,
+Run `./build.sh web` once and again after updating the engine. The Blood
+WebAssembly module and its browser bindings must come from the same revision.
+After editing the scene, lighting, materials,
 GLBs, HUD, sounds or the engine's browser files in `web/host`, run:
 
 ```sh

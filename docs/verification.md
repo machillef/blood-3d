@@ -63,8 +63,10 @@ Set `B3D` to test another binary.
 on the Blood VM (the browser package links for Wasm), tests [web build and rollback](../core/src/build_web_tests.blood),
 builds a fresh offline Starter and plays it with [touch input](../core/src/host_tests.blood)
 in Chrome's 390×844 and 844×390 mobile emulation. The test drags across all four
-gems and taps Play again. This covers browser input and layout, not hardware
-performance or compatibility with a specific phone. Smoke also runs six
+gems and taps Play again. This covers browser input and layout. Phone performance
+and compatibility need separate device tests. Smoke checks audio on page hide
+and WebGL context loss, mixes synthetic samples and procedural effects on an
+offline audio clock, and runs six
 [renderer tests](../core/src/webgl_tests.blood): one missing draw at tick 11
 with unchanged pose, matching the omitted actor across captures, and
 refusing a stale frame on failed relighting, checking one application
@@ -237,7 +239,9 @@ the first draw after a WebGL context reset.
   generated scenes and the starter Wasm to sample the displayed pixels.
 - `consumer_play` compares the generated game with native at five
   offsets. It also checks that a state-only run cannot reuse old PNGs.
-  `consumer_trace` and `consumer_host` use [a small fixture](../tests/probe.blood) with the same
+  `consumer_trace` and `consumer_host` use [a small fixture](../tests/probe.blood)
+  with a generated `focus.wav` and `sounds/manifest.json` from
+  [the consumer setup](../core/src/consumer_browser_tests.blood) and the same
   public entry points. A button changes focus. A pointer projected onto
   the deck creates a shock wave and a checkpoint. The test uses the
   real scene, a generated textured GLB, lights, a silhouette and water.

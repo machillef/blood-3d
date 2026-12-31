@@ -159,6 +159,7 @@ priv fn touch_starter(mut p: Page) needs { std.sys.Host } fails { Fault } {
         let _ = p.b.call("Emulation.setDeviceMetricsOverride", quoted("{'width':$w,'height':$h,'deviceScaleFactor':2,'mobile':true}"))?
         p.open("#manual")?
         let _ = p.game(1)?
+        expects(p.run("const c = $('#gl'); return [c.width, c.height]")?, "[${w*3/2},${h*3/2}]")?
         let _ = p.look("board-$w")?
         let end = quoted("{'type':'touchEnd','touchPoints':[]}")
         for i in 0..route.len() {
@@ -503,15 +504,26 @@ priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
         await actx.resume();
         await recovered;
         const level = master.gain.value, recovery = ducking.gain.value;
-        calls.audio_tone(0, 440, 440, 0.1, 1, 0);
-        calls.audio_noise(1000, 0.1, 1, 0);
+        calls.audio_cue(0, 440, 440, 0.1, 0.12, 0.35, 0);
+        calls.audio_cue(-1, 1000, 0, 0.1, 0.12, 0.35, 0);
+        const unmuted = actx.suspend(0.7);
+        await actx.resume();
+        await unmuted;
+        volume("sfx", 1);
+        calls.audio_cue(0, 440, 440, 0.1, 0.12, 0.35, 0);
+        const noise = actx.suspend(0.85);
+        await actx.resume();
+        await noise;
+        calls.audio_cue(-1, 1000, 0, 0.1, 0.12, 0.35, 0);
         await actx.resume();
         const pcm = (await done).getChannelData(0), peak = (start, end) => Math.max(...pcm.slice(start, end).map(Math.abs));
         return { heard, voices: ids.length, cues: ids.filter(id => id === "cue").length, legacy: ids.includes("legacy"), rate, changed: cue.buffer !== first,
-            duck, recovery, level, muted: peak(0, 2200), audible: peak(3000, 4800), sfx: peak(24000, 32000) };
+            duck, recovery, level, muted: peak(0, 2200), audible: peak(3000, 4800), sfx: peak(24000, 32000),
+            tone: peak(34000, 38000), noise: peak(41000, 45000) };
     }"##, text(std.enc.base64_str(mixer_wave(), std.enc.Base64.Standard)), p.b.within(60))?
     expects(mix, "{'heard':{'legacy':1,'loud':31,'cue':2},'voices':32,'cues':1,'legacy':false,'rate':0.875,'muted':0,'changed':true}")?
     let of: fn(std.json.Value, str) -> f64 = { m, key => as_num(at(m, key)) }
+    ensure(of(mix, "tone") > 0.001 && of(mix, "noise") > 0.001, mix.encode())?
     ensure(at(mix, "heard").len() == 3 && of(mix, "duck") < 0.26 && of(mix, "recovery") > 0.99 && (of(mix, "level") - 0.5).abs() < 0.001 && of(mix, "audible") > 0.001 && of(mix, "sfx") < 0.00001, mix.encode())?
 }
 
@@ -796,6 +808,16 @@ priv fn probe(mut p: Page) needs { std.sys.Host } fails { Fault } {
     p.open("#manual")?
     let start = word(p.step(0)?, "hash")
     let _ = p.run("check($('#hud-stats small').innerText === 'Energy', $('#hud-stats small').innerText)")?
+    let _ = p.run(r##"
+        for (const [view, nodes, options] of [
+            ["normal", ["deck"]], ["lit", [1]], ["lit", [""]], ["lit", [], {quiet: 1}],
+            ["lit", [], {omit: Array(65).fill("deck")}]
+        ]) {
+            b.view(view);
+            try { b.inspect(nodes, options); throw Error("Accepted an invalid inspection"); }
+            catch (e) { check(e instanceof RangeError && /lit view/.test(e.message), e.message); }
+        }
+        check(b.inspect(["deck"]).rgba.length > 0, "Inspection did not recover");"##)?
     for (w, h) in [(800u64, 450u64), (1280u64, 720u64)] {
         p.resize(w, h)?
         // Ultra supersamples both sizes.

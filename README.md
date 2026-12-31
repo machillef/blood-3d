@@ -1,10 +1,16 @@
 # blood-3d
 
 Blood 3D is a browser game engine written in [Blood](https://github.com/anomalyco/blood).
-Write your game entirely in Blood, play it in a browser and replay the same moves from a terminal.
-The engine supplies the JavaScript bindings for WebGL, Web Audio and browser input.
+Write your game in Blood and build a single offline HTML file. The [starter game](docs/games.md)
+accepts keys, mouse and touch.
 
-The built-in MCP server lets Codex, Claude Code, Antigravity CLI or OpenCode v2 build scenes, check 3D models, playtest your game and trace input.
+The built-in [MCP server](docs/mcp.md) lets an agent play your game in Chrome,
+trace a press from the screen to the game, and replay the same moves to check a fix.
+It can also build scenes and inspect 3D models.
+
+Blood compiles the engine and game to WebAssembly. Blood handles simulation,
+render passes, audio scheduling and replay. The [browser bindings](web/src/ffi.blood)
+use [JavaScript](web/host) for WebGL 2, Web Audio, input and the DOM. Shaders run on the GPU.
 
 ## Install
 

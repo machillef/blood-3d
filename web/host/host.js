@@ -77,8 +77,8 @@ function volume(id, value) {
   return true;
 }
 function duckMusic() {
-  const amount = wasm.b3d_web_audio_duck(audioPolicy);
-  ducking.gain.setTargetAtTime(10 ** (-amount / 20), actx.currentTime, amount ? 0.004 : 0.05);
+  const gain = wasm.b3d_web_audio_duck(audioPolicy);
+  ducking.gain.setTargetAtTime(gain, actx.currentTime, gain < 1 ? 0.004 : 0.05);
 }
 function startMusic() {
   if (!actx || (tune?.id ?? "") === wanted) return;
@@ -138,7 +138,11 @@ function unlockAudio() {
     startMusic();
     noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);
     const ch = noiseBuf.getChannelData(0);
-    for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+    const ptr = wasm.blood_alloc(ch.byteLength, 8) >>> 0;
+    try {
+      wasm.b3d_web_noise(BigInt(Date.now()), ptr, ch.length);
+      ch.set(f32v(ptr, ch.length));
+    } finally { wasm.blood_free(ptr, ch.byteLength); }
   }
   if (actx.state === "suspended") actx.resume().catch(() => {});
 }
@@ -326,33 +330,27 @@ const calls = {
       wasm.b3d_web_audio_end(audioPolicy, slot);
       duckMusic();
     };
-    source.connect(voice.gain).connect(new StereoPannerNode(actx, { pan: Math.max(-1, Math.min(1, pan)) })).connect(bus(sound.bus || "sfx"));
+    source.connect(voice.gain).connect(new StereoPannerNode(actx, { pan })).connect(bus(sound.bus || "sfx"));
     source.start();
   },
-  audio_tone(wave, f0, f1, dur, gain, pan) {
+  audio_cue(wave, hz, endHz, decay, stop, gain, pan) {
     if (audioMuted || !actx || actx.state !== "running") return;
     const t = actx.currentTime;
-    const osc = actx.createOscillator(), g = actx.createGain(), p = actx.createStereoPanner();
-    osc.type = WAVES[wave] ?? "sine";
-    osc.frequency.setValueAtTime(Math.max(20, f0), t);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + Math.max(0.01, dur));
-    g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
-    p.pan.value = Math.max(-1, Math.min(1, pan));
-    osc.connect(g).connect(p).connect(bus("sfx"));
-    osc.start(t); osc.stop(t + dur + 0.02);
-  },
-  audio_noise(cutoff, dur, gain, pan) {
-    if (audioMuted || !actx || !noiseBuf || actx.state !== "running") return;
-    const t = actx.currentTime;
-    const src = actx.createBufferSource(), flt = actx.createBiquadFilter(), g = actx.createGain(), p = actx.createStereoPanner();
-    src.buffer = noiseBuf;
-    flt.type = "bandpass"; flt.frequency.value = Math.max(80, cutoff); flt.Q.value = 1.2;
-    g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
-    p.pan.value = Math.max(-1, Math.min(1, pan));
-    src.connect(flt).connect(g).connect(p).connect(bus("sfx"));
-    src.start(t); src.stop(t + dur + 0.02);
+    const g = new GainNode(actx, { gain });
+    let src;
+    if (wave === -1) {
+      src = new AudioBufferSourceNode(actx, { buffer: noiseBuf });
+      src.connect(new BiquadFilterNode(actx, { type: "bandpass", frequency: hz, Q: 1.2 })).connect(g);
+    } else {
+      src = new OscillatorNode(actx, { type: WAVES[wave] ?? "sine" });
+      src.frequency.setValueAtTime(hz, t);
+      src.frequency.exponentialRampToValueAtTime(endHz, t + decay);
+      src.connect(g);
+    }
+    g.gain.setValueAtTime(gain, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + decay);
+    g.connect(new StereoPannerNode(actx, { pan })).connect(bus("sfx"));
+    src.start(t); src.stop(t + stop);
   },
 };
 
@@ -455,8 +453,8 @@ async function boot() {
 
   const resize = () => {
     graphicsHost.resized();
-    const dpr = Math.min(devicePixelRatio || 1, 1.5);
-    wasm.b3d_web_resize(handle, Math.max(1, Math.floor(innerWidth * dpr)), Math.max(1, Math.floor(innerHeight * dpr)));
+    const pixels = size => wasm.b3d_web_pixels(size, devicePixelRatio || 1);
+    wasm.b3d_web_resize(handle, pixels(innerWidth), pixels(innerHeight));
   };
   resize();
   addEventListener("resize", resize);
@@ -545,9 +543,6 @@ async function boot() {
     frame: manual ? now => wasm.b3d_web_frame(handle, now) : undefined,
     inspect: manual ? (nodes, { quiet = false, omit = [] } = {}) => {
       if (typeof omit === "string") omit = omit ? [omit] : [];
-      const valid = ids => Array.isArray(ids) && ids.every(n => typeof n === "string" && n);
-      if (view !== 0 || !valid(nodes) || !valid(omit) || omit.length > 64 ||
-          typeof quiet !== "boolean") throw new RangeError("Inspect a node list in lit view; omit at most 64 nodes");
       trial.inspection = enc.encode(JSON.stringify({ nodes, quiet, omit }));
       trial.patchError = "";
       try {

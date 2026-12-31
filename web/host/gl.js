@@ -191,20 +191,23 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
       else gl.drawElementsInstanced(gl.TRIANGLES, count, gl.UNSIGNED_INT, firstIndex * 4, instances);
     },
     gl_has_texture: slot => texs.has(slot),
-    gl_motes(dp, dn, count) {
-      if (!motesVao) {
+    gl_instances(dp, dn, columns, vertices, count) {
+      if (!motesVao || motesVao.columns !== columns) {
+        if (motesVao) gl.deleteVertexArray(motesVao);
         gl.bindVertexArray(motesVao = gl.createVertexArray());
-        gl.bindBuffer(gl.ARRAY_BUFFER, motesBuf = gl.createBuffer());
-        for (let k = 0; k < 3; k++) {
+        if (!motesVao && gl.isContextLost()) return;
+        motesVao.columns = columns;
+        gl.bindBuffer(gl.ARRAY_BUFFER, motesBuf ??= gl.createBuffer());
+        for (let k = 0; k < columns; k++) {
           gl.enableVertexAttribArray(k);
-          gl.vertexAttribPointer(k, 4, gl.FLOAT, false, 48, k * 16);
+          gl.vertexAttribPointer(k, 4, gl.FLOAT, false, columns * 16, k * 16);
           gl.vertexAttribDivisor(k, 1);
         }
       }
       gl.bindVertexArray(motesVao);
       gl.bindBuffer(gl.ARRAY_BUFFER, motesBuf);
       gl.bufferData(gl.ARRAY_BUFFER, f32v(dp, dn), gl.STREAM_DRAW);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
+      gl.drawArraysInstanced(gl.TRIANGLES, 0, vertices, count);
     },
     gl_drawArrays(mode, first, count) {
       gl.bindVertexArray(emptyVao);
@@ -341,12 +344,10 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
       return (fbos[slot] = { fb, tex, depth, w, h });
     },
     gl_mipmap(unit = 0) { gl.activeTexture(gl.TEXTURE0 + unit); gl.generateMipmap(gl.TEXTURE_2D); },
-    gl_bind_fbo_tex(unit, kind) {
-      if (kind === 24) return bindTexture(unit, fbos[1].tex, casterDepth);
-      if (kind === 6) return bindTexture(unit, fbos[2].depth);
-      if (kind === 5) return bindTexture(unit, jointsTex);
-      bindTexture(unit, fbos[kind]?.tex ?? texs.get(0));
-    },
+    gl_bind_color: (unit, kind) => bindTexture(unit, fbos[kind]?.tex ?? texs.get(0)),
+    gl_bind_depth: (unit, kind) => bindTexture(unit, fbos[kind].depth),
+    gl_bind_raw: (unit, kind) => bindTexture(unit, fbos[kind].tex, casterDepth),
+    gl_bind_joints: unit => bindTexture(unit, jointsTex),
   };
   createResources();
   return { gl, calls, trial, fbos, progs, checkLink, createResources, restored, resized: () => { autoCanvas = false; } };
