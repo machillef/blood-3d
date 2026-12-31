@@ -834,6 +834,15 @@ priv fn probe(mut p: Page) needs { std.sys.Host } fails { Fault } {
         check(away === 0 && b.tell().game.hover === 102, `${away}, ${b.tell().game.hover}`);
         const kept = Object.keys(localStorage).filter(k => k === "blood-3d.test" || k.startsWith("blood-3d.save."));
         check(!kept.length, kept);"##)?
+    // One turn, replayed without DOM input. Moving before the tick changes the
+    // point the game sees; releasing in that tick still leaves a click.
+    p.open("#manual")?
+    let turn = quoted(r#"{"ticks":3,"tape":[[0,"key_down",102,false],[0,"key_up",102],
+        [1,"pointer_down",0.2,0.2,0],[1,"pointer_move",0.5,0.5,12,13],[1,"pointer_up",0],
+        [1,"wheel",-120],[2,"pointer_down",0.5,0.5,2],[2,"hover",102],[3,"blur"]]}"#)
+    let played = p.run("b.share.repeat(arg); return b.tell()", turn)?
+    expects(played, "{'tick':3,'game':{'hover':102,'focused':false,'clicks':1,'right':1,'scroll':-120}}")?
+    for v in items(at(at(played,"game"),"at")) { ensure(as_num(v).abs() < 0.001, played.encode())? }
     p.open("#manual&save")?
     expects(p.game(0)?, "{'restored':false}")?
     p.click(640.0, 360.0)?

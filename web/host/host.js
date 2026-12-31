@@ -8,7 +8,7 @@ if (!graphicsHost) {
 }
 const views = ["lit", "depth", "normal", "ao", "shadow", "roughness", "indirect", "bloom", "albedo", "haze", "lights"];
 const { gl, trial, fbos, progs, checkLink, createResources, restored } = graphicsHost;
-let view = 0, hovered = null, repeatedHover = null;
+let view = 0, hovered = null, tape = null, playback = null;
 const hud = document.getElementById("hud");
 hud.addEventListener("pointerover", e => { hovered = e.target.closest("button[data-key]"); });
 hud.addEventListener("pointerout", () => { hovered = null; });
@@ -161,7 +161,23 @@ const calls = {
     try { localStorage.setItem(saveKey(np, nn), str(data, len)); return true; }
     catch { return false; }
   },
-  page_hover_key: () => repeatedHover ?? hoverKey(),
+  page_hover_key: hoverKey,
+  page_shared_since: () => tape?.start ?? 0,
+  page_record_ticks(ticks) {
+    if (!tape) return;
+    const key = hoverKey();
+    if (key !== tape.hover) tape.log.push([tape.ticks, "hover", tape.hover = key]);
+    tape.ticks += ticks;
+  },
+  page_replaying: () => playback !== null,
+  page_replay_event(index, name, size, dest, count) {
+    const row = playback?.[index];
+    if (!row) return 0;
+    const fields = new Float64Array(wasm.memory.buffer, dest, count);
+    fields[0] = row[0];
+    for (let i = 1; i < count; ++i) fields[i] = row[i + 1] ?? 0;
+    return enc.encodeInto(row[1], u8v(name, size)).written;
+  },
   // Bloodpose stubs page imports with zero. An active trace with no room still counts drops.
   page_trace_limit: () => manual && window.__B3D?.replayTrace ? window.__B3D.replayTrace.remaining + 1 : 0,
   page_trace_id(code, dest, capacity) {
@@ -458,7 +474,7 @@ async function boot() {
   $("#loading-fill").style.width = "100%";
 
   // Every input passes here, so that a shared game can be recorded and repeated exactly.
-  let tape = null, locked = false;
+  let locked = false;
   // While an agent plays, only its own input gets in. Browser.key and Browser.mouse mark it in a way no hand does.
   for (const type of ["keydown", "keyup", "pointerdown", "pointermove", "pointerup", "pointerover", "pointerout", "pointercancel", "wheel", "blur"]) {
     addEventListener(type, (e) => {
@@ -550,28 +566,15 @@ async function boot() {
         if (gl.isContextLost()) throw new Error("Lost WebGL context during render trial");
       } finally { trial.lightingPatch = null; }
     } : undefined,
-    advance: (ticks, draw = true) => {
-      if (tape) {
-        const key = hoverKey();
-        if (key !== tape.hover) tape.log.push([tape.ticks, "hover", tape.hover = key]);
-        tape.ticks += ticks;
-      }
-      wasm.b3d_web_advance(handle, ticks, !!draw);
-    },
+    advance: (ticks, draw = true) => wasm.b3d_web_advance(handle, ticks, !!draw),
     // The player and an agent take turns with one game.
     share: manual ? {
       start: () => {
-        const mine = tape = { ticks: 0, hover: 0, log: [] };
-        let last = performance.now(), owed = 0;
+        const mine = tape = { start: performance.now(), ticks: 0, hover: 0, log: [] };
         locked = false;
         requestAnimationFrame(function loop(now) {
           if (tape !== mine) return;
-          // A slow machine plays slower, as in frame().
-          owed = Math.min(owed + Math.max(0, now - last) * 0.06, 4);
-          last = now;
-          const ticks = Math.floor(owed);
-          owed -= ticks;
-          if (ticks && !gl.isContextLost()) window.__B3D.advance(ticks);
+          if (!gl.isContextLost()) wasm.b3d_web_frame(handle, now);
           requestAnimationFrame(loop);
         });
       },
@@ -581,23 +584,15 @@ async function boot() {
         send("blur");
         hovered = null;
         document.activeElement?.blur();
-        const done = tape;
+        const { ticks, hover, log } = tape;
         tape = null;
         locked = true;
-        return done;
+        return { ticks, hover, log };
       },
       repeat: ({ ticks, tape: log }) => {
-        let at = 0;
-        const until = (tick) => { if (tick > at) wasm.b3d_web_advance(handle, tick - at, false); at = tick; };
-        repeatedHover = 0;
-        for (const [tick, name, ...args] of log) {
-          until(tick);
-          if (name === "hover") repeatedHover = args[0];
-          else wasm["b3d_web_" + name](handle, ...args);
-        }
-        until(ticks);
-        repeatedHover = null;
-        wasm.b3d_web_advance(handle, 0, true); // Shows the buttons of this moment.
+        playback = log;
+        try { wasm.b3d_web_advance(handle, ticks, true); }
+        finally { playback = null; }
       },
     } : undefined,
     key: (code, down) => {

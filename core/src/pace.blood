@@ -44,6 +44,17 @@ priv fn pace(mut s: Session, args: std.json.Value) -> std.json.Value needs { std
         .put("move_ms", ranked(moving, 0.5)).put("bounds_ms", ranked(boxing, 0.5)).put("draw_ms", ranked(drawing, 0.5)).put("card", text(card)).put("peak_mb", peak()).done()
 }
 
+/// Each handoff starts a fresh clock. Never repay a long stall on later frames.
+pub struct TurnClock { start: f64 = 0.0, last: f64 = 0.0, owed: f64 = 0.0 }
+pub fn TurnClock.due(mut c: TurnClock, start: f64, now: f64) -> u32 {
+    if start != c.start { c = TurnClock { start, last: start } }
+    c.owed = (c.owed + (now - c.last).max(0.0) * 0.06).min(4.0)
+    c.last = now
+    let ticks = c.owed.to_u32()
+    c.owed -= ticks.to_f64()
+    ticks
+}
+
 /// Automatic quality only reads live frame intervals. Fixed-rate replays
 /// have no wall clock and never change resolution during a capture.
 pub struct FrameBudget {
