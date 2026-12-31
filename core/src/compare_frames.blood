@@ -40,10 +40,6 @@ fn cf_parse(args: [str]) -> CfOpt needs { std.sys.Stdio } fails { CfFault, std.s
     o
 }
 fn cf_path(cwd: str, p: str) -> str { if p.starts_with("/") || cwd == "" { p.clone() } else { std.path.join(cwd, p) } }
-fn cf_frame_name(view: str, i: u64) -> str {
-    let digits = std.text.show(i)
-    "$view-${std.text.repeat("0", if digits.len() < 4 { 4 - digits.len() } else { 0 })}$digits.png"
-}
 fn cf_clip(v: Option<std.json.Value>, w: u64, h: u64) -> (u64, u64, u64, u64) fails { CfFault } {
     match v { .Some(c) => (cf_need(c, "x")?.as_u64() ?? 0, cf_need(c, "y")?.as_u64() ?? 0, cf_need(c, "width")?.as_u64() ?? 0, cf_need(c, "height")?.as_u64() ?? 0), .None => (0, 0, w, h) }
 }
@@ -86,6 +82,21 @@ fn cf_reports(o: CfOpt, cwd: str) -> CfReports needs { std.sys.Fs } fails { CfFa
     if cframes.len() == 0 || rframes.len() != cframes.len() { fail cf_fault("frame counts must match", 2) }
     CfReports { ref, cand, rframes, cframes, w: cw, h: ch, scale, checked }
 }
+/// Decode exactly the bytes we checked, even if the capture changes on disk.
+fn cf_image(cwd: str, folder: str, report: std.json.Value, frame: str) -> image.Image needs { std.sys.Fs } fails { CfFault, std.sys.IoError, image.Error } {
+    let path = std.path.join(cf_path(cwd, folder), frame)
+    let verify = report.get_view("imageSha256").is_some()
+    let digest = if verify { word(at(report, "imageSha256"), frame) } else { "" }
+    if verify && digest == "" { fail cf_fault("$folder/$frame was not captured in this run", 2) }
+    if verify && (!std.sys.Fs.exists(path)? || std.sys.Fs.stat(path)?.kind != .File) {
+        fail cf_fault("$folder/$frame is missing or changed since capture", 2)
+    }
+    let bytes = std.sys.Fs.read(path)?
+    if verify && std.enc.hex_str(std.crypto.sha256(bytes)) != digest {
+        fail cf_fault("$folder/$frame is missing or changed since capture", 2)
+    }
+    image.decode(bytes, image.Caps.default())?
+}
 fn cf_check_frame(o: CfOpt, cwd: str, r: CfReports, a: std.json.Value, b: std.json.Value, i: u64) -> (std.json.Value, image.Image, image.Image, bool) needs { std.sys.Fs } fails { CfFault, std.sys.IoError, image.Error } {
     let tick = cf_need(a, "tick")?
     if tick != cf_need(b, "tick")? || cf_need(a, "game")? != cf_need(b, "game")? { fail cf_fault("frame $i has a different tick or game state", 2) }
@@ -94,19 +105,9 @@ fn cf_check_frame(o: CfOpt, cwd: str, r: CfReports, a: std.json.Value, b: std.js
     if o.matched && o.view == "absent" && cf_nodes(a, i)? != cf_nodes(b, i)? { fail cf_fault("--matched needs matching omitted actors at frame $i", 2) }
     let has_camera = a.get_view("camera").is_some() && b.get_view("camera").is_some()
     if has_camera && cf_need(a, "camera")? != cf_need(b, "camera")? { fail cf_fault("frame $i has a different camera", 2) } else if !has_camera && o.matched { fail cf_fault("--matched needs camera data at frame $i", 2) }
-    let frame = cf_frame_name(o.view, i)
-    for folder in [o.reference.clone(), o.candidate.clone()] {
-        let report = if folder == o.reference { r.ref.clone() } else { r.cand.clone() }
-        if report.get_view("imageSha256").is_none() { continue }
-        let digest = (cf_opt(at(report, "imageSha256"), frame.clone()) ?? std.json.Value.Null).as_str() ?? ""
-        if digest == "" { fail cf_fault("$folder/$frame was not captured in this run", 2) }
-        let shown = std.path.join(folder.clone(), frame.clone())
-        let full = std.path.join(cf_path(cwd, folder), frame.clone())
-        if !std.sys.Fs.exists(full.clone())? || std.sys.Fs.stat(full.clone())?.kind != .File { fail cf_fault("$shown is missing or changed since capture", 2) }
-        if std.enc.hex_str(std.crypto.sha256(std.sys.Fs.read(full)?)) != digest { fail cf_fault("$shown is missing or changed since capture", 2) }
-    }
-    let orig = image.decode(std.sys.Fs.read(std.path.join(cf_path(cwd, o.reference), frame.clone()))?, image.Caps.default())?
-    let cur = image.decode(std.sys.Fs.read(std.path.join(cf_path(cwd, o.candidate), frame.clone()))?, image.Caps.default())?
+    let frame = numbered(o.view, i)
+    let orig = cf_image(cwd, o.reference, r.ref, frame)?
+    let cur = cf_image(cwd, o.candidate, r.cand, frame)?
     if orig.w.to_u64() != r.w * r.scale || orig.h.to_u64() != r.h * r.scale || cur.w.to_u64() != r.w || cur.h.to_u64() != r.h { fail cf_fault("$frame size disagrees with its report", 2) }
     (tick, orig, cur, has_camera)
 }

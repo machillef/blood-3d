@@ -47,7 +47,9 @@ fn win_child_line(mut child: std.sys.IoChild, mut inbox: std.bytes.Bytes, timeou
 fn win_stop(move c: std.sys.IoChild) needs { std.sys.Process } { c.abort() }
 
 fn win_proc_fields(pid: u32) -> Vec<str> needs { std.sys.Fs } {
-    let text = try { std.sys.Fs.read_text("/proc/$pid/stat")? } catch { _ => return [] }
+    // The process may exit between samples.
+    let stat: Option<str> = try std.sys.Fs.read_text("/proc/$pid/stat")
+    let .Some(text) = stat else { return [] }
     match (try std.text.rsplit_once(text, ")")) {
         .Ok(p) => std.text.split_whitespace(p.after),
         .Err(_) => [],
@@ -597,7 +599,7 @@ test "window: Blender export round trip" {
             ["-b", "-t", "2", "--python-exit-code", "1", "${b.dir}/a.blend", "-P", "$root/tools/blender_export.py", "--", "${b.dir}/b.glb"].to_vec(),
         ]
         for args in runs {
-            let cmd = std.sys.command(found.clone())
+            let cmd = std.sys.command(found)
             cmd.args = args.clone()
             cmd.timeout_ns = 90 * SECOND
             let _ = win_ok(cmd)?

@@ -146,6 +146,11 @@ fn consumer_play(b: ConsumerBench, won: std.json.Value) needs { std.sys.Fs, std.
     let _ = b.expect("/bin/cp", ["-a", "${b.dir}/build/run", "${b.dir}/build/before"])?
     let ran = consumer_compare(b, ["build/before", "build/run", "--limit", "0", "--matched"])?
     std.test.assert_msg(ran.status == std.sys.Exit.Code { code: 0 }, "${ran.stdout}${ran.stderr}")
+    let image_path = "${b.dir}/build/run/lit-0000.png"
+    let captured = std.sys.Fs.read(image_path)?
+    std.sys.write_text(image_path, "changed after capture")?
+    consumer_compare_fails(b, ["build/before", "build/run"], "missing or changed since capture")?
+    std.sys.Fs.write(image_path, captured)?
     for (key, other) in [("replaySha256", text("a".repeat(64))), ("checkpointSha256", text("c".repeat(64))), ("renderer", text("other")), ("quality", text("low")), ("sceneSizes", quoted("[[640,360],[640,360],[640,360],[640,360],[640,360]]"))] {
         std.sys.write_text("${b.dir}/build/run/report.json", merged(report, obj().put(key.clone(), other.clone()).done()).encode())?
         consumer_compare_fails(b, ["build/before", "build/run", "--limit", "0", "--matched", "--art"], "matching $key")?

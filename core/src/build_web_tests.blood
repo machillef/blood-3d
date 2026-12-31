@@ -129,7 +129,7 @@ fn bw_bench() -> BwBench needs { std.sys.Host } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all("$dir/bin")?
     let _ = std.sys.Fs.copy_file("tools/build-web.sh", "$dir/tools/build-web.sh")?
     let _ = std.sys.Fs.copy_file("tools/build-web.blood", "$dir/tools/build-web.blood")?
-    let real = std.sys.which("blood", .AllowScripts) ?? "blood".clone()
+    let real = std.sys.which("blood", .AllowScripts) ?? "blood"
     bw_write("$dir/bin/blood", BW_FAKE)?
     let _ = bw_tool("/bin/chmod", ["+x", "$dir/tools/build-web.sh", "$dir/bin/blood"])?
     bw_write("$dir/scene.json", "scene\n")?
@@ -250,8 +250,8 @@ fn BwBench.spawn(b: BwBench, args: [str], changes: [(str, str)]) -> std.sys.IoCh
 
 fn bw_wait_text(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     for _ in 0..300 {
-        if std.sys.Fs.exists(path.clone())? {
-            let text = std.text.from_utf8_lossy(std.sys.Fs.read(path.clone())?).trim().clone()
+        if std.sys.Fs.exists(path)? {
+            let text = bw_text(path)?.trim().clone()
             if text != "" {
                 return text
             }
@@ -297,7 +297,7 @@ fn bw_signal(b: BwBench, phase: str, signal: str, signum: i32) needs { std.sys.H
     let before = if phase == "pack" {
         bw_text("${b.dir}/dist/game.html")?
     } else {
-        "".clone()
+        ""
     }
     let pid_file = if phase == "build" {
         "${b.dir}/build.pid"
@@ -457,18 +457,14 @@ test "bw: names, collisions, busy, lock and errors" {
         }
         assert(bw_code_of(bw_json(c.call(["game_web", "scene.json", "game", "Test"], [("BW_PACK_FAIL", "empty")])?.out)) == "pack")
         std.sys.Fs.remove_tree("${c.dir}/dist/game")?
-        let hold = std.sys.command("flock")
-        hold.args = ["-n", "${c.dir}/build/.web.lock", "sleep", "10"].to_vec()
-        let holder = std.sys.spawn_io(hold, std.sys.SpawnOptions {
-            stdin: .Null,
-            stdout: .Null,
-            stderr: .Null,
-            own_group: true,
-            reset_sigpipe: true,
-        })?
-        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+        // Hold the workspace lock before launching the competing build.
+        let .Some(holder) = std.sys.Fs.try_lock_path("${c.dir}/build/web")? else {
+            std.test.fail_msg("cannot hold the fixture's web lock"); return
+        }
+        let locked = try std.sys.Fs.exists("${c.dir}/build/.web.lock")
         let held = try c.call(["--repack", "game_web", "scene.json", "game", "Test"])
-        holder.abort()
+        std.sys.Fs.Lock.release(move holder)
+        assert(locked?)
         assert(bw_code_of(bw_json(held?.out)) == "busy")
         let _ = bw_tool("/bin/chmod", ["000", "${c.dir}/x.blood"])?
         assert(bw_code_of(bw_json(c.call(["game_web", "scene.json", "game", "Test"])?.out)) == "inputs")

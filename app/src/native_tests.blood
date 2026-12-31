@@ -23,13 +23,16 @@ fn nt_word(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || 
 fn nt_c_type(kind: str) -> str { if kind == "u16" { "uint16_t" } else if kind == "u32" { "uint32_t" } else if kind == "i32" { "int32_t" } else if kind == "f32" { "float" } else if kind == "u64" { "uint64_t" } else if kind == "f64" { "double" } else { kind.clone() } }
 fn nt_size(kind: str) -> Option<u64> { if kind == "u16" { .Some(2) } else if kind == "u32" || kind == "i32" || kind == "f32" { .Some(4) } else if kind == "u64" || kind == "f64" { .Some(8) } else { .None } }
 fn nt_code(o: std.sys.Output) -> u64 { if o.status is .Code { code } { code.to_u64() } else { 999 } }
-fn nt_setenv(name: str, value: str) needs { NtDl, NtSetEnv, std.Unsafe } {
+fn nt_setenv(name: str, value: str) needs { NtDl, NtSetEnv, std.Unsafe, std.test.Asserts } {
     let lib = NtDl.open(c"libc.so.6", 2)
+    assert(lib != 0)
+    defer { let _ = NtDl.close(lib) }
     let fp = NtDl.find(lib, c"setenv")
+    assert(fp != 0)
     provide { std.mem.Arena } {
-        let n = try { std.ffi.CStr.from_str(name)? } catch { _ => return }
-        let v = try { std.ffi.CStr.from_str(value)? } catch { _ => return }
-        let _ = NtSetEnv.setenv(fp, n, v, 1)
+        let .Ok(n) = try std.ffi.CStr.from_str(name) else { std.test.fail_msg("invalid variable name"); return }
+        let .Ok(v) = try std.ffi.CStr.from_str(value) else { std.test.fail_msg("invalid value for $name"); return }
+        std.test.assert_msg(NtSetEnv.setenv(fp, n, v, 1) == 0, "could not set $name")
     }
 }
 fn nt_source_structs(source: str) -> Vec<NtStruct> fails { NtFault } {
