@@ -440,10 +440,12 @@ test "host: the mixer keeps its voices, ducks and mutes" {
 priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
     let host = ""
     for name in ["gl.js", "host.js"] { host.push(std.text.from_utf8_lossy(on_disk(try std.sys.Fs.read("web/host/$name"))?)) }
+    let game = on_disk(try std.sys.Fs.read("dist/starter/game.wasm"))?
+    let encoded = std.enc.base64_str(game.view_of(), std.enc.Base64.Standard)
     // Without its last call the host defines everything and starts nothing.
     let page = std.text.from_utf8_lossy(p.html)
     let at_script = page.find("<script") ?? page.len()
-    p.b.open(p.url, "", std.bytes.of_str("${page[0..at_script]}<script>${host.split("boot().catch")[0]}</script>"))?
+    p.b.open(p.url, "", std.bytes.of_str("${page[0..at_script]}<script>window.__mixerWasm = \"$encoded\";</script><script>${host.split("boot().catch")[0]}</script>"))?
     let mix = p.b.evaluate(r##"async () => {
         // 100 ms of mono PCM with distinct files so decodeAudioData can detach each input.
         const wav = new Uint8Array(44 + 9600), view = new DataView(wav.buffer);
@@ -458,16 +460,27 @@ priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
             entry.files = [{ file }];
             bank.files[file] = wav.slice();
         }
+        const bytes = Uint8Array.from(atob(window.__mixerWasm), c => c.charCodeAt(0));
+        const mod = await WebAssembly.compile(bytes), env = {};
+        for (const { name } of WebAssembly.Module.imports(mod)) {
+            const op = name.slice(3);
+            if (Object.hasOwn(calls, name)) env[name] = calls[name];
+            else if (name.startsWith("gl_") && typeof gl[op] === "function") env[name] = (...args) => gl[op](...args);
+            else throw new Error(`Unknown game import ${name}`);
+        }
+        wasm = (await WebAssembly.instantiate(mod, { env })).exports;
+        wasm.__wasm_call_ctors?.();
+        audioPolicy = wasm.b3d_web_audio_create(1n);
         await decodeBank();
         window.AudioContext = class extends OfflineAudioContext {
             constructor() { super(2, 48000, 48000); }
             // Let the host schedule procedural effects before offline rendering begins.
             get state() { return "running"; }
         };
-        wasm = { memory: { buffer: new ArrayBuffer(16) } };
         const play = id => {
-            new Uint8Array(wasm.memory.buffer).set(enc.encode(id));
-            calls.audio_play(0, id.length, 1, 0, id === "cue" ? 0.875 : 1);
+            const bytes = enc.encode(id), ptr = allocBytes(bytes);
+            try { calls.audio_play(ptr, bytes.length, 1, 0, id === "cue" ? 0.875 : 1); }
+            finally { wasm.blood_free(ptr, Math.max(1, bytes.length)); }
         };
         wanted = "loop";
         unlockAudio();

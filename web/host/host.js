@@ -58,10 +58,14 @@ canvas.addEventListener("webglcontextrestored", () => {
 
 // Made-up tones, and the sounds that the game brings. Browsers stay silent until the first press.
 let actx = null, noiseBuf = null, audioMuted = false, master = null;
-let bank = null, wanted = "", tune = null;
+let bank = null, wanted = "", tune = null, audioPolicy = 0n;
 const takes = new Map(), heard = {};
 const voices = new Set(), buses = new Map();
 let ducking, muteGain;
+function mixer() {
+  if (!audioPolicy && wasm?.b3d_web_audio_create) audioPolicy = wasm.b3d_web_audio_create(BigInt(Date.now()));
+  return audioPolicy;
+}
 function bus(id) {
   if (id === "master") return master;
   if (!buses.has(id)) {
@@ -77,7 +81,7 @@ function volume(id, value) {
   return true;
 }
 function duckMusic() {
-  const amount = Math.max(0, ...Array.from(voices, v => v.duck));
+  const amount = wasm.b3d_web_audio_duck(mixer());
   ducking.gain.setTargetAtTime(10 ** (-amount / 20), actx.currentTime, amount ? 0.004 : 0.05);
 }
 function startMusic() {
@@ -105,10 +109,13 @@ async function decodeBank() {
   const reader = new OfflineAudioContext(1, 1, 48000);
   await Promise.all(Object.entries({ ...bank.manifest.sounds, ...bank.manifest.music }).map(async ([id, entry]) => {
     const buffers = await Promise.all(entry.files.map((f) => reader.decodeAudioData(bank.files[f.file].buffer)));
-    const polyphony = Number.isInteger(entry.polyphony) && entry.polyphony > 0 ? entry.polyphony : 16;
-    takes.set(id, { ...entry, polyphony, buffers, last: -1, at: -Infinity });
+    takes.set(id, { ...entry, buffers });
   }));
   bank.files = null;
+  const bytes = enc.encode(JSON.stringify(bank.manifest));
+  const ptr = allocBytes(bytes);
+  wasm.b3d_web_audio_bank(mixer(), ptr, bytes.length);
+  wasm.blood_free(ptr, Math.max(1, bytes.length));
 }
 function canPlayAudio() {
   return !document.hidden && !gl.isContextLost();
@@ -303,29 +310,30 @@ const calls = {
     const sound = takes.get(id);
     // Cap rapid repeats when several ticks are submitted in one frame.
     // Right after the first press the context still wakes up, and plays what it was given then.
-    if (audioMuted || !sound || !actx || actx.currentTime - sound.at < (sound.cooldown ?? 40) / 1000) return;
-    const same = [...voices].filter(v => v.id === id);
-    const full = same.length >= sound.polyphony;
-    const priority = sound.priority ?? 50;
-    if (full || voices.size >= 32) {
-      const pool = full ? same : [...voices];
-      const victim = pool.reduce((a,b) => a.priority <= b.priority ? a : b);
-      if (victim.priority > priority) return;
-      victim.gain.gain.setTargetAtTime(0, actx.currentTime, 0.001);
-      victim.source.stop(actx.currentTime + 0.005);
-      voices.delete(victim);
-      if (victim.duck) duckMusic();
+    if (audioMuted || !sound || !actx) return;
+    const hit = wasm.b3d_web_audio_play(mixer(), ip, in_, actx.currentTime);
+    const slot = Number(hit & 0xffn), take = Number((hit >> 8n) & 0xffffffffn), victimSlot = Number((hit >> 40n) & 0xffn);
+    if (!slot) return;
+    if (victimSlot) {
+      const victim = [...voices].find(v => v.slot === victimSlot);
+      if (victim) {
+        voices.delete(victim);
+        victim.gain.gain.setTargetAtTime(0, actx.currentTime, 0.001);
+        victim.source.stop(actx.currentTime + 0.005);
+        duckMusic();
+      }
     }
-    sound.at = actx.currentTime;
-    let take = Math.floor(Math.random() * sound.buffers.length);
-    if (take === sound.last) take = (take + 1) % sound.buffers.length;
-    sound.last = take;
     heard[id] = (heard[id] ?? 0) + 1;
     const source = new AudioBufferSourceNode(actx, { buffer: sound.buffers[take], playbackRate: rate });
-    const voice = { id, source, priority, gain: new GainNode(actx, { gain }), duck: sound.duck ?? 0 };
+    const voice = { id, slot, source, gain: new GainNode(actx, { gain }) };
     voices.add(voice);
-    if (voice.duck) duckMusic();
-    source.onended = () => { if (voices.delete(voice) && voice.duck) duckMusic(); };
+    duckMusic();
+    source.onended = () => {
+      if (voices.delete(voice)) {
+        wasm.b3d_web_audio_end(mixer(), slot);
+        duckMusic();
+      }
+    };
     source.connect(voice.gain).connect(new StereoPannerNode(actx, { pan: Math.max(-1, Math.min(1, pan)) })).connect(bus(sound.bus || "sfx"));
     source.start();
   },
