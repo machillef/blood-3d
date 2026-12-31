@@ -40,6 +40,29 @@ test "actor evidence follows identities over pooled meshes, cuts and declared ho
     assert [word(f,"code") for f in items(at(result,"findings"))] == ["weak_edge","fx_change","max_step","max_turn","max_scale_step","rig_hold"]
 }
 
+test "joint drift follows one low interval across pooled nodes and restarts after a lift or gap" {
+    let mask = image.Image { w: 1, h: 1, pixels: [0,255,0,255] }
+    let r = actor_rules(js(r#"{"contact":{"track":2,"joints":["Heel","Toe"],"max_y":0.1,"max_drift":0.03}}"#))?
+    let row = js(r##"{"node":"a","track":2,"maskColor":"#00ff00","isolated":1,"visible":1,"submitted":1,"world":[0,0,0],"scale":[1,1,1],"rotation":[0,0,0]}"##)
+    for tick in [0u64,1,2,3,4,5,8] {
+        let p = math.Vec3.new(if tick < 4 { tick.to_f32()*0.02 } else { tick.to_f32() }, if tick == 4 { 0.2 } else { 0.1 },0.0)
+        if tick == 2 { row = put_in(row,"node",text("b")) }
+        let q = if tick < 1 || tick > 3 { math.Vec3.Y } else { math.Vec3.X }
+        row = put_in(row,"joints",list([obj().put("name",text("Heel")).put("world",exact3(p)).done(),
+            obj().put("name",text("Toe")).put("world",exact3(q)).done()]))
+        let data = obj().put("width",count(1)).put("height",count(1)).put("subjects",list([row.clone()])).done()
+        review_actors(mut r,obj().put("coverage",data).put("tick",count(tick)).done(),"lit.png",mask,mask,.None,.None,false,false)?
+    }
+    let c = at(actor_summary(r)?,"contact")
+    assert whole(c,"pairs",0) == 5 && whole(c,"gaps",0) == 1
+    let windows = items(at(c,"windows"))
+    assert windows.len() == 2 && whole(c,"intervals",0) == 2 && whole(c,"overLimit",0) == 1
+    assert word(windows[1],"joint") == "Toe" && whole(windows[1],"from",0) == 1 && whole(windows[1],"through",0) == 3
+    assert at(windows[1],"drift").as_f64() == .Some(0.0)
+    assert r.errors == 1 && word(r.findings[0],"code") == "contact_drift" && whole(r.findings[0],"tick",0) == 2
+    assert whole(at(c,"worst"),"tick",0) == 3 && word(at(c,"worst"),"node") == "b"
+}
+
 priv fn actor_stage(nodes: str) -> Stage fails { Fault } {
     let scene = scene_of(nodes)?
     let set = Session.new()
@@ -111,4 +134,68 @@ test "actor holds and limits retain sub-thousandth steps on both sides of a roun
     assert [word(f,"code") for f in r.findings] == ["hold","hold","hold","max_step","max_turn","max_scale_step"]
     assert [whole(f,"tick",0) for f in r.findings] == [1u64,1,1,3,3,3]
     for f in r.findings { assert ((at(f,"observed").as_f64() ?? 0.0)-0.0004).abs() < 0.000001 }
+}
+
+test "motion separates a loop from a clip transition and cannot bridge a gap" {
+    let rule = js(r#"{"track":3,"joint":"*","space":"model","seams":[3]}"#)
+    let m = motion_rule(rule)?
+    let pose = js(r#"{"shown":true,"node":"arm","track":3}"#)
+    for tick in [0u64,1,3,4] {
+        let playback = obj().put("clip",text(if tick == 4 { "reach" } else { "idle" })).put("length",count(1))
+            .put("time",exact(if tick == 0 { 0.99 } else { 1.0 })).put("phase",exact(if tick == 0 { 0.99 } else { 0.0 })).done()
+        let length = if tick == 4 { 0.5f32 } else { 0.25f32 }
+        let tip = obj().put("name",text("tip")).put("parent",text("base")).put("modelLength",exact(length))
+            .put("model",exact3(math.Vec3.Y.scale(length))).done()
+        let row = put_in(put_in(pose,"joints",list([js(r#"{"name":"base","model":[0,0,0]}"#),tip])),"playback",playback)
+        let result = m.measure([row],tick,"lit.png",false,false)?
+        if tick == 1 { assert word(result[0],"boundary") == "loop" }
+        if tick == 4 { assert word(result[0],"boundary") == "transition" }
+    }
+    assert m.pairs == 4 && m.gaps == 1 && m.triples == 0 && !on(m.summary(rule),"complete")
+    assert m.loops == 1 && m.switches == 1 && word(m.length_step,"joint") == "tip"
+    assert at(m.length_step,"lengthStep").as_f64() == .Some(0.25)
+}
+
+test "launch estimates need an independent fourth point and edits must agree across parents" {
+    let rule = js(r#"{"a":{"node":"tube"},"b":{"node":"shot"},"spawn":true,"backstep_tolerance":0.001}"#)
+    let tube = js(r#"{"node":"tube","shown":true,"world":[0,0,0]}"#)
+    for end in [16u64,17] {
+        let link = link_rule(rule)?
+        for tick in 0u64..5 {
+            let height = if tick == 4 { end } else { tick*tick }
+            let shot = obj().put("node",text("shot")).put("shown",flag(tick > 0)).put("world",list([count(0),count(height),count(0)])).done()
+            let _ = link.measure(rule,[tube.clone(),shot],tick,"lit.png",false,false)?
+        }
+        if end == 16 { assert link.samples == 1 && link.largest == 0.0 }
+        else { assert link.samples == 0 && link.missing == 1 && !link.rejected.is_null() }
+    }
+    let align = js(r#"{"a":{"node":"tip"},"b":{"node":"shot"},"max_gap":0.01,"adjust":"a","max_shift":0.2}"#)
+    let link = link_rule(align)?
+    for tick in 0u64..2 {
+        let tip = js(r#"{"node":"tip","shown":true,"position":[0,0,0],"world":[0,0,0],"parent":"arm","parentBasis":[[1,0,0],[0,2,0],[0,0,1]]}"#)
+        let shot = js(r#"{"node":"shot","shown":true,"world":[0,0.1,0]}"#)
+        let _ = link.measure(align,[tip,shot],tick,"lit.png",false,false)?
+    }
+    let fix = link.correction(align)
+    assert word(fix,"status") == "proposed" && at(fix,"localDelta").encode() == "[0,0.05,0]"
+    link.fits[1].error.y = -0.1
+    assert word(link.correction(align),"status") == "unavailable"
+}
+
+test "A moving sphere needs clearance from the rotated face at every sampled pose" {
+    let s=actor_stage(r#"{"id":"ball","shape":{"kind":"sphere","radius":0.25}},
+        {"id":"wall","position":[0.375,0,0],"rotation":[0,90,0],"shape":{"kind":"box","size":[2,1,0.5]}}"#)?
+    let rule=js(r#"{"a":{"node":"ball"},"b":{"node":"wall"},"solids":true,
+        "min_gap":0.05,"adjust":"b","direction":[1,0,0],"max_shift":0.2}"#)
+    let link=link_rule(rule)?
+    for tick in 0u64..2 {
+        s.scene.nodes[0].position.x=if tick==0 { -0.5 } else { 0.0 }
+        let posed=pose(s.scene,s.set.lib,s.cast)
+        let rows=[s.coverage(posed,k,1,1,[1],[1],[0,0,1,1],nothing(),1,1) for k in 0..2]
+        let _=link.measure(rule,rows,tick,"lit.png",false,false)?
+    }
+    assert (link.smallest+0.125).abs()<0.00001 && (link.largest-0.375).abs()<0.00001
+    let fix=link.correction(rule)
+    assert word(fix,"status")=="proposed" && ((at(fix,"maxShift").as_f64() ?? 0.0)-0.175).abs()<0.0001
+    assert word(link.correction(put_in(rule,"max_shift",exact(0.1))),"status")=="unavailable"
 }

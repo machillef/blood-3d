@@ -31,10 +31,10 @@ def cli(*args, ok=True, **more):
     return json.loads(r.stdout)
 
 
-def mcp(calls, **more):
+def mcp(calls, *, timeout=120, **more):
     lines = [{"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0.1"}}}, {"jsonrpc": "2.0", "method": "notifications/initialized"}]
     lines += [{"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": n, "arguments": a}} for i, (n, a) in enumerate(calls)]
-    r = subprocess.run([PROGRAM, "mcp"], input="".join(json.dumps(x) + "\n" for x in lines), capture_output=True, text=True, timeout=120, **more)
+    r = subprocess.run([PROGRAM, "mcp"], input="".join(json.dumps(x) + "\n" for x in lines), capture_output=True, text=True, timeout=timeout, **more)
     answers = [json.loads(x) for x in r.stdout.splitlines()]
     assert [a["id"] for a in answers] == list(range(len(calls) + 1)), r.stdout[:2000]
     return [a["result"] for a in answers[1:]]

@@ -1,0 +1,321 @@
+/// In-game attachment, clearance and launch measurements. All positions
+/// come from the inspected pose. A screen-space overlap is not a collision.
+namespace b3d
+
+struct Anchor {
+    node: str = "", track: u64 = 0, joint: str = ""
+    axis: math.Vec3 = math.Vec3.ZERO, reach: f32 = 0.0
+    offset: Option<math.Vec3> = .None
+}
+
+fn anchor_rule(v: std.json.Value, name: str) -> Anchor fails { Fault } {
+    let selector = Anchor { node: word(v,"node"), track: sized(v,"track",0,1,4294967295)?.to_u64(), joint: word(v,"joint") }
+    if has(v,"node") == has(v,"track") || has(v,"node") && selector.node.trim() == "" || has(v,"joint") && selector.joint.trim() == "" {
+        fail bad("$name: use one node or track and an optional joint or socket name")
+    }
+    if has(v,"axis") || has(v,"reach") {
+        selector.axis = triple(v,"axis",name,math.Vec3.ZERO)?
+        selector.reach = (at(v,"reach").as_f64() ?? -1.0).to_f32()
+        if !selector.axis.is_finite() || selector.axis.length() <= 0.0 || !selector.reach.is_finite() || selector.reach <= 0.0 {
+            fail bad("$name: use a nonzero local axis and a positive world reach in metres")
+        }
+    }
+    if has(v,"offset") {
+        let offset=triple(v,"offset",name,math.Vec3.ZERO)?
+        if !offset.is_finite() { fail bad("$name: offset needs three finite local coordinates") }
+        selector.offset=.Some(offset)
+    }
+    selector
+}
+
+fn Anchor.row(p: Anchor, rows: [std.json.Value]) -> std.json.Value {
+    for row in rows {
+        if p.track > 0 && whole(row,"track",0) == p.track || p.node != "" && word(row,"node") == p.node { return row.clone() }
+    }
+    .Null
+}
+
+fn measured_basis(row: std.json.Value, key: str) -> Option<math.Transform> fails { Fault } {
+    let axes = items(at(row,key))
+    if axes.len() != 3 { return .None }
+    let cols = [vec3_of(a,key,"capture")? for a in axes]
+    for a in cols { if !a.is_finite() { fail bad("capture: invalid $key") } }
+    .Some(math.Transform.from_cols(cols[0],cols[1],cols[2],math.Vec3.ZERO))
+}
+
+fn Anchor.pose(p: Anchor, row: std.json.Value) -> std.json.Value {
+    if p.joint=="" { return row.clone() }
+    let found = [j.clone() for j in items(at(row,"joints")) if word(j,"name") == p.joint]
+    if found.len()==1 { found[0].clone() } else { .Null }
+}
+
+fn Anchor.point(p: Anchor, row: std.json.Value) -> Option<math.Vec3> fails { Fault } {
+    let at_point=p.pose(row)
+    if !has(at_point,"world") { return .None }
+    let position = triple(at_point,"world","capture",math.Vec3.ZERO)?
+    if p.offset.is_some() || p.reach > 0.0 {
+        let .Some(t) = measured_basis(at_point,"basis")? else { return .None }
+        if p.offset is .Some(v) { position=position.add(t.transform_vector3(v)) }
+        if p.reach>0.0 {
+            let direction = t.transform_vector3(p.axis).normalize_or_zero()
+            if direction == math.Vec3.ZERO { return .None }
+            position = position.add(direction.scale(p.reach))
+        }
+    }
+    if !position.is_finite() { fail bad("capture: invalid point on ${word(row,"node")}") }
+    .Some(position)
+}
+
+/// A positive value is the closest distance between boxes. A negative
+/// one is the smallest axis displacement that separates them.
+fn box_separation(a: math.Aabb, b: math.Aabb) -> f32 {
+    let d = a.min.sub(b.max).max(b.min.sub(a.max))
+    d.max(math.Vec3.ZERO).length() + d.x.max(d.y).max(d.z).min(0.0)
+}
+
+struct Alignment {
+    position: math.Vec3, parent: str, basis: math.Transform, error: math.Vec3
+}
+
+struct Flight {
+    start: u64 = 0, track: u64 = 0
+    mouth: math.Vec3 = math.Vec3.ZERO, points: Vec<math.Vec3> = []
+    observed: std.json.Value = .Null
+}
+
+struct ActorLink {
+    a: Anchor = Anchor {}, b: Anchor = Anchor {}
+    bounds: bool = false, spawn: bool = false, ticks: Vec<u64> = []
+    solids: bool = false, direction: math.Vec3 = math.Vec3.ZERO, clearances: Vec<Clearance> = []
+    previous: Option<(u64,bool)> = .None
+    samples: u64 = 0, missing: u64 = 0, skipped: u64 = 0
+    smallest: f32 = 0.0, largest: f32 = 0.0
+    closest: std.json.Value = .Null, farthest: std.json.Value = .Null
+    fits: Vec<Alignment> = []
+    flight: Flight = Flight {}, rejected: std.json.Value = .Null
+}
+
+fn link_rule(v: std.json.Value) -> ActorLink fails { Fault } {
+    known(v,"link","a b min_gap max_gap bounds solids spawn ticks backstep_tolerance adjust max_shift direction")?
+    for key in ["a","b"] {
+        let fields=if on(v,"solids") { "node track joint offset size radius" } else { "node track joint offset axis reach" }
+        known(at(v,key),"link.$key",fields)?
+    }
+    for key in ["spawn","bounds","solids"] { if has(v,key) && !at(v,key).is_bool() { fail bad("link: $key must be boolean") } }
+    let link = ActorLink { a: anchor_rule(at(v,"a"),"link.a")?, b: anchor_rule(at(v,"b"),"link.b")?,
+        bounds: on(v,"bounds"), solids:on(v,"solids"), spawn: on(v,"spawn") }
+    if link.bounds && (link.a.joint != "" || link.b.joint != "" || link.a.reach > 0.0 || link.b.reach > 0.0
+        || link.a.offset.is_some() || link.b.offset.is_some()) {
+        fail bad("link: bounds compares entire subjects. Omit joint, offset, axis and reach.")
+    }
+    if link.solids {
+        if link.bounds || link.spawn { fail bad("link: solids uses sampled poses without bounds or spawn") }
+        for side in ["a","b"] {
+            let p=at(v,side)
+            if has(p,"size") && has(p,"radius") { fail bad("link: supply one proxy shape per subject") }
+            if has(p,"size") {
+                let size=triple(p,"size",side,math.Vec3.ZERO)?
+                if !size.is_finite() || size.x<=0.0 || size.y<=0.0 || size.z<=0.0 { fail bad("link: size needs three positive dimensions") }
+            } else if has(p,"radius") {
+                let r=(at(p,"radius").as_f64() ?? 0.0).to_f32()
+                if !r.is_finite() || r<=0.0 { fail bad("link: expected a positive radius") }
+            } else if has(p,"joint") || has(p,"offset") { fail bad("link: a socket or custom centre needs an explicit size or radius") }
+        }
+        if has(at(v,"a"),"size") && has(at(v,"b"),"size") { fail bad("link: solids requires at least one sphere") }
+    }
+    if has(v,"backstep_tolerance") {
+        let tolerance = (at(v,"backstep_tolerance").as_f64() ?? -1.0).to_f32()
+        if !link.spawn || link.bounds || has(v,"adjust") || !tolerance.is_finite() || tolerance < 0.0 {
+            fail bad("link: backstep_tolerance needs spawn, point anchors, a nonnegative distance and no adjustment")
+        }
+    }
+    if has(v,"ticks") {
+        let times = at(v,"ticks")
+        if link.spawn || !times.is_array() || times.len() == 0 { fail bad("link: supply nonempty ticks or use spawn") }
+        for t in items(times) {
+            let .Some(n) = t.as_u64() else { fail bad("link: expected whole ticks") }
+            if link.ticks.contains(n) { fail bad("link: repeated tick $n") }
+            link.ticks.push(n)
+        }
+    }
+    for key in ["min_gap","max_gap"] {
+        if !has(v,key) { continue }
+        let .Some(x) = at(v,key).as_f64() else { fail bad("link: $key must be a distance") }
+        if !x.to_f32().is_finite() || !link.bounds && !link.solids && x < 0.0 { fail bad("link: invalid $key") }
+    }
+    if at(v,"min_gap").as_f64() is .Some(lo) && at(v,"max_gap").as_f64() is .Some(hi) && lo > hi {
+        fail bad("link: min_gap exceeds max_gap")
+    }
+    if has(v,"adjust") || has(v,"max_shift") || has(v,"direction") {
+        let side = word(v,"adjust")
+        let distance = (at(v,"max_shift").as_f64() ?? 0.0).to_f32()
+        let anchor = at(v,side)
+        if side != "a" && side != "b" || word(anchor,"node") == "" || has(anchor,"joint") || link.bounds || distance <= 0.0 || !distance.is_finite() {
+            fail bad("link: adjust a or b by node ID with a positive max_shift and no joint or bounds")
+        }
+        if link.solids {
+            link.direction=triple(v,"direction","link",math.Vec3.ZERO)?.normalize_or_zero()
+            if !link.direction.is_finite() || link.direction==math.Vec3.ZERO || (at(v,"min_gap").as_f64() ?? -1.0)<0.0 || has(v,"max_gap") {
+                fail bad("link: clearance needs one local direction and a nonnegative min_gap only")
+            }
+        } else if has(v,"direction") || has(v,"min_gap") || !has(v,"max_gap") {
+            fail bad("link: point alignment needs max_gap without min_gap or direction")
+        }
+    }
+    link
+}
+
+/// Require a consecutive hidden-to-shown edge for a pooled projectile.
+/// A visible actor in the first frame or after a gap is not a launch.
+fn ActorLink.measure(mut link: ActorLink, v: std.json.Value, rows: [std.json.Value], tick: u64,
+                     file: str, cut: bool, held: bool) -> std.json.Value fails { Fault } {
+    if link.ticks.len() > 0 && !link.ticks.contains(tick) { return .Null }
+    let b = link.b.row(rows)
+    if link.spawn {
+        let edge = if link.previous is .Some(prior) { !cut && !held && prior.0+1 == tick && !prior.1 && on(b,"shown") } else { false }
+        link.previous = if has(b,"shown") { .Some((tick,on(b,"shown"))) } else { .None }
+        // Some games advance the shot once before the first draw. Only
+        // estimate one step back when explicitly asked. The fourth sample
+        // tests the constant-acceleration assumption independently.
+        if link.flight.points.len() > 0 {
+            let next = !cut && !held && link.flight.start+link.flight.points.len() == tick && on(b,"shown")
+                && whole(b,"track",0) == link.flight.track && word(b,"node") == word(link.flight.observed,"b")
+            if next && link.b.point(b)? is .Some(point) {
+                link.flight.points.push(point)
+                if link.flight.points.len() < 4 { return .Null }
+                let f = link.flight.clone()
+                link.flight = Flight {}
+                let p = f.points
+                let predicted = p[0].add(p[2].sub(p[1]).scale(3.0))
+                let residual = p[3].distance(predicted)
+                let estimate = p[2].add(p[0].sub(p[1]).scale(3.0))
+                let result = obj().put("firstShownGap",exact(f.mouth.distance(p[0]))).put("checkTick",count(tick))
+                    .put("residual",exact(residual)).put("estimatedOrigin",exact3(estimate)).done()
+                if residual > (at(v,"backstep_tolerance").as_f64() ?? 0.0).to_f32() || !residual.is_finite() {
+                    link.rejected = joined(f.observed,result)
+                    return .Null
+                }
+                link.missing -= 1
+                return link.accept(joined(f.observed,result),f.mouth.distance(estimate))?
+            }
+            link.flight = Flight {}
+        }
+        if !edge { link.skipped += 1; return .Null }
+    }
+    let a = link.a.row(rows)
+    if !on(a,"shown") || !on(b,"shown") {
+        if link.spawn || link.ticks.len() > 0 { link.missing += 1 } else { link.skipped += 1 }
+        return .Null
+    }
+    let result = obj().put("tick",count(tick)).put("image",text(file)).put("a",at(a,"node")).put("b",at(b,"node"))
+    let gap = 0.0f32
+    if link.solids {
+        let .Some(x)=link.a.solid(a,at(v,"a"))? else { link.missing+=1; return .Null }
+        let .Some(y)=link.b.solid(b,at(v,"b"))? else { link.missing+=1; return .Null }
+        if x.radius==0.0 && y.radius==0.0 { link.missing+=1; return .Null }
+        gap=x.gap(y)
+        result=(move result).put("centerA",exact3(x.center)).put("centerB",exact3(y.center))
+            .put("proxy",flag(x.proxy || y.proxy))
+        if has(v,"adjust") {
+            let first=word(v,"adjust")=="a"
+            let row=if first { a.clone() } else { b.clone() }
+            let other=if first { b.clone() } else { a.clone() }
+            if has(row,"position") && has(row,"parent") && word(row,"node")!=word(other,"node")
+                && word(row,"node")!=word(other,"parent") && measured_basis(row,"parentBasis")? is .Some(parent) {
+                link.clearances.push(Clearance { position:triple(row,"position",file,math.Vec3.ZERO)?, parent:word(row,"parent"),
+                    basis:parent, moving:if first { x.clone() } else { y.clone() },
+                    fixed:if first { y.clone() } else { x.clone() } })
+            }
+        }
+    } else if link.bounds {
+        let boxes: Vec<math.Aabb> = []
+        for row in [a.clone(),b.clone()] {
+            let box = at(row,"bounds")
+            if !has(box,"min") || !has(box,"max") { link.missing += 1; return .Null }
+            let low = triple(box,"min",file,math.Vec3.ZERO)?
+            let high = triple(box,"max",file,math.Vec3.ZERO)?
+            if !low.is_finite() || !high.is_finite() || low.min(high) != low { fail bad("$file: expected ordered bounds") }
+            boxes.push(math.Aabb.new(low,high))
+        }
+        gap = box_separation(boxes[0],boxes[1])
+        result = (move result).put("boundsA",at(a,"bounds")).put("boundsB",at(b,"bounds"))
+    } else {
+        let .Some(x) = link.a.point(a)? else { link.missing += 1; return .Null }
+        let .Some(y) = link.b.point(b)? else { link.missing += 1; return .Null }
+        gap = y.distance(x)
+        result = (move result).put("pointA",exact3(x)).put("pointB",exact3(y))
+        if has(v,"backstep_tolerance") {
+            link.flight = Flight { start: tick, track: whole(b,"track",0), mouth: x, points: [y], observed: result.done() }
+            link.missing += 1
+            return .Null
+        }
+        if has(v,"adjust") {
+            let first = word(v,"adjust") == "a"
+            let row = if first { a.clone() } else { b.clone() }
+            let other = if first { b.clone() } else { a.clone() }
+            if has(row,"position") && has(row,"parent") && word(row,"node") != word(other,"node")
+                && word(row,"node") != word(other,"parent") && measured_basis(row,"parentBasis")? is .Some(parent) {
+                let p = triple(row,"position",file,math.Vec3.ZERO)?
+                link.fits.push(Alignment { position: p, parent: word(row,"parent"), basis: parent,
+                    error: if first { y.sub(x) } else { x.sub(y) } })
+            }
+        }
+    }
+    link.accept(result.done(),gap)?
+}
+
+priv fn ActorLink.accept(mut link: ActorLink, result: std.json.Value, gap: f32) -> std.json.Value fails { Fault } {
+    if !gap.is_finite() { fail bad("non-finite link gap") }
+    let seen = put_in(result,"gap",exact(gap))
+    if link.samples == 0 || gap < link.smallest { link.smallest = gap; link.closest = seen.clone() }
+    if link.samples == 0 || gap > link.largest { link.largest = gap; link.farthest = seen.clone() }
+    link.samples += 1
+    seen
+}
+
+/// Estimate a single local translation from several poses. Check the
+/// predicted residual back in each world frame before suggesting an edit.
+/// The caller still has to confirm the scene owns this static position.
+fn ActorLink.correction(link: ActorLink, rule: std.json.Value) -> std.json.Value {
+    if link.solids { return link.separate(rule) }
+    let out = obj().put("samples",count(link.samples))
+    let limit = (at(rule,"max_gap").as_f64() ?? 0.0).to_f32()
+    let cap = (at(rule,"max_shift").as_f64() ?? 0.0).to_f32()
+    if link.samples < 2 || link.fits.len() != link.samples || link.missing > 0 || link.ticks.len() > link.samples {
+        return (move out).put("status",text("unavailable")).put("reason",text("Capture at least two complete alignments with parent axes")).done()
+    }
+    if link.largest <= limit { return (move out).put("status",text("within_limit")).done() }
+    let base = link.fits[0]
+    let sum = math.Vec3.ZERO
+    for fit in link.fits {
+        let t = fit.basis
+        let cross = t.y_axis.cross(t.z_axis)
+        let det = t.x_axis.dot(cross)
+        if !fit.position.is_finite() || fit.position != base.position || fit.parent != base.parent || det.abs() < 1.0e-9 {
+            return (move out).put("status",text("unavailable")).put("reason",text("Changing local position or parent, or singular parent axes")).done()
+        }
+        let p = fit.error
+        let local = math.Vec3.new(p.dot(cross),p.dot(t.z_axis.cross(t.x_axis)),p.dot(t.x_axis.cross(t.y_axis))).scale(1.0/det)
+        sum = sum.add(local)
+    }
+    let delta = sum.scale(1.0/link.samples.to_f32())
+    let updated = base.position.add(delta)
+    let (shift,residual) = (0.0f32,0.0f32)
+    for fit in link.fits {
+        let world = fit.basis.transform_vector3(updated.sub(base.position))
+        if !world.is_finite() || !world.length().is_finite() {
+            return (move out).put("status",text("unavailable")).put("reason",text("Invalid fitted translation")).done()
+        }
+        shift = shift.max(world.length())
+        residual = residual.max(world.distance(fit.error))
+    }
+    out = (move out).put("maxShift",exact(shift)).put("maxResidual",exact(residual))
+    if shift > cap || residual > limit {
+        return (move out).put("status",text("unavailable")).put("reason",text("No common translation within both limits")).done()
+    }
+    let id = word(at(rule,word(rule,"adjust")),"node")
+    let set = obj().put("do",text("update")).put("id",text(id)).done()
+    (move out).put("status",text("proposed")).put("parent",text(base.parent)).put("localDelta",exact3(delta))
+        .put("changes",list([put_in(set,"position",exact3(updated))]))
+        .put("undo",list([put_in(set,"position",exact3(base.position))])).done()
+}

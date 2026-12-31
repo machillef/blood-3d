@@ -1,0 +1,243 @@
+/// Compare a named response with the same time spent waiting. A missed
+/// deadline is evidence about this input and this rule, not a softlock.
+namespace b3d
+
+fn check_progress_rule(rule: std.json.Value, args: std.json.Value) fails { Fault } {
+    known(rule,"progress","click key track field from to within step stable")?
+    let names = Set.new<str>()
+    if rule is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let v = values.get(i)
+            if !names.insert(keys.get(i).clone()) || v.is_null() || v.is_array() || v.is_object() {
+                fail bad("progress: expected distinct fields with scalar values")
+            }
+        }
+    }
+    let triggers = [name.clone() for name in ["click","key","track"] if names.contains(name)]
+    if triggers.len() != 1 { fail bad("progress: name one click, key or track") }
+    if names.contains("click") && one_line(word(rule,"click")) == "" { fail bad("progress: expected a button name") }
+    if names.contains("key") && !page_key(word(rule,"key")) { fail bad("progress: unsupported key") }
+    if names.contains("track") {
+        let _ = sized(rule,"track",0,1,4294967295)?
+        if word(args,"inspect") == "" { fail bad("progress: track needs inspect") }
+    }
+    if word(rule,"field").trim() == "" { fail bad("progress: name a game field") }
+    if has(rule,"stable") && (!at(rule,"stable").is_bool() || on(rule,"stable") && has(rule,"to")) {
+        fail bad("progress: use stable:true without to for a field that must stay unchanged")
+    }
+    let _ = sized(rule,"within",60,1,600)?
+    if has(rule,"step") { let _ = sized(rule,"step",1,1,16)? }
+}
+
+struct Trigger {
+    actions: Vec<std.json.Value> = [], report: str = ""
+    before: std.json.Value = .Null, after: std.json.Value = .Null
+}
+
+fn triggered(rule: std.json.Value, page: std.json.Value, before: std.json.Value) -> bool {
+    if has(rule,"from") && !same_json(at(rule,"from"),at(at(before,"game"),word(rule,"field"))) { return false }
+    if has(rule,"key") { return word(page,"key") == word(rule,"key") }
+    if has(rule,"click") {
+        let click = one_line(word(page,"click"))
+        if click == "" { return false }
+        for c in items(at(before,"controls")) {
+            let name = word(c,"name")
+            if name.starts_with(click) && name.starts_with(one_line(word(rule,"click"))) { return true }
+        }
+    }
+    if has(rule,"track") && has(page,"pointer") {
+        for target in items(at(before,"targets")) {
+            if on(target,"actionable") && same_json(at(target,"track"),at(rule,"track")) && same_json(at(target,"point"),at(page,"pointer")) { return true }
+        }
+    }
+    false
+}
+
+fn same_observation(a: std.json.Value, b: std.json.Value) -> bool {
+    for key in ["tick","game","hash","sceneTick","recipient","menu","controls"] {
+        if !same_json(at(a,key),at(b,key)) { return false }
+    }
+    true
+}
+
+/// The response can be transient. Look at every fixed tick even when the
+/// requested pictures are much farther apart. Null is not a measurement.
+fn response(rule: std.json.Value, frames: [std.json.Value], step: u64) -> std.json.Value {
+    let field = word(rule,"field")
+    let start = whole(frames[step],"tick",0)
+    let initial = at(at(frames[step],"game"),field)
+    let target = at(rule,"to")
+    let within = whole(rule,"within",60)
+    let result = obj().put("start",count(start)).put("initial",initial.clone())
+    let elapsed = 0u64
+    let reached = false
+    for i in step+1..frames.len() {
+        for point in items(at(frames[i],"samples")) {
+            let v = point.at(1) ?? .Null
+            elapsed += 1
+            if (point.at(0) ?? .Null).as_u64() != .Some(start+elapsed) || v.is_null() || v.is_object() || v.is_array() { return .Null }
+            if !reached && (if target.is_null() { !same_json(initial,v) } else { same_json(target,v) }) {
+                result = (move result).put("firstTick",count(start+elapsed)).put("value",v.clone())
+                reached = true
+            }
+            if elapsed == within {
+                let field = if on(rule,"stable") { "changed" } else { "reached" }
+                return (move result).put("end",v).put(field,flag(reached)).done()
+            }
+        }
+    }
+    .Null
+}
+
+fn probe_progress(program: str, flags: [str], vars: Map<str,str>, deadline: u64, take: Take, rule: std.json.Value,
+                  trigger: Trigger, html: [u8], url: str, dir: str, stamp: std.json.Value) -> std.json.Value
+                  needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let out = obj().put("rule",rule.clone()).put("within",count(whole(rule,"within",60)))
+    if trigger.actions.len() == 0 {
+        return (move out).put("status",text("inconclusive")).put("reason",text("No matching input and precondition observed")).done()
+    }
+    let index = trigger.actions.len()-1
+    let field = word(rule,"field")
+    let initial = at(at(trigger.before,"game"),field)
+    let replay = obj().put("actions",list(trigger.actions.clone())).put("progress",rule.clone())
+    if has(rule,"track") { replay = (move replay).put("inspect",text(std.text.join(take.subjects,","))) }
+    out = (move out).put("source",text(trigger.report)).put("replay",replay.done())
+    if initial.is_null() || initial.is_object() || initial.is_array() || same_json(initial,at(rule,"to")) {
+        return (move out).put("status",text("inconclusive")).put("reason",text("Missing scalar game.$field or target already reached")).done()
+    }
+    let verified = true
+    let outcomes: Vec<std.json.Value> = []
+    for mode in ["input","idle"] {
+        let folder = "$dir/$mode"
+        write_file("$folder/report.json","{\"incomplete\":true}\n")?
+        let pages = trigger.actions.clone()
+        let held = whole(pages[index],"ticks",0)
+        let within = whole(rule,"within",60)
+        if mode == "idle" { pages[index] = obj().put("ticks",count(held)).done() }
+        if held < within { pages.push(obj().put("ticks",count(within-held)).done()) }
+        let stops: Vec<u64> = [0]
+        for page in pages { stops.push(stops[stops.len()-1]+whole(page,"ticks",0)) }
+        let digest = sha256_hex("actions:${list(pages.clone()).encode()}")
+        let script = Script { scripted: [], pages, stops, digest, observe: field.clone(), after: index }
+        let options = Take { width: take.width, height: take.height, reduced: take.reduced, hud: take.hud, quality: take.quality.clone(),
+            views: if take.views.len() == 0 { [] } else { ["lit"] }, half: take.half, ldr: take.ldr, gpu: take.gpu.clone(),
+            subjects: if has(rule,"track") { take.subjects.clone() } else { [] } }
+        let b = Browser.start(program,flags,vars,deadline)?
+        let walk = Walk {}
+        let ran = try record(mut b,mut walk,options,script,html,url,folder)
+        b.quit()
+        let (seen,frames,_) = ran?
+        write_file("$folder/report.json",pretty(joined(stamp,put_in(seen,"observedField",text(field)))))?
+        let matched = same_observation(trigger.before,frames[index]) && (mode == "idle" ||
+            triggered(rule,script.pages[index],frames[index]) && same_observation(trigger.after,frames[index+1]))
+        let r = response(rule,frames,index)
+        if r.is_null() || !matched { verified = false }
+        let row = obj().put("report",text("$folder/report.json")).put("replaySha256",at(seen,"replaySha256"))
+            .put("matchesSource",flag(matched)).done()
+        out = (move out).put(mode,joined(row,r))
+        outcomes.push(r)
+    }
+    let status = if !verified { "inconclusive" } else if on(rule,"stable") {
+        if !on(outcomes[0],"changed") { "met" }
+        else if on(outcomes[1],"changed") { "alsoWhileWaiting" } else { "failed" }
+    } else if on(outcomes[1],"reached") {
+        if on(outcomes[0],"reached") { "alsoWhileWaiting" } else { "failed" }
+    } else if on(outcomes[0],"reached") { "met" } else { "failed" }
+    if !verified { out = (move out).put("reason",text("The replay diverged or a tick or field was missing")) }
+    (move out).put("status",text(status)).done()
+}
+
+/// Compare two paths before inferring an expectation. A shortcut and click
+/// may diverge on the same control. Different controls can enter the same
+/// waiting state but only one responds before the next input.
+struct Trial {
+    route: u64, step: u64, field: str, label: str
+    before: std.json.Value, entered: std.json.Value, last: std.json.Value
+    elapsed: u64, last_change: u64, ready: bool, context: str, actions: Vec<std.json.Value>
+}
+
+fn observe_trials(mut trials: Vec<Trial>, route: u64, fields: [std.json.Value], actions: [std.json.Value], frames: [std.json.Value]) {
+    for i in 0..actions.len() {
+        let page = actions[i]
+        let key = word(page,"key")
+        if !has(page,"click") && key == "" { continue }
+        let (label,ambiguous) = ("",false)
+        for c in items(at(frames[i],"controls")) {
+            if !on(c,"actionable") { continue }
+            let name = word(c,"name")
+            if (if key == "" { name.starts_with(one_line(word(page,"click"))) } else { control_key(c) == key }) {
+                if label != "" { ambiguous = true; break }
+                label = name.clone()
+            }
+        }
+        if ambiguous { continue }
+        let context = sha256_hex(list([at(frames[i],"menu"),at(frames[i],"controls"),
+            list([at(at(frames[i],"game"),f.as_str() ?? "") for f in fields])]).encode())
+        for f in fields {
+            let field = f.as_str() ?? ""
+            let before = at(at(frames[i],"game"),field)
+            let entered = at(at(frames[i+1],"game"),field)
+            let last = entered.clone()
+            let elapsed = whole(page,"ticks",0)
+            let (end,last_change) = (i+1,elapsed)
+            for j in i+1..actions.len() {
+                if actions[j].len() != 1 || elapsed+whole(actions[j],"ticks",0) > 600 { break }
+                elapsed += whole(actions[j],"ticks",0)
+                end = j+1
+                let value = at(at(frames[end],"game"),field)
+                if !same_json(last,value) { last_change = elapsed }
+                last = value
+            }
+            if (for x in [before.clone(),entered.clone(),last.clone()] { if x.is_array() || x.is_object() || x.is_null() { break true } } else { false }) { continue }
+            let ready = for c in items(at(frames[end],"controls")) { if on(c,"actionable") { break true } } else { false }
+            trials.push(Trial { route, step: i+1, field: field.clone(), label: label.clone(), before, entered, last,
+                elapsed, last_change, ready, context: context.clone(), actions: actions[0..i+1].to_vec() })
+        }
+    }
+}
+
+priv fn Trial.probe(t: Trial, goal: std.json.Value, within: u64) -> std.json.Value {
+    let page = t.actions[t.step-1]
+    let trigger = if has(page,"click") { "click" } else { "key" }
+    let rule = obj().put(trigger,at(page,trigger)).put("field",text(t.field)).put("from",t.before.clone())
+        .put("within",count(within)).put("step",count(t.step))
+    if goal.is_null() { rule = (move rule).put("stable",flag(true)) }
+    else { rule = (move rule).put("to",goal.clone()) }
+    obj().put("route",count(t.route)).put("control",text(t.label)).put("observed",t.last.clone()).put("elapsed",count(t.elapsed))
+        .put("replay",obj().put("actions",list(t.actions.clone())).put("progress",rule.done()).done()).done()
+}
+
+fn contrasts(trials: [Trial]) -> std.json.Value {
+    let out: Vec<std.json.Value> = []
+    let offered = Set.new<str>()
+    for a in trials { for b in trials {
+        if a.field != b.field || !same_json(a.before,b.before) { continue }
+        let ticks = whole(a.actions[a.step-1],"ticks",0)
+        if ticks != whole(b.actions[b.step-1],"ticks",0) { continue }
+        let button = a.label != "" && a.label == b.label
+        // The same key can still spend a resource after its button goes
+        // away. Offer a stability probe so the caller can test that rule.
+        let key = word(a.actions[a.step-1],"key")
+        let unlisted = key != "" && key == word(b.actions[b.step-1],"key") && a.label != "" && b.label == ""
+            && !same_json(a.before,a.entered) && same_json(a.entered,b.entered)
+        if !unlisted && same_json(a.last,b.last) { continue }
+        // A broken transition can change both the score and the phase.
+        // Compare with a matching choice that still offers a way forward.
+        let missing = button && a.context == b.context && a.ready && !b.ready &&
+            b.elapsed > b.last_change && b.elapsed >= a.elapsed && !same_json(a.last,b.before)
+        let control = button && same_json(b.before,b.entered)
+        let waiting = (control || !same_json(a.before,a.entered)) && same_json(a.entered,b.entered) &&
+            !same_json(a.entered,a.last) && b.elapsed > a.elapsed
+        if !unlisted && !missing && (b.last_change != ticks || !waiting && !control) { continue }
+        let within = if unlisted { ticks } else if missing { b.elapsed } else if waiting { a.elapsed } else { ticks }
+        let target = if !unlisted && (missing || waiting) { a.last.clone() } else { a.entered.clone() }
+        if same_json(target,b.before) { continue }
+        let id = list([count(b.route),count(b.step),text(b.field),target.clone()]).encode()
+        if !offered.insert(id) { continue }
+        let basis = if unlisted { "unlistedShortcut" } else if missing { "missingButtons" } else if waiting { "sharedWait" } else { "sameControl" }
+        out.push(obj().put("field",text(a.field)).put("basis",text(basis)).put("reference",a.probe(target,within))
+            .put("candidate",b.probe(if unlisted { .Null } else { target.clone() },within)).done())
+        if out.len() == 6 { return list(move out) }
+    } }
+    list(move out)
+}

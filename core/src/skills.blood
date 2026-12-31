@@ -21,18 +21,80 @@ fn skills() -> Vec<Skill> {
    write the action and its test in `game/rules` yourself. Use `play` for
    builds, browser input and rule tests. Keep expected outcomes in the game.
 3. Call `play` with `{"actions":[{"ticks":1}]}` to see the opening controls.
-   Add a click by visible button name, a key hold, or a pointer action. Check
-   `frames[].game` and the page. Each call starts fresh, unless `live` is true:
-   then the game stays open, the next `live` call goes on from there, and you
-   see the last picture. After a code change repeat the moment before a fault
-   with `from` set to its tick. `live.same` tells whether the past changed.
+   Add a click by visible name, a key hold or a pointer action. Check
+   `frames[].game` and the page. Over MCP set `live:true` to see the last
+   picture and continue the game in the next live call. Add `compact:true`
+   to return only the final frame while keeping all samples on disk. After a code
+   change use `from` with a prior tick. Check `live.same` when that tick
+   was already sampled. For exploration, progress, timing, repair or
+   states, use fresh calls without `live`. These close the live game.
    To play together, call `play` with `live` and `share` when the user agrees:
    it opens a window for them. Call it again to see what they see and did.
+   To inspect input across a change of UI, use `trace:true` with explicit
+   actions such as `[{"down":[640,360],"ticks":2},{"up":[640,360],"ticks":1}]`.
+   Compare actual targets with what lay underneath. Follow `inputId` to the
+   key or pointer edge and `parentId` to the direct cause. A shared tick or
+   `actionId` is only context. Check `trace.coverage` and `trace.dropped`.
+   Only a complete channel can confirm zero events. The trace covers this
+   call. For earlier IDs use `trace.replay` in the same session if it specifies
+   `live`, or in a fresh run otherwise. Game evidence needs consumer reports.
+   Try `{"explore":{"diagnose":true,"budget":48}}` to investigate the
+   visible choices. Look at `diagnosis.status`, `reproduced`, `witness`
+   and `reference`. A hypothesis needs a game rule to establish intent.
+   Try `{"explore":{"steps":4,"routes":3}}` for
+   alternatives. Add `states:true` to skip saving pictures. Repeat without
+   it for `sequence`. Read `walk.routes`, `waiting` and `untried`. Choose stable
+   `fields` from the observed game, e.g. `["phase"]`. Allow enough ticks per
+   action for transitions. To compare a shortcut across modes, supply
+   `then_keys` in `explore` with the same keys to press after each route.
+   In `walk.contrasts`, look at `basis`, then compare `reference.replay`
+   and `candidate.replay`. Send both to `play` and check
+   the suggested deadline against the rules. Add `shortcuts`
+   or `targets` (with `inspect`) to explore keyboard and camera hits. Check
+   `menu`, `controls`, `hint`, `banner`, `game` and `transition` at each step.
+   `unchangedClick.replay` stops after the first of two identical clicks
+   with no observed change. Check whether a change was expected. Try a key from the
+   instructions or a pointer action. Pass `replay` to `play` to confirm the
+   shortest prefix that still reproduces the problem without exploring.
+   To pursue a state, try `{"explore":{"goal":{"phase":"won"},"holds":[15,30],"waits":[15],"budget":80}}`.
+   Use actual game fields. Add `prefer:["score","-damage"]` for larger
+   scores and then less damage. Supply `reset` only for a known key that
+   returns to the full opening game state. A new profile checks the result.
+   Check `search.status` and `search.reproduced`. Keep the replay on a
+   partial result. Budget exhaustion does not establish a dead end.
+   When a response is expected, add e.g.
+   `"progress":{"click":"Start","field":"phase","to":"play","within":30}`.
+   Look at `progress.status`, `input` and `idle` in two clean sessions.
+   Use `stable:true` instead of `to` when the field must stay unchanged.
+   A missed deadline alone cannot prove a softlock. Pass `progress.replay`
+   back to `play` after a fix.
+   With a trusted packed scene from an earlier good build, try
+   `{"explore":{"steps":3,"ticks":90,"routes":2},"repair":{"reference":"build/approved.json"}}`.
+   Only one hidden leaf can be restored. Read `repair.status`, the
+   proposal, both route checks and restoration hashes. The trial leaves
+   source files alone. Other repairs need explicit measurement rules.
 4. For precise replay use `keys` or a listed `script` with `at` offsets. These
    bypass page controls. Use `inspect:"@tracked"` for actor checks. Pass the
    returned `sequence` object to `sequence`, keeping ticks and both digests.
    Check `errors`, add `preview` for a captured tick, and sample every tick
    around the first failure. A live actor can be missing from the picture.
+   For sliding, use `joints` from GLB inspection, then set `actors.contact`
+   with a joint name and its grounded height (`max_y`) in world metres.
+   For both feet give `contact.joints` and compare `windows` after the fix.
+   Use `actors.motion` with a node or track and optional joint to measure
+   steps, acceleration and loop seams. For unfamiliar rigs try `joints:["*"]`
+   in play and `motion.joint:"*"` in sequence to locate the largest jump.
+   `actors.link` compares two points
+   or posed boxes. For a launch sample the hidden tick and first shown
+   ticks with `spawn:true`. Only use `backstep_tolerance` if the game
+   advances the shot once before drawing. Check `complete` and `errors`.
+   For a selected track with a marked HUD bar, add `cue` naming its game
+   field to `play`. For a message also supply a `panel` with its name,
+   `when` field value and expected `contains` text. In `sequence` set
+   `max_delay` and `min_duration` in adjacent ticks. Use `max_cue_gap` for
+   distance from a mark to its actor. With `clutter:true` compare
+   `actors.clutter.leastCamera` with `leastTargetRetained` to distinguish
+   depth occlusion from a UI covering an otherwise clickable target.
 5. Run `play` with `test` set to a listed rule name. Require `status` passed
    and a nonzero executed count. After a fix replay the same inputs and
    check the exception as well. Report gaps, including unsampled intervals.

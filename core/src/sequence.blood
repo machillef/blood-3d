@@ -4,7 +4,7 @@ namespace b3d
 
 @derive(Copy)
 priv struct PixelBox { x: u64 = 0, y: u64 = 0, w: u64 = 0, h: u64 = 0 }
-priv fn PixelBox.inside(b: PixelBox, w: u64, h: u64) -> bool {
+priv fn inside_image(b: PixelBox, w: u64, h: u64) -> bool {
     b.x < w && b.y < h && b.w > 0 && b.h > 0 && b.w <= w - b.x && b.h <= h - b.y
 }
 priv fn PixelBox.json(b: PixelBox) -> std.json.Value { list([count(b.x), count(b.y), count(b.w), count(b.h)]) }
@@ -42,7 +42,10 @@ priv struct Capture {
     ticks: Vec<u64>, digests: Map<str, str>, clip: PixelBox, html: str, replay: str
     inspected: Vec<std.json.Value> = []
 }
-priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails { Fault } {
+priv fn capture(path: str, rules: std.json.Value) -> Capture needs { std.sys.Fs } fails { Fault } {
+    let actors = !rules.is_null()
+    let field = word(rules,"cue")
+    let indicator = word(at(rules,"signal"),"field")
     let doc = try { std.json.Doc.parse_bytes(capture_bytes(path, 16777216)?)? } catch {
         std.json.Bad { at, .. } => fail capture_error("$path is not valid JSON near byte $at")
         _ => ?
@@ -78,7 +81,20 @@ priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails {
                 fail capture_error("tick $tick: expected $mask")
             }
             let evidence = obj().put("tick",count(tick)).put("coverage",c.to_value())
-            for (key,prefix) in [("withoutFx","quiet-"),("withoutActors","absent-")] {
+            if indicator!="" {
+                let .Some(game)=frame.get("game") else { fail capture_error("tick $tick: missing game state") }
+                capture_object(game,"game at tick $tick")?
+                if game.get(indicator) is .Some(value) { evidence=(move evidence).put("signalValue",value.to_value()) }
+            }
+            if field != "" {
+                let .Some(game) = frame.get("game") else { fail capture_error("tick $tick: missing game state") }
+                let .Some(cue) = frame.get("cue") else { fail capture_error("tick $tick: recapture with --cue $field") }
+                capture_object(game,"game at tick $tick")?
+                capture_object(cue,"cue at tick $tick")?
+                let .Some(track) = game.get(field) else { fail capture_error("tick $tick: missing game.$field") }
+                evidence = (move evidence).put("selected",track.to_value()).put("cue",cue.to_value())
+            }
+            for (key,prefix) in [("withoutFx","quiet-"),("withoutActors","absent-"),("withoutMark","plain-"),("withoutHud","clear-"),("withoutBoth","empty-")] {
                 let .Some(q) = frame.get(key) else { continue }
                 let name = lit_png(i).replace("lit-",prefix)
                 if (q.as_str() ?? "") != name { fail capture_error("tick $tick: expected $name") }
@@ -100,7 +116,7 @@ priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails {
         let box = c.to_value()
         clip = PixelBox { x: whole(box, "x", width), y: whole(box, "y", height), w: whole(box, "width", 0), h: whole(box, "height", 0) }
     }
-    if !clip.inside(width, height) || clip.w * clip.h > 8388608 { fail capture_error("capture must lie inside the viewport and have at most 8388608 pixels") }
+    if !inside_image(clip,width,height) || clip.w * clip.h > 8388608 { fail capture_error("capture must lie inside the viewport and have at most 8388608 pixels") }
 
     let html = if root.get("htmlSha256") is .Some(d) { d.as_str() ?? "" } else { "" }
     let replay = if root.get("replaySha256") is .Some(d) { d.as_str() ?? "" } else { "" }
@@ -119,7 +135,8 @@ priv fn capture(path: str, actors: bool) -> Capture needs { std.sys.Fs } fails {
         let name = field.key_str()
         if !name.ends_with(".png") || name.contains("-light-") { continue }
         if name.starts_with("lit-") { pictures += 1 }
-        else if !actors || !(name.starts_with("ids-") || name.starts_with("quiet-") || name.starts_with("absent-")) { continue }
+        else if !actors || !(name.starts_with("ids-") || name.starts_with("quiet-") || name.starts_with("absent-") || name.starts_with("plain-")
+            || name.starts_with("clear-") || name.starts_with("empty-")) { continue }
         if digests.contains(name) { fail capture_error("duplicate imageSha256 for $name") }
         digests.insert(name, field.value.as_str() ?? "")
     }
@@ -212,6 +229,17 @@ priv fn measure(c: Capture, dir: str, box: PixelBox, side: u64, cut: [bool], hel
             let quiet: Option<image.Image> = if word(frame,"withoutFx") == "" { .None } else { .Some(c.png(dir,i,name.replace("lit-","quiet-"))?) }
             let absent: Option<image.Image> = if word(frame,"withoutActors") == "" { .None } else { .Some(c.png(dir,i,name.replace("lit-","absent-"))?) }
             review_actors(mut actors,frame,name,lit,mask,quiet,absent,cut[i],held[i])?
+            if has(rules,"clutter") {
+                if !has(frame,"withoutHud") || !has(frame,"withoutBoth") { fail capture_error("clutter: recapture with --clutter and --inspect") }
+                let .Some(bg) = absent else { fail capture_error("clutter: recapture with --clutter and --inspect") }
+                let clear = c.png(dir,i,word(frame,"withoutHud"))?
+                let empty = c.png(dir,i,word(frame,"withoutBoth"))?
+                review_clutter(mut actors,frame,name,lit,mask,bg,clear,empty)?
+            }
+            if actors.cue != "" {
+                let plain: Option<image.Image> = if word(frame,"withoutMark") == "" { .None } else { .Some(c.png(dir,i,numbered("plain",i))?) }
+                review_cue(mut actors,frame,name,lit,mask,plain,cut[i])?
+            }
         }
         let now = lit.pixels
         let (mean, contrast) = box.levels(width, now)
@@ -337,9 +365,13 @@ fn sequence_reply(args: std.json.Value) -> Reply needs { std.sys.Fs } fails { Fa
         }
     }
     let path = word(args, "report")
+    if has(args,"compare") {
+        known(args,"sequence","report compare")?
+        return Reply { data: compare_replays(path,at(args,"compare"))? }
+    }
     let stamp = stamp_of(path)
     let actors = at(args,"actors")
-    let c = capture(path,!actors.is_null())?
+    let c = capture(path,actors)?
     let expect = limits(args)?
     let html_pinned = args.get_view("html_sha256").is_some()
     if html_pinned && word(args, "html_sha256") != c.html { fail capture_error("htmlSha256 differs from the expected build") }
@@ -362,7 +394,7 @@ fn sequence_reply(args: std.json.Value) -> Reply needs { std.sys.Fs } fails { Fa
         let b = [v.as_u64() ?? std.u64.MAX for v in items(at(args, "box"))]
         if b.len() != 4 { fail bad("sequence: box must be [x,y,width,height]") }
         box = PixelBox { x: b[0], y: b[1], w: b[2], h: b[3] }
-        if !box.inside(c.clip.w, c.clip.h) { fail bad("sequence: box must be in whole pixels inside the ${c.clip.w}x${c.clip.h} picture") }
+        if !inside_image(box,c.clip.w,c.clip.h) { fail bad("sequence: box must be in whole pixels inside the ${c.clip.w}x${c.clip.h} picture") }
     }
     let side = sized(args, "tile", 32, 4, 8192)?.to_u64()
     let cuts = items(at(args, "cuts"))
@@ -395,4 +427,60 @@ fn sequence_reply(args: std.json.Value) -> Reply needs { std.sys.Fs } fails { Fa
         .put("clip", c.clip.json()).put("region", text(name)).put("box", box.json()).put("tile", count(side)).put("cuts", list(cuts)).put("holds",list(holds))
     if preview != std.u64.MAX { out = (move out).put("preview",count(preview)) }
     Reply { data: (move m).report(c.ticks, expect, move out)?, picture }
+}
+
+/// A state comparison intentionally reads no pictures. Validate the action
+/// schedule before attributing a difference to a different run or build.
+priv fn replay_samples(path: str, fields: [str]) -> (std.json.Value,Vec<std.json.Value>,str) needs { std.sys.Fs } fails { Fault } {
+    let bytes = capture_bytes(path,16777216)?
+    let doc = try { std.json.Doc.parse_bytes(bytes)? } catch {
+        std.json.Bad { at, .. } => fail capture_error("$path is not valid JSON near byte $at")
+    }
+    let root = doc.root()
+    capture_object(root,"report")?
+    if root.get("incomplete") is .Some(v) && v.as_bool()!=.Some(false) { fail bad("compare: incomplete report $path") }
+    let .Some(steps) = root.get("actions") else { fail bad("compare: need page actions in $path") }
+    let .Some(frames) = root.get("frames") else { fail bad("compare: missing frames in $path") }
+    let .Some(build) = root.get("htmlSha256") else { fail bad("compare: missing HTML digest in $path") }
+    let .Some(digest) = root.get("replaySha256") else { fail bad("compare: missing replay digest in $path") }
+    let html = build.as_str() ?? ""
+    if html.len()!=64 || !steps.is_array() || steps.len()>16 || !frames.is_array() || frames.len()!=steps.len()+1 {
+        fail bad("compare: need a complete action report in $path")
+    }
+    let actions = steps.to_value()
+    page_steps(actions)?
+    if (digest.as_str() ?? "")!=sha256_hex("actions:${actions.encode()}") { fail bad("compare: action digest mismatch in $path") }
+    let samples: Vec<std.json.Value> = []
+    let tick = 0u64
+    for i in 0..frames.len() {
+        let .Some(frame) = frames.at(i) else { fail bad("compare: missing frame $i in $path") }
+        capture_object(frame,"frame $i")?
+        if i>0 {
+            let .Some(action) = steps.at(i-1) else { fail bad("compare: missing action $i") }
+            capture_object(action,"action $i")?
+            tick+=whole(action.to_value(),"ticks",0)
+        }
+        if !(frame.get("tick") is .Some(t) && t.as_u64()==.Some(tick)) { fail bad("compare: expected tick $tick in $path") }
+        let .Some(game) = frame.get("game") else { fail bad("compare: missing game at $tick") }
+        capture_object(game,"game")?
+        let values = obj()
+        for key in fields {
+            if game.get(key) is .Some(v) { values=(move values).put(key,v.to_value()) }
+        }
+        samples.push(obj().put("tick",count(tick)).put("game",values.done()).done())
+    }
+    (actions,samples,html.clone())
+}
+
+priv fn compare_replays(path: str, other: std.json.Value) -> std.json.Value needs { std.sys.Fs } fails { Fault } {
+    known(other,"compare","report fields")?
+    let before = word(other,"report")
+    if before.trim()=="" { fail bad("compare: supply the reference report path") }
+    let fields = compared_fields(other)?
+    let (a,reference,old) = replay_samples(before,fields)?
+    let (b,current,fresh) = replay_samples(path,fields)?
+    if !same_json(a,b) { fail bad("compare: replay the same actions and durations on both builds") }
+    let source = obj().put("referenceHtmlSha256",text(old)).put("htmlSha256",text(fresh)).put("samples",count(current.len()))
+        .put("fields",at(other,"fields")).put("referenceFinal",sampled_game(reference[reference.len()-1],fields)?).done()
+    joined(source,compare_steps(reference,current,fields)?)
 }

@@ -1,0 +1,115 @@
+/// Clearance of posed primitives. A caller-supplied shape is a proxy.
+/// Only measure when the basis still represents the requested solid.
+namespace b3d
+
+struct ProbeShape {
+    center: math.Vec3, proxy: bool, radius: f32 = 0.0
+    axes: math.Transform = math.Transform.IDENTITY, half: math.Vec3 = math.Vec3.ZERO
+}
+
+fn Anchor.solid(p: Anchor, row: std.json.Value, rule: std.json.Value) -> Option<ProbeShape> fails { Fault } {
+    let frame=p.pose(row)
+    let .Some(t)=measured_basis(frame,"basis")? else { return .None }
+    if !has(frame,"world") { return .None }
+    let origin=triple(frame,"world","capture",math.Vec3.ZERO)?
+    let scale=math.Vec3.new(t.x_axis.length(),t.y_axis.length(),t.z_axis.length())
+    if !scale.is_finite() || scale.x<=0.0 || scale.y<=0.0 || scale.z<=0.0 { return .None }
+    let x=t.x_axis.normalize_or_zero()
+    let y=t.y_axis.normalize_or_zero()
+    let z=t.z_axis.normalize_or_zero()
+    if x.dot(y).abs().max(y.dot(z).abs()).max(x.dot(z).abs())>0.00001 { return .None }
+    let proxy=has(rule,"size") || has(rule,"radius")
+    let shape=if proxy { rule.clone() } else { at(row,"solid") }
+    let axes=math.Transform.from_cols(x,y,z,math.Vec3.ZERO)
+    let s=ProbeShape { center:origin, proxy, axes }
+    let height=0.0f32
+    if has(shape,"radius") {
+        let radius=(at(shape,"radius").as_f64() ?? 0.0).to_f32()
+        if !proxy && word(shape,"kind")!="sphere" || !radius.is_finite() || radius<=0.0 ||
+            (scale.x-scale.y).abs().max((scale.x-scale.z).abs())>scale.x*0.00001 { return .None }
+        height=radius
+        s.radius=radius*scale.x
+    } else if has(shape,"size") {
+        let size=triple(shape,"size","capture",math.Vec3.ZERO)?
+        if !proxy && (word(shape,"kind")!="box" || has(shape,"bevel")) ||
+            !size.is_finite() || size.x<=0.0 || size.y<=0.0 || size.z<=0.0 { return .None }
+        height=size.y*0.5
+        s.half=size.mul(scale).scale(0.5)
+    } else { return .None }
+    // Blood primitives have their local origin at the base.
+    let center=p.offset ?? math.Vec3.Y.scale(height)
+    s.center=origin.add(t.transform_vector3(center))
+    if !s.center.is_finite() || !s.half.is_finite() || !s.radius.is_finite() { return .None }
+    .Some(s)
+}
+
+/// Signed distance of a sphere centre from an oriented box, less the
+/// radius. Inside the box, use the distance to the nearest exit face.
+fn ProbeShape.gap(a: ProbeShape, b: ProbeShape, shift: math.Vec3 = math.Vec3.ZERO) -> f32 {
+    let v=a.center.add(shift).sub(b.center)
+    if a.radius>0.0 && b.radius>0.0 { return v.length()-a.radius-b.radius }
+    let box=if a.radius>0.0 { b.clone() } else { a.clone() }
+    let t=box.axes
+    let d=math.Vec3.new(v.dot(t.x_axis),v.dot(t.y_axis),v.dot(t.z_axis)).abs().sub(box.half)
+    d.max(math.Vec3.ZERO).length()+d.x.max(d.y).max(d.z).min(0.0)-a.radius-b.radius
+}
+
+struct Clearance {
+    position: math.Vec3, parent: str, basis: math.Transform, moving: ProbeShape, fixed: ProbeShape
+}
+
+/// On a ray from a violating pose the forbidden interval is convex.
+/// Find the first exit per pose. The largest exit must also preserve
+/// samples that were clear initially, including after local rounding.
+fn ActorLink.separate(link: ActorLink, rule: std.json.Value) -> std.json.Value {
+    let out=obj().put("samples",count(link.samples))
+    let min_gap=(at(rule,"min_gap").as_f64() ?? 0.0).to_f32()
+    let cap=(at(rule,"max_shift").as_f64() ?? 0.0).to_f32()
+    if link.samples<2 || link.clearances.len()!=link.samples || link.missing>0 || link.ticks.len()>link.samples {
+        return (move out).put("status",text("unavailable")).put("reason",text("Need two or more complete poses and parent axes")).done()
+    }
+    if link.smallest>=min_gap { return (move out).put("status",text("within_limit")).done() }
+    let base=link.clearances[0]
+    let scale=0.0f32
+    for c in link.clearances {
+        let length=c.basis.transform_vector3(link.direction).length()
+        if !length.is_finite() || length<=0.0 || !c.position.is_finite() || c.position!=base.position || c.parent!=base.parent {
+            return (move out).put("status",text("unavailable")).put("reason",text("Changing local position, parent or invalid direction")).done()
+        }
+        scale=scale.max(length)
+    }
+    let distance=0.0f32
+    for c in link.clearances {
+        if c.moving.gap(c.fixed)>=min_gap { continue }
+        let axis=c.basis.transform_vector3(link.direction)
+        let lo=0.0f32
+        let hi=cap/scale
+        if !hi.is_finite() || c.moving.gap(c.fixed,axis.scale(hi))<min_gap {
+            return (move out).put("status",text("unavailable")).put("reason",text("Cannot clear the path within max_shift")).done()
+        }
+        for _ in 0..24 {
+            let mid=lo+(hi-lo)*0.5
+            if c.moving.gap(c.fixed,axis.scale(mid))<min_gap { lo=mid } else { hi=mid }
+        }
+        distance=distance.max(hi)
+    }
+    let delta=link.direction.scale((distance+0.00001/scale).min(cap/scale))
+    let updated=base.position.add(delta)
+    let minimum=std.f32.MAX
+    let largest=0.0f32
+    for c in link.clearances {
+        let shift=c.basis.transform_vector3(updated.sub(c.position))
+        let predicted=c.moving.gap(c.fixed,shift)
+        largest=largest.max(shift.length())
+        if !predicted.is_finite() || predicted<min_gap || !updated.is_finite() || updated==base.position || largest>cap {
+            return (move out).put("status",text("unavailable")).put("reason",text("No common safe displacement verified")).done()
+        }
+        minimum=minimum.min(predicted)
+    }
+    let id=word(at(rule,word(rule,"adjust")),"node")
+    let set=obj().put("do",text("update")).put("id",text(id)).done()
+    (move out).put("status",text("proposed")).put("parent",text(base.parent)).put("localDelta",exact3(delta))
+        .put("maxShift",exact(largest)).put("predictedMinGap",exact(minimum))
+        .put("changes",list([put_in(set,"position",exact3(updated))]))
+        .put("undo",list([put_in(set,"position",exact3(base.position))])).done()
+}

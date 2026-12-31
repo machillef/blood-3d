@@ -175,26 +175,38 @@ pace: Measure frame time and FPS headlessly. Run alone.
   rays flag Trace reflections too, which the window leaves out while the scene plays.
   width number Defaults to 1280.
   height number Defaults to 720.
-play: Build and play the trusted external game here in offline Chromium, or run a rule test. Call guide with topic project first.
-  keys text Scripted 60 Hz holds, e.g. '60 a, 125 w, 125 d, 125 s'. Use one of keys, script, actions or test.
+play: Play a trusted external game in offline Chromium or test a rule. Call guide with topic project first. Use live to continue, from to rewind and trace to investigate a missed input or unexpected effect.
+  keys text Scripted 60 Hz holds, e.g. '60 a, 125 w'. Simulate a right press with {'keys':'1 @0.5:0.5:right','at':[0,1]} (normalized coordinates). No DOM events, live or trace.
   script text Game replay path from guide, e.g. game/demo.keys.
   at list For keys or script: 2 to 24 increasing input offsets from 0 to 100000 within the replay.
-  actions list Real page input: 1 to 16 steps, e.g. [{'click':'Start','ticks':30},{'move':[100,80],'ticks':1},{'pointer':[100,80],'ticks':1},{'key':'w','ticks':15}]. Click matches a unique visible button name prefix; coordinates are CSS pixels at 1280x720. Omit input to wait. Samples start and each step.
+  actions list Real page input: 1 to 16 steps of 1 to 600 ticks, e.g. [{'click':'Start','ticks':30},{'move':[100,80],'ticks':1},{'pointer':[100,80],'ticks':1},{'key':'w','ticks':15}]. Click matches a unique visible button prefix. Use CSS pixels at 1280x720. Add button:2 to pointer for right click or wheel:120 to move for scrolling down (-120 for up). Home and End send browser keys. Split down and up to hold across ticks or live calls. Omit input to wait.
+  trace flag Trace only this call's explicit actions, e.g. {'trace':true,'actions':[{'key':'a','ticks':1}]}. Browser evidence covers press, release and focus. Compare target with under. Commands, changes, notices and damage need game reports. Follow inputId and parentId to id. Only trace.coverage[channel].status complete can confirm zero. Check dropped. Pass trace.replay to play in the same session if live. Omit share, explore, timing, progress and repair.
+  states flag Keep measurements and controls without saving pictures. Returns report instead of sequence. Repeat without states for image checks.
+  explore object Try enabled game controls, optionally after actions. Example: {'steps':8,'ticks':30,'routes':3,'fields':['phase']}. Each extra route starts fresh and tries a new or shorter path. Options: seed, explicit keys, shortcuts, targets (use inspect), then_keys (same keys after every route). At most 16 inputs per route and 48 total. For selected fields walk.contrasts offers reference.replay and candidate.replay to pass to play. For a goal, use {'goal':{'phase':'won'},'holds':[15,30],'waits':[15],'budget':80}. Rank by prefer fields, use reset for a known restart key, check search.status and search.reproduced. Set reduce:true to also shorten a supplied prefix. Set adaptive:true to try sibling controls and rebalance preferences after partial progress. For open-ended investigation, use {'diagnose':true,'budget':48,'steps':8,'ticks':90}. Check diagnosis.status and reproduced. Compare observed transitions or search for a violation of a supplied progress rule.
+  timing object Replay actions with added waits before one step (1-based). Example: {'step':2,'waits':[1,15,30],'fields':['phase','health']}. Compare selected game fields after corresponding actions in fresh profiles.
+  progress object Verify a response in two clean profiles, with the action and with an equal wait. Example: {'click':'Start','field':'phase','from':'ready','to':'play','within':30}. Choose click, key or track. Omit to for any change or add stable:true to forbid changes. Use step for a particular action (1-based). Check progress.status and progress.replay.
+  repair object Test a reversible edit on a disposable page. Supply actions and repair.holdout or let explore with routes:2 discover both routes. Use inspect with one link with adjust, or a signal with pairs. Optional protect checks must pass on both routes. Alternatively, use only explore and {'reference':'build/approved.json'} to restore a single hidden leaf from an approved packed scene. Check repair.status and repair.proposal. No source edits.
   inspect text Inspect @tracked or comma-separated node IDs. Pass actors:{} to sequence for draw failures.
-  live flag With actions: keep the game open, so the next live call goes on from where it stands. Also returns the last picture. MCP only. Browser play without live closes it.
+  joints list With inspect, capture 1 to 8 named glTF joints or sockets and their posed axes. Use ['*'] to list up to 64 per model.
+  cue text With inspect @tracked, compare the marked HUD bar with its ordinary appearance. Name the game field that holds the selected track or zero.
+  panel object With cue and inspect, check a HUD message on a game field value instead of a track. Example: cue 'phase', panel {'name':'menu','when':'won','contains':'Victory'}. Names: banner, hint, menu, status, stats, meter.
+  live flag With actions: keep the game open, so the next live call goes on from where it stands. Also returns the last picture. Omit explore, progress, timing, repair and states. MCP only. Browser play without live closes it.
+  compact flag With live, return only the last frame in frames. The sequence report keeps every sample.
   share flag With live, without actions: open the game in a window and let the player play. Call it again to see what the player sees and did, while the game goes on. A live call with actions takes over, and from goes back into the player's game or hands it over from there.
-  from number With live: build the current code, repeat the input so far up to this tick and go on from there. 0 starts over. 'same' in the answer tells whether the game stands as it did before.
+  from number With live, rebuild current code and replay up to this tick, replacing later input. 0 starts over. Resend the last actions with live:true, from set to the prior live.from and trace:true to inspect them. Check live.same for a previously sampled start.
   pairs flag With inspect, capture again without the selected actors and without effects.
+  clutter flag With inspect, compare the selected actors' contribution to the player view with and without the HUD. Use actors.clutter in sequence.
   test text Instead of browser play, run matching Blood game tests by name substring. Check status and counts.
 sequence: Check replay frames. Read errors for failed limits.
-  report text! Path to report.json from play or capture with at least two lit pictures.
+  report text! Path to report.json from play or capture with at least two lit pictures. With compare, state-only reports work too.
+  compare object Compare selected game fields on identical page inputs. Use alone with report. Example: {'report':'before/report.json','fields':['phase','health']}. Returns the first differing sample. Does not review images.
   preview number Also return the verified lit frame at this simulation tick as an MCP image.
   region text Name for the area under review.
   box list [x,y,width,height] in saved PNG pixels, from top left. Defaults to the full picture.
   tile number Tile side in pixels for local differences, 4 to 8192. Defaults to 32.
   cuts list Ticks starting new shots. Skip motion comparisons across these cuts.
   holds list Captured ticks expected to repeat the preceding picture exactly. Excludes these steps from freeze counts.
-  actors object Review --inspect masks, poses and paired pictures. Optional limits: required_tracks, min_visible, min_target (solid square side in scene pixels), min_fraction, max_occlusion (samples), anchor_rect (normalized left/top/right/bottom), foot_y (min/max), max_step, max_turn, max_scale_step, min_edge, max_fx, moving_rig. With --without-actors, use min_contribution for the visible mask or min_target_contribution for the target square (0 to 255). Applies to every selected subject, independent of box.
+  actors object Review --inspect masks, poses and paired pictures. Optional limits: required_tracks, min_visible, min_target (solid square side in scene pixels), min_fraction, max_occlusion (samples), anchor_rect, foot_y, max_step, max_turn, max_scale_step, min_edge, max_fx, moving_rig. With joints use contact:{'joint':'Ankle','max_y':0.1,'max_drift':0.03} for consecutive low samples in metres. For both feet use contact.joints and compare windows. Use motion:{'track':2,'joint':'Ankle','max_step':0.05,'max_seam':0.04} for consecutive poses and clip boundaries. Use joint * to scan all captured points. Give offset:[x,y,z] for one local point on a node or joint in motion or link. Options: node instead of track, max_accel, max_length_step (distance to parent), max_axis_turn, min_y, max_y, seams (ticks). Use link:{'a':{'node':'arm','joint':'Tip'},'b':{'node':'shot'},'spawn':true,'max_gap':0.02} for launches. Use ticks or all shown poses for other attachments. Options: min_gap, bounds, backstep_tolerance or adjust with max_shift. For spheres or a sphere and box use solids:true with captured dimensions or local radius/size proxies. For a clearance proposal provide min_gap, adjust, direction and max_shift. For visible event colour use signal:{'node':'beacon','field':'ready','when':true,'color':'#4080ff','tolerance':40,'min_pixels':12} with pairs. Repeat cue and optional panel from play. Options: min_cue (changed pixels), max_delay and min_duration (consecutive ticks), max_cue_gap (display pixels to tracked actor), cue_rect (normalized left, top, right, bottom). With clutter use clutter:{'track':2,'min_camera':0.5,'min_target_retained':0.7} to separate opaque blockers from lost HUD contrast. Options: node, delta, min_retained. With paired pictures use min_contribution or min_target_contribution. Independent of box.
   expect object Optional limits: max_pop, max_freeze (repeated samples), min_luma, max_luma, min_contrast, max_join (excess over adjacent motion), max_phase (0 for identical endpoints). Pixel values are 0 to 255.
   ticks list Require this exact list of replay ticks, in order.
   html_sha256 text Require this standalone HTML digest in the report.
@@ -214,7 +226,7 @@ capture: Replay a standalone offline game page in Chrome or Chromium. Writes rep
   out text! Folder for the report and pictures. Comes second, without a name.
   keys text Hold keys for a number of 60 Hz ticks, such as '45 a, 15 w'.
   script text Read keys from this file instead.
-  actions text Real page input as JSON, as in play. Sampled before and after each step.
+  actions list Real page input, as in play. Pass a JSON array, @file or - for stdin. Sampled before and after each step.
   at text Sample at these increasing offsets, such as 0,45,60.
   frames number Without at: this many samples from the end of the script. Defaults to 1.
   step number Ticks between those samples. Defaults to 1.
@@ -224,10 +236,17 @@ capture: Replay a standalone offline game page in Chrome or Chromium. Writes rep
   motion text normal or reduced, on both hosts. Defaults to normal.
   views text Views separated by commas, such as lit,normal,depth,ao. Defaults to lit.
   states flag Take no pictures. With inspect, keep only the measurements.
+  explore object Discover controls on a standalone page. Same steps, ticks, routes, seed, fields, keys, shortcuts, targets and then_keys as play. Supports the same goal search including prefer, budget, reset, holds, waits and adaptive. Use diagnose:true to compare routes without a goal or investigate an explicit progress rule.
+  timing object Replay actions with added waits before one step (1-based). Example: {'step':2,'waits':[1,15,30],'fields':['phase','health']}. Compare selected game fields after corresponding actions in fresh profiles.
+  progress object With page actions or exploration, compare a game field after click, key or track against equal waiting. Same rule as play, including stable:true.
   inspect text Measure which opaque pixels these nodes own, such as hero,door or @tracked.
+  joints list With inspect, keep 1 to 8 glTF joints or sockets. Use ['*'] for all names on a small rig.
+  cue text With --inspect @tracked, compare the marked HUD bar with its ordinary appearance. Name a game field holding the selected track or zero.
+  panel object With cue and inspect, measure a message in a HUD panel. Example: {'name':'banner','when':'won','contains':'Victory'}.
   omit text Leave out one node at a sampled report tick, such as hero@12.
   without-fx flag Take each picture again without particle effects.
   without-actors flag Take each picture again without the inspected nodes.
+  clutter flag With inspect, capture the four combinations of actor and HUD visibility for sequence.
   no-hud flag Hide the HUD.
   relight text File with an array of lighting, material and pose trials.
   load text Start from this checkpoint file.
