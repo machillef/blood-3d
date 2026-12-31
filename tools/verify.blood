@@ -1,0 +1,561 @@
+/// Select engine checks from a Git diff or run a specific verification mode.
+namespace verify
+
+const HELP: str = r#"usage: verify [-h] (--changed [BASE] | --replay | --program | --smoke |
+              --webgl | --host | --studio | --studio-browser |
+              --fast TARGET [TARGET ...] | --model | --pre-pr |
+              --lint [BASE_JSON]) [--plan] [--browser]
+
+Select engine checks from a Git diff or run a specific verification mode.
+
+options:
+  -h, --help            show this help message and exit
+  --changed [BASE]      select checks since the merge base
+  --plan                print the --changed selection without running it
+  --replay              build the CLI and check a sequence report through CLI
+                        and MCP
+  --program             build the CLI and Lamplighter and run them from
+                        outside (needs Vulkan)
+  --smoke               build Starter and run short WebGL checks
+  --webgl               build Starter and run every WebGL check of the
+                        renderer
+  --host                build the example games and play them in a browser
+  --studio              run Blood Studio unit tests and shell syntax check
+  --studio-browser      build Blood Studio and use it in a browser, with F3D
+                        if it is installed
+  --fast TARGET [TARGET ...]
+                        Blood test files or directories
+  --model               run the isolated FrameBudget model
+  --pre-pr              headless CI checks on a clean commit
+  --browser             include consumer browser checks with --pre-pr
+  --lint [BASE_JSON]    optionally compare a saved lint report
+"#
+
+const MODES: [str; 12] = ["changed", "replay", "program", "smoke", "webgl", "host", "studio", "studio-browser", "fast", "model", "pre-pr", "lint"]
+const REQUIRED: str = "one of the arguments --changed --replay --program --smoke --webgl --host --studio --studio-browser --fast --model --pre-pr --lint is required"
+const USAGE: str = "usage: verify [-h] (--changed [BASE] | --replay | --program | --smoke |\n              --webgl | --host | --studio | --studio-browser |\n              --fast TARGET [TARGET ...] | --model | --pre-pr |\n              --lint [BASE_JSON]) [--plan] [--browser]\n"
+
+struct Fail { says: str, code: u8 = 1 }
+struct Options { mode: str, changed: Option<str>, lint: Option<str>, fast: Vec<str>, plan: bool, browser: bool }
+struct Ran { code: i64, out: str }
+
+fn out(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(s) }
+fn err(s: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(s) }
+fn parser_error(msg: str) needs { std.sys.Stdio } fails { Fail } {
+    err("${USAGE}verify: error: $msg")
+    fail Fail { says: "", code: 2 }
+}
+fn is_option(t: str) -> bool { t.len() > 1 && t.starts_with("-") }
+
+fn parse_args(args: [str]) -> Options needs { std.sys.Stdio } fails { Fail } {
+    let o = Options { mode: "", changed: .None, lint: .None, fast: Vec.new<str>(), plan: false, browser: false }
+    let extras: Vec<str> = []
+    let names: [str; 15] = ["help", "changed", "plan", "replay", "program", "smoke", "webgl", "host", "studio", "studio-browser", "fast", "model", "pre-pr", "browser", "lint"]
+    let i: u64 = 0
+    while i < args.len() {
+        let tok = args[i].clone()
+        i += 1
+        if tok == "--" {
+            extras.push(tok)
+            while i < args.len() { extras.push(args[i].clone()); i += 1 }
+            break
+        }
+        if !tok.starts_with("-") || tok == "-" { extras.push(tok); continue }
+        if tok == "-h" { out(HELP); fail Fail { says: "", code: 0 } }
+        if !tok.starts_with("--") { extras.push(tok); continue }
+        let rest = tok[2..].clone()
+        let parts = rest.split("=")
+        let name = parts[0].clone()
+        let explicit = parts.len() > 1
+        let value = if explicit { std.text.join(parts[1..parts.len()].to_vec(), "=") } else { "" }
+        if name == "" { extras.push(tok); continue }
+        let canon = ""
+        let hits: u64 = 0
+        for n in names { if n.starts_with(name) { canon = n.clone(); hits += 1 } }
+        if hits == 0 { extras.push(tok); continue }
+        if hits > 1 {
+            let matches: Vec<str> = []
+            for n in names { if n.starts_with(name) { matches.push("--$n") } }
+            parser_error("ambiguous option: --$name could match ${std.text.join(matches, ", ")}")?
+        }
+        if canon == "help" {
+            if explicit { parser_error("argument -h/--help: ignored explicit argument '$value'")? }
+            out(HELP)
+            fail Fail { says: "", code: 0 }
+        }
+        if canon == "plan" || canon == "browser" {
+            if explicit { parser_error("argument --$canon: ignored explicit argument '$value'")? }
+            if canon == "plan" { o.plan = true } else { o.browser = true }
+            continue
+        }
+        let is_mode = for m in MODES { if m == canon { break true } } else { false }
+        if is_mode {
+            if o.mode != "" && o.mode != canon { parser_error("argument --$canon: not allowed with argument --${o.mode}")? }
+            if canon != "fast" && explicit { parser_error("argument --$canon: ignored explicit argument '$value'")? }
+            o.mode = canon.clone()
+            if canon == "changed" {
+                if explicit { o.changed = .Some(value) }
+                else if i < args.len() && !is_option(args[i]) { o.changed = .Some(args[i].clone()); i += 1 }
+                else { o.changed = .Some("origin/main") }
+            } else if canon == "lint" {
+                if explicit { o.lint = .Some(value) }
+                else if i < args.len() && !is_option(args[i]) { o.lint = .Some(args[i].clone()); i += 1 }
+                else { o.lint = .Some("") }
+            } else if canon == "fast" {
+                let values: Vec<str> = []
+                if explicit { values.push(value) }
+                else {
+                    while i < args.len() && !is_option(args[i]) { values.push(args[i].clone()); i += 1 }
+                }
+                if values.len() == 0 { parser_error("argument --fast: expected at least one argument")? }
+                o.fast = values
+            }
+            continue
+        }
+    }
+    if o.mode == "" { parser_error(REQUIRED)? }
+    if extras.len() > 0 { parser_error("unrecognized arguments: ${std.text.join(extras, " ")}")? }
+    if o.browser && o.mode != "pre-pr" { parser_error("--browser requires --pre-pr")? }
+    if o.plan && o.changed.is_none() { parser_error("--plan requires --changed")? }
+    o
+}
+
+fn env_entries(env: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in env { out.push("$k=$v") }
+    out
+}
+fn env_set(env: [(str, str)], key: str, value: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let seen = false
+    for (k, v) in env {
+        if k == key { out.push((k.clone(), value.clone())); seen = true }
+        else { out.push((k.clone(), v.clone())) }
+    }
+    if !seen { out.push((key.clone(), value.clone())) }
+    out
+}
+fn env_unset(env: [(str, str)], key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (k, v) in env { if k != key { out.push((k.clone(), v.clone())) } }
+    out
+}
+fn env_get(env: [(str, str)], key: str) -> Option<str> {
+    for (k, v) in env { if k == key { return .Some(v.clone()) } }
+    .None
+}
+fn status_code(s: std.sys.Exit) -> i64 {
+    match s {
+        .Code { code } => code.to_i64(),
+        .Signal { number } => -(number.to_i64()),
+        .Unknown => -999,
+    }
+}
+
+fn run_capture(program: str, args: [str], cwd: str, env: Vec<(str, str)>) -> Ran needs { std.sys.Host } fails { Fail } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env_entries(env))
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Inherit, stdout: std.sys.Stream.Capture, stderr: std.sys.Stream.Inherit, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot run $path" } }
+    let o = try { child.close()? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot wait for $path" } }
+    Ran { code: status_code(o.status), out: o.stdout }
+}
+fn run_inherit(program: str, args: [str], cwd: str, env: Vec<(str, str)>) -> i64 needs { std.sys.Host } fails { Fail } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.cwd = cwd.clone()
+    cmd.env = .Some(env_entries(env))
+    let opts = std.sys.SpawnOptions { stdin: std.sys.StdinMode.Inherit, stdout: std.sys.Stream.Inherit, stderr: std.sys.Stream.Inherit, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot run $path" } }
+    let o = try { child.close()? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot wait for $path" } }
+    status_code(o.status)
+}
+fn checked(program: str, args: [str], cwd: str, env: Vec<(str, str)>) needs { std.sys.Host } fails { Fail } {
+    let code = run_inherit(program, args, cwd, env)?
+    if code != 0 { fail Fail { says: "$program ${std.text.join(args.to_vec(), " ")} failed (exit $code)" } }
+}
+
+fn has_any(checks: Set<str>, names: [str]) -> bool {
+    for n in names { if checks.contains(n.clone()) { return true } }
+    false
+}
+fn sorted_names(checks: Set<str>) -> str {
+    let v: Vec<str> = []
+    for n in checks.items_view() { v.push(n.clone()) }
+    v.sort()
+    std.text.join(v, " ")
+}
+fn is_doc(path: str) -> bool {
+    if path.starts_with("docs/") { return true }
+    for name in ["README.md", "LICENSE", "AGENTS.md", "CLAUDE.md", "GEMINI.md"] { if path == name { return true } }
+    false
+}
+
+fn changed_checks(base: str, root: str, env: Vec<(str, str)>) -> Set<str> needs { std.sys.Host } fails { Fail } {
+    let mb = run_capture("git", ["merge-base", "--", base.clone(), "HEAD"], root, env)?
+    if mb.code != 0 { fail Fail { says: "git merge-base -- $base HEAD failed (exit ${mb.code})" } }
+    let start = mb.out.trim().clone()
+    let diff = run_capture("git", ["diff", "--no-renames", "--name-only", "-z", start, "--"], root, env)?
+    if diff.code != 0 { fail Fail { says: "git diff failed (exit ${diff.code})" } }
+    let others = run_capture("git", ["ls-files", "--others", "--exclude-standard", "-z"], root, env)?
+    if others.code != 0 { fail Fail { says: "git ls-files failed (exit ${others.code})" } }
+    let all = "${diff.out}${others.out}"
+    let checks = Set.new<str>()
+    let begin: u64 = 0
+    for i in 0..all.len() {
+        if all.byte(i) != 0 { continue }
+        let path = all[begin..i].clone()
+        begin = i + 1
+        if path == "" || is_doc(path) { continue }
+        if path.starts_with("app/") {
+            checks.insert("app"); checks.insert("replay")
+        } else if path.starts_with("games/") {
+            checks.insert("games")
+            if path.starts_with("games/starter/") { checks.insert("smoke"); checks.insert("template") }
+        } else if path.starts_with("web/") || path.starts_with("pack/") || path == "tools/compare-frames.py" || path == "tests/test_program.py" || path == "core/src/webgl_tests.blood" {
+            checks.insert("smoke")
+        } else if path.starts_with("tests/quality/") {
+            checks.insert("model")
+        } else if path == "tools/new-game.sh" || path == "tests/test_new_game.py" {
+            checks.insert("template")
+        } else if path.starts_with("studio/") || path == "tools/blood-studio.sh" {
+            checks.insert("studio")
+        } else {
+            for n in ["blood", "model", "replay", "selection", "smoke", "template"] { checks.insert(n.clone()) }
+        }
+    }
+    if checks.contains("blood") { let _ = checks.remove("app"); let _ = checks.remove("games") }
+    checks
+}
+
+fn field(v: std.json.Value, key: str) -> std.json.Value fails { Fail } {
+    match v.get_view(key) {
+        .Some(x) => x.to_owned(),
+        .None => fail Fail { says: "'$key'" },
+    }
+}
+fn py_type(v: std.json.Value) -> str {
+    match v {
+        .Null => "NoneType",
+        .Bool { .. } => "bool",
+        .Number { .. } => "int",
+        .Str { .. } => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+fn py_str(v: std.json.Value) -> str {
+    let enc = v.encode()
+    match v {
+        .Null => "None",
+        .Bool { value } => if value { "True" } else { "False" },
+        .Str { value } => value.clone(),
+        _ => enc,
+    }
+}
+fn num_u64(v: std.json.Value) -> Option<u64> {
+    match v {
+        .Number { .. } => {
+            if v.as_u64() is .Some(n) { return .Some(n) }
+            let f = v.as_f64() ?? -1.0
+            if f >= 0.0 && f == f.floor() && f <= 9007199254740992.0 { return .Some(f.to_u64()) }
+            .None
+        }
+        .Bool { value } => .Some(if value { 1 } else { 0 }),
+        _ => .None,
+    }
+}
+fn num_eq(v: std.json.Value, n: u64) -> bool {
+    if num_u64(v) is .Some(x) { return x == n }
+    false
+}
+fn truthy(v: std.json.Value) -> bool {
+    match v {
+        .Null => false,
+        .Bool { value } => value,
+        .Number { .. } => (v.as_f64() ?? 0.0) != 0.0,
+        .Str { .. } => v.len() > 0,
+        .List { .. } => v.len() > 0,
+        .Object { .. } => v.len() > 0,
+    }
+}
+
+fn evidence(raw: str, msg: str) -> Fail needs { std.sys.Stdio } {
+    err("${raw}\n")
+    Fail { says: "Blood test evidence missing or invalid: $msg" }
+}
+fn blood_tests(folder: str, targets: [str], env: Vec<(str, str)>) needs { std.sys.Host } fails { Fail } {
+    let args: Vec<str> = ["test", "--json"]
+    for t in targets { args.push(t.clone()) }
+    let ran = run_capture("tools/build.sh", args.view_of(), folder, env)?
+    let result = try { std.json.Value.parse(ran.out)? } catch { e => fail evidence(ran.out, "$e") }
+    let picked_v = match result.get_view("picked") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'picked'") }
+    let picked = match num_u64(picked_v) {
+        .Some(n) => n,
+        .None => fail evidence(ran.out, "'<=' not supported between instances of '${py_type(picked_v)}' and 'int'"),
+    }
+    if picked <= 10 {
+        let choices = match result.get_view("choices") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'choices'") }
+        if !choices.is_array() { fail evidence(ran.out, "'${py_type(choices)}' object is not iterable") }
+        for i in 0..choices.len() {
+            let choice = choices.at(i) ?? .Null
+            let name = match choice.get_view("name") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'name'") }
+            out("${py_str(name)}\n")
+        }
+    }
+    let executed_v = match result.get_view("executed") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'executed'") }
+    let cached_v = match result.get_view("cached") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'cached'") }
+    let passed_v = match result.get_view("passed") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'passed'") }
+    let failed_v = match result.get_view("failed") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'failed'") }
+    let skipped_v = match result.get_view("skipped") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'skipped'") }
+    let refused_v = match result.get_view("refused") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'refused'") }
+    out("Blood: picked=${py_str(picked_v)} executed=${py_str(executed_v)} cached=${py_str(cached_v)} passed=${py_str(passed_v)} failed=${py_str(failed_v)} skipped=${py_str(skipped_v)} refused=${py_str(refused_v)}\n")
+    if ran.code != 0 { fail evidence(ran.out, "failed or incomplete test run (exit ${ran.code})") }
+    let ok_v = match result.get_view("ok") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'ok'") }
+    if !truthy(ok_v) || picked == 0 || executed_v != picked_v || passed_v != picked_v || truthy(cached_v) || truthy(failed_v) || truthy(skipped_v) || truthy(refused_v) {
+        fail evidence(ran.out, "failed or incomplete test run (exit ${ran.code})")
+    }
+}
+
+fn warnings_of(report: std.json.Value) -> Vec<std.json.Value> fails { Fail } {
+    let findings = field(report, "findings")?
+    if !findings.is_array() { fail Fail { says: "invalid findings" } }
+    let current: Vec<std.json.Value> = []
+    let wcount: u64 = 0
+    let acount: u64 = 0
+    for i in 0..findings.len() {
+        let f = findings.at(i) ?? .Null
+        let sev = field(f, "severity")?
+        if sev.is_str() {
+            let s = sev.as_str() ?? ""
+            if s == "warning" { wcount += 1; current.push(f) }
+            else if s == "advice" { acount += 1 }
+        }
+    }
+    let bad = "incomplete lint report or lint errors"
+    if !num_eq(field(report, "schema_version")?, 1) { fail Fail { says: bad } }
+    if !num_eq(field(report, "count")?, findings.len()) { fail Fail { says: bad } }
+    if !num_eq(field(report, "errors")?, 0) { fail Fail { says: bad } }
+    let warns = field(report, "warnings")?
+    let advice = field(report, "advice")?
+    if !num_eq(warns, wcount) || !num_eq(advice, acount) { fail Fail { says: bad } }
+    if findings.len() != wcount + acount { fail Fail { says: bad } }
+    current
+}
+fn lint_check(code: i64, raw: str) -> (std.json.Value, Vec<std.json.Value>) fails { Fail } {
+    let report = try { std.json.Value.parse(raw)? } catch { e => fail Fail { says: "$e" } }
+    let current = warnings_of(report)?
+    if code != (if current.len() > 0 { 1 } else { 0 }) { fail Fail { says: "unexpected lint exit $code" } }
+    (report, current)
+}
+fn fingerprint(f: std.json.Value) -> str fails { Fail } {
+    let span = field(f, "span")?
+    let parts = [field(f, "rule")?, field(span, "file")?, field(f, "def_name")?, field(span, "snippet")?, field(f, "message")?]
+    let key = ""
+    for p in parts { let e = p.encode(); key.push("${e.len()}:$e") }
+    key
+}
+fn oserr(kind: std.sys.IoKind, path: str) -> str {
+    match kind {
+        .NotFound => "[Errno 2] No such file or directory: '$path'",
+        .Denied => "[Errno 13] Permission denied: '$path'",
+        .IsDir => "[Errno 21] Is a directory: '$path'",
+        .NotDir => "[Errno 20] Not a directory: '$path'",
+        .Other { code } => "[Errno $code] $path",
+        _ => "cannot read $path",
+    }
+}
+fn saved_report(path: str) -> std.json.Value needs { std.sys.Host } fails { Fail } {
+    let raw = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, path } => fail Fail { says: oserr(kind, path) },
+        std.Malformed { .. } => fail Fail { says: "invalid UTF-8" },
+    }
+    try { std.json.Value.parse(raw)? } catch { e => fail Fail { says: "$e" } }
+}
+fn lint_run(path: str, root: str, env: Vec<(str, str)>) -> u8 needs { std.sys.Host } fails { Fail } {
+    let ran = run_capture("tools/build.sh", ["lint", "--json", "core/", "app/", "cli/", "web/", "pack/", "games/", "studio/"], root, env)?
+    let checked = try { lint_check(ran.code, ran.out)? } catch { e => { err("${ran.out}\n"); fail Fail { says: "Lint unavailable: ${e.says}" } } }
+    let (report, current) = checked
+    let advice = field(report, "advice")?
+    out("Advisory lint: ${current.len()} warnings, ${py_str(advice)} advice, 0 errors\n")
+    let remaining = Map.new<str, u64>()
+    let total: u64 = 0
+    if path != "" {
+        let saved = try { saved_report(path)? } catch { e => fail Fail { says: "Lint comparison unavailable: ${e.says}" } }
+        let old = try { warnings_of(saved)? } catch { e => fail Fail { says: "Lint comparison unavailable: ${e.says}" } }
+        for f in old {
+            let key = try { fingerprint(f)? } catch { e => fail Fail { says: "Lint comparison unavailable: ${e.says}" } }
+            let n = remaining.lookup(key.clone()) ?? 0
+            remaining.insert(key, n + 1)
+            total += 1
+        }
+    }
+    let fresh: u64 = 0
+    let left = total
+    for f in current {
+        let key = fingerprint(f)?
+        let had = remaining.lookup(key.clone()) ?? 0
+        let added = path != "" && had == 0
+        if had > 0 { remaining.insert(key.clone(), had - 1); left -= 1 }
+        else if added { fresh += 1 }
+        let span = field(f, "span")?
+        out("${if added { "NEW " } else { "" }}${py_str(field(span, "file")?)}:${py_str(field(span, "line")?)} ${py_str(field(f, "rule")?)}: ${py_str(field(f, "message")?)}\n")
+    }
+    if path != "" { out("$fresh new warnings, $left removed\n") }
+    0
+}
+
+fn mkdir(path: str) needs { std.sys.Host } fails { Fail } {
+    let _ = try { std.sys.Fs.make_dir_all(path)? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot create directory $path" } }
+}
+fn copy(from: str, to: str) needs { std.sys.Host } fails { Fail } {
+    let _ = try { std.sys.Fs.copy_file(from, to)? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot copy $path" } }
+}
+fn copy_tree(from: str, to: str) needs { std.sys.Host } fails { Fail } {
+    let pending: Vec<(str, str)> = [(from.clone(), to.clone())]
+    while pending.len() > 0 {
+        let last = pending.len() - 1
+        let src = pending[last].0.clone()
+        let dst = pending[last].1.clone()
+        pending.truncate(last)
+        mkdir(dst)?
+        let entries = try { std.sys.Fs.list(src)? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot list $path" } }
+        for e in entries {
+            let s = "$src/${e.name}"
+            let d = "$dst/${e.name}"
+            if e.kind is .Dir { pending.push((s, d)) }
+            else if e.kind is .File { copy(s, d)? }
+        }
+    }
+}
+fn model_check(root: str, env: Vec<(str, str)>) needs { std.sys.Host } fails { Fail } {
+    let temp = try { std.r#test.TempDir.with_prefix("verify-")? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot make temporary directory in $path" } }
+    let base = temp.path().clone()
+    defer temp.close_quiet()
+    let work = "$base/workspace"
+    mkdir(work)?
+    copy("$root/tests/quality/workspace.blood", "$work/workspace.blood")?
+    copy("$root/tests/quality/package.lock", "$work/package.lock")?
+    copy_tree("$root/tests/quality/model", "$work/model")?
+    copy_tree("$root/core", "$work/core")?
+    mkdir("$work/tools")?
+    copy("$root/tools/build.sh", "$work/tools/build.sh")?
+    let menv = env_set(env.view_of(), "BLOOD_DB", "$base/store")
+    blood_tests(work, ["model/pace_tests.blood"], menv)?
+}
+
+fn run() -> u8 needs { std.sys.Host } fails { Fail } {
+    let args = std.os.args()
+    let o = parse_args(args.view_of())?
+    let root = std.sys.Env.var("B3D_ENGINE") ?? ""
+    let root = if root == "" { (try std.sys.Fs.resolve(".")).ok() ?? "." } else { root }
+    let cwd = (try std.sys.Fs.resolve(".")).ok() ?? ""
+    let lint_path = match o.lint {
+        .Some(p) => if p == "" { "" } else if p.starts_with("/") { p.clone() } else { std.path.normalize("$cwd/$p") },
+        .None => "",
+    }
+    let env = std.sys.Env.vars()
+    if o.lint is .Some(_) { return lint_run(lint_path, root, env)? }
+    let checks = Set.new<str>()
+    if o.changed is .Some(base) {
+        checks = changed_checks(base, root, env)?
+        let names = sorted_names(checks)
+        out("Selected: ${if names == "" { "none (no code changes)" } else { names }}\n")
+        if o.plan || checks.len() == 0 { return 0 }
+    } else if o.mode == "pre-pr" {
+        for n in ["blood", "model", "selection", "studio", "template"] { checks.insert(n.clone()) }
+        if o.browser { checks.insert("smoke") }
+        let st = run_capture("git", ["status", "--porcelain"], root, env)?
+        if st.code != 0 { fail Fail { says: "git status failed (exit ${st.code})" } }
+        if st.out.len() > 0 { fail Fail { says: "Commit changes first: the consumer checks committed HEAD only." } }
+        checked("git", ["rev-parse", "HEAD"], root, env)?
+        checked("tools/build.sh", ["check"], root, env)?
+    } else {
+        if o.mode == "studio-browser" { checks.insert("studio_browser") } else { checks.insert(o.mode.clone()) }
+    }
+    env = env_set(env.view_of(), "BLOOD_NO_VERDICT_CACHE", "1")
+    if checks.contains("selection") { checked("python3", ["tests/test_verify.py"], root, env)? }
+    if has_any(checks, ["blood", "fast", "app", "games"]) {
+        let targets: Vec<str> = []
+        if o.fast.len() > 0 { for t in o.fast { targets.push(t.clone()) } }
+        else {
+            if checks.contains("app") { targets.push("app/") }
+            if checks.contains("games") { targets.push("games/") }
+        }
+        targets.push("--skip-tag"); targets.push("program")
+        blood_tests(root, targets.view_of(), env)?
+    }
+    if checks.contains("model") { model_check(root, env)? }
+    if checks.contains("template") { checked("python3", ["tests/test_new_game.py"], root, env)? }
+    if checks.contains("studio") {
+        if !checks.contains("blood") { blood_tests(root, ["studio/", "--skip-tag", "program"], env)? }
+        checked("bash", ["-n", "tools/blood-studio.sh"], root, env)?
+    }
+    if checks.contains("studio_browser") {
+        let bundle = env_get(env.view_of(), "B3D_STUDIO_BUNDLE") ?? ""
+        if bundle == "" {
+            mkdir("$root/build")?
+            checked("tools/build.sh", ["build", "b3d_studio.main", "-o", "build/b3d-studio"], root, env)?
+            checked("tools/build.sh", ["build", "studio_web", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "build/studio.wasm"], root, env)?
+        }
+        let f3d = bundle != "" || (try { std.sys.Fs.exists("$root/studio/ui/node_modules/f3d")? } catch { std.sys.IoError { .. } => false })
+        out("F3D: ${if f3d { "included" } else { "not installed, its tests are left out" }}\n")
+        if env_get(env.view_of(), "BLOOD_JOBS").is_none() { env = env_set(env.view_of(), "BLOOD_JOBS", "2") }
+        let bt: Vec<str> = ["studio/", "--tag", "program", "--timeout", "300"]
+        if !f3d { bt.push("--skip-tag"); bt.push("f3d") }
+        blood_tests(root, bt.view_of(), env)?
+    }
+    if has_any(checks, ["program", "replay"]) {
+        let targets: Vec<str> = []
+        if checks.contains("program") { targets.push("blood-3d"); targets.push("lamplighter") } else { targets.push("blood-3d") }
+        for target in targets { checked("tools/build.sh", [], root, env_set(env.view_of(), "B3D_TARGET", target))? }
+        env = env_unset(env.view_of(), "B3D")
+        let bt: Vec<str> = []
+        if checks.contains("program") {
+            for a in ["core/", "--tag", "program", "--skip-tag", "webgl", "--skip-tag", "host", "--skip-tag", "probe", "--timeout", "600"] { bt.push(a.clone()) }
+        } else {
+            for a in ["core/src/doors_tests.blood", "-k", "program: sequence"] { bt.push(a.clone()) }
+        }
+        blood_tests(root, bt.view_of(), env)?
+    }
+    if has_any(checks, ["smoke", "webgl"]) {
+        env = env_unset(env.view_of(), "B3D_DIR_ONLY")
+        let ran = run_capture("tools/build-web.sh", ["starter_web", "games/starter/scene.json", "starter"], root, env)?
+        if ran.code != 0 { fail Fail { says: "tools/build-web.sh failed (exit ${ran.code})" } }
+        let bundle = try { std.json.Value.parse(ran.out)? } catch { e => fail Fail { says: "invalid build-web output: $e" } }
+        let html = field(bundle, "html")?
+        let sha = field(bundle, "htmlSha256")?
+        let bytes = try { std.sys.Fs.read("$root/dist/starter.html")? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot read $path" } }
+        let digest = std.enc.hex_str(std.crypto.sha256(bytes))
+        if py_str(html) != "dist/starter.html" || py_str(sha) != digest { fail Fail { says: "Smoke requires the offline Starter page from this build." } }
+        out("${ran.out.trim()}\n")
+        if !checks.contains("replay") { checked("tools/build.sh", [], root, env_set(env.view_of(), "B3D_TARGET", "blood-3d"))? }
+        if env_get(env.view_of(), "BLOOD_JOBS").is_none() { env = env_set(env.view_of(), "BLOOD_JOBS", "2") }
+        blood_tests(root, ["core/src/webgl_tests.blood", "--tag", if checks.contains("webgl") { "webgl" } else { "smoke" }, "--timeout", "600"], env)?
+    }
+    if checks.contains("host") {
+        env = env_unset(env.view_of(), "B3D_DIR_ONLY")
+        for game in ["starter", "lamplighter", "sunstone", "tempest", "sunfin"] {
+            checked("tools/build-web.sh", ["${game}_web", "games/$game/scene.json", game.clone()], root, env)?
+        }
+        for target in ["blood-3d", "tempest"] {
+            checked("tools/build.sh", [], root, env_set(env.view_of(), "B3D_TARGET", target))?
+        }
+        if env_get(env.view_of(), "BLOOD_JOBS").is_none() { env = env_set(env.view_of(), "BLOOD_JOBS", "2") }
+        blood_tests(root, ["core/src/host_tests.blood", "--tag", "host", "--timeout", "600"], env)?
+    }
+    if o.mode == "pre-pr" {
+        let args: Vec<str> = ["tests/verify_consumer.py"]
+        if o.browser { args.push("--browser") }
+        checked("python3", args.view_of(), root, env)?
+    }
+    0
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { run()? } catch { Fail { says, code } => { if says != "" { err(says) }; code } }
+    }
+}
