@@ -255,24 +255,6 @@ priv fn rt_role_pairs(src: HumanoidMap, dst: HumanoidMap) -> Vec<(u64, u64)> {
     pairs
 }
 
-priv fn rt_add_turn_track(mut tracks: Vec<Track>, bone: u64, times: [f32], quats: [math.Quat]) {
-    let vals: Vec<f32> = []
-    let prev = math.Quat.IDENTITY
-    for i in 0..quats.len() {
-        let q = quats[i].normalize_or_identity()
-        if i > 0 && prev.dot(q) < 0.0 { q = q.neg() }
-        prev = q
-        vals.push(q.x); vals.push(q.y); vals.push(q.z); vals.push(q.w)
-    }
-    tracks.push(Track { bone, channel: .Turn, blend: .Linear, times: times.to_vec(), values: vals })
-}
-
-priv fn rt_add_move_track(mut tracks: Vec<Track>, bone: u64, times: [f32], pts: [math.Vec3]) {
-    let vals: Vec<f32> = []
-    for p in pts { vals.push(p.x); vals.push(p.y); vals.push(p.z) }
-    tracks.push(Track { bone, channel: .Move, blend: .Linear, times: times.to_vec(), values: vals })
-}
-
 priv fn rt_sole_refs(m: Model, bind_world: [math.Transform], foot_b: u64, toe_b: Option<u64>, sole_y: f32, ankle_h: f32) -> Vec<RtSoleRef> {
     let refs: Vec<RtSoleRef> = []
     let joints_by_skin = rt_compute_joints_by_skin(m, bind_world)
@@ -790,9 +772,9 @@ pub fn retarget_clip(
     }
 
     let tracks: Vec<Track> = []
-    rt_add_move_track(mut tracks, dst_map.pelvis, times, pel_moves)
+    bp_add_move_track(mut tracks, dst_map.pelvis, times, pel_moves)
     for k in 0..n_bones {
-        rt_add_turn_track(mut tracks, pairs[k].0, times, bone_turns[k])
+        bp_add_turn_track(mut tracks, pairs[k].0, times, bone_turns[k])
     }
     .Some(Clip { name: clip_name.clone(), length: dur, tracks })
 }
@@ -817,13 +799,7 @@ pub fn retarget_biped_clips(mut dst_model: Model) -> Option<HumanoidMap> {
 /// Generic planted-foot gait QA calibrator operating on any `HumanoidMap` (using `map.pelvis`,
 /// `map.l_foot`/`map.r_foot`, `map.sole_y`, and `map.forward` instead of hardcoded biped indices).
 pub fn calibrate_humanoid_gait(m: Model, map: HumanoidMap, clip_name: str, samples: u64) -> GaitMetrics {
-    let .Some(clip_idx) = find_clip(m, clip_name) else {
-        return GaitMetrics {
-            clip: clip_name.clone(), duration: 0.0, stride_speed: 0.0, fsr: 0.0,
-            slide_mm_per_m: 0.0, max_penetration_mm: 0.0, max_float_mm: 0.0,
-            loop_seam_mm: 0.0, com_mid_minus_contact_mm: 0.0,
-        }
-    }
+    let .Some(clip_idx) = find_clip(m, clip_name) else { return empty_gait(clip_name) }
     let dur = m.clips[clip_idx].length
     let n = std.num.max(samples, 16)
     let fwd = math.Vec3.new(map.forward.x, 0.0, map.forward.z).try_normalize() ?? math.Vec3.Z
@@ -833,24 +809,10 @@ pub fn calibrate_humanoid_gait(m: Model, map: HumanoidMap, clip_name: str, sampl
     let l_sole = rt_sole_refs(m, bind, map.l_foot, map.l_toe, map.sole_y, map.ankle_height)
     let r_sole = rt_sole_refs(m, bind, map.r_foot, map.r_toe, map.sole_y, map.ankle_height)
 
-    let ts: Vec<f32> = []
-    let ly: Vec<f32> = []
-    let ry: Vec<f32> = []
-    let lf: Vec<f32> = []
-    let lr: Vec<f32> = []
-    let rf: Vec<f32> = []
-    let rr: Vec<f32> = []
-    let py: Vec<f32> = []
-    let max_pen: f32 = 0.0
-    let max_flt: f32 = 0.0
-    let bones_0: Vec<math.Transform> = []
-    let bones_end: Vec<math.Transform> = []
-
+    let gait = GaitSamples {}
     for i in 0..n {
-        let t = if n > 1 { dur * i.to_f32() / (n - 1).to_f32() } else { 0.0 }
+        let t = dur * i.to_f32() / (n - 1).to_f32()
         let bones = m.pose(.Some(clip_idx), t)
-        if i == 0 { bones_0 = bones.clone() }
-        if i == n - 1 { bones_end = bones.clone() }
         let joints_by_skin = rt_compute_joints_by_skin(m, bones)
         let l_rel_y = if l_sole.len() > 0 {
             rt_eval_sole_min_y(m, joints_by_skin, l_sole) - map.sole_y
@@ -864,152 +826,9 @@ pub fn calibrate_humanoid_gait(m: Model, map: HumanoidMap, clip_name: str, sampl
         }
         let lp = bones[map.l_foot].translation
         let rp = bones[map.r_foot].translation
-        ts.push(t)
-        ly.push(l_rel_y)
-        ry.push(r_rel_y)
-        lf.push(lp.dot(fwd))
-        lr.push(lp.dot(right))
-        rf.push(rp.dot(fwd))
-        rr.push(rp.dot(right))
-        py.push(bones[map.pelvis].translation.y - map.sole_y)
-        let low = l_rel_y.min(r_rel_y)
-        if low < 0.0 { max_pen = max_pen.max(-low) }
-        if low > 0.0 { max_flt = max_flt.max(low) }
+        gait.add(t, bones, bones[map.pelvis].translation.y - map.sole_y,
+            math.Vec3.new(lp.dot(right), l_rel_y, lp.dot(fwd)),
+            math.Vec3.new(rp.dot(right), r_rel_y, rp.dot(fwd)), i == n - 1)
     }
-
-    let seam: f32 = 0.0
-    for j in 0..bones_0.len() {
-        let d = bones_0[j].translation.distance(bones_end[j].translation)
-        if d > seam { seam = d }
-    }
-
-    // Panacea least-squares stride speed over contiguous stance segments along `map.forward`.
-    let num: f64 = 0.0
-    let den: f64 = 0.0
-    for side in 0u64..2 {
-        let ys = if side == 0 { ly } else { ry }
-        let fs = if side == 0 { lf } else { rf }
-        let seg_t: Vec<f64> = []
-        let seg_f: Vec<f64> = []
-        for i in 0..n {
-            let grounded = ys[i] < 0.032
-            let moving_back = if i > 0 { fs[i] <= fs[i - 1] + 0.002 } else { true }
-            if grounded && moving_back {
-                seg_t.push(ts[i].to_f64())
-                seg_f.push(fs[i].to_f64())
-            } else {
-                if seg_t.len() >= 3 {
-                    let mt: f64 = 0.0
-                    let mf: f64 = 0.0
-                    for k in 0..seg_t.len() { mt += seg_t[k]; mf += seg_f[k] }
-                    mt /= seg_t.len().to_f64()
-                    mf /= seg_f.len().to_f64()
-                    for k in 0..seg_t.len() {
-                        let dt = seg_t[k] - mt
-                        num -= dt * (seg_f[k] - mf)
-                        den += dt * dt
-                    }
-                }
-                seg_t = []
-                seg_f = []
-            }
-        }
-        if seg_t.len() >= 3 {
-            let mt: f64 = 0.0
-            let mf: f64 = 0.0
-            for k in 0..seg_t.len() { mt += seg_t[k]; mf += seg_f[k] }
-            mt /= seg_t.len().to_f64()
-            mf /= seg_f.len().to_f64()
-            for k in 0..seg_t.len() {
-                let dt = seg_t[k] - mt
-                num -= dt * (seg_f[k] - mf)
-                den += dt * dt
-            }
-        }
-    }
-    let speed = if den > 1.0e-8 { (num / den).max(0.0).to_f32() } else { 0.0 }
-
-    let skate_frames: u64 = 0
-    let stance_frames: u64 = 0
-    let total_slide_m: f64 = 0.0
-    for side in 0u64..2 {
-        let ys = if side == 0 { ly } else { ry }
-        let fs = if side == 0 { lf } else { rf }
-        let rs = if side == 0 { lr } else { rr }
-        let anchored = false
-        let anc_t: f32 = 0.0
-        let anc_f: f32 = 0.0
-        let anc_r: f32 = 0.0
-        for i in 0..n {
-            let moving_back = if i > 0 { fs[i] <= fs[i - 1] + 0.004 } else { true }
-            if ys[i] < 0.050 && moving_back {
-                if !anchored {
-                    anchored = true
-                    anc_t = ts[i]
-                    anc_f = fs[i]
-                    anc_r = rs[i]
-                } else {
-                    let dt_anc = ts[i] - anc_t
-                    let exp_f = anc_f - speed * dt_anc
-                    let dr_a = rs[i] - anc_r
-                    let df_a = fs[i] - exp_f
-                    let drift = (dr_a * dr_a + df_a * df_a).sqrt()
-                    stance_frames += 1
-                    if drift > 0.025 { skate_frames += 1 }
-                    if i > 0 && ys[i - 1] < 0.050 {
-                        let dt = ts[i] - ts[i - 1]
-                        let dr = rs[i] - rs[i - 1]
-                        let df = (fs[i] - fs[i - 1]) + speed * dt
-                        total_slide_m += (dr * dr + df * df).sqrt().to_f64()
-                    }
-                }
-            } else {
-                anchored = false
-            }
-        }
-    }
-    let fsr = if stance_frames > 0 { skate_frames.to_f32() / stance_frames.to_f32() } else { 0.0 }
-    let fwd_dist = (speed * dur).max(0.001).to_f64()
-    let slide_mm_per_m = (total_slide_m * 1000.0 / fwd_dist).to_f32()
-
-    let max_sep: f32 = 0.0
-    let min_sep: f32 = 1.0e30
-    for i in 0..n {
-        let sep = (lf[i] - rf[i]).abs()
-        if sep > max_sep { max_sep = sep }
-        if sep < min_sep { min_sep = sep }
-    }
-    let span_sep = (max_sep - min_sep).max(0.001)
-    let mid_sum: f32 = 0.0
-    let mid_cnt: u64 = 0
-    let con_sum: f32 = 0.0
-    let con_cnt: u64 = 0
-    for i in 0..n {
-        let sep = (lf[i] - rf[i]).abs()
-        let frac = (sep - min_sep) / span_sep
-        if frac <= 0.22 {
-            mid_sum += py[i]
-            mid_cnt += 1
-        } else if frac >= 0.78 {
-            con_sum += py[i]
-            con_cnt += 1
-        }
-    }
-    let com_diff = if mid_cnt > 0 && con_cnt > 0 {
-        (mid_sum / mid_cnt.to_f32() - con_sum / con_cnt.to_f32()) * 1000.0
-    } else {
-        0.0
-    }
-
-    GaitMetrics {
-        clip: clip_name.clone(),
-        duration: dur,
-        stride_speed: speed,
-        fsr,
-        slide_mm_per_m,
-        max_penetration_mm: max_pen * 1000.0,
-        max_float_mm: max_flt * 1000.0,
-        loop_seam_mm: seam * 1000.0,
-        com_mid_minus_contact_mm: com_diff,
-    }
+    gait.metrics(clip_name, dur)
 }

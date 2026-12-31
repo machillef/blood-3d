@@ -182,7 +182,7 @@ priv fn cubic(a: f32, out: f32, into: f32, b: f32, s: f32, gap: f32) -> f32 {
     (2.0 * s3 - 3.0 * s2 + 1.0) * a + (s3 - 2.0 * s2 + s) * gap * out + (3.0 * s2 - 2.0 * s3) * b + (s3 - s2) * gap * into
 }
 /// The four numbers of a track at `time`. The last one is unused except for turns.
-priv fn Track.sample(t: Track, time: f32) -> [f32; 4] {
+priv fn Track.sample(t: Track, time: f32, for_blend: bool = false) -> [f32; 4] {
     let w: u64 = if t.channel == .Turn { 4 } else { 3 }
     let last = t.times.len() - 1
     let step: u64 = if t.blend == .Cubic { 3 } else { 1 }
@@ -202,19 +202,34 @@ priv fn Track.sample(t: Track, time: f32) -> [f32; 4] {
     }
     let b = (k + 1) * step * w + mid
     let gap = t.times[k + 1] - t.times[k]
+    if for_blend && !(gap > 0.0) {
+        for h in 0..w { out[h] = t.values[a + h] }
+        return out
+    }
     let s = (time - t.times[k]) / gap
     if t.blend == .Cubic {
         for h in 0..w { out[h] = cubic(t.values[a + h], t.values[a + w + h], t.values[b - w + h], t.values[b + h], s, gap) }
         return out
     }
     if t.channel == .Turn {
-        let q = quat_at(t.values, a).slerp(quat_at(t.values, b), s)
+        // Blending also aligns and normalizes the endpoints before interpolation.
+        let (qa, qb) = (quat_at(t.values, a), quat_at(t.values, b))
+        let q = if for_blend { ab_slerp_shortest(qa, qb, s) } else { qa.slerp(qb, s) }
         return [q.x, q.y, q.z, q.w]
     }
     for h in 0..w { out[h] = t.values[a + h] + (t.values[b + h] - t.values[a + h]) * s }
     out
 }
 priv fn quat_at(v: [f32], i: u64) -> math.Quat { math.Quat.from_xyzw(v[i], v[i + 1], v[i + 2], v[i + 3]).normalize_or_identity() }
+
+fn Track.apply(t: Track, time: f32, mut pose: LocalPose, for_blend: bool = false) {
+    let v = t.sample(time, for_blend)
+    match t.channel {
+        .Move => { pose.moves[t.bone] = math.Vec3.new(v[0], v[1], v[2]) }
+        .Scale => { pose.scales[t.bone] = math.Vec3.new(v[0], v[1], v[2]) }
+        .Turn => { pose.turns[t.bone] = math.Quat.from_xyzw(v[0], v[1], v[2], v[3]).normalize_or_identity() }
+    }
+}
 
 priv fn sample_local(m: Model, clip: Option<u64>, time: f32) -> (Vec<math.Vec3>, Vec<math.Quat>, Vec<math.Vec3>) {
     let pose = LocalPose { moves: [], turns: [], scales: [] }
@@ -232,14 +247,7 @@ priv fn sample_local_into(m: Model, clip: Option<u64>, time: f32, mut pose: Loca
         pose.scales.push(b.scale)
     }
     if clip is .Some(c) {
-        for t in m.clips[c].tracks {
-            let v = t.sample(time)
-            match t.channel {
-                .Move => { pose.moves[t.bone] = math.Vec3.new(v[0], v[1], v[2]) }
-                .Scale => { pose.scales[t.bone] = math.Vec3.new(v[0], v[1], v[2]) }
-                .Turn => { pose.turns[t.bone] = math.Quat.from_xyzw(v[0], v[1], v[2], v[3]).normalize_or_identity() }
-            }
-        }
+        for t in m.clips[c].tracks { t.apply(time, mut pose) }
     }
 }
 
@@ -276,16 +284,22 @@ fn Model.placed(m: Model, clip_a: Option<u64>, time_a: f32, clip_b: Option<u64>,
         for i in 0..m.bones.len() {
             scratch.a.moves[i] = scratch.a.moves[i].lerp(scratch.b.moves[i], w)
             let (qa, qb) = (scratch.a.turns[i], scratch.b.turns[i])
-            if qa.dot(qb) < 0.0 { qb = math.Quat.from_xyzw(-qb.x, -qb.y, -qb.z, -qb.w) }
+            if qa.dot(qb) < 0.0 { qb = qb.neg() }
             scratch.a.turns[i] = qa.slerp(qb, w).normalize_or_identity()
             scratch.a.scales[i] = scratch.a.scales[i].lerp(scratch.b.scales[i], w)
         }
     }
-    scratch.bones.clear()
+    m.place_bones(scratch.a, offsets, mut scratch.bones)
+}
+
+fn Model.place_bones(m: Model, pose: LocalPose, offsets: [BoneOffset], mut out: Vec<math.Transform>) {
+    out.clear()
     for i in 0..m.bones.len() {
-        let own = m.bones[i].fixed ?? math.Transform.from_scale_rotation_translation(scratch.a.scales[i], scratch.a.turns[i], scratch.a.moves[i])
+        let mv = if i < pose.moves.len() { pose.moves[i] } else { m.bones[i].move_by }
+        let tr = if i < pose.turns.len() { pose.turns[i] } else { m.bones[i].turn }
+        let sc = if i < pose.scales.len() { pose.scales[i] } else { m.bones[i].scale }
+        let own = m.bones[i].fixed ?? math.Transform.from_scale_rotation_translation(sc, tr, mv)
         if m.bones[i].offset(offsets) is .Some(delta) { own = own.mul(delta) }
-        let world = if m.bones[i].parent is .Some(p) { scratch.bones[p].mul(own) } else { own }
-        scratch.bones.push(world)
+        out.push(if m.bones[i].parent is .Some(p) { out[p].mul(own) } else { own })
     }
 }
