@@ -13,9 +13,9 @@ CLI/MCP replay, Starter pixels, Studio smoke and lint run in parallel.
 For extended checks, choose **Actions → CI → Run workflow** on the branch
 or use `gh workflow run ci.yml --ref BRANCH`. Opening a PR with a title
 starting with `[extended]` selects the same checks. This also runs the external
-game in Chrome and the native tests with software Vulkan and Xvfb. Blender
-round trips require a separate installation. These jobs check correctness;
-only the hardware capture below needs a gaming desktop.
+game in Chrome and the native tests with software Vulkan and Xvfb, each
+split into parallel jobs. Blender round trips require a separate
+installation. These jobs check correctness; only the hardware capture below needs a gaming desktop.
 
 ## Focused feedback
 
@@ -219,6 +219,9 @@ tools/build-web.sh sunfin_web games/sunfin/scene.json sunfin Sunfin
 node tests/verify_sprites.mjs dist/sunfin.html build/sunfin-web
 python3 tests/verify_consumer.py --browser
 ```
+
+`--browser play`, `live` or `trace` runs one part of the browser checks
+without the headless ones, as CI does. Plain `--browser` runs everything.
 
 For changes to sprites, also run the [Sunfin checks](sprites.md#sunfin).
 They cover a standalone 2D canvas and a mixed 3D/sprite frame, including

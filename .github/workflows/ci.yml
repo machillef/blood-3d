@@ -12,7 +12,6 @@ permissions:
 env:
   BLOOD: 0.0.28
   BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
-  EXTENDED: ${{ github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, '[extended]') }}
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -33,6 +32,9 @@ jobs:
           mkdir "$RUNNER_TEMP/blood"
           tar xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
           echo "$RUNNER_TEMP/blood" >> "$GITHUB_PATH"
+          # The image has LLD, but only under its versioned name.
+          lld=$(compgen -c wasm-ld- | sort -V | tail -1 || true)
+          if ! command -v wasm-ld && [[ $lld ]]; then ln -s "$(command -v "$lld")" "$RUNNER_TEMP/blood/wasm-ld"; fi
       - run: python3 tests/test_verify.py
       - run: tools/build.sh check
       - run: tools/build.sh test --skip-tag program
@@ -52,76 +54,103 @@ jobs:
       - run: python3 tests/test_new_game.py
   consumer:
     runs-on: ubuntu-latest
-    # Extended runs also replay the external game and trace live inputs on software WebGL.
-    timeout-minutes: ${{ (github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, '[extended]')) && 25 || 15 }}
+    timeout-minutes: 15
     steps:
       - *checkout
       - *install-blood
-      - name: Identify Clang for the object cache
+      - &clang
+        name: Identify Clang for the object cache
         id: clang
         run: echo "id=$(clang --version | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
-      - name: Reuse compiled objects
+      - &objects
+        name: Reuse compiled objects
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # Content-addressed objects only. Workspace stores hold test verdicts, so leave them out.
           path: ~/.cache/blood/objs
-          key: blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}-${{ hashFiles('**/*.blood', '**/package.lock', 'tools/cc') }}
-          restore-keys: blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}-
-      - name: Prepare the standalone game
+          key: blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}${{ matrix.part }}-${{ hashFiles('**/*.blood', '**/package.lock', 'tools/cc') }}
+          restore-keys: blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}${{ matrix.part }}-
+      - &build-deps
+        name: Install build dependencies
         run: |
           if ! command -v wasm-ld || ! test -f /usr/include/X11/Xlib.h; then
             sudo apt-get update -qq
             sudo apt-get install -y lld libx11-dev
           fi
-      - name: Install browser dependencies
-        if: env.EXTENDED == 'true'
-        run: &browser-deps |
+      - name: Check CLI/MCP replay, project installation and a standalone game
+        run: python3 tests/verify_consumer.py
+  browser:
+    if: &extended github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, '[extended]')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [play, live, trace]
+    steps:
+      - *checkout
+      - *install-blood
+      - *clang
+      - *objects
+      - *build-deps
+      - &browser-deps
+        name: Install browser dependencies
+        run: |
           npm install --ignore-scripts --no-save --no-package-lock playwright@1.66.1
           python3 -m venv "$RUNNER_TEMP/images"
           "$RUNNER_TEMP/images/bin/pip" install numpy==2.3.5 Pillow==12.1.1
           echo "$RUNNER_TEMP/images/bin" >> "$GITHUB_PATH"
           echo "B3D_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Install a virtual screen and its player
-        if: env.EXTENDED == 'true'
+        if: matrix.part == 'live'
         run: sudo apt-get install -y xvfb xdotool
-      - name: Check CLI/MCP replay, project installation and a standalone game
-        run: python3 tests/verify_consumer.py ${{ env.EXTENDED == 'true' && '--browser' || '' }}
+      - name: Play the standalone game in Chrome on SwiftShader
+        run: python3 tests/verify_consumer.py --browser ${{ matrix.part }}
   native:
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, '[extended]')
+    if: *extended
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [program, windows]
     env:
       B3D_SOFTWARE: "1"
       BLOOD_3D_NO_LOG: "1"
     steps:
       - *checkout
       - *install-blood
-      - name: Check Vulkan and X11 on software drivers
+      - *clang
+      - *objects
+      - name: Install software drivers and a virtual screen
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y libasound2t64 libx11-dev mesa-vulkan-drivers xvfb xauth xdotool
-          for target in blood-3d lamplighter sunfin tempest; do
+      - name: Build the programs
+        run: |
+          for target in blood-3d lamplighter ${{ matrix.part == 'windows' && 'sunfin tempest' || '' }}; do
             B3D_TARGET="$target" tools/build.sh
           done
-          BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/ --tag program --timeout 600
-          python3 -m unittest discover -s tests -v
+      - name: Check the built program on Vulkan
+        if: matrix.part == 'program'
+        run: BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/ --tag program --timeout 600
+      - name: Check windows on X11 and Vulkan
+        if: matrix.part == 'windows'
+        run: python3 -m unittest discover -s tests -v
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - *checkout
       - *install-blood
-      - name: Install browser dependencies
-        run: *browser-deps
+      - *clang
+      - *objects
+      - *build-deps
+      - *browser-deps
       - name: Check Starter pixels and capture reports on SwiftShader
         env:
           B3D_SMOKE_DIR: ${{ runner.temp }}/starter-smoke
-        run: |
-          if ! command -v wasm-ld || ! test -f /usr/include/X11/Xlib.h; then
-            sudo apt-get update -qq
-            sudo apt-get install -y lld libx11-dev
-          fi
-          tools/verify --smoke
+        run: tools/verify --smoke
       - name: Save smoke images and reports on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -137,6 +166,8 @@ jobs:
     steps:
       - *checkout
       - *install-blood
+      - *clang
+      - *objects
       - name: Build and smoke-test Blood Studio on SwiftShader
         run: |
           if ! command -v wasm-ld; then
