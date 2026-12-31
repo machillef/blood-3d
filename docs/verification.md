@@ -14,7 +14,7 @@ Check the run's commit before using its results. A merge with an already
 tagged version only checks the version, so it gives no test result for `main`.
 
 CI runs the engine tests, both fresh external consumers, both Starter smoke
-groups, seven Chrome scenarios and two native groups in parallel. These same
+groups, eight Chrome scenarios and two native groups in parallel. These same
 checks are required to [publish a release](#publish-a-release). They use
 SwiftShader, software Vulkan and Xvfb. Blender round trips require a separate
 installation. Only the hardware capture below needs a gaming desktop.
@@ -223,8 +223,15 @@ BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blo
 ```
 
 Replace `consumer_play` with `consumer_explore`, `consumer_timing`, `consumer_live`, `consumer_share`,
-`consumer_trace` or `consumer_host` for the other CI jobs. Each builds a fresh
-external game. `tools/verify --pre-pr --browser` runs all seven plus the headless checks and smoke.
+`consumer_trace`, `consumer_trace_events` or `consumer_host` for the other CI jobs.
+Each builds a fresh external game. `tools/verify --pre-pr --browser` runs all eight
+plus the headless checks and smoke.
+
+The trace jobs each start their own MCP session. `consumer_trace` holds the
+pointer across requests, rewinds to tick 4 and then branches from tick 2.
+Keep both rewinds together to catch lost history. `consumer_trace_events`
+repeats the opening and the branch, then continues through the event limit
+and compact controls without restarting.
 
 For changes to sprites, also run the [Sunfin checks](sprites.md#sunfin).
 They cover a standalone 2D canvas and a mixed 3D/sprite frame, including
@@ -243,7 +250,7 @@ the first draw after a WebGL context reset.
   generated scenes and the starter Wasm to sample the displayed pixels.
 - `consumer_play` compares the generated game with native at five
   offsets. It also checks that a state-only run cannot reuse old PNGs.
-  `consumer_trace` and `consumer_host` use [a small fixture](../tests/probe.blood)
+  Both trace jobs and `consumer_host` use [a small fixture](../tests/probe.blood)
   with a generated `focus.wav` and `sounds/manifest.json` from
   [the consumer setup](../core/src/consumer_browser_tests.blood) and the same
   public entry points. A button changes focus. A pointer projected onto

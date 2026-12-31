@@ -55,38 +55,61 @@ fn consumer_probe_setup(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, s
     // Keep compilation outside the timed MCP session, even with a cold cache.
     let _ = b.expect("${b.dir}/build.sh", ["web"])?
 }
-fn consumer_trace(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
-    let results = b.mcp_env([
-        ("play", quoted("{'live':true,'trace':true,'actions':[{'key':'v','ticks':1},{'key':'Tab','ticks':1},{'down':[640,372],'ticks':2}]}")),
+fn consumer_trace(events: bool) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let b = consumer_bench()?
+    defer b.clear()
+    consumer_browser_setup(mut b)?
+    consumer_probe_setup(b)?
+    let opening = ("play", quoted("{'live':true,'trace':true,'actions':[{'key':'v','ticks':1},{'key':'Tab','ticks':1},{'down':[640,372],'ticks':2}]}"))
+    let fork = ("play", quoted("{'live':true,'trace':true,'from':2,'actions':[{'down':[640,372],'ticks':2},{'up':[640,372],'ticks':1},{'ticks':2}]}"))
+    // Rewind twice in one session: going back to tick 4 must retain the sample at tick 2.
+    let results = if !events { b.mcp_env([
+        opening,
         ("play", quoted("{'live':true,'trace':true,'actions':[{'up':[640,372],'ticks':1},{'down':[640,372],'ticks':1},{'up':[640,372],'ticks':1}]}")),
         ("play", quoted("{'live':true,'trace':true,'from':4,'actions':[{'up':[640,372],'ticks':1},{'down':[640,372],'ticks':1},{'up':[640,372],'ticks':1}]}")),
-        ("play", quoted("{'live':true,'trace':true,'from':2,'actions':[{'down':[640,372],'ticks':2},{'up':[640,372],'ticks':1},{'ticks':2}]}")),
+        fork,
+    ], 240)? } else { b.mcp_env([
+        opening, fork,
         ("play", quoted("{'live':true,'trace':true,'actions':[{'ticks':32},{'key':'v','ticks':1}]}")),
         ("play", quoted("{'live':true,'trace':true,'compact':true,'actions':[{'pointer':[640,372],'button':2,'ticks':1},{'move':[640,372],'wheel':-120,'ticks':1},{'key':'Home','ticks':1},{'pointer':[640,372],'ticks':1}]}")),
-    ], 240)?
-    let first = said(results[0])
-    let second = said(results[1])
-    let rewind = said(results[2])
-    let branch = said(results[3])
-    let long_turn = said(results[4])
-    let controls = said(results[5])
+    ], 240)? }
     for r in results {
         let text_body = word(at(r, "content").at(0) ?? .Null, "text")
         std.test.assert_msg(at(r, "isError").as_bool() != .Some(true), text_body)
     }
-    let control_frames = items(at(controls, "frames"))
-    let tr = at(controls, "trace")
-    std.test.assert_msg(control_frames.len() == 1 && at(at(control_frames[0], "game"), "right").as_u64() == .Some(1) && at(at(control_frames[0], "game"), "scroll").as_f64() == .Some(-120.0) && at(at(control_frames[0], "game"), "clicks").as_u64() == .Some(2) && covers(tr, quoted("{'pointers':[{'button':2},{'button':2},{'button':0},{'button':0}],'keys':[{'code':'Home'},{'code':'Home'}]}")), controls.encode())
-    let pointers = items(at(tr, "pointers"))
-    let opened_list: Vec<std.json.Value> = [c.clone() for c in items(at(tr, "changes")) if word(c, "field") == "pressure"]
-    std.test.assert_msg(opened_list.len() == 1 && same_json(at(pointers[pointers.len() - 2], "tick"), at(pointers[pointers.len() - 1], "tick")) && same_json(at(opened_list[0], "inputId"), at(pointers[pointers.len() - 2], "id")) && same_json(at(pointers[pointers.len() - 2], "id"), at(pointers[pointers.len() - 1], "pressId")), tr.encode())
-    std.test.assert_msg(items(at(js(consumer_text(consumer_path(b, word(at(controls, "sequence"), "report")))?), "frames")).len() == 5, controls.encode())
+    let first = said(results[0])
     let ta = at(first, "trace")
+    let a_pointers = items(at(ta, "pointers"))
+    let down = a_pointers[0]
+    let branch = said(results[if events { 1 } else { 3 }])
+    let c = at(branch, "trace")
+    std.test.assert_msg(at(at(branch, "live"), "same").as_bool() == .Some(true), "Rewind lost or changed the tick 2 sample: ${branch.encode()}")
+    std.test.assert_msg(at(at(items(at(branch, "frames"))[items(at(branch, "frames")).len() - 1], "game"), "pressure").as_bool() == .Some(true), branch.encode())
+    std.test.assert_msg(at(c, "prefixActions").as_u64() == .Some(2) && at(c, "windowActions").as_u64() == .Some(3) && same_json(at(items(at(c, "pointers"))[0], "id"), at(down, "id")) && items(at(c, "commands")).len() == 0, c.encode())
+    expect_json(at(at(c, "coverage"), "commands"), "{'status':'complete','count':0,'dropped':0}")
+    if events {
+        let long_turn = said(results[2])
+        let controls = said(results[3])
+        let partial = at(long_turn, "trace")
+        std.test.assert_msg(at(at(long_turn, "live"), "restarted").as_bool() != .Some(true) && same_json(at(partial, "from"), at(c, "to")) && at(at(items(at(long_turn, "frames"))[items(at(long_turn, "frames")).len() - 1], "game"), "pressure").as_bool() != .Some(true) && items(at(partial, "commands")).len() == 0, long_turn.encode())
+        expect_json(at(at(partial, "coverage"), "commands"), "{'status':'partial','count':0,'dropped':1}")
+        expect_json(at(at(partial, "coverage"), "changes"), "{'status':'partial','count':32,'dropped':2}")
+        std.test.assert_msg(at(partial, "dropped").as_u64() == .Some(3) && word(at(at(partial, "coverage"), "damage"), "status") == "complete", partial.encode())
+        std.test.assert_msg(at(at(controls, "live"), "restarted").as_bool() == .Some(false) && same_json(at(at(controls, "trace"), "from"), at(partial, "to")), controls.encode())
+        let control_frames = items(at(controls, "frames"))
+        let tr = at(controls, "trace")
+        std.test.assert_msg(control_frames.len() == 1 && at(at(control_frames[0], "game"), "right").as_u64() == .Some(1) && at(at(control_frames[0], "game"), "scroll").as_f64() == .Some(-120.0) && at(at(control_frames[0], "game"), "clicks").as_u64() == .Some(2) && covers(tr, quoted("{'pointers':[{'button':2},{'button':2},{'button':0},{'button':0}],'keys':[{'code':'Home'},{'code':'Home'}]}")), controls.encode())
+        let pointers = items(at(tr, "pointers"))
+        let opened_list: Vec<std.json.Value> = [change.clone() for change in items(at(tr, "changes")) if word(change, "field") == "pressure"]
+        std.test.assert_msg(opened_list.len() == 1 && same_json(at(pointers[pointers.len() - 2], "tick"), at(pointers[pointers.len() - 1], "tick")) && same_json(at(opened_list[0], "inputId"), at(pointers[pointers.len() - 2], "id")) && same_json(at(pointers[pointers.len() - 2], "id"), at(pointers[pointers.len() - 1], "pressId")), tr.encode())
+        std.test.assert_msg(items(at(js(consumer_text(consumer_path(b, word(at(controls, "sequence"), "report")))?), "frames")).len() == 5, controls.encode())
+        return
+    }
+    let second = said(results[1])
+    let rewind = said(results[2])
     let tb = at(second, "trace")
     std.test.assert_msg(at(at(second, "live"), "restarted").as_bool() != .Some(true) && at(at(rewind, "live"), "same").as_bool() == .Some(true) && same_json(at(rewind, "trace"), tb) && same_json(at(tb, "replay"), quoted("{'trace':true,'actions':[{'key':'v','ticks':1},{'key':'Tab','ticks':1},{'down':[640,372],'ticks':2},{'up':[640,372],'ticks':1},{'down':[640,372],'ticks':1},{'up':[640,372],'ticks':1}]}")) && word(tb, "htmlSha256") == consumer_sha(std.sys.Fs.read("${b.dir}/dist/probe.html")?) && word(tb, "replaySha256") == word(at(second, "sequence"), "replay_sha256") && word(ta, "seed") == "1" && at(ta, "dropped").as_u64() == .Some(0) && at(tb, "dropped").as_u64() == .Some(0), second.encode())
-    let a_pointers = items(at(ta, "pointers"))
     let b_pointers = items(at(tb, "pointers"))
-    let down = a_pointers[0]
     let up = b_pointers[0]
     let pick = b_pointers[1]
     let breach = b_pointers[2]
@@ -112,15 +135,6 @@ fn consumer_trace(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.tes
     std.test.assert_msg(same_json(at(bchanges[1], "tick"), at(bchanges[2], "tick")) && at(bchanges[1], "tick").as_u64() == .Some(6) && same_json(at(bchanges[2], "inputId"), at(pick, "id")) && !same_json(at(bchanges[2], "inputId"), at(down, "id")), tb.encode())
     let second_frames = items(at(second, "frames"))
     assert(same_json(at(bchanges[2], "parentId"), at(bcmds[0], "id")) && same_json(at(bchanges[3], "parentId"), at(bchanges[2], "id")) && same_json(at(bchanges[3], "inputId"), at(pick, "id")) && same_json(at(bchanges[3], "after"), at(at(second_frames[second_frames.len() - 1], "game"), "heat")))
-    let c = at(branch, "trace")
-    std.test.assert_msg(at(at(branch, "live"), "same").as_bool() == .Some(true) && at(at(items(at(branch, "frames"))[items(at(branch, "frames")).len() - 1], "game"), "pressure").as_bool() == .Some(true), branch.encode())
-    std.test.assert_msg(at(c, "prefixActions").as_u64() == .Some(2) && at(c, "windowActions").as_u64() == .Some(3) && same_json(at(items(at(c, "pointers"))[0], "id"), at(down, "id")) && items(at(c, "commands")).len() == 0, c.encode())
-    expect_json(at(at(c, "coverage"), "commands"), "{'status':'complete','count':0,'dropped':0}")
-    let partial = at(long_turn, "trace")
-    std.test.assert_msg(at(at(long_turn, "live"), "restarted").as_bool() != .Some(true) && same_json(at(partial, "from"), at(c, "to")) && at(at(items(at(long_turn, "frames"))[items(at(long_turn, "frames")).len() - 1], "game"), "pressure").as_bool() != .Some(true) && items(at(partial, "commands")).len() == 0, long_turn.encode())
-    expect_json(at(at(partial, "coverage"), "commands"), "{'status':'partial','count':0,'dropped':1}")
-    expect_json(at(at(partial, "coverage"), "changes"), "{'status':'partial','count':32,'dropped':2}")
-    std.test.assert_msg(at(partial, "dropped").as_u64() == .Some(3) && word(at(at(partial, "coverage"), "damage"), "status") == "complete", partial.encode())
     let first_frames = items(at(first, "frames"))
     let first_last = first_frames[first_frames.len() - 1].clone()
     std.test.assert_msg(word(first_last, "banner") == "Vent now" && [whole(at(f, "game"), "energy", 0) for f in first_frames] == [12u64, 12, 12, 7] && at(at(first_last, "game"), "pressure").as_bool() == .Some(true) && at(at(second_frames[second_frames.len() - 1], "game"), "pressure").as_bool() != .Some(true), first.encode())
@@ -446,13 +460,13 @@ test "consumer browser: timing and diagnosis" {
 @tag("consumer_browser")
 @tag("consumer_trace")
 test "consumer browser: trace" {
-    provide { std.sys.Host } {
-        let b = consumer_bench()?
-        defer b.clear()
-        consumer_browser_setup(mut b)?
-        consumer_probe_setup(b)?
-        consumer_trace(b)?
-    }
+    provide { std.sys.Host } { consumer_trace(false)? }
+}
+@tag("program")
+@tag("consumer_browser")
+@tag("consumer_trace_events")
+test "consumer browser: trace events and compact controls" {
+    provide { std.sys.Host } { consumer_trace(true)? }
 }
 @tag("program")
 @tag("consumer_browser")
