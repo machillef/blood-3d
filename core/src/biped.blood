@@ -226,14 +226,6 @@ priv fn bp_quat_xyz(rx: f32, ry: f32, rz: f32) -> math.Quat {
     math.Quat.from_rotation_y(ry).mul(math.Quat.from_rotation_x(rx)).mul(math.Quat.from_rotation_z(rz)).normalize_or_identity()
 }
 
-priv fn bp_quat_conj(q: math.Quat) -> math.Quat {
-    math.Quat.from_xyzw(-q.x, -q.y, -q.z, q.w)
-}
-
-priv fn bp_quat_neg(q: math.Quat) -> math.Quat {
-    math.Quat.from_xyzw(-q.x, -q.y, -q.z, -q.w)
-}
-
 priv fn bp_ortho_basis(axis: math.Vec3) -> (math.Vec3, math.Vec3) {
     let ref_v = if axis.y.abs() < 0.85 { math.Vec3.Y } else { math.Vec3.X }
     let t = ref_v.cross(axis).normalize_or_zero()
@@ -351,53 +343,35 @@ priv fn bp_loft(mut part: Part, rings: [BpRing], segs: u64, height: f32, cap_bot
         let rg = rings[0]
         let (jw, ww) = bp_w_blend2(rg.j0, rg.j1, rg.w1)
         let cap_n = rings[0].center.sub(rings[1].center).try_normalize() ?? math.Vec3.NEG_Y
-        let pole = part.count().to_u32()
-        bp_emit_v(mut part, rg.center, cap_n, 0.5, 0.5, height, jw, ww)
-        let c_base = part.count().to_u32()
-        for k in 0..segs {
-            let ang = k.to_f32() / segs.to_f32() * BP_TAU
-            let (sa, ca) = std.f32.sin_cos(ang)
-            bp_emit_v(mut part, pts[k], cap_n, 0.5 + 0.45 * ca, 0.5 + 0.45 * sa, height, jw, ww)
-        }
-        for k in 0..segs {
-            let kn = (k + 1) % segs
-            let p0 = pts[k]
-            let p1 = pts[kn]
-            let fn_v = p0.sub(rg.center).cross(p1.sub(rg.center))
-            let a = c_base + k.to_u32()
-            let b = c_base + kn.to_u32()
-            if fn_v.dot(cap_n) >= 0.0 {
-                part.index.push(pole); part.index.push(a); part.index.push(b)
-            } else {
-                part.index.push(pole); part.index.push(b); part.index.push(a)
-            }
-        }
+        bp_cap(mut part, pts[0..segs], rg.center, cap_n, height, jw, ww)
     }
     if cap_top {
         let rg = rings[n_rings - 1]
         let (jw, ww) = bp_w_blend2(rg.j0, rg.j1, rg.w1)
         let cap_n = rg.center.sub(rings[n_rings - 2].center).try_normalize() ?? math.Vec3.Y
         let top_base = (n_rings - 1) * stride
-        let pole = part.count().to_u32()
-        bp_emit_v(mut part, rg.center, cap_n, 0.5, 0.5, height, jw, ww)
-        let c_base = part.count().to_u32()
-        for k in 0..segs {
-            let ang = k.to_f32() / segs.to_f32() * BP_TAU
-            let (sa, ca) = std.f32.sin_cos(ang)
-            bp_emit_v(mut part, pts[top_base + k], cap_n, 0.5 + 0.45 * ca, 0.5 + 0.45 * sa, height, jw, ww)
-        }
-        for k in 0..segs {
-            let kn = (k + 1) % segs
-            let p0 = pts[top_base + k]
-            let p1 = pts[top_base + kn]
-            let fn_v = p0.sub(rg.center).cross(p1.sub(rg.center))
-            let a = c_base + k.to_u32()
-            let b = c_base + kn.to_u32()
-            if fn_v.dot(cap_n) >= 0.0 {
-                part.index.push(pole); part.index.push(a); part.index.push(b)
-            } else {
-                part.index.push(pole); part.index.push(b); part.index.push(a)
-            }
+        bp_cap(mut part, pts[top_base..top_base + segs], rg.center, cap_n, height, jw, ww)
+    }
+}
+
+/// The ring excludes its repeated seam vertex. Wind each triangle toward the outside.
+priv fn bp_cap(mut part: Part, ring: [math.Vec3], center: math.Vec3, normal: math.Vec3, height: f32, jw: u32, ww: u32) {
+    let pole = part.count().to_u32()
+    bp_emit_v(mut part, center, normal, 0.5, 0.5, height, jw, ww)
+    let base = part.count().to_u32()
+    for k in 0..ring.len() {
+        let (sa, ca) = std.f32.sin_cos(k.to_f32() / ring.len().to_f32() * BP_TAU)
+        bp_emit_v(mut part, ring[k], normal, 0.5 + 0.45 * ca, 0.5 + 0.45 * sa, height, jw, ww)
+    }
+    for k in 0..ring.len() {
+        let kn = (k + 1) % ring.len()
+        let face = ring[k].sub(center).cross(ring[kn].sub(center))
+        let (a, b) = (base + k.to_u32(), base + kn.to_u32())
+        part.index.push(pole)
+        if face.dot(normal) >= 0.0 {
+            part.index.push(a); part.index.push(b)
+        } else {
+            part.index.push(b); part.index.push(a)
         }
     }
 }
@@ -484,48 +458,12 @@ priv fn bp_sweep_tube(mut part: Part, centers: [math.Vec3], radii: [f32], segs: 
     for x in tris { part.index.push(x) }
     if cap_bot {
         let cap_n = centers[0].sub(centers[1]).try_normalize() ?? math.Vec3.NEG_Y
-        let pole = part.count().to_u32()
-        bp_emit_v(mut part, centers[0], cap_n, 0.5, 0.5, height, jw, ww)
-        let c_base = part.count().to_u32()
-        for k in 0..segs {
-            let ang = k.to_f32() / segs.to_f32() * BP_TAU
-            let (sa, ca) = std.f32.sin_cos(ang)
-            bp_emit_v(mut part, pts[k], cap_n, 0.5 + 0.45 * ca, 0.5 + 0.45 * sa, height, jw, ww)
-        }
-        for k in 0..segs {
-            let kn = (k + 1) % segs
-            let fn_v = pts[k].sub(centers[0]).cross(pts[kn].sub(centers[0]))
-            let a = c_base + k.to_u32()
-            let b = c_base + kn.to_u32()
-            if fn_v.dot(cap_n) >= 0.0 {
-                part.index.push(pole); part.index.push(a); part.index.push(b)
-            } else {
-                part.index.push(pole); part.index.push(b); part.index.push(a)
-            }
-        }
+        bp_cap(mut part, pts[0..segs], centers[0], cap_n, height, jw, ww)
     }
     if cap_top {
         let cap_n = centers[n - 1].sub(centers[n - 2]).try_normalize() ?? math.Vec3.Y
         let tb = (n - 1) * stride
-        let pole = part.count().to_u32()
-        bp_emit_v(mut part, centers[n - 1], cap_n, 0.5, 0.5, height, jw, ww)
-        let c_base = part.count().to_u32()
-        for k in 0..segs {
-            let ang = k.to_f32() / segs.to_f32() * BP_TAU
-            let (sa, ca) = std.f32.sin_cos(ang)
-            bp_emit_v(mut part, pts[tb + k], cap_n, 0.5 + 0.45 * ca, 0.5 + 0.45 * sa, height, jw, ww)
-        }
-        for k in 0..segs {
-            let kn = (k + 1) % segs
-            let fn_v = pts[tb + k].sub(centers[n - 1]).cross(pts[tb + kn].sub(centers[n - 1]))
-            let a = c_base + k.to_u32()
-            let b = c_base + kn.to_u32()
-            if fn_v.dot(cap_n) >= 0.0 {
-                part.index.push(pole); part.index.push(a); part.index.push(b)
-            } else {
-                part.index.push(pole); part.index.push(b); part.index.push(a)
-            }
-        }
+        bp_cap(mut part, pts[tb..tb + segs], centers[n - 1], cap_n, height, jw, ww)
     }
 }
 
@@ -1566,8 +1504,8 @@ priv fn bp_solve_leg_3d(g: BpLegGeom, pq: math.Quat, dx: f32, dy: f32, dz: f32, 
     let world_shin = world_thigh.mul(shin_q).normalize_or_identity()
     let world_foot = math.Quat.from_rotation_x(foot_pitch)
 
-    let thigh_q = bp_quat_conj(pq).mul(world_thigh).normalize_or_identity()
-    let foot_q = bp_quat_conj(world_shin).mul(world_foot).normalize_or_identity()
+    let thigh_q = pq.conjugate().mul(world_thigh).normalize_or_identity()
+    let foot_q = world_shin.conjugate().mul(world_foot).normalize_or_identity()
     (thigh_q, shin_q, foot_q, math.Quat.from_rotation_x(toe_pitch))
 }
 
@@ -1616,7 +1554,7 @@ priv fn bp_add_turn_track(mut tracks: Vec<Track>, bone: u64, times: [f32], quats
     let prev = math.Quat.IDENTITY
     for i in 0..quats.len() {
         let q = quats[i].normalize_or_identity()
-        if i > 0 && prev.dot(q) < 0.0 { q = bp_quat_neg(q) }
+        if i > 0 && prev.dot(q) < 0.0 { q = q.neg() }
         prev = q
         vals.push(q.x); vals.push(q.y); vals.push(q.z); vals.push(q.w)
     }
@@ -1893,13 +1831,7 @@ pub fn calibrate_gait(m: Model, clip_name: str, samples: u64) -> GaitMetrics {
     for i in 0..m.clips.len() {
         if m.clips[i].name == clip_name { ci = .Some(i); break }
     }
-    let .Some(clip_idx) = ci else {
-        return GaitMetrics {
-            clip: clip_name.clone(), duration: 0.0, stride_speed: 0.0, fsr: 0.0,
-            slide_mm_per_m: 0.0, max_penetration_mm: 0.0, max_float_mm: 0.0,
-            loop_seam_mm: 0.0, com_mid_minus_contact_mm: 0.0,
-        }
-    }
+    let .Some(clip_idx) = ci else { return empty_gait(clip_name) }
     let dur = m.clips[clip_idx].length
     let n = std.num.max(samples, 16)
     let pel_b = biped_bone_index(m, "pelvis") ?? 0
@@ -1910,87 +1842,84 @@ pub fn calibrate_gait(m: Model, clip_name: str, samples: u64) -> GaitMetrics {
     let l_sole = bp_sole_verts(m, lf_b, lt_b)
     let r_sole = bp_sole_verts(m, rf_b, rt_b)
 
-    let ts: Vec<f32> = []
-    let ly: Vec<f32> = []
-    let ry: Vec<f32> = []
-    let lp: Vec<math.Vec3> = []
-    let rp: Vec<math.Vec3> = []
-    let py: Vec<f32> = []
-    let max_pen: f32 = 0.0
-    let max_flt: f32 = 0.0
-
-    let sk_opt: Option<u64> = if m.skins.len() > 0 { .Some(0u64) } else { .None }
-    let bones_0: Vec<math.Transform> = []
-    let bones_end: Vec<math.Transform> = []
-
+    let gait = GaitSamples {}
     for i in 0..n {
-        let t = if n > 1 { dur * i.to_f32() / (n - 1).to_f32() } else { 0.0 }
+        let t = dur * i.to_f32() / (n - 1).to_f32()
         let bones = m.pose(.Some(clip_idx), t)
-        if i == 0 { bones_0 = bones.clone() }
-        if i == n - 1 { bones_end = bones.clone() }
         let joints: Vec<math.Transform> = []
-        if sk_opt is .Some(si) {
-            let sk = m.skins[si]
+        if m.skins.len() > 0 {
+            let sk = m.skins[0]
             for j in 0..sk.joints.len() { joints.push(bones[sk.joints[j]].mul(sk.inverse[j])) }
         }
         let l_min = if l_sole.len() > 0 { bp_eval_sole(m, joints, l_sole) } else { bones[lf_b].translation.y }
         let r_min = if r_sole.len() > 0 { bp_eval_sole(m, joints, r_sole) } else { bones[rf_b].translation.y }
-        ts.push(t); ly.push(l_min); ry.push(r_min)
-        lp.push(bones[lf_b].translation)
-        rp.push(bones[rf_b].translation)
-        py.push(bones[pel_b].translation.y)
-        let low = l_min.min(r_min)
-        if low < 0.0 { max_pen = max_pen.max(-low) }
-        if low > 0.0 { max_flt = max_flt.max(low) }
+        let l = bones[lf_b].translation
+        let r = bones[rf_b].translation
+        gait.add(t, bones, bones[pel_b].translation.y,
+            math.Vec3.new(l.x, l_min, l.z), math.Vec3.new(r.x, r_min, r.z), i == n - 1)
     }
+    gait.metrics(clip_name, dur)
+}
 
-    let seam: f32 = 0.0
-    for j in 0..bones_0.len() {
-        let d = bones_0[j].translation.distance(bones_end[j].translation)
-        if d > seam { seam = d }
+fn empty_gait(clip: str) -> GaitMetrics {
+    GaitMetrics {
+        clip: clip.clone(), duration: 0.0, stride_speed: 0.0, fsr: 0.0,
+        slide_mm_per_m: 0.0, max_penetration_mm: 0.0, max_float_mm: 0.0,
+        loop_seam_mm: 0.0, com_mid_minus_contact_mm: 0.0,
     }
+}
 
+/// Foot coordinates are lateral position, sole clearance and forward position.
+/// Each rig supplies its own axes and sole geometry.
+struct GaitSamples {
+    times: Vec<f32> = [], pelvis: Vec<f32> = []
+    left: Vec<math.Vec3> = [], right: Vec<math.Vec3> = []
+    first: Vec<math.Vec3> = [], seam: f32 = 0.0
+    penetration: f32 = 0.0, float_height: f32 = 0.0
+}
+
+fn GaitSamples.add(mut g: GaitSamples, time: f32, bones: [math.Transform], pelvis: f32, left: math.Vec3, right: math.Vec3, last: bool) {
+    if g.times.len() == 0 { g.first = [b.translation for b in bones] }
+    if last {
+        for j in 0..g.first.len() {
+            let d = g.first[j].distance(bones[j].translation)
+            if d > g.seam { g.seam = d }
+        }
+    }
+    g.times.push(time)
+    g.pelvis.push(pelvis)
+    g.left.push(left)
+    g.right.push(right)
+    let low = left.y.min(right.y)
+    if low < 0.0 { g.penetration = g.penetration.max(-low) }
+    if low > 0.0 { g.float_height = g.float_height.max(low) }
+}
+
+fn GaitSamples.metrics(g: GaitSamples, clip_name: str, dur: f32) -> GaitMetrics {
+    let n = g.times.len()
+
+    // Fit a common speed to planted segments. The end of the clip closes
+    // the final segment even if the foot never lifted.
     let num: f64 = 0.0
     let den: f64 = 0.0
     for side in 0u64..2 {
-        let ys = if side == 0 { ly } else { ry }
-        let ps = if side == 0 { lp } else { rp }
-        let seg_t: Vec<f64> = []
-        let seg_z: Vec<f64> = []
-        for i in 0..n {
-            let grounded = ys[i] < 0.032
-            let moving_back = if i > 0 { ps[i].z <= ps[i - 1].z + 0.002 } else { true }
-            if grounded && moving_back {
-                seg_t.push(ts[i].to_f64())
-                seg_z.push(ps[i].z.to_f64())
-            } else {
-                if seg_t.len() >= 3 {
-                    let mt: f64 = 0.0
-                    let mz: f64 = 0.0
-                    for k in 0..seg_t.len() { mt += seg_t[k]; mz += seg_z[k] }
-                    mt /= seg_t.len().to_f64()
-                    mz /= seg_z.len().to_f64()
-                    for k in 0..seg_t.len() {
-                        let dt = seg_t[k] - mt
-                        num -= dt * (seg_z[k] - mz)
-                        den += dt * dt
-                    }
+        let ps = if side == 0 { g.left } else { g.right }
+        let start: u64 = 0
+        for i in 0..(n + 1) {
+            if i < n && ps[i].y < 0.032 && (i == 0 || ps[i].z <= ps[i-1].z + 0.002) { continue }
+            if i - start >= 3 {
+                let mt: f64 = 0.0
+                let mz: f64 = 0.0
+                for k in start..i { mt += g.times[k].to_f64(); mz += ps[k].z.to_f64() }
+                mt /= (i - start).to_f64()
+                mz /= (i - start).to_f64()
+                for k in start..i {
+                    let dt = g.times[k].to_f64() - mt
+                    num -= dt * (ps[k].z.to_f64() - mz)
+                    den += dt * dt
                 }
-                seg_t = []
-                seg_z = []
             }
-        }
-        if seg_t.len() >= 3 {
-            let mt: f64 = 0.0
-            let mz: f64 = 0.0
-            for k in 0..seg_t.len() { mt += seg_t[k]; mz += seg_z[k] }
-            mt /= seg_t.len().to_f64()
-            mz /= seg_z.len().to_f64()
-            for k in 0..seg_t.len() {
-                let dt = seg_t[k] - mt
-                num -= dt * (seg_z[k] - mz)
-                den += dt * dt
-            }
+            start = i + 1
         }
     }
     let speed = if den > 1.0e-8 { (num / den).max(0.0).to_f32() } else { 0.0 }
@@ -1999,36 +1928,22 @@ pub fn calibrate_gait(m: Model, clip_name: str, samples: u64) -> GaitMetrics {
     let stance_frames: u64 = 0
     let total_slide_m: f64 = 0.0
     for side in 0u64..2 {
-        let ys = if side == 0 { ly } else { ry }
-        let ps = if side == 0 { lp } else { rp }
-        let anchored = false
-        let anc_t: f32 = 0.0
-        let anc_p = math.Vec3.ZERO
+        let ps = if side == 0 { g.left } else { g.right }
+        let anchor: Option<u64> = .None
         for i in 0..n {
-            let moving_back = if i > 0 { ps[i].z <= ps[i - 1].z + 0.004 } else { true }
-            if ys[i] < 0.050 && moving_back {
-                if !anchored {
-                    anchored = true
-                    anc_t = ts[i]
-                    anc_p = ps[i]
-                } else {
-                    let dt_anc = ts[i] - anc_t
-                    let exp_z = anc_p.z - speed * dt_anc
-                    let dx_a = ps[i].x - anc_p.x
-                    let dz_a = ps[i].z - exp_z
-                    let drift = (dx_a * dx_a + dz_a * dz_a).sqrt()
-                    stance_frames += 1
-                    if drift > 0.025 { skate_frames += 1 }
-                    if i > 0 && ys[i - 1] < 0.050 {
-                        let dt = ts[i] - ts[i - 1]
-                        let dx = ps[i].x - ps[i - 1].x
-                        let dz = (ps[i].z - ps[i - 1].z) + speed * dt
-                        total_slide_m += (dx * dx + dz * dz).sqrt().to_f64()
-                    }
-                }
-            } else {
-                anchored = false
+            if !(ps[i].y < 0.050 && (i == 0 || ps[i].z <= ps[i-1].z + 0.004)) {
+                anchor = .None
+                continue
             }
+            let .Some(a) = anchor else { anchor = .Some(i); continue }
+            let exp_z = ps[a].z - speed * (g.times[i] - g.times[a])
+            let dx_a = ps[i].x - ps[a].x
+            let dz_a = ps[i].z - exp_z
+            stance_frames += 1
+            if (dx_a * dx_a + dz_a * dz_a).sqrt() > 0.025 { skate_frames += 1 }
+            let dx = ps[i].x - ps[i-1].x
+            let dz = (ps[i].z - ps[i-1].z) + speed * (g.times[i] - g.times[i-1])
+            total_slide_m += (dx * dx + dz * dz).sqrt().to_f64()
         }
     }
     let fsr = if stance_frames > 0 { skate_frames.to_f32() / stance_frames.to_f32() } else { 0.0 }
@@ -2038,7 +1953,7 @@ pub fn calibrate_gait(m: Model, clip_name: str, samples: u64) -> GaitMetrics {
     let max_sep: f32 = 0.0
     let min_sep: f32 = 1.0e30
     for i in 0..n {
-        let sep = (lp[i].z - rp[i].z).abs()
+        let sep = (g.left[i].z - g.right[i].z).abs()
         if sep > max_sep { max_sep = sep }
         if sep < min_sep { min_sep = sep }
     }
@@ -2048,13 +1963,13 @@ pub fn calibrate_gait(m: Model, clip_name: str, samples: u64) -> GaitMetrics {
     let con_sum: f32 = 0.0
     let con_cnt: u64 = 0
     for i in 0..n {
-        let sep = (lp[i].z - rp[i].z).abs()
+        let sep = (g.left[i].z - g.right[i].z).abs()
         let frac = (sep - min_sep) / span_sep
         if frac <= 0.22 {
-            mid_sum += py[i]
+            mid_sum += g.pelvis[i]
             mid_cnt += 1
         } else if frac >= 0.78 {
-            con_sum += py[i]
+            con_sum += g.pelvis[i]
             con_cnt += 1
         }
     }
@@ -2068,9 +1983,9 @@ pub fn calibrate_gait(m: Model, clip_name: str, samples: u64) -> GaitMetrics {
         stride_speed: speed,
         fsr,
         slide_mm_per_m,
-        max_penetration_mm: max_pen * 1000.0,
-        max_float_mm: max_flt * 1000.0,
-        loop_seam_mm: seam * 1000.0,
+        max_penetration_mm: g.penetration * 1000.0,
+        max_float_mm: g.float_height * 1000.0,
+        loop_seam_mm: g.seam * 1000.0,
         com_mid_minus_contact_mm: com_diff,
     }
 }

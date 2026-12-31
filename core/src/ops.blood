@@ -402,6 +402,27 @@ priv fn peak() -> std.json.Value needs { std.sys.Fs } {
 }
 priv fn millis(from: u64) -> std.json.Value { about((std.perf.now_ns() - from).to_f32() / 1000000.0) }
 
+/// Turnarounds and filmstrips use the same two-pixel gutters.
+priv const GUTTER: u32 = 2
+
+priv fn sheet_image(w: u32, h: u32, columns: u32, rows: u32, sheet: bool) -> image.Image {
+    let width = w * columns + GUTTER * (columns - 1)
+    let height = h * rows + GUTTER * (rows - 1)
+    let pixels: Vec<u8> = if sheet { Vec.filled(width.to_u64() * height.to_u64() * 4, 255u8) } else { [] }
+    image.Image { w: width, h: height, pixels }
+}
+
+priv fn put_view(mut full: image.Image, one: [u8], w: u32, h: u32, columns: u32, index: u64) {
+    let left = (index.to_u32() % columns * (w + GUTTER)).to_u64()
+    let top = (index.to_u32() / columns * (h + GUTTER)).to_u64()
+    let stride = w.to_u64() * 4
+    for y in 0..h.to_u64() {
+        let to = ((top + y) * full.w.to_u64() + left) * 4
+        let from = y * stride
+        for k in 0..stride { full.pixels[to + k] = one[from + k] }
+    }
+}
+
 priv fn picture(mut s: Session, move scene: Scene, cast: Cast, name: str, args: std.json.Value) -> Reply needs { std.sys.Fs, Gpu } fails { Fault } {
     let start = std.perf.now_ns()
     for t in cast.troubles { fail Fault { code: t.fault.code.clone(), says: "node \"${t.node}\": ${t.fault.says}", hint: t.fault.hint.clone() } }
@@ -436,24 +457,15 @@ priv fn picture(mut s: Session, move scene: Scene, cast: Cast, name: str, args: 
         for c in cameras { far = far.max(c.eye.distance(c.target)); ortho = ortho.max(c.ortho) }
         for i in 0..cameras.len() { let c = cameras[i]; cameras[i] = Camera { eye: c.target.add(c.eye.sub(c.target).normalize_or_zero().scale(far)), ortho, ..c } }
     }
-    // Views sit two pixels apart.
-    let gap: u32 = 2
-    let full = image.Image { w: w * columns + gap * (columns - 1), h: h * rows + gap * (rows - 1), pixels: [] }
+    let full = sheet_image(w, h, columns, rows, sheet)
     let one: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8)
-    if sheet { full.pixels = Vec.filled(full.w.to_u64() * full.h.to_u64() * 4, 255u8) }
     let card: str = ""
     let ready = std.perf.now_ns()
     let first: std.json.Value = .Null
     for i in 0..cameras.len() {
         card = draw(scene, s.lib, posed, all, mut s.sent, Shot { w, h, passes, camera: cameras[i] }, mut one)?
         if i == 0 { first = millis(ready) }
-        if !sheet { continue }
-        let (left, top) = ((i.to_u32() % columns * (w + gap)).to_u64(), (i.to_u32() / columns * (h + gap)).to_u64())
-        for y in 0..h.to_u64() {
-            let to = ((top + y) * full.w.to_u64() + left) * 4
-            let from = y * w.to_u64() * 4
-            for k in 0..w.to_u64() * 4 { full.pixels[to + k] = one[from + k] }
-        }
+        if sheet { put_view(mut full, one, w, h, columns, i) }
     }
     if !sheet { full.pixels = one }
     let drawn = millis(ready)
@@ -476,8 +488,7 @@ priv fn filmstrip_glb(mut s: Session, path: str, args: std.json.Value) -> Reply 
     let m = s.lib.models[mi]
     let want_clip = word(args, "clip")
     if want_clip != "" {
-        let ok = for c in m.clips { if c.name == want_clip { break true } } else { false }
-        if !ok { fail Fault { code: "no_clip", says: "$path has no clip \"$want_clip\"" } }
+        if find_clip(m, want_clip).is_none() { fail Fault { code: "no_clip", says: "$path has no clip \"$want_clip\"" } }
     } else if m.clips.len() > 0 {
         want_clip = m.clips[0].name.clone()
     }
@@ -509,40 +520,35 @@ priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std
 
     for i in 0..scene.nodes.len() {
         if target_node is .Some(tn) && !scene.under(i, tn) { continue }
-        if scene.nodes[i].shape is .Model { file, clip, speed, blend_clip, blend } && cast.models[i] is .Some(mi) {
-            let m = s.lib.models[mi]
-            let use_clip = if clip_override != "" { clip_override.clone() } else { clip.clone() }
-            if use_clip != "" {
-                let found_len: Option<f32> = for c in m.clips { if c.name == use_clip { break .Some(c.length) } } else { .None }
-                if found_len is .Some(l) {
-                    scene.nodes[i].shape = .Model { file: file.clone(), clip: use_clip.clone(), speed, blend_clip: blend_clip.clone(), blend }
-                    if active_clip == "" { active_clip = use_clip }
-                    if l > clip_len { clip_len = l }
-                } else if clip_override != "" && target_node.is_some() {
-                    fail Fault { code: "no_clip", says: "node \"${scene.nodes[i].id}\" has no clip \"$clip_override\"" }
-                }
+        let .Some(mi) = cast.models[i] else { continue }
+        let model = s.lib.models[mi]
+        let current = match scene.nodes[i].shape {
+            .Model { clip, .. } => clip.clone()
+            .Biped { clip, .. } => clip.clone()
+            _ => continue
+        }
+        let use_clip = if clip_override != "" { clip_override.clone() } else { current }
+        let .Some(ci) = find_clip(model, use_clip) else {
+            if clip_override != "" && target_node.is_some() {
+                fail Fault { code: "no_clip", says: "node \"${scene.nodes[i].id}\" has no clip \"$clip_override\"" }
             }
-        } else if scene.nodes[i].shape is .Biped { style, clip, speed, blend_clip, blend } && cast.models[i] is .Some(mi) {
-            let m = s.lib.models[mi]
-            let use_clip = if clip_override != "" { clip_override.clone() } else { clip.clone() }
-            if use_clip != "" {
-                let found_len: Option<f32> = for c in m.clips { if c.name == use_clip { break .Some(c.length) } } else { .None }
-                if found_len is .Some(l) {
-                    scene.nodes[i].shape = .Biped { style, clip: use_clip.clone(), speed, blend_clip: blend_clip.clone(), blend }
-                    if active_clip == "" { active_clip = use_clip }
-                    if l > clip_len { clip_len = l }
-                } else if clip_override != "" && target_node.is_some() {
-                    fail Fault { code: "no_clip", says: "node \"${scene.nodes[i].id}\" has no clip \"$clip_override\"" }
-                }
+            continue
+        }
+        if active_clip == "" { active_clip = use_clip.clone() }
+        if model.clips[ci].length > clip_len { clip_len = model.clips[ci].length }
+        if clip_override != "" {
+            scene.nodes[i].shape = match scene.nodes[i].shape {
+                .Model { file, speed, blend_clip, blend, .. } => .Model { file: file.clone(), clip: use_clip, speed, blend_clip: blend_clip.clone(), blend }
+                .Biped { style, speed, blend_clip, blend, .. } => .Biped { style, clip: use_clip, speed, blend_clip: blend_clip.clone(), blend }
+                _ => continue
             }
         }
     }
     if clip_override != "" && clip_len == 0.0 {
-        // Also allow zero-length check failure if clip wasn't found anywhere in scene
+        // A zero-duration clip is still a match, including outside the selected subtree.
         let matched = for i in 0..scene.nodes.len() {
-            if (scene.nodes[i].shape is .Model { .. } || scene.nodes[i].shape is .Biped { .. }) && cast.models[i] is .Some(mi) {
-                if (for c in s.lib.models[mi].clips { if c.name == clip_override { break true } } else { false }) { break true }
-            }
+            if (scene.nodes[i].shape is .Model { .. } || scene.nodes[i].shape is .Biped { .. }) && cast.models[i] is .Some(mi)
+                && find_clip(s.lib.models[mi], clip_override).is_some() { break true }
         } else { false }
         if !matched { fail Fault { code: "no_clip", says: "no model in the scene has clip \"$clip_override\"" } }
     }
@@ -599,24 +605,17 @@ priv fn filmstrip_scene(mut s: Session, move scene: Scene, cast: Cast, args: std
     if !follow && envelope.len() == 0 { fail Fault { code: "empty", says: "there is nothing to look at" } }
     let cam = if follow { scene.camera } else { fitted(envelope, given(args, "azimuth", default_az), given(args, "elevation", default_el), scene.camera, w.to_f32() / h.to_f32()) }
 
-    let gap: u32 = 2
-    let full = image.Image { w: w * columns + gap * (columns - 1), h: h * rows + gap * (rows - 1), pixels: Vec.filled((w * columns + gap * (columns - 1)).to_u64() * (h * rows + gap * (rows - 1)).to_u64() * 4, 255u8) }
+    let full = sheet_image(w, h, columns, rows, true)
     let one: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 255u8)
     let hashes: Vec<std.json.Value> = []
     let card: str = ""
     let ready = std.perf.now_ns()
     for f in 0..frames.to_u64() {
-        let snap = scene.clone()
-        snap.tick = (times[f].to_f64() * TICKS).round().to_u64()
-        let camera = if follow && snap.intro is .Some(p) { p.sample(snap.tick) } else { cam }
-        card = draw(snap, s.lib, posed_frames[f], all_boxes[f], mut s.sent, Shot { w, h, passes, camera }, mut one)?
+        scene.tick = (times[f].to_f64() * TICKS).round().to_u64()
+        let camera = if follow && scene.intro is .Some(p) { p.sample(scene.tick) } else { cam }
+        card = draw(scene, s.lib, posed_frames[f], all_boxes[f], mut s.sent, Shot { w, h, passes, camera }, mut one)?
         hashes.push(text(posed_frames[f].hash))
-        let (left, top) = ((f.to_u32() % columns * (w + gap)).to_u64(), (f.to_u32() / columns * (h + gap)).to_u64())
-        for y in 0..h.to_u64() {
-            let to = ((top + y) * full.w.to_u64() + left) * 4
-            let from = y * w.to_u64() * 4
-            for k in 0..w.to_u64() * 4 { full.pixels[to + k] = one[from + k] }
-        }
+        put_view(mut full, one, w, h, columns, f)
     }
     let drawn = millis(ready)
     let shot = obj()

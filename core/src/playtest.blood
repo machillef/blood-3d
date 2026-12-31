@@ -253,7 +253,6 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
     let pages = items(at(args, "actions"))
     let plan = at(args,"explore")
     if pages.len() > 0 || !plan.is_null() {
-        let stops: Vec<u64> = [0]
         for step in pages {
             if step is .Object { values, .. } { for i in 0..values.len() { if values.get(i).is_null() { fail play_failed("Unexpected null in actions") } } }
             for field in ["move", "pointer", "down", "up"] {
@@ -270,8 +269,8 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
             let (click, key) = (at(step, "click"), at(step, "key"))
             if !click.is_null() && (one_line(click.as_str() ?? "") == "" || (click.as_str() ?? "").len() > 150) { fail play_failed("Expected a button name") }
             if !key.is_null() && !page_key(key.as_str() ?? "") { fail play_failed("Unsupported key") }
-            stops.push(stops[stops.len() - 1] + whole(step, "ticks", 0))
         }
+        let stops = action_stops(pages)
         if !plan.is_null() {
             if has(plan,"diagnose") {
                 known(plan,"explore","diagnose steps ticks budget seed fields reset shortcuts")?
@@ -325,7 +324,7 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
         if !timing.is_null() { check_timing(timing,args)? }
         let progress = at(args,"progress")
         if !progress.is_null() { check_progress_rule(progress,args)? }
-        return Script { scripted: [], pages, stops, explore: plan, progress, timing, digest: sha256_hex("actions:${at(args, "actions").encode()}") }
+        return Script { pages, stops, explore: plan, progress, timing }
     }
     let input = word(args, "keys")
     let path = word(args, "script")
@@ -340,7 +339,7 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
     for m in scripted { total += m.ticks }
     let stops = [v.as_u64() ?? 0 for v in items(at(args, "at"))]
     if stops[stops.len() - 1] > total { fail play_failed("at must stay within the ${total} ticks of the script") }
-    Script { scripted, pages: [], stops, digest: sha256_hex(input) }
+    Script { scripted, stops, keys_digest: sha256_hex(input) }
 }
 
 /// The scripted steps between two samples. A hold that spans a sample stays one press.
@@ -615,7 +614,6 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     let hidden = l.game is .Some(g) && !g.browser.visible
     let restarted = args.get_view("from").is_some() || l.game.is_none() || shared && hidden
     if restarted { l.stop() }
-    script.digest = sha256_hex("actions:${list(all.clone()).encode()}")
     for i in 0..script.stops.len() { script.stops[i] += base }
     let g = if l.game.take() is .Some(open) { open } else { t.start_live(kept, shared, take.trace)? }
     let outcome = try t.live_run(mut g, take, script, all, base, shared)
@@ -671,13 +669,9 @@ priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Scri
     let dir = run_folder(g.built.digest)?
     let walk = Walk {}
     if take.trace { g.browser.begin_trace(all, base)? }
-    let (seen, frames, _) = g.browser.play_on(mut walk, take, script, base, dir)?
-    for i in 0..script.stops.len() {
-        if at(frames[i], "tick").as_u64() != .Some(script.stops[i]) { fail play_failed("The capture does not match the requested ticks") }
-    }
-    // The digest covers the whole input, so the report keeps all of it.
-    let whole_input = obj().put("actions", list(all.to_vec())).put("from", count(base)).done()
-    let report = joined(g.built.stamp(), joined(g.info, merged(seen, whole_input)))
+    let (seen, frames, _) = g.browser.play_on(mut walk, take, script, base, dir, all)?
+    script.check_ticks(frames)?
+    let report = joined(g.built.stamp(), joined(g.info, put_in(seen, "from", count(base))))
     let told = finish(g.built, take, dir, report, frames)?.done()
     let last = lit_png(frames.len() - 1)
     let picture = try { image.png_decode(std.sys.Fs.read("$dir/$last")?, image.Caps { max_pixels: 8388608 }, .Libpng)? } catch { _ => fail play_failed("Cannot read $dir/$last") }

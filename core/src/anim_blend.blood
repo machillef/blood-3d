@@ -147,56 +147,6 @@ priv fn ab_quat_exp(rot_vec: math.Vec3) -> math.Quat {
     math.Quat.from_xyzw(rot_vec.x * k, rot_vec.y * k, rot_vec.z * k, c).normalize_or_identity()
 }
 
-priv fn ab_cubic(a: f32, out_tan: f32, in_tan: f32, b: f32, s: f32, gap: f32) -> f32 {
-    let (s2, s3) = (s * s, s * s * s)
-    (2.0 * s3 - 3.0 * s2 + 1.0) * a + (s3 - 2.0 * s2 + s) * gap * out_tan + (3.0 * s2 - 2.0 * s3) * b + (s3 - s2) * gap * in_tan
-}
-
-priv fn ab_quat_at(v: [f32], i: u64) -> math.Quat {
-    math.Quat.from_xyzw(v[i], v[i + 1], v[i + 2], v[i + 3]).normalize_or_identity()
-}
-
-priv fn ab_track_sample(t: Track, time: f32) -> [f32; 4] {
-    let out: [f32; 4] = [0.0; 4]
-    if t.times.len() == 0 { return out }
-    let w: u64 = if t.channel == .Turn { 4 } else { 3 }
-    let last = t.times.len() - 1
-    let step: u64 = if t.blend == .Cubic { 3 } else { 1 }
-    let mid: u64 = if t.blend == .Cubic { w } else { 0 }
-    let k: u64 = 0
-    let high = last
-    while k < high {
-        let mid_i = (k + high + 1) / 2
-        if t.times[mid_i] <= time { k = mid_i } else { high = mid_i - 1 }
-    }
-    let a = k * step * w + mid
-    if time <= t.times[0] || k == last || t.blend == .Step {
-        for h in 0..w { out[h] = t.values[a + h] }
-        return out
-    }
-    let b = (k + 1) * step * w + mid
-    let gap = t.times[k + 1] - t.times[k]
-    if !(gap > 0.0) {
-        for h in 0..w { out[h] = t.values[a + h] }
-        return out
-    }
-    let s = (time - t.times[k]) / gap
-    if t.blend == .Cubic {
-        for h in 0..w { out[h] = ab_cubic(t.values[a + h], t.values[a + w + h], t.values[b - w + h], t.values[b + h], s, gap) }
-        return out
-    }
-    if t.channel == .Turn {
-        let q = ab_slerp_shortest(ab_quat_at(t.values, a), ab_quat_at(t.values, b), s)
-        return [q.x, q.y, q.z, q.w]
-    }
-    for h in 0..w { out[h] = t.values[a + h] + (t.values[b + h] - t.values[a + h]) * s }
-    out
-}
-
-priv fn ab_clone_pose(p: LocalPose) -> LocalPose {
-    LocalPose { moves: p.moves.clone(), turns: p.turns.clone(), scales: p.scales.clone() }
-}
-
 /// Bind pose of every bone in `m` in local space.
 pub fn bind_local_pose(m: Model) -> LocalPose {
     LocalPose {
@@ -238,12 +188,7 @@ pub fn sample_clip_local(m: Model, clip: Option<u64>, time: f32, looping: bool) 
     }
     for tr in m.clips[c].tracks {
         if tr.bone >= m.bones.len() || tr.times.len() == 0 { continue }
-        let v = ab_track_sample(tr, t_f32)
-        match tr.channel {
-            .Move => { pose.moves[tr.bone] = math.Vec3.new(v[0], v[1], v[2]) }
-            .Scale => { pose.scales[tr.bone] = math.Vec3.new(v[0], v[1], v[2]) }
-            .Turn => { pose.turns[tr.bone] = math.Quat.from_xyzw(v[0], v[1], v[2], v[3]).normalize_or_identity() }
-        }
+        tr.apply(t_f32, mut pose, true)
     }
     pose
 }
@@ -252,14 +197,7 @@ pub fn sample_clip_local(m: Model, clip: Option<u64>, time: f32, looping: bool) 
 /// (respecting `Bone.fixed` and applying instance `offsets` before parenting).
 pub fn local_to_model(m: Model, pose: LocalPose, offsets: [BoneOffset]) -> Vec<math.Transform> {
     let out: Vec<math.Transform> = []
-    for i in 0..m.bones.len() {
-        let mv = if i < pose.moves.len() { pose.moves[i] } else { m.bones[i].move_by }
-        let tr = if i < pose.turns.len() { pose.turns[i] } else { m.bones[i].turn }
-        let sc = if i < pose.scales.len() { pose.scales[i] } else { m.bones[i].scale }
-        let own = m.bones[i].fixed ?? math.Transform.from_scale_rotation_translation(sc, tr, mv)
-        if m.bones[i].offset(offsets) is .Some(delta) { own = own.mul(delta) }
-        out.push(if m.bones[i].parent is .Some(p) { out[p].mul(own) } else { own })
-    }
+    m.place_bones(pose, offsets, mut out)
     out
 }
 
@@ -421,7 +359,7 @@ pub fn DeadBlendState.evaluate(mut db: DeadBlendState, dst: LocalPose, dt: f32) 
     let n = dst.moves.len()
     if !db.is_active || db.elapsed >= db.duration {
         db.is_active = false
-        return ab_clone_pose(dst)
+        return dst.clone()
     }
     ab_db_ensure(mut db, n)
     let step_dt = if dt.is_finite() && dt > 0.0 { dt } else { 0.0 }
@@ -507,7 +445,7 @@ pub fn subtree_mask(m: Model, root_bone: str, weight: f32) -> Vec<f32> {
 /// Blends `overlay` over `base` per bone using `w_i = clamp(mask[i] * weight, 0, 1)`.
 pub fn blend_masked(base: LocalPose, overlay: LocalPose, mask: [f32], weight: f32) -> LocalPose {
     let n = base.moves.len()
-    let out = ab_clone_pose(base)
+    let out = base.clone()
     for i in 0..n {
         if i >= overlay.moves.len() || i >= mask.len() { continue }
         let w = ab_clamp01(mask[i] * weight)
@@ -565,7 +503,7 @@ pub fn make_additive_delta(pose: LocalPose, ref_pose: LocalPose) -> LocalPose {
 /// Negative weights invert `delta.R` via conjugate; `mask[i] == 0` leaves bone `i` untouched.
 pub fn apply_additive(base: LocalPose, delta: LocalPose, mask: [f32], weight: f32) -> LocalPose {
     let n = base.moves.len()
-    let out = ab_clone_pose(base)
+    let out = base.clone()
     for i in 0..n {
         if i >= delta.moves.len() || i >= mask.len() { continue }
         let m_i = mask[i]
