@@ -8,14 +8,16 @@ checks the shared CLI/MCP command names. See [scope rules](../AGENTS.md).
 
 ## GitHub Actions
 
-Push the branch and open a PR. The engine tests, external game build and
-CLI/MCP replay, Starter pixels and lint run in parallel.
-For extended checks, choose **Actions → CI → Run workflow** on the branch
-or use `gh workflow run ci.yml --ref BRANCH`. Opening a PR with a title
-starting with `[extended]` selects the same checks. This also runs the external
-game in Chrome and the native tests with software Vulkan and Xvfb, each
-split into parallel jobs. Blender round trips require a separate
-installation. These jobs check correctness; only the hardware capture below needs a gaming desktop.
+PRs do not start workflows. For a full check of a pushed branch, choose
+**Actions → CI → Run workflow** or run `gh workflow run ci.yml --ref BRANCH`.
+Check the run's commit before using its results. A merge with an already
+tagged version only checks the version, so it gives no test result for `main`.
+
+CI runs the engine tests, both fresh external consumers, both Starter smoke
+groups, six Chrome scenarios and two native groups in parallel. These same
+checks are required to [publish a release](#publish-a-release). They use
+SwiftShader, software Vulkan and Xvfb. Blender round trips require a separate
+installation. Only the hardware capture below needs a gaming desktop.
 
 ## Focused feedback
 
@@ -44,7 +46,7 @@ error; documentation-only changes print `none`.
 | Core, workspace or other inputs | All Blood tests, model, selection, template, replay and smoke |
 
 These local commands help reproduce failures. The hosted consumer job
-exercises a committed checkout as a dependency on every PR.
+exercises a committed checkout as a dependency on each full run.
 
 `tools/verify --replay` builds only the CLI and checks a sequence report
 and a swapped image through its command line and MCP server. The rules for
@@ -123,9 +125,7 @@ tools/verify --lint ../base-lint.json
 
 Comparison counts occurrences by rule, file, definition, snippet and
 message. Moving a line alone does not mark it new. Use the same toolchain
-and directories for both reports. The separate advisory lint job compares a PR's
-test merge with its first parent. On main and across toolchain changes
-it reports only the current findings. Warnings do not block a merge.
+and directories for both reports. Lint is available locally on demand.
 
 For audio and WebGL event ordering, see the optional
 [TLA+ model](../tests/lifecycle/README.md).
@@ -323,10 +323,26 @@ window `blur` listener in a fresh copy. Expect `walker at 16`.
 
 In one PR, raise `VERSION` in `core/src/cli.blood` and rewrite
 `.github/release-notes.md` under a `# VERSION` heading. **Merging it publishes
-the release.** Once CI passes on `main`, the workflow builds without a cache,
-starts both packages without Blood on `PATH`, attests them, tags the commit
-and publishes. It then installs the release with the README command.
+the release.** Every push to `main` checks the version and its tag first.
+An existing tag ends the run. An untagged version needs matching notes,
+including on a later push after a failed release.
 
-Other merges publish nothing, because their version already has a tag. A PR
-that touches the release files, or a manual run, only builds and tests the
-packages.
+For an untagged version, the Release workflow runs full CI and builds the
+Linux package without a cache in parallel, at the same commit. It extracts
+the archive, checks the CLI version, validates the Starter scene and tests
+MCP installation without Blood on `PATH`. Only after both jobs succeed can
+the publish job attest the archive, check that `main` still points at the
+candidate, tag it and publish the tested files. Stable releases also run
+the README install command against the public download after publication.
+
+To check the workflow safely on a pushed branch, use an already tagged version:
+
+```sh
+# Only plan should run. Verification, build, publish and install must skip.
+gh workflow run release.yml --ref BRANCH -f rehearse=false
+# After that run finishes, exercise both verification and packaging.
+gh workflow run release.yml --ref BRANCH -f rehearse=true
+```
+
+With an untagged version, either command must reject mismatched notes and
+otherwise run both checks. Manual runs can never publish or install a release.

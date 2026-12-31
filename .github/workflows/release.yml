@@ -1,13 +1,14 @@
-# Merging a new VERSION publishes it once CI passes on main. PRs and manual runs only build and test the packages.
+# Only a push to main can publish. Manual runs always stop before publication.
 name: Release
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
     branches: [main]
   workflow_dispatch:
-  pull_request:
-    paths: [.github/workflows/release.yml, .github/release-notes.md, core/src/cli.blood]
+    inputs:
+      rehearse:
+        description: Verify and package even if this version is already tagged
+        type: boolean
+        default: true
 concurrency:
   group: release-${{ github.event_name }}-${{ github.ref }}
 permissions:
@@ -17,10 +18,6 @@ env:
   BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 jobs:
   plan:
-    # A newer commit on main has its own CI run, so leave the release to that one.
-    if: >-
-      github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -42,9 +39,13 @@ jobs:
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "new=$([[ -z $tag ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+  verify:
+    needs: plan
+    if: &candidate needs.plan.outputs.new == 'true' || (github.event_name == 'workflow_dispatch' && inputs.rehearse)
+    uses: ./.github/workflows/ci.yml
   build:
     needs: plan
-    if: github.event_name != 'workflow_run' || needs.plan.outputs.new == 'true'
+    if: *candidate
     # The oldest runner with a new enough Clang, so the programs start on more distributions.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -78,13 +79,19 @@ jobs:
           # The names stay the same so releases/latest/download always works.
           tar -C release --owner=0 --group=0 -czf "release/blood-3d-linux-x86_64.tar.gz" "blood-3d"
           cd release && sha256sum -- *.tar.gz | tee SHA256SUMS.txt
-      - name: Start the packages without Blood
+      - name: Check the extracted package without Blood
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           mkdir "$RUNNER_TEMP/home" "$RUNNER_TEMP/a project"
           cd "$RUNNER_TEMP/a project"
           tar -xzf "$GITHUB_WORKSPACE/release/blood-3d-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/home"
           clean=(env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/home")
-          setup=("${clean[@]}" "$RUNNER_TEMP/home/blood-3d/blood-3d" install-mcp)
+          cli=("${clean[@]}" "$RUNNER_TEMP/home/blood-3d/blood-3d")
+          [[ $("${cli[@]}" --version) == "blood-3d $VERSION" ]]
+          cp "$GITHUB_WORKSPACE/games/starter/scene.json" .
+          "${cli[@]}" validate scene.json
+          setup=("${cli[@]}" install-mcp)
           "${setup[@]}" --clients codex claude agy opencode
           "${setup[@]}" --check
           "${setup[@]}" --uninstall
@@ -101,8 +108,8 @@ jobs:
           include-hidden-files: true
   publish:
     # Only this job can write, and it runs no project code.
-    if: github.event_name == 'workflow_run'
-    needs: [plan, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.new == 'true'
+    needs: [plan, verify, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -122,6 +129,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
+          # A newer main push has its own plan. Never tag a superseded build.
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          [[ $head == "$GITHUB_SHA" ]] || { echo "::error::main moved during verification"; exit 1; }
           flags=(--target "$GITHUB_SHA" --title "Blood 3D $VERSION")
           if [[ $VERSION == *-* ]]; then flags+=(--prerelease); fi
           tail -n +2 .github/release-notes.md > notes.md
