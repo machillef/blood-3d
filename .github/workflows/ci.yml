@@ -62,20 +62,21 @@ jobs:
           # Content-addressed objects only. Workspace stores hold test verdicts, so leave them out.
           path: ~/.cache/blood/objs
           key: blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}${{ matrix.part }}-${{ hashFiles('**/*.blood', '**/package.lock', 'tools/cc') }}
-          # Extended jobs rarely run on main. Seed them from the external game
-          # or Starter on the base branch when their own cache is missing.
+          # Extended jobs rarely run on main. Fall back to the external
+          # game's objects, preferring the job that also builds WebAssembly.
           restore-keys: |
             blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}${{ matrix.part }}-
             blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-consumerbundle-
-            blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-smokewebgl-
+            blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-consumer
       - &build-deps
         name: Install missing build and display dependencies
         env:
           PART: ${{ matrix.part }}
         run: |
           packages=()
-          command -v wasm-ld >/dev/null || packages+=(lld)
-          test -f /usr/include/X11/Xlib.h || packages+=(libx11-dev)
+          if [[ "$GITHUB_JOB" != native ]] && ! command -v wasm-ld >/dev/null; then packages+=(lld); fi
+          # Both host jobs drive Chrome without linking a native executable.
+          if [[ "$PART" != host && ! -f /usr/include/X11/Xlib.h ]]; then packages+=(libx11-dev); fi
           case "$PART" in
             program|windows) packages+=(libasound2t64 mesa-vulkan-drivers) ;;
           esac
