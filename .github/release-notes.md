@@ -1,8 +1,8 @@
-# 0.1.4
+# 0.1.5
 
-- The CLI and MCP server now compute replay fingerprints from the actions in the report. A live turn records the full input history, including earlier turns. Tool names and arguments are unchanged.
-- The starter game supports touch controls. The browser engine, build tools and tests now share more code in Blood, including animation sampling and rendering.
-- Blood Studio has moved to [Bloodpose](https://github.com/machillef/bloodpose). This release ships the Linux CLI and its built-in MCP server. Download the model viewer separately.
+- Run `blood-3d audit model.glb --preset web` or call `audit` over MCP to check the original GLB before import. The new `source` report includes issue codes, locations and counts, even when the loader rejects the model.
+- The `model` skill explains how to check `source.errors`, `source.partial` and `source.cut` separately from engine budgets. Tool arguments, scene audits and the meaning of `pass` are unchanged.
+- The Linux CLI includes [Needle's glTF validator](https://github.com/needle-tools/blood-3d-formats/tree/743b8de1b84009b2f185819ad72fe412a41a4245). It works offline. No validator is added to the game runtime.
 - Built with Blood 0.0.28.
 
 To update the MCP server, install again and reconnect your agent. This leaves your game's pinned engine and source files unchanged.
