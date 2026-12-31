@@ -181,6 +181,7 @@ priv fn touch_starter(mut p: Page) needs { std.sys.Host } fails { Fault } {
 
 @tag("program")
 @tag("host")
+@tag("smoke")
 test "host: sound follows a hidden page and a lost graphics context" {
     provide { std.sys.Host } { in_browser("sound", STARTER, .Sound)? }
 }
@@ -433,26 +434,28 @@ priv fn live_walk(mut p: Page) needs { std.sys.Host } fails { Fault } {
 
 @tag("program")
 @tag("host")
+@tag("smoke")
 test "host: the mixer keeps its voices, ducks and mutes" {
-    provide { std.sys.Host } { in_browser("mixer", "web/host/index.html", .Mixer)? }
+    provide { std.sys.Host } { in_browser("mixer", STARTER, .Mixer)? }
+}
+/// A 100 ms mono pulse train, shared by the offline mixer and the external game.
+fn mixer_wave() -> Vec<u8> {
+    let pcm = std.bytes.Bytes.new()
+    pcm.push_bytes("RIFF"); pcm.push_u32_le(9636); pcm.push_bytes("WAVEfmt "); pcm.push_u32_le(16)
+    pcm.push_u16_le(1); pcm.push_u16_le(1); pcm.push_u32_le(48000); pcm.push_u32_le(96000)
+    pcm.push_u16_le(2); pcm.push_u16_le(16); pcm.push_bytes("data"); pcm.push_u32_le(9600)
+    for i in 0..4800u64 { pcm.push_u16_le(if i % 64 < 32 { 1000 } else { 64536 }) }
+    (move pcm).into_vec()
 }
 // The host imports with a synthetic bank on an offline audio clock.
 priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
-    let host = ""
-    for name in ["gl.js", "host.js"] { host.push(std.text.from_utf8_lossy(on_disk(try std.sys.Fs.read("web/host/$name"))?)) }
-    let game = on_disk(try std.sys.Fs.read("dist/starter/game.wasm"))?
-    let encoded = std.enc.base64_str(game.view_of(), std.enc.Base64.Standard)
-    // Without its last call the host defines everything and starts nothing.
-    let page = std.text.from_utf8_lossy(p.html)
-    let at_script = page.find("<script") ?? page.len()
-    p.b.open(p.url, "", std.bytes.of_str("${page[0..at_script]}<script>window.__mixerWasm = \"$encoded\";</script><script>${host.split("boot().catch")[0]}</script>"))?
-    let mix = p.b.evaluate(r##"async () => {
-        // 100 ms of mono PCM with distinct files so decodeAudioData can detach each input.
-        const wav = new Uint8Array(44 + 9600), view = new DataView(wav.buffer);
-        wav.set(enc.encode("RIFF....WAVEfmt ....................data"));
-        for (const [i, n] of [[4, 9636], [16, 16], [24, 48000], [28, 96000], [40, 9600]]) view.setUint32(i, n, true);
-        for (const [i, n] of [[20, 1], [22, 1], [32, 2], [34, 16]]) view.setUint16(i, n, true);
-        for (let i = 0; i < 4800; i++) view.setInt16(44 + 2*i, 1000*Math.sin(i/10), true);
+    // Use the actual offline host and its Wasm. Only replace automatic startup.
+    let page = std.text.from_utf8_lossy(p.html).replace("<script type=\"module\">", "<script>")
+    let boot = page.find("boot().catch") ?? page.len()
+    p.b.open(p.url, "", std.bytes.of_str("${page[0..boot]}</script>"))?
+    let mix = p.b.evaluate(r##"async encoded => {
+        await loadBundle();
+        const wav = b64ToBytes(encoded);
         const sounds = { low: { priority: 1 }, legacy: { polyphony: 0 }, loud: { cooldown: 0, priority: 90, polyphony: 32 },
             cue: { cooldown: 0, priority: 100, polyphony: 1, duck: 12, bus: "ui" } };
         bank = { manifest: { sounds, music: { loop: {} } }, files: {} };
@@ -462,7 +465,6 @@ priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
         }
         sounds.cue.files.push({ file: "other" });
         bank.files.other = wav.slice();
-        await loadWasm(b64ToBytes(window.__mixerWasm));
         await decodeBank();
         window.AudioContext = class extends OfflineAudioContext {
             constructor() { super(2, 48000, 48000); }
@@ -507,7 +509,7 @@ priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
         const pcm = (await done).getChannelData(0), peak = (start, end) => Math.max(...pcm.slice(start, end).map(Math.abs));
         return { heard, voices: ids.length, cues: ids.filter(id => id === "cue").length, legacy: ids.includes("legacy"), rate, changed: cue.buffer !== first,
             duck, recovery, level, muted: peak(0, 2200), audible: peak(3000, 4800), sfx: peak(24000, 32000) };
-    }"##, .Null, p.b.within(60))?
+    }"##, text(std.enc.base64_str(mixer_wave(), std.enc.Base64.Standard)), p.b.within(60))?
     expects(mix, "{'heard':{'legacy':1,'loud':31,'cue':2},'voices':32,'cues':1,'legacy':false,'rate':0.875,'muted':0,'changed':true}")?
     let of: fn(std.json.Value, str) -> f64 = { m, key => as_num(at(m, key)) }
     ensure(at(mix, "heard").len() == 3 && of(mix, "duck") < 0.26 && of(mix, "recovery") > 0.99 && (of(mix, "level") - 0.5).abs() < 0.001 && of(mix, "audible") > 0.001 && of(mix, "sfx") < 0.00001, mix.encode())?
@@ -820,6 +822,7 @@ priv fn probe(mut p: Page) needs { std.sys.Host } fails { Fault } {
     p.b.click(place)?
     let pool = p.step(2)?
     expects(pool, "{'game':{'focused':false}}")?
+    expects(p.run("return b.sound()")?, "{'loaded':1,'heard':{'focus':1}}")?
     ensure(word(pool, "hash") != start, "The lens changed nothing")?
     let _ = p.run("check(!$('.wbar[data-track]'), 'A bar stayed')")?
     p.web_check("await checkWater(page)", ldr)?
