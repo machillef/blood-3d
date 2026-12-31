@@ -15,7 +15,7 @@ class NewGame(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.copy = Path(folder.name)
         (self.copy / "tools").mkdir()
-        for name in ("tools/new-game.sh", "tools/build.sh", "workspace.blood"):
+        for name in ("tools/new-game.sh", "tools/new-game.blood", "tools/build.sh", "workspace.blood"):
             shutil.copy(ROOT / name, self.copy / name)
         shutil.copytree(ROOT / "games" / "starter", self.copy / "games" / "starter")
 
