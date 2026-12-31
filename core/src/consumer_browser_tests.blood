@@ -155,6 +155,83 @@ fn consumer_trace(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.tes
     let energies = [whole(at(f, "game"), "energy", 0) for f in first_frames]
     std.test.assert_msg(word(first_last, "banner") == "Vent now" && energies == [12u64, 12, 12, 7] && at(at(first_last, "game"), "pressure").as_bool() == .Some(true) && at(at(second_last, "game"), "pressure").as_bool() != .Some(true), first.encode())
 }
+const CONSUMER_KEYS: str = "60 a, 125 w, 125 d, 125 s"
+const CONSUMER_COMPARE: [str; 2] = ["python3", "engine/tools/compare-frames.py"]
+fn consumer_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dst)?
+    for e in std.fs_ops.walk_dir(src)? {
+        let to = std.path.join(dst, std.path.relative(src, e.path))
+        if e.is_dir {
+            std.sys.Fs.make_dir_all(to)?
+        } else {
+            let _ = std.sys.Fs.copy_file(e.path, to)?
+        }
+    }
+}
+fn consumer_compare(b: ConsumerBench, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let all: Vec<str> = [CONSUMER_COMPARE[1].clone()]
+    all.append_move(args.to_vec())
+    b.spawn(CONSUMER_COMPARE[0], all)?
+}
+fn consumer_compare_fails(b: ConsumerBench, args: [str], says: str) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let o = consumer_compare(b, args)?
+    std.test.assert_msg(!(o.status is std.sys.Exit.Code { code: 0 }) && o.stderr.contains(says), "${o.stdout}${o.stderr}")
+}
+fn consumer_play(b: ConsumerBench, won: std.json.Value) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let page = "${b.dir}/dist/probe.html"
+    let original = std.sys.Fs.read(page.clone())?
+    let _ = b.expect(b.program, ["capture", "dist/probe.html", "build/run", "--keys", CONSUMER_KEYS.clone(), "--native", "build/probe", "--at", "0,60,185,310,435"])?
+    let report = js(consumer_text("${b.dir}/build/run/report.json")?)
+    let frames = items(at(report, "frames"))
+    std.test.assert_msg(word(report, "htmlSha256") == consumer_sha(original) && word(report, "nativeSha256") == consumer_sha(std.sys.Fs.read("${b.dir}/build/probe")?) && word(report, "replaySha256") == consumer_sha(std.bytes.of_str(CONSUMER_KEYS)) && at(report, "checkpointSha256").is_null() && same_json(at(report, "sceneSizes"), quoted("[[2560,1440],[2560,1440],[2560,1440],[2560,1440],[2560,1440]]")), report.encode())
+    std.test.assert_msg(word(report, "quality") == "ultra" && at(report, "cameraMatch").as_bool() == .Some(true) && at(report, "nativeMatch").as_bool() == .Some(true) && same_json(at(frames[frames.len() - 1], "game"), won), report.encode())
+    std.sys.write_text(page.clone(), "stale")?
+    let played = b.call("play", quoted("{'keys':'60 a, 125 w, 125 d, 125 s','at':[0,60,185,310,435],'inspect':'hero','pairs':true,'cue':'phase','panel':{'name':'menu','when':'won','contains':'Victory'}}"))?
+    let played_frames = items(at(played, "frames"))
+    let seq = at(played, "sequence")
+    std.test.assert_msg(word(played, "input") == "script" && same_json(at(played_frames[played_frames.len() - 1], "game"), won), played.encode())
+    std.test.assert_msg(word(seq, "html_sha256") == consumer_sha(std.sys.Fs.read(page.clone())?) && word(seq, "replay_sha256") == word(report, "replaySha256"), played.encode())
+    let actors = merged(at(seq, "actors"), obj().put("signal", quoted("{'node':'hero','field':'phase','when':'play'}")).done())
+    let reviewed = b.call("sequence", merged(seq, obj().put("actors", actors).done()))?
+    std.test.assert_msg(at(reviewed, "errors").as_u64() == .Some(0) && at(at(reviewed, "actors"), "samples").as_u64() == .Some(5), reviewed.encode())
+    std.test.assert_msg((at(at(at(at(reviewed, "actors"), "cue"), "weakest"), "changedPixels").as_u64() ?? 0) > 0 && (at(at(at(at(reviewed, "actors"), "signal"), "least"), "matched").as_u64() ?? 0) > 0, reviewed.encode())
+    let action_args = "[{'key':'a','ticks':60},{'key':'w','ticks':125},{'key':'d','ticks':125},{'key':'s','ticks':125},{'click':'Play again','ticks':1},{'move':[640,360],'ticks':1},{'pointer':[640,360],'ticks':1}]"
+    let live = b.cli(["play", "--actions", quoted(action_args).encode(), "--trace"])?
+    let live_trace = at(live, "trace")
+    for key in ["seed", "commands", "notices", "damage"] {
+        std.test.assert_msg(word(live_trace, key) == "unknown", live.encode())
+    }
+    let live_frames = items(at(live, "frames"))
+    std.test.assert_msg(word(at(at(live_trace, "coverage"), "commands"), "status") == "unknown" && word(live, "input") == "page" && same_json(at(live_frames[4], "game"), won), live.encode())
+    std.test.assert_msg(std.slice.any(items(at(live_frames[4], "controls")), { c => word(c, "name").starts_with("Play again") && at(c, "disabled").as_bool() != .Some(true) }), live.encode())
+    expect_json(at(live_frames[5], "game"), "{'phase':'play','gems':0}")
+    std.test.assert_msg(word(live_frames[live_frames.len() - 1], "recipient") == "gl" && word(at(live, "sequence"), "report") != word(seq, "report"), live.encode())
+    let preview_args = merged(at(live, "sequence"), obj().put("preview", count(435)).done())
+    let preview = b.mcp_env([("sequence", preview_args)])?[0]
+    let preview_content = items(at(preview, "content"))
+    std.test.assert_msg(preview_content.len() > 1 && word(preview_content[1], "mimeType") == "image/jpeg", preview_content[0].encode())
+    consumer_copy_tree("${b.dir}/build/run", "${b.dir}/build/before")?
+    let matched = ["build/before", "build/run", "--limit", "0", "--matched"]
+    let ran = consumer_compare(b, matched)?
+    std.test.assert_msg(ran.status == std.sys.Exit.Code { code: 0 }, "${ran.stdout}${ran.stderr}")
+    for (key, other) in [("replaySha256", text("a".repeat(64))), ("checkpointSha256", text("c".repeat(64))), ("renderer", text("other")), ("quality", text("low")), ("sceneSizes", quoted("[[640,360],[640,360],[640,360],[640,360],[640,360]]"))] {
+        std.sys.write_text("${b.dir}/build/run/report.json", merged(report, obj().put(key.clone(), other.clone()).done()).encode())?
+        consumer_compare_fails(b, ["build/before", "build/run", "--limit", "0", "--matched", "--art"], "matching $key")?
+    }
+    let altered_frames: Vec<std.json.Value> = items(at(report, "frames"))
+    altered_frames[1] = merged(altered_frames[1], obj().put("sprite_hash", text("0123456789abcdef")).done())
+    std.sys.write_text("${b.dir}/build/run/report.json", merged(report, obj().put("frames", list(altered_frames)).done()).encode())?
+    consumer_compare_fails(b, ["build/before", "build/run", "--limit", "0"], "frame 1 has a different sprite hash")?
+    let _ = b.expect(b.program, ["capture", "dist/probe.html", "build/run", "--keys", CONSUMER_KEYS.clone(), "--states", "--at", "0,60,185,310,435", "--motion", "reduced", "--quality", "medium", "--native", "build/probe"])?
+    let reduced = js(consumer_text("${b.dir}/build/run/report.json")?)
+    let reduced_frames = items(at(reduced, "frames"))
+    std.test.assert_msg(word(reduced, "quality") == "medium" && word(reduced, "motion") == "reduced" && at(reduced, "nativeMatch").as_bool() == .Some(true) && at(reduced, "cameraMatch").as_bool() == .Some(true), reduced.encode())
+    std.test.assert_msg(std.slice.all(reduced_frames, { f => at(f, "reducedMotion").as_bool() == .Some(true) }), reduced.encode())
+    let reduced_games = list([at(f, "game") for f in reduced_frames])
+    let original_games = list([at(f, "game") for f in frames])
+    std.test.assert_msg(same_json(reduced_games, original_games), reduced.encode())
+    consumer_compare_fails(b, ["build/before", "build/run", "--limit", "0"], "was not captured in this run")?
+}
 @tag("program")
 @tag("consumer_browser")
 @tag("consumer_explore")
@@ -176,5 +253,16 @@ test "consumer browser: trace" {
         let _ = consumer_browser_setup(b)?
         consumer_probe_setup(b)?
         consumer_trace(b)?
+    }
+}
+@tag("program")
+@tag("consumer_browser")
+@tag("consumer_play")
+test "consumer browser: play" {
+    provide { std.sys.Host } {
+        let b = consumer_bench()?
+        defer b.clear()
+        let won = consumer_browser_setup(b)?
+        consumer_play(b, at(won, "game"))?
     }
 }
