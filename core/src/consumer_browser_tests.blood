@@ -2,9 +2,10 @@
 namespace b3d
 fn consumer_browser_setup(mut b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let _ = consumer_project(b)?
-    // Match play_vars after restore so the first play can repack an existing page.
-    b.vars.insert("BLOOD_OFFLINE", "1")
+    // The fresh checkout is already pinned. The CLI build fetches its packages.
     let _ = b.expect("${b.dir}/build.sh", ["cli"])?
+    // Match play_vars before building the page so the first play can repack it.
+    b.vars.insert("BLOOD_OFFLINE", "1")
 }
 fn consumer_path(b: ConsumerBench, path: str) -> str {
     if path.starts_with("/") { path.clone() } else { std.path.join(b.dir, path) }
@@ -379,7 +380,8 @@ fn consumer_live_run(b: ConsumerBench, mut l: ConsumerLive, won: std.json.Value,
     std.test.assert_msg((mistake.as_str() ?? "").contains("Expected one visible button") && same_json(at(again, "live"), quoted("{'from':435,'tick':436,'restarted':true,'same':true}")), "${mistake.encode()} ${again.encode()}")
     let back = l.play(list([steps[2].clone(), steps[3].clone()]), quoted("{'from':185}"))?
     std.test.assert_msg(same_json(at(back, "live"), quoted("{'from':185,'tick':435,'restarted':true,'same':true}")) && same_json(at(items(at(back, "frames"))[items(at(back, "frames")).len() - 1], "game"), won), back.encode())
-    let _ = l.play(list([quoted("{'ticks':1}")]), quoted("{'from':185}"))?
+    // The rewind above already sampled tick 185 with the original scene.
+    assert same_json(at(items(at(back, "frames"))[0], "game"), at(second_frames[second_frames.len() - 1], "game"))
     let other = consumer_live_scene(b, mut l)?
     let changed_scene = l.play(list([steps[2].clone(), steps[3].clone()]), quoted("{'from':185}"))?
     std.test.assert_msg(at(at(other, "live"), "same").as_bool() == .Some(false) && same_json(at(items(at(other, "frames"))[0], "game"), at(second_frames[second_frames.len() - 1], "game")) && at(at(changed_scene, "live"), "same").as_bool() == .Some(false), "${other.encode()} ${changed_scene.encode()}")
@@ -480,15 +482,23 @@ test "consumer browser: play" {
         consumer_play(b, at(won, "game"))?
     }
 }
+fn consumer_host(part: ProbePart) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let b = consumer_bench()?
+    defer b.clear()
+    consumer_project(b)?
+    consumer_probe_setup(b)?
+    let name = if part is .Session { "probe-session" } else { "probe" }
+    in_browser(name, "${b.dir}/dist/probe.html", .Probe(part.clone()))?
+}
 @tag("program")
 @tag("consumer_browser")
 @tag("consumer_host")
-test "consumer browser: host" {
-    provide { std.sys.Host } {
-        let b = consumer_bench()?
-        defer b.clear()
-        consumer_project(b)?
-        consumer_probe_setup(b)?
-        in_browser("probe", "${b.dir}/dist/probe.html", .Probe)?
-    }
+test "consumer browser: host inspection and presets" {
+    provide { std.sys.Host } { consumer_host(.Presets)? }
+}
+@tag("program")
+@tag("consumer_browser")
+@tag("consumer_host_session")
+test "consumer browser: host session" {
+    provide { std.sys.Host } { consumer_host(.Session)? }
 }

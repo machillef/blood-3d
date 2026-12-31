@@ -14,7 +14,7 @@ Check the run's commit before using its results. A merge with an already
 tagged version only checks the version, so it gives no test result for `main`.
 
 CI runs the engine tests, both fresh external consumers, both Starter smoke
-groups, eight Chrome scenarios and two native groups in parallel. These same
+groups, nine Chrome scenarios and two native groups in parallel. These same
 checks are required to [publish a release](#publish-a-release). They use
 SwiftShader, software Vulkan and Xvfb. Blender round trips require a separate
 installation. Only the hardware capture below needs a gaming desktop.
@@ -212,7 +212,7 @@ tools/build.sh test core/src/window_tests.blood --timeout 600
 
 `play`, `capture` and the browser tests use Chrome or Chromium. Set
 `B3D_CHROME` to choose the executable. The live and shared browser tests
-also use Xvfb and xdotool. Desktop Chrome can use
+also use Xvfb. The shared test needs xdotool for real input. Desktop Chrome can use
 `B3D_HEADED=1` with a display. Headless defaults to SwiftShader.
 Record the renderer from the report when comparing runs.
 
@@ -223,8 +223,8 @@ BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blo
 ```
 
 Replace `consumer_play` with `consumer_explore`, `consumer_timing`, `consumer_live`, `consumer_share`,
-`consumer_trace`, `consumer_trace_events` or `consumer_host` for the other CI jobs.
-Each builds a fresh external game. `tools/verify --pre-pr --browser` runs all eight
+`consumer_trace`, `consumer_trace_events`, `consumer_host` or `consumer_host_session` for the other CI jobs.
+Each builds a fresh external game. `tools/verify --pre-pr --browser` runs all nine
 plus the headless checks and smoke.
 
 The trace jobs each start their own MCP session. `consumer_trace` holds the
@@ -250,13 +250,16 @@ the first draw after a WebGL context reset.
   generated scenes and the starter Wasm to sample the displayed pixels.
 - `consumer_play` compares the generated game with native at five
   offsets. It also checks that a state-only run cannot reuse old PNGs.
-  Both trace jobs and `consumer_host` use [a small fixture](../tests/probe.blood)
+  Both trace jobs and the two host jobs use [a small fixture](../tests/probe.blood)
   with a generated `focus.wav` and `sounds/manifest.json` from
   [the consumer setup](../core/src/consumer_browser_tests.blood) and the same
   public entry points. A button changes focus. A pointer projected onto
   the deck creates a shock wave and a checkpoint. The test uses the
   real scene, a generated textured GLB, lights, a silhouette and water.
-  The browser must support context loss.
+  `consumer_host` checks inspection, resizing and presets. `consumer_host_session`
+  starts at the same tick-zero Ultra settings and checks the lens, water,
+  context recovery, Auto, impacts, replay and saving. The standalone `probe`
+  tag still runs both halves in one browser. The browser must support context loss.
 - [The WebGL checks](../tools/web-checks.mjs) can also run in downstream
   Playwright tests at 1280×720 in `#manual`. The comments describe each
   required scene. `checkImpact` takes a point in viewport pixels and the
