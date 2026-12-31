@@ -32,6 +32,7 @@ priv const PROBE: i32 = 14
 priv const HALF_DEPTH: i32 = 15
 priv const LOOK: i32 = 16
 priv const AGX_SLOT: u32 = 2147483647
+priv const SPRITE_SLOT: u32 = 2147483646
 priv const MIRROR: i32 = 17
 priv const CLOUDS: i32 = 18
 priv const HAZE: i32 = 19
@@ -69,68 +70,32 @@ priv const GL_COMPARE_REF_TO_TEXTURE: u32 = 0x884E
 priv const JOINT_IDENTITY: [f32; 12] = [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0]
 priv const WHITE_PIXEL: [u8; 4] = [255,255,255,255]
 
-@derive(Copy)
-priv struct Caps {
-    full: bool
-    half: bool
-    aniso: bool
-    max_aniso: u32
-    max_side: i32
-}
-
-priv fn caps_from(raw: u64) -> Caps {
-    let full = (raw & 1u64) != 0
-    let half = (raw & 2u64) != 0
-    let aniso = (raw & 4u64) != 0
-    let max_aniso = if aniso { std.num.min(((raw >> 8u64) & 255u64).to_u32(), 8) } else { 1 }
-    let max_tex = ((raw >> 16u64) & 65535u64).to_i32()
-    let max_w = ((raw >> 32u64) & 65535u64).to_i32()
-    let max_h = ((raw >> 48u64) & 65535u64).to_i32()
-    Caps { full, half, aniso, max_aniso, max_side: std.num.min(max_tex, std.num.min(max_w, max_h)) }
-}
-
-priv fn caps() -> Caps needs { Gl } { caps_from(Gl.caps()) }
-
-priv fn float_bits() -> i32 needs { Gl } {
-    let c = caps()
-    if c.full { 32 } else if c.half { 16 } else { 0 }
-}
-
 priv struct TargetLayout {
-    color_format: u32
-    levels: u32
-    min_filter: u32
-    mag_filter: u32
-    wrap: u32
-    compare_mode: u32
-    compare_func: u32
-    primary_point: u32
-    depth_format: u32
-    depth_filter: u32
-    depth_point: u32
-    depth_wrap: u32
-    share_color: i32
-    borrow_depth: i32
-    borrow_point: u32
+    color_format: u32 = 0
+    levels: u32 = 1
+    min_filter: u32 = GL_LINEAR
+    mag_filter: u32 = GL_LINEAR
+    wrap: u32 = GL_CLAMP_TO_EDGE
+    compare_mode: u32 = 0
+    compare_func: u32 = 0
+    primary_point: u32 = GL_COLOR_ATTACHMENT0
+    depth_format: u32 = 0
+    depth_filter: u32 = GL_NEAREST
+    depth_point: u32 = GL_DEPTH_ATTACHMENT
+    share_color: i32 = -1
+    borrow_depth: i32 = -1
+    borrow_point: u32 = GL_DEPTH_STENCIL_ATTACHMENT
 }
 
 priv fn target_layout(kind: i32, full: bool, half: bool) -> TargetLayout {
     if kind == SHADOW || kind == CUBES {
         return TargetLayout {
-            color_format: 0, levels: 1, min_filter: GL_LINEAR, mag_filter: GL_LINEAR, wrap: GL_CLAMP_TO_EDGE,
             compare_mode: GL_COMPARE_REF_TO_TEXTURE, compare_func: LEQUAL, primary_point: GL_DEPTH_ATTACHMENT,
-            depth_format: GL_DEPTH_COMPONENT24, depth_filter: 0, depth_point: 0, depth_wrap: 0,
-            share_color: -1, borrow_depth: -1, borrow_point: 0
+            depth_format: GL_DEPTH_COMPONENT24
         }
     }
-    if kind == OVERLAY {
-        return TargetLayout {
-            color_format: 0, levels: 0, min_filter: 0, mag_filter: 0, wrap: 0,
-            compare_mode: 0, compare_func: 0, primary_point: 0,
-            depth_format: 0, depth_filter: 0, depth_point: 0, depth_wrap: 0,
-            share_color: SCENE, borrow_depth: -1, borrow_point: 0
-        }
-    }
+    if kind == OVERLAY { return TargetLayout { share_color: SCENE } }
+    // Keep headroom with sRGB companding when neither float extension exists.
     let has_float = full || half
     let rgba = if has_float { GL_RGBA16F } else { GL_SRGB8_ALPHA8 }
     let format = if kind == MIRROR || kind == FOCUS_BASE || kind == FOCUS || kind == LOCAL || kind == FACES || kind == BOTTOM { rgba }
@@ -148,26 +113,16 @@ priv fn target_layout(kind: i32, full: bool, half: bool) -> TargetLayout {
     let levels = if kind == FACES { 5 } else { 1 }
     let min_filter = if levels > 1 { GL_LINEAR_MIPMAP_LINEAR } else { filter }
     let wrap = if kind == CLOUDS || kind == LATTICE { GL_REPEAT } else { GL_CLAMP_TO_EDGE }
-    let depth_format = 0u32
-    let depth_filter = 0u32
-    let depth_point = 0u32
+    let p = TargetLayout { color_format: format, levels, min_filter, mag_filter: filter, wrap }
     if kind == SCENE {
-        depth_format = GL_DEPTH24_STENCIL8
-        depth_filter = GL_NEAREST
-        depth_point = GL_DEPTH_STENCIL_ATTACHMENT
+        p.depth_format = GL_DEPTH24_STENCIL8
+        p.depth_point = GL_DEPTH_STENCIL_ATTACHMENT
     } else if kind == MIRROR || kind == FACES || kind == BOTTOM {
-        depth_format = GL_DEPTH_COMPONENT24
-        depth_filter = GL_NEAREST
-        depth_point = GL_DEPTH_ATTACHMENT
+        p.depth_format = GL_DEPTH_COMPONENT24
+    } else if kind == OWNERS {
+        p.borrow_depth = SCENE
     }
-    let borrow_depth = if kind == OWNERS { SCENE } else { -1 }
-    let borrow_point = if kind == OWNERS { GL_DEPTH_STENCIL_ATTACHMENT } else { 0 }
-    TargetLayout {
-        color_format: format, levels, min_filter, mag_filter: filter, wrap,
-        compare_mode: 0, compare_func: 0, primary_point: GL_COLOR_ATTACHMENT0,
-        depth_format, depth_filter, depth_point, depth_wrap: GL_CLAMP_TO_EDGE,
-        share_color: -1, borrow_depth, borrow_point
-    }
+    p
 }
 
 priv struct TextureLayout {
@@ -178,26 +133,24 @@ priv struct TextureLayout {
     aniso: u32
 }
 
-priv fn texture_layout(data: u32, levels: u32, aniso: bool, max_aniso: u32) -> TextureLayout {
+priv fn texture_layout(data: u32, levels: u32, max_aniso: u32) -> TextureLayout {
     TextureLayout {
         format: if data == 1 { GL_RGBA8 } else { GL_SRGB8_ALPHA8 },
         min_filter: if levels > 1 { GL_LINEAR_MIPMAP_LINEAR } else { GL_LINEAR },
         mag_filter: GL_LINEAR,
         wrap: GL_REPEAT,
-        aniso: if aniso && levels > 1 && data != 2 { max_aniso } else { 0 }
+        aniso: if levels > 1 && data != 2 { std.num.min(8, max_aniso) } else { 0 }
     }
 }
 
 priv fn init_resources() needs { Gl } {
     Gl.init_sampler(GL_NONE, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE)
-    Gl.init_white(GL_RGBA8, GL_LINEAR, GL_LINEAR, GL_REPEAT, GL_REPEAT, WHITE_PIXEL)
+    upload_image(0, 1, 1, 1, 1, WHITE_PIXEL)
     Gl.init_joints(GL_RGBA32F, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, JOINT_IDENTITY)
-    Gl.init_sprite(GL_RGBA8, 1, GL_LINEAR, GL_LINEAR, GL_REPEAT, 0)
 }
 
 priv fn upload_image(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) needs { Gl } {
-    let c = caps()
-    let p = texture_layout(data, levels, c.aniso, c.max_aniso)
+    let p = texture_layout(data, levels, Gl.max_aniso())
     Gl.upload_texture(slot, p.format, w, h, levels, p.min_filter, p.mag_filter, p.wrap, p.aniso, pixels)
 }
 
@@ -269,7 +222,7 @@ pub fn Progs.compile() -> Progs needs { Gl } {
         cutout: Gl.program("cutout", PART_VS, SHADOW_FS)
         floor: Gl.program("floor", FLOOR_VS, FLOOR_FS.replace("#include_light", light))
         floor_depth: Gl.program("floor_depth", FLOOR_VS, DEPTH_FS)
-        half_depth: Gl.program("half_depth", POST_VS, HALF_DEPTH_FS.replace("#include_lens", if float_bits() == 16 { "#define HALF_ONLY\n$LENS" } else { LENS }))
+        half_depth: Gl.program("half_depth", POST_VS, HALF_DEPTH_FS.replace("#include_lens", if Gl.float_bits() == 16 { "#define HALF_ONLY\n$LENS" } else { LENS }))
         contact: Gl.program("contact", POST_VS, CONTACT_FS.replace("#include_lens", LENS))
         bilateral: Gl.program("bilateral", POST_VS, BILATERAL_FS.replace("#include_lens", LENS))
         probe: Gl.program("probe", POST_VS, PROBE_FS.replace("#include_room",""))
@@ -288,7 +241,21 @@ pub fn Progs.compile() -> Progs needs { Gl } {
 pub layer WebGlUpload: b3d.Gpu needs { Gl } {
     fn open(shader: str) -> str fails { b3d.Fault } { let _ = shader; "webgl2" }
     fn geometry(verts: [u32], index: [u32]) fails { b3d.Fault } {
-        Gl.upload_streams(verts, index)
+        // pack_live puts the five pose words first, then nine material words.
+        // Each attribute has a width, scalar type, conversion, stride and byte offset.
+        let surface = (verts.len() / b3d.STRIDE * 20).to_u32()
+        let (float, byte, unsigned) = (0x1406u32, 0x1400u32, 0x1401u32)
+        let (normalized, integer) = (1u32, 2u32)
+        Gl.upload_streams(verts, index, [
+            3, float, 0, 20, 0,
+            3, float, 0, 36, surface,
+            2, float, 0, 36, surface + 12,
+            4, unsigned, normalized, 36, surface + 20,
+            4, unsigned, integer, 20, 12,
+            4, unsigned, normalized, 20, 16,
+            4, byte, normalized, 36, surface + 24,
+            2, float, 0, 36, surface + 28
+        ])
     }
     fn forget() fails { b3d.Fault } { Gl.reset_resources() }
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { b3d.Fault } {
@@ -559,7 +526,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     let h = (out_h.to_f32()*zoom).round().to_i32()
     // Use the same linear range for opaque, transparent, sky and premultiplied
     // particles. An sRGB attachment preserves shadow detail on fixed-point GPUs.
-    let hdr = float_bits() > 0
+    let hdr = Gl.float_bits() > 0
     let v = View { w, h, out_w, out_h, footprint: (2.0*zoom).to_i32(), clouds: air.clouds, drift: (tick % 72000).to_f64() / 72000.0, map: shadow_res, quality, debug: view, sun_size,
         store: if !hdr && (view == 0 || view == 6 || view == 7) { 0.25 } else { 1.0 }
         probe: if quality >= 1 { air.probe } else { 0.0 }
@@ -1079,16 +1046,17 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
 
 priv fn bind_target(kind: i32, w: i32, h: i32) needs { Gl } {
     if kind == 0 { Gl.target_default(); return }
-    if kind == OVERLAY { bind_target(SCENE, w, h) }
-    let c = caps()
-    let p = target_layout(kind, c.full, c.half)
-    let prev = Gl.target_size(kind)
-    let pw = ((prev >> 32u64) & 0xffffffffu64).to_i32()
-    let ph = (prev & 0xffffffffu64).to_i32()
-    let reduced = Gl.canvas_auto() && prev != 0u64 && w <= pw && h <= ph
-    Gl.target_plan(kind, w, h, p.color_format, p.levels, p.min_filter, p.mag_filter, p.wrap,
+    if Gl.bind_cached(kind, w, h) { return }
+    let bits = Gl.float_bits()
+    let p = target_layout(kind, bits == 32, bits == 16)
+    if p.share_color >= 0 {
+        bind_target(p.share_color, w, h)
+        Gl.overlay(kind, p.share_color)
+        return
+    }
+    Gl.target_plan(kind, w, h, [p.color_format, p.levels, p.min_filter, p.mag_filter, p.wrap,
         p.compare_mode, p.compare_func, p.primary_point, p.depth_format, p.depth_filter,
-        p.depth_point, p.depth_wrap, p.share_color, p.borrow_depth, p.borrow_point, !reduced)
+        p.depth_point, GL_CLAMP_TO_EDGE, p.borrow_point], p.borrow_depth)
 }
 
 priv fn target(kind: i32, w: i32, h: i32) needs { Gl } {

@@ -1,13 +1,7 @@
 namespace b3d_web
 
-test "web gl caps pick the renderer range and anisotropy limit" {
-    let raw = 1u64 | 4u64 | (16u64 << 8) | (8192u64 << 16) | (16384u64 << 32) | (4096u64 << 48)
-    let c = caps_from(raw)
-    assert(c.full && !c.half && c.aniso && c.max_aniso == 8 && c.max_side == 4096)
-    let half = caps_from(2u64 | (4096u64 << 16) | (8192u64 << 32) | (8192u64 << 48))
-    assert(!half.full && half.half && !half.aniso && half.max_aniso == 1 && half.max_side == 4096)
-}
-
+// Run on the VM in tools/verify --smoke. This package links only for Wasm.
+@tag("program")
 test "web gl target layouts keep LDR, half and full float choices" {
     for (kind, ldr, half, full) in [
         (SCENE, GL_SRGB8_ALPHA8, GL_RGBA16F, GL_R11F_G11F_B10F),
@@ -33,6 +27,7 @@ test "web gl target layouts keep LDR, half and full float choices" {
     }
 }
 
+@tag("program")
 test "web gl target layouts keep filters, mips, wraps and depth attachments" {
     for kind in [SHADOW, CUBES] {
         let p = target_layout(kind, false, false)
@@ -64,15 +59,16 @@ test "web gl target layouts keep filters, mips, wraps and depth attachments" {
     assert(overlay.share_color == SCENE && overlay.borrow_depth == -1)
 }
 
+@tag("program")
 test "web gl texture layouts keep format, mip filter and anisotropy rules" {
-    let linear = texture_layout(1, 1, false, 0)
+    let linear = texture_layout(1, 1, 0)
     assert(linear.format == GL_RGBA8 && linear.min_filter == GL_LINEAR && linear.mag_filter == GL_LINEAR)
     assert(linear.wrap == GL_REPEAT && linear.aniso == 0)
-    let srgb = texture_layout(0, 1, true, 8)
+    let srgb = texture_layout(0, 1, 8)
     assert(srgb.format == GL_SRGB8_ALPHA8 && srgb.aniso == 0)
-    let cutout = texture_layout(2, 4, true, 8)
+    let cutout = texture_layout(2, 4, 8)
     assert(cutout.format == GL_SRGB8_ALPHA8 && cutout.min_filter == GL_LINEAR_MIPMAP_LINEAR && cutout.aniso == 0)
-    let mip = texture_layout(1, 4, true, 8)
+    let mip = texture_layout(1, 4, 16)
     assert(mip.format == GL_RGBA8 && mip.min_filter == GL_LINEAR_MIPMAP_LINEAR && mip.aniso == 8)
-    assert(texture_layout(1, 4, false, 1).aniso == 0)
+    assert(texture_layout(1, 4, 0).aniso == 0 && texture_layout(1, 4, 4).aniso == 4)
 }

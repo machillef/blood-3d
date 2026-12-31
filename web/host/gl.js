@@ -10,8 +10,8 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
   let activeProg = 0;
   const progs = [], locs = [], fbos = {}, texs = new Map(), vaosByBase = new Map();
   let outputWidth, outputHeight, autoCanvas;
-  let vbo, ibo, surfaceStart, emptyVao, motesVao, motesBuf, jointsTex, jointsCapacity, casterDepth;
-  let maxSide, anisoExt, capsValue = 0n, whitePlan = null, spritePlan = null, generation = 0;
+  let vbo, ibo, attributes, emptyVao, motesVao, motesBuf, jointsTex, jointsCapacity, casterDepth;
+  let maxSide, anisoExt, maxAniso, floatBits, generation = 0;
   const dec = new TextDecoder();
   const str = (p, n) => dec.decode(new Uint8Array(memory(), p, n));
   const u8v = (p, n) => new Uint8Array(memory(), p, n);
@@ -26,18 +26,6 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
     return loc;
   };
 
-  function makeWhiteTex() {
-    const p = whitePlan;
-    if (!p) throw new Error("White texture plan missing.");
-    const t = gl.createTexture();
-    gl.bindTexture(gl.TEXTURE_2D, t);
-    gl.texImage2D(gl.TEXTURE_2D, 0, p.format, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, p.pixels);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, p.minFilter);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, p.magFilter);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, p.wrapS);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, p.wrapT);
-    return t;
-  }
   function getVao(baseVertex) {
     let vao = vaosByBase.get(baseVertex);
     if (vao) return vao;
@@ -45,15 +33,13 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
     gl.bindVertexArray(vao);
     gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
     gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
-    const pose = 20 * baseVertex, surface = surfaceStart + 36 * baseVertex;
-    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 3, gl.FLOAT, false, 20, pose);
-    gl.enableVertexAttribArray(1); gl.vertexAttribPointer(1, 3, gl.FLOAT, false, 36, surface);
-    gl.enableVertexAttribArray(2); gl.vertexAttribPointer(2, 2, gl.FLOAT, false, 36, surface + 12);
-    gl.enableVertexAttribArray(3); gl.vertexAttribPointer(3, 4, gl.UNSIGNED_BYTE, true, 36, surface + 20);
-    gl.enableVertexAttribArray(4); gl.vertexAttribIPointer(4, 4, gl.UNSIGNED_BYTE, 20, pose + 12);
-    gl.enableVertexAttribArray(5); gl.vertexAttribPointer(5, 4, gl.UNSIGNED_BYTE, true, 20, pose + 16);
-    gl.enableVertexAttribArray(6); gl.vertexAttribPointer(6, 4, gl.BYTE, true, 36, surface + 24);
-    gl.enableVertexAttribArray(7); gl.vertexAttribPointer(7, 2, gl.FLOAT, false, 36, surface + 28);
+    for (let i = 0, k = 0; i < attributes.length; i += 5, k++) {
+      const width = attributes[i], type = attributes[i+1], mode = attributes[i+2];
+      const stride = attributes[i+3], offset = attributes[i+4] + baseVertex * stride;
+      gl.enableVertexAttribArray(k);
+      if (mode === 2) gl.vertexAttribIPointer(k, width, type, stride, offset);
+      else gl.vertexAttribPointer(k, width, type, mode === 1, stride, offset);
+    }
     vaosByBase.set(baseVertex, vao);
     return vao;
   }
@@ -110,21 +96,11 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
     vaosByBase.clear();
     vbo = ibo = motesVao = motesBuf = jointsTex = casterDepth = null;
     jointsCapacity = 0;
-    whitePlan = null;
-    spritePlan = null;
-    const maxTex = gl.getParameter(gl.MAX_TEXTURE_SIZE);
-    const dims = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
-    const maxViewW = dims[0], maxViewH = dims[1];
-    maxSide = Math.min(maxTex, ...dims);
+    maxSide = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), ...gl.getParameter(gl.MAX_VIEWPORT_DIMS));
     gl.getExtension("KHR_parallel_shader_compile");
-    const fullFloat = !!gl.getExtension("EXT_color_buffer_float");
-    let halfFloat = false;
-    if (!fullFloat) halfFloat = !!gl.getExtension("EXT_color_buffer_half_float");
+    floatBits = gl.getExtension("EXT_color_buffer_float") ? 32 : gl.getExtension("EXT_color_buffer_half_float") ? 16 : 0;
     anisoExt = gl.getExtension("EXT_texture_filter_anisotropic");
-    const anisoMax = anisoExt ? Math.min(gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT), 255) : 0;
-    capsValue = BigInt(fullFloat ? 1 : 0) | (BigInt(halfFloat ? 1 : 0) << 1n) |
-      (BigInt(anisoExt ? 1 : 0) << 2n) | (BigInt(anisoMax) << 8n) |
-      (BigInt(maxTex) << 16n) | (BigInt(maxViewW) << 32n) | (BigInt(maxViewH) << 48n);
+    maxAniso = anisoExt ? gl.getParameter(anisoExt.MAX_TEXTURE_MAX_ANISOTROPY_EXT) : 0;
     emptyVao = gl.createVertexArray();
     generation++;
   }
@@ -149,8 +125,8 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
 
   const calls = {
     gl_generation: () => gl.isContextLost() ? 0 : generation,
-    gl_caps: () => capsValue,
-    gl_canvas_auto: () => !!autoCanvas,
+    gl_float_bits: () => floatBits,
+    gl_max_aniso: () => maxAniso,
     gl_max_side: () => maxSide,
     gl_init_sampler(compareMode, minFilter, magFilter, wrapS, wrapT) {
       casterDepth = gl.createSampler();
@@ -159,11 +135,6 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
       gl.samplerParameteri(casterDepth, gl.TEXTURE_MAG_FILTER, magFilter);
       gl.samplerParameteri(casterDepth, gl.TEXTURE_WRAP_S, wrapS);
       gl.samplerParameteri(casterDepth, gl.TEXTURE_WRAP_T, wrapT);
-    },
-    gl_init_white(format, minFilter, magFilter, wrapS, wrapT, pp, pn) {
-      whitePlan = { format, minFilter, magFilter, wrapS, wrapT, pixels: u8v(pp, pn).slice() };
-      if (texs.has(0)) gl.deleteTexture(texs.get(0));
-      texs.set(0, makeWhiteTex());
     },
     gl_init_joints(format, minFilter, magFilter, wrapS, wrapT, ip, in_) {
       jointsTex = gl.createTexture();
@@ -174,9 +145,6 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, magFilter);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrapS);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrapT);
-    },
-    gl_init_sprite(format, levels, minFilter, magFilter, wrap, aniso) {
-      spritePlan = { format, levels, minFilter, magFilter, wrap, aniso };
     },
     gl_program(np, nn, vp, vn, fp, fn) {
       const p = gl.createProgram();
@@ -205,14 +173,14 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
     gl_vec4(np, nn, x, y, z, w) { gl.uniform4f(uloc(np, nn), x, y, z, w); },
     gl_vec4v(np, nn, dp, dn) { gl.uniform4fv(uloc(np, nn), f32v(dp, dn)); },
     gl_int(np, nn, v) { gl.uniform1i(uloc(np, nn), v); },
-    gl_upload_streams(vp, vn, ip, in_) {
+    gl_upload_mesh(vp, vn, ip, in_, ap, an) {
       for (const vao of vaosByBase.values()) gl.deleteVertexArray(vao);
       vaosByBase.clear();
       if (!vbo) vbo = gl.createBuffer();
       if (!ibo) ibo = gl.createBuffer();
       gl.bindVertexArray(null);
       gl.bindBuffer(gl.ARRAY_BUFFER, vbo);
-      surfaceStart = (vn / 14) * 20;
+      attributes = u32v(ap, an).slice();
       gl.bufferData(gl.ARRAY_BUFFER, u32v(vp, vn), gl.STATIC_DRAW);
       gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ibo);
       gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, u32v(ip, in_), gl.STATIC_DRAW);
@@ -222,14 +190,7 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
       if (instances === 1) gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, firstIndex * 4);
       else gl.drawElementsInstanced(gl.TRIANGLES, count, gl.UNSIGNED_INT, firstIndex * 4, instances);
     },
-    gl_sprite_atlas(w, h, changed, pp, pn) {
-      if (changed || !texs.has("sprites")) {
-        const p = spritePlan;
-        if (!p) throw new Error("Sprite atlas plan missing.");
-        calls.gl_texture_upload("sprites", p.format, w, h, p.levels, p.minFilter, p.magFilter, p.wrap, p.aniso, pp, pn);
-      }
-      bindTexture(0, texs.get("sprites"));
-    },
+    gl_has_texture: slot => texs.has(slot),
     gl_motes(dp, dn, count) {
       if (!motesVao) {
         gl.bindVertexArray(motesVao = gl.createVertexArray());
@@ -276,9 +237,11 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
     },
     gl_reset_resources() {
       gl.activeTexture(gl.TEXTURE15);
-      for (const t of texs.values()) gl.deleteTexture(t);
-      texs.clear();
-      texs.set(0, makeWhiteTex());
+      for (const [slot, t] of texs) {
+        if (slot === 0) continue; // The default texture lives for the entire context.
+        gl.deleteTexture(t);
+        texs.delete(slot);
+      }
     },
     gl_joints_upload(count, capacity, format, jp, jn) {
       gl.activeTexture(gl.TEXTURE15);
@@ -322,31 +285,29 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
     gl_patch_error(p, n) { trial.patchError = str(p, n); },
     gl_allocated: kind => !!fbos[kind],
     gl_release: releaseTarget,
-    gl_target_size(kind) {
+    gl_bind_cached(kind, w, h) {
       const t = fbos[kind];
-      return t ? (BigInt(t.w >>> 0) << 32n) | BigInt(t.h >>> 0) : 0n;
+      if (!t || t.w !== w || t.h !== h) return false;
+      gl.bindFramebuffer(gl.FRAMEBUFFER, t.fb);
+      return true;
     },
     gl_target_default() {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     },
-    gl_target_plan(slot, w, h, colorFormat, levels, minFilter, magFilter, wrap, compareMode, compareFunc,
-                   primaryPoint, depthFormat, depthFilter, depthPoint, depthWrap, shareColor, borrowDepth, borrowPoint, check) {
-      if (shareColor >= 0) {
-        const base = fbos[shareColor];
-        if (!base.overlay) {
-          base.overlay = gl.createFramebuffer();
-          if (!base.overlay && gl.isContextLost()) return;
-          base.overlay.bloodTarget = slot;
-          gl.bindFramebuffer(gl.FRAMEBUFFER, base.overlay);
-          gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, base.tex, 0);
-        } else gl.bindFramebuffer(gl.FRAMEBUFFER, base.overlay);
-        return;
-      }
+    gl_overlay(slot, shareColor) {
+      const base = fbos[shareColor];
+      if (!base.overlay) {
+        base.overlay = gl.createFramebuffer();
+        if (!base.overlay && gl.isContextLost()) return;
+        base.overlay.bloodTarget = slot;
+        gl.bindFramebuffer(gl.FRAMEBUFFER, base.overlay);
+        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, base.tex, 0);
+      } else gl.bindFramebuffer(gl.FRAMEBUFFER, base.overlay);
+    },
+    gl_target_plan(slot, w, h, p, n, borrowDepth) {
+      const [colorFormat, levels, minFilter, magFilter, wrap, compareMode, compareFunc, primaryPoint,
+             depthFormat, depthFilter, depthPoint, depthWrap, borrowPoint] = u32v(p, n);
       const prev = fbos[slot];
-      if (prev && prev.w === w && prev.h === h) {
-        gl.bindFramebuffer(gl.FRAMEBUFFER, prev.fb);
-        return;
-      }
       releaseTarget(slot);
       const fb = gl.createFramebuffer();
       // A context can be lost between two GL calls. Finish the current
@@ -372,7 +333,9 @@ function graphics(canvas, { memory, quality, view = () => 0, fault }) {
         }
       }
       gl.bindTexture(gl.TEXTURE_2D, null);
-      if (check && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE && !gl.isContextLost()) {
+      // Resizing an existing complete target down during Auto needs no GPU synchronization.
+      const reduced = autoCanvas && prev && w <= prev.w && h <= prev.h;
+      if (!reduced && gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE && !gl.isContextLost()) {
         throw new Error(`Incomplete WebGL target ${slot} (${w} × ${h})`);
       }
       return (fbos[slot] = { fb, tex, depth, w, h });
