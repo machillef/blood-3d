@@ -8,14 +8,16 @@ checks the shared CLI/MCP command names. See [scope rules](../AGENTS.md).
 
 ## GitHub Actions
 
-Push the branch and open a PR. The engine tests, external game build and
-CLI/MCP replay, Starter pixels and lint run in parallel.
-For extended checks, choose **Actions → CI → Run workflow** on the branch
-or use `gh workflow run ci.yml --ref BRANCH`. Opening a PR with a title
-starting with `[extended]` selects the same checks. This also runs the external
-game in Chrome and the native tests with software Vulkan and Xvfb, each
-split into parallel jobs. Blender round trips require a separate
-installation. These jobs check correctness; only the hardware capture below needs a gaming desktop.
+PRs do not start workflows. For a full check of a pushed branch, choose
+**Actions → CI → Run workflow** or run `gh workflow run ci.yml --ref BRANCH`.
+Check the run's commit before using its results. A merge with an already
+tagged version only checks the version, so it gives no test result for `main`.
+
+CI runs the engine tests, both fresh external consumers, both Starter smoke
+groups, nine Chrome scenarios and two native groups in parallel. These same
+checks are required to [publish a release](#publish-a-release). They use
+SwiftShader, software Vulkan and Xvfb. Blender round trips require a separate
+installation. Only the hardware capture below needs a gaming desktop.
 
 ## Focused feedback
 
@@ -44,7 +46,7 @@ error; documentation-only changes print `none`.
 | Core, workspace or other inputs | All Blood tests, model, selection, template, replay and smoke |
 
 These local commands help reproduce failures. The hosted consumer job
-exercises a committed checkout as a dependency on every PR.
+exercises a committed checkout as a dependency on each full run.
 
 `tools/verify --replay` builds only the CLI and checks a sequence report
 and a swapped image through its command line and MCP server. The rules for
@@ -123,9 +125,7 @@ tools/verify --lint ../base-lint.json
 
 Comparison counts occurrences by rule, file, definition, snippet and
 message. Moving a line alone does not mark it new. Use the same toolchain
-and directories for both reports. The separate advisory lint job compares a PR's
-test merge with its first parent. On main and across toolchain changes
-it reports only the current findings. Warnings do not block a merge.
+and directories for both reports. Lint is available locally on demand.
 
 For audio and WebGL event ordering, see the optional
 [TLA+ model](../tests/lifecycle/README.md).
@@ -212,7 +212,7 @@ tools/build.sh test core/src/window_tests.blood --timeout 600
 
 `play`, `capture` and the browser tests use Chrome or Chromium. Set
 `B3D_CHROME` to choose the executable. The live and shared browser tests
-also use Xvfb and xdotool. Desktop Chrome can use
+also use Xvfb. The shared test needs xdotool for real input. Desktop Chrome can use
 `B3D_HEADED=1` with a display. Headless defaults to SwiftShader.
 Record the renderer from the report when comparing runs.
 
@@ -222,9 +222,16 @@ tools/verify --host
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blood --tag consumer_play --timeout 900
 ```
 
-Replace `consumer_play` with `consumer_explore`, `consumer_live`, `consumer_share`,
-`consumer_trace` or `consumer_host` for the other CI jobs. Each builds a fresh
-external game. `tools/verify --pre-pr --browser` runs all six plus the headless checks and smoke.
+Replace `consumer_play` with `consumer_explore`, `consumer_timing`, `consumer_live`, `consumer_share`,
+`consumer_trace`, `consumer_trace_events`, `consumer_host` or `consumer_host_session` for the other CI jobs.
+Each builds a fresh external game. `tools/verify --pre-pr --browser` runs all nine
+plus the headless checks and smoke.
+
+The trace jobs each start their own MCP session. `consumer_trace` holds the
+pointer across requests, rewinds to tick 4 and then branches from tick 2.
+Keep both rewinds together to catch lost history. `consumer_trace_events`
+repeats the opening and the branch, then continues through the event limit
+and compact controls without restarting.
 
 For changes to sprites, also run the [Sunfin checks](sprites.md#sunfin).
 They cover a standalone 2D canvas and a mixed 3D/sprite frame, including
@@ -243,13 +250,16 @@ the first draw after a WebGL context reset.
   generated scenes and the starter Wasm to sample the displayed pixels.
 - `consumer_play` compares the generated game with native at five
   offsets. It also checks that a state-only run cannot reuse old PNGs.
-  `consumer_trace` and `consumer_host` use [a small fixture](../tests/probe.blood)
+  Both trace jobs and the two host jobs use [a small fixture](../tests/probe.blood)
   with a generated `focus.wav` and `sounds/manifest.json` from
   [the consumer setup](../core/src/consumer_browser_tests.blood) and the same
   public entry points. A button changes focus. A pointer projected onto
   the deck creates a shock wave and a checkpoint. The test uses the
   real scene, a generated textured GLB, lights, a silhouette and water.
-  The browser must support context loss.
+  `consumer_host` checks inspection, resizing and presets. `consumer_host_session`
+  starts at the same tick-zero Ultra settings and checks the lens, water,
+  context recovery, Auto, impacts, replay and saving. The standalone `probe`
+  tag still runs both halves in one browser. The browser must support context loss.
 - [The WebGL checks](../tools/web-checks.mjs) can also run in downstream
   Playwright tests at 1280×720 in `#manual`. The comments describe each
   required scene. `checkImpact` takes a point in viewport pixels and the
@@ -323,10 +333,26 @@ window `blur` listener in a fresh copy. Expect `walker at 16`.
 
 In one PR, raise `VERSION` in `core/src/cli.blood` and rewrite
 `.github/release-notes.md` under a `# VERSION` heading. **Merging it publishes
-the release.** Once CI passes on `main`, the workflow builds without a cache,
-starts both packages without Blood on `PATH`, attests them, tags the commit
-and publishes. It then installs the release with the README command.
+the release.** Every push to `main` checks the version and its tag first.
+An existing tag ends the run. An untagged version needs matching notes,
+including on a later push after a failed release.
 
-Other merges publish nothing, because their version already has a tag. A PR
-that touches the release files, or a manual run, only builds and tests the
-packages.
+For an untagged version, the Release workflow runs full CI and builds the
+Linux package without a cache in parallel, at the same commit. It extracts
+the archive, checks the CLI version, validates the Starter scene and tests
+MCP installation without Blood on `PATH`. Only after both jobs succeed can
+the publish job attest the archive, check that `main` still points at the
+candidate, tag it and publish the tested files. Stable releases also run
+the README install command against the public download after publication.
+
+To check the workflow safely on a pushed branch, use an already tagged version:
+
+```sh
+# Only plan should run. Verification, build, publish and install must skip.
+gh workflow run release.yml --ref BRANCH -f rehearse=false
+# After that run finishes, exercise both verification and packaging.
+gh workflow run release.yml --ref BRANCH -f rehearse=true
+```
+
+With an untagged version, either command must reject mismatched notes and
+otherwise run both checks. Manual runs can never publish or install a release.

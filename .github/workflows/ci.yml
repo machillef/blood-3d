@@ -1,23 +1,22 @@
 # Use software WebGL on the hosted runner. Hardware checks stay local.
 name: CI
 on:
-  push:
-    branches: [main]
-  pull_request:
-    # The same files select no checks in tools/verify --changed.
-    paths-ignore: ["docs/**", README.md, LICENSE, AGENTS.md, CLAUDE.md, GEMINI.md]
+  workflow_call:
   workflow_dispatch:
 permissions:
   contents: read
 env:
   BLOOD: 0.0.28
 concurrency:
-  group: ci-${{ github.event_name }}-${{ github.ref }}
+  # A standalone check must never cancel the release's verification.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      BLOOD_NO_VERDICT_CACHE: "1"
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -62,8 +61,7 @@ jobs:
           # Content-addressed objects only. Workspace stores hold test verdicts, so leave them out.
           path: ~/.cache/blood/objs
           key: blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}${{ matrix.part }}-${{ hashFiles('**/*.blood', '**/package.lock', 'tools/cc') }}
-          # Extended jobs rarely run on main. Fall back to the external
-          # game's objects, preferring the job that also builds WebAssembly.
+          # Fall back to external game objects, preferring the WebAssembly build.
           restore-keys: |
             blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}${{ matrix.part }}-
             blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-consumerbundle-
@@ -75,13 +73,19 @@ jobs:
         run: |
           packages=()
           if [[ "$GITHUB_JOB" != native ]] && ! command -v wasm-ld >/dev/null; then packages+=(lld); fi
-          # Both host jobs drive Chrome without linking a native executable.
-          if [[ "$PART" != host && ! -f /usr/include/X11/Xlib.h ]]; then packages+=(libx11-dev); fi
+          # Host checks drive Chrome without linking a native executable.
+          if [[ "$PART" != host && "$PART" != host_session && ! -f /usr/include/X11/Xlib.h ]]; then packages+=(libx11-dev); fi
           case "$PART" in
             program|windows) packages+=(libasound2t64 mesa-vulkan-drivers) ;;
           esac
           case "$PART" in
-            live|share|windows) packages+=(xvfb xauth xdotool) ;;
+            live|share|windows)
+              command -v Xvfb >/dev/null || packages+=(xvfb)
+              command -v xauth >/dev/null || packages+=(xauth)
+              if [[ "$PART" != live ]]; then
+                command -v xdotool >/dev/null || packages+=(xdotool)
+              fi
+              ;;
           esac
           # Prefer the hosted image's package lists. Refresh if absent or stale.
           if ((${#packages[@]})); then
@@ -94,13 +98,12 @@ jobs:
       - name: Check the standalone game
         run: BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_tests.blood --tag consumer_${{ matrix.part }} --timeout 900
   browser:
-    if: &extended github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, '[extended]')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        part: [play, explore, live, share, trace, host]
+        part: [play, explore, timing, live, share, trace, trace_events, host, host_session]
     steps:
       - *checkout
       - *install-blood
@@ -113,7 +116,6 @@ jobs:
       - name: Play the standalone game in Chrome on SwiftShader
         run: BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blood --tag consumer_${{ matrix.part }} --timeout 900
   native:
-    if: *extended
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -167,27 +169,3 @@ jobs:
           path: |
             ${{ runner.temp }}/starter-smoke/**/*.png
             ${{ runner.temp }}/starter-smoke/**/report.json
-  lint:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-      - *install-blood
-      - name: Report Blood lint findings (advisory)
-        run: |
-          # For a PR the first parent of the test merge is the base branch.
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            base="$RUNNER_TEMP/lint-base"
-            git worktree add --detach "$base" HEAD^1
-            if cmp -s <(grep toolchain: workspace.blood) <(grep toolchain: "$base/workspace.blood"); then
-              report="$RUNNER_TEMP/base-lint.json"
-              "$base/tools/build.sh" lint --json core/ app/ cli/ web/ pack/ games/ > "$report" || test "$?" = 1
-              exec tools/verify --lint "$report"
-            fi
-            echo "Toolchain changed; reporting candidate findings only."
-          fi
-          tools/verify --lint

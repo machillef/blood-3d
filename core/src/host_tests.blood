@@ -1,6 +1,6 @@
 /// Plays the packed example games in a browser with real input. Every test here has the tags "program" and "host":
 /// tools/verify --host builds the pages and runs them. B3D_LDR leaves out floating-point colour. B3D_SMOKE_DIR keeps
-/// the pictures. The standalone "probe" test accepts B3D_PROBE_PAGE. The consumer_host test builds its own page.
+/// the pictures. The standalone "probe" test accepts B3D_PROBE_PAGE. Both consumer host tests build their own pages.
 namespace b3d
 
 fn ensure(ok: bool, says: str) fails { Fault } { if !ok { fail play_failed(says) } }
@@ -66,7 +66,8 @@ fn Page.look(mut p: Page, name: str) -> Picture needs { std.sys.Host } fails { F
     match try image.decode(png, image.Caps.default()) { .Ok(i) => Picture { png: i }, .Err(_) => fail play_failed("$name: broken picture") }
 }
 
-enum Play { Starter, Touch, Sound, Walk, Turn, Live, Mixer, Lamplighter, Sunstone, Tempest, Sunfin, Mixed, SunfinLive, Probe }
+enum ProbePart { Both, Presets, Session }
+enum Play { Starter, Touch, Sound, Walk, Turn, Live, Mixer, Lamplighter, Sunstone, Tempest, Sunfin, Mixed, SunfinLive, Probe(ProbePart) }
 /// Plays one part. The page must have had no error and no request to the network.
 priv fn in_browser(name: str, path: str, part: Play) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
     // Host checks drive Chrome directly, without the capture CLI.
@@ -89,7 +90,7 @@ priv fn in_browser(name: str, path: str, part: Play) needs { std.sys.Host, std.t
                 .Sunfin => try sunfin(mut p)
                 .Mixed => try sunfin_mixed(mut p)
                 .SunfinLive => try sunfin_live(mut p)
-                .Probe => try probe(mut p)
+                .Probe(which) => try probe(mut p, which)
             }
             let errors = std.text.join(p.b.errors.clone(), "\n")
             let Page { b, .. } = move p
@@ -802,12 +803,9 @@ fn Page.web_check(mut p: Page, call: str, ldr: bool) needs { std.sys.Host } fail
 @tag("program")
 @tag("probe")
 test "host: the probe game keeps its lens, water, effects and progress" {
-    provide { std.sys.Host } { in_browser("probe", std.sys.Env.var("B3D_PROBE_PAGE") ?? "dist/probe.html", .Probe)? }
+    provide { std.sys.Host } { in_browser("probe", std.sys.Env.var("B3D_PROBE_PAGE") ?? "dist/probe.html", .Probe(.Both))? }
 }
-priv fn probe(mut p: Page) needs { std.sys.Host } fails { Fault } {
-    let ldr = std.sys.Env.var_non_empty("B3D_LDR").is_some()
-    p.open("#manual")?
-    let start = word(p.step(0)?, "hash")
+priv fn probe_presets(mut p: Page, ldr: bool) needs { std.sys.Host } fails { Fault } {
     let _ = p.run("check($('#hud-stats small').innerText === 'Energy', $('#hud-stats small').innerText)")?
     let _ = p.run(r##"
         for (const [view, nodes, options] of [
@@ -828,6 +826,17 @@ priv fn probe(mut p: Page) needs { std.sys.Host } fails { Fault } {
             check(r.width && r.x >= 0 && r.right <= innerWidth && r.y >= 0 && r.bottom <= innerHeight, r);"##)?
     }
     p.web_check("await checkPresets(page)", ldr)?
+}
+priv fn probe(mut p: Page, part: ProbePart) needs { std.sys.Host } fails { Fault } {
+    let ldr = std.sys.Env.var_non_empty("B3D_LDR").is_some()
+    p.open("#manual")?
+    let start = word(p.step(0)?, "hash")
+    // The standalone probe runs both halves on one page. CI checks the boundary on both pages.
+    if !(part is .Session) { probe_presets(mut p, ldr)? }
+    let _ = p.run(r#"check(b.quality() === "ultra" && b.view() === "lit" &&
+        innerWidth === 1280 && innerHeight === 720 && b.tell().tick === 0 &&
+        b.tell().hash === arg, "Unexpected probe state before lens input")"#, text(start.clone()))?
+    if part is .Presets { return }
     let lens = "#hud-buttons button[data-key=\"102\"]"
     p.b.move_to(quoted("[50,180]"))?
     let _ = p.run("check(!$(arg).checkVisibility({ visibilityProperty: true, opacityProperty: true }), 'The note shows without focus')", text("$lens small"))?

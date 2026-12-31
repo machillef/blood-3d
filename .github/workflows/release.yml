@@ -1,13 +1,14 @@
-# Merging a new VERSION publishes it once CI passes on main. PRs and manual runs only build and test the packages.
+# Only a push to main can publish. Manual runs always stop before publication.
 name: Release
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
+  push:
     branches: [main]
   workflow_dispatch:
-  pull_request:
-    paths: [.github/workflows/release.yml, .github/release-notes.md, core/src/cli.blood]
+    inputs:
+      rehearse:
+        description: Verify and package even if this version is already tagged
+        type: boolean
+        default: true
 concurrency:
   group: release-${{ github.event_name }}-${{ github.ref }}
 permissions:
@@ -17,39 +18,42 @@ env:
   BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 jobs:
   plan:
-    # A newer commit on main has its own CI run, so leave the release to that one.
-    if: >-
-      github.event_name != 'workflow_run' || (github.event.workflow_run.conclusion == 'success' &&
-      github.event.workflow_run.event == 'push' && github.event.workflow_run.head_sha == github.sha)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     timeout-minutes: 5
     outputs:
       version: ${{ steps.version.outputs.version }}
       new: ${{ steps.version.outputs.new }}
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Compare VERSION with the published releases
         id: version
         run: |
-          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' core/src/cli.blood)
+          # Read only the pushed revision. This public repository needs no checkout credentials.
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
+          version=$(git show "$GITHUB_SHA:core/src/cli.blood" | sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p')
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z.]+)?$ ]] || { echo "::error::Cannot read VERSION in core/src/cli.blood"; exit 1; }
           tag=$(git ls-remote --tags origin "refs/tags/v$version")
           if [[ -z $tag ]]; then
-            [[ $(head -1 .github/release-notes.md) == "# $version" ]] || { echo "::error::Start .github/release-notes.md with '# $version'"; exit 1; }
+            [[ $(git show "$GITHUB_SHA:.github/release-notes.md" | sed -n '1p') == "# $version" ]] || { echo "::error::Start .github/release-notes.md with '# $version'"; exit 1; }
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "new=$([[ -z $tag ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+  verify:
+    needs: plan
+    if: &candidate needs.plan.outputs.new == 'true' || (github.event_name == 'workflow_dispatch' && inputs.rehearse)
+    uses: ./.github/workflows/ci.yml
   build:
     needs: plan
-    if: github.event_name != 'workflow_run' || needs.plan.outputs.new == 'true'
+    if: *candidate
     # The oldest runner with a new enough Clang, so the programs start on more distributions.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - *checkout
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Blood
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
@@ -78,13 +82,22 @@ jobs:
           # The names stay the same so releases/latest/download always works.
           tar -C release --owner=0 --group=0 -czf "release/blood-3d-linux-x86_64.tar.gz" "blood-3d"
           cd release && sha256sum -- *.tar.gz | tee SHA256SUMS.txt
-      - name: Start the packages without Blood
+      - name: Check the extracted package without Blood
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           mkdir "$RUNNER_TEMP/home" "$RUNNER_TEMP/a project"
           cd "$RUNNER_TEMP/a project"
           tar -xzf "$GITHUB_WORKSPACE/release/blood-3d-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/home"
           clean=(env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/home")
-          setup=("${clean[@]}" "$RUNNER_TEMP/home/blood-3d/blood-3d" install-mcp)
+          cli=("${clean[@]}" "$RUNNER_TEMP/home/blood-3d/blood-3d")
+          [[ $("${cli[@]}" --version) == "blood-3d $VERSION" ]]
+          cp "$GITHUB_WORKSPACE/games/starter/scene.json" .
+          # A readable scene can have validation errors even when the CLI exits zero.
+          "${cli[@]}" validate scene.json > validation.json
+          cat validation.json
+          jq -e -s 'length == 1 and .[0].errors == 0' validation.json > /dev/null
+          setup=("${cli[@]}" install-mcp)
           "${setup[@]}" --clients codex claude agy opencode
           "${setup[@]}" --check
           "${setup[@]}" --uninstall
@@ -101,8 +114,8 @@ jobs:
           include-hidden-files: true
   publish:
     # Only this job can write, and it runs no project code.
-    if: github.event_name == 'workflow_run'
-    needs: [plan, build]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan.outputs.new == 'true'
+    needs: [plan, verify, build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -122,6 +135,9 @@ jobs:
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
+          # A newer main push has its own plan. Never tag a superseded build.
+          head=$(gh api "repos/$GH_REPO/git/ref/heads/main" --jq .object.sha)
+          [[ $head == "$GITHUB_SHA" ]] || { echo "::error::main moved during verification"; exit 1; }
           flags=(--target "$GITHUB_SHA" --title "Blood 3D $VERSION")
           if [[ $VERSION == *-* ]]; then flags+=(--prerelease); fi
           tail -n +2 .github/release-notes.md > notes.md
@@ -140,7 +156,10 @@ jobs:
         run: |
           sed -n '/^(cd "$(mktemp/,/^  cp -r/p' README.md > "$RUNNER_TEMP/install.sh"
           grep releases/latest/download "$RUNNER_TEMP/install.sh"
-          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends libx11-6
+          if ! dpkg-query -W -f='${Status}' libx11-6 | grep -qx 'install ok installed'; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libx11-6
+          fi
           bash -e "$RUNNER_TEMP/install.sh"
           program=~/.local/share/blood-3d/blood-3d
           [[ $("$program" --version) == "blood-3d $VERSION" ]]
