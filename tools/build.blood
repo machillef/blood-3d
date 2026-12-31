@@ -105,7 +105,19 @@ fn build() -> u8 needs { std.sys.Host } fails { Fail, std.sys.IoError } {
     if args.len() > 0 {
         // Check every local definition and its dependencies. Unscoped Blood
         // 0.0.28 also checks unused upstream APIs (including gltf.dedup).
-        if args.len() == 1 && args[0] == "check" {
+        // Global options can precede or follow the verb. Leave a user's
+        // explicit target alone, including when they pass --json.
+        let (workspace_check, value) = (false, false)
+        for arg in args {
+            if value { value = false; continue }
+            if arg.starts_with("-") {
+                value = ["--db", "--slot", "--store-branch", "--color", "--format", "--self-profile-trace"].to_vec().contains(arg)
+                continue
+            }
+            if workspace_check || arg != "check" { workspace_check = false; break }
+            workspace_check = true
+        }
+        if workspace_check && !value {
             if external { args.append_move(["engine/", "game/"].to_vec()) }
             else { args.append_move(["core/", "app/", "cli/", "web/", "pack/", "games/"].to_vec()) }
         }
