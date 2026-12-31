@@ -74,25 +74,17 @@ fn probe_timing(program: str, flags: [str], vars: Map<str,str>, deadline: u64, t
     for w in items(at(plan,"waits")) {
         let wait = w.as_u64() ?? 0
         let folder = "$dir/delay-$wait"
-        let pages: Vec<std.json.Value> = []
-        let stops: Vec<u64> = [0]
-        for i in 0..source.pages.len() {
-            if i==step-1 {
-                pages.push(obj().put("ticks",count(wait)).done())
-                stops.push(stops[stops.len()-1]+wait)
-            }
-            pages.push(source.pages[i].clone())
-            stops.push(stops[stops.len()-1]+whole(source.pages[i],"ticks",0))
+        let pages = source.pages.clone()
+        if (try pages.insert(step-1, obj().put("ticks",count(wait)).done())).is_err() {
+            fail bad("timing: expected a step from the replay")
         }
-        let actions = list(pages.clone())
-        let digest = sha256_hex("actions:${actions.encode()}")
-        let script = Script { scripted:[],pages,stops,digest }
-        let row = obj().put("wait",count(wait)).put("replay",obj().put("actions",actions).done())
+        let row = obj().put("wait",count(wait)).put("replay",obj().put("actions",list(pages.clone())).done())
         if std.sys.Clock.now()+10*SECOND>=deadline {
             rows.push((move row).put("status",text("timeLimit")).done())
             continue
         }
         write_file("$folder/report.json","{\"incomplete\":true}\n")?
+        let script = Script { stops: action_stops(pages), pages }
         let b = Browser.start(program,flags,vars,deadline)?
         let walk = Walk {}
         let ran = try record(mut b,mut walk,options,script,html,url,folder)

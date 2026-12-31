@@ -21,6 +21,15 @@ fn consumer_explore(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.t
     let compare = obj().put("report", at(found, "report").clone()).put("compare", obj().put("report", at(retry, "report").clone()).put("fields", list([text("phase")])).done()).done()
     let compared = b.call("sequence", compare)?
     std.test.assert_msg(at(compared, "samples").as_u64() == .Some(3) && at(compared, "differentSamples").as_u64() == .Some(0), compared.encode())
+    // The inserted wait belongs to both the sampled timeline and the replay identity.
+    let delayed = b.call("play", quoted("{'actions':[{'ticks':300},{'click':'Play again','ticks':1}],'states':true,'timing':{'step':2,'waits':[2],'fields':['phase']}}"))?
+    let trial = at(at(delayed, "timing"), "trials").at(0) ?? .Null
+    std.test.assert_msg(covers(trial, quoted("{'status':'measured','afterWait':{'phase':'lost'},'final':{'phase':'play'}}")), delayed.encode())
+    let saved = js(consumer_text(consumer_path(b, word(trial, "report")))?)
+    let expected = quoted("[{'ticks':300},{'ticks':2},{'click':'Play again','ticks':1}]")
+    assert same_json(at(saved, "actions"), expected) && same_json(at(at(trial, "replay"), "actions"), expected)
+    assert [whole(f, "tick", 0) for f in items(at(saved, "frames"))] == [0u64, 300, 302, 303]
+    assert word(saved, "replaySha256") == consumer_sha(std.bytes.of_str("actions:${expected.encode()}"))
     let diagnosed = b.call("play", quoted("{'actions':[{'ticks':300}],'states':true,'explore':{'diagnose':true,'steps':1,'budget':1},'progress':{'click':'Play again','field':'phase','stable':true,'within':1}}"))?
     std.test.assert_msg(word(at(diagnosed, "diagnosis"), "status") == "contractViolation" && at(at(diagnosed, "diagnosis"), "reproduced").as_bool() == .Some(true) && at(at(at(diagnosed, "progress"), "idle"), "changed").as_bool() != .Some(true), diagnosed.encode())
 }
@@ -336,7 +345,9 @@ fn consumer_live_run(b: ConsumerBench, mut l: ConsumerLive, won: std.json.Value,
     let third_frames = items(at(third, "frames"))
     std.test.assert_msg(at(third_frames[third_frames.len() - 1], "tick").as_u64() == .Some(435) && same_json(at(third_frames[third_frames.len() - 1], "game"), won), third.encode())
     let report = js(consumer_text(consumer_path(b, word(at(third, "sequence"), "report")))?)
-    std.test.assert_msg([whole(f, "tick", 0) for f in items(at(report, "frames"))] == [185u64, 310, 435] && same_json(at(report, "actions"), list([steps[0].clone(), steps[1].clone(), steps[2].clone(), steps[3].clone()])) && at(report, "from").as_u64() == .Some(185), report.encode())
+    let history = list(steps.clone())
+    std.test.assert_msg([whole(f, "tick", 0) for f in items(at(report, "frames"))] == [185u64, 310, 435] && same_json(at(report, "actions"), history) && at(report, "from").as_u64() == .Some(185), report.encode())
+    assert word(report, "replaySha256") == consumer_sha(std.bytes.of_str("actions:${history.encode()}"))
     let checked = l.ask("tools/call", obj().put("name", text("sequence")).put("arguments", at(third, "sequence").clone()).done())?
     std.test.assert_msg(at(js(word(at(checked, "content").at(0) ?? .Null, "text")), "errors").as_u64() == .Some(0), checked.encode())
     let mistake = l.play(list([quoted("{'click':'No such button','ticks':1}")]), .Null)?

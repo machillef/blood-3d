@@ -152,9 +152,23 @@ priv const SLOT: str = "blood-3d.test"
 
 /// What to do before each sample: `scripted` from keys, or `pages` as real page input.
 struct Script {
-    scripted: Vec<ReplayMove>, pages: Vec<std.json.Value>, stops: Vec<u64>, digest: str
+    scripted: Vec<ReplayMove> = [], pages: Vec<std.json.Value> = [], stops: Vec<u64>, keys_digest: str = ""
     explore: std.json.Value = .Null, progress: std.json.Value = .Null, timing: std.json.Value = .Null
     observe: str = "", after: u64 = 0
+}
+
+fn action_stops(pages: [std.json.Value]) -> Vec<u64> {
+    let stops: Vec<u64> = [0]
+    for p in pages { stops.push(stops[stops.len()-1] + whole(p,"ticks",0)) }
+    stops
+}
+
+fn action_digest(actions: std.json.Value) -> str { sha256_hex("actions:${actions.encode()}") }
+
+fn Script.check_ticks(s: Script, frames: [std.json.Value]) fails { Fault } {
+    for i in 0..s.stops.len() {
+        if at(frames[i],"tick").as_u64() != .Some(s.stops[i]) { fail play_failed("The capture does not match the requested ticks") }
+    }
 }
 
 /// How to show the game and what to keep of each sample.
@@ -298,7 +312,7 @@ fn Browser.act(mut b: Browser, input: std.json.Value, steps: std.json.Value, rel
 fn idle(ticks: u64) -> std.json.Value { list([obj().put("ticks", count(ticks)).put("down", list([])).put("up", list([])).done()]) }
 
 /// Plays the script in an open game that stands at tick `base`, and saves the pictures in `dir`.
-fn Browser.play_on(mut b: Browser, mut walk: Walk, take: Take, script: Script, base: u64, dir: str) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+fn Browser.play_on(mut b: Browser, mut walk: Walk, take: Take, script: Script, base: u64, dir: str, live_actions: [std.json.Value] = []) -> (std.json.Value, Vec<std.json.Value>, str) needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
     let pages = script.pages.clone()
     let paged = pages.len() > 0 || !script.explore.is_null()
     let shown = obj()
@@ -433,8 +447,9 @@ fn Browser.play_on(mut b: Browser, mut walk: Walk, take: Take, script: Script, b
     let gl = b.evaluate("() => document.querySelector(\"#gl\").getContext(\"webgl2\").getError()", .Null)?
     if gl.as_u64() != .Some(0) { fail play_failed("WebGL reported error ${gl.encode()}") }
     b.no_errors()?
-    let actions = list(move pages)
-    let digest = if script.explore.is_null() { script.digest.clone() } else { sha256_hex("actions:${actions.encode()}") }
+    // Hash exactly the actions we report, including earlier turns in a live game.
+    let actions = if live_actions.len() > 0 { list(live_actions.to_vec()) } else { list(move pages) }
+    let digest = if paged { action_digest(actions) } else { script.keys_digest.clone() }
     shown = (move shown).put("hud", flag(take.hud)).put("motion", text(if take.reduced { "reduced" } else { "normal" }))
         .put("replaySha256", text(digest))
     if paged { shown = (move shown).put("actions", move actions) }
@@ -570,7 +585,7 @@ fn read_capture(args: std.json.Value) -> (Take, Script) needs { std.sys.Fs } fai
     for i in 0..stops.len() { wants((!has(args, "at") || stops[i] <= end) && (i == 0 || stops[i] > stops[i - 1]), "--at must list increasing offsets within the script")? }
     let tail = stops[stops.len() - 1].saturating_sub(end)
     if tail > 0 { scripted.push(ReplayMove { ticks: tail, keys: [], mouse: math.Vec2.new(0.5, 0.5), aimed: false, click: 0 }) }
-    (take, Script { scripted, pages: [], stops, digest: sha256_hex(keys) })
+    (take, Script { scripted, stops, keys_digest: sha256_hex(keys) })
 }
 
 /// Whether two JSON values are equal as numbers, text and members in any order.
