@@ -61,5 +61,5 @@ BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test -k 'native sound' --json
 ```
 
 These cases use synthetic PCM, an in-memory manifest and simulated short
-writes. They need no native SDK. `python3 tests/test_sound.py` checks
+writes. They need no native SDK. `tools/build.sh test app --tag native` checks
 `app/src/alsa.blood` through an ALSA file device, so nothing is heard.

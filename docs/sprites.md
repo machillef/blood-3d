@@ -12,7 +12,7 @@ also return `sprite_hash`. It covers the logical size, clear mode and
 ordered draw rows, including source frames, transforms, tint and opacity.
 It excludes atlas bytes, pick IDs and GPU output. The 3D pose `hash`
 remains independent of the sprite layer. `blood-3d capture --native`
-checks both hashes. `compare-frames.py` requires them to match unless
+checks both hashes. `compare-frames.sh` requires them to match unless
 you pass `--art`. Check pixels for rendering changes too.
 
 In `Game.start`, supply one top-down, straight-alpha RGBA8 atlas (up to
@@ -59,7 +59,7 @@ run on the regular `b3d.Game` clock. On Linux with Vulkan:
 B3D_TARGET=sunfin tools/build.sh
 build/sunfin
 build/sunfin --keys '1 @0.1625:0.26667:left' --at 0,1 --out build/catch.png
-python3 -B tests/test_native_sprites.py -v
+B3D_SOFTWARE=1 tools/build.sh test core/src/window_tests.blood -k Sunfin --timeout 600
 ```
 
 The window needs X11. The scripted picture works headlessly. The native

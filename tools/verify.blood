@@ -86,7 +86,7 @@ fn checks_for(path: str) -> Vec<str> {
     match path {
         "" | "README.md" | "LICENSE" | "AGENTS.md" | "CLAUDE.md" | "GEMINI.md" => []
         "tools/compare-frames.py" | "tools/compare-frames.sh" | "core/src/compare_frames.blood" | "pack/src/compare_frames.blood" | "tests/test_program.py" | "core/src/webgl_tests.blood" => ["smoke"]
-        "tools/new-game.sh" | "tools/new-game.blood" | "tests/test_new_game.py" => ["template"]
+        "tools/new-game.sh" | "tools/new-game.blood" | "core/src/new_game_tests.blood" => ["template"]
         // Core is shared by both hosts. Be conservative for unknown inputs too.
         _ => ["blood", "model", "replay", "selection", "smoke", "template"]
     }
@@ -254,7 +254,7 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
         checks.insert(o.mode.clone())
     }
     env.insert("BLOOD_NO_VERDICT_CACHE", "1")
-    if checks.contains("selection") { checked("python3", ["tests/test_verify.py"], root, env)? }
+    if checks.contains("selection") { blood_tests(root, ["core/src/verify_tests.blood"], env)? }
     if has_any(checks, ["blood", "fast", "app", "games"]) {
         let targets: Vec<str> = []
         if o.fast.len() > 0 { for target in o.fast { targets.push(target.clone()) } } else {
@@ -266,12 +266,12 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
         blood_tests(root, targets, env)?
     }
     if checks.contains("model") { model_check(root, env)? }
-    if checks.contains("template") { checked("python3", ["tests/test_new_game.py"], root, env)? }
+    if checks.contains("template") { blood_tests(root, ["core/src/new_game_tests.blood"], env)? }
     if has_any(checks, ["program", "replay"]) {
         let targets: Vec<str> = if checks.contains("program") { ["blood-3d", "lamplighter"] } else { ["blood-3d"] }
         for target in targets { checked("tools/build.sh", [], root, with_env(env, "B3D_TARGET", target.clone()))? }
         let _ = env.remove("B3D")
-        let tests: Vec<str> = if checks.contains("program") { ["core/", "--tag", "program", "--skip-tag", "webgl", "--skip-tag", "host", "--skip-tag", "probe", "--timeout", "600"] } else { ["core/src/doors_tests.blood", "-k", "program: sequence"] }
+        let tests: Vec<str> = if checks.contains("program") { ["core/", "app/", "--tag", "program", "--skip-tag", "webgl", "--skip-tag", "host", "--skip-tag", "probe", "--skip-tag", "window", "--skip-tag", "verify", "--skip-tag", "new_game", "--skip-tag", "consumer", "--timeout", "600"] } else { ["core/src/doors_tests.blood", "-k", "program: sequence"] }
         blood_tests(root, tests, env)?
     }
     if has_any(checks, ["smoke", "webgl"]) {

@@ -2,7 +2,7 @@
 
 Use Linux with [the build prerequisites](../README.md#build-from-source). Run from the
 engine checkout. Keep the compiler at the version in `workspace.blood`.
-Use a new output directory for each baseline. `tests/test_verify.py` checks
+Use a new output directory for each baseline. `verify_tests.blood` checks
 workspace membership, game targets and Blood pins. The core tool table test
 checks the shared CLI/MCP command names. See [scope rules](../AGENTS.md).
 
@@ -128,10 +128,10 @@ consumer's browser checks. Run lint and the full renderer suite separately.
 
 ```sh
 tools/build.sh check
-python3 tests/test_verify.py
+tools/build.sh test core/src/verify_tests.blood
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test --skip-tag program
 tools/verify --model
-python3 tests/test_new_game.py
+tools/build.sh test core/src/new_game_tests.blood
 python3 tests/verify_consumer.py
 ```
 
@@ -195,7 +195,7 @@ for target in blood-3d lamplighter sunfin tempest; do
   B3D_TARGET="$target" tools/build.sh || exit 1
 done
 tools/verify --program
-python3 -m unittest discover -s tests -v
+tools/build.sh test core/src/window_tests.blood --timeout 600
 ```
 
 `play`, `capture` and the browser tests need only Chrome or Chromium. Set

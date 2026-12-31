@@ -42,15 +42,6 @@ if systemd-run --user --scope -q true 2>/dev/null; then
 fi
 blood pkg fetch >/dev/null
 if [[ ${1:-} == restore ]]; then exit 0; fi
-if (( $# )); then exec "${cap[@]}" blood "$@"; fi
-mkdir -p build
-built=false
-for one in "${targets[@]}"; do
-  [[ ${B3D_TARGET:-all} == all || $B3D_TARGET == "${one#*:}" ]] || continue
-  B3D_CC="${BLOOD_CC:-clang}" BLOOD_CC="$engine/tools/cc" "${cap[@]}" blood build "${one%:*}.main" ${B3D_DEV:+--dev} -o "build/${one#*:}"
-  built=true
-done
-$built || { echo "Unknown native target: $B3D_TARGET" >&2; exit 1; }
 case "$(uname -m)" in
   x86_64)  wgpu_target=linux-x64 ;;
   aarch64) wgpu_target=linux-arm64 ;;
@@ -64,4 +55,17 @@ wgpu_sha=$(awk -v target="$wgpu_target" '
 [[ $wgpu_sha =~ ^[0-9a-f]{64}$ ]] || { echo "wgpu-native: missing sha256 for $wgpu_target in $engine/app/package.blood" >&2; exit 1; }
 wgpu_lib="${BLOOD_PKG_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}/native/$wgpu_sha/lib/libwgpu_native.so"
 [[ -f $wgpu_lib ]] || { echo "wgpu-native: missing $wgpu_lib" >&2; exit 1; }
+if (( $# )); then
+  # Native tests load the library from the package cache.
+  export LD_LIBRARY_PATH="${wgpu_lib%/*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  exec "${cap[@]}" blood "$@"
+fi
+mkdir -p build
+built=false
+for one in "${targets[@]}"; do
+  [[ ${B3D_TARGET:-all} == all || $B3D_TARGET == "${one#*:}" ]] || continue
+  B3D_CC="${BLOOD_CC:-clang}" BLOOD_CC="$engine/tools/cc" "${cap[@]}" blood build "${one%:*}.main" ${B3D_DEV:+--dev} -o "build/${one#*:}"
+  built=true
+done
+$built || { echo "Unknown native target: $B3D_TARGET" >&2; exit 1; }
 cp -f "$wgpu_lib" build/
