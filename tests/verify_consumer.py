@@ -193,8 +193,8 @@ def check_trace():
     assert frames[-1]["game"]["pressure"] and not second["frames"][-1]["game"]["pressure"]
 
 
-def check_live(program, steps, won):
-    """One MCP server keeps a game open, and brings it back after a code change."""
+def check_live(program, steps, won, part):
+    """One MCP server keeps a game open, shares it with a player and brings it back after a code change."""
     # A screen of its own, so that the shared window never opens on a desktop.
     screen = subprocess.Popen(["Xvfb", "-displayfd", "1", "-screen", "0", "1920x1080x24", "-nolisten", "tcp"],
                               stdout=subprocess.PIPE, text=True)
@@ -237,6 +237,12 @@ def check_live(program, steps, won):
         first = play(steps[0])
         assert "trace" not in first and "trace" not in json.loads(Path(first["sequence"]["report"]).read_text())
         assert first["live"] == {"from": 0, "tick": 60, "restarted": True}, first["live"]
+        if part != "live":
+            check_share(play, env)
+        if part == "share":
+            return
+        if part == "all":
+            play(steps[0], **{"from": 0})
         second = play(steps[1])
         assert second["live"] == {"from": 60, "tick": 185, "restarted": False}, second["live"]
         assert second["frames"][0]["game"] == first["frames"][-1]["game"], second
@@ -256,8 +262,6 @@ def check_live(program, steps, won):
         back = play(*steps[2:4], **{"from": 185})
         assert back["live"] == {"from": 185, "tick": 435, "restarted": True, "same": True}, back["live"]
         assert back["frames"][-1]["game"] == won, back
-        check_share(play, env)
-        play(*steps[:4], **{"from": 0})
         play({"ticks": 1}, **{"from": 185})
         scene = Path("game/scene.json")
         view = scene.read_bytes()
@@ -277,9 +281,8 @@ def check_live(program, steps, won):
         changed = play({"ticks": 1}, **{"from": 185})
         assert changed["live"]["same"] is False and changed["frames"][0]["game"] != second["frames"][-1]["game"], changed
         assert "from must be 0 to 186" in play({"ticks": 1}, **{"from": 187})
-        profiles = list(Path(os.environ.get("TMPDIR", "/tmp")).glob(f"b3d-chrome-{server.pid}-*"))
-        assert len(profiles) == 1, profiles
     finally:
+        profiles = list(Path(os.environ.get("TMPDIR", "/tmp")).glob(f"b3d-chrome-{server.pid}-*"))
         # Later checks compare this page with the native program built from the same rules.
         rules.write_text(source)
         page.write_bytes(built)
@@ -288,11 +291,12 @@ def check_live(program, steps, won):
         screen.kill()
         screen.communicate()
         assert ended == 0
-    assert not profiles[0].exists(), "the browser and its profile are gone with the server"
+        assert len(profiles) == 1, profiles
+        assert not profiles[0].exists(), "the browser and its profile are gone with the server"
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--browser", nargs="?", const="all", choices=("all", "play", "live", "trace", "host"),
+parser.add_argument("--browser", nargs="?", const="all", choices=("all", "play", "explore", "live", "share", "trace", "host"),
                     help="add the browser checks, or run one part of them without the headless checks")
 args = parser.parse_args()
 headless = args.browser in (None, "all")
@@ -575,28 +579,6 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert live["frames"][5]["game"]["phase"] == "play" and live["frames"][5]["game"]["gems"] == 0
         assert live["frames"][-1]["recipient"] == "gl", live
         assert live["sequence"]["report"] != played["sequence"]["report"]
-        retry = call("play", actions=[{"ticks": 300}], explore={"steps": 1}, states=True,
-                     progress={"click": "Play again", "field": "phase", "from": "lost", "to": "play", "within": 4})
-        assert retry["states"] and "sequence" not in retry and not list(Path(retry["report"]).parent.rglob("*.png"))
-        assert [f["game"]["phase"] for f in retry["frames"]] == ["play", "lost", "play"], retry
-        assert retry["replay"]["actions"][1] == {"click": "Play again", "ticks": 1}, retry
-        assert "phase" in retry["frames"][2]["transition"]["fields"], retry
-        check = retry["progress"]
-        assert check["status"] == "met" and check["input"]["firstTick"] == 301 and not check["idle"]["reached"], check
-        # Find the restart without supplying the label. A fresh replay must
-        # agree with the walk on the three selected game-state samples.
-        found = call("play", actions=[{"ticks": 300}], states=True,
-                     explore={"goal": {"phase": "play"}, "steps": 1, "budget": 1, "adaptive": True})
-        assert found["search"]["status"] == "met" and found["search"]["reproduced"], found
-        compared = call("sequence", report=found["report"], compare={"report": retry["report"], "fields": ["phase"]})
-        assert compared["samples"] == 3 and compared["differentSamples"] == 0, compared
-        # Deliberately ask for the wrong contract. The change must happen
-        # on input and remain absent in the independent idle control.
-        diagnosed = call("play", actions=[{"ticks": 300}], states=True,
-                         explore={"diagnose": True, "steps": 1, "budget": 1},
-                         progress={"click": "Play again", "field": "phase", "stable": True, "within": 1})
-        assert diagnosed["diagnosis"]["status"] == "contractViolation", diagnosed
-        assert diagnosed["diagnosis"]["reproduced"] and not diagnosed["progress"]["idle"]["changed"], diagnosed
         preview, = program.mcp([("sequence", {**live["sequence"], "preview": 435})])
         assert preview["content"][1]["mimeType"] == "image/jpeg", preview["content"][0]
         # A state-only replay over an old directory must not endorse stale pictures.
@@ -622,8 +604,31 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert [f["game"] for f in reduced["frames"]] == [f["game"] for f in report["frames"]]
         failed = subprocess.run(compare, capture_output=True, text=True)
         assert failed.returncode and "was not captured in this run" in failed.stderr, failed
-    if args.browser in ("all", "live"):
-        check_live(program, steps, won["game"])
+    if args.browser in ("all", "explore"):
+        retry = call("play", actions=[{"ticks": 300}], explore={"steps": 1}, states=True,
+                     progress={"click": "Play again", "field": "phase", "from": "lost", "to": "play", "within": 4})
+        assert retry["states"] and "sequence" not in retry and not list(Path(retry["report"]).parent.rglob("*.png"))
+        assert [f["game"]["phase"] for f in retry["frames"]] == ["play", "lost", "play"], retry
+        assert retry["replay"]["actions"][1] == {"click": "Play again", "ticks": 1}, retry
+        assert "phase" in retry["frames"][2]["transition"]["fields"], retry
+        check = retry["progress"]
+        assert check["status"] == "met" and check["input"]["firstTick"] == 301 and not check["idle"]["reached"], check
+        # Find the restart without supplying the label. A fresh replay must
+        # agree with the walk on the three selected game-state samples.
+        found = call("play", actions=[{"ticks": 300}], states=True,
+                     explore={"goal": {"phase": "play"}, "steps": 1, "budget": 1, "adaptive": True})
+        assert found["search"]["status"] == "met" and found["search"]["reproduced"], found
+        compared = call("sequence", report=found["report"], compare={"report": retry["report"], "fields": ["phase"]})
+        assert compared["samples"] == 3 and compared["differentSamples"] == 0, compared
+        # Deliberately ask for the wrong contract. The change must happen
+        # on input and remain absent in the independent idle control.
+        diagnosed = call("play", actions=[{"ticks": 300}], states=True,
+                         explore={"diagnose": True, "steps": 1, "budget": 1},
+                         progress={"click": "Play again", "field": "phase", "stable": True, "within": 1})
+        assert diagnosed["diagnosis"]["status"] == "contractViolation", diagnosed
+        assert diagnosed["diagnosis"]["reproduced"] and not diagnosed["progress"]["idle"]["changed"], diagnosed
+    if args.browser in ("all", "live", "share"):
+        check_live(program, steps, won["game"], args.browser)
     if args.browser in ("all", "trace", "host"):
         # Only consumer files change. Keep the ordinary hosts and the engine pin.
         shutil.copy(ROOT / "tests/probe.blood", "game/rules/play.blood")
