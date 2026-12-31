@@ -134,6 +134,19 @@ test "filmstrip renders animation contact sheets from both standalone GLB and sc
         let sc_res = run(mut s, "filmstrip", js("{\"scene\":\"/s.json\",\"out\":\"/wheel.png\",\"frames\":4,\"width\":32,\"height\":24,\"passes\":1}"))?.data
         assert at(sc_res, "frames").as_u64() == .Some(4)
         assert std.sys.Fs.exists("/wheel.png")?
+
+        // The override applies to this request only. A missing clip on a
+        // selected node must name that node, even when another rig has it.
+        std.sys.Fs.write("/dual.glb", dual_clip_strip())?
+        let _ = run(mut s, "add", quoted("{'scene':'/s.json','id':'rig','shape':{'kind':'model','file':'dual.glb','clip':'Bend'}}"))?
+        let _ = run(mut s, "add", quoted("{'scene':'/s.json','id':'other','shape':{'kind':'model','file':'strip.glb'}}"))?
+        let args = quoted("{'scene':'/s.json','node':'rig','frames':2,'width':32,'height':24,'passes':1}")
+        let lift = run(mut s, "filmstrip", put_in(args, "clip", text("Lift")))?.data
+        let bend = run(mut s, "filmstrip", args)?.data
+        assert word(lift, "clip") == "Lift" && word(bend, "clip") == "Bend"
+        assert !same_json(at(lift, "hashes"), at(bend, "hashes"))
+        let missing = try { let _ = run(mut s, "filmstrip", put_in(put_in(args, "node", text("other")), "clip", text("Lift")))?; "" } catch { Fault { code, says, .. } => "$code: $says" }
+        assert missing == "no_clip: node \"other\" has no clip \"Lift\""
     }
 }
 
