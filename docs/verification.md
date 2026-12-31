@@ -14,7 +14,7 @@ Check the run's commit before using its results. A merge with an already
 tagged version only checks the version, so it gives no test result for `main`.
 
 CI runs the engine tests, both fresh external consumers, both Starter smoke
-groups, six Chrome scenarios and two native groups in parallel. These same
+groups, seven Chrome scenarios and two native groups in parallel. These same
 checks are required to [publish a release](#publish-a-release). They use
 SwiftShader, software Vulkan and Xvfb. Blender round trips require a separate
 installation. Only the hardware capture below needs a gaming desktop.
@@ -222,9 +222,9 @@ tools/verify --host
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blood --tag consumer_play --timeout 900
 ```
 
-Replace `consumer_play` with `consumer_explore`, `consumer_live`, `consumer_share`,
+Replace `consumer_play` with `consumer_explore`, `consumer_timing`, `consumer_live`, `consumer_share`,
 `consumer_trace` or `consumer_host` for the other CI jobs. Each builds a fresh
-external game. `tools/verify --pre-pr --browser` runs all six plus the headless checks and smoke.
+external game. `tools/verify --pre-pr --browser` runs all seven plus the headless checks and smoke.
 
 For changes to sprites, also run the [Sunfin checks](sprites.md#sunfin).
 They cover a standalone 2D canvas and a mixed 3D/sprite frame, including
