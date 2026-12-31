@@ -2,32 +2,6 @@
 /// tools/verify --program runs them. B3D_SOFTWARE=1 is set for the window captures.
 namespace b3d
 
-/// Reads one pixel or the root window id of the X display named by DISPLAY.
-const WIN_PIXEL_C: str = r##"#include <X11/Xlib.h>
-#include <X11/Xutil.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-
-int main(int argc, char **argv) {
-    Display *d = XOpenDisplay(NULL);
-    if (!d) return 2;
-    if (argc == 2 && strcmp(argv[1], "root") == 0) {
-        printf("%lu\n", (unsigned long)DefaultRootWindow(d));
-        XCloseDisplay(d);
-        return 0;
-    }
-    if (argc != 3) { XCloseDisplay(d); return 2; }
-    XImage *img = XGetImage(d, DefaultRootWindow(d), atoi(argv[1]), atoi(argv[2]), 1, 1, AllPlanes, ZPixmap);
-    if (!img) { XCloseDisplay(d); return 3; }
-    unsigned long p = XGetPixel(img, 0, 0) & 0xffffffUL;
-    XDestroyImage(img);
-    XCloseDisplay(d);
-    printf("%lu\n", p);
-    return 0;
-}
-"##
-
 fn win_color(c: Rgb, r: i64, g: i64, b: i64) -> bool { c.r == r && c.g == g && c.b == b }
 fn win_is(p: Picture, x: u64, y: u64, r: i64, g: i64, b: i64) -> bool { win_color(p.at(x, y), r, g, b) }
 fn win_first(v: std.json.Value) -> std.json.Value { v.at(0) ?? .Null }
@@ -103,23 +77,36 @@ fn win_signal(pid: u32, sig: i32) -> bool needs { std.sys.Process } {
     match (try std.sys.Process.kill(pid.to_u64(), sig)) { .Ok(_) => true, .Err(_) => false }
 }
 
-fn win_pixel_tool(b: Bench) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.test.Asserts } fails { std.sys.IoError, Fault } {
-    let src = "${b.dir}/xpixel.c"
-    let exe = "${b.dir}/xpixel"
-    std.sys.write_text(src, WIN_PIXEL_C)?
-    let cmd = std.sys.command(std.r#test.find_clang())
-    cmd.args = ["-O2", "-o", exe.clone(), src, "-lX11"]
-    let o = run_to_end(cmd)?
-    if exit_code(o) != 0 { fail bad("clang could not build the X11 pixel helper: ${o.stdout}${o.stderr}") }
-    exe
+fn win_xdotool(env: Map<str, str>, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    run_to_end(win_command("xdotool", args, env, 15 * SECOND))?
 }
-fn win_tool_query(env: Map<str, str>, tool: str, args: [str]) -> Option<u64> needs { std.sys.Process } {
-    let o = match (try run_to_end(win_command(tool, args, env, 15 * SECOND))) { .Ok(x) => x, .Err(_) => return .None }
-    if exit_code(o) != 0 { return .None }
-    let v = std.text.parse_u64(o.stdout.trim()) ?? std.u64.MAX
-    if v == std.u64.MAX { .None } else { .Some(v) }
+fn win_window_id(out: str) -> str {
+    for line in out.lines() { if line.starts_with("WINDOW=") { return line[7..].trim().clone() } }
+    ""
 }
-
+fn win_screen_pixel(path: str, x: u64, y: u64) -> Option<u64> needs { std.sys.Fs, std.test.Asserts } {
+    let data = match (try std.sys.Fs.read(path)) { .Ok(d) => d, .Err(_) => {
+        std.test.assert_msg(false, "the Xvfb screen file is missing: $path")
+        return .None
+    } }
+    let b = data.view_of()
+    if b.len() < 80 {
+        std.test.assert_msg(false, "the Xvfb screen file is short: $path")
+        return .None
+    }
+    let header = std.bytes.load_u32_be(b, 0).to_u64()
+    let (width, height) = (std.bytes.load_u32_be(b, 16).to_u64(), std.bytes.load_u32_be(b, 20).to_u64())
+    let order = std.bytes.load_u32_be(b, 28)
+    let bpp = std.bytes.load_u32_be(b, 44)
+    let stride = std.bytes.load_u32_be(b, 48).to_u64()
+    let colors = std.bytes.load_u32_be(b, 76).to_u64()
+    if order != 0 { std.test.assert_msg(false, "the Xvfb screen byte order is $order, not 0"); return .None }
+    if bpp != 32 { std.test.assert_msg(false, "the Xvfb screen uses $bpp bits per pixel, not 32"); return .None }
+    if x >= width || y >= height { std.test.assert_msg(false, "pixel ($x, $y) is outside the Xvfb screen ${width}x${height}"); return .None }
+    let at = header + colors * 12 + y * stride + x * 4
+    if at + 4 > b.len() { std.test.assert_msg(false, "the Xvfb screen file is short at pixel ($x, $y)"); return .None }
+    .Some((b[at + 2].to_u64() << 16) | (b[at + 1].to_u64() << 8) | b[at].to_u64())
+}
 fn win_env(b: Bench, display: str) -> Map<str, str> {
     let vars = Map.new<str, str>()
     for (k, v) in b.vars.entries() { vars.insert(k.clone(), v.clone()) }
@@ -132,7 +119,7 @@ struct WinX11 {
     game: Option<std.sys.IoChild>
     display: str
     env: Map<str, str>
-    tool: str
+    frame_path: str
     root: str
     window: str
     pid: u32
@@ -146,8 +133,9 @@ fn win_close(move w: WinX11) needs { std.sys.Process } {
 }
 
 fn win_x11(b: Bench, screen: str) -> WinX11 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Fault } {
-    let tool = win_pixel_tool(b)?
-    let cmd = win_command("Xvfb", ["-displayfd", "1", "-screen", "0", screen.clone(), "-nolisten", "tcp"], b.vars)
+    let fbuf = "${b.dir}/fbuf"
+    std.sys.Fs.make_dir_all(fbuf)?
+    let cmd = win_command("Xvfb", ["-displayfd", "1", "-screen", "0", screen.clone(), "-nolisten", "tcp", "-fbdir", fbuf.clone()], b.vars)
     let server = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
     let inbox = std.bytes.Bytes.new()
     let line = match win_child_line(mut server, mut inbox, 20 * SECOND) {
@@ -156,22 +144,24 @@ fn win_x11(b: Bench, screen: str) -> WinX11 needs { std.sys.Fs, std.sys.Process,
     }
     let display = ":$line"
     let env = win_env(b, display.clone())
-    let root = match win_tool_query(env, tool, ["root"]) {
-        .Some(v) => "$v",
-        .None => { win_stop(move server); fail bad("cannot read the X root window") }
+    let probe = match (try win_xdotool(env, ["getmouselocation", "--shell"])) {
+        .Ok(o) => o,
+        .Err(e) => { win_stop(move server); fail e }
     }
-    WinX11 { server: .Some(server), game: .None, display, env, tool, root, window: "", pid: 0, inbox }
+    let root = win_window_id(probe.stdout)
+    if root == "" || exit_code(probe) != 0 { win_stop(move server); fail bad("cannot read the X root window") }
+    WinX11 { server: .Some(server), game: .None, display, env, frame_path: "$fbuf/Xvfb_screen0", root, window: "", pid: 0, inbox }
 }
 
 fn WinX11.xdo(w: WinX11, args: [str]) -> str needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Fault } {
-    let o = run_to_end(win_command("xdotool", args, w.env, 15 * SECOND))?
+    let o = win_xdotool(w.env, args)?
     if exit_code(o) != 0 { fail bad("xdotool failed: ${o.stderr}") }
     o.stdout.trim()
 }
-fn WinX11.pixel(w: WinX11, x: u64, y: u64) -> Option<u64> needs { std.sys.Process } {
-    win_tool_query(w.env, w.tool, ["$x", "$y"])
+fn WinX11.pixel(w: WinX11, x: u64, y: u64) -> Option<u64> needs { std.sys.Fs, std.test.Asserts } {
+    win_screen_pixel(w.frame_path, x, y)
 }
-fn WinX11.lit(w: WinX11, x: u64, y: u64) -> bool needs { std.sys.Process } {
+fn WinX11.lit(w: WinX11, x: u64, y: u64) -> bool needs { std.sys.Fs, std.test.Asserts } {
     if w.pixel(x, y) is .Some(p) { p != 0 } else { false }
 }
 fn WinX11.launch(mut w: WinX11, program: str, args: [str], title: str) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Fault } {
@@ -195,7 +185,7 @@ fn WinX11.exited(mut w: WinX11) -> bool needs { std.sys.Process } {
     w.game = .Some(c)
     gone
 }
-fn WinX11.expect(mut w: WinX11, x: u64, y: u64, color: u64) needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Fault } {
+fn WinX11.expect(mut w: WinX11, x: u64, y: u64, color: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Fault } {
     let end = std.sys.Clock.now() + 45 * SECOND
     while true {
         if w.exited() {
@@ -247,14 +237,14 @@ fn win_camera(w: WinX11, mut child: std.sys.IoChild, mut inbox: std.bytes.Bytes,
     let end = std.sys.Clock.now() + 20 * SECOND
     loop {
         let _ = w.xdo(["key", "c"])?
-        let line = match win_child_line(mut child, mut inbox, 20 * SECOND) { .Some(s) => s, .None => return .Null }
+        let line = match win_child_line(mut child, mut inbox, 20 * SECOND) {
+            .Some(s) => s, .None => { std.test.assert_msg(false, "the view window stopped answering"); return .Null } }
         let state = js(line)
         if good(state) { return state }
         if std.sys.Clock.now() > end { return state }
         std.sys.Clock.sleep(std.time.millis(50))
     }
 }
-
 
 /// The Tempest scene with its long camera flight skipped, launched in a fresh 1280x720 Xvfb.
 fn win_hud_setup(b: Bench) -> (WinX11, std.json.Value) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Fault } {
@@ -610,8 +600,7 @@ test "window: Blender export round trip" {
             let cmd = std.sys.command(found.clone())
             cmd.args = args.clone()
             cmd.timeout_ns = 90 * SECOND
-            let o = win_ok(cmd)?
-            let _ = o
+            let _ = win_ok(cmd)?
         }
         let a = b.raw(["inspect", "${b.dir}/a.glb"])?
         let c = b.raw(["inspect", "${b.dir}/b.glb"])?
