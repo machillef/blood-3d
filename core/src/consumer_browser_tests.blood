@@ -1,0 +1,46 @@
+/// Browser parts of tests/verify_consumer.py. Every test here has the tags "program" and "consumer_browser".
+namespace b3d
+fn consumer_browser_setup(b: ConsumerBench) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let _ = consumer_project(b)?
+    let _ = b.expect("${b.dir}/build.sh", ["cli"])?
+    consumer_round_trip(b)?
+}
+fn consumer_path(b: ConsumerBench, path: str) -> str {
+    if path.starts_with("/") { path.clone() } else { std.path.join(b.dir, path) }
+}
+fn consumer_explore(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let retry = b.call("play", quoted("{'actions':[{'ticks':300}],'explore':{'steps':1},'states':true,'progress':{'click':'Play again','field':'phase','from':'lost','to':'play','within':4}}"))?
+    let folder = std.path.parent(consumer_path(b, word(retry, "report"))) ?? ""
+    let pngs: Vec<str> = [e.path.clone() for e in std.fs_ops.walk_dir(folder)? if (std.path.file_name(e.path) ?? "").ends_with(".png")]
+    assert(retry.get_view("sequence").is_none() && pngs.len() == 0)
+    std.test.assert_msg(at(retry, "states").as_bool() == .Some(true), retry.encode())
+    let phases: Vec<str> = [word(at(f, "game"), "phase") for f in items(at(retry, "frames"))]
+    std.test.assert_msg(phases == ["play", "lost", "play"].to_vec(), retry.encode())
+    let action = items(at(at(retry, "replay"), "actions"))[1]
+    std.test.assert_msg(same_json(action, quoted("{'click':'Play again','ticks':1}")), retry.encode())
+    let fields = items(at(at(items(at(retry, "frames"))[2], "transition"), "fields"))
+    std.test.assert_msg(fields.contains(text("phase")), retry.encode())
+    let check = at(retry, "progress")
+    std.test.assert_msg(word(check, "status") == "met" && at(at(check, "input"), "firstTick").as_u64() == .Some(301) && at(at(check, "idle"), "reached").as_bool() != .Some(true), check.encode())
+    let found = b.call("play", quoted("{'actions':[{'ticks':300}],'states':true,'explore':{'goal':{'phase':'play'},'steps':1,'budget':1,'adaptive':true}}"))?
+    let search = at(found, "search")
+    std.test.assert_msg(word(search, "status") == "met" && at(search, "reproduced").as_bool() == .Some(true), found.encode())
+    let compare = obj().put("report", at(found, "report").clone())
+        .put("compare", obj().put("report", at(retry, "report").clone()).put("fields", list([text("phase")])).done()).done()
+    let compared = b.call("sequence", compare)?
+    std.test.assert_msg(at(compared, "samples").as_u64() == .Some(3) && at(compared, "differentSamples").as_u64() == .Some(0), compared.encode())
+    let diagnosed = b.call("play", quoted("{'actions':[{'ticks':300}],'states':true,'explore':{'diagnose':true,'steps':1,'budget':1},'progress':{'click':'Play again','field':'phase','stable':true,'within':1}}"))?
+    let diagnosis = at(diagnosed, "diagnosis")
+    std.test.assert_msg(word(diagnosis, "status") == "contractViolation" && at(diagnosis, "reproduced").as_bool() == .Some(true) && at(at(at(diagnosed, "progress"), "idle"), "changed").as_bool() != .Some(true), diagnosed.encode())
+}
+@tag("program")
+@tag("consumer_browser")
+@tag("consumer_explore")
+test "consumer browser: explore" {
+    provide { std.sys.Host } {
+        let b = consumer_bench()?
+        defer b.clear()
+        let _ = consumer_browser_setup(b)?
+        consumer_explore(b)?
+    }
+}
