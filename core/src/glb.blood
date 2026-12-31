@@ -6,24 +6,24 @@ const VERTEX_LIMIT: u64 = 4000000
 const CORNER_LIMIT: u64 = 24000000
 const PIXEL_LIMIT: u64 = 268435456
 
-priv fn broken(says: str) -> Fault { Fault { code: "bad_glb", says: says.clone(), hint: "Export the file again as glTF Binary (.glb), without compression and with its images inside." } }
+fn broken(says: str) -> Fault { Fault { code: "bad_glb", says: says.clone(), hint: "Check the GLB with audit. Embed all resources and check the reported ranges and extensions." } }
 
 priv fn word_at(b: [u8], i: u64) -> u32 { b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24) }
 
 /// `element(member(root, key)?, i)?` is entry `i` of a top-level list. The checker refuses a helper that returns both steps.
-priv fn member(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { Fault } {
+fn member(n: std.json.DocNode, key: str) -> std.json.DocNode from { n } fails { Fault } {
     let .Some(x) = n.get(key) else { fail broken("there is no $key list, but something refers to it") }
     x
 }
-priv fn element(all: std.json.DocNode, i: u64) -> std.json.DocNode from { all } fails { Fault } {
+fn element(all: std.json.DocNode, i: u64) -> std.json.DocNode from { all } fails { Fault } {
     if !all.is_array() || i >= all.len() { fail broken("something refers to entry $i of a list that has only ${all.len()}") }
     let .Some(x) = all.at(i) else { fail broken("a list has no entry $i") }
     if !x.is_object() { fail broken("entry $i of a list is not an object") }
     x
 }
-priv fn size_of(root: std.json.DocNode, key: str) -> u64 { if root.get(key) is .Some(x) { if x.is_array() { x.len() } else { 0 } } else { 0 } }
+fn size_of(root: std.json.DocNode, key: str) -> u64 { if root.get(key) is .Some(x) { if x.is_array() { x.len() } else { 0 } } else { 0 } }
 /// A whole number below 2^32, or `or` when it is absent.
-priv fn natural(n: std.json.DocNode, key: str, what: str, or: Option<u64>) -> u64 fails { Fault } {
+fn natural(n: std.json.DocNode, key: str, what: str, or: Option<u64>) -> u64 fails { Fault } {
     if n.get(key) is .Some(v) {
         let x = v.as_u64() ?? 4294967296
         if x >= 4294967296 { fail broken("$what: \"$key\" must be a whole number") }
@@ -56,45 +56,54 @@ priv fn reals(n: std.json.DocNode, key: str, what: str, mut out: [f32]) -> bool 
     true
 }
 
-/// Where the values of an accessor sit in the binary chunk.
-@derive(Copy)
-priv struct Slot { start: u64, stride: u64, count: u64, kind: u64, width: u64, scaled: bool, empty: bool }
+/// Where a checked accessor sits in the GLB or a decoded stream.
+priv struct Slot { data: [u8], start: u64, stride: u64, count: u64, kind: u64, width: u64, scaled: bool, empty: bool }
 
-priv fn slot(root: std.json.DocNode, bin: [u8], id: u64, widths: [u64], what: str) -> Slot fails { Fault } {
-    let a = element(member(root, "accessors")?, id)?
-    let name = "accessor $id ($what)"
+fn glb_layout(a: std.json.DocNode, name: str) -> (u64, u64, u64) fails { Fault } {
     if a.get("sparse") is .Some(_) { fail broken("$name is sparse, which is not supported") }
     let kind = natural(a, "componentType", name, .None)?
     let bytes: u64 = match kind { 5120 | 5121 => 1, 5122 | 5123 => 2, 5125 | 5126 => 4, _ => fail broken("$name has the unknown component type $kind") }
     let form = if a.get("type") is .Some(t) { t.as_str() ?? "" } else { "" }
     let width: u64 = match form { t if t == "SCALAR" => 1, t if t == "VEC2" => 2, t if t == "VEC3" => 3, t if t == "VEC4" => 4, t if t == "MAT4" => 16, _ => 0 }
-    if !(for w in widths { if w == width { break true } } else { false }) { fail broken("$name has the wrong type \"$form\"") }
+    if width == 0 { fail broken("$name has the wrong type \"$form\"") }
+    (kind, bytes, width)
+}
+priv fn slot(root: std.json.DocNode, streams: GlbStreams, id: u64, widths: [u64], what: str) -> Slot from { streams } fails { Fault } {
+    let a = element(member(root, "accessors")?, id)?
+    let name = "accessor $id ($what)"
+    let (kind, bytes, width) = glb_layout(a, name)?
+    if !(for w in widths { if w == width { break true } } else { false }) { fail broken("$name has the wrong type for $what") }
     let count = natural(a, "count", name, .None)?
     if count > 100000000 { fail broken("$name claims $count values") }
     let scaled = if a.get("normalized") is .Some(n) { n.as_bool() ?? false } else { false }
+    if streams.attributes.get_view(id) is .Some(data) {
+        return Slot { data: data.view_of(), start: 0, stride: bytes * width, count, kind, width, scaled, empty: false }
+    }
     let .Some(v) = index_in(a, "bufferView", name, size_of(root, "bufferViews"))? else {
         if count > VERTEX_LIMIT { fail broken("$name claims $count values without data") }
-        return Slot { start: 0, stride: 0, count, kind, width, scaled, empty: true }
+        return Slot { data: streams.bin[..0], start: 0, stride: 0, count, kind, width, scaled, empty: true }
     }
-    let (from, len) = section(root, bin, v)?
+    let data = streams.section(root, v)?
     let stride = natural(element(member(root, "bufferViews")?, v)?, "byteStride", name, .Some(0))?
     if stride == 0 { stride = bytes * width }
     let start = natural(a, "byteOffset", name, .Some(0))?
     if stride < bytes * width || stride > 252 { fail broken("$name has the wrong stride $stride") }
-    if count > 0 && start + stride * (count - 1) + bytes * width > len { fail broken("$name reaches past the end of its data") }
-    Slot { start: from + start, stride, count, kind, width, scaled, empty: false }
+    if count > 0 && start + stride * (count - 1) + bytes * width > data.len() { fail broken("$name reaches past the end of its data") }
+    Slot { data, start, stride, count, kind, width, scaled, empty: false }
 }
-priv fn section(root: std.json.DocNode, bin: [u8], id: u64) -> (u64, u64) fails { Fault } {
+fn GlbStreams.section(s: GlbStreams, root: std.json.DocNode, id: u64) -> [u8] from { s } fails { Fault } {
+    if s.views.get_view(id) is .Some(data) { return data.view_of() }
     let v = element(member(root, "bufferViews")?, id)?
     let name = "bufferView $id"
     if natural(v, "buffer", name, .None)? != 0 { fail broken("$name uses a second buffer, but a GLB file has one") }
     let from = natural(v, "byteOffset", name, .Some(0))?
     let len = natural(v, "byteLength", name, .None)?
-    if from + len > bin.len() { fail broken("$name reaches past the end of the file") }
-    (from, len)
+    if from + len > s.size { fail broken("$name reaches past the end of the file") }
+    s.bin[from..from + len]
 }
-priv fn floats(root: std.json.DocNode, bin: [u8], id: u64, widths: [u64], what: str) -> Vec<f32> fails { Fault } {
-    let s = slot(root, bin, id, widths, what)?
+priv fn floats(root: std.json.DocNode, streams: GlbStreams, id: u64, widths: [u64], what: str) -> Vec<f32> fails { Fault } {
+    let s = slot(root, streams, id, widths, what)?
+    let bin = s.data
     if s.empty { return Vec.filled(s.count * s.width, 0.0f32) }
     let out = Vec.with_capacity<f32>(s.count * s.width)
     for i in 0..s.count {
@@ -114,9 +123,10 @@ priv fn floats(root: std.json.DocNode, bin: [u8], id: u64, widths: [u64], what: 
     }
     out
 }
-priv fn signed(x: u32, half: u32, by: f32) -> f32 { ((if x >= half { x.to_f32() - half.to_f32() * 2.0 } else { x.to_f32() }) / by).max(-half.to_f32()) }
-priv fn wholes(root: std.json.DocNode, bin: [u8], id: u64, widths: [u64], what: str) -> Vec<u32> fails { Fault } {
-    let s = slot(root, bin, id, widths, what)?
+priv fn signed(x: u32, half: u32, by: f32) -> f32 { ((if x >= half { x.to_f32() - half.to_f32() * 2.0 } else { x.to_f32() }) / by).max(if by == 1.0 { -half.to_f32() } else { -1.0 }) }
+priv fn wholes(root: std.json.DocNode, streams: GlbStreams, id: u64, widths: [u64], what: str) -> Vec<u32> fails { Fault } {
+    let s = slot(root, streams, id, widths, what)?
+    let bin = s.data
     if s.empty || s.kind == 5126 || s.kind == 5120 || s.kind == 5122 { fail broken("accessor $id ($what) must hold whole numbers") }
     let out = Vec.with_capacity<u32>(s.count * s.width)
     for i in 0..s.count {
@@ -149,17 +159,20 @@ pub fn read_glb(file: [u8]) -> Model fails { Fault } {
 }
 
 const KNOWN: str = "KHR_materials_emissive_strength KHR_materials_clearcoat KHR_materials_diffuse_transmission KHR_mesh_quantization"
-priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
+priv fn gather(root: std.json.DocNode, raw: [u8]) -> Model fails { Fault } {
     if !root.is_object() { fail broken("its JSON is not an object") }
     let needs_transmission = false
+    let required: Vec<str> = []
     if root.get("extensionsRequired") is .Some(all) {
         if !all.is_array() { fail broken("\"extensionsRequired\" must be a list") }
         for i in 0..all.len() {
             let name = if all.at(i) is .Some(e) { e.as_str() ?? "" } else { "" }
             if name == "KHR_materials_diffuse_transmission" { needs_transmission = true }
+            if name == EXT_MESHOPT || name == KHR_MESHOPT || name == DRACO { required.push(name); continue }
             if !KNOWN.split(" ").contains(name) { fail broken("it needs the extension $name, which is not supported") }
         }
     }
+    let bin = glb_streams(root, raw, required)?
     let m = Model {}
     // The place of each used image in the model.
     let places: Vec<Option<u64>> = [Option<u64>.None for _ in 0..size_of(root, "images")]
@@ -171,7 +184,7 @@ priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
     m.materials.push(Material { name: "default", roughness: 0.8 })
     let (vertices, corners) = (0u64, 0u64)
     for i in 0..size_of(root, "meshes") {
-        let one = read_mesh(root, bin, i, mut m.materials, mut vertices, mut corners, mut m.warnings)?
+        let one = read_mesh(root, mut bin, i, mut m.materials, mut vertices, mut corners, mut m.warnings)?
         m.meshes.push(one)
     }
     let order = read_bones(root, mut m)?
@@ -200,7 +213,7 @@ priv fn gather(root: std.json.DocNode, bin: [u8]) -> Model fails { Fault } {
 
 priv fn note(mut all: Vec<str>, says: str) { if !all.contains(says) { all.push(says.clone()) } }
 
-priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, needs_transmission: bool, mut m: Model, mut places: Vec<Option<u64>>) -> Material fails { Fault } {
+priv fn read_material(root: std.json.DocNode, bin: GlbStreams, i: u64, needs_transmission: bool, mut m: Model, mut places: Vec<Option<u64>>) -> Material fails { Fault } {
     let v = element(member(root, "materials")?, i)?
     let out = Material { name: label(v, "material $i"), metallic: 1.0, roughness: 1.0 }
     let what = "material \"${out.name}\""
@@ -290,7 +303,7 @@ priv fn read_material(root: std.json.DocNode, bin: [u8], i: u64, needs_transmiss
     out
 }
 
-priv fn read_image(root: std.json.DocNode, bin: [u8], t: std.json.DocNode, what: str, second: bool, mut single: bool, mut m: Model, mut places: Vec<Option<u64>>) -> Option<u64> fails { Fault } {
+priv fn read_image(root: std.json.DocNode, bin: GlbStreams, t: std.json.DocNode, what: str, second: bool, mut single: bool, mut m: Model, mut places: Vec<Option<u64>>) -> Option<u64> fails { Fault } {
     if !second && natural(t, "texCoord", what, .Some(0))? != 0 { note(mut m.warnings, "$what uses a second UV map, so it is not drawn"); return .None }
     if t.get("extensions") is .Some(all) && all.get("KHR_texture_transform") is .Some(_) { note(mut m.warnings, "$what is drawn without its KHR_texture_transform") }
     let .Some(tex) = index_in(t, "index", what, size_of(root, "textures"))? else { fail broken("$what has no index") }
@@ -303,10 +316,10 @@ priv fn read_image(root: std.json.DocNode, bin: [u8], t: std.json.DocNode, what:
     if places[i].is_some() { return places[i] }
     let v = element(member(root, "images")?, i)?
     let .Some(view_id) = index_in(v, "bufferView", "image $i", size_of(root, "bufferViews"))? else { fail broken("image $i is a separate file, not inside the GLB") }
-    let (from, len) = section(root, bin, view_id)?
+    let data = bin.section(root, view_id)?
     let room = PIXEL_LIMIT
     for x in m.images { room -= x.w.to_u64() * x.h.to_u64() }
-    let img = try { image.decode(bin[from..from + len], image.Caps { max_pixels: std.num.min(room, 67108864) })? } catch {
+    let img = try { image.decode(data, image.Caps { max_pixels: std.num.min(room, 67108864) })? } catch {
         image.Error.PixelLimit { w, h } => fail broken("image $i is too large: $w x $h. All images together may have $PIXEL_LIMIT pixels")
         image.Error.Malformed | image.Error.Unsupported => fail broken("image $i cannot be decoded. It must be a sound PNG or JPEG")
     }
@@ -326,7 +339,7 @@ priv fn pack4(v: [f32], i: u64, by: f32) -> u32 {
 priv fn count_of(root: std.json.DocNode, id: u64) -> u64 fails { Fault } { natural(element(member(root, "accessors")?, id)?, "count", "accessor $id", .None)? }
 
 /// `vertices` and `corners` count what the whole file has made so far.
-priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut looks: Vec<Material>, mut vertices: u64, mut corners: u64, mut warnings: Vec<str>) -> Mesh fails { Fault } {
+priv fn read_mesh(root: std.json.DocNode, mut bin: GlbStreams, i: u64, mut looks: Vec<Material>, mut vertices: u64, mut corners: u64, mut warnings: Vec<str>) -> Mesh fails { Fault } {
     let v = element(member(root, "meshes")?, i)?
     let out = Mesh { name: label(v, "mesh $i"), parts: [] }
     let .Some(all) = v.get("primitives") else { fail broken("mesh $i has no primitives") }
@@ -353,6 +366,7 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut looks: Vec<Mate
         vertices += std.num.max(n, if normal_id.is_none() { made } else { 0 })
         if vertices > VERTEX_LIMIT { fail crowded() }
         if corners > CORNER_LIMIT { fail broken("it has more than ${CORNER_LIMIT / 3} triangles") }
+        let decoded = bin.draco(root, p, a, n, made, what)?
         let pos = floats(root, bin, pos_id, [3], "positions")?
         let normal: Vec<f32> = if normal_id is .Some(id) { floats(root, bin, id, [3], "normals")? } else { [] }
         let uv: Vec<f32> = if index_in(a, "TEXCOORD_0", what, many)? is .Some(id) { floats(root, bin, id, [2], "uvs")? } else { [] }
@@ -364,11 +378,25 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut looks: Vec<Mate
         let joints: Vec<u32> = if index_in(a, "JOINTS_0", what, many)? is .Some(id) { wholes(root, bin, id, [4], "joints")? } else { [] }
         let weights: Vec<f32> = if index_in(a, "WEIGHTS_0", what, many)? is .Some(id) { floats(root, bin, id, [4], "weights")? } else { [] }
         if joints.len() != weights.len() { fail broken("$what has joints without weights, or weights without joints") }
+        // Match Needle's rounding correction for one set of Draco float
+        // weights before packing them into the engine's four bytes.
+        if a.get("WEIGHTS_1").is_none() && index_in(a, "WEIGHTS_0", what, many)? is .Some(id) && bin.attributes.get_view(id).is_some() {
+            if natural(element(member(root, "accessors")?, id)?, "componentType", what, .None)? == 5126 {
+                for i in 0..n {
+                    let j = i * 4
+                    let sum = weights[j] + weights[j + 1] + weights[j + 2] + weights[j + 3]
+                    if sum >= 0.99 && sum <= 1.01 && sum != 1.0 {
+                        for k in j..j + 4 { weights[k] /= sum }
+                    }
+                }
+            }
+        }
         if a.get("JOINTS_1") is .Some(_) { note(mut warnings, "$what: only four joints per vertex are used") }
-        let raw: Vec<u32> = if index_in(p, "indices", what, many)? is .Some(id) { wholes(root, bin, id, [1], "indices")? } else { [x.to_u32() for x in 0..n] }
+        let face_list = mode == 4 || decoded.is_some()
+        let raw: Vec<u32> = if decoded is .Some(indices) { move indices } else if index_in(p, "indices", what, many)? is .Some(id) { wholes(root, bin, id, [1], "indices")? } else { [x.to_u32() for x in 0..n] }
         for x in raw { if x.to_u64() >= n { fail broken("$what: index $x is past its $n vertices") } }
-        let index = triangles(raw, mode)
-        if mode == 4 && raw.len() % 3 != 0 { fail broken("$what: ${raw.len()} indices do not make whole triangles") }
+        let index = if face_list { move raw } else { triangles(raw, mode) }
+        if mode == 4 && index.len() % 3 != 0 { fail broken("$what: ${index.len()} indices do not make whole triangles") }
         let part = Part { verts: [], index: [], material: index_in(p, "material", what, size_of(root, "materials"))? ?? size_of(root, "materials"), skinned: joints.len() > 0 }
         let shade_uv: Vec<f32> = []
         if looks[part.material].shade_uv1 || looks[part.material].glow_uv1 {
@@ -434,6 +462,7 @@ priv fn read_mesh(root: std.json.DocNode, bin: [u8], i: u64, mut looks: Vec<Mate
             }
         }
         if part.index.len() > 0 { out.parts.push(part) }
+        bin.attributes.clear()
     }
     out
 }
@@ -446,7 +475,6 @@ priv fn widen(c: [f32]) -> Vec<f32> {
 }
 /// Lists, strips (5) and fans (6) as a plain list of triangles.
 priv fn triangles(raw: [u32], mode: u64) -> Vec<u32> {
-    if mode == 4 { return raw.to_vec() }
     let out: Vec<u32> = []
     if raw.len() < 3 { return out }
     for i in 0..raw.len() - 2 {
@@ -514,7 +542,7 @@ priv fn children(v: std.json.DocNode, key: str, what: str, below: u64) -> Vec<u6
     out
 }
 
-priv fn read_skin(root: std.json.DocNode, bin: [u8], i: u64, place: [Option<u64>]) -> Skin fails { Fault } {
+priv fn read_skin(root: std.json.DocNode, bin: GlbStreams, i: u64, place: [Option<u64>]) -> Skin fails { Fault } {
     let v = element(member(root, "skins")?, i)?
     let out = Skin { joints: [], inverse: [] }
     for j in children(v, "joints", "skin $i", place.len())? {
@@ -533,7 +561,7 @@ priv fn read_skin(root: std.json.DocNode, bin: [u8], i: u64, place: [Option<u64>
     out
 }
 
-priv fn read_clip(root: std.json.DocNode, bin: [u8], i: u64, place: [Option<u64>], mut warnings: Vec<str>) -> Clip fails { Fault } {
+priv fn read_clip(root: std.json.DocNode, bin: GlbStreams, i: u64, place: [Option<u64>], mut warnings: Vec<str>) -> Clip fails { Fault } {
     let v = element(member(root, "animations")?, i)?
     let out = Clip { name: label(v, "clip $i"), length: 0.0, tracks: [] }
     let what = "clip \"${out.name}\""

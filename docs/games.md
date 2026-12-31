@@ -106,6 +106,13 @@ beside the play area. You can substitute your own embedded GLB. Keep
 the path in the scene relative to `game/`. The packer copies referenced
 models and resolves duplicate basenames.
 
+Use embedded [Meshopt or Draco GLBs](asset-audit.md#compressed-geometry)
+as they are. The native game and Wasm both include the decoders, even
+for games with only plain GLBs. Compare the final HTML size and startup
+on the target device. `B3D_RAW` only changes bundle compression.
+Distribute `build/CREDITS.md` with native builds. The packer embeds
+these notices in both HTML pages.
+
 ```sh
 build/blood-3d guide
 build/blood-3d open build/marker.json --new
