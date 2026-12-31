@@ -68,26 +68,19 @@ swimmer over a textured 3D wall. With Xvfb and xdotool they also resize
 the window and click a fish under the HUD. For the offline browser build:
 
 ```sh
-unset B3D_DIR_ONLY
-tools/build-web.sh sunfin_web games/sunfin/scene.json sunfin Sunfin
-node tests/verify_sprites.mjs dist/sunfin.html build/sunfin-web
+tools/verify --host
 ```
 
-Use the [browser prerequisites](verification.md#native-and-browser) and
-Python 3. The browser must expose `WEBGL_lose_context`.
-The script saves captures and `report.json`, including the offline page
-digest, renderer and ticks. At tick zero it hides one fish and reverses
+See the [browser setup](verification.md#native-and-browser). The browser must
+expose `WEBGL_lose_context`. Set `B3D_SMOKE_DIR` to keep the captures.
+At tick zero the test hides one fish and reverses
 its order with its glow in the GPU stream, then restores the normal draw.
 It exercises pointer input, restart and timeout.
 
 With scene nodes present, Sunfin draws the swimmers over the 3D scene.
 The check mounts the renderer tests' textured GLB in the same offline
-game (`mixed.html`). It samples both materials and sprites, suppresses
+game. It samples both materials and sprites, suppresses
 each layer separately and clicks adjacent pixels of a clipped, scaled
 fish. Both pages must reproduce their pixels on the first restored draw.
 
-Append `--no-bench` to skip the timing run. By default, after 12 warm-up
-frames the script measures ten groups of 12
-tick-and-draw calls at 1280×720, with one synchronous pixel read per group.
-Timings include simulation, submission and the readbacks. Check the
-renderer before comparing timings.
+It also counts one draw per frame, no texture upload and no render target.

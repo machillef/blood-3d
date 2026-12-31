@@ -327,7 +327,7 @@ A single sample can still miss a subpixel wire. On Ultra the scene gets
 two samples per axis up to 1440 × 810 or 1.5 per axis up to 1920 × 1080,
 subject to device limits. Resolve the graded colours in linear light.
 At higher resolutions use the same edge filter as High. Diagnostics bypass
-both filters. The wire test in `tests/verify_renderer.py` measures the
+both filters. The wire test in `core/src/webgl_tests.blood` measures the
 brightness and coverage of sloped geometry at known pixel widths.
 
 ## Automatic quality

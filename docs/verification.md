@@ -60,7 +60,7 @@ build, one can run alone: `tools/build.sh test core/ -k "the lens keeps"`.
 Set `B3D` to test another binary.
 
 `tools/verify --smoke` builds a fresh offline Starter and runs six
-[renderer tests](../tests/verify_renderer.py): one missing draw at tick 11
+[renderer tests](../core/src/webgl_tests.blood): one missing draw at tick 11
 with unchanged pose, matching the omitted actor across captures, and
 refusing a stale frame on failed relighting, checking one application
 of GLB vertex colour, checking a blocked solar
@@ -69,7 +69,8 @@ view and grade changes. The cube encodes grid coordinates so a flipped
 axis or second sRGB conversion fails without shipping a reference image.
 For an actual Blender comparison see [AgX](rendering.md#compare-with-blender-agx-in-webgl).
 See [browser setup](#native-and-browser).
-CI runs these on SwiftShader in parallel with the headless checks.
+`tools/verify --webgl` runs all of them.
+CI runs the six on SwiftShader in parallel with the headless checks.
 On failure the `starter-smoke` artifact keeps the available PNGs and
 `report.json` files for one day. To retain captures locally, set
 `B3D_SMOKE_DIR` to a fresh directory; each test gets its own subdirectory.
@@ -199,24 +200,15 @@ tools/verify --program
 python3 -m unittest discover -s tests -v
 ```
 
-`play` and `capture` need only Chrome or Chromium. Set
-`B3D_CHROME` to choose the executable. The engine's own host tests
-(`verify_web.mjs`, `verify_sprites.mjs`) also need Playwright. Use a Python environment
+`play`, `capture` and the browser tests need only Chrome or Chromium. Set
+`B3D_CHROME` to choose the executable. Use a Python environment
 with NumPy and Pillow for image comparison. Desktop Chrome can use
 `B3D_HEADED=1` with a display. Headless defaults to SwiftShader.
 Record the renderer from the report when comparing runs.
 
 ```sh
-npm install --no-save --no-package-lock playwright@1.66.1
-npx playwright install chromium
-unset B3D_DIR_ONLY
-for game in starter lamplighter sunstone tempest; do
-  tools/build-web.sh "${game}_web" "games/$game/scene.json" "$game" || exit 1
-  node tests/verify_web.mjs "dist/$game.html" build/web-verify "$game" || exit 1
-done
-python3 tests/verify_renderer.py -v
-tools/build-web.sh sunfin_web games/sunfin/scene.json sunfin Sunfin
-node tests/verify_sprites.mjs dist/sunfin.html build/sunfin-web
+tools/verify --webgl
+tools/verify --host
 python3 tests/verify_consumer.py --browser
 ```
 
@@ -230,9 +222,10 @@ the first draw after a WebGL context reset.
 - [Sunfin](sprites.md) checks atlas animation, an actual catch and a
   clipped sprite over 3D on both backends. The browser check also exercises
   context restoration and reports draw calls, uploads and frame timings.
-- The offline scenarios check real input. Starter checks shader warmup
+- `tools/verify --host` [plays the packed example games](../core/src/host_tests.blood)
+  with real input. Starter checks shader warmup
   and the host mixer with synthetic PCM. Tempest compares a strike with
-  native when `build/tempest` is available. The renderer suite uses small
+  native. The renderer suite uses small
   generated scenes and the starter Wasm to sample the displayed pixels.
 - `--browser` first compares the generated game with native at five
   offsets. It also checks that a state-only run cannot reuse old PNGs.
@@ -240,7 +233,7 @@ the first draw after a WebGL context reset.
   public entry points. A button changes focus. A pointer projected onto
   the deck creates a shock wave and a checkpoint. The test uses the
   real scene, a generated textured GLB, lights, a silhouette and water.
-  Check the log for browsers without context loss support.
+  The browser must support context loss.
 - [The WebGL checks](../tools/web-checks.mjs) can also run in downstream
   Playwright tests at 1280×720 in `#manual`. The comments describe each
   required scene. `checkImpact` takes a point in viewport pixels and the
@@ -254,9 +247,9 @@ the first draw after a WebGL context reset.
 
 ### Starter movement
 
-The `starter` browser scenario runs [a movement check](../tests/starter_motion.mjs)
-on a separate page. Use a new output directory. Read `movement.json`, including
-`complete`, and inspect `walk-00.png` through `walk-16.png` and their crops.
+The [`walk`, `turn` and `live` tests](../core/src/host_tests.blood) follow the
+walker on the screen. To review their pictures, set `B3D_SMOKE_DIR` to a fresh
+directory and inspect `walk/walk-00.png` through `walk-16.png`.
 The test holds D for 12 steps and releases for four. A walker moving 3.4 m/s
 at 60 Hz travels 0.680 m. The opening camera projects that to about 65 pixels
 at 1280×720, High, DPR 1. The X position of the left crate should stay fixed.
@@ -264,7 +257,7 @@ The phase, reported XZ, orange capsule in the composited PNG and its signed
 steps must agree. The displayed position is independent of the pose hash,
 which includes the tick.
 
-Inspect `turn-00.png` through `turn-18.png` and `turn.frames` for the
+Inspect `turn-00.png` through `turn-18.png` for the
 diagonal run. W+D for 12 ticks moves +0.481 m on X and −0.481 m on Z.
 The test projects the capsule midpoint at each depth and checks both
 screen axes: up and right, then down and left immediately on switching to
@@ -287,8 +280,7 @@ game advances at least four more ticks. Each browser wait has a 30 s limit.
 Then hold A. On the first advancing callback the walker must travel left by
 one step per elapsed tick. Focusing a child frame sends a trusted window blur
 while A is still down. The next advancing callback must show no drift.
-`live.edges` records input and callback times and ticks; this exercises
-browser focus transfer, not a physical desktop app switch.
+This exercises browser focus transfer, not a physical desktop app switch.
 
 On Chromium 161 with SwiftShader the capsule occupied 3,160–3,254 pixels
 and moved 5–6 pixels per step on the straight run. The diagonal run moved
