@@ -108,7 +108,27 @@ jobs:
         name: Locate Chrome
         run: echo "B3D_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Play the standalone game in Chrome on SwiftShader
-        run: BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blood --tag consumer_${{ matrix.part }} --timeout 900
+        run: |
+          # Sample phase changes without tracing the browser or printing command lines.
+          (
+            previous=
+            while :; do
+              phase=$(ps -eo pid=,comm=,args= | awk '
+                $2=="chrome" && /--remote-debugging-pipe/ && !/--type=/ {print "Chrome", $1}
+                $2=="blood" && $4=="build" {print "compile", $1}
+                $2=="blood" && $4=="run" && /build-web.blood/ {print /--repack/ ? "repack" : "web", $1}
+                $2=="blood-3d" && /blood-3d (mcp|play|capture)/ {print "cli", $1}
+              ')
+              if [[ "$phase" != "$previous" ]]; then
+                echo "phase ${SECONDS}s: ${phase//$'\n'/, }"
+                previous=$phase
+              fi
+              sleep 0.25
+            done
+          ) &
+          sampler=$!
+          trap 'kill "$sampler" || true' EXIT
+          BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blood --tag consumer_${{ matrix.part }} --timeout 900
   native:
     runs-on: ubuntu-latest
     timeout-minutes: 25
