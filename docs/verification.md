@@ -77,8 +77,11 @@ axis or second sRGB conversion fails without shipping a reference image.
 For an actual Blender comparison see [AgX](rendering.md#compare-with-blender-agx-in-webgl).
 See [browser setup](#native-and-browser).
 `tools/verify --webgl` runs all of them.
-CI runs the six on SwiftShader in parallel with the headless checks.
-On failure the `starter-smoke` artifact keeps the available PNGs and
+CI runs `tools/verify --smoke webgl` (VM and renderer) in parallel with
+`tools/verify --smoke host` (touch, audio and web build checks). Both
+verify a fresh Starter page and use SwiftShader. Without a part, `--smoke`
+runs both groups on a single build.
+On failure the `starter-smoke-webgl` or `starter-smoke-host` artifact keeps the available PNGs and
 `report.json` files for one day. To retain captures locally, set
 `B3D_SMOKE_DIR` to a fresh directory; each test gets its own subdirectory.
 
@@ -150,11 +153,12 @@ It [registers the MCP server](mcp.md) for four clients in the new game,
 upgrades an older entry and calls the registered command with full and
 read-only access. `--browser` plays the game in Chrome through `play`.
 
-The consumer test seeds a submodule from **committed HEAD** in a new
+Each consumer test seeds a submodule from **committed HEAD** in a new
 directory outside the checkout. Commit changes you want to exercise there.
-It checks the gitlink and lock, compiles the scene tools and both game
-hosts, and verifies CLI and MCP agreement on validation and a rejected
-edit. It creates a GLB, checks that saved copies of the scene still
+CI runs the `consumer_tools` and `consumer_bundle` tags in parallel.
+Together they check the gitlink and lock, compile the scene tools and both game
+hosts, and verify CLI and MCP agreement on validation and a rejected
+edit. The bundle test creates a GLB, checks that saved copies of the scene still
 reference that model through relative, absolute and linked paths, plays a native win and
 decodes the offline bundle to compare the compiled Wasm, scene and asset
 with their directory counterparts. Browser execution is a

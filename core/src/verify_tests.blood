@@ -158,8 +158,43 @@ test "verify_web_edit_rejects_a_stale_page_before_browser_startup" {
         std.sys.Fs.make_dir_all("$root/dist")?
         verify_write("$root/dist/starter.html", "previous build")?
         verify_write("$root/web/host.js", "changed")?
-        let (code, _, err) = verify_run("$root/tools/verify", ["--changed", "HEAD"], root)?
-        std.test.assert_msg(code != 0 && err.contains("offline Starter page"), err)
+        for args in [["--changed", "HEAD"], ["--smoke", "webgl"], ["--smoke", "host"]] {
+            let (code, _, err) = verify_run("$root/tools/verify", args, root)?
+            std.test.assert_msg(code != 0 && err.contains("offline Starter page"), err)
+        }
+    }
+}
+
+@tag("program")
+@tag("verify")
+test "verify_smoke_parts_cover_the_full_run_once" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("verify-test")?
+        defer temp.close_quiet()
+        let root = temp.path().clone()
+        verify_fixture(root)?
+        std.sys.Fs.make_dir_all("$root/dist")?
+        verify_write("$root/dist/starter.html", "starter")?
+        let sha = std.enc.hex_str(std.crypto.sha256(std.bytes.of_str("starter")))
+        verify_write("$root/tools/build-web.sh", "#!/bin/sh\necho '{\"html\":\"dist/starter.html\",\"htmlSha256\":\"$sha\"}'\n")?
+        verify_chmod("$root/tools/build-web.sh")?
+        verify_write("$root/tools/build.sh", r##"#!/bin/sh
+echo "$@" >> words
+echo '{"ok":true,"picked":1,"executed":1,"cached":0,"passed":1,"failed":0,"skipped":0,"refused":0,"choices":[{"name":"one"}]}'
+"##)?
+        verify_chmod("$root/tools/build.sh")?
+        let runs: Vec<str> = []
+        for part in ["", "webgl", "host"] {
+            verify_write("$root/words", "")?
+            let args: Vec<str> = ["--smoke"]
+            if part != "" { args.push(part.clone()) }
+            let (code, _, err) = verify_run("$root/tools/verify", args, root)?
+            std.test.assert_msg(code == 0, err)
+            runs.push(std.sys.Fs.read_text("$root/words")?)
+        }
+        assert(runs[1].contains("gpu_tests.blood") && runs[1].contains("webgl_tests.blood --tag smoke"))
+        assert(runs[2].contains("host_tests.blood --tag smoke") && runs[2].contains("build_web_tests.blood"))
+        assert(runs[0] == "${runs[1]}${runs[2]}")
     }
 }
 
@@ -250,7 +285,7 @@ test "verify_argument_errors" {
         verify_fixture(root)?
         let (code, out, err) = verify_run("$root/tools/verify", ["--help"], root)?
         std.test.assert_msg(code == 0 && out.starts_with("usage: verify") && err == "", "$out$err")
-        for line in "\n--changed --replay\n--plan --replay\n--changed --plan --browser\n--fast\n--replay --bad".lines() {
+        for line in "\n--changed --replay\n--plan --replay\n--changed --plan --browser\n--fast\n--replay --bad\n--smoke typo".lines() {
             let args = line.split(" ")
             let (code, _, err) = verify_run("$root/tools/verify", args, root)?
             std.test.assert_msg(code == 2 && err.contains("verify: error:"), "bad args: $err")
