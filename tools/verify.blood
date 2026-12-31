@@ -2,9 +2,8 @@
 namespace verify
 
 const HELP: str = r#"usage: verify [-h] (--changed [BASE] | --replay | --program | --smoke |
-              --webgl | --host | --studio | --studio-browser |
-              --fast TARGET [TARGET ...] | --model | --pre-pr |
-              --lint [BASE_JSON]) [--plan] [--browser]
+              --webgl | --host | --fast TARGET [TARGET ...] | --model |
+              --pre-pr | --lint [BASE_JSON]) [--plan] [--browser]
 
 Select engine checks from a Git diff or run a specific verification mode.
 
@@ -28,9 +27,9 @@ options:
   --lint [BASE_JSON]    optionally compare a saved lint report
 "#
 
-const MODES: [str; 12] = ["changed", "replay", "program", "smoke", "webgl", "host", "fast", "model", "pre-pr", "lint"]
+const MODES: [str; 10] = ["changed", "replay", "program", "smoke", "webgl", "host", "fast", "model", "pre-pr", "lint"]
 const REQUIRED: str = "one of the arguments --changed --replay --program --smoke --webgl --host --fast --model --pre-pr --lint is required"
-const USAGE: str = "usage: verify [-h] (--changed [BASE] | --replay | --program | --smoke |\n              --webgl | --host | --studio | --studio-browser |\n              --fast TARGET [TARGET ...] | --model | --pre-pr |\n              --lint [BASE_JSON]) [--plan] [--browser]\n"
+const USAGE: str = "usage: verify [-h] (--changed [BASE] | --replay | --program | --smoke |\n              --webgl | --host | --fast TARGET [TARGET ...] | --model |\n              --pre-pr | --lint [BASE_JSON]) [--plan] [--browser]\n"
 
 struct Fail { says: str, code: u8 = 1 }
 struct Options { mode: str, changed: Option<str>, lint: Option<str>, fast: Vec<str>, plan: bool, browser: bool }
@@ -47,7 +46,7 @@ fn is_option(t: str) -> bool { t.len() > 1 && t.starts_with("-") }
 fn parse_args(args: [str]) -> Options needs { std.sys.Stdio } fails { Fail } {
     let o = Options { mode: "", changed: .None, lint: .None, fast: Vec.new<str>(), plan: false, browser: false }
     let extras: Vec<str> = []
-    let names: [str; 15] = ["help", "changed", "plan", "replay", "program", "smoke", "webgl", "host", "fast", "model", "pre-pr", "browser", "lint"]
+    let names: [str; 13] = ["help", "changed", "plan", "replay", "program", "smoke", "webgl", "host", "fast", "model", "pre-pr", "browser", "lint"]
     let i: u64 = 0
     while i < args.len() {
         let tok = args[i].clone()
@@ -88,7 +87,7 @@ fn parse_args(args: [str]) -> Options needs { std.sys.Stdio } fails { Fail } {
         let is_mode = for m in MODES { if m == canon { break true } } else { false }
         if is_mode {
             if o.mode != "" && o.mode != canon { parser_error("argument --$canon: not allowed with argument --${o.mode}")? }
-            if canon != "fast" && explicit { parser_error("argument --$canon: ignored explicit argument '$value'")? }
+            if canon != "fast" && canon != "changed" && canon != "lint" && explicit { parser_error("argument --$canon: ignored explicit argument '$value'")? }
             o.mode = canon.clone()
             if canon == "changed" {
                 if explicit { o.changed = .Some(value) }
@@ -225,11 +224,34 @@ fn changed_checks(base: str, root: str, env: Vec<(str, str)>) -> Set<str> needs 
     checks
 }
 
+fn not_subscriptable(v: std.json.Value) -> str {
+    match v {
+        .Null => "'NoneType' object is not subscriptable",
+        .Bool { .. } => "'bool' object is not subscriptable",
+        .Number { .. } => "'int' object is not subscriptable",
+        .Str { .. } => "string indices must be integers, not 'str'",
+        .List { .. } => "list indices must be integers or slices, not str",
+        _ => "object is not subscriptable",
+    }
+}
 fn field(v: std.json.Value, key: str) -> std.json.Value fails { Fail } {
+    if !v.is_object() { fail Fail { says: not_subscriptable(v) } }
     match v.get_view(key) {
         .Some(x) => x.to_owned(),
         .None => fail Fail { says: "'$key'" },
     }
+}
+fn json_error(raw: str, at: u64, expected: str) -> str {
+    let line: u64 = 1
+    let last: u64 = 0
+    for i in 0..std.num.min(at, raw.len()) {
+        if raw.byte(i) == 10 { line += 1; last = i + 1 }
+    }
+    let col = at - last + 1
+    if expected == "str" && raw.starts_with("{") { return "Expecting property name enclosed in double quotes: line $line column $col (char $at)" }
+    if expected == "`:`" { return "Expecting ':' delimiter: line $line column $col (char $at)" }
+    if expected.starts_with("the end of the input") { return "Extra data: line $line column $col (char $at)" }
+    "Expecting value: line $line column $col (char $at)"
 }
 fn py_type(v: std.json.Value) -> str {
     match v {
@@ -278,14 +300,15 @@ fn truthy(v: std.json.Value) -> bool {
 }
 
 fn evidence(raw: str, msg: str) -> Fail needs { std.sys.Stdio } {
-    err("${raw}\n")
+    err(raw)
     Fail { says: "Blood test evidence missing or invalid: $msg" }
 }
 fn blood_tests(folder: str, targets: [str], env: Vec<(str, str)>) needs { std.sys.Host } fails { Fail } {
     let args: Vec<str> = ["test", "--json"]
     for t in targets { args.push(t.clone()) }
     let ran = run_capture("tools/build.sh", args.view_of(), folder, env)?
-    let result = try { std.json.Value.parse(ran.out)? } catch { e => fail evidence(ran.out, "$e") }
+    let result = try { std.json.Value.parse(ran.out)? } catch { std.json.Bad { at, expected, .. } => fail evidence(ran.out, json_error(ran.out, at, expected)) }
+    if !result.is_object() { fail evidence(ran.out, not_subscriptable(result)) }
     let picked_v = match result.get_view("picked") { .Some(x) => x.to_owned(), .None => fail evidence(ran.out, "'picked'") }
     let picked = match num_u64(picked_v) {
         .Some(n) => n,
@@ -340,7 +363,7 @@ fn warnings_of(report: std.json.Value) -> Vec<std.json.Value> fails { Fail } {
     current
 }
 fn lint_check(code: i64, raw: str) -> (std.json.Value, Vec<std.json.Value>) fails { Fail } {
-    let report = try { std.json.Value.parse(raw)? } catch { e => fail Fail { says: "$e" } }
+    let report = try { std.json.Value.parse(raw)? } catch { std.json.Bad { at, expected, .. } => fail Fail { says: json_error(raw, at, expected) } }
     let current = warnings_of(report)?
     if code != (if current.len() > 0 { 1 } else { 0 }) { fail Fail { says: "unexpected lint exit $code" } }
     (report, current)
@@ -367,11 +390,11 @@ fn saved_report(path: str) -> std.json.Value needs { std.sys.Host } fails { Fail
         std.sys.IoError { kind, path } => fail Fail { says: oserr(kind, path) },
         std.Malformed { .. } => fail Fail { says: "invalid UTF-8" },
     }
-    try { std.json.Value.parse(raw)? } catch { e => fail Fail { says: "$e" } }
+    try { std.json.Value.parse(raw)? } catch { std.json.Bad { at, expected, .. } => fail Fail { says: json_error(raw, at, expected) } }
 }
 fn lint_run(path: str, root: str, env: Vec<(str, str)>) -> u8 needs { std.sys.Host } fails { Fail } {
-    let ran = run_capture("tools/build.sh", ["lint", "--json", "core/", "app/", "cli/", "web/", "pack/", "games/", "studio/"], root, env)?
-    let checked = try { lint_check(ran.code, ran.out)? } catch { e => { err("${ran.out}\n"); fail Fail { says: "Lint unavailable: ${e.says}" } } }
+    let ran = run_capture("tools/build.sh", ["lint", "--json", "core/", "app/", "cli/", "web/", "pack/", "games/"], root, env)?
+    let checked = try { lint_check(ran.code, ran.out)? } catch { e => { err(ran.out); fail Fail { says: "Lint unavailable: ${e.says}" } } }
     let (report, current) = checked
     let advice = field(report, "advice")?
     out("Advisory lint: ${current.len()} warnings, ${py_str(advice)} advice, 0 errors\n")
@@ -448,7 +471,7 @@ fn run() -> u8 needs { std.sys.Host } fails { Fail } {
     let root = if root == "" { (try std.sys.Fs.resolve(".")).ok() ?? "." } else { root }
     let cwd = (try std.sys.Fs.resolve(".")).ok() ?? ""
     let lint_path = match o.lint {
-        .Some(p) => if p == "" { "" } else if p.starts_with("/") { p.clone() } else { std.path.normalize("$cwd/$p") },
+        .Some(p) => if p == "" { "" } else if p.starts_with("/") { p.clone() } else { "$cwd/$p" },
         .None => "",
     }
     let env = std.sys.Env.vars()
