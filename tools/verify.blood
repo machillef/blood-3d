@@ -1,9 +1,9 @@
 /// Select engine checks from a Git diff or run a specific verification mode.
 namespace verify
-const USAGE: str = "usage: verify MODE [options]\n  --changed [BASE]  --plan  --replay  --program  --smoke  --webgl  --host\n  --fast TARGET...  --model  --pre-pr [--browser]  --lint [BASE_JSON]\n"
+const USAGE: str = "usage: verify MODE [options]\n  --changed [BASE]  --plan  --replay  --program  --smoke [webgl|host]  --webgl  --host\n  --fast TARGET...  --model  --pre-pr [--browser]  --lint [BASE_JSON]\n"
 
 struct Fail { says: str, code: u8 = 1 }
-struct Options { mode: str, changed: Option<str>, lint: Option<str>, fast: Vec<str>, plan: bool, browser: bool }
+struct Options { mode: str, changed: Option<str>, lint: Option<str>, fast: Vec<str>, plan: bool, browser: bool, smoke: str = "" }
 
 @derive(std.Json)
 struct Choice { name: str }
@@ -43,6 +43,10 @@ fn parse_args(args: [str]) -> Options needs { std.sys.Stdio } fails { Fail } {
             if i < args.len() && !args[i].starts_with("-") { o.changed = .Some(args[i].clone()); i += 1 } else { o.changed = .Some("origin/main") }
         } else if mode == "lint" {
             if i < args.len() && !args[i].starts_with("-") { o.lint = .Some(args[i].clone()); i += 1 } else { o.lint = .Some("") }
+        } else if mode == "smoke" && i < args.len() && !args[i].starts_with("-") {
+            if args[i] != "webgl" && args[i] != "host" { parser_error("--smoke takes webgl or host")? }
+            o.smoke = args[i].clone()
+            i += 1
         } else if mode == "fast" {
             let targets: Vec<str> = []
             while i < args.len() && !args[i].starts_with("-") { targets.push(args[i].clone()); i += 1 }
@@ -289,11 +293,15 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
         let digest = std.enc.hex_str(std.crypto.sha256(bytes))
         if bundle.html != "dist/starter.html" || bundle.html_sha256 != digest { fail Fail { says: "Smoke requires the offline Starter page from this build." } }
         out("${raw.trim()}\n")
-        blood_tests(root, ["web/src/gpu_tests.blood", "--engine", "vm"], env)?
-        if !checks.contains("replay") { checked("tools/build.sh", [], root, with_env(env, "B3D_TARGET", "blood-3d"))? }
+        if o.smoke != "host" {
+            blood_tests(root, ["web/src/gpu_tests.blood", "--engine", "vm"], env)?
+            if !checks.contains("replay") { checked("tools/build.sh", [], root, with_env(env, "B3D_TARGET", "blood-3d"))? }
+        }
         if env.get_view("BLOOD_JOBS").is_none() { env.insert("BLOOD_JOBS", "2") }
-        blood_tests(root, ["core/src/webgl_tests.blood", "--tag", if checks.contains("webgl") { "webgl" } else { "smoke" }, "--timeout", "600"], env)?
-        if checks.contains("smoke") {
+        if o.smoke != "host" {
+            blood_tests(root, ["core/src/webgl_tests.blood", "--tag", if checks.contains("webgl") { "webgl" } else { "smoke" }, "--timeout", "600"], env)?
+        }
+        if checks.contains("smoke") && o.smoke != "webgl" {
             blood_tests(root, ["core/src/host_tests.blood", "--tag", "smoke", "--timeout", "600"], env)?
             blood_tests(root, ["core/src/build_web_tests.blood", "--timeout", "600"], env)?
         }
@@ -301,7 +309,7 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
     if checks.contains("host") {
         let _ = env.remove("B3D_DIR_ONLY")
         for game in ["starter", "lamplighter", "sunstone", "tempest", "sunfin"] { checked("tools/build-web.sh", ["${game}_web", "games/$game/scene.json", game.clone()], root, env)? }
-        for target in ["blood-3d", "tempest"] { checked("tools/build.sh", [], root, with_env(env, "B3D_TARGET", target.clone()))? }
+        checked("tools/build.sh", [], root, with_env(env, "B3D_TARGET", "tempest"))?
         if env.get_view("BLOOD_JOBS").is_none() { env.insert("BLOOD_JOBS", "2") }
         blood_tests(root, ["core/src/host_tests.blood", "--tag", "host", "--timeout", "600"], env)?
     }

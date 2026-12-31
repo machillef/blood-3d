@@ -475,13 +475,16 @@ fn consumer_project(b: ConsumerBench) -> str needs { std.sys.Fs, std.sys.Process
     let _ = b.expect("${b.dir}/build.sh", ["restore"])?
     head
 }
-fn consumer_round_trip(b: ConsumerBench) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+fn consumer_marker(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let _ = b.cli(["open", "build/marker.json", "--new"])?
     let _ = b.cli(["add", "build/marker.json", "--id", "marker", "--shape", r#"{"kind":"cylinder","radius":0.24,"height":1.4}"#, "--material", r##"{"color":"#278eaf"}"##])?
     let _ = b.cli(["export", "build/marker.json", "--out", "game/marker.glb"])?
     let audited = b.cli(["audit", "game/marker.glb"])?
     let added = b.cli(["add", "game/scene.json", "--id", "beacon", "--position", "[-6,0,0]", "--shape", r##"{"kind":"model","file":"marker.glb"}"##])?
     std.test.assert_msg(at(audited, "pass").as_bool() == .Some(true) && at(added, "errors").as_u64() == .Some(0) && at(added, "warnings").as_u64() == .Some(0), "${audited.encode()} ${added.encode()}")
+}
+fn consumer_round_trip(b: ConsumerBench) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    consumer_marker(b)?
     let _ = b.expect("${b.dir}/build.sh")?
     let keys = "60 a, 125 w, 125 d, 125 s"
     let won = js(b.expect("${b.dir}/build/probe", ["--keys", keys])?.stdout)
@@ -592,7 +595,8 @@ fn consumer_repack(b: ConsumerBench, lock: [u8]) needs { std.sys.Fs, std.sys.Pro
 }
 @tag("program")
 @tag("consumer")
-test "consumer: external game, installer, upgrade, replay and repack" {
+@tag("consumer_tools")
+test "consumer: external game, installer, upgrade and replay" {
     provide { std.sys.Host } {
         let b = consumer_bench()?
         defer b.clear()
@@ -617,6 +621,20 @@ test "consumer: external game, installer, upgrade, replay and repack" {
         consumer_upgrade(b, lock)?
         consumer_protocol(b)?
         consumer_guide_play(b, head, lock)?
+        assert(std.sys.Fs.read("${b.dir}/package.lock")? == lock)
+        let _ = b.expect("git", ["-C", "engine", "diff", "--exit-code", "HEAD"])?
+    }
+}
+@tag("program")
+@tag("consumer")
+@tag("consumer_bundle")
+test "consumer: native game, scene round trip and web repack" {
+    provide { std.sys.Host } {
+        let b = consumer_bench()?
+        defer b.clear()
+        consumer_project(b)?
+        let lock = std.sys.Fs.read("${b.dir}/package.lock")?
+        let _ = b.expect("${b.dir}/build.sh", ["cli"])?
         let _ = consumer_round_trip(b)?
         consumer_save(b)?
         consumer_bundle(b)?

@@ -11,7 +11,6 @@ permissions:
   contents: read
 env:
   BLOOD: 0.0.28
-  BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
 concurrency:
   group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
@@ -26,6 +25,8 @@ jobs:
           persist-credentials: false
       - &install-blood
         name: Install Blood
+        env:
+          BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
           echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c
@@ -43,6 +44,10 @@ jobs:
   consumer:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [tools, bundle]
     steps:
       - *checkout
       - *install-blood
@@ -57,16 +62,36 @@ jobs:
           # Content-addressed objects only. Workspace stores hold test verdicts, so leave them out.
           path: ~/.cache/blood/objs
           key: blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}${{ matrix.part }}-${{ hashFiles('**/*.blood', '**/package.lock', 'tools/cc') }}
-          restore-keys: blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}${{ matrix.part }}-
+          # Extended jobs rarely run on main. Seed them from the external game
+          # or Starter on the base branch when their own cache is missing.
+          restore-keys: |
+            blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-${{ github.job }}${{ matrix.part }}-
+            blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-consumerbundle-
+            blood-objs-${{ env.BLOOD }}-${{ steps.clang.outputs.id }}-smokewebgl-
       - &build-deps
-        name: Install build dependencies
+        name: Install missing build and display dependencies
+        env:
+          PART: ${{ matrix.part }}
         run: |
-          if ! command -v wasm-ld || ! test -f /usr/include/X11/Xlib.h; then
-            sudo apt-get update -qq
-            sudo apt-get install -y lld libx11-dev
+          packages=()
+          command -v wasm-ld >/dev/null || packages+=(lld)
+          test -f /usr/include/X11/Xlib.h || packages+=(libx11-dev)
+          case "$PART" in
+            program|windows) packages+=(libasound2t64 mesa-vulkan-drivers) ;;
+          esac
+          case "$PART" in
+            live|share|windows) packages+=(xvfb xauth xdotool) ;;
+          esac
+          # Prefer the hosted image's package lists. Refresh if absent or stale.
+          if ((${#packages[@]})); then
+            install=(sudo apt-get install -y --no-install-recommends --no-upgrade)
+            "${install[@]}" "${packages[@]}" || {
+              sudo apt-get update -qq
+              "${install[@]}" "${packages[@]}"
+            }
           fi
-      - name: Check CLI/MCP replay, project installation and a standalone game
-        run: BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_tests.blood --timeout 900
+      - name: Check the standalone game
+        run: BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_tests.blood --tag consumer_${{ matrix.part }} --timeout 900
   browser:
     if: &extended github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, '[extended]')
     runs-on: ubuntu-latest
@@ -84,9 +109,6 @@ jobs:
       - &browser-deps
         name: Locate Chrome
         run: echo "B3D_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
-      - name: Install a virtual screen and its player
-        if: matrix.part == 'live' || matrix.part == 'share'
-        run: sudo apt-get install -y xvfb xdotool
       - name: Play the standalone game in Chrome on SwiftShader
         run: BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blood --tag consumer_${{ matrix.part }} --timeout 900
   native:
@@ -105,10 +127,7 @@ jobs:
       - *install-blood
       - *clang
       - *objects
-      - name: Install software drivers and a virtual screen
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y libasound2t64 libx11-dev mesa-vulkan-drivers xvfb xauth xdotool
+      - *build-deps
       - name: Build the programs
         run: |
           for target in blood-3d lamplighter ${{ matrix.part == 'windows' && 'sunfin tempest' || '' }}; do
@@ -123,6 +142,10 @@ jobs:
   smoke:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [webgl, host]
     steps:
       - *checkout
       - *install-blood
@@ -133,12 +156,12 @@ jobs:
       - name: Check Starter pixels and capture reports on SwiftShader
         env:
           B3D_SMOKE_DIR: ${{ runner.temp }}/starter-smoke
-        run: tools/verify --smoke
+        run: tools/verify --smoke ${{ matrix.part }}
       - name: Save smoke images and reports on failure
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: starter-smoke
+          name: starter-smoke-${{ matrix.part }}
           retention-days: 1
           path: |
             ${{ runner.temp }}/starter-smoke/**/*.png
