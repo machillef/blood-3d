@@ -7,20 +7,24 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>, mut live_game
     for i in 0..keys.len() {
         if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("play: null or repeated field") }
     }
-    let modes = [k.clone() for k in ["keys","script","actions","test"] if args.get_view(k).is_some()]
+    let modes = [k.clone() for k in ["keys","script","actions","test"] if args.get_view(k).is_some() || k == "actions" && args.get_view("explore").is_some()]
     let share = at(args, "share").as_bool() == .Some(true)
+    if on(args,"trace") && (!has(args,"actions") || share || has(args,"explore") || has(args,"progress") || has(args,"timing") || has(args,"repair")) {
+        fail bad("play: trace needs explicit actions without share, explore, timing, progress or repair. Fresh example: {\"trace\":true,\"actions\":[{\"key\":\"a\",\"ticks\":1}]}")
+    }
     if share {
         if modes.len() > 0 || at(args, "live").as_bool() != .Some(true) { fail bad("play: share needs live, and takes the place of actions") }
         // One tick gives the agent two pictures and the buttons.
         return play_game(merged(args, obj().put("share", .Null).put("shared", flag(true)).put("actions", list([obj().put("ticks", count(1)).done()])).done()), root, vars, mut live_game)?
     }
-    if modes.len() != 1 { fail bad("play: choose exactly one of keys, script, actions or test") }
+    if modes.len() != 1 { fail bad("play: choose keys, script, actions/explore or test") }
     if modes[0] == "test" {
         if keys.len() != 1 || word(args,"test").trim() == "" { fail bad("play: supply just a nonempty test name") }
     } else if modes[0] == "actions" {
         if args.get_view("at").is_some() { fail bad("play: use actions without at") }
-        page_steps(at(args,"actions"))?
+        if args.get_view("actions").is_some() { page_steps(at(args,"actions"))? }
     } else {
+        if has(args,"progress") || has(args,"timing") { fail bad("progress and timing need page input") }
         let stops = items(at(args,"at"))
         if stops.len() < 2 || stops.len() > 24 { fail bad("play: supply 2 to 24 increasing offsets in at") }
         let previous = 0u64
@@ -31,8 +35,12 @@ fn play_game(args: std.json.Value, root: str, vars: Map<str, str>, mut live_game
         }
     }
     let live = at(args, "live").as_bool() == .Some(true)
+    if on(args,"compact") && !live { fail bad("compact needs live:true") }
     if live && modes[0] != "actions" { fail bad("play: live takes actions") }
-    if args.get_view("from").is_some() && (!live || at(args, "from").as_u64().is_none()) { fail bad("play: from is a whole tick and needs live") }
+    if live && (has(args,"explore") || has(args,"repair") || has(args,"timing") || has(args,"progress") || on(args,"states")) {
+        fail bad("play: live takes actions with pictures. Use a fresh call for exploration, timing, progress, repair or states")
+    }
+    if args.get_view("from").is_some() && (!live || at(args, "from").as_u64().is_none()) { fail bad("play: from is a whole tick and needs live:true. Use the previous live.from to repeat its actions in this session") }
     if args.encode().len() > 16384 { fail bad("play: request exceeds 16 KiB; use a game replay") }
     // Every program and page below shares this budget.
     let t = Playtest { root: root.clone(), vars: vars.clone(), deadline: std.sys.Clock.now() + 180 * SECOND }
@@ -49,11 +57,91 @@ fn page_steps(list: std.json.Value) fails { Fault } {
     for a in steps {
         let tick = whole(a,"ticks",0)
         let .Object { keys: fields, .. } = a else { fail bad("expected an action object") }
-        if tick == 0 || tick > 600 || fields.len() > 2 || fields.len() == 2 && fields.get(0) == fields.get(1) {
+        let extra = has(a,"button") || has(a,"wheel")
+        if tick == 0 || tick > 600 || fields.len() > (if extra { 3 } else { 2 }) || fields.len() == 2 && fields.get(0) == fields.get(1) {
             fail bad("each action needs 1 to 600 ticks and at most one input")
         }
-        if (try known(a,"action","click key move pointer ticks")) is .Err(_) { fail bad("expected click, key, move, pointer or ticks") }
+        if has(a,"button") && (!has(a,"pointer") || whole(a,"button",9) != 2 && whole(a,"button",9) != 0) {
+            fail bad("button needs pointer and must be 0 (left) or 2 (right)")
+        }
+        if has(a,"wheel") {
+            let dy = at(a,"wheel").as_i64() ?? 0
+            if !has(a,"move") || dy == 0 || dy < -10000 || dy > 10000 { fail bad("wheel needs move:[x,y] and a nonzero integer delta from -10000 to 10000") }
+        }
+        if (try known(a,"action","click key move pointer button wheel down up ticks")) is .Err(_) { fail bad("expected click, key, move, pointer, down, up or ticks") }
     }
+}
+
+/// Only game controls with a unique, replayable accessible name and an exposed
+/// centre are candidates. The ordinary click path checks them again on use.
+fn page_controls(mut b: Browser) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    let buttons = b.buttons()?
+    let controls: Vec<std.json.Value> = []
+    for p in buttons {
+        if controls.len() == 32 { break }
+        let unique = [1u64 for other in buttons if other.name.starts_with(p.name)].len() == 1
+        let ready = p.ready && !p.disabled && unique && p.name != "" && p.name.len() <= 150
+        let row = obj().put("name", text(first_bytes(p.name,150))).put("disabled", flag(p.disabled)).put("actionable",flag(ready))
+        if p.shortcut != "" { row = (move row).put("shortcut",text(p.shortcut)) }
+        controls.push(row.done())
+    }
+    list(move controls)
+}
+
+/// Use the menu and its controls as an observable state. Clocks, background
+/// animation and changing scores shouldn't make each decision look new.
+fn same_menu(a: std.json.Value, b: std.json.Value) -> bool {
+    word(a,"menu") == word(b,"menu") && same_json(at(a,"controls"),at(b,"controls"))
+}
+
+/// A repeated observation is a lead, never a verdict about game rules.
+fn transition(frames: [std.json.Value], frame: std.json.Value) -> std.json.Value {
+    let before = frames[frames.len()-1]
+    let (a,b) = (at(before,"game"),at(frame,"game"))
+    let out = obj().put("menuChanged",flag(!same_menu(before,frame))).put("gameChanged",flag(!same_json(a,b)))
+    if a is .Object { keys: old, .. } && b is .Object { keys: fresh, .. } {
+        let changed: Vec<std.json.Value> = []
+        for i in 0..old.len() {
+            let key = old.get(i)
+            if b.get_view(key).is_none() || !same_json(at(a,key),at(b,key)) { changed.push(text(key)) }
+        }
+        for i in 0..fresh.len() {
+            if a.get_view(fresh.get(i)).is_none() { changed.push(text(fresh.get(i))) }
+        }
+        out = (move out).put("fields",list(move changed))
+    }
+    for previous in frames {
+        if same_menu(previous,frame) && same_json(at(previous,"game"),b) {
+            out = (move out).put("seenAt",at(previous,"tick"))
+            break
+        }
+    }
+    out.done()
+}
+
+/// A wait often repeats a state. Surface a retry only if both real clicks
+/// left the observed game fields, controls and menu unchanged.
+fn unchanged_click(replay: std.json.Value, frames: [std.json.Value]) -> std.json.Value {
+    let pages = items(at(replay,"actions"))
+    let previous = ""
+    for i in 0..pages.len() {
+        let click = word(pages[i],"click")
+        let change = at(frames[i+1],"transition")
+        if click == "" || at(change,"gameChanged").as_bool() != .Some(false) || at(change,"menuChanged").as_bool() != .Some(false) {
+            previous = ""
+            continue
+        }
+        if previous == click {
+            let lead = obj().put("click",text(click)).put("from",at(frames[i-1],"tick")).put("first",at(frames[i],"tick"))
+            if !on(replay,"trace") {
+                lead = (move lead).put("hint",text("If a response was expected, pass unchangedClick.replay.actions to play as actions with trace:true to check delivery."))
+            }
+            return (move lead)
+                .put("retry",at(frames[i+1],"tick")).put("replay",put_in(replay,"actions",list(pages[0..i].to_vec()))).done()
+        }
+        previous = click
+    }
+    .Null
 }
 
 /// What a game build and its browser may see of the caller's environment.
@@ -163,11 +251,12 @@ fn verdict(output: str, ok: bool) -> (str, std.json.Value) {
 /// Points must lie in the page. `play` takes whole pixels, `capture` fractions too.
 fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fractions: bool = false) -> Script needs { std.sys.Fs } fails { Fault } {
     let pages = items(at(args, "actions"))
-    if pages.len() > 0 {
+    let plan = at(args,"explore")
+    if pages.len() > 0 || !plan.is_null() {
         let stops: Vec<u64> = [0]
         for step in pages {
             if step is .Object { values, .. } { for i in 0..values.len() { if values.get(i).is_null() { fail play_failed("Unexpected null in actions") } } }
-            for field in ["move", "pointer"] {
+            for field in ["move", "pointer", "down", "up"] {
                 let xy = at(step, field)
                 if xy.is_null() { continue }
                 let ok = xy.is_array() && xy.len() == 2
@@ -183,7 +272,60 @@ fn read_script(args: std.json.Value, width: u64 = 1280, height: u64 = 720, fract
             if !key.is_null() && !page_key(key.as_str() ?? "") { fail play_failed("Unsupported key") }
             stops.push(stops[stops.len() - 1] + whole(step, "ticks", 0))
         }
-        return Script { scripted: [], pages, stops, digest: sha256_hex("actions:${at(args, "actions").encode()}") }
+        if !plan.is_null() {
+            if has(plan,"diagnose") {
+                known(plan,"explore","diagnose steps ticks budget seed fields reset shortcuts")?
+                if !on(plan,"diagnose") || has(args,"load") || has(args,"save") || has(args,"omit") || has(args,"no-hud") {
+                    fail bad("explore: use diagnose:true in a fresh game with its HUD")
+                }
+                let _ = sized(plan,"budget",48,1,128)?
+                if has(plan,"reset") && !page_key(word(plan,"reset")) { fail bad("explore: reset needs a supported key") }
+                let rule = at(args,"progress")
+                if has(rule,"step") || has(rule,"track") { fail bad("diagnose: supply a progress rule on a button or shortcut without a fixed step") }
+            } else if has(plan,"goal") { check_goal(plan,args)? }
+            else { known(plan,"explore","steps ticks seed keys routes fields targets shortcuts then_keys")? }
+            let seen = Set.new<str>()
+            if plan is .Object { keys, values } {
+                for i in 0..keys.len() {
+                    if !seen.insert(keys.get(i).clone()) || values.get(i).is_null() { fail bad("explore: null or repeated field") }
+                }
+            }
+            let steps = sized(plan,"steps",if has(plan,"goal") { 16-pages.len() } else if on(plan,"diagnose") { 8 } else { 4 },1,16)?.to_u64()
+            let ticks = sized(plan,"ticks",1,1,600)?.to_u64()
+            let routes = sized(plan,"routes",1,1,6)?.to_u64()
+            let tail = at(plan,"then_keys")
+            if !tail.is_null() && !tail.is_array() { fail bad("explore: then_keys needs a list of supported keys") }
+            let total = pages.len() + steps + tail.len()
+            if has(plan,"diagnose") && total>15 { fail bad("diagnose: leave room for one wait after the last decision") }
+            if total > 16 || total * routes > 48 { fail bad("explore: keep all inputs within 16 per route and 48 total") }
+            for v in items(tail) {
+                if !page_key(v.as_str() ?? "") { fail bad("explore: unsupported key in then_keys") }
+            }
+            for key in ["targets","shortcuts"] {
+                if !at(plan,key).is_null() && !at(plan,key).is_bool() { fail bad("explore: $key must be boolean") }
+            }
+            if on(plan,"targets") && word(args,"inspect") == "" { fail bad("explore: targets needs inspect") }
+            let fields = at(plan,"fields")
+            if !fields.is_null() && (!fields.is_array() || fields.len() > 8) { fail bad("explore: fields takes up to eight game fields") }
+            for f in items(fields) {
+                let name = f.as_str() ?? ""
+                if name.trim() == "" || name.len() > 128 { fail bad("explore: expected game field names") }
+            }
+            let _ = sized(plan,"seed",0,0,4294967295)?
+            let extra = at(plan,"keys")
+            if !extra.is_null() && (!extra.is_array() || extra.len() > 16) { fail bad("explore: keys must list at most 16 keys") }
+            let distinct = Set.new<str>()
+            for v in items(extra) {
+                let key = v.as_str() ?? ""
+                if !page_key(key) || !distinct.insert(key.clone()) { fail bad("explore: expected distinct supported keys") }
+            }
+            for _ in pages.len()..total { stops.push(stops[stops.len()-1] + ticks) }
+        }
+        let timing = at(args,"timing")
+        if !timing.is_null() { check_timing(timing,args)? }
+        let progress = at(args,"progress")
+        if !progress.is_null() { check_progress_rule(progress,args)? }
+        return Script { scripted: [], pages, stops, explore: plan, progress, timing, digest: sha256_hex("actions:${at(args, "actions").encode()}") }
     }
     let input = word(args, "keys")
     let path = word(args, "script")
@@ -233,13 +375,19 @@ priv fn desktop_gpu() -> bool needs { std.sys.Fs } {
 }
 
 /// A fresh build of the game and the browser flags that go with this computer.
-priv struct Built { workspace: std.json.Value, mode: std.json.Value, html: Vec<u8>, digest: str, url: str, program: str, flags: Vec<str>, gpu: str }
+priv struct Built { name: str, workspace: std.json.Value, mode: std.json.Value, html: Vec<u8>, digest: str, url: str, program: str, flags: Vec<str>, gpu: str }
 
 priv fn read_take(args: std.json.Value) -> Take fails { Fault } {
     let (subjects, pairs) = (word(args, "inspect"), at(args, "pairs").as_bool() == .Some(true))
     if pairs && subjects == "" { fail play_failed("pairs requires inspect") }
+    let clutter = on(args,"clutter")
+    if clutter && subjects == "" { fail play_failed("clutter requires inspect") }
+    let states = on(args,"states")
+    if states && (pairs || clutter) { fail bad("play: pairs and clutter require pictures") }
     if subjects != "" && subjects.split(",").contains("") { fail play_failed("Expected node IDs in inspect") }
-    Take { quality: "ultra", subjects: if subjects == "" { [] } else { subjects.split(",") }, without_fx: pairs, without_actors: pairs }
+    Take { quality: "ultra", views: if states { [] } else { ["lit"] }, trace: on(args,"trace"),
+        subjects: if subjects == "" { [] } else { subjects.split(",") }, joints: joint_names(args)?, cue: cue_field(args)?,
+        without_fx: pairs, without_actors: pairs || clutter, clutter, panel: at(args,"panel") }
 }
 priv fn Playtest.build(t: Playtest) -> Built needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     let name = manifest_value(file_text("game/package.blood")?, "name")
@@ -264,7 +412,7 @@ priv fn Playtest.build(t: Playtest) -> Built needs { std.sys.Fs, std.sys.Clock, 
     if word(made, "html") != path || word(made, "htmlSha256") != digest { fail play_failed("Missing or stale standalone build") }
     let flags: Vec<str> = []
     for f in if hardware { DESKTOP_GPU } else { SOFTWARE_GPU } { flags.push(f.clone()) }
-    Built { workspace, mode: at(made, "mode"), html, digest, url: "file://${url_path("${t.root}/$path")}", program, flags, gpu }
+    Built { name, workspace, mode: at(made, "mode"), html, digest, url: "file://${url_path("${t.root}/$path")}", program, flags, gpu }
 }
 /// A new folder for one run. A failure must not leave a report that looks finished.
 priv fn run_folder(digest: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
@@ -273,30 +421,95 @@ priv fn run_folder(digest: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sy
     dir
 }
 
+priv fn Built.stamp(game: Built) -> std.json.Value {
+    obj().put("flags", list([text(f) for f in game.flags])).put("htmlSha256", text(game.digest))
+        .put("captureRevision", at(game.workspace, "revision")).done()
+}
+
 priv fn Playtest.browse(t: Playtest, args: std.json.Value) -> std.json.Value needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     let take = read_take(args)?
     let script = read_script(args)?
+    let repair = at(args,"repair")
+    let holdout: Option<Script> = if repair.is_null() { .None } else { repair_input(args)? }
     let game = t.build()?
     take.gpu = game.gpu.clone()
-    let dir = run_folder(game.digest)?
-    let b = Browser.start(game.program, game.flags, t.vars, t.deadline)?
-    let outcome = try record(mut b, take, script, game.html, game.url, dir)
-    b.quit()
-    let (seen, frames, _) = outcome?
-    finish(game, take, script, dir, seen, frames)?.done()
-}
-/// Writes the report of a run and says what an agent needs from it.
-priv fn finish(game: Built, take: Take, script: Script, dir: str, seen: std.json.Value, frames: [std.json.Value]) -> Obj needs { std.sys.Fs } fails { Fault } {
-    let (workspace, digest) = (game.workspace.clone(), game.digest.clone())
-    for i in 0..script.stops.len() {
-        if at(frames[i], "tick").as_u64() != .Some(script.stops[i]) { fail play_failed("The capture does not match the requested ticks") }
+    let approved: std.json.Value = .Null
+    if has(repair,"reference") {
+        approved = visibility_reference(repair,game.name)?
+        let node = word(approved,"node")
+        if node != "" {
+            take.subjects = [node.clone()]
+            take.without_actors = true
+            take.without_fx = true
+            let signal = obj().put("node",text(node)).put("every",flag(true))
+                .put("min_pixels",count(whole(repair,"min_pixels",1))).done()
+            repair = obj().put("signal",signal).done()
+        } else { repair = .Null }
     }
-    let report = joined(obj().put("flags", list([text(f) for f in game.flags])).put("htmlSha256", text(digest)).put("captureRevision", at(workspace, "revision")).done(), seen)
-    write_file("$dir/report.json", pretty(report))?
-    let sequence = obj().put("report", text("$dir/report.json")).put("ticks", list([count(s) for s in script.stops])).put("html_sha256", text(digest)).put("replay_sha256", text(script.digest))
-    if take.subjects.len() > 0 { sequence = (move sequence).put("actors", obj().done()) }
-    obj().put("status", text("measured")).put("workspace", workspace).put("build", game.mode.clone()).put("input", text(if script.pages.len() > 0 { "page" } else { "script" }))
-        .put("renderer", at(report, "renderer")).put("sequence", (move sequence).done()).put("frames", list([told(f) for f in frames]))
+    let dir = run_folder(game.digest)?
+    let stamp = game.stamp()
+    let (seen,frames,_) = run_trials(game.program, game.flags, t.vars, t.deadline, take, script, game.html, game.url, dir, stamp, true)?
+    let report = joined(stamp,seen)
+    let result = finish(game,take,dir,report,frames)?
+    if !repair.is_null() {
+        let trial = RepairTrial { program:game.program.clone(), flags:game.flags.clone(), vars:t.vars.clone(),
+            deadline:t.deadline, take:take.clone(), url:game.url.clone(), stamp, dir:dir.clone(), rule:repair, approved:approved.clone() }
+        let tested = trial.check(game.name,holdout,report,frames,game.digest)?
+        result = (move result).put("repair",if approved.is_null() { tested.clone() } else { joined(approved,tested) })
+    } else if !approved.is_null() { result = (move result).put("repair",approved.clone()) }
+    if has(report,"actions") {
+        let replay = obj().put("actions",at(report,"actions"))
+        for k in ["inspect","pairs","joints","cue","panel","clutter","trace"] { if args.get_view(k).is_some() { replay = (move replay).put(k,at(args,k)) } }
+        if has(approved,"node") { replay=(move replay).put("inspect",at(approved,"node")).put("pairs",flag(true)) }
+        if has(args,"progress") { replay=(move replay).put("progress",at(at(report,"progress"),"rule")) }
+        let repeat = replay.done()
+        let retry = unchanged_click(repeat,frames)
+        if !retry.is_null() { result = (move result).put("unchangedClick",retry) }
+        result = (move result).put("replay",repeat)
+        if !at(report,"search").is_null() { result = (move result).put("search",at(report,"search")) }
+        if has(report,"diagnosis") { result=(move result).put("diagnosis",at(report,"diagnosis")) }
+        if !at(report,"walk").is_null() { result = (move result).put("walk",at(report,"walk")) }
+        if has(report,"timing") { result = (move result).put("timing",at(report,"timing")) }
+        if !at(report,"progress").is_null() { result = (move result).put("progress",at(report,"progress")) }
+    }
+    result.done()
+}
+
+/// Writes the report and returns the measurements for either kind of play.
+/// A search may replace the input with a shorter confirmed route.
+priv fn finish(game: Built, take: Take, dir: str, report: std.json.Value, frames: [std.json.Value]) -> Obj needs { std.sys.Fs } fails { Fault } {
+    let result = obj().put("status", text("measured")).put("workspace", game.workspace.clone()).put("build", game.mode.clone())
+        .put("input", text(if has(report,"actions") { "page" } else { "script" }))
+        .put("renderer", at(report,"renderer")).put("frames", list([told(f) for f in frames]))
+    if take.trace {
+        // A short prefix can stand alone. Never turn a player's tape into agent actions.
+        let pages = at(report,"actions")
+        let standalone = pages.len() <= 16 && !(for p in items(pages) { if has(p,"tape") { break true } } else { false })
+        let start = at(frames[0],"tick")
+        let retry = obj().put("trace",flag(true))
+        if !standalone { retry = (move retry).put("live",flag(true)).put("from",start.clone()) }
+        let prefix = pages.len() + 1 - frames.len()
+        let first = if standalone { 0 } else { prefix }
+        let replay = (move retry).put("actions",list([pages.at(i) ?? .Null for i in first..pages.len()])).done()
+        let context = obj().put("from",start).put("to",at(frames[frames.len()-1],"tick"))
+            .put("prefixActions",count(prefix)).put("windowActions",count(pages.len()-prefix))
+            .put("engineRevision", game.workspace.get("revision") ?? text("unknown"))
+            .put("htmlSha256",text(game.digest)).put("replaySha256",at(report,"replaySha256")).put("replay",replay).done()
+        let saved = put_in(report,"trace",context)
+        write_file("$dir/report.json", pretty(saved))?
+        result = (move result).put("trace", at(saved,"trace"))
+    } else { write_file("$dir/report.json", pretty(report))? }
+    if take.views.len()==0 { return (move result).put("report",text("$dir/report.json")).put("states",flag(true)) }
+    let sequence = obj().put("report", text("$dir/report.json")).put("ticks", list([at(f,"tick") for f in frames]))
+        .put("html_sha256", text(game.digest)).put("replay_sha256", at(report,"replaySha256"))
+    if take.subjects.len()>0 {
+        let actors = obj()
+        if take.cue != "" { actors = (move actors).put("cue",text(take.cue)) }
+        if !take.panel.is_null() { actors = (move actors).put("panel",take.panel.clone()) }
+        if take.clutter { actors = (move actors).put("clutter",obj().done()) }
+        sequence = (move sequence).put("actors",actors.done())
+    }
+    (move result).put("sequence",(move sequence).done())
 }
 
 /// A game that stays open between calls. Its input so far can bring it back, also into a newer build.
@@ -388,6 +601,14 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     let base = at(args, "from").as_u64() ?? end
     if base > end { fail bad("play: from must be 0 to $end, the ticks played so far") }
     let kept = first_ticks(l.pages, base)
+    if shared {
+        let held = false
+        for p in kept {
+            if has(p,"down") { held = true }
+            if has(p,"up") { held = false }
+        }
+        if held { fail bad("play: release the pointer with up before handing the game to a player") }
+    }
     let all = kept.clone()
     for p in script.pages { all.push(p.clone()) }
     if all.len() > 1000 || length(all) > 216000 { fail bad("play: a live game holds 1000 actions and an hour of ticks. Go back with from") }
@@ -396,12 +617,12 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     if restarted { l.stop() }
     script.digest = sha256_hex("actions:${list(all.clone()).encode()}")
     for i in 0..script.stops.len() { script.stops[i] += base }
-    let g = if l.game.take() is .Some(open) { open } else { t.start_live(kept, shared)? }
+    let g = if l.game.take() is .Some(open) { open } else { t.start_live(kept, shared, take.trace)? }
     let outcome = try t.live_run(mut g, take, script, all, base, shared)
     // A failed call may have stopped halfway. Its input is dropped, so the next one starts from before it.
     if outcome is .Err(_) { let LiveGame { browser, .. } = move g; browser.quit() }
     else { l.keep(g) }
-    let (told, frames, picture) = outcome?
+    let (answer, frames, picture) = outcome?
     let told_live = obj().put("from", count(base)).put("tick", count(length(all))).put("restarted", flag(restarted))
     if shared { told_live = (move told_live).put("shared", flag(true)) }
     if !player.is_null() { told_live = (move told_live).put("player", player) }
@@ -411,10 +632,12 @@ priv fn Playtest.play_live(t: Playtest, args: std.json.Value, mut l: Live) -> Re
     for (k, v) in l.stood.entries() { if k < base { stood.insert(k, v.clone()) } }
     for f in frames { stood.insert(whole(f, "tick", 0), standing(f)) }
     l.stood = stood
-    Reply { data: merged(told, obj().put("live", (move told_live).done()).done()), picture: .Some(picture) }
+    let update = obj().put("live", (move told_live).done())
+    if on(args,"compact") { update = (move update).put("frames",list([told(frames[frames.len()-1])])) }
+    Reply { data: merged(answer, update.done()), picture: .Some(picture) }
 }
 /// Builds the current code and repeats the input in a new browser.
-priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value], show: bool) -> LiveGame needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value], show: bool, trace: bool) -> LiveGame needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     if show && (t.vars.get("DISPLAY") ?? "") == "" && (t.vars.get("WAYLAND_DISPLAY") ?? "") == "" { fail play_failed("share opens a window, and this server has no desktop") }
     let built = t.build()?
     if show {
@@ -428,6 +651,8 @@ priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value], show: bool) -> 
     let begun = try {
         let info = browser.begin(Take { quality: "ultra", gpu: built.gpu.clone() }, true, built.html, built.url, "build")?
         if show && browser.evaluate("() => !window.__B3D.share", .Null)?.as_bool() == .Some(true) { fail play_failed("This game's engine is too old for share. Run blood-3d upgrade in its directory") }
+        // Rebuild links stored by the game without returning events from the prefix.
+        if trace && kept.len() > 0 { browser.begin_trace(kept, 0, true)? }
         for i in 0..kept.len() {
             // Draw every step, as the first time, so that the page shows its buttons again.
             let _ = try { browser.act(kept[i], idle(whole(kept[i], "ticks", 0)), list([]), text("lit"))? } catch {
@@ -444,10 +669,16 @@ priv fn Playtest.start_live(t: Playtest, kept: [std.json.Value], show: bool) -> 
 priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Script, all: [std.json.Value], base: u64, shared: bool) -> (std.json.Value, Vec<std.json.Value>, image.Image) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
     g.browser.deadline = t.deadline
     let dir = run_folder(g.built.digest)?
-    let (seen, frames, _) = g.browser.play_on(take, script, base, dir)?
+    let walk = Walk {}
+    if take.trace { g.browser.begin_trace(all, base)? }
+    let (seen, frames, _) = g.browser.play_on(mut walk, take, script, base, dir)?
+    for i in 0..script.stops.len() {
+        if at(frames[i], "tick").as_u64() != .Some(script.stops[i]) { fail play_failed("The capture does not match the requested ticks") }
+    }
     // The digest covers the whole input, so the report keeps all of it.
     let whole_input = obj().put("actions", list(all.to_vec())).put("from", count(base)).done()
-    let told = finish(g.built, take, script, dir, joined(g.info, merged(seen, whole_input)), frames)?.done()
+    let report = joined(g.built.stamp(), joined(g.info, merged(seen, whole_input)))
+    let told = finish(g.built, take, dir, report, frames)?.done()
     let last = lit_png(frames.len() - 1)
     let picture = try { image.png_decode(std.sys.Fs.read("$dir/$last")?, image.Caps { max_pixels: 8388608 }, .Libpng)? } catch { _ => fail play_failed("Cannot read $dir/$last") }
     if shared { let _ = g.browser.evaluate("() => window.__B3D.share.start()", .Null)? }
@@ -456,7 +687,7 @@ priv fn Playtest.live_run(t: Playtest, mut g: LiveGame, take: Take, script: Scri
 /// The part of a frame an agent reads. The report keeps the rest.
 priv fn told(frame: std.json.Value) -> std.json.Value {
     let o = obj()
-    for key in ["tick", "game", "controls", "recipient"] { if (try frame.get(key)).ok() is .Some(v) { o = (move o).put(key, v) } }
+    for key in ["tick","game","controls","menu","hint","banner","targets","recipient","transition"] { if (try frame.get(key)).ok() is .Some(v) { o = (move o).put(key, v) } }
     (move o).done()
 }
 /// At most `n` bytes from the start, without splitting a character.

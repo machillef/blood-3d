@@ -1,0 +1,117 @@
+/// Compare the same controls at different times, or the same inputs on
+/// different builds. A differing sample only localizes a change to an interval.
+namespace b3d
+
+fn compared_fields(plan: std.json.Value) -> Vec<str> fails { Fault } {
+    let fields = at(plan,"fields")
+    if !fields.is_array() || fields.len()==0 || fields.len()>8 { fail bad("compare 1 to 8 fields from game") }
+    let out: Vec<str> = []
+    for entry in items(fields) {
+        let name = entry.as_str() ?? ""
+        if name.trim()=="" || name.len()>128 || out.contains(name) { fail bad("use distinct game field names") }
+        out.push(name.clone())
+    }
+    out
+}
+
+fn check_timing(plan: std.json.Value, args: std.json.Value) fails { Fault } {
+    known(plan,"timing","step waits fields")?
+    if has(args,"explore") || has(args,"progress") || has(args,"load") || has(args,"save") || at(args,"actions").len()>15 {
+        fail bad("timing: supply up to 15 actions on a fresh game, without explore or progress")
+    }
+    let _ = compared_fields(plan)?
+    if !has(plan,"step") { fail bad("timing: select a step from actions, starting at 1") }
+    let _ = sized(plan,"step",1,1,at(args,"actions").len())?
+    let waits = at(plan,"waits")
+    if !waits.is_array() || waits.len()==0 || waits.len()>8 { fail bad("timing: use 1 to 8 increasing waits") }
+    let previous = 0u64
+    for w in items(waits) {
+        let n = w.as_u64() ?? 0
+        if n<=previous || n>600 { fail bad("timing: use increasing whole waits from 1 to 600 ticks") }
+        previous=n
+    }
+}
+
+fn sampled_game(frame: std.json.Value, fields: [str]) -> std.json.Value fails { Fault } {
+    let out = obj()
+    for f in fields {
+        let value = at(at(frame,"game"),f)
+        if value.is_null() || value.is_array() || value.is_object() { fail bad("expected scalar game.$f at tick ${whole(frame,"tick",0)}") }
+        out=(move out).put(f,value)
+    }
+    out.done()
+}
+
+/// Align by action number. Only a timing trial contains an extra wait.
+fn compare_steps(a: [std.json.Value], b: [std.json.Value], fields: [str], delayed: u64 = 0) -> std.json.Value fails { Fault } {
+    if a.len()<2 || b.len()!=a.len()+if delayed==0 { 0 } else { 1 } { fail bad("compare: need one sample per input and the opening") }
+    let first = std.json.Value.Null
+    let different = 0u64
+    for i in 0..a.len() {
+        let j = if delayed>0 && i>=delayed { i+1 } else { i }
+        let left = sampled_game(a[i],fields)?
+        let right = sampled_game(b[j],fields)?
+        if !same_json(left,right) {
+            if first.is_null() {
+                first = obj().put("step",count(i)).put("referenceTick",at(a[i],"tick")).put("tick",at(b[j],"tick"))
+                    .put("reference",left).put("actual",right).done()
+            }
+            different+=1
+        }
+    }
+    obj().put("differentSamples",count(different)).put("first",first).put("final",sampled_game(b[b.len()-1],fields)?).done()
+}
+
+fn probe_timing(program: str, flags: [str], vars: Map<str,str>, deadline: u64, take: Take, source: Script,
+                reference: [std.json.Value], html: [u8], url: str, dir: str, stamp: std.json.Value) -> std.json.Value
+                needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let plan = source.timing
+    let fields = compared_fields(plan)?
+    let step = whole(plan,"step",1)
+    let rows: Vec<std.json.Value> = []
+    let options = Take { width:take.width,height:take.height,reduced:take.reduced,hud:take.hud,
+        quality:take.quality.clone(),views:[],half:take.half,ldr:take.ldr,gpu:take.gpu.clone() }
+    for w in items(at(plan,"waits")) {
+        let wait = w.as_u64() ?? 0
+        let folder = "$dir/delay-$wait"
+        let pages: Vec<std.json.Value> = []
+        let stops: Vec<u64> = [0]
+        for i in 0..source.pages.len() {
+            if i==step-1 {
+                pages.push(obj().put("ticks",count(wait)).done())
+                stops.push(stops[stops.len()-1]+wait)
+            }
+            pages.push(source.pages[i].clone())
+            stops.push(stops[stops.len()-1]+whole(source.pages[i],"ticks",0))
+        }
+        let actions = list(pages.clone())
+        let digest = sha256_hex("actions:${actions.encode()}")
+        let script = Script { scripted:[],pages,stops,digest }
+        let row = obj().put("wait",count(wait)).put("replay",obj().put("actions",actions).done())
+        if std.sys.Clock.now()+10*SECOND>=deadline {
+            rows.push((move row).put("status",text("timeLimit")).done())
+            continue
+        }
+        write_file("$folder/report.json","{\"incomplete\":true}\n")?
+        let b = Browser.start(program,flags,vars,deadline)?
+        let walk = Walk {}
+        let ran = try record(mut b,mut walk,options,script,html,url,folder)
+        b.quit()
+        if ran is .Err(Fault { says, .. }) {
+            rows.push((move row).put("status",text("inconclusive")).put("reason",text(says)).done())
+            continue
+        }
+        let (seen,frames,_) = ran?
+        write_file("$folder/report.json",pretty(joined(stamp,seen)))?
+        row=(move row).put("report",text("$folder/report.json"))
+        let matched = for i in 0..step { if !same_observation(reference[i],frames[i]) { break false } } else { true }
+        if !matched {
+            rows.push((move row).put("status",text("prefixDiverged")).done())
+            continue
+        }
+        let compared = compare_steps(reference,frames,fields,step)?
+        rows.push(joined((move row).put("status",text("measured")).put("afterWait",sampled_game(frames[step],fields)?).done(),compared))
+    }
+    obj().put("plan",plan.clone()).put("beforeInput",sampled_game(reference[step-1],fields)?)
+        .put("referenceFinal",sampled_game(reference[reference.len()-1],fields)?).put("trials",list(move rows)).done()
+}

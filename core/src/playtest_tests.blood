@@ -28,8 +28,35 @@ test "A hold that spans a sample stays one press" {
     }
 }
 
+test "Replay events use input time and cannot spill into a different recording" {
+    provide { std.sys.MemFs } {
+        let s = hall()?
+        let g = Counter.start(mut s)?
+        s.manual_scene()
+        s.trace.seed = .Some(9007199254740993)
+        s.trace.channels.commands = true
+        s.record(.Command { name:"outside", handler:"unit", accepted:true, reason:"ready" })
+        s.trace.begin(1)
+        s.tick<Counter>(mut g, Input {})
+        s.record(.Damage { source:"wave", recipient:"unit", amount:2.0, unit:"hp", cause:"impact" })
+        s.record(.Command { name:"late", handler:"unit", accepted:false, reason:"stunned" })
+        let first = js(s.trace.finish())
+        let events = at(first,"events")
+        assert events.len() == 1 && whole(events.at(0)?,"tick",0) == 1 && word(events.at(0)?,"kind") == "damage"
+        assert word(first,"seed") == "9007199254740993" && whole(first,"dropped",0) == 1
+        let channels = at(first,"channels")
+        assert whole(at(channels,"commands"),"dropped",0) == 1 && whole(at(channels,"damage"),"dropped",1) == 0
+        s.trace.begin(1)
+        let second = js(s.trace.finish())
+        assert at(second,"events").len() == 0 && whole(second,"dropped",1) == 0
+        assert on(at(at(second,"channels"),"commands"),"declared")
+    }
+}
+
 test "Page steps accept known keys, button names and points in the viewport" {
     provide { std.sys.MemFs } {
+        page_steps(js(r#"[{"pointer":[1,2],"button":2,"ticks":1},{"move":[2,3],"wheel":-120,"ticks":1}]"#))?
+        assert page_key("Home") && page_key("End")
         let good = read_script(js(r#"{"actions":[{"click":" Start  game ","ticks":2},{"key":"ArrowUp","ticks":3},{"pointer":[1279,719],"ticks":1}]}"#))?
         assert good.stops == [0, 2, 5, 6] && good.pages.len() == 3
         for step in [r#"{"key":"A","ticks":1}"#, r#"{"key":"F5","ticks":1}"#, r#"{"key":"","ticks":1}"#, r#"{"click":"  ","ticks":1}"#, r#"{"click":3,"ticks":1}"#, r#"{"move":null,"ticks":1}"#, r#"{"move":[1280,0],"ticks":1}"#, r#"{"move":[-1,0],"ticks":1}"#, r#"{"pointer":[1.5,0],"ticks":1}"#, r#"{"pointer":[1],"ticks":1}"#] {
@@ -40,6 +67,180 @@ test "Page steps accept known keys, button names and points in the viewport" {
             assert (try read_script(js("{\"script\":\"$path\",\"at\":[0,1]}"))).is_err()
         }
     }
+}
+
+test "Exploration uses live choices, remembers a loop and reports what changed" {
+    provide { std.sys.MemFs } {
+        let script = read_script(js(r#"{"actions":[{"ticks":2}],"explore":{"steps":3,"ticks":5}}"#))?
+        assert script.stops == [0,2,7,12,17]
+        let home = js(r#"{"tick":2,"game":{"n":1},"controls":[{"name":"Off","actionable":false},{"name":"Help","actionable":true},{"name":"Go","actionable":true}]}"#)
+        let help = js(r#"{"tick":7,"game":{"n":1},"menu":"Instructions","controls":[{"name":"Back","actionable":true}]}"#)
+        let again = put_in(home,"tick",count(12))
+        let frames = [home,help,again]
+        let walk = Walk {}
+        let actions: Vec<std.json.Value> = [next_action(mut walk,script.explore,frames[0])?]
+        actions.push(next_action(mut walk,script.explore,frames[1])?)
+        assert word(actions[0],"click") == "Help" && word(actions[1],"click") == "Back"
+        assert whole(transition(frames[0..2],frames[2]),"seenAt",0) == 2
+        let play = next_action(mut walk,script.explore,frames[2])?
+        assert word(play,"click") == "Go" && whole(play,"ticks",0) == 5
+        // The last action was tried only after a detour. Try it from home.
+        assert another_route(mut walk) && word(next_action(mut walk,script.explore,frames[0])?,"click") == "Go"
+        let changed = transition(frames,put_in(frames[2],"game",js(r#"{"n":2}"#)))
+        assert at(changed,"menuChanged").as_bool() == .Some(false) && at(changed,"fields").encode() == "[\"n\"]"
+        let retry = js(r#"{"actions":[{"ticks":2},{"click":"Go","ticks":1},{"click":"Go","ticks":1}]}"#)
+        let still = js(r#"{"tick":3,"transition":{"gameChanged":false,"menuChanged":false}}"#)
+        let hit = unchanged_click(retry,[js("{}"),frames[0].clone(),still.clone(),put_in(still,"tick",count(4))])
+        assert whole(hit,"first",0) == 3 && at(at(hit,"replay"),"actions").len() == 2
+        assert word(hit,"hint").contains("trace:true") && !has(at(hit,"replay"),"trace")
+        let traced = unchanged_click(put_in(retry,"trace",flag(true)),[js("{}"),frames[0].clone(),still.clone(),put_in(still,"tick",count(4))])
+        assert !has(traced,"hint") && on(at(traced,"replay"),"trace")
+        assert unchanged_click(retry,[js("{}"),frames[0].clone(),still.clone(),put_in(still,"transition",changed)]).is_null()
+        assert next_action(mut walk,js("{}"),js("{}"))?.encode() == "{\"ticks\":1}"
+        let fork = Walk {}
+        let plan = js(r#"{"routes":2,"shortcuts":true,"targets":true,"fields":["n"]}"#)
+        let screen = js(r#"{"game":{"n":1},"controls":[{"name":"Go","shortcut":"G","actionable":true}],"targets":[{"track":3,"point":[10,20],"actionable":true}]}"#)
+        assert word(next_action(mut fork,plan,screen)?,"click") == "Go"
+        assert another_route(mut fork) && word(next_action(mut fork,plan,screen)?,"key") == "g"
+        assert another_route(mut fork)
+        let hit = next_action(mut fork,plan,screen)?
+        assert triggered(js(r#"{"track":3}"#),hit,screen) && !another_route(mut fork)
+        for invalid in [r#"{"steps":0}"#, r#"{"ticks":601}"#, r#"{"keys":["F5"]}"#, r#"{"key":["a"]}"#] {
+            assert (try read_script(js("{\"explore\":$invalid}"))).is_err()
+        }
+    }
+}
+
+test "Missing controls need a shared transition and a returning reference" {
+    let before=js(r#"{"game":{"mode":"ready"}}"#)
+    let first=js(r#"{"game":{"mode":"moving"},"controls":[]}"#)
+    let again=js(r#"{"game":{"mode":"ready"},"controls":[{"actionable":true}]}"#)
+    let reference=Observation { before:before.clone(),first:first.clone(),after:again }
+    let s=Survey {}
+    s.compare(reference,false)
+    s.compare(Observation { before:before.clone(),first:first.clone(),after:js(r#"{"game":{"mode":"finished"}}"#) },false)
+    assert s.cause==""
+    s.compare(Observation { before,first:first.clone(),after:first },false)
+    assert s.cause=="controlsDidNotReturn" && s.difference=="mode"
+}
+
+test "A different untried transition precedes reselecting the same option" {
+    let a=js(r#"{"game":{"n":1},"controls":[{"name":"A","actionable":true},{"name":"B","actionable":true}]}"#)
+    let b=put_in(a,"game",js(r#"{"n":2}"#))
+    let s=Survey {}
+    s.offer(js("{}"),.Null,Observation { after:a.clone() },"")?
+    let .Some(first)=s.pick() else { assert false; return }
+    let _=s.pick()
+    s.offer(js("{}"),.Null,Observation { label:first.label,before:a,after:b.clone() },first.id)?
+    let .Some(other)=s.pick() else { assert false; return }
+    let .Some(again)=s.pick() else { assert false; return }
+    assert other.label=="B" && !other.repeated && again.label=="A" && again.repeated
+    s.compare(Observation { label:again.label,before:b.clone(),first:b.clone(),after:b },false,again.repeated)
+    assert s.unchanged==1 && s.menus.len()==0 && s.cause==""
+}
+
+test "An enabled menu choice can lose the response observed on a different visit" {
+    let lobby=js(r#"{"game":{"room":"lobby","round":1},"controls":[{"name":"Join","actionable":true}]}"#)
+    let next=js(r#"{"game":{"room":"table","round":1},"controls":[{"name":"Leave","actionable":true}]}"#)
+    let later=put_in(lobby,"game",js(r#"{"room":"lobby","round":2}"#))
+    let s=Survey {}
+    s.compare(Observation { label:"Join",before:later.clone(),first:later.clone(),after:later.clone() },false)
+    s.compare(Observation { label:"Join",before:lobby.clone(),first:next.clone(),after:lobby.clone() },false)
+    assert s.cause==""
+    s.compare(Observation { label:"Join",before:lobby,first:next.clone(),after:next },false)
+    assert s.cause=="lostResponse" && s.difference=="room" && same_json(s.best.before,later)
+}
+
+test "A repair must match one scene payload and preserve neighbouring subjects" {
+    let old=r#"{"scene.json":"YQ==","other":"YQ=="}"#
+    assert trial_page(old,"a","b")? == r#"{"scene.json":"Yg==","other":"YQ=="}"#
+    assert (try trial_page("$old$old","a","b")).is_err()
+    let before=js(r#"{"game":{"ok":true},"coverage":{"subjects":[{"node":"neighbour","visible":2}]}}"#)
+    let covered=js(r#"{"game":{"ok":true},"coverage":{"subjects":[{"node":"neighbour","visible":1}]}}"#)
+    assert !preserved([before.clone()],[covered],"target")
+    assert !preserved([before.clone()],[put_in(before,"game",js(r#"{"ok":false}"#))],"target")
+}
+
+test "An automatic holdout needs a real fork and a distinct response" {
+    let start=js(r#"{"game":{"part":0}}"#)
+    let left=js(r#"{"game":{"part":1}}"#)
+    let right=js(r#"{"game":{"part":2}}"#)
+    let a=[js(r#"{"click":"West","ticks":5}"#)]
+    let b=[js(r#"{"click":"East","ticks":5}"#)]
+    assert independent_fork([start.clone(),left.clone()],[start.clone(),right],a,b)
+    assert !independent_fork([start.clone(),left.clone()],[start.clone(),left.clone()],a,b)
+    assert !independent_fork([start.clone(),left],[start.clone(),start],a,b)
+    provide { std.sys.MemFs } {
+        let walk=js(r#"{"explore":{"routes":2},"repair":{"reference":"build/approved.json"}}"#)
+        assert repair_input(walk)?.is_none()
+        assert (try repair_input(put_in(walk,"actions",list(a.to_vec())))).is_err()
+        assert (try repair_input(put_in(walk,"repair",js(r#"{"reference":"build/../scene.json"}"#)))).is_err()
+    }
+}
+
+test "A deliberate wait aligns the same decisions and localizes the first change" {
+    let initial = js(r#"{"tick":0,"game":{"phase":"idle","time":0}}"#)
+    let ready = js(r#"{"tick":5,"game":{"phase":"ready","time":5}}"#)
+    let delayed = js(r#"{"tick":8,"game":{"phase":"ready","time":8}}"#)
+    let end = js(r#"{"tick":6,"game":{"phase":"won"}}"#)
+    let late = js(r#"{"tick":9,"game":{"phase":"late"}}"#)
+    let a = [initial.clone(),ready.clone(),end]
+    let b = [initial,ready,delayed,late]
+    let diff = compare_steps(a,b,["phase"],2)?
+    assert whole(diff,"differentSamples",0)==1 && whole(at(diff,"first"),"step",0)==2
+    assert whole(at(diff,"first"),"referenceTick",0)==6 && whole(at(diff,"first"),"tick",0)==9
+    assert (try compare_steps(a,b,["score"],2)).is_err()
+}
+
+test "A delayed response can be transient and a gap leaves the deadline unverified" {
+    let rule = js(r#"{"click":"Open","field":"phase","to":"ready","within":3}"#)
+    let start = js(r#"{"tick":10,"game":{"phase":"locked"},"controls":[{"name":"Open gate"}]}"#)
+    let sent = js(r#"{"samples":[[11,"locked"]]}"#)
+    assert triggered(rule,js(r#"{"click":"Open gate","ticks":1}"#),start)
+    let result = response(rule,[start.clone(),sent.clone(),js(r#"{"samples":[[12,"ready"],[13,"moving"]]}"#)],0)
+    assert whole(result,"firstTick",0) == 12 && word(result,"end") == "moving"
+    let guard = js(r#"{"click":"Open","field":"phase","stable":true,"within":3}"#)
+    let back = response(guard,[start.clone(),sent.clone(),js(r#"{"samples":[[12,"ready"],[13,"locked"]]}"#)],0)
+    assert on(back,"changed") && whole(back,"firstTick",0) == 12 && word(back,"end") == "locked"
+    assert (try check_progress_rule(put_in(rule,"stable",flag(true)),js("{}"))).is_err()
+    assert response(rule,[start,sent,js(r#"{"samples":[[13,"ready"]]}"#)],0).is_null()
+}
+
+test "A moving clock can mask a difference between a button and its shortcut" {
+    let home = js(r#"{"game":{"phase":"office","time":0},"controls":[{"name":"Leave","actionable":true,"shortcut":"L"}]}"#)
+    let late = js(r#"{"game":{"phase":"office","time":4}}"#)
+    let street = js(r#"{"game":{"phase":"street","time":4}}"#)
+    let trials: Vec<Trial> = []
+    observe_trials(mut trials,1,[text("phase")],[js(r#"{"key":"l","ticks":4}"#)],[home.clone(),late])
+    observe_trials(mut trials,2,[text("phase")],[js(r#"{"click":"Leave","ticks":4}"#)],[home.clone(),street.clone()])
+    let lead = items(contrasts(trials))
+    assert lead.len() == 1 && word(lead[0],"basis") == "sameControl"
+    let probe = at(at(at(lead[0],"candidate"),"replay"),"progress")
+    assert word(probe,"key") == "l" && word(probe,"to") == "street" && whole(probe,"within",0) == 4
+    let no_button = js(r#"{"game":{"phase":"office","time":0},"controls":[]}"#)
+    let observed: Vec<Trial> = []
+    let press = [js(r#"{"key":"l","ticks":4}"#)]
+    observe_trials(mut observed,1,[text("phase")],press,[home,street.clone()])
+    observe_trials(mut observed,2,[text("phase")],press,[no_button,street])
+    let pair = items(contrasts(observed))
+    assert pair.len() == 1 && word(pair[0],"basis") == "unlistedShortcut"
+    assert on(at(at(at(pair[0],"candidate"),"replay"),"progress"),"stable")
+}
+
+test "Two routes change phase but only one offers another decision" {
+    let start = js(r#"{"game":{"phase":"signed"},"controls":[{"name":"Go","actionable":true}]}"#)
+    let ok = js(r#"{"game":{"phase":"away"},"controls":[{"name":"Return","actionable":true}]}"#)
+    let empty = js(r#"{"game":{"phase":"leaving"},"controls":[]}"#)
+    let go = js(r#"{"click":"Go","ticks":5}"#)
+    let trials: Vec<Trial> = []
+    observe_trials(mut trials,1,[text("phase")],[go.clone()],[start.clone(),ok])
+    observe_trials(mut trials,2,[text("phase")],[go.clone()],[start.clone(),empty.clone()])
+    assert contrasts(trials).len() == 0
+    observe_trials(mut trials,3,[text("phase")],[go,js(r#"{"ticks":15}"#)],[start,empty.clone(),empty])
+    let pair = items(contrasts(trials))
+    assert pair.len() == 1 && word(pair[0],"basis") == "missingButtons"
+    let probe = at(at(at(pair[0],"candidate"),"replay"),"progress")
+    assert word(probe,"to") == "away" && whole(probe,"within",0) == 20
 }
 
 test "A live game goes back to any tick of its input" {
@@ -65,12 +266,20 @@ test "Live play needs actions, and from needs a live game" {
         for (args, says) in [
             (r#"{"live":true,"test":"x"}"#, "just a nonempty test name"), (r#"{"live":true,"keys":"3 a","at":[0,1]}"#, "live takes actions")
             (r#"{"from":0,"actions":[{"ticks":1}]}"#, "needs live"), (r#"{"live":true,"from":1.5,"actions":[{"ticks":1}]}"#, "whole tick")
+            (r#"{"live":true,"explore":{"steps":1}}"#, "fresh call"), (r#"{"live":true,"actions":[{"ticks":1}],"states":true}"#, "pictures")
             (r#"{"share":true}"#, "share needs live"), (r#"{"live":true,"share":true,"actions":[{"ticks":1}]}"#, "share needs live")
+            (r#"{"trace":true,"explore":{"steps":1}}"#, "explicit actions")
+            (r#"{"actions":[{"wheel":10,"ticks":1}]}"#, "wheel needs move")
+            (r#"{"actions":[{"pointer":[20,30],"button":1,"ticks":1}]}"#, "button needs pointer")
             (r#"{"live":true,"from":1,"actions":[{"ticks":1}]}"#, "from must be 0 to 0")
         ] {
             let told = try { let _ = play_game(js(args), "/", Map.new<str, str>(), mut live)?; "" } catch { Fault { says: s, .. } => s }
             assert told.contains(says)
         }
+        live.pages.push(js(r#"{"down":[20,30],"ticks":1}"#))
+        let handoff = try { let _ = play_game(js(r#"{"live":true,"share":true}"#), "/", Map.new<str, str>(), mut live)?; "" }
+            catch { Fault { says: s, .. } => s }
+        assert handoff.contains("release the pointer")
         live.quit()
     }
 }

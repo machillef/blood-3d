@@ -118,6 +118,81 @@ def check_upgrade(program, project, folder):
         git(project, "add", "engine", "package.lock")
 
 
+def check_trace():
+    """Follow a press across a modal, then take the same turn from a held pointer."""
+    point = [640, 372]
+    start = [dict(key="v", ticks=1), dict(key="Tab", ticks=1), dict(down=point, ticks=2)]
+    finish = [dict(up=point, ticks=1), dict(down=point, ticks=1), dict(up=point, ticks=1)]
+    omit = [start[-1], finish[0], dict(ticks=2)]
+    # The omitted gesture left the valve open. Fill the budget with heat changes before venting.
+    overflow = [dict(ticks=32), dict(key="v", ticks=1)]
+    inputs = [dict(pointer=point, button=2, ticks=1), dict(move=point, wheel=-120, ticks=1),
+              dict(key="Home", ticks=1), dict(pointer=point, ticks=1)]
+    calls = [("play", dict(live=True, trace=True, actions=actions, **options))
+             for actions, options in [(start, {}), (finish, {}), (finish, {"from": 4}),
+                                      (omit, {"from": 2}), (overflow, {}), (inputs, {"compact": True})]]
+    # One process timeout covers six rendered turns and two rewinds on software WebGL.
+    results = program.mcp(calls, timeout=240)
+    for result in results:
+        assert not result.get("isError"), result["content"][0]
+    first, second, rewind, branch, long_turn, controls = [json.loads(r["content"][0]["text"]) for r in results]
+    last, = controls["frames"]
+    assert (last["game"]["right"], last["game"]["scroll"], last["game"]["clicks"]) == (1, -120, 2), last
+    trace = controls["trace"]
+    assert [e["button"] for e in trace["pointers"]] == [2, 2, 0, 0]
+    # Both edges arrive before the tick. Only the press caused the game action.
+    press, release = trace["pointers"][-2:]
+    opened, = [e for e in trace["changes"] if e["field"] == "pressure"]
+    assert press["tick"] == release["tick"] and opened["inputId"] == press["id"] == release["pressId"]
+    assert [e["code"] for e in controls["trace"]["keys"]] == ["Home", "Home"]
+    assert len(json.loads(Path(controls["sequence"]["report"]).read_text())["frames"]) == 5
+    a, b = first["trace"], second["trace"]
+    assert not second["live"]["restarted"] and rewind["live"]["same"] and rewind["trace"] == b
+    assert b["replay"] == {"trace": True, "actions": start + finish}
+    assert b["htmlSha256"] == hashlib.sha256(Path("dist/probe.html").read_bytes()).hexdigest()
+    assert b["replaySha256"] == second["sequence"]["replay_sha256"] and a["seed"] == "1"
+    assert not a["dropped"] and not b["dropped"]
+    down, up, pick, release = a["pointers"] + b["pointers"]
+    assert (down["type"], down["tick"], down["consumer"], down["gameModal"]) == ("pointerdown", 2, "canvas", "")
+    assert (up["type"], up["tick"], up["gameModal"], up["menu"]) == ("pointerup", 4, "valve", "Pressure")
+    assert down["focus"] == "#quality" and up["focus"] == "body"
+    assert up["captured"] and up["target"] == down["target"] == "#gl" and up["underLabel"] == "Vent"
+    assert pick["targetLabel"] == "Vent" and pick["target"] == up["under"]
+    assert pick["consumer"] == "hud" and pick["key"] == 118 and pick["defaultPrevented"]
+    assert release["consumer"] == "window" and release["target"] == "#gl" and not release["gameModal"]
+    assert [(c["tick"], c["accepted"], c["reason"]) for c in a["commands"] + b["commands"]] == [
+        (1, False, "already safe"), (6, True, "under pressure")]
+    assert [(n["winner"], n["priority"], n["other"], n["outcome"]) for n in a["notices"]] == [
+        ("Vent now", 9, "Already safe", "displaced"), ("Vent now", 9, "Energy low", "suppressed")]
+    assert [(d["tick"], d["source"], d["recipient"], d["amount"], d["cause"]) for d in a["damage"]] == [
+        (3, "coil", "probe", 2, "heat"), (3, "pump", "probe", 3, "surge")]
+    press, lift, tab, back = a["keys"]
+    assert press["code"] == "KeyV" and lift["pressId"] == press["id"] == a["commands"][0]["inputId"]
+    assert tab["code"] == "Tab" and back["pressId"] == tab["id"] and back["target"] == "#quality"
+    assert any(f["target"] == "#quality" and f["duringId"] == tab["id"] for f in a["focus"])
+    assert up["pressId"] == down["id"] and release["pressId"] == pick["id"]
+    assert [d["inputId"] for d in a["damage"]] == ["autonomous", down["id"]]
+    assert [n["inputId"] for n in a["notices"]] == [down["id"], "unknown"]
+    earlier, heating, closed, cooled = b["changes"]
+    assert earlier["inputId"] == heating["inputId"] == down["id"]  # The press is in the preceding call.
+    assert heating["tick"] == closed["tick"] == 6 and closed["inputId"] == pick["id"] != down["id"]
+    assert closed["parentId"] == b["commands"][0]["id"] and cooled["parentId"] == closed["id"]
+    assert cooled["inputId"] == pick["id"] and cooled["after"] == second["frames"][-1]["game"]["heat"]
+    c = branch["trace"]
+    assert branch["live"]["same"] and branch["frames"][-1]["game"]["pressure"]
+    assert c["prefixActions"] == 2 and c["windowActions"] == 3 and c["pointers"][0]["id"] == down["id"]
+    assert c["commands"] == [] and c["coverage"]["commands"] == dict(status="complete", count=0, dropped=0)
+    partial = long_turn["trace"]
+    assert not long_turn["live"]["restarted"] and partial["from"] == c["to"]
+    assert not long_turn["frames"][-1]["game"]["pressure"] and partial["commands"] == []
+    assert partial["coverage"]["commands"] == dict(status="partial", count=0, dropped=1)
+    assert partial["coverage"]["changes"] == dict(status="partial", count=32, dropped=2) and partial["dropped"] == 3
+    assert partial["coverage"]["damage"]["status"] == "complete"
+    frames = first["frames"]
+    assert frames[-1]["banner"] == "Vent now" and [f["game"]["energy"] for f in frames] == [12, 12, 12, 7]
+    assert frames[-1]["game"]["pressure"] and not second["frames"][-1]["game"]["pressure"]
+
+
 def check_live(program, steps, won):
     """One MCP server keeps a game open, and brings it back after a code change."""
     # A screen of its own, so that the shared window never opens on a desktop.
@@ -160,6 +235,7 @@ def check_live(program, steps, won):
         ask("initialize", {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "1"}})
         server.stdin.write('{"jsonrpc":"2.0","method":"notifications/initialized"}\n')
         first = play(steps[0])
+        assert "trace" not in first and "trace" not in json.loads(Path(first["sequence"]["report"]).read_text())
         assert first["live"] == {"from": 0, "tick": 60, "restarted": True}, first["live"]
         second = play(steps[1])
         assert second["live"] == {"from": 60, "tick": 185, "restarted": False}, second["live"]
@@ -307,6 +383,7 @@ with tempfile.TemporaryDirectory() as folder:
     guide = call("guide", topic="project")
     assert guide == program.cli("guide", "--topic", "project")
     assert guide["playEnabled"] and guide["sceneLoaded"] and not guide["missing"]
+    assert "trace:true" in guide["start"] and "live.from" in guide["start"]
     assert any("standing still loses" in name for name in guide["ruleTests"])
     try:
         Path("package.lock").write_text("Lock { deps: [] }\n")
@@ -471,21 +548,49 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert report["cameraMatch"] and report["nativeMatch"] and report["frames"][-1]["game"] == won["game"]
         # A stale standalone page must never be replayed, even when the game sources are unchanged.
         page.write_bytes(b"stale")
-        played = call("play", keys=keys, at=[0, 60, 185, 310, 435], inspect="hero")
+        played = call("play", keys=keys, at=[0, 60, 185, 310, 435], inspect="hero", pairs=True, cue="phase",
+                      panel={"name": "menu", "when": "won", "contains": "Victory"})
         assert played["input"] == "script" and played["frames"][-1]["game"] == won["game"], played
         assert played["sequence"]["html_sha256"] == hashlib.sha256(page.read_bytes()).hexdigest()
         assert played["sequence"]["replay_sha256"] == report["replaySha256"]
+        played["sequence"]["actors"]["signal"] = {"node": "hero", "field": "phase", "when": "play"}
         reviewed = call("sequence", **played["sequence"])
         assert reviewed["errors"] == 0 and reviewed["actors"]["samples"] == 5, reviewed
+        assert reviewed["actors"]["cue"]["weakest"]["changedPixels"] > 0, reviewed
+        assert reviewed["actors"]["signal"]["least"]["matched"] > 0, reviewed
         steps = [dict(key=k, ticks=t) for k, t in zip("awds", [60, 125, 125, 125])]
         steps += [dict(click="Play again", ticks=1), dict(move=[640, 360], ticks=1),
                   dict(pointer=[640, 360], ticks=1)]
-        live = program.cli("play", "--actions", json.dumps(steps))
+        live = program.cli("play", "--actions", json.dumps(steps), "--trace")
+        assert all(live["trace"][k] == "unknown" for k in ("seed", "commands", "notices", "damage"))
+        assert live["trace"]["coverage"]["commands"]["status"] == "unknown"
         assert live["input"] == "page" and live["frames"][4]["game"] == won["game"], live
         assert any(c["name"].startswith("Play again") and not c["disabled"] for c in live["frames"][4]["controls"])
         assert live["frames"][5]["game"]["phase"] == "play" and live["frames"][5]["game"]["gems"] == 0
         assert live["frames"][-1]["recipient"] == "gl", live
         assert live["sequence"]["report"] != played["sequence"]["report"]
+        retry = call("play", actions=[{"ticks": 300}], explore={"steps": 1}, states=True,
+                     progress={"click": "Play again", "field": "phase", "from": "lost", "to": "play", "within": 4})
+        assert retry["states"] and "sequence" not in retry and not list(Path(retry["report"]).parent.rglob("*.png"))
+        assert [f["game"]["phase"] for f in retry["frames"]] == ["play", "lost", "play"], retry
+        assert retry["replay"]["actions"][1] == {"click": "Play again", "ticks": 1}, retry
+        assert "phase" in retry["frames"][2]["transition"]["fields"], retry
+        check = retry["progress"]
+        assert check["status"] == "met" and check["input"]["firstTick"] == 301 and not check["idle"]["reached"], check
+        # Find the restart without supplying the label. A fresh replay must
+        # agree with the walk on the three selected game-state samples.
+        found = call("play", actions=[{"ticks": 300}], states=True,
+                     explore={"goal": {"phase": "play"}, "steps": 1, "budget": 1, "adaptive": True})
+        assert found["search"]["status"] == "met" and found["search"]["reproduced"], found
+        compared = call("sequence", report=found["report"], compare={"report": retry["report"], "fields": ["phase"]})
+        assert compared["samples"] == 3 and compared["differentSamples"] == 0, compared
+        # Deliberately ask for the wrong contract. The change must happen
+        # on input and remain absent in the independent idle control.
+        diagnosed = call("play", actions=[{"ticks": 300}], states=True,
+                         explore={"diagnose": True, "steps": 1, "budget": 1},
+                         progress={"click": "Play again", "field": "phase", "stable": True, "within": 1})
+        assert diagnosed["diagnosis"]["status"] == "contractViolation", diagnosed
+        assert diagnosed["diagnosis"]["reproduced"] and not diagnosed["progress"]["idle"]["changed"], diagnosed
         preview, = program.mcp([("sequence", {**live["sequence"], "preview": 435})])
         assert preview["content"][1]["mimeType"] == "image/jpeg", preview["content"][0]
         check_live(program, steps, won["game"])
@@ -532,4 +637,5 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
                      ])
         Path("game/scene.json").write_text(json.dumps(scene))
         run("./build.sh", "web")
+        check_trace()
         run("node", ROOT / "tests/verify_web.mjs", "dist/probe.html", "build/host", "probe")

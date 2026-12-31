@@ -3,20 +3,27 @@
 /// a HUD at a different resolution. Never infer recognition from depth.
 namespace b3d
 
-priv struct ActorSample {
+@derive(Copy)
+priv struct Plant {
+    point: math.Vec3, body: math.Vec3, tick: u64, index: u64
+    interval: u64 = 0, warned: bool = false
+}
+
+struct ActorSample {
     id: str, node: str, track: u64, tick: u64, image: str, box: std.json.Value
     position: math.Vec3, rotation: math.Vec3, scale: math.Vec3, rig: str
     seen: u64 = 0, edges: u64 = 0, contrast: u64 = 0, fx: u64 = 0, contribution: u64 = 0
     hidden_samples: u64 = 0, since: u64 = 0
     target: Target = Target {}
+    plants: Vec<Plant> = []
 }
 
-priv fn ActorSample.where(a: ActorSample) -> Obj {
+fn ActorSample.where(a: ActorSample) -> Obj {
     obj().put("node",text(a.node)).put("track",count(a.track))
         .put("tick",count(a.tick)).put("image",text(a.image)).put("box",a.box.clone())
 }
 
-priv struct ActorReview {
+struct ActorReview {
     rules: std.json.Value
     required: Vec<u64> = []
     bottom: Option<(f32,f32)> = .None
@@ -30,11 +37,32 @@ priv struct ActorReview {
     longest: u64 = 0, blocked: std.json.Value = .Null
     faintest: std.json.Value = .Null, contribution: f32 = 256.0
     faint_target: std.json.Value = .Null, target_gap: f32 = 256.0
+    contact: Contact = Contact {}
+    link: ActorLink = ActorLink {}
+    motion: MotionCheck = MotionCheck {}
+    clutter: Clutter = Clutter {}
+    signal: Signal = Signal {}
+    cue: str = "", min_cue: u64 = 1, selections: u64 = 0, compared: u64 = 0
+    clock: CueClock = CueClock {}
+    cue_area: Option<(f32,f32,f32,f32)> = .None
+    farthest: f32 = -1.0, farthest_cue: std.json.Value = .Null
+    fewest: u64 = std.u64.MAX, weakest_cue: std.json.Value = .Null
+}
+
+priv struct Contact {
+    names: Vec<str> = [], track: u64 = 0, height: f32 = 0.0, limit: Option<f32> = .None
+    samples: u64 = 0, low: f32 = 0.0, high: f32 = 0.0
+    planted: u64 = 0, pairs: u64 = 0, gaps: u64 = 0
+    measured: Set<str> = Set.new<str>(), intervals: u64 = 0, over: u64 = 0
+    windows: Vec<std.json.Value> = []
+    drift: f32 = -1.0, worst: std.json.Value = .Null
 }
 
 priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
-    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y")?
-    if v is .Object { keys, values } {
+    known(v,"actors","min_visible min_target min_fraction max_occlusion anchor_rect max_step max_turn max_scale_step max_fx min_edge min_contribution min_target_contribution moving_rig required_tracks foot_y contact link motion cue min_cue clutter signal panel min_duration max_delay max_cue_gap cue_rect")?
+    let link = at(v,"link")
+    for rules in [v.clone(),at(v,"contact"),link.clone(),at(link,"a"),at(link,"b"),at(v,"motion"),at(v,"clutter"),at(v,"signal"),at(v,"panel")] {
+        let .Object { keys, values } = rules else { continue }
         let seen = Set.new<str>()
         for i in 0..keys.len() {
             if values.get(i).is_null() || !seen.insert(keys.get(i).clone()) { fail bad("actors: null or repeated limit ${keys.get(i)}") }
@@ -49,13 +77,32 @@ priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
     }
     if !at(v,"moving_rig").is_null() && !at(v,"moving_rig").is_bool() { fail bad("actors: moving_rig must be boolean") }
     let r = ActorReview { rules: v.clone() }
-    if !at(v,"anchor_rect").is_null() {
-        let rect = at(v,"anchor_rect")
-        let edges = [x.to_f32() for n in items(rect) if n.as_f64() is .Some(x) && x >= 0.0 && x <= 1.0]
-        if rect.len() != 4 || edges.len() != 4 || edges[2] <= edges[0] || edges[3] <= edges[1] {
-            fail bad("actors: anchor_rect needs normalized [left, top, right, bottom]")
+    if !link.is_null() { r.link = link_rule(link)? }
+    if has(v,"motion") { r.motion = motion_rule(at(v,"motion"))? }
+    if has(v,"clutter") { r.clutter = clutter_rule(at(v,"clutter"))? }
+    if has(v,"signal") { r.signal = signal_rule(at(v,"signal"))? }
+    if has(v,"cue") || has(v,"min_cue") || has(v,"panel") || has(v,"min_duration") || has(v,"max_delay") || has(v,"max_cue_gap") || has(v,"cue_rect") {
+        if has(v,"panel") { check_panel(at(v,"panel"))? }
+        r.clock.timed = has(v,"max_delay") || has(v,"min_duration")
+        r.clock.wait = sized(v,"max_delay",0,0,4095)?.to_u64()
+        r.clock.minimum = sized(v,"min_duration",1,1,4096)?.to_u64()
+        if has(v,"max_cue_gap") {
+            let gap = (at(v,"max_cue_gap").as_f64() ?? -1.0).to_f32()
+            if !gap.is_finite() || gap < 0.0 || has(v,"panel") { fail bad("max_cue_gap needs a tracked cue and a nonnegative distance in display pixels") }
         }
-        r.area = .Some((edges[0],edges[1],edges[2],edges[3]))
+        r.cue = word(v,"cue")
+        if r.cue.trim() == "" { fail bad("actors: cue must name the game field for the expected response") }
+        r.min_cue = sized(v,"min_cue",1,1,8388608)?.to_u64()
+    }
+    for name in ["anchor_rect","cue_rect"] {
+        if !has(v,name) { continue }
+        let rect = at(v,name)
+        let edges = [x.to_f32() for n in items(rect) if n.as_f64() is .Some(x) && x >= 0.0 && x <= 1.0]
+        if !rect.is_array() || rect.len() != 4 || edges.len() != 4 || edges[2] <= edges[0] || edges[3] <= edges[1] {
+            fail bad("actors: $name needs normalized [left, top, right, bottom]")
+        }
+        let area = Option.Some((edges[0],edges[1],edges[2],edges[3]))
+        if name == "cue_rect" { r.cue_area = area } else { r.area = area }
     }
     if !at(v,"required_tracks").is_null() {
         let tracks = items(at(v,"required_tracks"))
@@ -72,13 +119,88 @@ priv fn actor_rules(v: std.json.Value) -> ActorReview fails { Fault } {
             || endpoints[1] < endpoints[0] { fail bad("actors: foot_y needs [lowest, highest] in world metres") }
         r.bottom = .Some((endpoints[0],endpoints[1]))
     }
+    let contact = at(v,"contact")
+    if !contact.is_null() {
+        known(contact,"contact","joint joints track max_y max_drift")?
+        if has(contact,"joint") == has(contact,"joints") { fail bad("contact: choose joint or joints") }
+        let names = joint_list(if has(contact,"joint") { list([at(contact,"joint")]) } else { at(contact,"joints") },false)?
+        let .Some(y) = at(contact,"max_y").as_f64() else { fail bad("contact: supply max_y in world metres") }
+        if !y.to_f32().is_finite() { fail bad("contact: expected finite max_y") }
+        let track = sized(contact,"track",0,1,4294967295)?.to_u64()
+        r.contact = Contact { names, height: y.to_f32(), track }
+        if contact.get_view("max_drift").is_some() {
+            let d = (at(contact,"max_drift").as_f64() ?? -1.0).to_f32()
+            if !d.is_finite() || d < 0.0 { fail bad("contact: max_drift must be a nonnegative distance in metres") }
+            r.contact.limit = .Some(d)
+        }
+    }
     r
 }
 
+/// Displacement from the first low sample, not the length of a noisy path.
+/// Never bridge a missing actor, unsampled ticks, a lift, hold or cut.
+priv fn ActorReview.observe_contact(mut r: ActorReview, mut a: ActorSample, row: std.json.Value, cut: bool, held: bool) fails { Fault } {
+    if r.contact.track != 0 && a.track != r.contact.track || word(row,"status") == "hidden" { return }
+    for k in 0..r.contact.names.len() {
+        let name = r.contact.names[k]
+        let joints = [j.clone() for j in items(at(row,"joints")) if word(j,"name") == name]
+        if joints.len() != 1 || !at(joints[0],"world").is_array() {
+            fail bad("${a.image}: expected one joint '$name' on ${a.node}. Check inspect and joints.")
+        }
+        let point = triple(joints[0],"world",a.image,math.Vec3.ZERO)?
+        if !point.is_finite() { fail bad("${a.image}: invalid position of joint '$name'") }
+        if r.contact.samples == 0 || point.y < r.contact.low { r.contact.low = point.y }
+        if r.contact.samples == 0 || point.y > r.contact.high { r.contact.high = point.y }
+        r.contact.samples += 1
+        if point.y > r.contact.height || held { continue }
+        r.contact.planted += 1
+        let plant = Plant { point, body: a.position, tick: a.tick, index: k }
+        for b in r.last {
+            if cut || a.id != b.id { continue }
+            if a.tick != b.tick+1 { r.contact.gaps += 1; break }
+            for prior in b.plants { if prior.index == k { plant = prior; break } }
+        }
+        if plant.tick != a.tick {
+            r.contact.pairs += 1
+            let travel = math.Vec2.new(point.x-plant.point.x,point.z-plant.point.z).length()
+            let body = math.Vec2.new(a.position.x-plant.body.x,a.position.z-plant.body.z).length()
+            if !travel.is_finite() || !body.is_finite() { fail bad("${a.image}: invalid contact distance") }
+            let observed = obj().put("joint",text(name)).put("from",count(plant.tick)).put("start",exact3(plant.point)).put("end",exact3(point))
+                .put("drift",exact(travel)).put("bodyTravel",exact(body)).done()
+            // Keep each foot's peak separately. A lower global maximum can
+            // otherwise conceal a regression in another support interval.
+            if a.tick == plant.tick+1 {
+                let _ = r.contact.measured.insert(name.clone())
+                plant.interval = r.contact.intervals
+                r.contact.intervals += 1
+                if plant.interval < 32 { r.contact.windows.push(.Null) }
+            }
+            if plant.interval < r.contact.windows.len() {
+                let prior = r.contact.windows[plant.interval]
+                let peak = if travel > (at(prior,"drift").as_f64() ?? -1.0).to_f32() { joined(a.where().done(),observed) } else { prior.clone() }
+                r.contact.windows[plant.interval] = put_in(peak,"through",count(a.tick))
+            }
+            if travel > r.contact.drift {
+                r.contact.drift = travel
+                r.contact.worst = joined(a.where().done(),observed)
+            }
+            if !plant.warned && r.contact.limit is .Some(limit) && travel > limit {
+                r.found(a,"contact_drift","horizontal drift <= $limit m since tick ${plant.tick}",move observed,true)
+                plant.warned = true
+                r.contact.over += 1
+            }
+        }
+        a.plants.push(plant)
+    }
+}
+
 priv fn ActorReview.found(mut r: ActorReview, a: ActorSample, code: str, expected: str, move observed: std.json.Value, heuristic: bool) {
+    r.issue(a.where(),code,expected,move observed,heuristic)
+}
+fn ActorReview.issue(mut r: ActorReview, move where: Obj, code: str, expected: str, move observed: std.json.Value, heuristic: bool) {
     r.errors += 1
     if r.findings.len() < 32 {
-        r.findings.push(a.where().put("code",text(code)).put("expected",text(expected)).put("observed",move observed)
+        r.findings.push((move where).put("code",text(code)).put("expected",text(expected)).put("observed",move observed)
             .put("level",text("error")).put("evidence",text(if heuristic { "heuristic" } else { "measured" })).done())
     }
 }
@@ -146,13 +268,20 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
     }
     for track in r.required {
         if ids.contains("track:$track") { continue }
-        r.errors += 1
-        if r.findings.len() < 32 {
-            r.findings.push(obj().put("tick",count(tick)).put("track",count(track)).put("image",text(file))
-                .put("code",text("missing_track")).put("expected",text("one inspected subject with this ID"))
-                .put("observed",count(0)).put("level",text("error")).put("evidence",text("measured")).done())
+        r.issue(obj().put("tick",count(tick)).put("track",count(track)).put("image",text(file)),
+            "missing_track","one inspected subject with this ID",count(0),false)
+    }
+    let active=r.signal.node!="" && (r.signal.field=="" || same_json(at(frame,"signalValue"),r.signal.when))
+    let subject=actors.len()
+    if r.signal.node!="" {
+        if absent.is_none() { fail bad("signal: capture paired actor removal pictures") }
+        if r.signal.field!="" && !has(frame,"signalValue") { r.signal.missing+=1 }
+        if active {
+            for i in 0..actors.len() { if actors[i].node==r.signal.node { subject=i } }
+            if subject==actors.len() { r.signal.missing+=1 }
         }
     }
+    let (changed,matched)=(0u64,0u64)
     let squares = Squares { row: Vec.filled(w+1,(0u32,0u64)), diagonal: (0,0) }
     for y in 0..h {
         for x in 0..w {
@@ -163,12 +292,31 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
             let i = screen_pixel(x,y,mask,lit)
             actors[k].seen += 1
             if quiet is .Some(q) { actors[k].fx += color_gap(lit,i,q,i) }
-            if absent is .Some(bg) { actors[k].contribution += color_gap(lit,i,bg,i) }
+            if absent is .Some(bg) {
+                let gap=color_gap(lit,i,bg,i)
+                actors[k].contribution+=gap
+                if k==subject && gap>=r.signal.delta {
+                    changed+=1
+                    if r.signal.matches(lit,i) { matched+=1 }
+                }
+            }
             for (u,v) in [(x+1,y),(x,y+1),(if x > 0 { x-1 } else { w },y),(x,if y > 0 { y-1 } else { h })] {
                 if u >= w || v >= h || mask_label(mask,(v*w+u)*4) == c { continue }
                 actors[k].edges += 1
                 actors[k].contrast += color_gap(lit,i,lit,screen_pixel(u,v,mask,lit))
             }
+        }
+    }
+    if subject<actors.len() {
+        let a=actors[subject]
+        let observed=a.where().put("field",text(r.signal.field)).put("value",r.signal.when.clone())
+            .put("shown",at(rows[subject],"shown")).put("isolated",at(rows[subject],"isolated"))
+            .put("owned",count(a.seen)).put("changed",count(changed)).put("matched",count(matched))
+            .put("blockedBy",at(rows[subject],"blockedBy")).put("absent",at(frame,"withoutActors")).done()
+        r.signal.samples+=1
+        if matched<whole(r.signal.least,"matched",std.u64.MAX) { r.signal.least=observed.clone() }
+        if matched<r.signal.minimum || matched>r.signal.maximum {
+            r.issue(a.where(),"signal_pixels","Matching scene samples within the supplied signal limits",move observed,false)
         }
     }
     for k in 0..actors.len() {
@@ -185,6 +333,7 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
                 }
             }
         }
+        r.observe_contact(mut actors[k],row,cut,held)?
         let a = actors[k]
         if a.seen != whole(row,"visible",w*h+1) || a.seen > full || full > w*h {
             fail bad("$file: ${a.node} coverage disagrees with the mask")
@@ -310,6 +459,34 @@ priv fn review_actors(mut r: ActorReview, frame: std.json.Value, file: str, lit:
             }
         }
     }
+    let motion = at(r.rules,"motion")
+    if !motion.is_null() {
+        for record in r.motion.measure(rows,tick,file,cut,held)? {
+            for (key,measurement) in [("min_y","y"),("max_y","y"),("max_step","step"),("max_accel","accel"),("max_axis_turn","axisTurn"),("max_seam","step"),("max_length_step","lengthStep")] {
+                let .Some(limit) = at(motion,key).as_f64() else { continue }
+                if key == "max_seam" && !has(record,"boundary") { continue }
+                let .Some(value) = at(record,measurement).as_f64() else { continue }
+                if (if key == "min_y" { value.to_f32() < limit.to_f32() } else { value.to_f32() > limit.to_f32() }) {
+                    let where = obj().put("tick",count(tick)).put("image",text(file)).put("node",at(record,"node")).put("track",at(record,"track"))
+                    r.issue(move where,"motion_$key","$key ${at(motion,key).encode()}",record.clone(),false)
+                }
+            }
+        }
+    }
+    let link = at(r.rules,"link")
+    if !link.is_null() {
+        let record = r.link.measure(link,rows,tick,file,cut,held)?
+        if at(record,"gap").as_f64() is .Some(gap) {
+            for key in ["min_gap","max_gap"] {
+                let .Some(limit) = at(link,key).as_f64() else { continue }
+                if (if key == "max_gap" { gap.to_f32() > limit.to_f32() } else { gap.to_f32() < limit.to_f32() }) {
+                    let code = if key == "max_gap" { "link_separation" } else { "link_clearance" }
+                    let where = obj().put("tick",at(record,"tick")).put("image",at(record,"image"))
+                    r.issue(move where,code,"$key ${at(link,key).encode()} m",record.clone(),r.link.bounds || on(record,"proxy") || has(link,"backstep_tolerance"))
+                }
+            }
+        }
+    }
     r.last = move actors
 }
 
@@ -324,18 +501,115 @@ priv fn actor_summary(r: ActorReview) -> std.json.Value fails { Fault } {
     if r.pairs == 0 && (!at(r.rules,"max_step").is_null() || !at(r.rules,"max_turn").is_null() || !at(r.rules,"max_scale_step").is_null()) {
         fail bad("actors: no continuous subjects for motion checks")
     }
-    let first = if r.findings.len() > 0 { r.findings[0].clone() } else { std.json.Value.Null }
+    let findings = r.findings.clone()
+    let errors = r.errors
+    let signal_gap=r.signal.samples==0 || r.signal.missing>0
+    if has(r.rules,"signal") && signal_gap {
+        errors+=1
+        if findings.len()<32 {
+            findings.push(obj().put("code",text("signal_unobserved")).put("level",text("error")).put("evidence",text("unavailable"))
+                .put("expected",text("An observed event and its inspected signal")).put("observed",count(r.signal.samples)).done())
+        }
+    }
+    let clock = r.clock
+    let timing_gap = clock.timed && (clock.events == 0 || clock.truncated > 0 || clock.anchored && !clock.failed && clock.duration < clock.minimum)
+    if timing_gap {
+        errors += 1
+        if findings.len() < 32 {
+            findings.push(obj().put("code",text("cue_unobserved")).put("level",text("error")).put("evidence",text("unavailable"))
+                .put("expected",text("Sample every tick from before the event through the response deadline and minimum duration"))
+                .put("observed",count(clock.events)).done())
+        }
+    }
+    let overlay = r.clutter
+    let clutter_gap = overlay.samples == 0 || overlay.paired == 0 || overlay.missing > 0
+    if has(r.rules,"clutter") && clutter_gap {
+        errors += 1
+        if findings.len() < 32 {
+            findings.push(obj().put("code",text("clutter_unobserved")).put("level",text("error")).put("evidence",text("unavailable"))
+                .put("expected",text("Visible subjects and enough contrast without the HUD for each requested comparison"))
+                .put("observed",count(overlay.paired)).done())
+        }
+    }
+    let motion = if has(r.rules,"motion") { r.motion.summary(at(r.rules,"motion")) } else { std.json.Value.Null }
+    if !motion.is_null() && !on(motion,"complete") {
+        errors += 1
+        if findings.len() < 32 {
+            findings.push(obj().put("code",text("motion_unobserved")).put("level",text("error")).put("evidence",text("unavailable"))
+                .put("expected",text("Consecutive samples of the same point, including the requested boundaries and axes"))
+                .put("observed",count(r.motion.pairs)).done())
+        }
+    }
+    let link = at(r.rules,"link")
+    let l = r.link
+    let link_gap = l.samples == 0 || l.missing > 0 || l.samples < l.ticks.len()
+    if !link.is_null() && link_gap {
+        errors += 1
+        if findings.len() < 32 {
+            findings.push(obj().put("code",text("link_unobserved")).put("level",text("error")).put("evidence",text("unavailable"))
+                .put("expected",text("Both shown endpoints, unique requested sockets and sampled ticks or consecutive spawn edges"))
+                .put("observed",count(l.samples)).done())
+        }
+    }
+    let first = if findings.len() > 0 { findings[0].clone() } else { std.json.Value.Null }
     let next = match word(first,"code") {
         k if k == "missing_track" => "Check spawn, retirement, track reuse and the inspection selection."
         k if k == "not_submitted" => "Check the draw list and culling against the live track before editing its model."
         k if k == "visibility" || k == "visible_fraction" => "Check hidden flags and the isolated mask before looking at the camera and depth blockers."
         k if k == "faint_target" => "Inspect the composed target under HUD and effects."
+        k if k == "contact_drift" => "Check the contact height and compare joint and body travel on a straight path and a bend."
+        k if k.starts_with("link_") => "Check the source and destination in the same pose. A first visible projectile may already have moved."
+        k if k.starts_with("motion_") => "Sample adjacent ticks around the transition. Compare the same point in model and world space."
+        k if k.starts_with("clutter_") => "Compare camera blockers with the four paired pictures. Check the target separately from the full actor."
+        k if k.starts_with("cue_") || k == "faint_cue" => "Check the game event, camera mask and paired pictures at the first failed tick."
         _ => "Inspect the first affected tick and adjacent frames against the game rules."
     }
-    obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
-        .put("firstFindingTick",at(first,"tick")).put("nextCheck",if r.errors > 0 { text(next) } else { .Null })
+    let out = obj().put("samples",count(r.samples)).put("pairs",count(r.pairs)).put("rigPairs",count(r.rig_pairs))
+        .put("firstFindingTick",at(first,"tick")).put("nextCheck",if errors > 0 { text(next) } else { .Null })
         .put("zeroVisible",count(r.covered)).put("leastVisible",r.lowest.clone()).put("largestFxChange",r.strongest.clone())
         .put("longestOcclusion",r.blocked.clone())
         .put("leastContribution",r.faintest.clone()).put("leastTargetContribution",r.faint_target.clone())
-        .put("weakestEdge",r.weakest.clone()).put("errors",count(r.errors)).put("findings",list(r.findings.clone())).done()
+        .put("weakestEdge",r.weakest.clone()).put("errors",count(errors)).put("findings",list(move findings))
+    if !motion.is_null() { out = (move out).put("motion",motion) }
+    if has(r.rules,"signal") {
+        out=(move out).put("signal",obj().put("rule",at(r.rules,"signal")).put("samples",count(r.signal.samples))
+            .put("complete",flag(!signal_gap)).put("least",r.signal.least.clone()).done())
+    }
+    if has(r.rules,"clutter") {
+        let detail = obj().put("samples",count(overlay.samples)).put("complete",flag(!clutter_gap)).put("delta",count(overlay.delta))
+            .put("paired",count(overlay.paired)).put("targets",count(overlay.targets)).put("missing",count(overlay.missing))
+            .put("leastCamera",overlay.camera.clone()).put("leastRetained",overlay.actor.clone()).put("leastTargetRetained",overlay.target.clone())
+        out = (move out).put("clutter",detail.done())
+    }
+    if !link.is_null() {
+        let detail = obj().put("samples",count(l.samples)).put("skipped",count(l.skipped))
+            .put("missing",count(l.missing + l.ticks.len().saturating_sub(l.samples+l.missing)))
+            .put("complete",flag(!link_gap)).put("rule",link.clone()).put("closest",l.closest.clone()).put("farthest",l.farthest.clone())
+        if has(link,"adjust") { detail = (move detail).put("correction",l.correction(link)) }
+        if has(link,"backstep_tolerance") {
+            detail = (move detail).put("estimate",text("One tick back at constant acceleration")).put("rejected",l.rejected.clone())
+        }
+        out = (move out).put("link",detail.done())
+    }
+    let c = r.contact
+    if r.cue != "" {
+        if r.selections == 0 { fail bad("cue: no active event sampled in game.${r.cue}") }
+        let detail = obj().put("activeSamples",count(r.selections)).put("pairedSamples",count(r.compared))
+            .put("weakest",r.weakest_cue.clone()).put("farthest",r.farthest_cue.clone())
+        if clock.timed {
+            detail = (move detail).put("timing",obj().put("events",count(clock.events)).put("met",count(clock.met))
+                .put("complete",flag(!timing_gap)).put("truncated",count(clock.truncated)).put("slowest",clock.slowest.clone()).done())
+        }
+        out = (move out).put("cue",detail.done())
+    }
+    if c.names.len() > 0 {
+        for name in c.names {
+            if !c.measured.contains(name) { fail bad("contact: no consecutive low samples for '$name'. Check track, max_y, cuts and tick spacing.") }
+        }
+        out = (move out).put("contact",obj().put("samples",count(c.samples)).put("planted",count(c.planted)).put("pairs",count(c.pairs))
+            .put("intervals",count(c.intervals)).put("windows",list(c.windows.clone()))
+            .put("overLimit",if c.limit.is_some() { count(c.over) } else { .Null })
+            .put("gaps",count(c.gaps)).put("minY",exact(c.low)).put("maxY",exact(c.high)).put("worst",c.worst.clone()).done())
+    }
+    out.done()
 }

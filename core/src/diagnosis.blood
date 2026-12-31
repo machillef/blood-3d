@@ -1,0 +1,536 @@
+/// Investigate visible controls without assuming any game-specific
+/// outcome. Keep a supplied progress rule separate from inferred contrasts.
+namespace b3d
+
+struct ProbeSite {
+    path: Vec<std.json.Value>, before: std.json.Value, group: str, previous: str
+}
+struct ButtonTrial {
+    site: u64, id: str, label: str, key: str, asked: bool, repeated: bool, used: bool = false
+}
+struct Observation {
+    actions: Vec<std.json.Value> = [], before: std.json.Value = .Null
+    first: std.json.Value = .Null, after: std.json.Value = .Null, label: str = ""
+    outcome: std.json.Value = .Null, shortcut: str = ""
+}
+struct Survey {
+    sites: Vec<ProbeSite> = [], buttons: Vec<ButtonTrial> = []
+    depth: Map<str,u64> = Map.new<str,u64>()
+    counts: Map<str,u64> = Map.new<str,u64>()
+    captions: Set<str> = Set.new<str>()
+    waiting: Vec<Observation> = [], returned: Vec<Observation> = []
+    menus: Vec<Observation> = []
+    trace: Vec<std.json.Value> = [], attempted: u64 = 0, waits: u64 = 0, taps: u64 = 0
+    inputs: u64 = 0, ticks: u64 = 0, matches: u64 = 0
+    original: Observation = Observation {}, best: Observation = Observation {}, peer: Observation = Observation {}
+    cause: str = "", reductions: u64 = 0, delayed: u64 = 0, unchanged: u64 = 0
+    status: str = "", opening: std.json.Value = .Null
+    shortcut: Option<ButtonTrial> = .None, clicked: Observation = Observation {}
+    pending: u64 = 0
+    excursion: str = "", restore: str = "", origin: f64 = 0.0, span: f64 = 0.0, focused: u64 = 0
+    difference: str = ""
+}
+
+priv fn ready(frame: std.json.Value) -> bool {
+    for c in items(at(frame,"controls")) { if on(c,"actionable") { return true } }
+    false
+}
+
+priv fn same_result(a: std.json.Value, b: std.json.Value) -> bool {
+    same_json(at(a,"game"),at(b,"game")) && same_json(at(a,"controls"),at(b,"controls"))
+}
+
+priv fn observe_page(mut b: Browser) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
+    let _ = b.evaluate(VIEW,text("lit"))?
+    let state = b.evaluate("() => window.__B3D.tell()",.Null)?
+    obj().put("tick",at(state,"tick")).put("game",at(state,"game")).put("controls",page_controls(mut b)?).done()
+}
+
+fn Survey.offer(mut s: Survey, plan: std.json.Value, rule: std.json.Value, seen: Observation, previous: str) fails { Fault } {
+    let before = seen.after
+    let game = at(before,"game")
+    let projection: Vec<std.json.Value> = []
+    for f in items(at(plan,"fields")) {
+        let k = f.as_str() ?? ""
+        if !has(game,k) { fail bad("diagnose: missing game.$k") }
+        projection.push(at(game,k))
+    }
+    let sig = sha256_hex(list([at(before,"controls"),if projection.len()>0 { list(move projection) } else { game }]).encode())
+    if (s.depth.get(sig) ?? std.u64.MAX)<=seen.actions.len() { return }
+    s.depth.insert(sig,seen.actions.len())
+    let controls = items(at(before,"controls"))
+    let ids: Vec<str> = []
+    let rows: Vec<ButtonTrial> = []
+    for c in controls {
+        if !on(c,"actionable") { continue }
+        let key = control_key(c)
+        let label = word(c,"name")
+        if !page_key(key) || [1u64 for p in controls if control_key(p)==key].len()!=1 { key="" }
+        let id = if key=="" { "button:$label" } else { "key:$key" }
+        let action = if has(rule,"key") && key!="" { obj().put("key",text(key)).done() }
+            else { obj().put("click",text(label)).done() }
+        let asked = !rule.is_null() && triggered(rule,action,before)
+        ids.push(id.clone())
+        let repeated=previous==id && label==seen.label && same_json(at(seen.before,"controls"),at(before,"controls"))
+        rows.push(ButtonTrial { site:s.sites.len(), id, label, key, asked, repeated })
+    }
+    if rows.len()==0 { return }
+    let group = sha256_hex(list([text(id) for id in ids]).encode())
+    s.sites.push(ProbeSite { path:seen.actions.clone(), before:before.clone(), group, previous:previous.clone() })
+    for i in 0..rows.len() { s.buttons.push(rows[(i+whole(plan,"seed",0))%rows.len()].clone()) }
+}
+
+/// Prefer new combinations of controls and preceding actions. Comparing
+/// enabled shortcuts avoids treating a changing numeric caption as progress.
+fn Survey.pick(mut s: Survey) -> Option<ButtonTrial> {
+    let pick = s.buttons.len()
+    let least = std.u64.MAX
+    for i in 0..s.buttons.len() {
+        let opt = s.buttons[i]
+        if opt.used { continue }
+        let site = s.sites[opt.site]
+        let local = s.counts.get("${site.group}:${opt.id}") ?? 0
+        let pair = s.counts.get("${site.previous}:${opt.id}") ?? 0
+        // A second press on an unchanged menu might just reselect
+        // the current option. Try a different unobserved pair first.
+        if opt.repeated && !opt.asked && pair==0 { pair=1 }
+        let visits = s.counts.get(opt.id) ?? 0
+        // Prefer untried pairs, even when a menu lost or gained buttons.
+        // Each counter is at most 128. Explicit triggers take precedence.
+        let priority=if opt.asked { 0u64 } else if !s.captions.contains(opt.label) { 2u64 } else { 3u64 }
+        if s.excursion!="" && s.focused<8 {
+            let value=at(at(site.before,"game"),s.excursion).as_f64() ?? s.origin
+            let distance=(value-s.origin).abs()
+            if distance>s.span && opt.label==s.restore { priority=0 }
+            else if !opt.asked && distance>=s.span { priority=1 }
+        }
+        let cost = ((priority*129+pair)*129+visits)*129+local
+        if cost<least { least=cost; pick=i }
+    }
+    if pick==s.buttons.len() { return .None }
+    s.buttons[pick].used=true
+    let opt=s.buttons[pick].clone()
+    let _=s.captions.insert(opt.label.clone())
+    if s.excursion!="" { s.focused+=1 }
+    let site=s.sites[opt.site]
+    for key in ["${site.group}:${opt.id}", "${site.previous}:${opt.id}", opt.id.clone()] {
+        s.counts.insert(key.clone(),(s.counts.get(key) ?? 0)+1)
+    }
+    .Some(opt)
+}
+
+priv fn Survey.record_cost(mut s: Survey, path: [std.json.Value]) {
+    s.inputs+=path.len()
+    for step in path { s.ticks+=whole(step,"ticks",0) }
+}
+
+/// Check a one-tick tap, then give it the same time to settle as a click.
+/// Only page controls re-resolved at this exact prefix are eligible.
+priv fn sample_button(mut b: Browser, before: std.json.Value, path: [std.json.Value], label: str,
+                      key: str, span: u64, rule: std.json.Value) -> Observation needs { std.sys.Clock } fails { Fault } {
+    let action = if key!="" { obj().put("key",text(key)).put("ticks",count(1)).done() }
+        else { obj().put("click",text(label)).put("ticks",count(span)).done() }
+    let _ = page_input(mut b,action)?
+    let samples: Vec<std.json.Value>=[before.clone()]
+    let first: std.json.Value=.Null
+    let after: std.json.Value=.Null
+    let actions = path.to_vec()
+    actions.push(action)
+    for i in 0..2 {
+        if i==1 && span==1 { break }
+        let ticks=if i==0 { 1u64 } else { span-1 }
+        let step=obj().put("ticks",count(ticks)).put("down",list([])).put("up",list([])).done()
+        samples.push(b.evaluate(ADVANCE,obj().put("steps",list([step])).put("release",list([]))
+            .put("observe",at(rule,"field")).done())?)
+        if i==0 && key!="" { b.key(key,false)? }
+        after=observe_page(mut b)?
+        if i==0 { first=after.clone() }
+        else if key!="" { actions.push(obj().put("ticks",count(span-1)).done()) }
+    }
+    let outcome: std.json.Value=if rule.is_null() { .Null } else { response(rule,samples,0) }
+    Observation { actions, before:before.clone(), first, after, label:label.clone(), outcome }
+}
+
+
+priv fn Survey.select(mut s: Survey, cause: str, seen: Observation, other: Observation) {
+    s.cause=cause.clone()
+    s.original=seen.clone()
+    s.best=seen.clone()
+    s.peer=other.clone()
+}
+
+/// If a timed action restored a counter, spend a few probes exercising
+/// that action farther from the starting value. This changes the search
+/// order only. It is never a promise that the counter must reset.
+priv fn Survey.learn(mut s: Survey, seen: Observation) {
+    if s.excursion!="" { return }
+    let .Object { keys, values }=at(seen.before,"game") else { return }
+    for i in 0..keys.len() {
+        let field=keys.get(i)
+        let .Some(x)=values.get(i).as_f64() else { continue }
+        let .Some(start)=at(at(s.opening,"game"),field).as_f64() else { continue }
+        if x==start || at(at(seen.after,"game"),field).as_f64()!=.Some(start) { continue }
+        s.excursion=field.clone()
+        s.restore=seen.label.clone()
+        s.origin=start
+        s.span=(x-start).abs()
+        return
+    }
+}
+
+/// Two actions can both hide the controls, e.g. a cutscene and a normal
+/// ending. Look for a shared transition that only one path leaves.
+priv fn held_field(a: Observation, b: Observation) -> str {
+    let .Object { keys, values }=at(a.first,"game") else { return "" }
+    for i in 0..keys.len() {
+        let k=keys.get(i)
+        let v=values.get(i)
+        if v.is_null() || v.is_array() || v.is_object() { continue }
+        if same_json(v,at(at(a.after,"game"),k)) && same_json(v,at(at(b.first,"game"),k))
+            && !same_json(v,at(at(a.before,"game"),k)) && !same_json(v,at(at(b.before,"game"),k))
+            && has(at(b.after,"game"),k) && !same_json(v,at(at(b.after,"game"),k)) { return k.clone() }
+    }
+    ""
+}
+
+/// A caption can repeat a response previously observed for the same
+/// shortcut. A missing echo on a different path warrants a comparison,
+/// not an assertion about what the text means.
+priv fn lost_echo(now: Observation, earlier: Observation) -> str {
+    if now.shortcut=="" || now.shortcut!=earlier.shortcut { return "" }
+    let .Object { keys, values }=at(earlier.after,"game") else { return "" }
+    let a=" ${std.text.ascii_lower_str(now.label)} "
+    let b=" ${std.text.ascii_lower_str(earlier.label)} "
+    for i in 0..keys.len() {
+        let k=keys.get(i)
+        let .Some(expected)=values.get(i).as_str() else { continue }
+        let actual=word(at(now.after,"game"),k)
+        if expected.trim()=="" || actual.trim()=="" || word(at(earlier.before,"game"),k)==expected { continue }
+        let phrase=" ${std.text.ascii_lower_str(expected)} "
+        if a.contains(phrase) && b.contains(phrase) && !a.contains(" ${std.text.ascii_lower_str(actual)} ") { return k.clone() }
+    }
+    ""
+}
+
+/// Compare an enabled control with itself across two visits. A key that
+/// does nothing at a boundary is weak evidence. Look for an immediate
+/// change of menu and a persistent categorical transition on the other visit.
+priv fn menu_field(quiet: Observation, active: Observation) -> str {
+    if quiet.label!=active.label || quiet.shortcut!=active.shortcut ||
+        !same_result(quiet.before,quiet.first) || !same_result(quiet.before,quiet.after) ||
+        same_json(at(active.before,"controls"),at(active.after,"controls")) { return "" }
+    for c in items(at(active.after,"controls")) {
+        if on(c,"actionable") && word(c,"name")==active.label { return "" }
+    }
+    let .Object { keys, values }=at(active.before,"game") else { return "" }
+    for i in 0..keys.len() {
+        let k=keys.get(i)
+        let from=values.get(i)
+        let to=at(at(active.after,"game"),k)
+        if k.trim()=="" || !((from.as_str().is_some() && to.as_str().is_some()) || (from.is_bool() && to.is_bool())) { continue }
+        if !same_json(from,to) && same_json(from,at(at(quiet.before,"game"),k)) &&
+            same_json(to,at(at(active.first,"game"),k)) { return k.clone() }
+    }
+    ""
+}
+
+priv fn Survey.menu(mut s: Survey, seen: Observation, inert: bool) {
+    if inert && !same_result(seen.before,seen.first) { return }
+    if !inert && same_json(at(seen.before,"controls"),at(seen.after,"controls")) { return }
+    for old in s.menus {
+        let field=if inert { menu_field(seen,old) } else { menu_field(old,seen) }
+        if field!="" {
+            s.difference=field
+            if inert { s.select("lostResponse",seen,old) }
+            else { s.select("lostResponse",old,seen) }
+            return
+        }
+    }
+    s.menus.push(seen.clone())
+}
+
+fn Survey.compare(mut s: Survey, seen: Observation, alternative: bool, repeated: bool = false) {
+    let inert = same_result(seen.before,seen.after)
+    if inert {
+        s.unchanged+=1
+        if repeated && same_result(seen.before,seen.first) && (!alternative || same_result(s.clicked.before,s.clicked.after)) { return }
+    }
+    if alternative {
+        let click = s.clicked
+        // Compare taps with taps. Different motion on a held key is not
+        // evidence of an unresponsive button.
+        if !same_result(click.before,seen.before) { return }
+        if inert!=same_result(click.before,click.after) {
+            if inert { s.select("shortcutUnchanged",seen,click) }
+            else { s.select("buttonUnchanged",click,seen) }
+        } else if inert && same_result(seen.before,seen.first) {
+            s.menu(click,true)
+        }
+        return
+    }
+    if ready(seen.first) {
+        if ready(seen.after) && (!inert || seen.shortcut=="") { s.menu(seen,inert) }
+        return
+    }
+    if ready(seen.after) {
+        for peer in s.returned {
+            let field=lost_echo(seen,peer)
+            if field!="" {
+                s.difference=field
+                s.select("captionMismatch",seen,peer)
+                return
+            }
+        }
+        s.learn(seen)
+        s.returned.push(seen.clone())
+    }
+    else { s.waiting.push(seen.clone()) }
+    for a in s.waiting { for b in s.returned {
+        if a.label==b.label && same_json(at(a.first,"controls"),at(b.first,"controls")) {
+            let field=held_field(a,b)
+            if field=="" { continue }
+            s.difference=field
+            s.select("controlsDidNotReturn",a,b)
+            return
+        }
+    } }
+}
+
+priv fn missed(rule: std.json.Value, seen: Observation) -> bool {
+    let a=at(seen.outcome,"initial")
+    if a.is_null() || a.is_object() || a.is_array() || same_json(a,at(rule,"to")) { return false }
+    if on(rule,"stable") { on(seen.outcome,"changed") } else { !on(seen.outcome,"reached") }
+}
+
+priv fn wait_more(mut b: Browser, mut seen: Observation, span: u64) needs { std.sys.Clock } fails { Fault } {
+    let _ = b.evaluate("n => {window.__B3D.advance(n,false)}",count(span))?
+    seen.after=observe_page(mut b)?
+    seen.actions.push(obj().put("ticks",count(span)).done())
+}
+
+/// Delete one decision at a time. A different enabled control or an
+/// unrelated blocked screen cannot stand in for the original symptom.
+priv fn Survey.reduce(mut s: Survey, mut b: Browser, rule: std.json.Value, span: u64,
+                      keep: u64) needs { std.sys.Clock } fails { Fault } {
+    let candidate=s.best
+    let last=candidate.actions.len()-1
+    if candidate.actions[last].len()==1 { last-=1 }
+    let n=s.original.actions.len()-1
+    if s.original.actions[n].len()==1 { n-=1 }
+    // The paired shortcut comparison needs an identical source for both
+    // versions. Keep the observed pair unless both can be shortened.
+    if n<=keep+s.reductions || s.cause=="buttonUnchanged" || s.cause=="shortcutUnchanged" {
+        s.status="candidate"
+        return
+    }
+    s.reductions+=1
+    let path=[candidate.actions[i].clone() for i in 0..last if i!=n-s.reductions]
+    s.record_cost(path)
+    if follow_route(mut b,path,true)?.is_null() { return }
+    let before=observe_page(mut b)?
+    let action=candidate.actions[last]
+    let key=word(action,"key")
+    let enabled=for c in items(at(before,"controls")) {
+        if on(c,"actionable") && word(c,"name")==candidate.label && (candidate.shortcut=="" || control_key(c)==candidate.shortcut) { break true }
+    } else { false }
+    if !enabled || !rule.is_null() && !triggered(rule,action,before) { return }
+    let probe=sample_button(mut b,before,path,candidate.label,key,span,rule)?
+    probe.shortcut=candidate.shortcut.clone()
+    s.record_cost(probe.actions[path.len()..])
+    if s.cause=="lostResponse" {
+        if menu_field(probe,s.peer)!=s.difference { return }
+    } else if s.cause=="captionMismatch" {
+        if !ready(probe.after) || lost_echo(probe,s.peer)!=s.difference { return }
+    } else if rule.is_null() {
+        if ready(probe.after) || !same_json(at(candidate.first,"controls"),at(probe.first,"controls")) { return }
+        let then=probe.after.clone()
+        wait_more(mut b,mut probe,span)?
+        s.inputs+=1
+        s.ticks+=span
+        if !same_result(then,probe.after) || held_field(probe,s.peer)!=s.difference { return }
+    } else if !missed(rule,probe) { return }
+    s.best=probe
+}
+
+priv fn Survey.try_button(mut s: Survey, mut b: Browser, plan: std.json.Value, rule: std.json.Value,
+                          limit: u64, budget: u64) needs { std.sys.Clock } fails { Fault } {
+    let alt=s.shortcut.is_some()
+    let .Some(choice)=if alt { s.shortcut } else { s.pick() } else { s.status="exhausted"; return }
+    s.shortcut=.None
+    let site=s.sites[choice.site]
+    let span=if choice.asked { whole(rule,"within",60) } else { whole(plan,"ticks",90) }
+    let key=if alt || choice.asked && has(rule,"key") { choice.key.clone() } else { "" }
+    s.attempted+=1
+    if key!="" { s.taps+=1 }
+    if !follow_route(mut b,site.path,true)?.is_null() {
+        let before=observe_page(mut b)?
+        if !same_result(site.before,before) { s.status="prefixDiverged"; return }
+        let observed_rule: std.json.Value=if choice.asked { rule.clone() } else { .Null }
+        let seen=sample_button(mut b,before,site.path,choice.label,key,span,observed_rule)?
+        seen.shortcut=choice.key.clone()
+        let result=obj().put("after",count(site.path.len())).put("button",text(choice.label))
+            .put("input",text(if key=="" { "click" } else { key })).put("ticks",count(span))
+            .put("readyOnTap",flag(ready(seen.first))).put("readyAtEnd",flag(ready(seen.after)))
+        if choice.repeated { result=(move result).put("repeat",flag(true)) }
+        if choice.asked {
+            s.matches+=1
+            result=(move result).put("response",seen.outcome.clone())
+            if missed(rule,seen) { s.select("progress",seen,Observation {}) }
+            else {
+                if s.matches==1 { s.best=seen.clone() }
+                if !ready(seen.first) && ready(seen.after) { s.learn(seen) }
+            }
+        }
+        if rule.is_null() {
+            let comparable=true
+            if !ready(seen.after) && !alt {
+                comparable=false
+                if s.attempted<budget {
+                    let then=seen.after.clone()
+                    wait_more(mut b,mut seen,span)?
+                    s.attempted+=1
+                    s.waits+=1
+                    if ready(seen.after) { s.delayed+=1; comparable=true }
+                    else if same_result(then,seen.after) { comparable=true }
+                    result=(move result).put("readyAfterWait",flag(ready(seen.after)))
+                }
+                if !comparable { s.pending+=1 }
+            }
+            if comparable { s.compare(seen,alt,choice.repeated) }
+            if !alt && choice.key!="" && ready(seen.after) && seen.actions.len()==site.path.len()+1
+                && (!choice.repeated && same_result(before,seen.after) || on(plan,"shortcuts")) {
+                s.shortcut=.Some(choice.clone())
+                s.clicked=seen.clone()
+            }
+        }
+        s.trace.push((move result).put("unchanged",flag(same_result(before,seen.after))).done())
+        s.record_cost(seen.actions)
+        if s.cause!="" { return }
+        if !alt && seen.actions.len()<limit { s.offer(plan,rule,seen,choice.id)? }
+        if s.matches==0 && s.best.actions.len()<seen.actions.len() { s.best=seen.clone() }
+    } else { s.status="prefixDiverged" }
+}
+
+
+priv fn Survey.run(mut s: Survey, mut b: Browser, request: Script, until: u64) needs { std.sys.Clock } fails { Fault } {
+    let plan=request.explore
+    let rule=request.progress.clone()
+    let reset=word(plan,"reset")
+    let limit=request.pages.len()+whole(plan,"steps",8)
+    let budget=whole(plan,"budget",48)
+    let fresh=true
+    loop {
+        if s.attempted>=budget { s.status="budget"; break }
+        if !fresh {
+            if reset=="" { break }
+            let _=follow_route(mut b,[obj().put("key",text(reset)).put("ticks",count(1)).done()],false)?
+        }
+        fresh=false
+        let opening=observe_page(mut b)?
+        if !s.opening.is_null() && !same_result(s.opening,opening) { s.status="startDiverged"; break }
+        if s.opening.is_null() {
+            s.opening=opening
+            let _=follow_route(mut b,request.pages,false)?
+            let here=observe_page(mut b)?
+            s.best=Observation { actions:request.pages.clone(),after:here.clone() }
+            s.offer(plan,rule,s.best,"")?
+            if request.pages.len()>0 { s.record_cost(request.pages); continue }
+        }
+        if s.cause!="" {
+            let span=if rule.is_null() { whole(plan,"ticks",90) } else { whole(rule,"within",60) }
+            s.reduce(mut b,rule,span,request.pages.len())?
+        } else { s.try_button(mut b,plan,rule,limit,budget)? }
+        if s.status!="" || std.sys.Clock.now()>=until { break }
+    }
+    b.no_errors()?
+}
+
+priv fn observed(seen: Observation) -> std.json.Value {
+    obj().put("actions",list(seen.actions.clone())).put("before",seen.before.clone())
+        .put("first",seen.first.clone()).put("after",seen.after.clone()).done()
+}
+
+/// A contrast is evidence about two paths. Always start its reference
+/// again without relying on a restart key, just like the final capture.
+fn diagnose(program: str, flags: [str], vars: Map<str,str>, deadline: u64, take: Take, request: Script,
+            html: [u8], url: str, dir: str) -> (Script,std.json.Value)
+            needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { Fault } {
+    let s=Survey {}
+    let until=std.num.min(deadline.saturating_sub(30*SECOND),std.sys.Clock.now()+120*SECOND)
+    loop {
+        let b=Browser.start(program,flags,vars,deadline)?
+        let result=try {
+            let _=b.begin(take, true, html, url, dir)?
+            s.run(mut b,request,until)?
+        }
+        b.quit()
+        result?
+        if s.status!="" { break }
+        if std.sys.Clock.now()>=until { s.status="timeLimit"; break }
+    }
+    let pages=s.best.actions.clone()
+    if pages.len()==0 { fail play_failed("No replayable control found (${s.status}). Supply an opening action or use a goal with keys.") }
+    let stops: Vec<u64>=[0]
+    for p in pages { stops.push(stops[stops.len()-1]+whole(p,"ticks",0)) }
+    let rule=request.progress.clone()
+    if s.cause=="lostResponse" {
+        // Any intervening change defeats the inference, even if the
+        // sampled endpoints agree. This is not a caller's contract.
+        rule=obj().put("click",text(s.best.label)).put("field",text(s.difference))
+            .put("from",at(at(s.best.before,"game"),s.difference)).put("step",count(pages.len()))
+            .put("within",at(pages[pages.len()-1],"ticks")).done()
+    } else if s.matches>0 {
+        let step=pages.len()
+        if pages[step-1].len()==1 { step-=1 }
+        rule=put_in(rule,"step",count(step))
+    }
+    let summary=obj().put("stop",text(s.status)).put("attempts",count(s.attempted)).put("states",count(s.depth.len()))
+        .put("plannedInputs",count(s.inputs)).put("plannedTicks",count(s.ticks))
+        .put("waits",count(s.waits)).put("delayed",count(s.delayed)).put("unresolved",count(s.pending+s.waiting.len()))
+        .put("taps",count(s.taps)).put("unchanged",count(s.unchanged)).put("matches",count(s.matches))
+        .put("reductionTrials",count(s.reductions)).put("probes",list(s.trace.clone())).put("witness",observed(s.best))
+    if s.cause!="" {
+        summary=(move summary).put("candidate",text(s.cause))
+        if pages.len()<s.original.actions.len() { summary=(move summary).put("beforeReduction",list(s.original.actions.clone())) }
+    }
+    if s.difference!="" { summary=(move summary).put("field",text(s.difference)) }
+    if s.excursion!="" {
+        summary=(move summary).put("retry",obj().put("field",text(s.excursion)).put("control",text(s.restore))
+            .put("previousDistance",std.json.Value.from_f64(s.span)).put("probes",count(s.focused)).done())
+    }
+    if s.peer.actions.len()>0 {
+        let b=Browser.start(program,flags,vars,deadline)?
+        let result=try {
+            let _=b.begin(take, true, html, url, dir)?
+            let actions=s.peer.actions
+            let last=actions.len()-1
+            if actions[last].len()==1 { last-=1 }
+            let valid=!follow_route(mut b,actions[0..last],true)?.is_null() && same_result(s.peer.before,observe_page(mut b)?)
+                && !follow_route(mut b,actions[last..],true)?.is_null() && same_result(s.peer.after,observe_page(mut b)?)
+            b.no_errors()?
+            valid
+        }
+        b.quit()
+        summary=(move summary).put("reference",put_in(observed(s.peer),"reproduced",flag(result?)))
+    }
+    let digest=sha256_hex("actions:${list(pages.clone()).encode()}")
+    (Script { scripted:[],pages,stops,digest,progress:rule },summary.done())
+}
+
+fn classify(s: std.json.Value, frames: [std.json.Value], progress: std.json.Value) -> std.json.Value {
+    let w=at(s,"witness")
+    let step=frames.len()-1
+    let actions=items(at(w,"actions"))
+    if actions[step-1].len()==1 { step-=1 }
+    let verified=same_result(at(w,"after"),frames[frames.len()-1]) &&
+        (word(s,"candidate")!="controlsDidNotReturn" || same_result(frames[step],frames[step+1])) &&
+        (at(w,"before").is_null() || same_result(at(w,"before"),frames[step-1])) &&
+        (!has(s,"reference") || on(at(s,"reference"),"reproduced"))
+    let result=if !verified { "replayDiverged" }
+        else if word(s,"candidate")=="lostResponse" && (word(progress,"status")!="failed" ||
+            at(at(progress,"input"),"reached").as_bool()!=.Some(false) ||
+            at(at(progress,"idle"),"reached").as_bool()!=.Some(false)) { "inconclusive" }
+        else if word(s,"candidate")=="progress" && word(progress,"status")=="failed" { "contractViolation" }
+        else if has(s,"reference") { "hypothesis" } else { "inconclusive" }
+    put_in(put_in(s,"reproduced",flag(verified)),"status",text(result))
+}

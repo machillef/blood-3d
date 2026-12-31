@@ -85,6 +85,12 @@ priv fn local_angles(n: Node, tick: u64) -> math.Vec3 {
     aim_z(z,std.f32.atan2(t.x_axis.y,t.y_axis.y) * 180.0 / PI)
 }
 
+/// Keep the three transformed axes. Rotations alone miss parenting,
+/// nonuniform scale and the orientation of an animated attachment.
+priv fn basis_json(t: math.Transform) -> std.json.Value {
+    list([exact3(t.x_axis),exact3(t.y_axis),exact3(t.z_axis)])
+}
+
 /// Pixels won at camera depth over the same actor drawn alone. A fully
 /// blocked actor has a positive denominator; a hidden or off-screen one
 /// doesn't. Never extrapolate coverage outside the camera or through glass.
@@ -118,17 +124,47 @@ pub fn Stage.coverage(s: Stage, posed: Posed, k: u64, w: u64, h: u64,
     let n = s.scene.nodes[k]
     let world = posed.worlds[k].translation
     let anchor = project(s.scene.camera,w.to_f32()/h.to_f32(),world)
+    let (rig,bones) = s.rig_pose(k)
+    let joints: Vec<std.json.Value> = []
+    let clip = std.json.Value.Null
+    if s.cast.models[k] is .Some(index) {
+        let model = s.set.lib.models[index]
+        clip = playback(model,n,s.scene.tick)
+        let skin_joints = Set.new<u64>()
+        for skin in model.skins { for j in skin.joints { let _ = skin_joints.insert(j) } }
+        for j in 0..bones.len() {
+            if model.bones[j].name == "" { continue }
+            let socket = posed.worlds[k].mul(bones[j])
+            let joint = obj().put("name",text(model.bones[j].name)).put("joint",flag(skin_joints.contains(j)))
+                .put("world",exact3(socket.translation)).put("model",exact3(bones[j].translation)).put("basis",basis_json(socket))
+            if model.bones[j].parent is .Some(p) {
+                let origin = bones[p].translation
+                joint = (move joint).put("parent",text(model.bones[p].name))
+                    .put("modelLength",exact(origin.distance(bones[j].translation)))
+                    .put("worldLength",exact(posed.worlds[k].transform_point3(origin).distance(socket.translation)))
+            }
+            joints.push(joint.done())
+        }
+    }
+    let parent = if n.parent != "" && s.scene.find(n.parent) is .Some(p) { posed.worlds[p] } else { math.Transform.IDENTITY }
     let state = if !posed.shown[k] { "hidden" } else if parts == 0 { "no_opaque_parts" }
         else if full.pixels == 0 { "outside_or_empty" } else if submitted == 0 { "not_submitted" }
         else if seen.pixels == 0 { "occluded" } else { "visible" }
-    obj().put("node",text(n.id)).put("track",count(n.track.to_u64())).put("shown",flag(posed.shown[k]))
+    let out=obj().put("node",text(n.id)).put("track",count(n.track.to_u64())).put("shown",flag(posed.shown[k]))
+    // Keep the local primitive even when its draw has no world AABB.
+    // A rounded box or model needs an explicit proxy for clearance.
+    if n.shape is .Sphere { .. } { out=(move out).put("solid",shape_json(n.shape)) }
+    if n.shape is .Box { bevel, .. } && bevel==0.0 { out=(move out).put("solid",shape_json(n.shape)) }
+    (move out)
         .put("status",text(state)).put("readPixels",count(alone.len()))
         .put("bounds",if some(bounds) { obj().put("min",exact3(bounds.min)).put("max",exact3(bounds.max)).done() } else { .Null })
         .put("opaqueParts",count(parts)).put("submitted",count(submitted))
         .put("world",exact3(world)).put("rotation",exact3(local_angles(n,s.scene.tick))).put("scale",exact3(n.scale))
+        .put("basis",basis_json(posed.worlds[k])).put("parent",text(n.parent)).put("parentBasis",basis_json(parent))
+        .put("position",exact3(n.position)).put("playback",clip)
         .put("anchor",if anchor is .Some(p) { exact3(p) } else { .Null })
         .put("clipTime",if n.clip_time is .Some(t) { exact(t) } else { .Null })
-        .put("rig",s.rig_hash(k)).put("maskColor",hex(mask_rgb(k+1)))
+        .put("rig",rig).put("joints",list(move joints)).put("maskColor",hex(mask_rgb(k+1)))
         .put("isolated",count(full.pixels)).put("isolatedBox",full.rect())
         .put("visible",count(seen.pixels)).put("visibleBox",seen.rect()).put("target",target.json())
         .put("fraction",if full.pixels == 0 { .Null } else { about(seen.pixels.to_f32()/full.pixels.to_f32()) })

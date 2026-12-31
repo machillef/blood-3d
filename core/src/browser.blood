@@ -47,6 +47,8 @@ struct Browser {
     crashed: bool = false
     /// The player can reach this window. Between the inputs of an agent it takes none.
     visible: bool = false
+    /// An agent can hold the left button across a draw or a live call.
+    pointer_held: bool = false
     /// Page errors, console errors and attempts to use the network.
     errors: Vec<str>
 }
@@ -187,6 +189,7 @@ fn Browser.evaluate(mut b: Browser, js: str, arg: std.json.Value, by: u64 = 0) -
 
 /// Prepares an offline, focused page of this size.
 fn Browser.open_page(mut b: Browser, width: u64, height: u64, reduced: bool) needs { std.sys.Clock } fails { Fault } {
+    b.pointer_held = false
     let target = at(b.call("Target.createTarget", obj().put("url", text("about:blank")).done())?, "targetId")
     b.session = word(b.call("Target.attachToTarget", obj().put("targetId", target).put("flatten", flag(true)).done())?, "sessionId")
     for domain in ["Page", "Runtime", "Log", "Network", "Inspector"] { let _ = b.call("$domain.enable", .Null)? }
@@ -221,7 +224,7 @@ fn Browser.open(mut b: Browser, url: str, hash: str, body: [u8]) needs { std.sys
 }
 
 /// A visible button with the name Chromium exposes to assistive technology.
-struct PageButton { name: str, text: str, disabled: bool, handle: str }
+struct PageButton { name: str, text: str, disabled: bool, handle: str, ready: bool, shortcut: str }
 priv fn Browser.on(mut b: Browser, handle: str, js: str, by: u64 = 0) -> std.json.Value needs { std.sys.Clock } fails { Fault } {
     js_value(b.call("Runtime.callFunctionOn", obj().put("objectId", text(handle)).put("functionDeclaration", text(js)).put("awaitPromise", flag(true)).put("returnByValue", flag(true)).done(), by)?)?
 }
@@ -232,23 +235,36 @@ fn Browser.buttons(mut b: Browser) -> Vec<PageButton> needs { std.sys.Clock } fa
     for n in items(nodes) {
         if at(n, "ignored").as_bool() == .Some(true) { continue }
         let handle = word(at(b.call("DOM.resolveNode", obj().put("backendNodeId", at(n, "backendDOMNodeId")).done())?, "object"), "objectId")
-        let seen = b.on(handle, r#"function() {
+        let seen = b.on(handle, r##"function() {
             const r = this.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 && this.checkVisibility({ visibilityProperty: true }) ? this.innerText : null;
-        }"#)?
+            if (!r.width || !r.height || !this.checkVisibility({ visibilityProperty:true })) return null;
+            return { text:this.innerText, shortcut:this.dataset.shortcut || "",
+                ready:this.matches("#hud button[data-key]:enabled") && this.checkVisibility({ opacityProperty:true }) &&
+                    this.contains(document.elementFromPoint(r.x + r.width/2, r.y + r.height/2)) };
+        }"##)?
         if seen.is_null() { continue }
         let disabled = for p in items(at(n, "properties")) { if word(p, "name") == "disabled" { break at(at(p, "value"), "value").as_bool() == .Some(true) } } else { false }
-        found.push(PageButton { name: one_line(word(at(n, "name"), "value")), text: seen.as_str() ?? "", disabled, handle })
+        found.push(PageButton { name: one_line(word(at(n, "name"), "value")), text: word(seen,"text"), disabled, handle,
+            ready: at(seen,"ready").as_bool() == .Some(true), shortcut: word(seen,"shortcut") })
     }
     found
 }
 fn one_line(s: str) -> str { std.text.join([w.clone() for w in s.replace("\n", " ").replace("\r", " ").replace("\t", " ").replace("\u{a0}", " ").split(" ") if w != ""], " ") }
 
-priv fn Browser.mouse(mut b: Browser, kind: str, point: std.json.Value) needs { std.sys.Clock } fails { Fault } {
-    let button = kind != "mouseMoved"
+fn Browser.mouse(mut b: Browser, kind: str, point: std.json.Value, right: bool = false, wheel: std.json.Value = .Null) needs { std.sys.Clock } fails { Fault } {
+    let button = kind == "mousePressed" || kind == "mouseReleased"
+    if kind == "mousePressed" && b.pointer_held { fail bad("Release the held pointer with up before pressing again") }
+    if kind == "mouseReleased" && !b.pointer_held { fail bad("Pointer up needs a preceding down") }
+    let held = if button { kind == "mousePressed" } else { b.pointer_held }
     // In a shared window the host tells an agent from the player by all four modifiers, or by the side of a key.
-    let _ = b.call("Input.dispatchMouseEvent", obj().put("modifiers", count(if b.visible { 15 } else { 0 })).put("type", text(kind)).put("x", point.at(0) ?? .Null).put("y", point.at(1) ?? .Null)
-        .put("button", text(if button { "left" } else { "none" })).put("buttons", count(if kind == "mousePressed" { 1 } else { 0 })).put("clickCount", count(if button { 1 } else { 0 })).done())?
+    let event = obj().put("modifiers", count(if b.visible { 15 } else { 0 })).put("type", text(kind)).put("x", point.at(0) ?? .Null).put("y", point.at(1) ?? .Null)
+        .put("button", text(if right { "right" } else if button || held { "left" } else { "none" }))
+        .put("buttons", count(if !held { 0 } else if right { 2 } else { 1 })).put("clickCount", count(if button { 1 } else { 0 }))
+    if kind == "mouseWheel" {
+        event = (move event).put("deltaX", count(0)).put("deltaY", wheel.clone())
+    }
+    let _ = b.call("Input.dispatchMouseEvent", event.done())?
+    b.pointer_held = held
 }
 fn Browser.move_to(mut b: Browser, point: std.json.Value) needs { std.sys.Clock } fails { Fault } { b.mouse("mouseMoved", point)? }
 fn Browser.click(mut b: Browser, point: std.json.Value) needs { std.sys.Clock } fails { Fault } {
@@ -273,7 +289,7 @@ fn Browser.press(mut b: Browser, button: PageButton) needs { std.sys.Clock } fai
 /// Whether `key` names a key that `Browser.key` can press.
 fn page_key(key: str) -> bool {
     key.len() == 1 && (key[0..1] >= "a" && key[0..1] <= "z" || key[0..1] >= "0" && key[0..1] <= "9")
-        || "Space Enter Tab Escape ArrowLeft ArrowUp ArrowRight ArrowDown".split(" ").contains(key)
+        || "Space Enter Tab Escape Home End ArrowLeft ArrowUp ArrowRight ArrowDown".split(" ").contains(key)
 }
 fn Browser.key(mut b: Browser, key: str, down: bool) needs { std.sys.Clock } fails { Fault } {
     let upper = std.text.ascii_upper_str(key)
@@ -282,6 +298,8 @@ fn Browser.key(mut b: Browser, key: str, down: bool) needs { std.sys.Clock } fai
         "Enter" => (key.clone(), key.clone(), 13, "\r")
         "Tab" => (key.clone(), key.clone(), 9, "")
         "Escape" => (key.clone(), key.clone(), 27, "")
+        "End" => (key.clone(), key.clone(), 35, "")
+        "Home" => (key.clone(), key.clone(), 36, "")
         "ArrowLeft" => (key.clone(), key.clone(), 37, "")
         "ArrowUp" => (key.clone(), key.clone(), 38, "")
         "ArrowRight" => (key.clone(), key.clone(), 39, "")

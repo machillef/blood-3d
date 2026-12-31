@@ -383,10 +383,29 @@ priv fn App.show_stats<G: b3d.Game>(mut a: App<G>) needs { Page } {
     Page.text("#perf-hash", "#${a.last_hash[0..8]}")
 }
 
+/// The current action (-1), the left press (0) or a forwarded key hit.
+priv fn replay_id(code: i32) -> str needs { Page } {
+    let buf: [u8; 64] = [0; 64]
+    let n = Page.trace_id(code, mut buf)
+    if n > 0 && n <= 64 { std.text.from_utf8_lossy(buf[0..n.to_u64()]) } else { "" }
+}
+
 /// Deterministic test helper: advances `ticks` simulation ticks and optionally renders one frame.
 pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { Gl, Page, Audio } {
     if !a.ready_ok { return }
+    let limit = Page.trace_limit() - 1
+    if limit >= 0 {
+        a.stages[0].trace.begin(limit.to_u64(), replay_id(-1))
+        // A DOM event need not reach the game. Bind only bits that take_input will consume.
+        if ticks > 0 {
+            if a.clicked & 1 != 0 { a.stages[0].trace.bind(0, replay_id(0)) }
+            for k in 1u64..256 {
+                if a.keys_hit[k] != 0 { a.stages[0].trace.bind(k.to_u8(), replay_id(k.to_i32())) }
+            }
+        }
+    }
     for _ in 0..ticks { a.step_one() }
+    if limit >= 0 { Page.trace_events(a.stages[0].trace.finish()) }
     if draw {
         // Manual trials last for exactly one draw. No node copies on ordinary frames.
         let bytes: Vec<u8> = []

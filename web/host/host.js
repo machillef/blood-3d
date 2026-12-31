@@ -162,6 +162,18 @@ const calls = {
     catch { return false; }
   },
   page_hover_key: () => repeatedHover ?? hoverKey(),
+  // Studio stubs page imports with zero. An active trace with no room still counts drops.
+  page_trace_limit: () => manual && window.__B3D?.replayTrace ? window.__B3D.replayTrace.remaining + 1 : 0,
+  page_trace_id(code, dest, capacity) {
+    const id = window.__B3D.replayTrace.origin?.(code);
+    return id && id.length <= capacity ? enc.encodeInto(id, u8v(dest, capacity)).written : 0;
+  },
+  page_trace_events(p, n) {
+    const trace = window.__B3D.replayTrace, batch = JSON.parse(str(p, n));
+    // Older clients have no state channel.
+    if (!trace.origin) batch.events = batch.events.filter(event => event.kind !== "state");
+    trace.record(batch);
+  },
   page_text(sp, sn, tp, tn) { const el = $(str(sp, sn)); if (el) { const value = str(tp, tn); if (el.textContent !== value) el.textContent = value; } },
   page_show(sp, sn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle("hidden", !on); },
   page_flag(sp, sn, cp, cn, on) { const el = $(str(sp, sn)); if (el) el.classList.toggle(str(cp, cn), !!on); },
@@ -477,23 +489,36 @@ async function boot() {
     if ((e.code === "Enter" || e.code === "Space") && e.target.closest?.("button")) return;
     const k = keyToB3d(e.code);
     if (!k) return;
+    if (manual) window.__B3D.replayTrace?.route(e, "window", k);
     if (k <= 4 || k === 32) e.preventDefault();
     send("key_down", k, e.repeat);
   });
-  addEventListener("keyup", (e) => { const k = keyToB3d(e.code); if (k) send("key_up", k); });
+  addEventListener("keyup", (e) => {
+    const k = keyToB3d(e.code);
+    if (!k) return;
+    if (manual) window.__B3D.replayTrace?.route(e, "window", k);
+    send("key_up", k);
+  });
   canvas.addEventListener("pointerdown", (e) => {
     canvas.setPointerCapture(e.pointerId);
+    if (manual) window.__B3D.replayTrace?.route(e, "canvas");
     // The game fills the viewport even when only part of the canvas is visible.
     send("pointer_down", e.clientX / innerWidth, e.clientY / innerHeight, e.button);
   });
   addEventListener("pointermove", (e) => {
     send("pointer_move", e.clientX / innerWidth, e.clientY / innerHeight, e.movementX || 0, e.movementY || 0);
   });
-  addEventListener("pointerup", (e) => send("pointer_up", e.button));
+  addEventListener("pointerup", (e) => {
+    if (manual) window.__B3D.replayTrace?.route(e, "window");
+    send("pointer_up", e.button);
+  });
   // Taken when the button goes down, since the list may be built anew before it comes up again.
   const press = (e) => {
     const key = +e.target.closest("button[data-key]:enabled")?.dataset.key;
-    if (key) { e.preventDefault(); send("key_down", key, false); send("key_up", key); }
+    if (key) {
+      if (manual) window.__B3D.replayTrace?.route(e, "hud", key);
+      e.preventDefault(); send("key_down", key, false); send("key_up", key);
+    }
   };
   hud.addEventListener("pointerdown", (e) => { if (e.button === 0) press(e); });
   // A click without a pointer comes from the keyboard.
