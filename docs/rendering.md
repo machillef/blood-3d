@@ -300,7 +300,7 @@ node explicitly; `world.color` alone can leave node lighting active.
 
 ## Choosing a WebGL preset
 
-Blood Studio and `#manual` start on Ultra. Use `--quality ultra` with
+Bloodpose and `#manual` start on Ultra. Use `--quality ultra` with
 `blood-3d capture` to request it explicitly, including on older builds.
 Normal play starts on Auto or the player's saved preset. Use the selector
 or call `__B3D.quality("ultra")` before the next draw.

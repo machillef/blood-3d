@@ -20,9 +20,6 @@ options:
   --webgl               build Starter and run every WebGL check of the
                         renderer
   --host                build the example games and play them in a browser
-  --studio              run Blood Studio unit tests and shell syntax check
-  --studio-browser      build Blood Studio and use it in a browser, with F3D
-                        if it is installed
   --fast TARGET [TARGET ...]
                         Blood test files or directories
   --model               run the isolated FrameBudget model
@@ -31,8 +28,8 @@ options:
   --lint [BASE_JSON]    optionally compare a saved lint report
 "#
 
-const MODES: [str; 12] = ["changed", "replay", "program", "smoke", "webgl", "host", "studio", "studio-browser", "fast", "model", "pre-pr", "lint"]
-const REQUIRED: str = "one of the arguments --changed --replay --program --smoke --webgl --host --studio --studio-browser --fast --model --pre-pr --lint is required"
+const MODES: [str; 12] = ["changed", "replay", "program", "smoke", "webgl", "host", "fast", "model", "pre-pr", "lint"]
+const REQUIRED: str = "one of the arguments --changed --replay --program --smoke --webgl --host --fast --model --pre-pr --lint is required"
 const USAGE: str = "usage: verify [-h] (--changed [BASE] | --replay | --program | --smoke |\n              --webgl | --host | --studio | --studio-browser |\n              --fast TARGET [TARGET ...] | --model | --pre-pr |\n              --lint [BASE_JSON]) [--plan] [--browser]\n"
 
 struct Fail { says: str, code: u8 = 1 }
@@ -50,7 +47,7 @@ fn is_option(t: str) -> bool { t.len() > 1 && t.starts_with("-") }
 fn parse_args(args: [str]) -> Options needs { std.sys.Stdio } fails { Fail } {
     let o = Options { mode: "", changed: .None, lint: .None, fast: Vec.new<str>(), plan: false, browser: false }
     let extras: Vec<str> = []
-    let names: [str; 15] = ["help", "changed", "plan", "replay", "program", "smoke", "webgl", "host", "studio", "studio-browser", "fast", "model", "pre-pr", "browser", "lint"]
+    let names: [str; 15] = ["help", "changed", "plan", "replay", "program", "smoke", "webgl", "host", "fast", "model", "pre-pr", "browser", "lint"]
     let i: u64 = 0
     while i < args.len() {
         let tok = args[i].clone()
@@ -220,8 +217,6 @@ fn changed_checks(base: str, root: str, env: Vec<(str, str)>) -> Set<str> needs 
             checks.insert("model")
         } else if path == "tools/new-game.sh" || path == "tests/test_new_game.py" {
             checks.insert("template")
-        } else if path.starts_with("studio/") || path == "tools/blood-studio.sh" {
-            checks.insert("studio")
         } else {
             for n in ["blood", "model", "replay", "selection", "smoke", "template"] { checks.insert(n.clone()) }
         }
@@ -465,7 +460,7 @@ fn run() -> u8 needs { std.sys.Host } fails { Fail } {
         out("Selected: ${if names == "" { "none (no code changes)" } else { names }}\n")
         if o.plan || checks.len() == 0 { return 0 }
     } else if o.mode == "pre-pr" {
-        for n in ["blood", "model", "selection", "studio", "template"] { checks.insert(n.clone()) }
+        for n in ["blood", "model", "selection", "template"] { checks.insert(n.clone()) }
         if o.browser { checks.insert("smoke") }
         let st = run_capture("git", ["status", "--porcelain"], root, env)?
         if st.code != 0 { fail Fail { says: "git status failed (exit ${st.code})" } }
@@ -473,7 +468,7 @@ fn run() -> u8 needs { std.sys.Host } fails { Fail } {
         checked("git", ["rev-parse", "HEAD"], root, env)?
         checked("tools/build.sh", ["check"], root, env)?
     } else {
-        if o.mode == "studio-browser" { checks.insert("studio_browser") } else { checks.insert(o.mode.clone()) }
+        checks.insert(o.mode.clone())
     }
     env = env_set(env.view_of(), "BLOOD_NO_VERDICT_CACHE", "1")
     if checks.contains("selection") { checked("python3", ["tests/test_verify.py"], root, env)? }
@@ -489,24 +484,6 @@ fn run() -> u8 needs { std.sys.Host } fails { Fail } {
     }
     if checks.contains("model") { model_check(root, env)? }
     if checks.contains("template") { checked("python3", ["tests/test_new_game.py"], root, env)? }
-    if checks.contains("studio") {
-        if !checks.contains("blood") { blood_tests(root, ["studio/", "--skip-tag", "program"], env)? }
-        checked("bash", ["-n", "tools/blood-studio.sh"], root, env)?
-    }
-    if checks.contains("studio_browser") {
-        let bundle = env_get(env.view_of(), "B3D_STUDIO_BUNDLE") ?? ""
-        if bundle == "" {
-            mkdir("$root/build")?
-            checked("tools/build.sh", ["build", "b3d_studio.main", "-o", "build/b3d-studio"], root, env)?
-            checked("tools/build.sh", ["build", "studio_web", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "build/studio.wasm"], root, env)?
-        }
-        let f3d = bundle != "" || (try { std.sys.Fs.exists("$root/studio/ui/node_modules/f3d")? } catch { std.sys.IoError { .. } => false })
-        out("F3D: ${if f3d { "included" } else { "not installed, its tests are left out" }}\n")
-        if env_get(env.view_of(), "BLOOD_JOBS").is_none() { env = env_set(env.view_of(), "BLOOD_JOBS", "2") }
-        let bt: Vec<str> = ["studio/", "--tag", "program", "--timeout", "300"]
-        if !f3d { bt.push("--skip-tag"); bt.push("f3d") }
-        blood_tests(root, bt.view_of(), env)?
-    }
     if has_any(checks, ["program", "replay"]) {
         let targets: Vec<str> = []
         if checks.contains("program") { targets.push("blood-3d"); targets.push("lamplighter") } else { targets.push("blood-3d") }

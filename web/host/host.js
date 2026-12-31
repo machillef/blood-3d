@@ -162,7 +162,7 @@ const calls = {
     catch { return false; }
   },
   page_hover_key: () => repeatedHover ?? hoverKey(),
-  // Studio stubs page imports with zero. An active trace with no room still counts drops.
+  // Bloodpose stubs page imports with zero. An active trace with no room still counts drops.
   page_trace_limit: () => manual && window.__B3D?.replayTrace ? window.__B3D.replayTrace.remaining + 1 : 0,
   page_trace_id(code, dest, capacity) {
     const id = window.__B3D.replayTrace.origin?.(code);

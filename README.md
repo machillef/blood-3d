@@ -47,6 +47,6 @@ Your agent gets every tool and runs with your permissions, so use it in projects
 
 [![A procedural scene rendered in Blood](docs/renders/blood-engine.png)](examples/blood-engine.json)
 
-[MCP setup](docs/mcp.md) · [Examples](docs/SKILL.md) · [Make a game](docs/games.md) · [Blood Studio](docs/studio.md) · [MIT](LICENSE)
+[MCP setup](docs/mcp.md) · [Examples](docs/SKILL.md) · [Make a game](docs/games.md) · [Bloodpose](https://github.com/machillef/bloodpose), a model viewer · [MIT](LICENSE)
 
 Personal project. External PRs and issues are closed.
