@@ -1,0 +1,565 @@
+/// Blood Studio in a real browser, with the server that people start. Every test here has the tag "program":
+/// tools/verify --studio-browser builds what they need and runs them. Those with the tag "f3d" also need the F3D package.
+/// B3D_STUDIO_BUNDLE names an extracted Studio to test. B3D_SMOKE_DIR keeps the pictures.
+namespace b3d_studio
+
+const PROJECT: str = "studio-models"
+/// The rig and the number of clips of each model in the project.
+const MODELS: [(str, u64); 5] = [("static", 0), ("rigid", 1), ("custom", 1), ("custom", 2), ("humanoid", 1)]
+
+/// Drives the visible controls and reads the state that Blood reports.
+const DRIVER: str = r##"() => {
+    window.B3D_QUALITY = 0; // Software WebGL spends minutes on Ultra. These tests compare motion and state.
+    const report = () => window.__B3D_STUDIO.report(), $ = s => document.querySelector(s);
+    const click = s => {
+        const el = $(s);
+        if (!el || el.disabled) throw Error(`Cannot click ${s}`);
+        el.click();
+        return el;
+    };
+    const change = (s, value, type = "change") => { $(s).value = value; $(s).dispatchEvent(new Event(type, { bubbles: true })); };
+    const until = async (what, test, ms = 30000) => {
+        for (const end = performance.now() + ms; performance.now() < end; await new Promise(r => setTimeout(r, 20)))
+            try { if (await test()) return true; } catch { /* It may still start. */ }
+        throw Error(`Timed out: ${what}. ${$("#viewport-error-text")?.textContent}`);
+    };
+    const settle = async () => {
+        await until("idle", () => !report().busy);
+        const { error, folderError } = report();
+        if (error || folderError) throw Error(error || folderError);
+    };
+    const check = (ok, says) => { if (!ok) throw Error(says); };
+    const game = () => report().tell.game;
+    const recipe = () => report().recipe;
+    const pick = async (name, test = () => true) => {
+        click(`[data-asset="${report().assets.findIndex(a => a.name === name && test(a))}"]`);
+        await settle();
+    };
+    window.studioTest = {
+        report, $, click, change, until, settle, check, game, recipe, pick,
+        set: (key, value) => window.__B3D_STUDIO.setParam(key, value),
+        seek: t => change("#timeline", t, "input"),
+        frames: async n => { while (n-- > 0) await new Promise(requestAnimationFrame); },
+        shown: s => !$(s).classList.contains("hidden"),
+        copied: () => JSON.parse(recipe().split("```json\n")[1].split("\n```")[0]),
+        mount: async dir => { change("#folder-path-input", dir, "input"); click("#btn-add-folder"); await settle(); },
+        unmount: async dir => { click(`[data-folder="${report().folders.findIndex(f => f.path === dir)}"]`); await settle(); },
+        renderer: async value => {
+            change("#renderer", value);
+            await until(`${value} viewport`, () => report().renderer === value || $("#viewport-error-text").textContent);
+            check(report().renderer === value, `${value}: ${$("#viewport-error-text").textContent}`);
+        },
+    };
+}"##
+const HELPERS: str = "report, $, click, change, until, settle, check, game, recipe, pick, set, seek, frames, shown, copied, mount, unmount, renderer"
+
+priv fn ensure(ok: bool, says: str) fails { b3d.Fault } { if !ok { fail b3d.play_failed(says) } }
+
+priv fn disk<T>(move r: Result<T, std.sys.IoError>) -> T fails { b3d.Fault } {
+    match move r { .Ok(v) => v, .Err(e) => fail b3d.play_failed("${e.kind}: ${e.path}") }
+}
+
+/// A Studio with its own settings and models, and a browser on its page.
+struct Desk { b: b3d.Browser, server: std.sys.IoChild, dir: str, origin: str, shots: str }
+
+priv fn desk(examples: bool) -> Desk needs { std.sys.Host } fails { b3d.Fault } {
+    let dir = try { std.r#test.TempDir.with_prefix("b3d-studio-test")?.keep() } catch { _ => fail b3d.play_failed("No temporary folder") }
+    let vars = Map.new<str, str>()
+    for (k, v) in std.sys.Env.vars() { vars.insert(k.clone(), v.clone()) }
+    vars.insert("XDG_CONFIG_HOME", "$dir/config")
+    vars.insert("XDG_CACHE_HOME", "$dir/cache")
+    for folder in ["config/blood-3d", "cache", PROJECT, "elsewhere", "empty", "first"] { disk(try std.sys.Fs.make_dir_all("$dir/$folder"))? }
+    disk(try std.sys.write_text("$dir/config/blood-3d/studio-library.json", "{\"$PROJECT\":${r##"{"rigid1.glb":{"category":"Machines","tags":["brass","pennant"]},"custom1.glb":{"category":"Machines","tags":["brass"]},"custom2.glb":{"category":"Creatures","tags":["winged"]}}"##}}"))?
+    for (rig, clips) in MODELS { disk(try std.sys.Fs.write("$dir/$PROJECT/$rig$clips.glb", pennant(rig, clips)))? }
+    // Without a folder the examples show first, and their pictures could still load after a test replaces them.
+    disk(try std.sys.Fs.write("$dir/first/first.glb", pennant("rigid", 1)))?
+
+    let bundle = std.sys.Env.var_non_empty("B3D_STUDIO_BUNDLE")
+    let (built, ui) = if bundle is .Some(b) { (b.clone(), "$b/ui") } else { ("build", "studio/ui") }
+    let cmd = std.sys.command("$built/b3d-studio")
+    cmd.args = ["--port", "0", "--no-vault", "--print-url", "--ui-dir", ui, "--wasm", "$built/studio.wasm"]
+    if !examples { cmd.args.push("$dir/first") }
+    cmd.env = .Some(b3d.entries(vars))
+    // Ends a server that a killed test leaves behind.
+    cmd.timeout_ns = 600 * b3d.SECOND
+    let server = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { _ => fail b3d.play_failed("Cannot start ${cmd.program}. Build it with tools/verify --studio-browser") }
+    let opened = try begin(mut server, vars)
+    match move opened {
+        .Ok((b, origin)) => Desk { b, server, origin, shots: std.sys.Env.var("B3D_SMOKE_DIR") ?? "", dir }
+        .Err(e) => {
+            server.abort()
+            let _ = try std.sys.Fs.remove_tree(dir)
+            fail e
+        }
+    }
+}
+priv fn begin(mut server: std.sys.IoChild, vars: Map<str, str>) -> (b3d.Browser, str) needs { std.sys.Host } fails { b3d.Fault } {
+    let line = std.bytes.Bytes.new()
+    while std.bytes.find_byte_opt(line.view_of(), 10).is_none() {
+        ensure(disk(try server.read_stdout_within(mut line, 15 * b3d.SECOND))? > 0, "The Studio server ended before it named its address")?
+    }
+    let url = b3d.word((try std.json.Value.parse(std.text.from_utf8_lossy(line.view_of()).trim())).ok() ?? .Null, "url")
+    let end = url.find("/#") ?? 0
+    ensure(end > 0, "No address from the Studio server")?
+    let hardware = (vars.get("B3D_GPU") ?? "") != ""
+    let b = b3d.Browser.start(b3d.find_browser(vars)?, if hardware { b3d.DESKTOP_GPU } else { b3d.SOFTWARE_GPU }, vars, std.sys.Clock.now() + 300 * b3d.SECOND)?
+    match try visit(mut b, url) {
+        .Ok(_) => (b, url[0..end].clone())
+        .Err(e) => { b.quit(); fail e }
+    }
+}
+priv fn visit(mut b: b3d.Browser, url: str) needs { std.sys.Host } fails { b3d.Fault } {
+    b.open_page(1280, 800, false)?
+    let _ = b.call("Network.emulateNetworkConditions", (try std.json.Value.parse(r##"{"offline":false,"latency":0,"downloadThroughput":-1,"uploadThroughput":-1}"##)).ok() ?? .Null)?
+    b.init(DRIVER, .Null)?
+    let _ = b.call("Page.navigate", b3d.obj().put("url", b3d.text(url)).done())?
+    let _ = b.evaluate("() => window.studioTest.until('Studio', () => studioTest.game() && studioTest.$('.asset-thumb')?.naturalWidth && !studioTest.shown('#viewport-loading'))", .Null)?
+}
+/// Closes everything. The page must have had no error and no request outside its own server.
+priv fn Desk.shut(move d: Desk) -> str needs { std.sys.Host } {
+    let Desk { b, server, dir, origin, .. } = move d
+    let errors = std.text.join([e.clone() for e in b.errors if !e.starts_with("$origin/")], "\n")
+    b.quit()
+    server.abort()
+    let _ = try std.sys.Fs.remove_tree(dir)
+    errors
+}
+
+/// Runs `code` in the page with the helpers of `studioTest` in scope, and `arg`.
+priv fn Desk.run(mut d: Desk, code: str, arg: str = "") -> std.json.Value needs { std.sys.Host } fails { b3d.Fault } {
+    d.b.evaluate("async arg => { const { $HELPERS } = window.studioTest; $code }", b3d.text(arg), d.b.within(90))?
+}
+/// The scene below the renderer menu, which Chrome can draw differently once it is enabled.
+priv fn Desk.frame(mut d: Desk, label: str) -> Vec<u8> needs { std.sys.Host } fails { b3d.Fault } {
+    let clip = d.run(r##"await frames(3);
+        const { x, width, bottom } = $("#gl").getBoundingClientRect(), y = Math.ceil($(".renderer").getBoundingClientRect().bottom) + 1;
+        return { x, y, width, height: bottom - y };"##)?
+    let png = d.b.screenshot(clip)?
+    if d.shots != "" { disk(try std.sys.Fs.make_dir_all(d.shots))?; disk(try std.sys.Fs.write("${d.shots}/$label.png", png))? }
+    png
+}
+priv fn Desk.picture(mut d: Desk, label: str) -> image.Image needs { std.sys.Host } fails { b3d.Fault } {
+    let png = d.frame(label)?
+    match try image.decode(png, image.Caps.default()) { .Ok(p) => p, .Err(_) => fail b3d.play_failed("$label: broken picture") }
+}
+/// The mean column of the red mesh on the screen. It does not trust the clock or the pose that Studio reports.
+priv fn Desk.center(mut d: Desk, label: str) -> f64 needs { std.sys.Host } fails { b3d.Fault } {
+    let p = d.picture(label)?
+    let (n, sum) = (0u64, 0u64)
+    for i in 0..p.w.to_u64() * p.h.to_u64() {
+        let (r, g, b) = (p.pixels[i * 4].to_u64(), p.pixels[i * 4 + 1].to_u64(), p.pixels[i * 4 + 2].to_u64())
+        if r > 100 && r > g + 50 && r > b + 50 { n += 1; sum += i % p.w.to_u64() }
+    }
+    ensure(n > 500, "$label: red mesh missing")?
+    sum.to_f64() / n.to_f64()
+}
+priv fn close_to(got: f64, want: f64, says: str) fails { b3d.Fault } { ensure((got - want).abs() < 0.25, "$says: $got, not $want")? }
+
+/// A GLB of a red pennant. Its tracks move the mesh or the one joint that carries it, with opposite end poses and no
+/// matching procedural motion. "action" adds a dart that the arm releases at frame 22 and that hits at frame 40.
+struct PennantParts { blob: Vec<u8>, views: Vec<str>, accessors: Vec<str> }
+priv fn PennantParts.bytes(mut p: PennantParts, bytes: [u8]) -> u64 {
+    p.views.push("{'buffer':0,'byteOffset':${p.blob.len()},'byteLength':${bytes.len()}}")
+    p.blob.append_copy(bytes.to_vec())
+    while p.blob.len() % 4 != 0 { p.blob.push(0) }
+    p.views.len() - 1
+}
+priv fn PennantParts.floats(mut p: PennantParts, kind: str, width: u64, xs: [f32], limits: str = "") -> u64 {
+    let raw: Vec<u8> = []
+    for x in xs { raw.push_u32_le(x.to_bits()) }
+    let view = p.bytes(raw)
+    p.accessors.push("{'bufferView':$view,'componentType':5126,'type':'$kind','count':${xs.len() / width}$limits}")
+    p.accessors.len() - 1
+}
+priv fn pennant(rig: str, clips: u64) -> Vec<u8> {
+    let p = PennantParts { blob: [], views: [], accessors: [] }
+    let skinned = rig == "custom" || rig == "humanoid"
+    let at = p.floats("VEC3", 3, [-0.2, 0.0, 0.0, 0.2, 0.0, 0.0, 0.0, 1.0, 0.0], ",'min':[-0.2,0,0],'max':[0.2,1,0]")
+    let up = p.floats("VEC3", 3, [0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+    let attributes = "'POSITION':$at,'NORMAL':$up"
+    let nodes: Vec<str> = [if skinned { "{'mesh':0,'skin':0}" } else { "{'mesh':0}" }]
+    let (more, paint) = ("", "'baseColorFactor':[1,0,0,1]")
+    if skinned {
+        nodes.push(if rig == "humanoid" { "{'name':'pelvis','children':[2,5]}" } else { "{'name':'hinge'}" })
+        if rig == "humanoid" {
+            for (side, x) in [("l", "0.1"), ("r", "-0.1")] {
+                nodes.push("{'name':'${side}_thigh','translation':[$x,-0.05,0],'children':[${nodes.len() + 1}]}")
+                nodes.push("{'name':'${side}_shin','translation':[0,-0.4,0],'children':[${nodes.len() + 1}]}")
+                nodes.push("{'name':'${side}_foot','translation':[0,-0.4,0]}")
+            }
+        }
+        let joints = p.bytes([0u8 for _ in 0u64..12])
+        p.accessors.push("{'bufferView':$joints,'componentType':5121,'type':'VEC4','count':3}")
+        attributes.push(",'JOINTS_0':${p.accessors.len() - 1}")
+        attributes.push(",'WEIGHTS_0':${p.floats("VEC4", 4, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])}")
+        // Red above, green below. Only the red half may show, also on the first frame after a reload.
+        attributes.push(",'TEXCOORD_0':${p.floats("VEC2", 2, [0.25, 0.25, 0.75, 0.25, 0.5, 0.15])}")
+        let halves: Vec<u8> = []
+        for i in 0u64..16 { for c in if i < 8 { [255u8, 0, 0, 255] } else { [0u8, 255, 0, 255] } { halves.push(c) } }
+        let picture = p.bytes((try image.png_encode(image.Image { w: 4, h: 4, pixels: halves })).ok() ?? [])
+        more.push(",'skins':[{'joints':[${std.text.join(["$i" for i in 1..nodes.len()], ",")}]}],'images':[{'bufferView':$picture,'mimeType':'image/png'}],'textures':[{'source':0}]")
+        paint = "'baseColorTexture':{'index':0}"
+    }
+    let extras = "'modeling':'Hand built'"
+    if clips > 0 {
+        let length: u64 = if rig == "humanoid" { 2 } else { 1 }
+        let time = p.floats("SCALAR", 1, [0.0, length.to_f32()], ",'min':[0],'max':[$length]")
+        let (channels, samplers) = ("", "")
+        if rig == "action" {
+            extras.push(",'action':{'version':1,'parts':[{'role':'Arm','file':'rigid1.glb'},{'role':'Dart','file':'static0.glb'}],'events':[{'name':'Release','frame':22},{'name':'Impact','frame':40}]}")
+            nodes.push("{'mesh':0,'translation':[-0.3,0,0],'scale':[0.35,0.35,0.35]}")
+            let keys = p.floats("SCALAR", 1, [0.0, 22.0 / 60.0, 39.0 / 60.0, 40.0 / 60.0, 1.0], ",'min':[0],'max':[1]")
+            let path = p.floats("VEC3", 3, [-0.3, 0.2, 0.0, -0.3, 0.2, 0.0, 0.3, 0.2, 0.0, 0.3, 0.2, 0.0, 0.3, 0.2, 0.0])
+            let size = p.floats("VEC3", 3, [0.0, 0.0, 0.0, 0.35, 0.35, 0.35, 0.35, 0.35, 0.35, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            channels = ",{'sampler':1,'target':{'node':0,'path':'translation'}},{'sampler':2,'target':{'node':0,'path':'scale'}}"
+            samplers = ",{'input':$keys,'output':$path,'interpolation':'STEP'},{'input':$keys,'output':$size,'interpolation':'STEP'}"
+        }
+        let node: u64 = if skinned || rig == "action" { 1 } else { 0 }
+        let animations: Vec<str> = []
+        for i in 0..clips {
+            let name = if rig == "action" { "Throw" } else if i == 0 { "Right, slow" } else { "Left" }
+            let moved = p.floats("VEC3", 3, [0.0, 0.0, 0.0, if i == 0 { 0.32 } else { -0.32 }, 0.0, 0.0])
+            animations.push("{'name':'$name','channels':[{'sampler':0,'target':{'node':$node,'path':'translation'}}$channels],'samplers':[{'input':$time,'output':$moved}$samplers]}")
+        }
+        more.push(",'animations':[${std.text.join(animations, ",")}]")
+    }
+    let roots = if nodes.len() > 1 { "0,1" } else { "0" }
+    let doc = "{'asset':{'version':'2.0','generator':'Test exporter','extras':{'bloodStudio':{$extras}}},'scene':0,'scenes':[{'nodes':[$roots]}],'nodes':[${std.text.join(nodes, ",")}],'meshes':[{'primitives':[{'attributes':{$attributes},'material':0}]}],'materials':[{'doubleSided':true,'pbrMetallicRoughness':{$paint,'metallicFactor':0}}],'bufferViews':[${std.text.join(p.views, ",")}],'accessors':[${std.text.join(p.accessors, ",")}],'buffers':[{'byteLength':${p.blob.len()}}]$more}"
+    let head = std.bytes.of_str(doc.replace("'", "\""))
+    while head.len() % 4 != 0 { head.push(32) }
+    let out: Vec<u8> = []
+    for x in [0x46546C67u32, 2, (28 + head.len() + p.blob.len()).to_u32(), head.len().to_u32(), 0x4E4F534A] { out.push_u32_le(x) }
+    out.append_copy(head)
+    for x in [p.blob.len().to_u32(), 0x004E4942] { out.push_u32_le(x) }
+    out.append_copy(p.blob)
+    out
+}
+
+enum Part { LibraryAndControls, Filters, Action, Clips, Compared, F3dClips, F3dTrouble }
+priv fn in_studio(part: Part) needs { std.sys.Host, std.test.Asserts } fails { b3d.Fault } {
+    let opened = try desk(part is .LibraryAndControls)
+    std.test.assert_msg(opened.is_ok(), if opened is .Err(e) { e.says.clone() } else { "" })
+    let d = (move opened)?
+    let outcome = match part {
+        .LibraryAndControls => try library_and_controls(mut d)
+        .Filters => try filters(mut d)
+        .Action => try action(mut d)
+        .Clips => try clips(mut d)
+        .Compared => try compared(mut d)
+        .F3dClips => try f3d_clips(mut d)
+        .F3dTrouble => try f3d_trouble(mut d)
+    }
+    let errors = d.shut()
+    std.test.assert_msg(outcome.is_ok() && errors == "", "${if outcome is .Err(e) { e.says.clone() } else { "" }}\nErrors in the page: $errors")
+}
+
+@tag("program")
+test "program: Studio draws its library and keeps folders" {
+    provide { std.sys.Host } { in_studio(.LibraryAndControls)? }
+}
+priv fn library_and_controls(mut d: Desk) needs { std.sys.Host } fails { b3d.Fault } {
+    let _ = d.run(r##"
+        const { assets } = report();
+        check(assets.length > 1 && !assets.some(a => a.id.startsWith("builtin:")), "Examples missing or removed samples returned");
+        await until("thumbnails", () => [...document.querySelectorAll(".asset-card img.asset-thumb")].filter(i => i.complete && i.naturalWidth > 0).length > 2
+            && [...document.querySelectorAll("img.asset-thumb[src]")].every(i => i.complete)
+            && performance.getEntriesByType("resource").filter(e => e.name.includes("/api/thumb/") && e.responseStatus === 200).length > 2);
+        check(click('#view-seg [data-view="1"]').getAttribute("aria-checked") === "true" && report().view === 1, "View switch");
+        for (const i of [1, 2, 0]) { click(`#check-seg [data-check="${i}"]`); check(report().check === i, `Check switch ${i}`); }
+        change("#slider-arm-space", "0.25", "input");
+        check(Math.abs(report().arm_space - .25) < 1e-6 && $("#fill-arm-space").style.transform.includes("scaleX"), "Arm space");
+        const open = async i => { click(`[data-asset="${report().assets.findIndex(a => a.id === assets[i].id)}"]`); await settle(); };
+        for (const i of [1, 0, 1]) await open(i);
+        check(report().cache.hits > 0, "No model came from the cache");
+        await open(0);
+        check(copied().schema === "blood3d.studio_recipe.v1", "Recipe schema");
+        "##)?
+    let _ = d.run(r##"
+        await mount(arg);
+        const saved = report().folders.filter(f => f.source === "saved");
+        check(saved.length === 1 && saved[0].count === 5, "The folder was not saved");
+        click("#btn-refresh"); await settle();
+        await unmount(saved[0].path);
+        check(!report().folders.some(f => f.source === "saved"), "The folder stayed");"##, "${d.dir}/$PROJECT")?
+    let _ = d.run(r##"
+        await mount(arg);
+        check(!report().assets.length && !report().ready && shown("#empty-library") && !recipe(), "An empty library kept a sample or the last selection");
+        await unmount(arg);
+        check(report().ready && !shown("#empty-library"), "No recovery from an empty library");
+        await until("model", () => game() && !shown("#viewport-loading"));
+        check(!$("#gl").getContext("webgl2").isContextLost(), "WebGL lost");"##, "${d.dir}/empty")?
+    // What the page presents, not what WebGL says it drew.
+    let p = d.picture("library")?
+    let (lit, low, high, colours) = (0u64, 765u64, 0u64, Map.new<u64, bool>())
+    for i in 0u64..4096 {
+        let k = (((i / 64 * 2 + 1) * p.h.to_u64() / 128) * p.w.to_u64() + (i % 64 * 2 + 1) * p.w.to_u64() / 128) * 4
+        let (r, g, b) = (p.pixels[k].to_u64(), p.pixels[k + 1].to_u64(), p.pixels[k + 2].to_u64())
+        if r + g + b > 0 { lit += 1 }
+        low = std.num.min(low, r + g + b)
+        high = std.num.max(high, r + g + b)
+        colours.insert(r / 8 * 1024 + g / 8 * 32 + b / 8, true)
+    }
+    ensure(lit > 100 && colours.len() >= 4 && high >= low + 16, "Blank viewport: $lit lit, ${colours.len()} colours, $low to $high")?
+}
+
+@tag("program")
+test "program: Studio groups, filters and searches a project" {
+    provide { std.sys.Host } { in_studio(.Filters)? }
+}
+priv fn filters(mut d: Desk) needs { std.sys.Host } fails { b3d.Fault } {
+    let _ = d.run(r##"
+        await mount(arg);
+        const names = want => {
+            const got = [...document.querySelectorAll("details[open] .asset-name")].map(e => e.textContent).join();
+            check(want === undefined || got === want, `Shows ${got}, not ${want}`);
+            return got.split(",").length;
+        };
+        change("#project-filter", "studio-models");
+        const group = [...document.querySelectorAll("#asset-grid summary")].find(e => e.textContent === "Machines2");
+        check(group && names() === 5, "Project or category groups");
+        group.click();
+        check(names() === 3, "Collapsed category");
+        change("#category-filter", "Creatures"); names("custom2");
+        check(!$('#tag-filter option[value="brass"]'), "A tag of another category");
+        change("#category-filter", "");
+        change("#tag-filter", "brass"); names("custom1,rigid1");
+        change("#rig-filters", "rigid"); names("rigid1");
+        change("#rig-filters", "all");
+        change("#asset-search", "pennant MACHINES", "input"); names("rigid1");
+        change("#asset-search", "", "input");
+        change("#project-filter", "");
+        check(!$("#tag-filter").value && !$('option[value="Built-in"]'), "Stale project filters");"##, "${d.dir}/$PROJECT")?
+}
+
+/// Mounts the project and stops the clock in a front view.
+priv fn Desk.pose(mut d: Desk) needs { std.sys.Host } fails { b3d.Fault } {
+    let _ = d.run(r##"await mount(arg); if (!game().paused) click("#btn-play-pause"); click('[data-view="3"]');"##, "${d.dir}/$PROJECT")?
+}
+
+@tag("program")
+test "program: Studio shows a recorded action from its parts" {
+    provide { std.sys.Host } { in_studio(.Action)? }
+}
+priv fn action(mut d: Desk) needs { std.sys.Host } fails { b3d.Fault } {
+    d.pose()?
+    disk(try std.sys.Fs.write("${d.dir}/$PROJECT/throw.glb", pennant("action", 1)))?
+    disk(try std.sys.Fs.write("${d.dir}/elsewhere/static0.glb", pennant("static", 0)))?
+    let _ = d.run(r##"
+        await mount(arg);
+        await pick("static0", a => a.project !== "studio-models");
+        check(!$("#action-links button"), "The action leaked into another project");
+        await pick("static0", a => a.project === "studio-models");
+        click("#action-links button");
+        await until("action", () => report().ready && report().asset.category === "Actions" && $("#action-events button"));
+        click("#action-events button");
+        check(game().paused && Math.round(game().time * 60) === 22 && recipe().includes('"role": "Dart"'), "Release missed");
+        click("#btn-save-a");"##, "${d.dir}/elsewhere")?
+    let release = d.center("release")?
+    let _ = d.run(r##"click("#previous-frame");"##)?
+    let before = d.center("before")?
+    let _ = d.run(r##"click("#action-events button:last-child"); click("#previous-frame");"##)?
+    let flight = d.center("flight")?
+    let _ = d.run(r##"click("#next-frame");"##)?
+    let impact = d.center("impact")?
+    ensure(before > release + 15.0 && flight > impact + 15.0, "The dart shows from release to impact: $before, $release, $flight, $impact")?
+    let _ = d.run(r##"click('[data-slot="A"]');"##)?
+    close_to(d.center("release-recall")?, release, "A lost the release pose")?
+    let _ = d.run(r##"click("#action-links button");
+        await until("arm", () => report().ready && report().asset.name === "rigid1" && $("#action-links button"));"##)?
+}
+
+@tag("program")
+test "program: Studio plays, steps and compares embedded clips" {
+    provide { std.sys.Host } { in_studio(.Clips)? }
+}
+/// Opens a model at the start of its clip and returns where it stands.
+priv fn Desk.start(mut d: Desk, name: str) -> f64 needs { std.sys.Host } fails { b3d.Fault } {
+    let _ = d.run(r##"await pick(arg);
+        const g = game(), count = +arg.at(-1);
+        check(g.rig === arg.slice(0, -1) && g.native_clips.length === count && shown("#transport") === count > 0 && report().ready, `${arg}: ${g.rig}, ${g.native_clips.length} clips`);"##, name)?
+    d.center("$name-start")?
+}
+priv fn Desk.end(mut d: Desk, name: str, start: f64) -> f64 needs { std.sys.Host } fails { b3d.Fault } {
+    let _ = d.run("seek(game().duration);")?
+    let end = d.center("$name-end")?
+    ensure(end > start + 50.0, "$name did not move right: $start to $end")?
+    end
+}
+priv fn clips(mut d: Desk) needs { std.sys.Host } fails { b3d.Fault } {
+    d.pose()?
+    // Procedural motion first.
+    let _ = d.run(r##"await pick("humanoid1"); click('[data-walk="2"]'); click('[data-check="2"]'); seek(0);"##)?
+    let still = d.frame("procedural-start")?
+    let _ = d.run("seek(game().duration * .33);")?
+    ensure(d.frame("procedural-stride")? != still, "The procedural walk stood still")?
+    let _ = d.run("seek(0);")?
+    ensure(d.frame("procedural-return")? == still, "A seek changed the procedural start pose")?
+    let _ = d.run(r##"click('[data-check="0"]'); click("#native-clips-list button");"##)?
+
+    let _ = d.start("static0")?
+
+    let start = d.start("rigid1")?
+    let _ = d.run("seek(.25);")?
+    let fixed = d.frame("fixed-grid")?
+    let _ = d.run(r##"click('[data-motion="1"]'); seek(.25);"##)?
+    ensure(d.frame("moving-grid")? != fixed, "Travel did not move the grid")?
+    let _ = d.run(r##"click('[data-motion="0"]');"##)?
+    ensure(d.frame("restored-grid")? == fixed, "In place left the stage displaced")?
+    let _ = d.run(r##"seek(.5);
+        const g = game();
+        check(!g.grid_scroll && !g.position[2] && g.ground_speed === 0 && !shown("#ground-row") && recipe().includes('"ground_m_s": 0'), "In place travelled after a seek");"##)?
+    let end = d.end("rigid1", start)?
+    let _ = d.run(r##"click("#loop"); seek(.99); click("#btn-play-pause"); await until("the last key", () => game().paused);"##)?
+    close_to(d.center("once")?, end, "Playback missed the last key")?
+    let _ = d.run(r##"click("#loop"); seek(.99); click("#btn-play-pause");
+        for (let i = 0; i < 20 && game().time > .9; i++) await frames(1);
+        click("#btn-play-pause");"##)?
+    let wrapped = d.center("wrapped")?
+    ensure(wrapped < start + (end - start) * 0.5, "The loop did not return: $wrapped")?
+
+    let _ = d.end("custom1", d.start("custom1")?)?
+
+    let start = d.start("custom2")?
+    let end = d.end("custom2", start)?
+    let _ = d.run(r##"click("#previous-frame");"##)?
+    let back = d.center("back")?
+    ensure(back < end - 1.0 && back > end - 6.0, "One step back: $back from $end")?
+    close_to(d.center("hold")?, back, "A paused mesh drifted")?
+    let _ = d.run(r##"click("#next-frame");"##)?
+    close_to(d.center("forward")?, end, "A step forward lost the end pose")?
+    let _ = d.run(r##"seek(0); seek(1); click("#btn-save-a"); click("#native-clips-list button:last-child"); seek(1);"##)?
+    ensure(d.center("other")? < start - 50.0, "The second clip did not move left")?
+    let _ = d.run(r##"click('[data-slot="A"]');"##)?
+    close_to(d.center("recall")?, end, "A did not restore the pose")?
+    let _ = d.run(r##"const c = copied(), from = c.asset.provenance;
+        check(c.walk === "Right, slow" && c.animation.index === 0 && c.animation.time === 1 && from.modeling === "Hand built" && from.execution === "Unknown", "The recipe lost the clip, the time or the origin");"##)?
+
+    let end = d.end("humanoid1", d.start("humanoid1")?)?
+    let _ = d.run(r##"click('[data-walk="1"]'); check($("#renderer").disabled && recipe().includes('"source": "retargeted"'), "Not retargeted");"##)?
+    ensure(d.center("retarget")? < end - 50.0, "Retargeting kept the authored pose")?
+}
+
+@tag("program")
+test "program: Studio recalls and matches two different models" {
+    provide { std.sys.Host } { in_studio(.Compared)? }
+}
+priv fn compared(mut d: Desk) needs { std.sys.Host } fails { b3d.Fault } {
+    d.pose()?
+    // A and B differ in length, stage scale, camera and pose.
+    let _ = d.run(r##"
+        await pick("rigid1"); seek(.25); set(15, 12); set(16, 18); set(17, 3); click("#btn-save-a");
+        await pick("humanoid1"); click("#native-clips-list button"); seek(1.5); set(15, 35); set(16, 29); set(17, 6); click("#btn-save-b");
+        const recall = async (button, slot, name, time, az, el, distance) => {
+            click(button);
+            await until(`recall ${button}`, () => report().ready && report().activeSlot === slot && report().asset.name === name);
+            const g = game(), c = g.camera;
+            check(g.paused && Math.abs(g.time - time) < .001 && c.azimuth === az && c.elevation === el && Math.abs(c.distance - distance) < .001,
+                `Recall ${button}: ${JSON.stringify([g.time, g.scale, c])}`);
+            return g;
+        };
+        const a = await recall('[data-slot="A"]', "A", "rigid1", .25, 12, 18, 3);
+        const b = await recall('[data-slot="B"]', "B", "humanoid1", 1.5, 35, 29, 6);
+        check(a.duration === 1 && b.duration === 2 && a.scale !== b.scale, `The models are too alike: ${a.scale}, ${b.scale}`);
+        await recall('[data-slot="A"]', "A", "rigid1", .25, 12, 18, 3);
+        await recall("#match-a", "B", "humanoid1", .5, 12, 18, 3 * b.scale / a.scale);"##)?
+}
+
+@tag("program")
+@tag("f3d")
+test "program: Studio shows the same clips through F3D" {
+    provide { std.sys.Host } { in_studio(.F3dClips)? }
+}
+priv fn f3d_clips(mut d: Desk) needs { std.sys.Host } fails { b3d.Fault } {
+    d.pose()?
+    for name in ["rigid1", "custom1", "custom2", "humanoid1"] {
+        let _ = d.run("await pick(arg); seek(game().duration); await renderer('F3D');", name)?
+        let end = d.center("$name-f3d-end")?
+        let first = d.frame("$name-first")?
+        let _ = d.run("seek(0);")?
+        let start = d.center("$name-f3d-start")?
+        ensure(end > start + 50.0, "F3D $name: $start to $end")?
+        if name == "custom2" {
+            let _ = d.run(r##"click("#native-clips-list button:last-child"); seek(1);"##)?
+            ensure(d.center("f3d-other")? < start - 50.0, "F3D did not switch clips")?
+            let _ = d.run(r##"click("#native-clips-list button:first-child");"##)?
+        }
+        let _ = d.run("seek(game().duration);")?
+        ensure(d.frame("$name-return")? == first, "F3D $name: the first and the recalled frame differ")?
+        let _ = d.run("await renderer('Blood');")?
+    }
+}
+
+/// Answers the next request for `pattern` with `script`, after `code` causes it.
+priv fn Desk.replace(mut d: Desk, pattern: str, code: str, script: str) needs { std.sys.Host } fails { b3d.Fault } {
+    let one = b3d.obj().put("urlPattern", b3d.text(pattern)).done()
+    let _ = d.b.call("Fetch.enable", b3d.obj().put("patterns", b3d.list([one])).done())?
+    let _ = d.run(code)?
+    let by = d.b.within(10)
+    while d.b.paused == "" {
+        ensure(std.sys.Clock.now() < by, "No request for $pattern")?
+        let _ = d.run("await new Promise(r => setTimeout(r, 20));")?
+    }
+    let header = b3d.obj().put("name", b3d.text("Content-Type")).put("value", b3d.text("text/javascript")).done()
+    let _ = d.b.call("Fetch.fulfillRequest", b3d.obj().put("requestId", b3d.text(d.b.paused)).put("responseCode", b3d.count(200)).put("responseHeaders", b3d.list([header])).put("body", b3d.text(std.enc.base64_str(std.bytes.of_str(script), std.enc.Base64.Standard))).done())?
+    d.b.paused = ""
+    let _ = d.b.call("Fetch.disable", .Null)?
+}
+
+@tag("program")
+@tag("f3d")
+test "program: Studio recovers when F3D fails to start or traps" {
+    provide { std.sys.Host } { in_studio(.F3dTrouble)? }
+}
+priv fn f3d_trouble(mut d: Desk) needs { std.sys.Host } fails { b3d.Fault } {
+    d.pose()?
+    let _ = d.run(r##"await pick("rigid1");"##)?
+    // The browser remembers a rejected module as well as Studio does.
+    d.replace("*/f3d.js*", r##"change("#renderer", "F3D");"##, "throw new Error('temporary startup failure')")?
+    let _ = d.run(r##"await until("startup failure", () => $("#viewport-error-text").textContent.includes("temporary startup failure"));
+        check(report().renderer === "Blood" && !$("#renderer").disabled, "No return to Blood after a failed import");"##)?
+    // A trap can leave a Wasm instance unusable. This keeps the real bindings and fails when a viewer loads again.
+    d.replace("*/studio-f3d.js?retry=*", r##"change("#renderer", "F3D");"##, r##"import { createF3D as create } from "./studio-f3d.js?probe";
+        export async function createF3D(canvas) {
+            const viewer = await create(canvas), load = viewer.load;
+            let used = false;
+            viewer.load = (...args) => {
+                if (window.forceTrap && (used || window.forceTrap === "always")) {
+                    window.traps = (window.traps || 0) + 1;
+                    throw new WebAssembly.RuntimeError("memory access out of bounds");
+                }
+                used = true;
+                return load(...args);
+            };
+            return viewer;
+        }"##)?
+    // Drive the real host at 60 Hz across the switch, also on a slow GPU. The first steps fill its accumulator and
+    // leave half a tick, away from the edge of a tick.
+    let _ = d.run(r##"
+        await until("F3D after a retry", () => report().renderer === "F3D");
+        const raf = window.requestAnimationFrame.bind(window), next = async n => { while (n-- > 0) await new Promise(raf); };
+        let now, step = 1000 / 120;
+        window.requestAnimationFrame = cb => raf(t => cb(now = now == null ? t + 100 : now + step));
+        try {
+            await next(3);
+            step = 1000 / 60;
+            seek(0);
+            click("#btn-play-pause");
+            await next(8);
+            const before = game().time * 60;
+            change("#renderer", "Blood");
+            await next(1);
+            const after = game().time * 60;
+            click("#btn-play-pause");
+            check(Math.abs(before - 8) < .01 && Math.abs(after - before - 1) < .01 && report().renderer === "Blood", `Clock across the switch: ${before}, ${after}`);
+        } finally { window.requestAnimationFrame = raf; }"##)?
+    let _ = d.run(r##"await pick("static0"); window.forceTrap = true; await renderer("F3D"); window.forceTrap = false;
+        check(window.traps === 1, `${window.traps} traps`);"##)?
+    let _ = d.center("static-f3d")?
+    let _ = d.run(r##"await renderer("Blood"); await pick("humanoid1"); window.forceTrap = "always"; window.traps = 0;
+        change("#renderer", "F3D");
+        await until("repeated trap", () => $("#viewport-error-text").textContent.includes("memory access out of bounds"));
+        window.forceTrap = false;
+        check(window.traps === 2 && report().renderer === "Blood", `One retry, then Blood: ${window.traps} traps, ${report().renderer}`);
+        await renderer("F3D");"##)?
+    let _ = d.center("recovered")?
+}

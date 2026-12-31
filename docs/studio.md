@@ -193,18 +193,17 @@ archive and notice checksums. Upstream binaries stay out of Git.
 
 ## Reproduce the inspection checks
 
-After building with the launcher, stop it and run:
-
 ```sh
-tools/verify --fast games/studio/ studio/src/studio_tests.blood
-node tests/verify_studio_smoke.mjs --out build/studio-smoke
-# With the optional package installed:
-B3D_STUDIO_F3D=1 node tests/verify_studio_smoke.mjs --out build/studio-f3d
+tools/verify --fast games/studio/ studio/
+# Build Studio and use it in Chrome. This includes F3D when the optional package is installed:
+tools/verify --studio-browser
 # Exercise the standalone distribution with both renderers:
-B3D_STUDIO_BUNDLE=/path/to/extracted-studio node tests/verify_studio_smoke.mjs
+B3D_STUDIO_BUNDLE=/path/to/extracted-studio tools/verify --studio-browser
 ```
 
-The smoke test uses temporary original GLBs. Look for the red pennant
+`B3D_CHROME` chooses the browser, `B3D_GPU=auto` asks for the desktop GPU and
+`B3D_SMOKE_DIR` keeps the pictures. The
+[browser tests](../studio/src/browser_tests.blood) use temporary original GLBs. Look for the red pennant
 moving right, holding on pause and moving left for the alternate clip.
 The test measures the displayed red pixels. As a negative control, freeze
 the embedded sampler at time zero in a disposable build: the end-pose

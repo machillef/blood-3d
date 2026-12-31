@@ -1,4 +1,4 @@
-/// Options and comparisons of `capture`. tests/verify_renderer.py runs the command in a browser.
+/// Options and comparisons of `capture`. webgl_tests.blood runs the command in a browser.
 namespace b3d
 
 priv fn clashes(args: str) -> bool needs { std.sys.Fs } { (try read_capture(js(args))).is_err() }
@@ -42,4 +42,22 @@ test "Native and browser states compare as values" {
         assert !same_json(js(r#"{"a":1,"b":[0.5,null]}"#), js(other))
     }
     assert !same_json(js("{}"), js("[]"))
+}
+
+test "A browser on the PATH may be a link, as on Ubuntu" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("b3d-browser")?
+        defer dir.close_quiet()
+        let real = "${dir.path()}/chrome"
+        let link = "${dir.path()}/google-chrome"
+        let vars = Map.new<str, str>()
+        vars.insert("PATH", dir.path())
+        std.sys.write_text(real, "")?
+        std.sys.Fs.symlink("chrome", link)?
+        assert (try find_browser(vars)).is_err()
+        let chmod = std.sys.command("/bin/chmod")
+        chmod.args = ["+x", real]
+        assert(exit_code(run_to_end(chmod)?) == 0)
+        assert find_browser(vars)? == link
+    }
 }

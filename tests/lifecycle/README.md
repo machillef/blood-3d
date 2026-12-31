@@ -4,7 +4,7 @@ An unlocked page should request playback only while visible and able to
 render. The [host](../../web/host/host.js) checks both conditions on
 visibility changes, graphics restoration and input. A first press while
 blocked waits for another press to unlock audio. The [Starter browser
-check](../verify_web.mjs) exercises both recovery orders, key and pointer
+check](../../core/src/host_tests.blood) exercises both recovery orders, key and pointer
 input, and a live Chromium audio context. See the [browser commands](../../docs/verification.md#native-and-browser).
 
 ## Check the policy
@@ -26,8 +26,7 @@ mute, rejected or overlapping requests and device timing.
 ## Replay on the packed Wasm page
 
 From the repository root with Node 22+, npm and Bun on PATH (tested with
-Bun 1.3.14). Keep the pilot's Playwright version separate from the one in
-the renderer suite. Use a new scratch directory on each build:
+Bun 1.3.14). Only this pilot needs Playwright. Use a new scratch directory on each build:
 
 ```bash
 (

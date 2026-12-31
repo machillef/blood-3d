@@ -653,4 +653,8 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         if args.browser != "host":
             check_trace()
         if args.browser != "trace":
-            run("node", ROOT / "tests/verify_web.mjs", "dist/probe.html", "build/host", "probe")
+            ran = subprocess.run([ROOT / "tools/build.sh", "test", "--json", "core/src/host_tests.blood", "--tag", "probe", "--timeout", "600"],
+                                 cwd=ROOT, text=True, stdout=subprocess.PIPE,
+                                 env={**os.environ, "BLOOD_DB": str(Path(folder) / "tests"), "B3D": str(Path(program.PROGRAM).resolve()),
+                                      "B3D_PROBE_PAGE": str(Path("dist/probe.html").resolve())})
+            assert ran.returncode == 0 and json.loads(ran.stdout)["passed"] == 1, ran.stdout

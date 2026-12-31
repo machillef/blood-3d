@@ -42,7 +42,7 @@ def changed_checks(base):
             if path.startswith("games/starter/"):
                 checks.update(("smoke", "template"))
         elif path.startswith(("web/", "pack/")) or path in {
-                "tools/compare-frames.py", "tests/test_program.py", "tests/verify_renderer.py"}:
+                "tools/compare-frames.py", "tests/test_program.py", "core/src/webgl_tests.blood"}:
             checks.add("smoke")
         elif path.startswith("tests/quality/"):
             checks.add("model")
@@ -50,8 +50,7 @@ def changed_checks(base):
             checks.add("template")
         elif path.startswith("studio/") or path in {
                 "tools/blood-studio.sh", "tools/anim-studio.sh",
-                "tests/test_studio_ui.py", "tests/test_anim_studio.py",
-                "tests/verify_studio_smoke.mjs"}:
+                "tests/test_anim_studio.py"}:
             checks.add("studio")
         else:
             # Core is shared by both hosts. Be conservative for unknown inputs too.
@@ -68,7 +67,10 @@ parser.add_argument("--plan", action="store_true", help="print the --changed sel
 mode.add_argument("--replay", action="store_true", help="build the CLI and check a sequence report through CLI and MCP")
 mode.add_argument("--program", action="store_true", help="build the CLI and Lamplighter and run them from outside (needs Vulkan)")
 mode.add_argument("--smoke", action="store_true", help="build Starter and run short WebGL checks")
+mode.add_argument("--webgl", action="store_true", help="build Starter and run every WebGL check of the renderer")
+mode.add_argument("--host", action="store_true", help="build the example games and play them in a browser")
 mode.add_argument("--studio", action="store_true", help="run Blood Studio unit tests and shell syntax check")
+mode.add_argument("--studio-browser", action="store_true", help="build Blood Studio and use it in a browser, with F3D if it is installed")
 mode.add_argument("--fast", nargs="+", metavar="TARGET", help="Blood test files or directories")
 mode.add_argument("--model", action="store_true", help="run the isolated FrameBudget model")
 mode.add_argument("--pre-pr", action="store_true", help="headless CI checks on a clean commit")
@@ -130,7 +132,7 @@ elif args.pre_pr:
     subprocess.run(["git", "rev-parse", "HEAD"], check=True)
     subprocess.run(["tools/build.sh", "check"], check=True)
 else:
-    checks = {name for name in ("fast", "model", "program", "smoke", "replay", "studio") if getattr(args, name)}
+    checks = {name for name in ("fast", "model", "program", "smoke", "webgl", "host", "replay", "studio", "studio_browser") if getattr(args, name)}
 
 
 def blood_tests(folder, targets, **env):
@@ -178,17 +180,29 @@ if "template" in checks:
     subprocess.run([sys.executable, "tests/test_new_game.py"], check=True)
 if "studio" in checks:
     if "blood" not in checks:
-        blood_tests(".", ["studio/"])
-    subprocess.run([sys.executable, "-m", "unittest",
-                    "tests/test_studio_ui.py", "tests/test_anim_studio.py"], check=True)
+        blood_tests(".", ["studio/", "--skip-tag", "program"])
+    subprocess.run([sys.executable, "tests/test_anim_studio.py"], check=True)
     subprocess.run(["bash", "-n", "tools/blood-studio.sh"], check=True)
+if "studio_browser" in checks:
+    # A bundle brings its own build and F3D.
+    bundle = os.environ.get("B3D_STUDIO_BUNDLE")
+    if not bundle:
+        Path("build").mkdir(exist_ok=True)
+        subprocess.run(["tools/build.sh", "build", "b3d_studio.main", "-o", "build/b3d-studio"], check=True)
+        subprocess.run(["tools/build.sh", "build", "studio_web", "--target", "wasm32-unknown-unknown",
+                        "--emit", "cdylib", "-o", "build/studio.wasm"], check=True)
+    f3d = bundle or Path("studio/ui/node_modules/f3d").exists()
+    print("F3D:", "included" if f3d else "not installed, its tests are left out", flush=True)
+    # Each test has its own browser, and software WebGL uses every core.
+    os.environ.setdefault("BLOOD_JOBS", "2")
+    blood_tests(".", ["studio/", "--tag", "program", "--timeout", "300", *([] if f3d else ["--skip-tag", "f3d"])])
 if checks & {"program", "replay"}:
     for target in ("blood-3d", "lamplighter") if "program" in checks else ("blood-3d",):
         subprocess.run(["tools/build.sh"], env={**os.environ, "B3D_TARGET": target}, check=True)
     os.environ.pop("B3D", None)
-    blood_tests(".", ["core/", "--tag", "program", "--timeout", "600"] if "program" in checks else
+    blood_tests(".", ["core/", "--tag", "program", "--skip-tag", "webgl", "--skip-tag", "host", "--skip-tag", "probe", "--timeout", "600"] if "program" in checks else
                 ["core/src/doors_tests.blood", "-k", "program: sequence"])
-if "smoke" in checks:
+if checks & {"smoke", "webgl"}:
     os.environ.pop("B3D_DIR_ONLY", None)
     build = subprocess.check_output(["tools/build-web.sh", "starter_web", "games/starter/scene.json", "starter"])
     bundle = json.loads(build)
@@ -198,12 +212,16 @@ if "smoke" in checks:
     print(build.decode().strip(), flush=True)
     if "replay" not in checks:
         subprocess.run(["tools/build.sh"], env={**os.environ, "B3D_TARGET": "blood-3d"}, check=True)
-    subprocess.run([sys.executable, "tests/verify_renderer.py", "-v",
-                    "Renderer.test_agx_atlas_orientation_exposure_and_view_changes",
-                    "Renderer.test_glb_vertex_colour_scales_linear_base_once",
-                    "Renderer.test_black_world_has_no_solar_reflection_under_a_blocker",
-                    "Renderer.test_one_tick_omission_changes_pixels_with_same_game_and_pose",
-                    "Renderer.test_matched_checks_actor_omissions",
-                    "Renderer.test_relight_cannot_publish_a_previous_frame_when_packing_fails"], check=True)
+    # Each capture has its own browser, and software WebGL uses every core.
+    os.environ.setdefault("BLOOD_JOBS", "2")
+    blood_tests(".", ["core/src/webgl_tests.blood", "--tag", "webgl" if "webgl" in checks else "smoke", "--timeout", "600"])
+if "host" in checks:
+    os.environ.pop("B3D_DIR_ONLY", None)
+    for game in ("starter", "lamplighter", "sunstone", "tempest", "sunfin"):
+        subprocess.run(["tools/build-web.sh", f"{game}_web", f"games/{game}/scene.json", game], check=True)
+    for target in ("blood-3d", "tempest"):
+        subprocess.run(["tools/build.sh"], env={**os.environ, "B3D_TARGET": target}, check=True)
+    os.environ.setdefault("BLOOD_JOBS", "2")
+    blood_tests(".", ["core/src/host_tests.blood", "--tag", "host", "--timeout", "600"])
 if args.pre_pr:
     subprocess.run([sys.executable, "tests/verify_consumer.py", *(["--browser"] if args.browser else [])], check=True)

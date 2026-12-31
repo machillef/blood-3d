@@ -1,0 +1,805 @@
+/// Plays the packed example games in a browser with real input. Every test here has the tags "program" and "host":
+/// tools/verify --host builds the pages and runs them. B3D_LDR leaves out floating-point colour. B3D_SMOKE_DIR keeps
+/// the pictures. The test with the tag "probe" needs B3D_PROBE_PAGE, which tests/verify_consumer.py builds.
+namespace b3d
+
+fn ensure(ok: bool, says: str) fails { Fault } { if !ok { fail play_failed(says) } }
+fn on_disk<T>(move r: Result<T, std.sys.IoError>) -> T fails { Fault } {
+    match move r { .Ok(v) => v, .Err(e) => fail play_failed("${e.kind}: ${e.path}") }
+}
+/// `got` holds everything in `want`, which is JSON with single quotes.
+fn expects(got: std.json.Value, want: str) fails { Fault } { ensure(covers(got, quoted(want)), "$want\n  is not in ${got.encode()}")? }
+fn as_num(v: std.json.Value) -> f64 { v.as_f64() ?? std.f64.NAN }
+
+/// What every piece of code in a page has at hand.
+const HELPERS: str = r##"
+    const b = window.__B3D, $ = s => document.querySelector(s), gl = $("#gl")?.getContext("webgl2");
+    const check = (ok, says) => { if (!ok) throw Error(typeof says === "string" ? says : JSON.stringify(says)); };
+    const step = n => { b.advance(n, true); return b.tell(); };
+    const hold = (keys, n) => { for (const k of keys) b.key(k, true); b.advance(n, false); for (const k of keys) b.key(k, false); };
+    const tap = k => hold([k], 1);
+    const until = async (what, test, ms = 30000) => {
+        for (const end = performance.now() + ms; performance.now() < end; await new Promise(r => setTimeout(r, 5))) if (test()) return true;
+        throw Error(`Timed out: ${what}`);
+    };
+    const centre = s => { const r = $(s).getBoundingClientRect(); return [r.x + r.width/2, r.y + r.height/2]; };
+    const frame = () => new Promise(requestAnimationFrame);
+"##
+
+/// One packed game in a browser of its own.
+struct Page { b: Browser, dir: str, url: str, html: Vec<u8> }
+priv fn page(dir: str, path: str, vars: Map<str, str>) -> Page needs { std.sys.Host } fails { Fault } {
+    let file = on_disk(try std.sys.Fs.resolve(path))?
+    let html = on_disk(try std.sys.Fs.read(file))?
+    let hardware = (vars.get("B3D_GPU") ?? "") != ""
+    let b = Browser.start(find_browser(vars)?, if hardware { DESKTOP_GPU } else { SOFTWARE_GPU }, vars, std.sys.Clock.now() + 500 * SECOND)?
+    let ready = try { b.open_page(1280, 720, false)?; if (vars.get("B3D_LDR") ?? "") != "" { b.init(LIMIT_COLOUR, flag(true))? } }
+    if ready is .Err(e) { b.quit(); fail e.clone() }
+    Page { b, dir: dir.clone(), url: "file://${url_path(file)}", html }
+}
+/// Runs `code` in the page with the helpers in scope, and `arg`.
+fn Page.run(mut p: Page, code: str, arg: std.json.Value = .Null) -> std.json.Value needs { std.sys.Host } fails { Fault } {
+    p.b.evaluate("async arg => { $HELPERS $code }", arg, p.b.within(200))?
+}
+/// Loads the game anew, also when only the hash changes.
+fn Page.open(mut p: Page, hash: str) needs { std.sys.Host } fails { Fault } {
+    p.b.open("about:blank", "", [])?
+    p.b.open(p.url, hash, p.html)?
+    let _ = p.run("await until('the game', () => window.__B3D || $('#loading-status').textContent.startsWith('Error:')); check(window.__B3D, $('#loading-status')?.textContent ?? 'No game')")?
+}
+fn Page.resize(mut p: Page, w: u64, h: u64) needs { std.sys.Host } fails { Fault } {
+    let _ = p.b.call("Emulation.setDeviceMetricsOverride", quoted("{'width':$w,'height':$h,'deviceScaleFactor':1,'mobile':false}"))?
+    // The size can change before the event has reached the game.
+    let _ = p.run("await until('the new size', () => innerWidth === arg[0] && innerHeight === arg[1]); await frame(); await frame()", quoted("[$w,$h]"))?
+}
+fn Page.step(mut p: Page, ticks: u64) -> std.json.Value needs { std.sys.Host } fails { Fault } { p.run("return step(arg)", count(ticks))? }
+fn Page.game(mut p: Page, ticks: u64) -> std.json.Value needs { std.sys.Host } fails { Fault } { at(p.step(ticks)?, "game") }
+fn Page.click(mut p: Page, x: f64, y: f64) needs { std.sys.Host } fails { Fault } { p.b.click(quoted("[$x,$y]"))? }
+fn Page.centre(mut p: Page, selector: str) -> std.json.Value needs { std.sys.Host } fails { Fault } {
+    p.run("await until(arg, () => $(arg) && $(arg).contains(document.elementFromPoint(...centre(arg)))); return centre(arg)", text(selector))?
+}
+fn Page.click_on(mut p: Page, selector: str) needs { std.sys.Host } fails { Fault } { let at = p.centre(selector)?; p.b.click(at)? }
+fn Page.press(mut p: Page, key: str) needs { std.sys.Host } fails { Fault } { for down in [true, false] { p.b.key(key, down)? } }
+fn Page.look(mut p: Page, name: str) -> Picture needs { std.sys.Host } fails { Fault } {
+    let png = p.b.screenshot(.Null)?
+    on_disk(try std.sys.Fs.write("${p.dir}/$name.png", png))?
+    match try image.decode(png, image.Caps.default()) { .Ok(i) => Picture { png: i }, .Err(_) => fail play_failed("$name: broken picture") }
+}
+
+enum Play { Starter, Sound, Walk, Turn, Live, Mixer, Lamplighter, Sunstone, Tempest, Sunfin, Mixed, SunfinLive, Probe }
+/// Plays one part. The page must have had no error and no request to the network.
+priv fn in_browser(name: str, path: str, part: Play) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let bench = web_bench(name)?
+    let started = try page(bench.dir, path, bench.vars)
+    let says = match move started {
+        .Err(e) => e.says.clone()
+        .Ok(p) => {
+            let outcome = match part {
+                .Starter => try starter(mut p)
+                .Sound => try sound_follows(mut p)
+                .Walk => try walk(mut p)
+                .Turn => try turn(mut p)
+                .Live => try live_walk(mut p)
+                .Mixer => try mixer(mut p)
+                .Lamplighter => try lamplighter(mut p)
+                .Sunstone => try sunstone(mut p)
+                .Tempest => try tempest(mut p, bench)
+                .Sunfin => try sunfin(mut p)
+                .Mixed => try sunfin_mixed(mut p)
+                .SunfinLive => try sunfin_live(mut p)
+                .Probe => try probe(mut p)
+            }
+            let errors = std.text.join(p.b.errors.clone(), "\n")
+            let Page { b, .. } = move p
+            b.quit()
+            "${if outcome is .Err(e) { e.says.clone() } else { "" }}${if errors == "" { "" } else { "\nErrors in the page: $errors" }}"
+        }
+    }
+    bench.finish()
+    std.test.assert_msg(says == "", says)
+}
+
+@tag("program")
+@tag("host")
+test "host: Starter warms its shaders and a light trial leaves no trace" {
+    provide { std.sys.Host } { in_browser("starter", STARTER, .Starter)? }
+}
+priv fn starter(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    p.open("#manual&debug")?
+    // Starter uses the default environment without a probe. Medium
+    // and High share a shader but the first Low frame needs its own.
+    let start = word(p.step(0)?, "hash")
+    p.resize(480, 270)?
+    let warm = p.run(r##"
+        let n = 0, linked = -1, used = -1;
+        const link = gl.linkProgram.bind(gl), use = gl.useProgram.bind(gl);
+        gl.linkProgram = p => { if (p.bloodName === "lit0") linked = n; link(p); };
+        gl.useProgram = p => { if (p?.bloodName === "lit0" && used < 0) used = n; use(p); };
+        b.quality("auto");
+        for (; n <= 45; n++) b.frame(n * 46);
+        b.advance(2, true);
+        const { hash } = b.tell();
+        check(linked >= 0 && linked < used && !gl.getError(), { linked, used });
+        check($("#perf-hash").textContent === "#" + hash.slice(0, 8), $("#perf-hash").textContent);
+        return hash;"##)?
+    ensure(warm.as_str() != .Some(start), "Nothing moved")?
+    let _ = p.run(r##"
+        const pixels = () => {
+            const { drawingBufferWidth: w, drawingBufferHeight: h } = gl, bytes = new Uint8Array(w*h*4);
+            gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, bytes);
+            return bytes;
+        };
+        b.advance(0);
+        const state = b.tell(), before = pixels(), body = { id: "body", material: { color: "#ff0080", glow: "#ff0080", strength: 8 } };
+        b.relight({ nodes: [body] });
+        const changed = pixels().reduce((n, c, i) => n + (Math.abs(c - before[i]) > 32), 0);
+        let rejected = false;
+        try { b.relight({ sun: { intensity: 0 }, nodes: [body, { id: "misspelled" }] }); }
+        catch (e) { rejected = e instanceof RangeError && e.message.includes("misspelled"); }
+        b.advance(0);
+        const after = b.tell(), same = pixels().every((c, i) => c === before[i]);
+        check(changed > 80 && rejected && same && state.hash === after.hash && state.tick === after.tick && !gl.getError(), { changed, rejected, same });"##)?
+}
+
+@tag("program")
+@tag("host")
+test "host: sound follows a hidden page and a lost graphics context" {
+    provide { std.sys.Host } { in_browser("sound", STARTER, .Sound)? }
+}
+priv fn sound_follows(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    p.open("#manual")?
+    // Watch the live context on the packed page. Count resume requests too:
+    // the state can still read "suspended" while a resume is pending.
+    let _ = p.run(r##"
+        window.AudioContext = class extends AudioContext {
+            constructor(...args) { super(...args); window.liveAudio = this; }
+            resumes = 0;
+            resume() { this.resumes++; return super.resume(); }
+        };
+        const audio = () => window.liveAudio && [liveAudio.state, liveAudio.resumes].join();
+        window.t = {
+            audio, wait: state => until(`${state} sound`, () => window.liveAudio?.state === state),
+            hide: hidden => {
+                Object.defineProperty(document, "hidden", { configurable: true, value: hidden });
+                document.dispatchEvent(new Event("visibilitychange"));
+            },
+            lose: async lost => {
+                if (lost) window.loss = gl.getExtension("WEBGL_lose_context");
+                const type = lost ? "webglcontextlost" : "webglcontextrestored";
+                let seen = false;
+                $("#gl").addEventListener(type, () => { seen = true; }, { once: true });
+                if (lost) loss.loseContext(); else loss.restoreContext();
+                await until(type, () => seen, 10000);
+                check(gl.isContextLost() === lost, `Wrong graphics state after ${type}`);
+            },
+            same: says => check(audio() === window.kept, `${says}: ${audio()}, not ${window.kept}`),
+        };"##)?
+    let _ = p.run("t.hide(true)")?
+    p.press("a")?
+    let _ = p.run("check(!window.liveAudio, 'Sound from the first press while hidden'); t.hide(false)")?
+    p.press("a")?
+    let _ = p.run("await t.wait('running'); t.hide(true); await t.wait('suspended'); window.kept = t.audio(); await t.lose(true); t.hide(false); t.same('Show during graphics loss')")?
+    p.press("a")?
+    let _ = p.run(r##"t.same("Key during graphics loss");
+        await t.lose(false); await t.wait("running");
+        await t.lose(true); await t.wait("suspended");
+        window.kept = t.audio();
+        t.hide(true); await t.lose(false); b.click(.5, .5);
+        t.same("Restore and pointer while hidden");
+        t.hide(false); await t.wait("running");"##)?
+}
+
+/// An orange thing on the screen. The opening corridor has only the walker.
+struct Blob { x: f64, y: f64, area: u64, clipped: bool }
+fn Blob.says(b: Blob) -> str { "${b.x},${b.y} with ${b.area} pixels${if b.clipped { ", clipped" } else { "" }}" }
+/// One composed frame: the walker, found without asking the game, and a crate that tells travel from a camera shift.
+struct Sight { bodies: Vec<Blob>, crate_x: f64, crate_y: f64, crate_area: u64 }
+struct Moment { tell: std.json.Value, sight: Sight }
+
+priv fn median_of(xs: Vec<u64>) -> f64 { let s = xs.clone(); s.sort(); s[s.len() / 2].to_f64() }
+fn Page.sight(mut p: Page, name: str, live: bool = false) -> Sight needs { std.sys.Host } fails { Fault } {
+    let image = p.look(name)?
+    ensure(image.is_size(1280, 720), "$name: wrong size")?
+    let (sum_x, sum_y, crate_area) = (0u64, 0u64, 0u64)
+    for y in 250u64..285 { for x in 400u64..600 {
+        let c = image.at(x, y)
+        if c.r > c.g + 20 && c.g > c.b + 10 { sum_x += x; sum_y += y; crate_area += 1 }
+    } }
+    let (w, h): (u64, u64) = (if live { 350 } else { 224 }, 170)
+    let mask: Vec<bool> = []
+    for y in 0..h { for x in 0..w { let c = image.at(560 + x, 395 + y); mask.push(c.r > c.g + 25 && c.g > c.b + 10) } }
+    let bodies: Vec<Blob> = []
+    for i in 0..mask.len() {
+        if !mask[i] { continue }
+        mask[i] = false
+        let queue: Vec<u64> = [i]
+        let (xs, ys, clipped, k): (Vec<u64>, Vec<u64>, bool, u64) = ([], [], false, 0)
+        while k < queue.len() {
+            let (here, x, y) = (queue[k], queue[k] % w, queue[k] / w)
+            k += 1
+            xs.push(560 + x)
+            ys.push(395 + y)
+            if x == 0 || y == 0 || x == w - 1 || y == h - 1 { clipped = true; continue }
+            for next in [here - 1, here + 1, here - w, here + w] { if mask[next] { mask[next] = false; queue.push(next) } }
+        }
+        if xs.len() >= 200 { bodies.push(Blob { x: median_of(xs), y: median_of(ys), area: xs.len(), clipped }) }
+    }
+    let n = crate_area.to_f64().max(1.0)
+    Sight { bodies, crate_x: sum_x.to_f64() / n, crate_y: sum_y.to_f64() / n, crate_area }
+}
+/// Where the opening camera shows the middle of the capsule, 0.45 m above the floor.
+priv fn projected(x: f64, z: f64) -> (f64, f64) {
+    let (ahead, down, length) = (8.5 - z, 9.0f64 - 0.45, (81.0f64 + 8.1 * 8.1).sqrt())
+    let scale = 360.0 / ((20.0 * DEGREE).tan() * (9.0 * down + 8.1 * ahead) / length)
+    (640.0 + x * scale, 360.0 + (8.1 * down - 9.0 * ahead) / length * scale)
+}
+/// The walker must be alone, whole and where the game says.
+priv fn Sight.walker(s: Sight, want: (f64, f64), label: str) -> Blob fails { Fault } {
+    ensure(s.crate_area >= 2500 && (s.crate_x - 505.0).abs() <= 3.0 && (s.crate_y - 267.0).abs() <= 3.0, "crate at $label: ${s.crate_x},${s.crate_y} with ${s.crate_area} pixels")?
+    let seen = std.text.join([b.says() for b in s.bodies], "; ")
+    ensure(s.bodies.len() == 1 && !s.bodies[0].clipped && s.bodies[0].area >= 2600 && s.bodies[0].area <= 3800, "visibility at $label: $seen")?
+    let b = s.bodies[0].clone()
+    ensure((b.x - want.0).abs() <= 3.0 && (b.y - want.1).abs() <= 4.0, "screen position at $label: $seen, expected ${want.0},${want.1}")?
+    b
+}
+/// One moment for each tick: 12 steps, then those that `tail` adds or takes back.
+priv fn grade(frames: [Moment], tail: [u64], diagonal: bool) fails { Fault } {
+    ensure(frames.len() == 13 + tail.len(), "${frames.len()} moments")?
+    let (last, still): (Option<(f64, f64)>, Blob) = (.None, Blob { x: 0.0, y: 0.0, area: 0, clipped: false })
+    for i in 0..frames.len() {
+        let game = at(frames[i].tell, "game")
+        expects(frames[i].tell, "{'tick':$i,'camera':{'eye':[0,9,8.5],'target':[0,0,0.4],'fov':40},'game':{'phase':'play'}}")?
+        let went = (if i <= 12 { i } else { tail[i - 13] }).to_f64() * 3.4 / 60.0 / (if diagonal { 2.0f64.sqrt() } else { 1.0 })
+        let (x, z) = (went, if diagonal { 2.5 - went } else { 2.5 })
+        let place = items(at(game, "at"))
+        ensure((as_num(place[0]) - x).abs() <= 0.001 && (as_num(place[2]) - z).abs() <= 0.001, "walker at $i: ${at(game, "at").encode()}, expected $x and $z")?
+        let want = projected(x, z)
+        let body = frames[i].sight.walker(want, "$i")?
+        if last is .Some(before) {
+            if before.0 == want.0 && before.1 == want.1 {
+                ensure(((body.x - still.x) * (body.x - still.x) + (body.y - still.y) * (body.y - still.y)).sqrt() <= 2.0, "drift at $i")?
+                continue
+            }
+            let (dx, dy) = (body.x - frames[i - 1].sight.bodies[0].x, body.y - frames[i - 1].sight.bodies[0].y)
+            ensure((dx - want.0 + before.0).abs() <= 2.0 && (dy - want.1 + before.1).abs() <= 2.0, "screen step at $i: $dx,$dy")?
+        }
+        still = body
+        last = .Some(want)
+    }
+}
+fn Page.moment(mut p: Page, name: str, i: u64) -> Moment needs { std.sys.Host } fails { Fault } {
+    let tell = p.step(if i == 0 { 0 } else { 1 })?
+    let sight = p.sight("$name-${if i < 10 { "0" } else { "" }}$i")?
+    // Looking must not advance the game.
+    let after = p.run("return b.tell().tick")?
+    ensure(after.as_u64() == .Some(i), "A picture moved the game to ${after.encode()}")?
+    Moment { tell, sight }
+}
+priv fn starter_on_high(mut p: Page, hash: str) needs { std.sys.Host } fails { Fault } {
+    p.open(hash)?
+    let _ = p.run("b.quality('high'); check(b.quality() === 'high' && devicePixelRatio === 1, 'Not High at 1:1')")?
+}
+
+@tag("program")
+@tag("host")
+test "host: the walker crosses the screen as fast as the rules say, and stops" {
+    provide { std.sys.Host } { in_browser("walk", STARTER, .Walk)? }
+}
+priv fn walk(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    starter_on_high(mut p, "#manual")?
+    let frames: Vec<Moment> = []
+    for i in 0u64..17 {
+        if i == 1 || i == 13 { p.b.key("d", i == 1)? }
+        frames.push(p.moment("walk", i)?)
+    }
+    grade(frames, [12, 12, 12, 12], false)?
+    // The grader must see a picture that lags behind the game.
+    let (x, y, area) = (frames[3].sight.bodies[0].x, frames[3].sight.bodies[0].y, frames[3].sight.bodies[0].area)
+    frames[6].sight.bodies = [Blob { x, y, area, clipped: false }]
+    let stale = try grade(frames, [12, 12, 12, 12], false)
+    ensure(if stale is .Err(e) { e.says.contains("screen position at 6") } else { false }, "The grader accepts a stale picture")?
+}
+
+@tag("program")
+@tag("host")
+test "host: the walker turns, stops on blur and starts again" {
+    provide { std.sys.Host } { in_browser("turn", STARTER, .Turn)? }
+}
+priv fn turn(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    starter_on_high(mut p, "#manual")?
+    let frames: Vec<Moment> = []
+    // 12 with W and D, 3 with A and S, 2 after a blur, then 1 with W and D.
+    for i in 0u64..19 {
+        if i == 13 { for key in ["d", "w"] { p.b.key(key, false)? } }
+        if i == 1 || i == 18 { if i == 18 { for key in ["s", "a"] { p.b.key(key, false)? } }; for key in ["w", "d"] { p.b.key(key, true)? } }
+        if i == 13 { for key in ["a", "s"] { p.b.key(key, true)? } }
+        if i == 16 { let _ = p.run("window.dispatchEvent(new Event('blur'))")? }
+        frames.push(p.moment("turn", i)?)
+    }
+    for key in ["d", "w"] { p.b.key(key, false)? }
+    grade(frames, [11, 10, 9, 9, 9, 10], true)?
+}
+
+@tag("program")
+@tag("host")
+test "host: the live loop shows a release at once and follows lost focus" {
+    provide { std.sys.Host } { in_browser("live", STARTER, .Live)? }
+}
+// The real loop. Wall time bounds the test, never distance.
+priv fn live_walk(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    // Hold the next animation callback only while photographing key-up.
+    // No advance() or redraw: the last live render must already be correct.
+    p.b.init(r##"() => {
+        const raf = window.requestAnimationFrame.bind(window);
+        window.requestAnimationFrame = callback => raf(function frame(now) { if (window.holdRelease) raf(frame); else callback(now); });
+        addEventListener("keyup", event => {
+            if (event.code !== "KeyD") return;
+            window.releaseState = __B3D.tell();
+            window.holdRelease = true;
+        }, true);
+    }"##, .Null)?
+    starter_on_high(mut p, "")?
+    let _ = p.run("await until('a tick', () => b.tell().tick > 0)")?
+    let start = p.sight("live-start", true)?
+    let before = p.run("return b.tell()")?
+    p.b.key("d", true)?
+    let _ = p.run("await until('a move', () => b.tell().game.at[0] > arg)", at(at(before, "game"), "at").at(0) ?? .Null)?
+    p.b.key("d", false)?
+    let released = p.run("check(window.releaseState, 'No release of D'); return window.releaseState")?
+    let boundary = p.sight("live-release", true)?
+    let held = p.run("window.holdRelease = false; return b.tell().tick")?
+    ensure(held == at(released, "tick"), "The game advanced under the camera")?
+    let after = p.run("await until('4 ticks', () => b.tell().tick >= arg + 4); return b.tell()", held)?
+    let stop = p.sight("live-stop", true)?
+    expects(before, "{'game':{'at':[0,0,2.5]}}")?
+    expects(after, "{'game':{'phase':'play','at':${at(at(released, "game"), "at").encode()}}}")?
+    let far = as_num(at(at(released, "game"), "at").at(0) ?? .Null)
+    ensure(far > 0.0 && far <= (as_num(held) - as_num(at(before, "tick"))) * 3.4 / 60.0 + 0.001, "Went $far m")?
+    let (a, b, c) = (start.walker(projected(0.0, 2.5), "live start")?, boundary.walker(projected(far, 2.5), "live release")?, stop.walker(projected(far, 2.5), "live stop")?)
+    ensure(b.x > a.x, "The walker stood still")?
+    ensure((c.x - b.x).abs() <= 2.0 && (c.y - b.y).abs() <= 2.0, "The walker slid after the release")?
+
+    // Reverse, then move the focus without releasing A. Observe the first
+    // advancing callback on each side, even if several ticks run together.
+    let _ = p.run(r##"
+        const sample = () => { const { tick, game } = b.tell(); return { tick, at: game.at, phase: game.phase }; };
+        window.edges = {};
+        const watch = name => event => {
+            const edge = edges[name] = { trusted: event.isTrusted, input: sample() };
+            requestAnimationFrame(function observe() {
+                const state = sample();
+                if (state.tick === edge.input.tick) return requestAnimationFrame(observe);
+                edge.next = state;
+                if (name !== "reverse") return;
+                const frame = document.body.appendChild(document.createElement("iframe"));
+                frame.style.position = "fixed";
+                frame.contentWindow.focus();
+            });
+        };
+        addEventListener("keydown", watch("reverse"), { once: true });
+        addEventListener("blur", watch("blur"), { once: true });"##)?
+    p.b.key("a", true)?
+    let edges = p.run("await until('a blur', () => window.edges.blur?.next); return window.edges")?
+    p.b.key("a", false)?
+    for (name, sign) in [("reverse", -1.0f64), ("blur", 0.0f64)] {
+        let edge = at(edges, name)
+        let (from, to) = (at(edge, "input"), at(edge, "next"))
+        let (here, there) = (items(at(from, "at")), items(at(to, "at")))
+        let steps = as_num(at(to, "tick")) - as_num(at(from, "tick"))
+        expects(edge, "{'trusted':true,'next':{'phase':'play'}}")?
+        ensure(steps >= 1.0 && steps <= 4.0 && (as_num(there[0]) - as_num(here[0]) - sign * steps * 3.4 / 60.0).abs() <= 0.001 && here[1] == there[1] && here[2] == there[2], "$name: ${edge.encode()}")?
+    }
+    ensure(at(at(at(edges, "reverse"), "input"), "at") == at(at(after, "game"), "at"), "The walker moved between the inputs")?
+    ensure(at(at(at(edges, "blur"), "input"), "tick") == at(at(at(edges, "reverse"), "next"), "tick"), "The blur came late")?
+}
+
+@tag("program")
+@tag("host")
+test "host: the mixer keeps its voices, ducks and mutes" {
+    provide { std.sys.Host } { in_browser("mixer", "web/host/index.html", .Mixer)? }
+}
+// The host imports with a synthetic bank on an offline audio clock.
+priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    let host = ""
+    for name in ["gl.js", "host.js"] { host.push(std.text.from_utf8_lossy(on_disk(try std.sys.Fs.read("web/host/$name"))?)) }
+    // Without its last call the host defines everything and starts nothing.
+    let page = std.text.from_utf8_lossy(p.html)
+    let at_script = page.find("<script") ?? page.len()
+    p.b.open(p.url, "", std.bytes.of_str("${page[0..at_script]}<script>${host.split("boot().catch")[0]}</script>"))?
+    let mix = p.b.evaluate(r##"async () => {
+        // 100 ms of mono PCM with distinct files so decodeAudioData can detach each input.
+        const wav = new Uint8Array(44 + 9600), view = new DataView(wav.buffer);
+        wav.set(enc.encode("RIFF....WAVEfmt ....................data"));
+        for (const [i, n] of [[4, 9636], [16, 16], [24, 48000], [28, 96000], [40, 9600]]) view.setUint32(i, n, true);
+        for (const [i, n] of [[20, 1], [22, 1], [32, 2], [34, 16]]) view.setUint16(i, n, true);
+        for (let i = 0; i < 4800; i++) view.setInt16(44 + 2*i, 1000*Math.sin(i/10), true);
+        const sounds = { low: { priority: 1 }, legacy: { polyphony: 0 }, loud: { cooldown: 0, priority: 90, polyphony: 32 },
+            cue: { cooldown: 0, priority: 100, polyphony: 1, duck: 12, bus: "ui" } };
+        bank = { manifest: { sounds, music: { loop: {} } }, files: {} };
+        for (const [file, entry] of Object.entries({ ...sounds, ...bank.manifest.music })) {
+            entry.files = [{ file }];
+            bank.files[file] = wav.slice();
+        }
+        await decodeBank();
+        window.AudioContext = class extends OfflineAudioContext {
+            constructor() { super(2, 48000, 48000); }
+            // Let the host schedule procedural effects before offline rendering begins.
+            get state() { return "running"; }
+        };
+        wasm = { memory: { buffer: new ArrayBuffer(16) } };
+        const play = id => {
+            new Uint8Array(wasm.memory.buffer).set(enc.encode(id));
+            calls.audio_play(0, id.length, 1, 0, id === "cue" ? 0.875 : 1);
+        };
+        wanted = "loop";
+        unlockAudio();
+        play("legacy"); play("legacy");
+        for (let i = 0; i < 31; i++) play("loud");
+        play("low"); play("cue"); play("cue");
+        const ids = [...voices].map(v => v.id), cue = [...voices].find(v => v.id === "cue").source, rate = cue.playbackRate.value;
+        const ended = new Promise(resolve => cue.addEventListener("ended", resolve, { once: true }));
+        calls.audio_muted(true);
+        volume("master", 0.5);
+        const muted = actx.suspend(0.05), released = actx.suspend(0.15), recovered = actx.suspend(0.5);
+        const done = actx.startRendering();
+        await muted;
+        const duck = ducking.gain.value;
+        calls.audio_muted(false);
+        volume("sfx", 0);
+        volume("music", 0);
+        await actx.resume();
+        // The cue ends at ~114 ms. Offline rendering can race past the
+        // main-thread ended handler that schedules the gain recovery.
+        await released;
+        await Promise.race([ended, new Promise((_, reject) => setTimeout(() => reject(Error("Missing cue end")), 5000))]);
+        await actx.resume();
+        await recovered;
+        const level = master.gain.value, recovery = ducking.gain.value;
+        calls.audio_tone(0, 440, 440, 0.1, 1, 0);
+        calls.audio_noise(1000, 0.1, 1, 0);
+        await actx.resume();
+        const pcm = (await done).getChannelData(0), peak = (start, end) => Math.max(...pcm.slice(start, end).map(Math.abs));
+        return { heard, voices: ids.length, cues: ids.filter(id => id === "cue").length, legacy: ids.includes("legacy"), rate,
+            duck, recovery, level, muted: peak(0, 2200), audible: peak(3000, 4800), sfx: peak(24000, 32000) };
+    }"##, .Null, p.b.within(60))?
+    expects(mix, "{'heard':{'legacy':1,'loud':31,'cue':2},'voices':32,'cues':1,'legacy':false,'rate':0.875,'muted':0}")?
+    let of: fn(std.json.Value, str) -> f64 = { m, key => as_num(at(m, key)) }
+    ensure(at(mix, "heard").len() == 3 && of(mix, "duck") < 0.26 && of(mix, "recovery") > 0.99 && (of(mix, "level") - 0.5).abs() < 0.001 && of(mix, "audible") > 0.001 && of(mix, "sfx") < 0.00001, mix.encode())?
+}
+
+@tag("program")
+@tag("host")
+test "host: Lamplighter is won at dawn" {
+    provide { std.sys.Host } { in_browser("lamplighter", "dist/lamplighter.html", .Lamplighter)? }
+}
+priv fn lamplighter(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    p.open("#manual")?
+    // The winning keys of night_tests.blood: "40 w, 1 e, 40 w, 1 e, 80 a, 20 w, 1 e".
+    let _ = p.run("hold(['KeyW'], 40); tap('KeyE'); step(1); hold(['KeyW'], 40); tap('KeyE'); step(1); hold(['KeyA'], 80); hold(['KeyW'], 20); tap('KeyE'); step(1)")?
+    let _ = p.look("lit")?
+    expects(p.game(180)?, "{'won':true,'burning':3}")?
+    let _ = p.look("dawn")?
+}
+
+@tag("program")
+@tag("host")
+test "host: Sunstone builds, fights and turns its camera" {
+    provide { std.sys.Host } { in_browser("sunstone", "dist/sunstone.html", .Sunstone)? }
+}
+priv fn sunstone(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    p.open("#manual")?
+    expects(p.game(0)?, "{'iso':true}")?
+    // Build a spire and a brazier, call the wave, walk in, then a bolt and a nova into the crowd.
+    let flat = p.run("tap('Digit1'); tap('Digit2'); tap('KeyN'); hold(['KeyA', 'KeyW'], 24); b.advance(150, false); b.move(.42, .5); b.click(.42, .5, 0); tap('KeyQ'); return step(8).game")?
+    let _ = p.look("combat")?
+    let deep = p.run("tap('KeyC'); b.advance(180, false); tap('Digit3'); tap('KeyN'); b.advance(120, false); tap('Space'); return step(4).game")?
+    let _ = p.look("orbit")?
+    expects(deep, "{'iso':false}")?
+    ensure(whole(flat, "turrets", 0) >= 2 && whole(deep, "kills", 0) >= 1, "${flat.encode()}, ${deep.encode()}")?
+}
+
+@tag("program")
+@tag("host")
+test "host: Tempest is won and lost with the mouse, as in the native game" {
+    provide { std.sys.Host } { in_browser("tempest", "dist/tempest.html", .Tempest)? }
+}
+priv fn tempest(mut p: Page, bench: Bench) needs { std.sys.Host } fails { Fault } {
+    p.open("#manual")?
+    expects(p.game(0)?, "{'phase':'intro'}")?
+    expects(p.game(210)?, "{'phase':'ready'}")?
+    p.click_on("#menu-items button")?
+    expects(p.game(1)?, "{'phase':'play'}")?
+    // The second click queues the next trip before the magnet has put its load down.
+    p.click(337.0, 386.0)?
+    expects(p.game(89)?, "{'lifting':true}")?
+    p.click(469.0, 239.0)?
+    expects(p.game(150)?, "{'cells':2}")?
+    p.click(915.0, 355.0)?
+    let way = p.game(1)?
+    ensure(whole(way, "waypoints", 0) > 1, way.encode())?
+    expects(p.game(254)?, "{'cells':3}")?
+    p.click(730.0, 145.0)?
+    expects(p.game(300)?, "{'phase':'won','waypoints':0}")?
+    let _ = p.look("won")?
+    p.click_on("#hud-buttons button")?
+    expects(p.game(1)?, "{'clock':0}")?
+    expects(p.game(121)?, "{'cells':0}")?
+    let hit = p.step(59)?
+    let _ = p.look("strike")?
+    expects(hit, "{'game':{'hull':2}}")?
+    let native = on_disk(try run_to_end(bench.words("build/tempest", ["--keys", "1 _, 179"])))?
+    ensure(some_of(hit, "tick hash camera game") == some_of(js(native.stdout), "tick hash camera game"), "Native: ${native.stdout}${native.stderr}\nBrowser: ${hit.encode()}")?
+    expects(p.game(413)?, "{'phase':'lost'}")?
+    let _ = p.run("check(!gl.getError(), 'WebGL error')")?
+}
+
+/// Advances Sunfin, reads the screen at the places in `window.points` and gives both. `mode` corrupts only the GPU
+/// stream of one draw: the tick, the input and the state of the game stay the same.
+const SPRITES: str = r##"() => { window.shot = async (ticks = 0, mode = "") => {
+    const b = window.__B3D, canvas = document.querySelector("#gl"), gl = canvas.getContext("webgl2");
+    const { bufferData, drawElements, drawElementsInstanced, drawArraysInstanced } = gl;
+    if (["hide", "reverse", "bounds"].includes(mode)) gl.bufferData = function(target, data, usage) {
+        const copy = data.slice();
+        for (let i = 12; i < copy.length; i += 12) {
+            if (copy[i] !== 38 || copy[i+1] !== 38 || copy[i+2] !== 28) continue;
+            if (mode === "hide") copy[i+11] = 0;
+            if (mode === "bounds") copy.set([38, 44.625, 28, 4, 122, 180, 1, 1], i);
+            if (mode === "reverse") {
+                copy.set(data.subarray(i, i+12), i-12);
+                copy.set(data.subarray(i-12, i), i);
+            }
+        }
+        bufferData.call(gl, target, copy, usage);
+    };
+    if (mode === "no-board") gl.drawElements = gl.drawElementsInstanced = () => {};
+    if (mode === "no-sprites") gl.drawArraysInstanced = () => {};
+    if (mode === "reset") {
+        // Read the first restored draw of the host, without an extra advance to repair it.
+        const ext = gl.getExtension("WEBGL_lose_context");
+        await new Promise((resolve, reject) => {
+            setTimeout(() => reject(Error("WebGL restoration timed out")), 10000);
+            canvas.addEventListener("webglcontextrestored", resolve, { once: true });
+            canvas.addEventListener("webglcontextlost", () => requestAnimationFrame(() => ext.restoreContext()), { once: true });
+            ext.loseContext();
+        });
+    } else try { b.advance(ticks); } finally { Object.assign(gl, { bufferData, drawElements, drawElementsInstanced, drawArraysInstanced }); }
+    const { tick, hash, sprite_hash, game } = b.tell(), out = { tick, hash, sprite_hash, game };
+    for (const [key, [x, y]] of Object.entries(window.points)) {
+        const rgb = new Uint8Array(4);
+        gl.readPixels(x, gl.drawingBufferHeight-1-y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgb);
+        out[key] = [...rgb.slice(0, 3)];
+    }
+    if (gl.getError() || !/^[0-9a-f]{16}$/.test(sprite_hash)) throw Error(`WebGL error or bad sprite hash ${sprite_hash}`);
+    return out;
+}; }"##
+fn Page.shot(mut p: Page, name: str, ticks: u64 = 0, mode: str = "") -> std.json.Value needs { std.sys.Host } fails { Fault } {
+    let seen = p.run("return shot(...arg)", list([count(ticks), text(mode)]))?
+    let _ = p.look(name)?
+    seen
+}
+priv fn channels(v: std.json.Value, key: str) -> Rgb { let c = [x.as_i64() ?? -999 for x in items(at(v, key))]; if c.len() == 3 { Rgb { r: c[0], g: c[1], b: c[2] } } else { Rgb { r: -999, g: -999, b: -999 } } }
+priv fn same(a: std.json.Value, b: std.json.Value, keys: str, says: str) fails { Fault } { ensure(some_of(a, keys) == some_of(b, keys), "$says: ${a.encode()}\n  and ${b.encode()}")? }
+priv fn differ(a: std.json.Value, b: std.json.Value, keys: str, says: str) fails { Fault } { for k in keys.split(" ") { ensure(at(a, k) != at(b, k), "$says: the same $k in ${a.encode()}")? } }
+
+@tag("program")
+@tag("host")
+test "host: Sunfin draws its sprites in order and is won and lost with the mouse" {
+    provide { std.sys.Host } { in_browser("sunfin", "dist/sunfin.html", .Sunfin)? }
+}
+priv fn sunfin(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    p.b.init(SPRITES, .Null)?
+    p.open("#manual")?
+    let _ = p.run("window.points = { center: [210,194], margin: [20,30], tail: [162,178], mirroredEye: [822,202] }")?
+    let start = p.shot("start")?
+    let hidden = p.shot("hidden", 0, "hide")?
+    let reversed = p.shot("reversed", 0, "reverse")?
+    expects(start, "{'center':[255,171,18],'mirroredEye':[255,255,255]}")?
+    same(start, hidden, "game sprite_hash", "A hidden sprite changed the game")?
+    same(start, reversed, "game sprite_hash", "The order changed the game")?
+    ensure(channels(hidden, "center").r < 200, hidden.encode())?
+    // 60% glow × the centre texel's 238/255 coverage, now over opaque orange.
+    ensure(channels(reversed, "center").gap(Rgb { r: 255, g: 208, b: 67 }) <= 2, reversed.encode())?
+    // A white rectangle with edges exactly at the sample centres, y=178.5 and 194.5.
+    let bounds = p.shot("bounds", 0, "bounds")?
+    expects(bounds, "{'tail':[255,255,255]}")?
+    same(bounds, hidden, "center", "The lower edge is inside")?
+    same(p.shot("restored")?, start, "tick hash sprite_hash game center margin tail mirroredEye", "A corrupted draw left a trace")?
+    let before = p.shot("before-tail", 4)?
+    let after = p.shot("after-tail", 1)?
+    expects(after, "{'tail':[69,29,67]}")?
+    differ(before, after, "tail sprite_hash", "The tail did not move")?
+
+    p.click(164.0, 160.0)? // The transparent corner of the first fish.
+    expects(p.game(1)?, "{'score':0}")?
+    p.click(218.0, 196.0)?
+    expects(p.shot("catch", 1)?, "{'game':{'score':1}}")?
+    p.click(550.0, 196.0)?
+    expects(p.shot("sting", 1)?, "{'game':{'phase':'lost'}}")?
+    p.press("r")?
+    let fresh = at(start, "game")
+    ensure(p.game(1)? == fresh, "R did not restart")?
+    for (x, y) in [(208.0f64, 192.0f64), (856.0f64, 208.0f64), (592.0f64, 320.0f64), (340.0f64, 452.0f64), (984.0f64, 484.0f64)] { p.click(x, y)?; let _ = p.step(1)? }
+    expects(p.shot("won")?, "{'game':{'phase':'won'}}")?
+    let buttons = [b.clone() for b in p.b.buttons()? if b.name == "Play again"]
+    ensure(buttons.len() == 1, "${buttons.len()} buttons to play again")?
+    p.b.press(buttons[0])?
+    ensure(p.game(1)? == fresh, "Play again did not restart")?
+    p.resize(960, 720)?
+    expects(p.shot("fitted")?, "{'margin':[11,21,48]}")?
+    p.click(156.0, 234.0)?
+    expects(p.game(1)?, "{'score':1}")?
+    expects(p.game(599)?, "{'phase':'lost'}")?
+    let _ = p.run("check($('#menu-title').textContent === 'Time’s up!', $('#menu-title').textContent)")?
+    p.press("r")?
+    let _ = p.step(1)?
+    p.resize(1280, 720)?
+    let reset = p.shot("before-reset")?
+    same(reset, start, "center sprite_hash", "The size changed the sprites")?
+    ensure(p.shot("after-reset", 0, "reset")? == reset, "A restored context draws something else")?
+    // One draw of every sprite per frame, no upload and no render target.
+    let _ = p.run(r##"
+        b.advance(12);
+        let draws = 0, uploads = 0, least = 1e9;
+        for (const method of ["drawArrays", "drawElements", "drawArraysInstanced", "drawElementsInstanced", "texImage2D"]) {
+            const call = gl[method].bind(gl);
+            gl[method] = (...args) => {
+                if (method === "texImage2D") uploads++; else draws++;
+                if (method === "drawArraysInstanced") least = Math.min(least, args[3]);
+                call(...args);
+            };
+        }
+        for (let i = 1; i <= 120; i++) { b.advance(1); check(draws === i, `${draws} draws in ${i} frames`); }
+        check(!uploads && least >= 1000 && least < 1e9 && !gl.getError() && !Object.keys(b.targets()).length, { uploads, least, targets: b.targets() });"##)?
+}
+
+@tag("program")
+@tag("host")
+test "host: Sunfin clips its sprites over a 3D scene, also after a reset" {
+    provide { std.sys.Host } { in_browser("mixed", "dist/sunfin.html", .Mixed)? }
+}
+/// A file as a packed page holds it.
+priv fn mounted(deflate: bool, bytes: [u8]) -> std.json.Value { text(std.enc.base64_str(if deflate { std.compress.deflate.deflate_zlib_level(bytes, 3) } else { bytes.to_vec() }, std.enc.Base64.Standard)) }
+priv fn sunfin_mixed(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    // The exact same offline game with the two-colour wall of the renderer tests.
+    // Only the mounted files change: the Wasm, the host and the CSS stay.
+    on_disk(try light_chart(p.dir))?
+    let scene = quoted("{'blood3d':1,'name':'Sunfin','nodes':[${model("wall", "0,0,0", "wall")}],$PLAIN_WORLD,$NIGHT,${view("0,1,7", "0,1,0", "'ortho':1")}}")
+    let page = std.text.from_utf8_lossy(p.html)
+    let mark = "<script type=\"application/json\" id=\"b3d-bundle\">"
+    let from = (page.find(mark) ?? page.len()) + mark.len()
+    ensure(from < page.len(), "Expected a single-file Sunfin build")?
+    let rest = page[from..page.len()].clone()
+    let end = rest.find("</script>") ?? 0
+    let bundle = js(rest[0..end])
+    let deflate = at(bundle, "deflate").as_bool() == .Some(true)
+    let files = obj().put(word(bundle, "scene"), mounted(deflate, std.bytes.of_str(scene.encode()))).put("wall.glb", mounted(deflate, on_disk(try std.sys.Fs.read("${p.dir}/wall.glb"))?)).done()
+    bundle = replaced(bundle, obj().put("files", replaced(at(bundle, "files"), files)).done())
+    p.html = std.bytes.of_str("${page[0..from]}${bundle.encode()}${rest[end..rest.len()]}")
+
+    p.b.init(SPRITES, .Null)?
+    p.open("#manual")?
+    p.resize(640, 360)?
+    let _ = p.run("window.points = { red: [230,308], green: [410,308], fish: [426,104], gap: [6,84], edge: [6,85], above: [14,77], left: [13,78], corner: [14,78], stripe: [7,106] }")?
+    let every = "tick hash sprite_hash game red green fish gap edge above left corner stripe"
+    let mixed = p.shot("mixed")?
+    let board = p.shot("board-only", 0, "no-sprites")?
+    let fish = p.shot("fish-only", 0, "no-board")?
+    for frame in [mixed.clone(), board.clone()] {
+        // The same split paint and UV1 light as in webgl_tests.blood.
+        let (red, green) = (channels(frame, "red"), channels(frame, "green"))
+        ensure((red.r - 198).abs() <= 4 && std.num.max(red.g, red.b) < 5 && (green.g - 106).abs() <= 4 && std.num.max(green.r, green.b) < 5, frame.encode())?
+    }
+    ensure(channels(board, "fish").g > 100 && channels(board, "fish").r < 5 && channels(fish, "red").r < 5 && channels(fish, "green").g < 5, "${board.encode()}, ${fish.encode()}")?
+    expects(mixed, "{'fish':[255,171,18]}")?
+    same(fish, mixed, "fish", "The board shows through the fish")?
+    same(p.shot("mixed-repeat")?, mixed, every, "The second draw differs")?
+    same(p.shot("mixed-reset", 0, "reset")?, mixed, every, "A restored context draws something else")?
+    same(p.shot("mixed-redraw")?, mixed, every, "The draw after a reset differs")?
+    // First fish starts at (-5.25,34), scaled 1.25 × 1.75. These adjacent
+    // pixel centres address transparent (6,4) and opaque (6,5) in its frame.
+    // The corner lands on both boundaries of texel (10,3). At y=106.5,
+    // row 11 replaces row 10. Both are opaque.
+    expects(mixed, "{'edge':[69,29,67],'corner':[69,29,67],'stripe':[255,219,181]}")?
+    for key in ["gap", "left", "above"] { ensure(at(mixed, key) != at(mixed, "corner"), "$key is inside: ${mixed.encode()}")? }
+    p.click(6.5, 84.5)?
+    let miss = p.shot("mixed-miss", 1)?
+    expects(miss, "{'game':{'score':0}}")?
+    same(miss, mixed, "edge fish", "A miss changed the fish")?
+    p.click(6.5, 85.5)?
+    let caught = p.shot("mixed-catch", 1)?
+    expects(caught, "{'game':{'score':1}}")?
+    differ(caught, mixed, "edge", "The caught fish is still there")?
+    same(caught, mixed, "red green", "A catch changed the board")?
+}
+
+@tag("program")
+@tag("host")
+test "host: Sunfin catches a fish in the live loop" {
+    provide { std.sys.Host } { in_browser("sunfin-live", "dist/sunfin.html", .SunfinLive)? }
+}
+priv fn sunfin_live(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    p.open("")?
+    let _ = p.run("await until('5 ticks', () => b.tell().tick > 5)")?
+    p.press("r")?
+    let _ = p.run("const { tick } = b.tell(); await until('another tick', () => b.tell().tick > tick)")?
+    p.click(218.0, 196.0)?
+    let _ = p.run("await until('a catch', () => b.tell().game.score === 1, 5000)")?
+    let _ = p.look("live")?
+}
+
+/// tools/web-checks.mjs also serves the Playwright tests of games. Here it runs inside the page, with the page itself
+/// in place of Playwright's.
+fn Page.web_check(mut p: Page, call: str, ldr: bool) needs { std.sys.Host } fails { Fault } {
+    let checks = std.text.from_utf8_lossy(on_disk(try std.sys.Fs.read("tools/web-checks.mjs"))?).replace("import assert from \"node:assert/strict\";", "").replace("export async", "async")
+    let _ = p.b.evaluate("async () => { const process = { env: { B3D_LDR: $ldr } }, page = { evaluate: async (f, arg) => f(arg) }; ${r##"
+        const plain = v => JSON.stringify(v), fails = (says, stack = Error().stack) => { throw Error(`${says}\n${stack}`); };
+        const assert = { ok: (v, says) => v || fails(says ?? `${v}`), equal: (a, b) => a === b || fails(`${plain(a)} is not ${plain(b)}`), deepEqual: (a, b) => plain(a) === plain(b) || fails(`${plain(a)} is not ${plain(b)}`) };
+        "##} $checks
+        const recovered = $call; if (recovered === 'unsupported') throw Error('No context recovery'); }", .Null, p.b.within(300))?
+}
+
+@tag("program")
+@tag("probe")
+test "host: the probe game keeps its lens, water, effects and progress" {
+    provide { std.sys.Host } { in_browser("probe", std.sys.Env.var("B3D_PROBE_PAGE") ?? "dist/probe.html", .Probe)? }
+}
+priv fn probe(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    let ldr = std.sys.Env.var_non_empty("B3D_LDR").is_some()
+    p.open("#manual")?
+    let start = word(p.step(0)?, "hash")
+    let _ = p.run("check($('#hud-stats small').innerText === 'Energy', $('#hud-stats small').innerText)")?
+    for (w, h) in [(800u64, 450u64), (1280u64, 720u64)] {
+        p.resize(w, h)?
+        // Ultra supersamples both sizes.
+        let _ = p.run(r##"b.advance(0, true);
+            const [w, h] = b.targets()[2], r = $("#hud-stats small").getBoundingClientRect();
+            check(w === 2*innerWidth && h === 2*innerHeight, `${w} x ${h}`);
+            check(r.width && r.x >= 0 && r.right <= innerWidth && r.y >= 0 && r.bottom <= innerHeight, r);"##)?
+    }
+    p.web_check("await checkPresets(page)", ldr)?
+    let lens = "#hud-buttons button[data-key=\"102\"]"
+    p.b.move_to(quoted("[50,180]"))?
+    let _ = p.run("check(!$(arg).checkVisibility({ visibilityProperty: true, opacityProperty: true }), 'The note shows without focus')", text("$lens small"))?
+    p.press("Tab")?
+    let _ = p.run("$(arg).focus(); await until('the note', () => $(arg + ' small').checkVisibility({ visibilityProperty: true }))", text(lens))?
+    let place = p.centre(lens)?
+    p.b.move_to(place)?
+    expects(p.game(1)?, "{'hover':102,'focused':true}")?
+    // A track above f32's exact integer range must survive the Wasm bridge.
+    let _ = p.run(r##"
+        const box = s => $(s).getBoundingClientRect(), full = box(".wbar:not([data-track])"), mark = `.wbar.marked[data-track="${0xffffffe1}"]`;
+        const bar = box(mark), leader = box(mark + " b");
+        check(bar.width === full.width/2 && bar.bottom < full.y, { bar, full });
+        check(leader.height > 0 && Math.abs(leader.bottom - full.y - full.height/2) < 1, { leader, full });"##)?
+    p.b.click(place)?
+    let pool = p.step(2)?
+    expects(pool, "{'game':{'focused':false}}")?
+    ensure(word(pool, "hash") != start, "The lens changed nothing")?
+    let _ = p.run("check(!$('.wbar[data-track]'), 'A bar stayed')")?
+    p.web_check("await checkWater(page)", ldr)?
+    p.web_check("await checkAuto(page)", ldr)?
+    // Real input still hits the plane's centre after Auto has changed resolution.
+    p.click(640.0, 360.0)?
+    p.web_check("await checkImpact(page, { x: 640, y: 360, ticks: 12 })", ldr)?
+    let fired = p.game(0)?
+    expects(fired, "{'clicks':1}")?
+    for n in items(at(fired, "at")) { ensure(as_num(n).abs() < 0.001, fired.encode())? }
+    // A repeated game sees the button under the player's pointer.
+    p.b.move_to(quoted("[50,180]"))?
+    let _ = p.run("b.share.start()")?
+    p.b.move_to(place)?
+    let _ = p.run(r##"await until("the hover", () => b.tell().game.hover === 102);
+        const tape = b.share.stop();
+        b.advance(1);
+        const away = b.tell().game.hover;
+        b.share.repeat({ ticks: tape.ticks, tape: tape.log });
+        check(away === 0 && b.tell().game.hover === 102, `${away}, ${b.tell().game.hover}`);
+        const kept = Object.keys(localStorage).filter(k => k === "blood-3d.test" || k.startsWith("blood-3d.save."));
+        check(!kept.length, kept);"##)?
+    p.open("#manual&save")?
+    expects(p.game(0)?, "{'restored':false}")?
+    p.click(640.0, 360.0)?
+    expects(p.game(1)?, "{'clicks':1}")?
+    p.open("#manual&save")?
+    expects(p.game(0)?, "{'restored':true}")?
+}

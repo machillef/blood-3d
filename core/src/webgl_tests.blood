@@ -1,0 +1,955 @@
+/// Pixel probes for the WebGL2 passes, through `b3d-pack` and `blood-3d capture`. Every test here has the tags "program"
+/// and "webgl": tools/verify --webgl builds what they need and runs them, --smoke those with the tag "smoke".
+/// They choose the browser as `capture` does. The thresholds are for software WebGL. B3D_SMOKE_DIR keeps the pictures.
+namespace b3d
+
+const STARTER: str = "dist/starter.html"
+const PLAIN_WORLD: str = "'floor':{'show':false},'environment':{'zenith':'#000000','horizon':'#000000','ambient':0,'bloom':0,'contact':0,'haze':0,'clouds':0,'probe':1}"
+/// One degree in radians.
+const DEGREE: f64 = 0.017453292519943295
+const NIGHT: str = "'sun':{'intensity':0}"
+fn view(eye: str, target: str, lens: str) -> str { "'camera':{'eye':[$eye],'target':[$target],$lens}" }
+
+fn web_bench(name: str) -> Bench needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let b = bench()?
+    let shots = b.vars.get("B3D_SMOKE_DIR") ?? ""
+    if shots != "" {
+        b.clear()
+        b.dir = "$shots/$name"
+        std.sys.Fs.make_dir_all(b.dir)?
+        b.scene = "${b.dir}/s.json"
+        b.dir = std.sys.Fs.resolve(b.dir)?
+    }
+    // The packer takes this along. The HUD of Starter would cover the studies.
+    std.sys.write_text("${b.dir}/hud.css", "#hud {display:none}")?
+    b
+}
+fn Bench.finish(b: Bench) needs { std.sys.Fs } { if (b.vars.get("B3D_SMOKE_DIR") ?? "") == "" { b.clear() } }
+
+/// Packs the scene of the bench for the Starter game. Returns what it said.
+fn Bench.pack(b: Bench, out: str, scene: str = "", ok: bool = true) -> str needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let o = run_to_end(b.words("build/b3d-pack", ["build/starter.wasm", if scene == "" { b.scene.clone() } else { scene.clone() }, "${b.dir}/$out"]))?
+    std.test.assert_msg((exit_code(o) == 0) == ok, "b3d-pack: ${o.stdout}${o.stderr}")
+    "${o.stdout}${o.stderr}"
+}
+/// A light study. Starter has six actors of its own, which wait behind the camera.
+fn Bench.study(b: Bench, members: str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let v = quoted("{$members}")
+    std.test.assert_msg(!v.is_null(), members)
+    let nodes = [quoted("{'id':'$id','position':[0,0,-16]}") for id in "hero hunter gem-0 gem-1 gem-2 gem-3".split(" ")]
+    for n in items(at(v, "nodes")) { nodes.push(n.clone()) }
+    let plain = quoted("{'blood3d':1,'name':'Light study',$PLAIN_WORLD}")
+    let world = replaced(at(plain, "environment"), at(v, "environment"))
+    let scene = replaced(replaced(plain, v), obj().put("nodes", list(nodes)).put("environment", world).done())
+    std.sys.write_text(b.scene, scene.encode())?
+    let _ = b.pack("study")?
+}
+/// Captures `page` into a folder of the bench. The last words are options, and hold no spaces.
+fn Bench.capture(b: Bench, page: str, into: str, options: str, ok: bool = true) -> std.json.Value needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let args: Vec<str> = ["capture", page.clone(), if into == "" { b.dir.clone() } else { "${b.dir}/$into" }]
+    for w in split_line(options) { args.push(w.clone()) }
+    b.raw(args, "", ok)?
+}
+fn Bench.png(b: Bench, name: str) -> Picture needs { std.sys.Fs } fails { std.sys.IoError, image.Error } { Picture { png: image.decode(std.sys.Fs.read("${b.dir}/$name")?, image.Caps.default())? } }
+fn Bench.report(b: Bench, into: str = "") -> std.json.Value needs { std.sys.Fs } fails { std.sys.IoError } { js(std.text.from_utf8_lossy(std.sys.Fs.read("${b.dir}/${into}report.json")?)) }
+/// The study in the browser. `see` is a clip, or the subjects to inspect after "inspect ".
+fn Bench.web(b: Bench, members: str, size: str, see: str, quality: str = "high", view: str = "lit") -> Picture needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, image.Error } {
+    b.study(members)?
+    let what = if see.starts_with("inspect ") { "--$see" } else { "--clip $see" }
+    let _ = b.capture("${b.dir}/study.html", "", "--quality $quality --views $view --size $size $what")?
+    b.png("$view-0000.png")?
+}
+fn Bench.subjects(b: Bench) -> Vec<std.json.Value> needs { std.sys.Fs } fails { std.sys.IoError } { items(at(at(at(b.report()?, "frames").at(0) ?? .Null, "coverage"), "subjects")) }
+
+fn box(id: str, place: str, size: str, more: str) -> str { "{'id':'$id','position':[$place],'shape':{'kind':'box','size':[$size]}$more}" }
+fn slab(id: str, place: str, size: str, more: str) -> str { "{'id':'$id','position':[$place],'shape':{'kind':'box','size':[$size],'bevel':0}$more}" }
+fn model(id: str, place: str, file: str, more: str = "") -> str { "{'id':'$id','position':[$place],'shape':{'kind':'model','file':'$file.glb'}$more}" }
+fn commas(parts: [str]) -> str { std.text.join(parts.to_vec(), ",") }
+fn near_to(got: f64, want: f64, delta: f64, says: str = "") needs { std.test.Asserts } { std.test.assert_msg((got - want).abs() <= delta, "$got is not within $delta of $want $says") }
+
+@tag("program")
+@tag("webgl")
+@tag("smoke")
+test "webgl: the AgX atlas keeps its orientation, exposure and view changes" {
+    provide { std.sys.Host } {
+        let b = web_bench("agx")?
+        defer b.finish()
+        // Each channel reports its grid coordinate in display codes. The
+        // blue axis crosses tile rows; PNG scanlines start at the top.
+        b.study("'nodes':[${box("patch", "0,-0.5,0", "1,1,0.1", ",'material':{'glow':'#ff8040','strength':3}")}],$NIGHT,'environment':{'look':'neutral'},${view("0,0,4", "0,0,0", "'ortho':1")}")?
+        std.sys.write_text(b.scene, std.sys.Fs.read_text(b.scene)?.replace("\"look\":\"neutral\"", "\"look\":\"agx\"").replace("\"zenith\":\"#000000\",\"horizon\":\"#000000\",", ""))?
+        let atlas = "${b.dir}/cube.png"
+        let with: fn(Bench, str) -> Bench = { b, path => let c = b.clone(); c.vars.insert("B3D_AGX", path.clone()); c }
+        std.sys.Fs.write(atlas, paint(8, 8) { x, y => [x.to_u8(), y.to_u8(), 0] })?
+        for (path, reason) in [("", "B3D_AGX"), (atlas.clone(), "512 x 512")] {
+            let says = with(b, path).pack("study", "", false)?
+            std.test.assert_msg(says.contains(reason), says)
+        }
+        std.sys.write_text("${b.dir}/trials.json", r#"[{"environment":{"look":"agx"}}]"#)?
+        let _ = with(b, "").pack("plain", "games/starter/scene.json")?
+        let missing = b.capture("${b.dir}/plain.html", "missing", "--size 320x180 --relight ${b.dir}/trials.json", false)?
+        std.test.assert_msg(missing.encode().contains("B3D_AGX"), missing.encode())
+        assert(!std.sys.Fs.exists("${b.dir}/missing/lit-0000-light-1.png")?)
+
+        std.sys.Fs.write(atlas, paint(512, 512) { x, y => [(4 * (x % 64)).to_u8(), (4 * (63 - y % 64)).to_u8(), (4 * (x / 64 + 8 * (7 - y / 64))).to_u8()] })?
+        let _ = with(b, atlas).pack("study")?
+        assert(std.sys.Fs.read("${b.dir}/study/art/agx-srgb.png")? == std.sys.Fs.read(atlas)?)
+        let changes = "'look':'filmic'||'exposure':2|'saturation':0|'contrast':1.3|'warmth':1|'look':'neutral'|".split("|")
+        std.sys.write_text("${b.dir}/trials.json", quoted("[${commas(["{'environment':{$c}}" for c in changes])}]").encode())?
+        let _ = b.capture("${b.dir}/study.html", "", "--size 320x180 --quality high --no-hud --clip 156,86,8,8 --relight ${b.dir}/trials.json")?
+        let seen: Vec<Rgb> = []
+        for i in 0u64..9 { seen.push(b.png(if i == 0 { "lit-0000.png" } else { "lit-0000-light-$i.png" })?.at(4, 4)) }
+        let base = seen[0]
+        for (c, exposure) in [(base, 1.0f64), (seen[3], 2.0f64)] {
+            for (code, linear) in [(c.r, 1.0f64), (c.g, 0.21586f64), (c.b, 0.05127f64)] {
+                let light = linear * 3.0 * exposure
+                near_to(code.to_f64(), 252.0 * (light / (1.9 + light)).sqrt(), 3.0)
+            }
+        }
+        assert(base.gap(seen[2]) == 0 && base.gap(seen[8]) == 0)
+        over(std.num.min((base.r - seen[1].r).abs(), (base.r - seen[7].r).abs()), 8, "filmic and neutral")
+        under(seen[4].most() - seen[4].least(), 2, "grey")
+        over(seen[5].r, base.r + 5, "contrast")
+        over(seen[6].r, base.r + 3, "warmth")
+        under(seen[6].b, base.b - 3, "warmth")
+        let _ = b.capture("${b.dir}/study.html", "fixed", "--size 320x180 --quality low --ldr --no-hud --clip 156,86,8,8")?
+        assert(word(b.report("fixed/")?, "colorBuffer") == "ldr")
+        near(b.png("fixed/lit-0000.png")?.at(4, 4).gap(base), 0, 3)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+@tag("smoke")
+test "webgl: GLB vertex colour scales the linear base once" {
+    provide { std.sys.Host } {
+        let b = web_bench("tint")?
+        defer b.finish()
+        board("${b.dir}/tint.glb", Board { images: [paint(4, 4) { _, _ => grey(128) }], colour: [0.25, 0.5, 1.0], material: "'pbrMetallicRoughness':{'baseColorFactor':[0.8,0.8,0.8,1],'baseColorTexture':{'index':0}}" })?
+        let c = b.web("'nodes':[${model("tint", "0,0,0", "tint")}],$NIGHT,${view("0,1,5", "0,1,0", "'ortho':2")}", "640x360", "316,176,8,8", "high", "albedo")?.at(4, 4)
+        // The diagnostic view uses a 2.2 power after the material multiply.
+        for (code, factor) in [(c.r, 0.25f64), (c.g, 0.5f64), (c.b, 1.0f64)] { near_to(code.to_f64(), 255.0 * (0.21586 * 0.8 * factor).pow(1.0 / 2.2), 2.0) }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+@tag("smoke")
+test "webgl: a black world has no solar reflection under a blocker" {
+    provide { std.sys.Host } {
+        let b = web_bench("blocker")?
+        defer b.finish()
+        // The oblique sun reflects toward the camera. A small opaque box
+        // covers only the middle of the glossy receiver's reflected light.
+        let row = b.web("'nodes':[${box("plate", "0,0,0", "4,3,0.1", ",'material':{'color':'#ffffff','metallic':1,'roughness':0.48}")},${box("blocker", "0.7,0,0.75", "0.55,2,0.1", "")}],${view("-4,0,4", "0,0,0.05", "'ortho':1")},'sun':{'azimuth':45,'elevation':2,'intensity':3,'color':'#ffffff','size':1}", "640x360", "240,120,160,4")?.row(2)
+        under(top([c.most() for c in row[65..95]]), 3)
+        over(std.num.min(row[5].r, row[155].r), 180)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+@tag("smoke")
+test "webgl: a relight cannot publish the previous frame when packing fails" {
+    provide { std.sys.Host } {
+        let b = web_bench("relight")?
+        defer b.finish()
+        // A hidden room may share fill slots. The scene and the edit are
+        // both valid separately; the error only surfaces on the trial draw.
+        let scene = js(std.sys.Fs.read_text("games/starter/scene.json")?)
+        let nodes = items(at(scene, "nodes"))
+        nodes.push(quoted("{'id':'room','hidden':true}"))
+        nodes.push(quoted("{'id':'lamp','parent':'room'}"))
+        let fills = ["{'id':'fill-$i','shadows':false}" for i in 0u64..23]
+        let lights = quoted("[${commas(fills)},{'id':'cold','parent':'lamp'},{'id':'warm','parent':'lamp','shadows':false}]")
+        std.sys.write_text(b.scene, replaced(scene, obj().put("nodes", list(nodes)).put("lights", lights).done()).encode())?
+        let _ = b.pack("rooms")?
+        std.sys.write_text("${b.dir}/trials.json", r#"[{"sun":{"intensity":0}},{"nodes":[{"id":"room","hidden":false}]}]"#)?
+        let says = b.capture("${b.dir}/rooms.html", "", "--size 320x180 --quality high --relight ${b.dir}/trials.json", false)?.encode()
+        std.test.assert_msg(says.contains("at most 24 light slots, 25 required"), says)
+        assert(at(b.report()?, "incomplete").as_bool() == .Some(true))
+        assert(std.sys.Fs.read("${b.dir}/lit-0000.png")? != std.sys.Fs.read("${b.dir}/lit-0000-light-1.png")?)
+        assert(!std.sys.Fs.exists("${b.dir}/lit-0000-light-2.png")?)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: thin bright wires keep their coverage on a shallow diagonal" {
+    provide { std.sys.Host } {
+        let b = web_bench("wires")?
+        defer b.finish()
+        // One metre spans 100 pixels. Each wire crosses many pixel phases
+        // along its length. Normalize against the broad wire's interior
+        // so the test measures coverage independently of the tone curve.
+        let wires = [(1.0f64, 6.0f64), (1.3f64, 9.0f64), (12.0f64, 5.0f64)]
+        let nodes: Vec<str> = []
+        for i in 0..wires.len() {
+            let (width, angle) = wires[i]
+            nodes.push(slab("wire$i", "${i.to_f64() - 1.0 + 1.4 * (angle * DEGREE).tan()},-1.4,0", "${width / 100.0},3.4,0.05", ",'rotation':[0,0,$angle],'material':{'glow':'#ffffff','strength':1.8}"))
+        }
+        let p = b.web("'nodes':[${commas(nodes)}],$NIGHT,${view("0,0,5", "0,0,0", "'ortho':1.2")}", "400x240", "50,40,300,160")?
+        let (black, white) = (p.at(0, 80).r, p.at(250, 80).r)
+        over(white - black, 150)
+        for i in 0..wires.len() {
+            let (width, angle) = (wires[i].0, wires[i].1 * DEGREE)
+            let half = 0.5 * width / angle.cos()
+            let (error, coverage) = (0.0f64, 0.0f64)
+            for y in 0u64..160 {
+                let center = 50.0 + i.to_f64() * 100.0 + (y.to_f64() - 79.5) * angle.tan()
+                for x in center.to_u64() - 9..center.to_u64() + 10 {
+                    let actual = (p.at(x, y).r - black).to_f64() / (white - black).to_f64()
+                    // At this angle the horizontal overlap at mid-row
+                    // approximates the covered area of a square pixel.
+                    let expected = ((x.to_f64() + 1.0).min(center + half) - x.to_f64().max(center - half)).max(0.0)
+                    error += (actual - expected) * (actual - expected)
+                    coverage += actual
+                }
+            }
+            near_to(coverage / 160.0, 2.0 * half, 0.16, "wire $i")
+            assert((error / 160.0).sqrt() < (if i == 0 { 0.27 } else { 0.19 }))
+        }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: software cannot satisfy a request for hardware" {
+    provide { std.sys.Host } {
+        let b = web_bench("hardware")?
+        defer b.finish()
+        b.vars.insert("B3D_SOFTWARE", "1")
+        b.vars.insert("B3D_GPU", "ffff:ffff")
+        b.vars.insert("B3D_HEADED", "")
+        let says = b.capture(STARTER, "", "--states", false)?.encode()
+        std.test.assert_msg(says.contains("Hardware WebGL2 unconfirmed"), says)
+        let report = b.report()?
+        expect_json(report, "{'incomplete':true,'gpu':{'hardware':false}}")
+        assert(word(report, "renderer").contains("SwiftShader"))
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: shallow steps have the same coverage at every brightness" {
+    provide { std.sys.Host } {
+        let b = web_bench("steps")?
+        defer b.finish()
+        // The right edge crosses an integer column every four rows. On
+        // rows 0 and 3 the closest turn lies 1.5 px away and the other is
+        // at 2.5 px, exactly halfway through the bilinear search footprint.
+        let angle = 0.25f64.atan()
+        let nodes: Vec<str> = []
+        let levels = ["0.23", "0.45", "0.82", "1.4", "2.4"]
+        for i in 0..levels.len() {
+            let x = i.to_f64() - 2.0
+            nodes.push(slab("back$i", "$x,-1.5,-0.2", "1,3,0.05", ",'material':{'glow':'#ffffff','strength':${0.009 * (i.to_f64() + 1.0)}}"))
+            nodes.push(slab("step$i", "${x + 0.35},-1.4,0", "${0.24 * angle.cos()},3.4,0.05", ",'rotation':[0,0,${angle / DEGREE}],'material':{'glow':'#ffffff','strength':${levels[i]}}"))
+        }
+        let p = b.web("'nodes':[${commas(nodes)}],$NIGHT,${view("0,0,5", "0,0,0", "'ortho':1.2")}", "500x240", "0,40,500,160")?
+        for i in 0..levels.len() {
+            for y in 0u64..160 {
+                if y % 4 != 0 && y % 4 != 3 { continue }
+                let x = 42 + i * 100 + y / 4
+                let (dark, bright) = (p.at(x + 10, y).r, p.at(x - 10, y).r)
+                near_to((p.at(x, y).r - dark).to_f64() / (bright - dark).to_f64(), if y % 4 == 0 { 0.125 } else { 0.875 }, 0.03, "level ${levels[i]}, row $y")
+            }
+        }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: silhouettes do not accumulate or cover visible actors" {
+    provide { std.sys.Host } {
+        let b = web_bench("silhouettes")?
+        defer b.finish()
+        for quality in ["low", "high"] { check_silhouette(b.web(behind_wall([RED, RED, RED, RED, RED]), "200x120", "0,60,200,1", quality)?.row(0)) }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a silhouette with priority wins" {
+    provide { std.sys.Host } {
+        let b = web_bench("priority")?
+        defer b.finish()
+        for quality in ["low", "high"] {
+            check_priority(b.web(priority_wall(), "200x120", "inspect actor3,actor4", quality)?.row(60))
+            let seen = b.subjects()?
+            over(whole(seen[0], "visible", 0).to_i64(), 0)
+            expect_json(seen[1], "{'visible':0,'blockedBy':[{'node':'actor3','pixels':${whole(seen[1], "isolated", 0)}}]}")
+        }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a priority silhouette under the floor keeps its cutouts" {
+    provide { std.sys.Host } {
+        let b = web_bench("cutouts")?
+        defer b.finish()
+        // No ordinary marks. Only the solid can tint the floor. The cutout
+        // fails its alpha test and the glass belongs to a later pass.
+        board("${b.dir}/hole.glb", Board { material: "'alphaMode':'MASK','alphaCutoff':0.5,'pbrMetallicRoughness':{'baseColorFactor':[1,1,1,0.25]}" })?
+        let mark = "'silhouette':'#ff0000','silhouette_priority':true"
+        let row = b.web("'nodes':[${slab("solid", "-1.3,-1,0", "0.75,0.7,0.25", ",'material':{$mark}")},${model("cut", "0,-1.3,0", "hole", ",'scale':0.35,'material':{$mark}")},${slab("pane", "1.3,-1,0", "0.75,0.7,0.25", ",'material':{$mark,'opacity':0.5}")}],$NIGHT,'floor':{'show':true,'height':0},${view("0,4,6", "0,-0.8,0", "'fov':30")}", "240x120", "0,60,240,1")?.row(0)
+        over(top([c.r - c.g for c in row[0..100]]), 65)
+        under(top([c.r - c.g for c in row[100..240]]), 6)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: camera depth finds what covers an actor and leaves glass out" {
+    provide { std.sys.Host } {
+        let b = web_bench("coverage")?
+        defer b.finish()
+        for glass in [false, true] {
+            let p = b.web(behind_wall([RED, RED, RED, RED, RED], if glass { ",'opacity':0.5" } else { "" }), "200x120", "inspect actor0,actor3,actor4,wall")?
+            if glass { check_glass(p.row(60)) } else { check_silhouette(p.row(60)) }
+            let seen = b.subjects()?
+            let (behind, front, twice, wall) = (seen[0].clone(), seen[1].clone(), seen[2].clone(), seen[3].clone())
+            expect_json(front, "{'visible':1280,'visibleBox':[104,40,32,40],'target':[104,40,32]}")
+            expect_json(twice, "{'target':null,'blockedBy':[{'node':'actor3','pixels':1280}]}")
+            assert(twice.get_view("target").is_some())
+            expect_json(behind, "{'isolated':1280,'submitted':1,${if glass { "'fraction':1,'blockedBy':[],'status':'visible'" } else { "'fraction':0,'blockedBy':[{'node':'wall','pixels':1280}],'status':'occluded'" }}}")
+            assert(at(behind, "target").is_null() == !glass)
+            expect_json(wall, if glass { "{'opaqueParts':0,'status':'no_opaque_parts'}" } else { "{'opaqueParts':1,'status':'visible'}" })
+            under(whole(front, "readPixels", 200 * 120).to_i64(), 200 * 120 / 4)
+            near_to((at(at(front, "bounds"), "min").at(1) ?? .Null).as_f64() ?? 9.0, 0.0, 0.00005)
+            let mask = b.png(word(at(at(b.report()?, "frames").at(0) ?? .Null, "coverage"), "mask"))?
+            let own = std.text.lower(word(front, "maskColor"))
+            let same = [c for c in mask.all() if "#${std.enc.hex_str([c.r.to_u8(), c.g.to_u8(), c.b.to_u8()])}" == own]
+            assert(same.len() == 1280)
+        }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: the owner of a pixel is the actor that was drawn there" {
+    provide { std.sys.Host } {
+        let b = web_bench("owner")?
+        defer b.finish()
+        // Both actors write camera depth. At an exact tie the last opaque
+        // colour draw wins. Read the lit interior independently of the mask.
+        for (first, closer, winner) in [("red", "0", 1u64), ("green", "0", 0u64), ("red", "0.01", 0u64)] {
+            let red = slab("red", "0,0,$closer", "0.8,1,0.3", ",'material':{'glow':'#bb0000'}")
+            let green = slab("green", "0,0,0", "0.8,1,0.3", ",'material':{'glow':'#00bb00'}")
+            let c = b.web("'nodes':[${if first == "red" { "$red,$green" } else { "$green,$red" }}],$NIGHT,${view("0,0.5,5", "0,0.5,0", "'ortho':1.5")}", "200x120", "inspect red,green")?.at(100, 60)
+            over(if winner == 0 { c.r } else { c.g }, 120)
+            under(if winner == 0 { c.g } else { c.r }, 6)
+            let seen = b.subjects()?
+            expect_json(seen[winner], "{'visible':1280}")
+            expect_json(seen[1 - winner], "{'submitted':1,'status':'occluded','visible':0,'blockedBy':[{'node':'${word(seen[winner], "node")}','pixels':1280}]}")
+        }
+    }
+}
+
+fn Bench.starter_at_19(b: Bench) -> str needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    std.sys.write_text(b.scene, replaced(js(std.text.from_utf8_lossy(std.sys.Fs.read("games/starter/scene.json")?)), quoted("{'tick':19}")).encode())?
+    let _ = b.pack("start")?
+    "${b.dir}/start.html"
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: the hash of a capture names the page that was opened while a build replaced it" {
+    provide { std.sys.Host } {
+        let b = web_bench("replaced")?
+        defer b.finish()
+        let page = b.starter_at_19()?
+        std.sys.write_text("${b.dir}/relative.js", "window.manual = location.hash === '#manual';")?
+        let original = std.bytes.of_str(std.text.from_utf8_lossy(std.sys.Fs.read(page)?).replace("</head>", "<script src=\"relative.js\"></script><script>if (!window.manual) throw Error(\"context\")</script></head>"))
+        std.sys.Fs.write(page, original.clone())?
+        let next = std.sys.Fs.read(STARTER)?
+        std.sys.Fs.write("${b.dir}/next.html", next.clone())?
+        // Swap the build after fingerprinting, just before the real browser starts.
+        std.sys.write_text("${b.dir}/browser", "#!/bin/sh\nmv \"$${0%/*}/next.html\" \"$${0%/*}/start.html\"\nexec \"$$REAL_CHROME\" \"$$@\"\n")?
+        assert(exit_code(run_to_end(b.words("chmod", ["+x", "${b.dir}/browser"]))?) == 0)
+        b.vars.insert("REAL_CHROME", (try find_browser(b.vars)).ok() ?? "")
+        b.vars.insert("B3D_CHROME", "${b.dir}/browser")
+        let _ = b.capture(page, "", "--states")?
+        assert(std.sys.Fs.read(page)? == next)
+        expect_json(b.report()?, "{'htmlSha256':'${digest(original)}','bytes':${original.len()}}")
+        expect_json(at(b.report()?, "frames").at(0) ?? .Null, "{'tick':19}")
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a stuck page fails and closes the browser" {
+    provide { std.sys.Host } {
+        let b = web_bench("stuck")?
+        defer b.finish()
+        for script in ["for (;;);", "addEventListener('load', () => setTimeout(() => { for (;;); }))"] {
+            std.sys.write_text("${b.dir}/stuck.html", "<!doctype html><body><script>$script</script>")?
+            let says = b.capture("${b.dir}/stuck.html", "", "--states", false)?.encode()
+            std.test.assert_msg(says.contains("stopped responding"), says)
+        }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: an omission names the tick that the report shows" {
+    provide { std.sys.Host } {
+        let b = web_bench("omit")?
+        defer b.finish()
+        let page = b.starter_at_19()?
+        let run: fn(str, str) -> Vec<str> = { page, tick => ["capture", page.clone(), "", "--size", "320x180", "--states", "--keys", "2 a", "--at", "0,1,2", "--inspect", "hero", "--omit", "hero@$tick"] }
+        let args = run(page, "20")
+        args[2] = b.dir.clone()
+        let _ = b.raw(args)?
+        let frames = items(at(b.report()?, "frames"))
+        assert(frames.len() == 3)
+        for (i, submitted) in [(0u64, 3u64), (1u64, 0u64), (2u64, 3u64)] { expect_json(frames[i], "{'tick':${19 + i},'coverage':{'subjects':[{'submitted':$submitted}]}}") }
+        let args = run(page, "1")
+        args[2] = b.dir.clone()
+        assert(b.raw(args, "", false)?.encode().contains("--omit"))
+        assert(at(b.report()?, "incomplete").as_bool() == .Some(true))
+    }
+}
+
+@tag("program")
+@tag("webgl")
+@tag("smoke")
+test "webgl: matched captures compare what each left out" {
+    provide { std.sys.Host } {
+        let b = web_bench("matched")?
+        defer b.finish()
+        for node in ["hero", "hunter"] {
+            for (name, option) in [(node.clone(), "--without-actors"), ("drop-$node", "--omit $node@0")] {
+                let _ = b.capture(STARTER, name, "--size 320x180 --quality high --inspect $node $option")?
+            }
+        }
+        for (one, other, view, same) in [
+            ("hero", "hunter", "lit", true), ("hero", "hero", "absent", true), ("drop-hero", "drop-hero", "lit", true)
+            ("hero", "drop-hero", "lit", false), ("drop-hero", "drop-hunter", "lit", false), ("hero", "hunter", "absent", false)
+        ] {
+            let o = run_to_end(b.words("python3", ["tools/compare-frames.py", "--matched", "--art", "${b.dir}/$one", "${b.dir}/$other", "--view", view.clone()]))?
+            std.test.assert_msg((exit_code(o) == 0) == same, "$one and $other, $view: ${o.stdout}${o.stderr}")
+            if same { expect_json(js(o.stdout), "{'settingsChecked':true}") } else { std.test.assert_msg(o.stderr.contains("matching omit"), o.stderr) }
+        }
+    }
+}
+
+fn Bench.play12(b: Bench, page: str, options: str) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let args: Vec<str> = ["capture", page.clone(), b.dir.clone(), "--size", "480x270", "--quality", "high", "--keys", "12 a", "--at", "10,11,12"]
+    for w in options.split(" ") { args.push(w.clone()) }
+    let _ = b.raw(args)?
+    b.report()?
+}
+/// The parts of `v` for these keys, to compare two objects.
+fn some_of(v: std.json.Value, keys: str) -> str { std.text.join([at(v, k).encode() for k in keys.split(" ")], " ") }
+
+@tag("program")
+@tag("webgl")
+@tag("smoke")
+test "webgl: leaving an actor out for one tick changes the pixels and nothing else" {
+    provide { std.sys.Host } {
+        let b = web_bench("one-tick")?
+        defer b.finish()
+        let clean = b.play12(STARTER, "--pace 3")?
+        expect_json(at(clean, "profile"), "{'queryFree':true,'animationMs':{'n':3}}")
+        assert(at(at(clean, "profile"), "motionGpuMs").is_null())
+        let started = at(clean, "startupMs")
+        assert((at(started, "ready").as_f64() ?? 0.0) >= (at(started, "firstDraw").as_f64() ?? 1.0e9))
+        let paired = b.play12(STARTER, "--inspect hero --without-actors")?
+        // Move a solid HUD panel over the hero. Both the simulation and the
+        // depth pass still see the actor, but none of its pixels reach the player.
+        let panel = "<style>#hud::after{content:'';position:fixed;inset:152px auto auto 192px;width:56px;height:56px;background:#204060;z-index:99}</style></head>"
+        std.sys.write_text("${b.dir}/panel.html", std.text.from_utf8_lossy(std.sys.Fs.read(STARTER)?).replace("</head>", panel))?
+        let covered = b.play12("${b.dir}/panel.html", "--inspect hero --without-actors")?
+        for i in 0u64..3 {
+            let frame = at(covered, "frames").at(i) ?? .Null
+            let area = [x.as_u64() ?? 0 for x in items(at(at(at(frame, "coverage"), "subjects").at(0) ?? .Null, "visibleBox"))]
+            for name in ["lit-000$i.png", word(frame, "withoutActors")] {
+                let p = b.png(name)?
+                for y in area[1]..area[1] + area[3] { for x in area[0]..area[0] + area[2] { assert(p.at(x, y).gap(Rgb { r: 32, g: 64, b: 96 }) == 0) } }
+            }
+        }
+        let fault = b.play12(STARTER, "--inspect hero --omit hero@11 --without-fx")?
+        // The next run replaces the report and no picture.
+        let hashes = at(fault, "imageSha256")
+        for i in 0u64..3 {
+            let frame = at(fault, "frames").at(i) ?? .Null
+            for name in ["lit-000$i.png", word(at(frame, "coverage"), "mask"), word(frame, "withoutFx")] { assert(word(hashes, name) == digest(std.sys.Fs.read("${b.dir}/$name")?)) }
+        }
+        let scan = b.play12(STARTER, "--inspect hero --omit hero@11 --states")?
+        expect_json(scan, "{'states':true}")
+        assert(at(scan, "imageSha256").encode() == "{}")
+        for i in 0u64..3 {
+            let seen = [at(r, "frames").at(i) ?? .Null for r in [clean.clone(), paired.clone(), covered.clone(), fault.clone(), scan.clone()]]
+            let coverage = at(seen[3], "coverage")
+            assert(covers(coverage, at(seen[4], "coverage")) && at(coverage, "subjects").encode() == at(at(seen[4], "coverage"), "subjects").encode())
+            let same = some_of(seen[0], "tick hash game camera")
+            assert(some_of(seen[2], "tick hash game camera") == same && some_of(seen[3], "tick hash game camera") == same)
+            let actor = at(coverage, "subjects").at(0) ?? .Null
+            // An empty parent, the body and two eyes.
+            expect_json(actor, "{'opaqueParts':3,'visible':${if i == 1 { 0 } else { whole(actor, "isolated", 0) }},'submitted':${if i == 1 { "0" } else { "3" }}}")
+            over(whole(actor, "isolated", 0).to_i64(), 300)
+            let name = "lit-000$i.png"
+            let of = [word(at(r, "imageSha256"), name) for r in [clean.clone(), paired.clone(), covered.clone(), fault.clone()]]
+            let missing = word(at(paired, "imageSha256"), word(seen[1], "withoutActors"))
+            assert(of[0] != "" && of[0] == of[1] && missing != "" && missing != of[0] && of[2] != of[0])
+            assert(at(seen[1], "coverage").encode() == at(seen[2], "coverage").encode())
+            if i == 1 { assert(missing == of[3]) }
+            assert((of[0] == of[3]) == (i != 1))
+        }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a spotlight follows its parent" {
+    provide { std.sys.Host } {
+        let b = web_bench("spotlight")?
+        defer b.finish()
+        check_spot(b.web(spotlight(), "800x480", "0,240,800,2")?.row(0))
+        // Match the footprint at the wall with a perspective camera.
+        // Even a fill without a shadow map must retain its cone.
+        check_spot(b.web(spotlight(",'shadows':false", "'fov':${2.0 * (2.4f64 / 5.0).atan() / DEGREE}"), "800x480", "0,240,800,2")?.row(0))
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: seven spotlights resolve slender shadows in separate cells" {
+    provide { std.sys.Host } {
+        let b = web_bench("seven")?
+        defer b.finish()
+        // Include a dark bulb reserving the first row. Vary the wire
+        // position so looking up a neighbouring lamp also fails the probe.
+        let lights: Vec<str> = ["{'id':'off','intensity':0}"]
+        let nodes: Vec<str> = [box("wall", "0,-2,-0.15", "9,6,0.3", ",'material':{'color':'#bfbfbf','roughness':0.85}")]
+        let checks: Vec<(u64, u64)> = []
+        for i in 0u64..7 {
+            let (x, y) = (((i % 4).to_f64() - 1.5) * 2.0, i / 4 * 2)
+            let offset = (i.to_f64() - 3.0) * 0.047
+            lights.push("{'id':'key$i','position':[${x - 0.9},$y,4],'intensity':47,'range':6,'size':0,'spot':{'direction':[0.9,0,-4],'inner':8,'outer':10}}")
+            nodes.push(box("wire$i", "${x - 0.45 + offset},${y.to_f64() - 0.23},2", "0.015,0.46,0.008", ""))
+            checks.push(((400.0 + 100.0 * (x + 2.0 * offset)).round().to_u64(), 340 - 100 * y))
+        }
+        let p = b.web("'nodes':[${commas(nodes)}],'lights':[${commas(lights)}],$NIGHT,${view("0,1,5", "0,1,0", "'ortho':2.4")}", "800x480", "0,0,800,480")?
+        for (x, y) in checks {
+            under(low([p.at(u, y).r for u in x - 2..x + 2]), 32)
+            over(p.at(x + 7, y).r, 110)
+        }
+    }
+}
+
+const BEAM: str = "'color':'#fff2df','range':6,'size':0.5,'spot':{'direction':[1,0,0],'inner':12,'outer':18}"
+
+@tag("program")
+@tag("webgl")
+test "webgl: haze clips the beam against a shadow" {
+    provide { std.sys.Host } {
+        let b = web_bench("haze")?
+        defer b.finish()
+        let scene = "'nodes':[${box("wall", "0,-4,-1.15", "10,10,0.3", "")},${box("block", "-0.9,0.76,1.1", "0.16,0.48,1.1", "")}],'lights':[{'id':'lamp','position':[-2.6,1,1.1],'intensity':34,$BEAM}],$NIGHT,'environment':{'haze':0.12},${view("0,1,5", "0,1,0", "'ortho':2.4")}"
+        let p = b.web(scene, "800x480", "0,120,640,140", "high", "haze")?
+        under(p.at(85, 119).r, 2, "behind the source")
+        over(p.at(212, 119).r, 90, "in the beam")
+        under(p.at(462, 119).r, 4, "beyond the post")
+        over(p.at(462, 57).r, 15, "over the top")
+        under(p.at(462, 1).r, 3, "outside the outer cone")
+        // Low retains the shaft without allocating a local shadow map.
+        let p = b.web(scene, "800x480", "0,120,640,140", "low", "haze")?
+        over(p.at(462, 119).r, 15)
+        under(p.at(462, 1).r, 3)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a haze beam crosses the skyline" {
+    provide { std.sys.Host } {
+        let b = web_bench("skyline")?
+        defer b.finish()
+        // The lower half of a horizontal beam has a black wall behind
+        // it. The upper half has open sky. Neither blocks any of the light.
+        let p = b.web("'nodes':[${box("wall", "0,-4,-8", "10,5,0.3", ",'material':{'color':'#000000'}")}],'lights':[{'id':'lamp','position':[-2.6,1,1],'intensity':45,'range':6,'size':0.5,'shadows':false,'spot':{'direction':[1,0,0],'inner':12,'outer':18}}],$NIGHT,'environment':{'haze':0.1},${view("0,1,5", "0,1,0", "'ortho':2.4")}", "800x480", "395,200,10,80", "high", "haze")?
+        let (high, deep) = (p.at(5, 20).r, p.at(5, 59).r)
+        over(std.num.min(high, deep), 45)
+        near(high, deep, 9)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: the floor keeps its depth across a long scene" {
+    provide { std.sys.Host } {
+        let b = web_bench("long")?
+        defer b.finish()
+        // Distant scenery grows the procedural plane. Its depth still has to
+        // separate thin markings just above the floor from buried geometry.
+        let heights = [0.0f64, 0.035, 0.08, 0.1, 0.12, 0.16, 0.2, 0.24, 0.3]
+        for (buried, above) in [(false, true), (true, true), (true, false)] {
+            let nodes: Vec<str> = [box("ridge", "78,0,-280", "30,42,98", "")]
+            for i in 0..heights.len() {
+                let y = if buried { 0.0 - heights[i] - 0.02 } else { heights[i] }
+                nodes.push(box("strip$i", "${2 * i.to_i64() - 8},$y,-145", "0.35,0.01,310", ",'material':{'glow':'#15ded9','strength':2}"))
+            }
+            let p = b.web("'nodes':[${commas(nodes)}],$NIGHT,'floor':{'show':true,'height':0},${view(if above { "0,9.5,6.2" } else { "0,-9.5,6.2" }, if above { "0,7,-11" } else { "0,-7,-11" }, "'fov':54")}", "800x450", if above { "0,250,800,170" } else { "0,30,800,170" })?
+            if buried && above { under(top([std.num.min(c.g, c.b) for c in p.all()]), 146); continue }
+            // Count contiguous cyan spans. A single bright pixel cannot
+            // stand in for a whole strip, or a whole strip for two.
+            for y in [10u64, 60, 120, 160] {
+                let lit = [std.num.min(c.g, c.b) > 145 for c in p.row(y)]
+                let starts = [x for x in 1..lit.len() if lit[x] && !lit[x - 1]]
+                std.test.assert_msg(starts.len() == 9, "row $y has ${starts.len()} strips, buried $buried")
+                for x in starts { assert(lit[x + 1]) }
+            }
+        }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: the procedural floor draws after haze without local reflections" {
+    provide { std.sys.Host } {
+        let b = web_bench("floor")?
+        defer b.finish()
+        // The haze pass leaves the camera depth texture on unit zero.
+        // The floor has no albedo texture that would replace it.
+        let row = b.web("'sun':{'intensity':6},'floor':{'show':true,'height':0},'environment':{'haze':0.01},${view("0,4,4", "0,0,0", "'fov':38")}", "800x480", "395,235,10,10")?.row(5)
+        over(low(reds(row)), 30)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: water bends rays and filters by travel distance" {
+    provide { std.sys.Host } {
+        let b = web_bench("water")?
+        defer b.finish()
+        check_channel(b.web(channel(), "800x480", "0,0,800,480")?, 4)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: sunlight collects in the shallows" {
+    provide { std.sys.Host } {
+        let b = web_bench("shallows")?
+        defer b.finish()
+        let p = b.web("'nodes':[{'id':'water','shape':{'kind':'plane','size':[5,3]},'material':{'color':'#000000','water':{'filter':'#ffffff','caustics':1}}},{'id':'sand','position':[0,-0.7,0],'shape':{'kind':'plane','size':[5,3]},'material':{'color':'#888888'}}],'sun':{'elevation':63,'azimuth':140,'color':'#ffffff','intensity':2.85},${view("0,6,0", "0,0,0", "'ortho':1.5")}", "800x480", "200,129,400,198")?
+        let bright = [c.r.to_f64() for c in p.all()]
+        let (sum, square) = (0.0f64, 0.0f64)
+        for x in bright { sum += x; square += x * x }
+        let mean = sum / bright.len().to_f64()
+        std.test.assert_msg(mean > 85.0 && mean < 120.0, "mean $mean")
+        let spread = (square / bright.len().to_f64() - mean * mean).sqrt()
+        std.test.assert_msg(spread > 16.0, "spread $spread")
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: repeated meshes keep their paint and winding across draws" {
+    provide { std.sys.Host } {
+        let b = web_bench("repeated")?
+        defer b.finish()
+        // Cross the instance limit twice and reverse just one of the boxes.
+        let blocks = [box("block$k", "${k.to_f64() - 9.5},0,0", "0.75,1,1", ",'scale':[${if k == 17 { "-1" } else { "1" }},1,1],'material':{'color':'${["#ff0000", "#00ff00", "#0000ff"][k % 3]}'}") for k in 0u64..20]
+        let row = b.web("'nodes':[${commas(blocks)}],$NIGHT,${view("0,0,9", "0,0,0", "'ortho':6,'fov':45")}", "800x480", "0,218,800,4", "low", "albedo")?.row(2)
+        for k in 0u64..20 {
+            let want = [Rgb { r: 255, g: 0, b: 0 }, Rgb { r: 0, g: 255, b: 0 }, Rgb { r: 0, g: 0, b: 255 }][k % 3]
+            under(row[k * 40 + 20].gap(want), 3, "block $k")
+        }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: interleaved surfaces keep coplanar winners and the paint of each instance" {
+    provide { std.sys.Host } {
+        let b = web_bench("interleaved")?
+        defer b.finish()
+        // A2 covers B0, not B1. A check against only the most recent
+        // intervening surface would put B0 in front of A2.
+        let nodes: Vec<str> = []
+        for i in 0u64..6 {
+            for name in ["a", "b"] {
+                let a = name == "a"
+                let colour = if a { ["#ff0000", "#00ff00"][i % 2] } else { ["#0000ff", "#ffff00"][i % 2] }
+                let place = if a && i == 2 { "-2.5,-0.6,0" } else { "${i.to_f64() - 2.5},${if a { "0.6" } else { "-0.6" }},0" }
+                nodes.push(slab("$name$i", place, if a { "0.8,0.8,0.2" } else { "0.6,0.6,0.2" }, ",'scale':[${if i == 1 { "0.5" } else if i == 5 { "-1" } else { "1" }},1,1],'material':{'color':'$colour','glow':'${if a { "#ff0000" } else { "#0000ff" }}','roughness':${if i == 3 { "0.8" } else { "0.4" }},'clearcoat':${if a { "0" } else { "0.5" }}}"))
+            }
+        }
+        // Glass is submitted in a later pass. The second pane must stay on top.
+        for (i, glow) in [(0u64, "#ff0000"), (1u64, "#0000ff")] { nodes.insert(1 + i * 3, slab("glass$i", "-0.5,0.6,0", "0.6,0.6,0.2", ",'material':{'glow':'$glow','opacity':0.5}"))? }
+        let p = b.web("'nodes':[${commas(nodes)}],$NIGHT,${view("0,0,7", "0,0,0", "'ortho':1.5")}", "240x120", "inspect a2,b0", "low")?
+        let seen = b.subjects()?
+        expect_json(seen[0], "{'visible':1024}")
+        expect_json(seen[1], "{'blockedBy':[{'node':'a2','pixels':576}]}")
+        over(p.at(20, 72).r, p.at(20, 72).b + 100)
+        under(p.at(72, 20).most(), 10, "scaled A1")
+        let glass = p.at(100, 20)
+        over(glass.b, glass.r + 20)
+        over(glass.r, glass.g + 20)
+
+        // Profile separately. A3 and B3 have a different material, and
+        // A5 and B5 reverse winding. Neither may use the preceding group.
+        let _ = b.capture("${b.dir}/study.html", "", "--size 240x120 --quality low --views albedo,roughness,lit --profile 1")?
+        let base = b.png("albedo-0000.png")?
+        for (y, expected) in [(20u64, "rg-grg"), (72u64, "rybyby")] {
+            for i in 0u64..6 {
+                let (want, c) = (expected[i..i + 1].clone(), base.at(20 + 40 * i, y))
+                if want != "-" { std.test.assert_msg((c.r > 100) == "ry".contains(want) && (c.g > 100) == "gy".contains(want) && (c.b > 100) == (want == "b"), "surface $i in row $y is ${c.says()}, not $want") }
+            }
+        }
+        let rough = b.png("roughness-0000.png")?
+        for i in 0u64..6 { near(rough.at(20 + 40 * i, 72).r, if i == 3 { 204 } else { 102 }, 3) }
+        // Shadow and depth each submit two batches and one mirrored draw.
+        // Colour batches A0/1/4 and B0/1/2/4. A2, the two overrides,
+        // the two mirrored draws and both glass panes stay separate.
+        expect_json(at(at(b.report()?, "profile"), "calls"), "{'drawElementsInstanced':6,'drawElements':9}")
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: local shadows cross cube edges and leave fill lights alone" {
+    provide { std.sys.Host } {
+        let b = web_bench("cube-edges")?
+        defer b.finish()
+        // A vertical post between the lamp and the wall. View it from the
+        // other side, clear of its own shadow. The centre ray is on -X/-Z.
+        for (shadows, glow, dark) in [("true", "", true), ("false", "", false), ("true", ",'material':{'glow':'#ffffff'}", false)] {
+            let row = b.web("'nodes':[${box("wall", "0,0,-1", "6,4,0.2", ",'material':{'color':'#c0c0c0','roughness':0.9}")},${box("post", "1.4,0,0.5", "0.3,3,0.1", glow)}],'lights':[{'id':'off','intensity':0},{'id':'lamp','position':[2.4,1.5,1.5],'intensity':30,'range':9,'size':0,'shadows':$shadows}],$NIGHT,${view("5,1.5,6", "0,1.5,-0.9", "'fov':30")}", "800x480", "380,238,38,4")?.row(2)
+            if dark { under(top(reds(row)), 5) } else { over(low(reds(row)), 95) }
+        }
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: gloss resolves the size of a lamp" {
+    provide { std.sys.Host } {
+        let b = web_bench("gloss")?
+        defer b.finish()
+        let r = reds(b.web(reflector("0.15", "'size':0,'intensity':0.27", "'size':1.2,'intensity':0.27"), "800x480", "0,238,800,4")?.row(2))
+        over(r[240], r[560] + 35)
+        under(r[200], 40)
+        over(r[520], 90)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a large source on rough metal matches the integral" {
+    provide { std.sys.Host } {
+        let b = web_bench("rough")?
+        defer b.finish()
+        // See the native test for the intensity of the point.
+        let r = reds(b.web(reflector("1", "'size':0,'intensity':2.4548225555204373,'shadows':false", "'size':2.6,'intensity':2,'shadows':false"), "160x96", "0,48,160,1")?.row(0))
+        over(r[48], 45)
+        near(r[48], r[112], 4)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a prism refracts light from outside its tile" {
+    provide { std.sys.Host } {
+        let b = web_bench("prism")?
+        defer b.finish()
+        let r = reds(b.web(inclined_glass(), "160x96", "0,46,160,4")?.row(2))
+        let peak = top(r)
+        over(peak, 175)
+        near((for i in 0..r.len() { if r[i] == peak { break i } } else { 0 }).to_i64(), 108, 2)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a reflection box projects the set without the actors of the game" {
+    provide { std.sys.Host } {
+        let b = web_bench("reflection-box")?
+        defer b.finish()
+        // One emitter and two sunlit walls. Emissive panes alone
+        // would not catch a reversal of winding in a cube capture.
+        let nodes: Vec<str> = ["{'id':'walls','reflection_box':{'size':[8,6,4]}}"]
+        for (i, x, paint) in [(0u64, "-1.35", "'glow':'#ff1400','color':'#000000'"), (1u64, "0.65", "'color':'#0fc700'"), (2u64, "2.65", "'color':'#001fff'")] { nodes.push(box("window$i", "$x,-1.5,2.025", "2,3,0.05", ",'parent':'walls','material':{$paint}")) }
+        // Behind the eye, a white wall would cover every window if included.
+        nodes.push(box("actor", "0,-2,1.68", "8,4,0.02", ",'material':{'glow':'#ffffff','strength':5}"))
+        for (i, y, r) in [(0u64, "0.04", "0.04"), (1u64, "-0.76", "0.8")] { nodes.push(box("mirror$i", "0,$y,-0.1", "7,0.76,0.2", ",'material':{'color':'#ffffff','metallic':1,'roughness':$r}")) }
+        let p = b.web("'nodes':[${commas(nodes)}],'sun':{'intensity':4,'azimuth':180,'elevation':43,'color':'#ffffff'},${view("0,0,1.5", "0,0,0", "'fov':60")}", "800x480", "0,110,800,210")?
+        // The virtual camera sees the two transitions 1.5 + 2 metres away.
+        let (sharp, rough) = (p.row(40), p.row(200))
+        for (blue, x) in [(false, -0.35f64), (true, 1.65f64)] {
+            let want = 400.0 + 240.0 * x / (3.5 * (30.0 * DEGREE).tan())
+            let crossing = for i in 0..sharp.len() {
+                let (now, before) = if blue { (sharp[i].b, sharp[i].g) } else { (sharp[i].g, sharp[i].r) }
+                if now > std.num.max(before, 80) { break i }
+            } else { 0 }
+            near_to(crossing.to_f64(), want, 9.0)
+        }
+        over(sharp[465].g - rough[465].g, 45)
+        under(std.num.max(sharp[465].r, sharp[465].b), 55)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: irradiance lights the pigment on a separate UV" {
+    provide { std.sys.Host } {
+        let b = web_bench("irradiance")?
+        defer b.finish()
+        light_chart(b.dir)?
+        let scene = "'nodes':[${model("wall", "0,0,0", "wall")}],$NIGHT,${view("0,1,7", "0,1,0", "'ortho':7.5")}"
+        let row = b.web(scene, "800x480", "340,237,120,6")?.row(3)
+        near(row[44].r, 198, 4)
+        near(row[76].g, 106, 4)
+        under(std.num.max(row[44].g, row[76].r), 5)
+        // Red occlusion runs in the same UV direction but stays linear.
+        let row = b.web(scene, "800x480", "340,237,120,6", "high", "ao")?.row(3)
+        near(row[44].r, 64, 1)
+        near(row[76].r, 192, 1)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: reflected irradiance reads the metal texture" {
+    provide { std.sys.Host } {
+        let b = web_bench("metal")?
+        defer b.finish()
+        metal_chart(b.dir)?
+        let r = reds(b.web("'nodes':[${model("chart", "0,0,0", "wall")},${box("mirror", "0,-0.1,1.8", "6,0.1,3.5", ",'material':{'color':'#ffffff','roughness':0.04,'metallic':1,'mirror_y':0.1}")}],$NIGHT,${view("0,4,6", "0,0,0", "'ortho':1.92")}", "800x480", "270,342,260,6")?.row(3))
+        over(r[45], 165, "stone")
+        std.test.assert_msg(120 < r[130] && r[130] < 152, "half metal: ${r[130]}")
+        under(r[215], 9, "metal")
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a linear sampler does not filter across light charts" {
+    provide { std.sys.Host } {
+        let b = web_bench("charts")?
+        defer b.finish()
+        atlas_strips(b.dir)?
+        let row = b.web("'nodes':[${model("linear", "-1.5,0,0", "strip9729")},${model("mipmapped", "1.5,0,0", "strip9987")}],$NIGHT,${view("0,1,7", "0,1,0", "'ortho':7.5")}", "800x480", "340,237,120,6")?.row(3)
+        over(row[12].r - row[12].g, 155)
+        over(std.num.min(row[108].r, row[108].g), 160)
+        near(row[108].r, row[108].g, 7)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: low draws sorted glass after the sky" {
+    provide { std.sys.Host } {
+        let b = web_bench("glass")?
+        defer b.finish()
+        board("${b.dir}/pane.glb", Board { material: "'alphaMode':'BLEND'" })?
+        let c = b.web("'nodes':[${model("near", "0,0,1", "pane", ",'material':{'glow':'#0000ff','opacity':0.5,'translucency':0.2}")},${model("far", "0,0,0", "pane", ",'material':{'glow':'#ff0000','opacity':0.5,'translucency':0}")}],$NIGHT,${view("0,1,7", "0,1,0", "'fov':33")}", "800x480", "398,238,4,4", "low")?.at(2, 2)
+        over(c.r, c.g + 45, c.says())
+        over(c.b, c.r + 15, c.says())
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: the lens crosses half a pixel without a jump" {
+    provide { std.sys.Host } {
+        let b = web_bench("lens")?
+        defer b.finish()
+        // Project the same high-contrast comb at two depths just either
+        // side of a half-pixel foreground disc. It must stay equally sharp.
+        let scale = 2.0 * (15.0 * DEGREE).tan() / 720.0
+        let nodes: Vec<str> = []
+        for (left, radius) in [(560u64, 0.49f64), (640u64, 0.51f64)] {
+            let distance = 1.0 / (0.2 + radius * 4.0 * scale / 0.1)
+            let m = scale * distance
+            for i in 0u64..8 {
+                let x = left + 7 + i * 9
+                nodes.push(box("bar$x", "${(x.to_f64() - 640.0) * m},1,${5.0 - distance}", "${3.0 * m},${80.0 * m},0.001", ",'material':{'glow':'#ffffff'}"))
+            }
+        }
+        let r = reds(b.web("'nodes':[${commas(nodes)}],$NIGHT,${view("0,1,5", "0,1,0", "'fov':30,'aperture':0.1,'focus':5")}", "1280x720", "560,354,160,12", "ultra")?.row(6))
+        over(top(r) - low(r), 80)
+        let sum = 0i64
+        for i in 6u64..73 { sum += (r[i] - r[i + 80]).abs() }
+        under(sum, 5 * 67)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a penumbra grows with separation even without contact shading" {
+    provide { std.sys.Host } {
+        let b = web_bench("penumbra")?
+        defer b.finish()
+        // Slide each card along the sun direction, keeping its shadow on the same grid.
+        let nodes: Vec<str> = []
+        for (i, x, y) in [(0u64, "-3.5", "0"), (1u64, "-0.75", "0.35"), (2u64, "2.75", "1.35"), (3u64, "6.65", "2.75")] { nodes.push(box("card$i", "$x,$y,0", "0.75,0.24,2.5", "")) }
+        let row = b.web("'nodes':[${commas(nodes)}],'floor':{'show':true,'height':0},'sun':{'azimuth':90,'elevation':45,'size':3,'shadow_center':[0,1,0],'shadow_radius':12},${view("0,10,0", "0,0,0", "'ortho':3.15,'fov':40")}", "1080x540", "0,266,1080,8", "high", "shadow")?.row(4)
+        let w = [[c for c in row[x - 18..x + 19] if c.r > 15 && c.r < 240].len() for x in [188u64, 394, 609, 824]]
+        std.test.assert_msg(w[0] < 7 && w[3] > w[0] + 7 && w[2] > w[1] + 2, "${w[0]} ${w[1]} ${w[2]} ${w[3]}")
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: rain lands on the coat" {
+    provide { std.sys.Host } {
+        let b = web_bench("rain")?
+        defer b.finish()
+        // A thin coated surface outside the sampled strip must leave
+        // the solid coat's rain uniforms and highlight intact.
+        let leaf = ",{'id':'leaf','position':[-1.45,0.3,0],'shape':{'kind':'plane','size':[0.4,0.4]},'material':{'translucency':0.5,'clearcoat':0.7}}"
+        check_rain(b.web(rain_plate(leaf), "800x480", "310,238,180,4")?.row(2))
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: a lamp picks out the polished band of a clear coat" {
+    provide { std.sys.Host } {
+        let b = web_bench("coat")?
+        defer b.finish()
+        lacquer(b.dir)?
+        let row = b.web("'nodes':[${model("plate", "0,0,0", "coat")}],'lights':[{'id':'key','position':[-0.25,1,4],'color':'#ffffff','intensity':6,'range':8,'size':0.14}],'sun':{'intensity':0,'azimuth':0,'elevation':1},${view("0,1,7", "0,1,0", "'ortho':1.2")}", "800x480", "0,238,800,4")?.row(2)
+        over(row[350].r, 190)
+        for x in [250u64, 450, 550] { under(row[x].most(), 10) }
+    }
+}
+
+const BACKLIT: str = "'sun':{'intensity':3,'azimuth':180,'elevation':18}"
+
+@tag("program")
+@tag("webgl")
+test "webgl: only thin dielectrics transmit the backlight" {
+    provide { std.sys.Host } {
+        let b = web_bench("backlight")?
+        defer b.finish()
+        board("${b.dir}/cloth.glb", Board { material: "'doubleSided':true,'pbrMetallicRoughness':{'metallicFactor':0},'extensions':{'KHR_materials_diffuse_transmission':{'diffuseTransmissionFactor':0.51,'diffuseTransmissionColorFactor':[1,0.2,0.02]}}" })?
+        let sails: fn(str) -> str = { x => "'nodes':[${model("solid", "-2.4,0,0", "cloth", ",'material':{'translucency':0}")},${model("thin", "0,0,0", "cloth")},${model("metal", "$x,0,0", "cloth", ",'material':{'metallic':1}")}],$BACKLIT,${view("0,1,7", "0,1,0", "'fov':33")}" }
+        let row = b.web(sails("2.4"), "800x480", "0,237,800,6")?.row(3)
+        under(std.num.max(row[122].most(), row[678].most()), 8)
+        over(row[400].r, 105)
+        over(row[400].r * 10, row[400].g * 13)
+        // With the metal outside the view the same cloth takes the plain sheet path.
+        near(row[400].gap(b.web(sails("30"), "800x480", "398,237,4,6")?.at(2, 3)), 0, 1)
+    }
+}
+
+@tag("program")
+@tag("webgl")
+test "webgl: mixed coats keep transmission in both camera passes" {
+    provide { std.sys.Host } {
+        let b = web_bench("coats")?
+        defer b.finish()
+        for (name, mode) in [("cloth", "OPAQUE"), ("veil", "BLEND")] { board("${b.dir}/$name.glb", Board { material: "'alphaMode':'$mode','doubleSided':true,'pbrMetallicRoughness':{'metallicFactor':0}" })? }
+        let panel: fn(str, str, str, str) -> str = { x, file, thin, opacity => model("panel$x", "$x,0,0", file, ",'material':{'color':'#ff4008','clearcoat':0.5,'translucency':$thin,'opacity':$opacity}") }
+        let row = b.web("'nodes':[${panel("-2.4", "cloth", "0", "1")},${panel("0", "cloth", "0.65", "1")},${panel("2.4", "veil", "0.65", "0.5")}],$BACKLIT,${view("0,1,7", "0,1,0", "'fov':33")}", "800x480", "0,237,800,6", "low")?.row(3)
+        under(row[122].most(), 8)
+        for x in [400u64, 678] { over(row[x].r, 85, row[x].says()); over(row[x].r * 10, row[x].g * 13, row[x].says()) }
+        over(row[400].r - row[678].r, 15)
+    }
+}

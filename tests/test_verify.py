@@ -95,14 +95,14 @@ class Selection(unittest.TestCase):
 
     def test_studio_paths_select_studio_check(self):
         (self.root / "studio/ui").mkdir(parents=True)
+        (self.root / "studio/src").mkdir()
         (self.root / "tests").mkdir(exist_ok=True)
         studio_paths = (
             "studio/ui/studio.js",
             "tools/blood-studio.sh",
+            "studio/src/browser_tests.blood",
             "tools/anim-studio.sh",
-            "tests/test_studio_ui.py",
             "tests/test_anim_studio.py",
-            "tests/verify_studio_smoke.mjs",
         )
         for rel in studio_paths:
             path = self.root / rel
