@@ -1,12 +1,11 @@
-# 0.1.3
+# 0.1.4
 
-- `save` keeps the original GLB when you copy a scene to another folder through the CLI or MCP. Earlier versions could write an empty path or silently load a different model with the same name. Recreate affected copies from the original scene.
-- `play` can explore controls, trace how a game handles input and replay a turn with different timing. Browser actions now support right clicks, scrolling, Home and End.
-- `sequence` can compare game state across replays and check joint motion and foot contact.
-- `blend_clip_time` lets you seek the second animation independently of the first.
+- The CLI and MCP server now compute replay fingerprints from the actions in the report. A live turn records the full input history, including earlier turns. Tool names and arguments are unchanged.
+- The starter game supports touch controls. The browser engine, build tools and tests now share more code in Blood, including animation sampling and rendering.
+- Blood Studio has moved to [Bloodpose](https://github.com/machillef/bloodpose). This release ships the Linux CLI and its built-in MCP server. Download the model viewer separately.
 - Built with Blood 0.0.28.
 
-To update, install again and reconnect your agent. The scene fix needs no change to a game's pinned engine.
+To update the MCP server, install again and reconnect your agent. This leaves your game's pinned engine and source files unchanged.
 
 [Install or update](https://github.com/machillef/blood-3d#install) · [MCP setup](https://github.com/machillef/blood-3d/blob/main/docs/mcp.md) · [Bloodpose](https://github.com/machillef/bloodpose)
 
