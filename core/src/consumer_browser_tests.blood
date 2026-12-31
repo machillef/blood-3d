@@ -156,11 +156,20 @@ fn consumer_play(b: ConsumerBench, won: std.json.Value) needs { std.sys.Fs, std.
     let frames = items(at(report, "frames"))
     std.test.assert_msg(word(report, "htmlSha256") == consumer_sha(original) && word(report, "nativeSha256") == consumer_sha(std.sys.Fs.read("${b.dir}/build/probe")?) && word(report, "replaySha256") == consumer_sha(std.bytes.of_str(CONSUMER_KEYS)) && at(report, "checkpointSha256").is_null() && same_json(at(report, "sceneSizes"), quoted("[[2560,1440],[2560,1440],[2560,1440],[2560,1440],[2560,1440]]")), report.encode())
     std.test.assert_msg(word(report, "quality") == "ultra" && at(report, "cameraMatch").as_bool() == .Some(true) && at(report, "nativeMatch").as_bool() == .Some(true) && same_json(at(frames[frames.len() - 1], "game"), won), report.encode())
+    // Replay the same input and camera with plain reference strips. The
+    // compressed run above must draw the same lit geometry through the bend.
+    for name in ["ext", "khr", "draco"] { std.sys.Fs.write("${b.dir}/game/$name.glb", bending_strip())? }
     std.sys.write_text(page.clone(), "stale")?
     let played = b.call("play", quoted("{'keys':'60 a, 125 w, 125 d, 125 s','at':[0,60,185,310,435],'inspect':'hero','pairs':true,'cue':'phase','panel':{'name':'menu','when':'won','contains':'Victory'}}"))?
     let played_frames = items(at(played, "frames"))
     let seq = at(played, "sequence")
     let played_report = js(consumer_text(consumer_path(b, word(seq, "report")))?)
+    assert(word(played_report, "htmlSha256") != word(report, "htmlSha256"))
+    for i in 0..5u64 {
+        let key = lit_png(i)
+        let expected = word(at(played_report, "imageSha256"), key)
+        std.test.assert_msg(expected.len() == 64 && word(at(report, "imageSha256"), key) == expected, "compressed model rendering differs at $key")
+    }
     std.test.assert_msg(word(played_report, "quality") == "ultra" && same_json(at(played_report, "sceneSizes"), at(report, "sceneSizes")), played_report.encode())
     std.test.assert_msg(word(played, "input") == "script" && same_json(at(played_frames[played_frames.len() - 1], "game"), won), played.encode())
     std.test.assert_msg(word(seq, "html_sha256") == consumer_sha(std.sys.Fs.read(page.clone())?) && word(seq, "replay_sha256") == word(report, "replaySha256"), played.encode())

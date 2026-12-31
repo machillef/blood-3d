@@ -626,6 +626,10 @@ Use an actual clip name from `inspect`. Open the sheet to judge the motion.
 Choose `general`, `unreal` or `web` for `audit`. Read `source.issues` even
 when loading fails. Check `source.errors`, `partial` and `cut` separately
 from engine `pass` and `findings`.
+Native and browser games can load embedded Meshopt (EXT or KHR) and
+Draco 2.2 meshes directly, including quantized accessors. Use the same
+compressed file in the scene and in the audit. Test the packed HTML offline;
+check motion against a decoded reference and then against the original.
 Inspect unsupported features before re-export, then verify the actual import.
 See [asset checks](asset-audit.md) for budgets, rigs and material limits.
 

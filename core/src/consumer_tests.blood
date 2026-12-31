@@ -485,6 +485,12 @@ fn consumer_marker(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.te
 }
 fn consumer_round_trip(b: ConsumerBench) -> std.json.Value needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     consumer_marker(b)?
+    // Starter treats every new solid as a wall. Keep the strips above
+    // the walkers so the original four-gem route stays unobstructed.
+    for (name, codec, x) in [("ext", EXT_MESHOPT, -3i32), ("khr", KHR_MESHOPT, 0), ("draco", DRACO, 3)] {
+        std.sys.Fs.write("${b.dir}/game/$name.glb", compressed_strip(codec, true))?
+        let _ = b.cli(["add", "game/scene.json", "--id", name.clone(), "--position", "[$x,1.2,0]", "--shape", "{\"kind\":\"model\",\"file\":\"$name.glb\",\"clip\":\"Bend\"}"])?
+    }
     let _ = b.expect("${b.dir}/build.sh")?
     let keys = "60 a, 125 w, 125 d, 125 s"
     let won = js(b.expect("${b.dir}/build/probe", ["--keys", keys])?.stdout)
@@ -515,6 +521,10 @@ fn consumer_save(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test
 }
 fn consumer_bundle(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let html = consumer_text("${b.dir}/dist/probe.html")?
+    let credits = consumer_text("${b.dir}/engine/CREDITS.md")?
+    assert(credits.contains("The Draco Authors") && html.contains(credits) && consumer_text("${b.dir}/dist/probe/index.html")?.contains(credits) && consumer_text("${b.dir}/build/CREDITS.md")? == credits)
+    let lock = consumer_text("${b.dir}/package.lock")?
+    assert(lock.contains("blood_meshopt") && lock.contains("blood_draco") && lock.contains("743b8de1b84009b2f185819ad72fe412a41a4245"))
     let marker = "id=\"b3d-bundle\">"
     let mark_at = html.find(marker) ?? html.len()
     let rest = html[mark_at + marker.len()..html.len()].clone()
@@ -534,7 +544,10 @@ fn consumer_bundle(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.te
     }
     let wasm = std.sys.Fs.read("${b.dir}/build/probe.wasm")?
     assert(wasm.len() >= 4 && wasm[0] == 0u8 && wasm[1] == 97u8 && wasm[2] == 115u8 && wasm[3] == 109u8 && std.sys.Fs.read("${b.dir}/dist/probe/game.wasm")? == wasm)
-    assert(files.is_object() && files.len() == 2 && !at(files, "scene.json").is_null() && !at(files, "art/marker.glb").is_null())
+    assert(files.is_object() && files.len() == 5 && !at(files, "scene.json").is_null() && !at(files, "art/marker.glb").is_null())
+    for (name, codec) in [("ext", EXT_MESHOPT), ("khr", KHR_MESHOPT), ("draco", DRACO)] {
+        assert(consumer_unpack(word(files, "art/$name.glb"), deflate, name) == compressed_strip(codec, true))
+    }
     assert(std.sys.Fs.read("${b.dir}/game/marker.glb")? == std.sys.Fs.read("${b.dir}/dist/probe/art/marker.glb")?)
 }
 fn consumer_repack(b: ConsumerBench, lock: [u8]) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {

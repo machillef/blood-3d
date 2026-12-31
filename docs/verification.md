@@ -170,6 +170,13 @@ decodes the offline bundle to compare the compiled Wasm, scene and asset
 with their directory counterparts. Browser execution is a
 separate check. No downstream repository participates in CI.
 
+`tools/verify --fast core/src/glb_compression_tests.blood` generates
+compressed geometry in memory and checks decoded attributes, posed skin,
+shared streams and malformed inputs. The external bundle test checks that
+each embedded GLB still matches the compressed input. `consumer_play`
+captures the compressed strips and replays with their plain equivalents,
+comparing the five Ultra images and checking the native replay.
+
 ## Optional Linux hardware capture
 
 `blood-3d capture` drives installed Chrome or Chromium directly. With

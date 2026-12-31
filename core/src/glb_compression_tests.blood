@@ -1,0 +1,196 @@
+namespace b3d
+
+// Build a skinned strip with exactly the same four triangles, material,
+// inverse binds and rotation as bending_strip. No external tools or files.
+fn compressed_strip(codec: str, pack_rotation: bool = false) -> Vec<u8> {
+    let file = bending_strip()
+    let end = 20 + std.bytes.load_u32_le(file, 12).to_u64()
+    let json = std.text.from_utf8_lossy(file[20..end])
+    let bin = file[end + 8..].to_vec()
+    let length = bin.len()
+    let positions = bin[..72].to_vec()
+    for k in 0..72u64 { bin[k] = 0 }
+    let view0 = r#"{"buffer":0,"byteOffset":0,"byteLength":72}"#
+    let names = "\"$codec\""
+    if codec == DRACO {
+        // Sequential 2.2. The first field is normalized U8 weights (ID 23),
+        // the second FLOAT32 positions (ID 7). Joints stay in the plain BIN.
+        let mesh: Vec<u8> = [68,82,65,67,79,2,2,1,0,0,0,4,6,1,
+            0,1,2, 2,1,3, 2,3,4, 4,3,5, 1,2,4,2,4,1,23,0,9,3,0,7,0,0]
+        for k in 108..132u64 { mesh.push(bin[k]); bin[k] = 0 }
+        mesh.append_copy(positions)
+        json = json.replace(view0, "{\"buffer\":0,\"byteOffset\":$length,\"byteLength\":${mesh.len()}}")
+            .replace("\"bufferView\":0,\"componentType\":5126", "\"componentType\":5126")
+            .replace("\"bufferView\":3,\"componentType\":5121", "\"componentType\":5121")
+            .replace("\"bufferView\":4,\"componentType\":5121,\"count\":6", "\"componentType\":5123,\"count\":12")
+            .replace("\"mode\":5", "\"mode\":4,\"extensions\":{\"$DRACO\":{\"bufferView\":0,\"attributes\":{\"POSITION\":7,\"WEIGHTS_0\":23}}}")
+        bin.append_move(mesh)
+    } else {
+        let stream = blood_meshopt.encode_vertices(positions, 12)
+        json = json.replace(view0, "{\"buffer\":0,\"byteOffset\":0,\"byteLength\":72,\"extensions\":{\"$codec\":{\"buffer\":0,\"byteOffset\":$length,\"byteLength\":${stream.len()},\"count\":6,\"byteStride\":12,\"mode\":\"ATTRIBUTES\"}}}")
+        bin.append_move(stream)
+    }
+    if pack_rotation {
+        let stream = blood_meshopt.encode_vertices(bin[276..308], 16)
+        for k in 276..308u64 { bin[k] = 0 }
+        while bin.len() % 4 != 0 { bin.push(0) }
+        json = json.replace("\"byteOffset\":276,\"byteLength\":32", "\"byteOffset\":276,\"byteLength\":32,\"extensions\":{\"$KHR_MESHOPT\":{\"buffer\":0,\"byteOffset\":${bin.len()},\"byteLength\":${stream.len()},\"count\":2,\"byteStride\":16,\"mode\":\"ATTRIBUTES\"}}")
+        if codec != KHR_MESHOPT { names.push(",\"$KHR_MESHOPT\"") }
+        bin.append_move(stream)
+    }
+    json = json.replace("\"buffers\":[{\"byteLength\":$length}]", "\"extensionsUsed\":[$names],\"extensionsRequired\":[$names],\"buffers\":[{\"byteLength\":${bin.len()}}]")
+    pack_glb(json, bin)
+}
+
+fn compressed_change(file: [u8], old: str, new: str) -> Vec<u8> {
+    let end = 20 + std.bytes.load_u32_le(file, 12).to_u64()
+    let json = std.text.from_utf8_lossy(file[20..end])
+    pack_glb(json.replace(old, new), file[end + 8..])
+}
+
+test "compressed GLB: skinned strip preserves winding, textures, joints and motion" {
+    let reference = read_glb(bending_strip())?
+    for codec in [EXT_MESHOPT, KHR_MESHOPT, DRACO] {
+        let bytes = compressed_strip(codec, true)
+        let m = read_glb(bytes)?
+        let part = m.meshes[0].parts[0]
+        let original = reference.meshes[0].parts[0]
+        assert part.verts == original.verts && part.index == original.index && part.skinned
+        assert m.triangles() == 4 && m.materials[0].normal_map == .Some(0) && m.images[0].pixels == reference.images[0].pixels
+        assert m.skins[0].joints == reference.skins[0].joints && m.skins[0].inverse[1].translation.y == -1.0
+        assert m.clips[0].tracks[0].times == [0.0f32, 1.0] && m.clips[0].length == 1.0
+        let high = m.skins[0].joints[1]
+        let tip = m.pose(.Some(0), 0.5)[high].transform_point3(math.Vec3.new(0.0, 1.0, 0.0))
+        assert tip.distance(math.Vec3.new(-1.0, 1.0, 0.0)) < 0.001
+        // Optional streams still take precedence over fallback bytes.
+        let optional = compressed_change(bytes, "extensionsRequired", "extras")
+        assert read_glb(optional)?.meshes[0].parts[0].verts == original.verts
+        assert complaint(bytes[..bytes.len() - 1]).contains("cut short")
+    }
+}
+
+test "compressed GLB: interleaved quantized attributes and triangle indices share decoded views" {
+    let packed: Vec<u8> = [128,0,0,0, 255,0,0,255, 127,0,0,0, 0,255,0,255, 0,127,0,0, 0,0,255,255]
+    let bytes = blood_meshopt.encode_vertices(packed, 8)
+    let n = bytes.len()
+    let indices = blood_meshopt.encode_triangles([0,1,2])
+    bytes.append_copy(indices)
+    let json = "{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"mesh\":0}],\"extensionsRequired\":[\"KHR_mesh_quantization\",\"$KHR_MESHOPT\"],
+      \"buffers\":[{\"byteLength\":${bytes.len()}},{\"byteLength\":30,\"extensions\":{\"$KHR_MESHOPT\":{\"fallback\":true}}}],
+      \"bufferViews\":[{\"buffer\":1,\"byteLength\":24,\"byteStride\":8,\"extensions\":{\"$KHR_MESHOPT\":{\"buffer\":0,\"byteLength\":$n,\"byteStride\":8,\"count\":3,\"mode\":\"ATTRIBUTES\"}}},
+        {\"buffer\":1,\"byteOffset\":24,\"byteLength\":6,\"extensions\":{\"$KHR_MESHOPT\":{\"buffer\":0,\"byteOffset\":$n,\"byteLength\":${indices.len()},\"byteStride\":2,\"count\":3,\"mode\":\"TRIANGLES\"}}}],
+      \"accessors\":[{\"bufferView\":0,\"componentType\":5120,\"normalized\":true,\"type\":\"VEC3\",\"count\":3},
+        {\"bufferView\":0,\"byteOffset\":4,\"componentType\":5121,\"normalized\":true,\"type\":\"VEC4\",\"count\":3},
+        {\"bufferView\":1,\"componentType\":5123,\"type\":\"SCALAR\",\"count\":3}],
+      \"meshes\":[{\"primitives\":[{\"indices\":2,\"attributes\":{\"POSITION\":0,\"COLOR_0\":1}}]}]}"
+    let m = read_glb(pack_glb(json, bytes))?
+    let p = m.meshes[0].parts[0]
+    assert p.count() == 3 && p.index == [0u32,1,2]
+    assert std.f32.from_bits(p.verts[0]) == -1.0 && std.f32.from_bits(p.verts[STRIDE]) == 1.0
+    assert std.f32.from_bits(p.verts[5]) == 1.0 && p.verts[8] == 0xff0000ff && p.verts[STRIDE + 8] == 0xff00ff00
+    bytes[n] = 0
+    assert complaint(pack_glb(json, bytes)).contains("meshopt")
+    let sequence = blood_meshopt.encode_indices([0, 2, 1])
+    let changed = json.replace("TRIANGLES", "INDICES")
+        .replace("\"byteLength\":${bytes.len()}", "\"byteLength\":${n + sequence.len()}")
+        .replace("\"byteLength\":${indices.len()},\"byteStride\":2", "\"byteLength\":${sequence.len()},\"byteStride\":2")
+    let raw = bytes[..n].to_vec()
+    raw.append_move(sequence)
+    let reversed = read_glb(pack_glb(changed, raw))?
+    let q = reversed.meshes[0].parts[0]
+    assert std.f32.from_bits(q.verts[STRIDE + 1]) == 1.0 && std.f32.from_bits(q.verts[5]) == -1.0
+}
+
+test "compressed GLB: sequential Draco supports an unused point and shared primitives" {
+    let data: Vec<u8> = [68,82,65,67,79,2,2,1,0,0,0,1,4,1,0,1,2,1,1,0,9,3,0,13,0]
+    for v in [0.0f32,0.0,0.0, 2.0,0.0,0.0, 0.0,1.0,0.0, 0.0,0.0,1.0] { data.push_u32_le(v.to_bits()) }
+    let part = r#"{"indices":1,"attributes":{"POSITION":0},"extensions":{"KHR_draco_mesh_compression":{"bufferView":0,"attributes":{"POSITION":13}}}}"#
+    let file = pack_glb("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"mesh\":0}],\"buffers\":[{\"byteLength\":73}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":73}],
+        \"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":4},{\"componentType\":5123,\"type\":\"SCALAR\",\"count\":3}],
+        \"meshes\":[{\"primitives\":[$part,$part]}]}", data)
+    let m = read_glb(file)?
+    assert m.triangles() == 2 && m.meshes[0].parts[1].verts[STRIDE] == 2.0f32.to_bits()
+    assert complaint(compressed_change(file, "\"count\":4", "\"count\":3")).contains("point count")
+    assert complaint(compressed_change(file, "\"POSITION\":13", "\"POSITION\":0")).contains("ID")
+    assert complaint(compressed_change(file, "\"byteLength\":73", "\"byteLength\":72")).contains("Draco")
+    let implicit = compressed_change(file, "\"indices\":1,", "")
+    let three = compressed_change(implicit, "\"count\":4", "\"count\":3")
+    let end = 20 + std.bytes.load_u32_le(three, 12).to_u64()
+    three[end + 8 + 12] = 3
+    assert read_glb(three)?.triangles() == 2
+    let alias = compressed_change(file, "\"POSITION\":", "\"_COPY\":0,\"POSITION\":")
+    assert complaint(alias).contains("conflicting Draco IDs")
+    let repeated = compressed_change(alias, "\"_COPY\":0,\"POSITION\":13", "\"_COPY\":13,\"POSITION\":13")
+    assert read_glb(repeated)?.triangles() == 2
+}
+
+test "compressed GLB: a Draco strip already returns a face list" {
+    let file = compressed_change(compressed_strip(DRACO), "\"mode\":4", "\"mode\":5")
+    let strip = compressed_change(file, "\"count\":12", "\"count\":6")
+    let m = read_glb(strip)?
+    assert m.triangles() == 4 && m.meshes[0].parts[0].verts == read_glb(bending_strip())?.meshes[0].parts[0].verts
+}
+
+test "compressed GLB: embedded fallbacks work offline when optional streams are external" {
+    let plain = bending_strip()
+    let original = read_glb(plain)?.meshes[0].parts[0].verts
+    let external = compressed_change(plain, "}],\"bufferViews\":[", "},{\"byteLength\":72,\"uri\":\"unavailable.bin\"}],\"bufferViews\":[")
+    for codec in [EXT_MESHOPT, KHR_MESHOPT, DRACO] {
+        let input = compressed_change(external, "\"buffers\":", "\"extensionsUsed\":[\"$codec\"],\"buffers\":")
+        let optional = if codec == DRACO {
+            let views = compressed_change(input, "],\"accessors\":[", ",{\"buffer\":1,\"byteLength\":72}],\"accessors\":[")
+            compressed_change(views, "\"mode\":5", "\"mode\":5,\"extensions\":{\"$codec\":{\"bufferView\":9,\"attributes\":{\"POSITION\":7}}}")
+        } else {
+            compressed_change(input, "\"byteLength\":72}", "\"byteLength\":72,\"extensions\":{\"$codec\":{\"buffer\":1,\"byteLength\":72,\"count\":6,\"byteStride\":12,\"mode\":\"ATTRIBUTES\"}}}")
+        }
+        assert read_glb(optional)?.meshes[0].parts[0].verts == original
+        let required = compressed_change(optional, "\"extensionsUsed\":", "\"extensionsRequired\":[\"$codec\"],\"extensionsUsed\":")
+        assert complaint(required).contains("embedded")
+    }
+}
+
+test "compressed GLB: the Draco working budget includes fields outside the mapping" {
+    // One referenced position and 32 unreferenced scalar fields. The stream
+    // is small enough for the decoder, but outside the engine field limit.
+    let data: Vec<u8> = [68,82,65,67,79,2,2,1,0,0,0,1,3,1,0,1,2,1,33,0,9,3,0,13]
+    for i in 0u8..32 { for b in [4u8,2,1,0,20+i] { data.push(b) } }
+    for _ in 0..33u64 { data.push(0) }
+    for v in [0.0f32,0.0,0.0, 2.0,0.0,0.0, 0.0,1.0,0.0] { data.push_u32_le(v.to_bits()) }
+    for _ in 0..96u64 { data.push(0) }
+    assert blood_draco.decode(data, 1).is_some()
+    let file = pack_glb("{\"asset\":{\"version\":\"2.0\"},\"nodes\":[{\"mesh\":0}],\"buffers\":[{\"byteLength\":${data.len()}}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":${data.len()}}],
+        \"accessors\":[{\"componentType\":5126,\"type\":\"VEC3\",\"count\":3}],
+        \"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"extensions\":{\"$DRACO\":{\"bufferView\":0,\"attributes\":{\"POSITION\":13}}}}]}]}", data)
+    assert complaint(file).contains("working budget")
+}
+
+test "compressed GLB: reject invalid ranges, mismatched sizes and excessive expansion" {
+    let mesh = compressed_strip(EXT_MESHOPT)
+    let draco = compressed_strip(DRACO)
+    for (old, new, words) in [
+        ("\"byteStride\":12", "\"byteStride\":0", "stride"),
+        ("\"count\":6,\"byteStride\"", "\"count\":4294967295,\"byteStride\"", "count"),
+        ("\"mode\":\"ATTRIBUTES\"", "\"mode\":\"OTHER\"", "mode"),
+        ("\"mode\":\"ATTRIBUTES\"", "\"mode\":\"ATTRIBUTES\",\"filter\":\"OTHER\"", "filter"),
+        ("\"buffer\":0,\"byteOffset\":0,\"byteLength\":72", "\"buffer\":0,\"byteOffset\":4294967295,\"byteLength\":72", "parent buffer"),
+        ("\"buffers\":[{", "\"buffers\":[{\"uri\":\"outside.bin\",", "embedded"),
+    ] { assert complaint(compressed_change(mesh, old, new)).contains(words) }
+    let huge = compressed_change(mesh, "\"byteLength\":72", "\"byteLength\":144000000")
+    assert complaint(compressed_change(huge, "\"count\":6,\"byteStride\"", "\"count\":12000000,\"byteStride\"")).contains("128 MiB")
+    assert complaint(compressed_change(draco, "\"count\":12", "\"count\":3000003")).contains("million")
+    assert complaint(compressed_change(draco, "\"count\":6", "\"count\":4294967295")).contains("vertices")
+    assert complaint(compressed_change(draco, "\"mode\":4", "\"mode\":1")).contains("triangles")
+    assert complaint(compressed_change(draco, "\"componentType\":5123", "\"componentType\":5126")).contains("indices")
+    assert complaint(compressed_change(draco, "\"WEIGHTS_0\":23", "\"WEIGHTS_0\":7")).contains("disagrees")
+    assert complaint(compressed_change(mesh, "\"byteStride\":12", "\"byteStride\":12,\"filter\":\"QUATERNION\"")).contains("meshopt")
+    assert complaint(compressed_change(mesh, "\"buffer\":0,\"byteOffset\":0,\"byteLength\":72,\"extensions\":{", "\"buffer\":0,\"byteLength\":72,\"extensions\":{\"$KHR_MESHOPT\":{},")).contains("both")
+    let end = 20 + std.bytes.load_u32_le(mesh, 12).to_u64()
+    let plain = bending_strip()
+    let length = plain.len() - (28 + std.bytes.load_u32_le(plain, 12).to_u64())
+    assert complaint(compressed_change(mesh, "\"byteOffset\":$length,", "\"byteOffset\":4294967295,")).contains("inside")
+    let damaged = mesh.clone()
+    damaged[end + 8 + length] = 0
+    assert complaint(compressed_change(damaged, "extensionsRequired", "extras")).contains("damaged meshopt")
+    let bad = swapped(draco, "DRACO", "WRONG")
+    assert complaint(bad).contains("Draco header")
+}

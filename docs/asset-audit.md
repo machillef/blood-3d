@@ -29,8 +29,47 @@ has no report. The preset affects only the engine results.
 Only the CLI package uses `gltf_validate` and `gltf` from
 [Needle v0.1.0](https://github.com/needle-tools/blood-3d-formats/tree/743b8de1b84009b2f185819ad72fe412a41a4245).
 `blood pkg fetch` primes the cache; `blood pkg fetch --offline --frozen`
-checks it. The packaged CLI includes Needle's MIT license. Neither codec
-packages nor their third-party notices apply to this validator.
+checks it. The runtime uses the two decoder packages from that same commit.
+See [GLB runtime credits and licenses](../CREDITS.md).
+
+## Compressed geometry
+
+The native and browser loaders read the same embedded GLB. The packer
+preserves the file bytes inside the bundle's usual transport compression.
+Loading does not require an encoder, network access, a worker or a disk cache.
+
+- `EXT_meshopt_compression` and `KHR_meshopt_compression` decode each
+  compressed buffer view once. Interleaved attributes, indices, animation
+  keys and inverse binds can share the resulting bytes. The extension
+  specifies the stream range in buffer zero. The parent can refer to a
+  placeholder buffer. Choose one extension per view.
+- `KHR_draco_mesh_compression` supports Draco 2.2 triangle
+  meshes (sequential and Edgebreaker). Attribute IDs come from the
+  extension's mapping. Other attributes can use ordinary or Meshopt
+  views. A sequential mesh may have unreferenced points.
+- An embedded stream takes precedence over fallback data. A damaged
+  stream fails the load with `bad_glb`. When an optional stream lives
+  in a separate buffer the loader uses the ordinary embedded fallback.
+  No external buffer is fetched. `KHR_mesh_quantization` uses
+  the same integer and normalization rules with or without compression.
+  Existing limits still apply: four skin influences per vertex, no sparse
+  accessors and no morph target playback. Export writes ordinary GLB.
+- Allow up to 128 MiB per file for decoded Meshopt views and Draco
+  outputs together (including 32-bit indices). Each Draco primitive is
+  limited to one million triangles, 32 fields, 16 seam layers and a
+  256 MiB working-size estimate. The estimate includes fields omitted
+  from the mapping. For entropy-coded sequential indices and context-coded
+  Edgebreaker connectivity, the field table cannot be located without
+  decoding. A conservative bound from the stream length can reject large
+  files of these subtypes. These checks bound expansion separately from the preset's
+  triangle and texture budgets. They do not cap total process memory.
+
+`source` checks the supplied bytes. A complete source check can still
+precede a decoder error. On success the engine audit measures the loaded
+model. To isolate a loader issue, compare the packed game with an offline
+decode of that same stream. To measure encoding loss, compare that decode
+with the original. Check small triangles, tangent handedness, UV seams,
+skin weights and loop boundaries before replacing an asset.
 
 Read `findings` on the **input** first. For example, `gltf_feature` can
 identify a dropped UV set, ignored texture transform, shape key or extra
