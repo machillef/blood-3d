@@ -42,24 +42,28 @@ if systemd-run --user --scope -q true 2>/dev/null; then
 fi
 blood pkg fetch >/dev/null
 if [[ ${1:-} == restore ]]; then exit 0; fi
-case "$(uname -m)" in
-  x86_64)  wgpu_target=linux-x64 ;;
-  aarch64) wgpu_target=linux-arm64 ;;
-  *) echo "wgpu-native: unsupported machine $(uname -m)" >&2; exit 1 ;;
-esac
-wgpu_sha=$(awk -v target="$wgpu_target" '
-  /target:/ { s = $0; sub(/.*target:[[:space:]]*"/, "", s); sub(/".*/, "", s); hit = (s == target) }
-  hit && /sha256:/ { s = $0; sub(/.*sha256:[[:space:]]*"/, "", s); sub(/".*/, "", s); print s; exit }
-  /}/ { hit = 0 }
-' "$engine/app/package.blood")
-[[ $wgpu_sha =~ ^[0-9a-f]{64}$ ]] || { echo "wgpu-native: missing sha256 for $wgpu_target in $engine/app/package.blood" >&2; exit 1; }
-wgpu_lib="${BLOOD_PKG_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}/native/$wgpu_sha/lib/libwgpu_native.so"
-[[ -f $wgpu_lib ]] || { echo "wgpu-native: missing $wgpu_lib" >&2; exit 1; }
+find_wgpu() {
+  local target sha
+  case "$(uname -m)" in
+    x86_64)  target=linux-x64 ;;
+    aarch64) target=linux-arm64 ;;
+    *) echo "wgpu-native: unsupported machine $(uname -m)" >&2; return 1 ;;
+  esac
+  sha=$(awk -v target="$target" '
+    /target:/ { s = $0; sub(/.*target:[[:space:]]*"/, "", s); sub(/".*/, "", s); hit = (s == target) }
+    hit && /sha256:/ { s = $0; sub(/.*sha256:[[:space:]]*"/, "", s); sub(/".*/, "", s); print s; exit }
+    /}/ { hit = 0 }
+  ' "$engine/app/package.blood") || return 1
+  [[ $sha =~ ^[0-9a-f]{64}$ ]] || { echo "wgpu-native: missing sha256 for $target in $engine/app/package.blood" >&2; return 1; }
+  wgpu_lib="${BLOOD_PKG_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/blood/v1/pkgs}/native/$sha/lib/libwgpu_native.so"
+  [[ -f $wgpu_lib ]] || { echo "wgpu-native: missing $wgpu_lib" >&2; return 1; }
+}
 if (( $# )); then
-  # Native tests load the library from the package cache.
-  export LD_LIBRARY_PATH="${wgpu_lib%/*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  # Native tests load the library from the package cache. A workspace without the app package has none.
+  if find_wgpu 2>/dev/null; then export LD_LIBRARY_PATH="${wgpu_lib%/*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; fi
   exec "${cap[@]}" blood "$@"
 fi
+find_wgpu
 mkdir -p build
 built=false
 for one in "${targets[@]}"; do
