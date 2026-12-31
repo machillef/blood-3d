@@ -162,7 +162,7 @@ fn new_game() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.St
         steps.push((dest.clone(), ["add", ".gitmodules"]))
         steps.push((dest.clone(), ["submodule", "absorbgitdirs", "engine"]))
         for (cwd, git_args) in steps { let c = code(run("git", git_args, cwd)?); if c != 0 { return c } }
-        let .Some(pin) = pinned_toolchain(read_text(std.path.join(dest, "engine/workspace.blood"))?) else { return 1 }
+        let .Some(pin) = pinned_toolchain(read_text(std.path.join(dest, "engine/workspace.blood"))?) else { warn("The engine names no Blood toolchain."); return 1 }
         let ws = "Workspace {\n${pin}\n    members: [\n        \"engine/core\", \"engine/app\", \"engine/cli\", \"engine/web\", \"engine/pack\"\n        \"game\", \"game/rules\", \"game/web\"\n    ]\n}\n"
         write(std.path.join(dest, "workspace.blood"), ws)?
         write(std.path.join(dest, "build.sh"), BUILD_SH.replace("NAME", name))?
@@ -189,4 +189,11 @@ fn new_game() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.St
     0
 }
 
-pub fn main() -> u8 { provide { std.sys.Host } { new_game() ?? 1 } }
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        match try new_game() {
+            .Ok(code) => code
+            .Err(e) => { warn("new-game: $e"); 1 }
+        }
+    }
+}
