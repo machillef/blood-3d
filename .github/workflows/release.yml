@@ -24,18 +24,18 @@ jobs:
       version: ${{ steps.version.outputs.version }}
       new: ${{ steps.version.outputs.new }}
     steps:
-      - &checkout
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - name: Compare VERSION with the published releases
         id: version
         run: |
-          version=$(sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p' core/src/cli.blood)
+          # Read only the pushed revision. This public repository needs no checkout credentials.
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          git fetch -q --no-tags --depth=1 origin "$GITHUB_SHA"
+          version=$(git show "$GITHUB_SHA:core/src/cli.blood" | sed -n 's/^pub const VERSION: str = "\(.*\)"$/\1/p')
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z.]+)?$ ]] || { echo "::error::Cannot read VERSION in core/src/cli.blood"; exit 1; }
           tag=$(git ls-remote --tags origin "refs/tags/v$version")
           if [[ -z $tag ]]; then
-            [[ $(head -1 .github/release-notes.md) == "# $version" ]] || { echo "::error::Start .github/release-notes.md with '# $version'"; exit 1; }
+            [[ $(git show "$GITHUB_SHA:.github/release-notes.md" | sed -n '1p') == "# $version" ]] || { echo "::error::Start .github/release-notes.md with '# $version'"; exit 1; }
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "new=$([[ -z $tag ]] && echo true || echo false)" >> "$GITHUB_OUTPUT"
@@ -50,7 +50,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - *checkout
+      - &checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install Blood
         run: |
           curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD/blood-$BLOOD-linux-x86_64.tar.gz"
