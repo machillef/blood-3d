@@ -220,7 +220,7 @@ node tests/verify_sprites.mjs dist/sunfin.html build/sunfin-web
 python3 tests/verify_consumer.py --browser
 ```
 
-`--browser play`, `live` or `trace` runs one part of the browser checks
+`--browser play`, `live`, `trace` or `host` runs one part of the browser checks
 without the headless ones, as CI does. Plain `--browser` runs everything.
 
 For changes to sprites, also run the [Sunfin checks](sprites.md#sunfin).

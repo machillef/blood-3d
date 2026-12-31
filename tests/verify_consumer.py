@@ -292,7 +292,7 @@ def check_live(program, steps, won):
 
 
 parser = argparse.ArgumentParser(description=__doc__)
-parser.add_argument("--browser", nargs="?", const="all", choices=("all", "play", "live", "trace"),
+parser.add_argument("--browser", nargs="?", const="all", choices=("all", "play", "live", "trace", "host"),
                     help="add the browser checks, or run one part of them without the headless checks")
 args = parser.parse_args()
 headless = args.browser in (None, "all")
@@ -624,7 +624,7 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
         assert failed.returncode and "was not captured in this run" in failed.stderr, failed
     if args.browser in ("all", "live"):
         check_live(program, steps, won["game"])
-    if args.browser in ("all", "trace"):
+    if args.browser in ("all", "trace", "host"):
         # Only consumer files change. Keep the ordinary hosts and the engine pin.
         shutil.copy(ROOT / "tests/probe.blood", "game/rules/play.blood")
         ink = png(8, 8, lambda x, y: (36, 16, 8) if (x+y) % 2 else (175, 39, 9))
@@ -645,5 +645,7 @@ if [[ ${2##*/} == "$STOP_AT" ]]; then kill -s "$FAULT" "$PPID"; fi
                      ])
         Path("game/scene.json").write_text(json.dumps(scene))
         run("./build.sh", "web")
-        check_trace()
-        run("node", ROOT / "tests/verify_web.mjs", "dist/probe.html", "build/host", "probe")
+        if args.browser != "host":
+            check_trace()
+        if args.browser != "trace":
+            run("node", ROOT / "tests/verify_web.mjs", "dist/probe.html", "build/host", "probe")
