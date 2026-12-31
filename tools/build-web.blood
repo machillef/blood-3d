@@ -1,218 +1,949 @@
 // Build and pack a pure-Blood b3d web game into dist/<name>/ and dist/<name>.html.
+const WEB_CODE: str = "web_build"
 const WEB_FAIL: str = "Web build failed. See stderr."
 const STALE_SAYS: str = "Compiled inputs or binaries are missing or changed."
 const STALE_HINT: str = "Run the web build without --repack."
-struct Fail { code: str, says: str, hint: str = "", keep: bool = false, raw: Option<str> = .None }
-struct Ctx { project: str, engine: str, mode: str, pkg: str, name: str, title: str, scene: str, wasm: str, stamp: str, out: str, before: str, binaries: str, signature: str }
-fn env(name: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? "" }
-fn say_out(s: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s)) }
-fn hex(bytes: [u8]) -> str { std.enc.hex_str(bytes) }
-fn strip_nl(s: str) -> str { let n = s.len(); while n > 0 && s.byte(n - 1) == 10u8 { n -= 1 }; s[0..n].clone() }
-fn rel_to(root: str, path: str) -> str { if path == root { "" } else if path.starts_with("$root/") { path[root.len() + 1..path.len()].clone() } else { path.clone() } }
-// Helpers that fail with the generic build error in value position.
-fn wf<T>() -> T fails { Fail } { fail Fail { code: "web_build", says: WEB_FAIL, hint: "" } }
-fn sf<T>() -> T fails { Fail } { fail Fail { code: "stale_build", says: STALE_SAYS, hint: STALE_HINT } }
-fn inf<T>() -> T fails { Fail } { fail Fail { code: "interrupted", says: "Web build interrupted.", hint: "" } }
-const FW: str = "web_build"
-fn rd(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fail } { match try std.sys.Fs.read(path) { .Ok(v) => v, .Err(_) => fail Fail { code: FW, says: WEB_FAIL, hint: "" } } }
-fn rd_text(path: str) -> str needs { std.sys.Fs } fails { Fail } { std.text.from_utf8_lossy(rd(path)?) }
-fn wr(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Fail } { match try std.sys.Fs.write(path, bytes.to_vec()) { .Ok(_) => {}, .Err(_) => fail Fail { code: FW, says: WEB_FAIL, hint: "" } } }
-fn ls_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fail } {
-match try std.sys.Fs.lstat(path) { .Ok(st) => .Some(st), .Err(std.sys.IoError { kind, .. }) => if kind is .NotFound { .None } else { wf()? } }
-}
-fn stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fail } {
-match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) { .Ok(st) => .Some(st), .Err(std.sys.IoError { kind, .. }) => if kind is .NotFound { .None } else { wf()? } }
-}
-fn is_kind(st: Option<std.sys.Stat>, k: std.sys.FileKind) -> bool { match st { .Some(s) => s.kind == k, .None => false } }
-fn is_link(path: str) -> bool needs { std.sys.Fs } fails { Fail } { is_kind(ls_opt(path)?, .Symlink) }
-fn is_file(path: str) -> bool needs { std.sys.Fs } fails { Fail } { is_kind(ls_opt(path)?, .File) }
-fn is_dir(path: str) -> bool needs { std.sys.Fs } fails { Fail } { is_kind(ls_opt(path)?, .Dir) }
-fn is_file_follow(path: str) -> bool needs { std.sys.Fs } fails { Fail } { is_kind(stat_follow(path)?, .File) }
-fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } fails { Fail } { is_kind(stat_follow(path)?, .Dir) }
-fn mkdir_p(path: str) needs { std.sys.Fs } fails { Fail } { match try std.sys.Fs.make_dir_all(path) { .Ok(_) => {}, .Err(_) => wf()? } }
-fn remove_any(path: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.lstat(path) { .Err(_) => true,
-.Ok(st) => if st.kind is .Dir { match try std.sys.Fs.remove_tree(path) { .Ok(_) => true, .Err(_) => false } } else { match try std.sys.Fs.remove(path) { .Ok(_) => true, .Err(_) => false } },
-} }
-fn rename_ok(from: str, to: str) -> bool needs { std.sys.Fs } { match try std.sys.Fs.rename(from, to) { .Ok(_) => true, .Err(_) => false } }
-fn resolve_opt(path: str) -> Option<str> needs { std.sys.Fs } { match try std.sys.Fs.resolve(path) { .Ok(s) => .Some(s), .Err(_) => .None } }
-fn open_watch() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Fail } {
-match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup].to_vec()) { .Ok(w) => w, .Err(_) => fail Fail { code: "web_build", says: WEB_FAIL, hint: "" } }
-}
-fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } { let _ = try std.sys.Signals.close(w) }
-fn has_signal(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { Fail } {
-match try std.sys.Signals.try_recv(w) { .Ok(.Some(_)) => true, .Ok(.None) => false, .Err(_) => wf()? } }
-fn check_signal(w: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Fail } { if has_signal(w)? { fail Fail { code: "interrupted", says: "Web build interrupted.", hint: "" } } }
-enum RunResult { Done(std.sys.Output), Interrupted }
-fn exit_ok(o: std.sys.Output) -> bool { match o.status { .Code { code } => code == 0u8, _ => false } }
-fn run_child(program: str, args: Vec<str>, cwd: str, w: std.sys.SignalWatcher, mode: str) -> RunResult needs { std.sys.Host } fails { Fail } {
-let cmd = std.sys.command(program);  cmd.args = args.clone(); cmd.cwd = cwd.clone()
-let stdout: std.sys.Stream = if mode == "capture" { .Capture } else { .Null }
-let stderr: std.sys.Stream = if mode == "silent" { .Null } else { .Inherit }
-let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: stdout, stderr: stderr, own_group: true, reset_sigpipe: true }
-let running = match try std.sys.spawn_io(cmd, opts) { .Ok(c) => c, .Err(_) => fail Fail { code: FW, says: WEB_FAIL, hint: "" } };  loop {
-match try has_signal(w) { .Ok(true) => { running.abort(); return .Interrupted }, .Ok(false) => {},
-.Err(f) => { running.abort(); fail Fail { code: f.code.clone(), says: f.says.clone(), hint: f.hint.clone() } }, }
-let exited = match try running.wait_within(20_000_000u64) { .Ok(e) => e, .Err(_) => { running.abort(); fail Fail { code: FW, says: WEB_FAIL, hint: "" } } }
-if exited is .Some(_) { let o = match try running.close() { .Ok(o) => o, .Err(_) => fail Fail { code: FW, says: WEB_FAIL, hint: "" } }
-match try has_signal(w) { .Ok(true) => return .Interrupted, .Ok(false) => return .Done(o),
-.Err(f) => fail Fail { code: f.code.clone(), says: f.says.clone(), hint: f.hint.clone() }, } } } }
-fn redirect(program: str, args: Vec<str>, cwd: str, w: std.sys.SignalWatcher) -> RunResult needs { std.sys.Host } fails { Fail } {
-let all: Vec<str> = ["-c", "exec \"$@\" >&2", "sh", program.clone()];  for a in args { all.push(a.clone()) }
-run_child("/bin/sh", all, cwd, w, "quiet")? }
-fn checked(r: RunResult) fails { Fail } {
-match r { .Interrupted => { fail Fail { code: "interrupted", says: "Web build interrupted.", hint: "" } }, .Done(o) => if !exit_ok(o) { fail Fail { code: FW, says: WEB_FAIL, hint: "" } } }
-}
-fn find_exe(name: str, project: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Fail } { if name.contains("/") {
-let path = if name.starts_with("/") { name.clone() } else { "$project/$name" }
-return match stat_follow(path.clone())? { .Some(st) if st.kind is .File && (st.mode.to_u32() & 0o111) != 0 => .Some(path), _ => .None } }
-for dir in env("PATH").split(":") {
-let base = if dir == "" { project.clone() } else if dir.starts_with("/") { dir.clone() } else { "$project/$dir" }
-let path = if base.ends_with("/") { "$base$name" } else { "$base/$name" }
-match stat_follow(path.clone())? { .Some(st) if st.kind is .File && (st.mode.to_u32() & 0o111) != 0 => return .Some(path), _ => {} } }
-.None
-}
-fn pad9(v: u64) -> str { let s = "$v"; let out = ""; let need = if s.len() < 9 { 9 - s.len() } else { 0 }; for _ in 0..need { out.push("0") }; out.push(s); out }
-fn tool_line(path: str, st: std.sys.Stat) -> str { let sec = st.changed.ns / 1000000000
-let frac = ((st.changed.ns % 1000000000 + 1000000000) % 1000000000).to_u64()
-"tool=$path ${st.dev}:${st.inode}:${st.len}:$sec.${pad9(frac)}0" }
-fn pruned(rel: str) -> bool {
-if rel == "build" || rel.starts_with("build/") || rel == "dist" || rel.starts_with("dist/") || rel == "engine/build" || rel.starts_with("engine/build/") || rel == "engine/dist" || rel.starts_with("engine/dist/") { return true }
-for part in rel.split("/") { if part == ".git" || part == ".blood" || part == "node_modules" || part == ".venv" { return true } };  false }
-fn wanted(leaf: str) -> bool { leaf.ends_with(".blood") || leaf == "package.lock" || leaf.ends_with(".c") || leaf.ends_with(".h") || leaf == "build-web.sh" || leaf == "build.sh" }
-fn inputs_raw(c: Ctx) -> str needs { std.sys.Host } fails { Fail } {
-let records: Vec<str> = ["project=${c.project}", "engine=${c.engine}", "package=${c.pkg}", "name=${c.name}"]
-for (k, v) in std.sys.Env.vars() { if k.starts_with("BLOOD_") && k != "BLOOD_3D_NO_LOG" && k != "BLOOD_MEMORY" && k != "BLOOD_NO_VERDICT_CACHE" { records.push("$k=$v") } }
-for k in ["B3D_DEV", "CC", "CFLAGS", "LDFLAGS"] { records.push("$k=${env(k)}") };  let blood_found = find_exe("blood", c.project)? ?? wf()?
-records.push(tool_line(blood_found.clone(), stat_follow(blood_found.clone())? ?? wf()?))
-let blood_real = resolve_opt(blood_found.clone()) ?? wf()?;  let std_path = env("BLOOD_STD_STORE")
-if std_path == "" { std_path = "${std.path.parent(blood_real) ?? "/"}/std-store" };  let tools: Vec<str> = [blood_found.clone()]
-let cc = env("BLOOD_CC"); let wl = env("BLOOD_WASM_LD"); let rcc = env("BLOOD_RELEASE_CC"); let lld = env("BLOOD_LD")
-for name in [if cc == "" { "clang".clone() } else { cc }, if wl == "" { "wasm-ld".clone() } else { wl }, if rcc == "" { "clang".clone() } else { rcc }, if lld == "" { "ld".clone() } else { lld }] {
-if find_exe(name, c.project)? is .Some(p) { tools.push(p) } };  for i in 16..=25u64 {
-if find_exe("clang-$i", c.project)? is .Some(p) { tools.push(p) };  if find_exe("wasm-ld-$i", c.project)? is .Some(p) { tools.push(p) } }
-if is_dir_follow(std_path.clone())? { tools.push(std_path) };  for path in tools { let st = stat_follow(path.clone())? ?? wf()?
-if st.kind is .File { records.push(tool_line(path, st)) } else if st.kind is .Dir {
-for e in match try std.fs_ops.walk_dir(path.clone()) { .Ok(v) => v, .Err(_) => fail Fail { code: FW, says: WEB_FAIL, hint: "" } } {
-if !e.is_dir && is_file(e.path.clone())? { records.push(tool_line(e.path.clone(), ls_opt(e.path)? ?? wf()?)) } }
-} else { fail Fail { code: FW, says: WEB_FAIL, hint: "" } } };  let blood_env = env("BLOOD_ENV")
-if blood_env != "" { records.push("${hex(std.crypto.sha256(rd(blood_env.clone())?.view_of()))}  $blood_env") }
-for e in match try std.fs_ops.walk_dir(c.project.clone()) { .Ok(v) => v, .Err(_) => fail Fail { code: FW, says: WEB_FAIL, hint: "" } } {
-let rel = rel_to(c.project.clone(), e.path.clone())
-if pruned(rel.clone()) || e.is_dir || !wanted(std.path.file_name(e.path.clone()) ?? "") { continue }
-let st = ls_opt(e.path.clone())? ?? continue
-let regular = if st.kind is .File { true } else if st.kind is .Symlink { is_file_follow(e.path.clone())? } else { false }
-if !regular { continue };  records.push("${hex(std.crypto.sha256(rd(e.path.clone())?.view_of()))}  ./$rel") };  records.sort()
-let buf = std.bytes.Bytes.new();  for r in records { buf.push_str(r); buf.push_byte(0u8) };  hex(std.crypto.sha256(buf.view_of())) }
-fn inputs(c: Ctx, code: str, says: str, hint: str = "") -> str needs { std.sys.Host } fails { Fail } {
-match try inputs_raw(c) { .Ok(v) => v, .Err(_) => fail Fail { code: code.clone(), says: says.clone(), hint: hint.clone() } } }
-fn binary_text(c: Ctx) -> str needs { std.sys.Fs } fails { Fail } { let w = rd(c.wasm.clone())?; let p = rd("${c.project}/build/b3d-pack")?
-"${hex(std.crypto.sha256(w.view_of()))}  ${c.wasm}\n${hex(std.crypto.sha256(p.view_of()))}  build/b3d-pack" }
-fn binaries_of(c: Ctx, code: str, says: str, hint: str = "") -> str needs { std.sys.Fs } fails { Fail } {
-match try binary_text(c) { .Ok(v) => v, .Err(_) => fail Fail { code: code.clone(), says: says.clone(), hint: hint.clone() } } }
-fn check_collisions(c: Ctx) needs { std.sys.Fs } fails { Fail } {
-if is_link("${c.project}/build")? || is_link("${c.project}/dist")? { fail Fail { code: "collision", says: "Refusing a symlink at a web build output.", hint: "" } }
-if !(is_dir_follow("${c.project}/build")? && is_dir_follow("${c.project}/dist")?) { mkdir_p("${c.project}/build")?; mkdir_p("${c.project}/dist")? }
-for rel in [c.wasm.clone(), c.stamp.clone(), "build/b3d-pack".clone(), "${c.out}.html"] { match ls_opt("${c.project}/$rel")? {
-.Some(st) => if !(st.kind is .File) { fail Fail { code: "collision", says: "Expected a regular file at a web build output.", hint: "" } },
-.None => {}, } };  let out_path = "${c.project}/${c.out}";  match ls_opt(out_path.clone())? {
-.Some(st) => if !(st.kind is .Dir) { fail Fail { code: "collision", says: "Expected a web bundle directory.", hint: "" } }, .None => return,
-};  let entries = match try std.sys.Fs.list(out_path.clone()) { .Ok(v) => v, .Err(_) => wf()? };  if entries.len() == 0 { return }
-if !(is_file_follow("$out_path/game.wasm")? && is_file_follow("$out_path/manifest.json")?) { fail Fail { code: "collision", says: "The destination is not a web bundle.", hint: "" } }
-for e in entries { let n = e.name.clone()
-if !(n == "game.wasm" || n == "manifest.json" || n == "index.html" || n == "host.js" || n == "scene.json" || n == "icons.png" || n == "art" || n == "sounds") { fail Fail { code: "collision", says: "The bundle directory contains unrelated files.", hint: "" } }
-} }
-fn make_stage(c: Ctx) -> str needs { std.sys.Fs } fails { Fail } { let (_, nonce) = std.sys.Fs.temp_seed("web");  let attempt: u64 = 0
-while attempt < 100 { let rel = "dist/.web-${nonce}-$attempt"
-match try std.sys.Fs.create_dir_mode("${c.project}/$rel", 0o700) { .Ok(_) => return rel, .Err(std.sys.IoError { kind, .. }) => if !(kind is .Exists) { fail Fail { code: FW, says: WEB_FAIL, hint: "" } } }
-attempt += 1 };  fail Fail { code: FW, says: WEB_FAIL, hint: "" } }
-fn backup_page(c: Ctx, stage: str) -> bool needs { std.sys.Fs } fails { Fail } { let html = "${c.project}/${c.out}.html"
-if !is_file_follow(html.clone())? { return false };  let dst = "${c.project}/$stage/old.html"
-match try std.sys.Fs.link_os(std.path.OsPath.from_str(html.clone()), std.path.OsPath.from_str(dst.clone())) { .Ok(_) => return true, .Err(_) => {} }
-match try std.sys.Fs.copy_file_with(html, dst, std.sys.CopyOptions {}) { .Ok(_) => true, .Err(_) => fail Fail { code: FW, says: WEB_FAIL, hint: "" } }
-}
-fn restore_failed(stage: str, what: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("build-web: could not put back the previous $what; kept $stage") }
-fn publish(c: Ctx, stage: str, html: bool, digest: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Fail } {
-let abs = "${c.project}/$stage"; let out = "${c.project}/${c.out}"; let page = "$out.html"
-let old = "$abs/old"; let new_game = "$abs/game"; let new_page = "$abs/game.html"; let old_page = "$abs/old.html"
-let had_old_page = backup_page(c, stage.clone())?;  let failed = ""
-if c.mode == "build" && !rename_ok("$abs/stamp", "${c.project}/${c.stamp}") { failed = "stamp" };  let had_dir = is_dir(out.clone())?
-let old_dir_moved = false; let new_dir_installed = false
-if failed == "" && had_dir { if rename_ok(out.clone(), old.clone()) { old_dir_moved = true } else { failed = "bundle" } }
-if failed == "" { if rename_ok(new_game.clone(), out.clone()) { new_dir_installed = true } else { failed = "bundle" } }
-if failed == "" && html { if !rename_ok(new_page.clone(), page.clone()) { failed = "page" } };  if failed != "" { let restore_ok = true
-if new_dir_installed { if old_dir_moved {
-if !rename_ok(out.clone(), new_game.clone()) { restore_ok = false; restore_failed(stage.clone(), "web bundle") }
-else if !rename_ok(old.clone(), out.clone()) { restore_ok = false; restore_failed(stage.clone(), "web bundle") }
-} else if !remove_any(out.clone()) { restore_ok = false; restore_failed(stage.clone(), "web bundle") } } else if old_dir_moved {
-if !remove_any(out.clone()) || !rename_ok(old.clone(), out.clone()) { restore_ok = false; restore_failed(stage.clone(), "web bundle") }
-} else if failed == "bundle" && !had_dir && !remove_any(out.clone()) { restore_ok = false; restore_failed(stage.clone(), "web bundle") }
-if html { if had_old_page { let _ = remove_any(page.clone())
-if !rename_ok(old_page.clone(), page.clone()) { restore_ok = false; restore_failed(stage.clone(), "offline page") }
-} else if !remove_any(page.clone()) { restore_ok = false; restore_failed(stage.clone(), "offline page") } }
-let says = if failed == "page" { "Could not install the offline page." } else if failed == "bundle" { "Could not install the web bundle." } else { "Could not install the build stamp." }
-fail Fail { code: "publish", says: says.clone(), hint: "", keep: !restore_ok } }
-let html_json = if html { "\"${c.out}.html\"" } else { "null".clone() };  let digest_json = if html { "\"$digest\"" } else { "null".clone() }
-"{\"mode\":\"${c.mode}\",\"directory\":\"${c.out}\",\"html\":$html_json,\"htmlSha256\":$digest_json}" }
-fn run_staged(c: Ctx, stage: str, w: std.sys.SignalWatcher) -> str needs { std.sys.Host } fails { Fail } { let abs = "${c.project}/$stage"
-let args: Vec<str> = ["${c.project}/${c.wasm}", c.scene.clone(), "$abs/game", c.title.clone()]
-match run_child("${c.project}/build/b3d-pack", args, c.engine.clone(), w, "capture")? {
-.Interrupted => fail Fail { code: "interrupted", says: "Web build interrupted.", hint: "" }, .Done(o) => if !exit_ok(o) {
-let msg = strip_nl(o.stdout.clone());  if msg != "" { fail Fail { code: "pack", says: "", hint: "", raw: .Some(msg) } }
-fail Fail { code: "pack", says: "Web packer failed.", hint: "" } }, };  check_signal(w)?
-let after = inputs(c.clone(), "stale_build", STALE_SAYS, STALE_HINT)?
-let now_binaries = binaries_of(c.clone(), "stale_build", STALE_SAYS, STALE_HINT)?
-if c.before != after || c.binaries != now_binaries { fail Fail { code: "stale_build", says: STALE_SAYS, hint: STALE_HINT } }
-let built_wasm = rd("${c.project}/${c.wasm}")?
-match try std.sys.Fs.read("$abs/game/game.wasm") { .Ok(stage_wasm) => if stage_wasm != built_wasm { fail Fail { code: "stale_build", says: STALE_SAYS, hint: STALE_HINT } }, .Err(_) => fail Fail { code: "stale_build", says: STALE_SAYS, hint: STALE_HINT } }
-check_signal(w)?;  let html = env("B3D_DIR_ONLY") != "1"
-let digest = if html { match try std.sys.Fs.read("$abs/game.html") { .Ok(b) => hex(std.crypto.sha256(b.view_of())), .Err(_) => wf()? } } else { "".clone() }
-if c.mode == "build" { wr("$abs/stamp", std.bytes.of_str("${c.signature}\n"))? };  check_signal(w)?;  publish(c, stage, html, digest)? }
-fn valid(s: str, first_dot: bool) -> bool { if s.len() == 0 { return false };  for i in 0..s.len() { let c = s.byte(i)
-let alnum = (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
-if !(alnum || c == 95u8 || (i > 0 && (c == 45u8 || (c == 46u8 && first_dot)))) { return false } };  true }
-fn script_args(prefix: Vec<str>, rest: Vec<str>) -> Vec<str> { let out = prefix.clone();  for a in rest { out.push(a.clone()) };  out }
-fn body(w: std.sys.SignalWatcher) -> str needs { std.sys.Host } fails { Fail } { let engine_in = env("B3D_ENGINE")
-if engine_in == "" { fail Fail { code: "web_build", says: WEB_FAIL, hint: "" } };  let cwd = resolve_opt(".") ?? ".".clone()
-let args = std.os.args(); let i: u64 = 0; let project = cwd.clone();  if i < args.len() && args[i] == "--project" { i += 1
-let same = match (resolve_opt("$cwd/engine"), resolve_opt(engine_in.clone())) { (.Some(a), .Some(b)) => a == b, _ => false }
-if !same { fail Fail { code: "workspace", says: "Run from the game workspace using its own engine.", hint: "" } }
-} else { project = resolve_opt(engine_in.clone()) ?? engine_in.clone() };  let mode = "build"
-if i < args.len() && args[i] == "--repack" { mode = "repack"; i += 1 };  let count = args.len() - i
-if count < 3 || count > 4 { fail Fail { code: "usage", says: "usage: build-web.sh [--repack] <wasm-pkg> <scene.json> <name> [title]", hint: "" } }
-let pkg = args[i].clone(); let scene_arg = args[i + 1].clone(); let name = args[i + 2].clone()
-let title = if count == 4 { args[i + 3].clone() } else { "".clone() }
-if !(valid(pkg.clone(), true) && valid(name.clone(), false)) { fail Fail { code: "bad_name", says: "Expected a package and a plain output name.", hint: "" } }
-let scene = if scene_arg.starts_with("/") { scene_arg.clone() } else { "$project/$scene_arg" }
-let c = Ctx { project: project.clone(), engine: engine_in.clone(), mode: mode.clone(), pkg: pkg, name: name.clone(), title: title, scene: scene, wasm: "build/$name.wasm", stamp: "build/$name.wasm.sha256", out: "dist/$name", before: "", binaries: "", signature: "" }
-check_signal(w)?;  check_collisions(c.clone())?;  let lock = match try std.sys.Fs.try_lock_path("${project}/build/web") { .Ok(.Some(l)) => l,
-.Ok(.None) => fail Fail { code: "busy", says: "Another web build is running in this workspace.", hint: "" },
-.Err(_) => fail Fail { code: FW, says: WEB_FAIL, hint: "" }, };  defer std.sys.Fs.Lock.release(move lock);  check_signal(w)?
-if mode == "build" { match run_child("blood", ["pkg", "fetch"].to_vec(), project.clone(), w, "quiet")? {
-.Interrupted => fail Fail { code: "interrupted", says: "Web build interrupted.", hint: "" }, .Done(o) => if !exit_ok(o) { fail Fail { code: FW, says: WEB_FAIL, hint: "" } },
-};  check_signal(w)? };  let before = inputs(c.clone(), "inputs", "Could not fingerprint the web build inputs.")?;  check_signal(w)?
-if mode == "build" {
-let probe = match try run_child("systemd-run", ["--user", "--scope", "-q", "true"].to_vec(), project.clone(), w, "silent") {
-.Ok(.Interrupted) => fail Fail { code: "interrupted", says: "Web build interrupted.", hint: "" }, .Ok(.Done(o)) => exit_ok(o), .Err(_) => false,
-};  let first: Vec<str> = ["build", c.pkg.clone(), "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", c.wasm.clone()].to_vec()
-let second: Vec<str> = ["build", "b3d_pack.main", "-o", "build/b3d-pack"].to_vec();  for cmd_args in [first, second] { let r = if probe {
-let mem = env("BLOOD_MEMORY")
-let all: Vec<str> = ["--user", "--scope", "-q", "-p", "MemoryMax=${if mem == "" { "6G".clone() } else { mem }}", "-p", "MemorySwapMax=0", "nice", "blood"]
-redirect("systemd-run", script_args(all, cmd_args), project.clone(), w)? } else { redirect("blood", cmd_args, project.clone(), w)? }
-checked(r)?;  check_signal(w)? } }
-if !is_file("${project}/${c.wasm}")? { fail Fail { code: "stale_build", says: STALE_SAYS, hint: STALE_HINT } }
-let executable = match ls_opt("${project}/build/b3d-pack")? { .Some(st) => st.kind is .File && (st.mode.to_u32() & 0o111) != 0, .None => false }
-if !executable { fail Fail { code: "stale_build", says: STALE_SAYS, hint: STALE_HINT } }
-let binaries = binaries_of(c.clone(), "stale_build", STALE_SAYS, STALE_HINT)?;  let signature = "$before\n$binaries"
-c.before = before; c.binaries = binaries; c.signature = signature.clone();  if mode == "repack" {
-if !is_file("${project}/${c.stamp}")? { fail Fail { code: "stale_build", says: STALE_SAYS, hint: STALE_HINT } }
-let old = match try rd_text("${project}/${c.stamp}") { .Ok(s) => s, .Err(_) => fail Fail { code: "stale_build", says: STALE_SAYS, hint: STALE_HINT } }
-if strip_nl(old) != signature { fail Fail { code: "stale_build", says: STALE_SAYS, hint: STALE_HINT } } };  let stage = make_stage(c.clone())?
-match try run_staged(c.clone(), stage.clone(), w) { .Ok(line) => { let _ = remove_any("${project}/$stage"); line },
-.Err(f) => { if !f.keep { let _ = remove_any("${project}/$stage") }; fail f }, } }
-fn execute() -> str needs { std.sys.Host } fails { Fail } { let w = open_watch()?;  let outcome = try body(w);  close_watch(w)
-match outcome { .Ok(line) => line, .Err(f) => fail f } }
-fn error_json(f: Fail) -> str {
-match f.raw { .Some(text) => "$text\n", .None => "{\"error\":{\"code\":\"${f.code}\",\"says\":\"${f.says}\",\"hint\":\"${f.hint}\"}}\n" } }
-pub fn main() -> u8 { provide { std.sys.Host } {
-match try execute() { .Ok(line) => { say_out("$line\n"); 0 }, .Err(f) => { say_out(error_json(f)); 1 } } } }
 
+struct Fail {
+    code: str,
+    says: str,
+    hint: str = "",
+    keep: bool = false,
+    raw: Option<str> = .None,
+}
+
+struct Ctx {
+    project: str,
+    engine: str,
+    mode: str,
+    pkg: str,
+    name: str,
+    title: str,
+    scene: str,
+    wasm: str,
+    stamp: str,
+    out: str,
+    before: str,
+    binaries: str,
+    signature: str,
+}
+
+fn error_of(code: str, says: str, hint: str = "") -> Fail {
+    Fail { code: code.clone(), says: says.clone(), hint: hint.clone() }
+}
+
+fn web_error() -> Fail {
+    error_of(WEB_CODE, WEB_FAIL, "")
+}
+
+fn stale_error() -> Fail {
+    error_of("stale_build", STALE_SAYS, STALE_HINT)
+}
+
+fn interrupted_error() -> Fail {
+    error_of("interrupted", "Web build interrupted.", "")
+}
+
+fn env(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+fn say_out(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(s))
+}
+
+fn hex(bytes: [u8]) -> str {
+    std.enc.hex_str(bytes)
+}
+
+fn strip_nl(s: str) -> str {
+    let n = s.len()
+    while n > 0 && s.byte(n - 1) == 10u8 {
+        n -= 1
+    }
+    s[0..n].clone()
+}
+
+fn rd(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Fail } {
+    match try std.sys.Fs.read(path) {
+        .Ok(v) => v,
+        .Err(_) => fail web_error(),
+    }
+}
+
+fn rd_text(path: str) -> str needs { std.sys.Fs } fails { Fail } {
+    std.text.from_utf8_lossy(rd(path)?)
+}
+
+fn wr(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Fail } {
+    match try std.sys.Fs.write(path, bytes.to_vec()) {
+        .Ok(_) => {},
+        .Err(_) => fail web_error(),
+    }
+}
+
+fn ls_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fail } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => .Some(st),
+        .Err(std.sys.IoError { kind, .. }) => if kind is .NotFound {
+            .None
+        } else {
+            fail web_error()
+        },
+    }
+}
+
+fn stat_follow(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fail } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(st) => .Some(st),
+        .Err(std.sys.IoError { kind, .. }) => if kind is .NotFound {
+            .None
+        } else {
+            fail web_error()
+        },
+    }
+}
+
+fn is_kind(st: Option<std.sys.Stat>, k: std.sys.FileKind) -> bool {
+    match st {
+        .Some(s) => s.kind == k,
+        .None => false,
+    }
+}
+
+fn is_link(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    is_kind(ls_opt(path)?, .Symlink)
+}
+
+fn is_file(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    is_kind(ls_opt(path)?, .File)
+}
+
+fn is_dir(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    is_kind(ls_opt(path)?, .Dir)
+}
+
+fn is_file_follow(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    is_kind(stat_follow(path)?, .File)
+}
+
+fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    is_kind(stat_follow(path)?, .Dir)
+}
+
+fn mkdir_p(path: str) needs { std.sys.Fs } fails { Fail } {
+    match try std.sys.Fs.make_dir_all(path) {
+        .Ok(_) => {},
+        .Err(_) => fail web_error(),
+    }
+}
+
+fn remove_any(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Err(_) => true,
+        .Ok(st) => if st.kind is .Dir {
+            match try std.sys.Fs.remove_tree(path) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        } else {
+            match try std.sys.Fs.remove(path) {
+                .Ok(_) => true,
+                .Err(_) => false,
+            }
+        },
+    }
+}
+
+fn rename_ok(from: str, to: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.rename(from, to) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn resolve_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.resolve(path) {
+        .Ok(s) => .Some(s),
+        .Err(_) => .None,
+    }
+}
+
+fn open_watch() -> std.sys.SignalWatcher needs { std.sys.Signals } fails { Fail } {
+    match try std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup].to_vec()) {
+        .Ok(w) => w,
+        .Err(_) => fail web_error(),
+    }
+}
+
+fn close_watch(move w: std.sys.SignalWatcher) needs { std.sys.Signals } {
+    let _ = try std.sys.Signals.close(w)
+}
+
+fn has_signal(w: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } fails { Fail } {
+    match try std.sys.Signals.try_recv(w) {
+        .Ok(.Some(_)) => true,
+        .Ok(.None) => false,
+        .Err(_) => fail web_error(),
+    }
+}
+
+fn check_signal(w: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Fail } {
+    if has_signal(w)? {
+        fail interrupted_error()
+    }
+}
+
+enum RunResult {
+    Done(std.sys.Output),
+    Interrupted,
+}
+
+fn exit_ok(o: std.sys.Output) -> bool {
+    match o.status {
+        .Code { code } => code == 0u8,
+        _ => false,
+    }
+}
+
+fn run_child(program: str, args: Vec<str>, cwd: str, w: std.sys.SignalWatcher, mode: str) -> RunResult needs { std.sys.Host } fails { Fail } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.clone()
+    cmd.cwd = cwd.clone()
+    let stdout: std.sys.Stream = if mode == "capture" {
+        .Capture
+    } else {
+        .Null
+    }
+    let stderr: std.sys.Stream = if mode == "silent" {
+        .Null
+    } else {
+        .Inherit
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: stdout,
+        stderr: stderr,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let running = match try std.sys.spawn_io(cmd, opts) {
+        .Ok(c) => c,
+        .Err(_) => fail web_error(),
+    }
+    loop {
+        match try has_signal(w) {
+            .Ok(true) => {
+                running.abort()
+                return .Interrupted
+            },
+            .Ok(false) => {},
+            .Err(_) => {
+                running.abort()
+                fail web_error()
+            },
+        }
+        let exited = match try running.wait_within(20_000_000u64) {
+            .Ok(e) => e,
+            .Err(_) => {
+                running.abort()
+                fail web_error()
+            },
+        }
+        if exited is .Some(_) {
+            let o = match try running.close() {
+                .Ok(o) => o,
+                .Err(_) => fail web_error(),
+            }
+            match try has_signal(w) {
+                .Ok(true) => return .Interrupted,
+                .Ok(false) => return .Done(o),
+                .Err(_) => fail web_error(),
+            }
+        }
+    }
+}
+
+fn redirect(program: str, args: Vec<str>, cwd: str, w: std.sys.SignalWatcher) -> RunResult needs { std.sys.Host } fails { Fail } {
+    let all: Vec<str> = ["-c", "exec \"$@\" >&2", "sh", program.clone()]
+    for a in args {
+        all.push(a.clone())
+    }
+    run_child("/bin/sh", all, cwd, w, "quiet")?
+}
+
+fn checked(r: RunResult) fails { Fail } {
+    match r {
+        .Interrupted => fail interrupted_error(),
+        .Done(o) => if !exit_ok(o) {
+            fail web_error()
+        },
+    }
+}
+
+fn find_exe(name: str, project: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } fails { Fail } {
+    if name.contains("/") {
+        let path = if name.starts_with("/") {
+            name.clone()
+        } else {
+            "$project/$name"
+        }
+        return match stat_follow(path.clone())? {
+            .Some(st) if st.kind is .File && (st.mode.to_u32() & 0o111) != 0 => .Some(path),
+            _ => .None,
+        }
+    }
+    for dir in env("PATH").split(":") {
+        let base = if dir == "" {
+            project.clone()
+        } else if dir.starts_with("/") {
+            dir.clone()
+        } else {
+            "$project/$dir"
+        }
+        let path = if base.ends_with("/") {
+            "$base$name"
+        } else {
+            "$base/$name"
+        }
+        match stat_follow(path.clone())? {
+            .Some(st) if st.kind is .File && (st.mode.to_u32() & 0o111) != 0 => return .Some(path),
+            _ => {},
+        }
+    }
+    .None
+}
+
+fn pad9(v: u64) -> str {
+    let s = "$v"
+    let out = ""
+    let need = if s.len() < 9 {
+        9 - s.len()
+    } else {
+        0
+    }
+    for _ in 0..need {
+        out.push("0")
+    }
+    out.push(s)
+    out
+}
+
+fn tool_line(path: str, st: std.sys.Stat) -> str {
+    let sec = st.changed.ns / 1000000000
+    let frac = ((st.changed.ns % 1000000000 + 1000000000) % 1000000000).to_u64()
+    "tool=$path ${st.dev}:${st.inode}:${st.len}:$sec.${pad9(frac)}0"
+}
+
+fn pruned(rel: str) -> bool {
+    if rel == "build" || rel.starts_with("build/")
+        || rel == "dist" || rel.starts_with("dist/")
+        || rel == "engine/build" || rel.starts_with("engine/build/")
+        || rel == "engine/dist" || rel.starts_with("engine/dist/") {
+        return true
+    }
+    for part in rel.split("/") {
+        if part == ".git" || part == ".blood" || part == "node_modules" || part == ".venv" {
+            return true
+        }
+    }
+    false
+}
+
+fn wanted(leaf: str) -> bool {
+    leaf.ends_with(".blood")
+        || leaf == "package.lock"
+        || leaf.ends_with(".c")
+        || leaf.ends_with(".h")
+        || leaf == "build-web.sh"
+        || leaf == "build.sh"
+}
+
+fn walk_project(dir: str, rel: str, ancestors: Vec<str>) -> Vec<str> needs { std.sys.Host } fails { Fail } {
+    let records: Vec<str> = []
+    let entries = match try std.sys.Fs.list(dir.clone()) {
+        .Ok(v) => v,
+        .Err(_) => fail web_error(),
+    }
+    for e in entries {
+        let child_rel = if rel == "" {
+            e.name.clone()
+        } else {
+            "$rel/${e.name}"
+        }
+        if pruned(child_rel.clone()) {
+            continue
+        }
+        let full = "$dir/${e.name}"
+        let st = match stat_follow(full.clone())? {
+            .Some(s) => s,
+            .None => continue,
+        }
+        if st.kind is .File {
+            if wanted(e.name.clone()) {
+                let body = rd(full.clone())?
+                records.push("${hex(std.crypto.sha256(body.view_of()))}  ./$child_rel")
+            }
+        } else if st.kind is .Dir {
+            let real = match resolve_opt(full.clone()) {
+                .Some(p) => p,
+                .None => fail web_error(),
+            }
+            let seen = for a in ancestors {
+                if a == real {
+                    break true
+                }
+            } else {
+                false
+            }
+            if seen {
+                continue
+            }
+            let next = ancestors.clone()
+            next.push(real)
+            for r in walk_project(full, child_rel, next)? {
+                records.push(r.clone())
+            }
+        }
+    }
+    records
+}
+
+fn inputs_raw(c: Ctx) -> str needs { std.sys.Host } fails { Fail } {
+    let records: Vec<str> = [
+        "project=${c.project}",
+        "engine=${c.engine}",
+        "package=${c.pkg}",
+        "name=${c.name}",
+    ]
+    for (k, v) in std.sys.Env.vars() {
+        if k.starts_with("BLOOD_")
+            && k != "BLOOD_3D_NO_LOG"
+            && k != "BLOOD_MEMORY"
+            && k != "BLOOD_NO_VERDICT_CACHE" {
+            records.push("$k=$v")
+        }
+    }
+    for k in ["B3D_DEV", "CC", "CFLAGS", "LDFLAGS"] {
+        records.push("$k=${env(k)}")
+    }
+    let blood_found = match find_exe("blood", c.project)? {
+        .Some(p) => p,
+        .None => fail web_error(),
+    }
+    let blood_st = match stat_follow(blood_found.clone())? {
+        .Some(s) => s,
+        .None => fail web_error(),
+    }
+    records.push(tool_line(blood_found.clone(), blood_st))
+    let blood_real = match resolve_opt(blood_found.clone()) {
+        .Some(p) => p,
+        .None => fail web_error(),
+    }
+    let std_path = env("BLOOD_STD_STORE")
+    if std_path == "" {
+        std_path = "${std.path.parent(blood_real) ?? "/"}/std-store"
+    }
+    let tools: Vec<str> = [blood_found.clone()]
+    let cc = env("BLOOD_CC")
+    let wl = env("BLOOD_WASM_LD")
+    let rcc = env("BLOOD_RELEASE_CC")
+    let lld = env("BLOOD_LD")
+    for name in [
+        if cc == "" { "clang".clone() } else { cc },
+        if wl == "" { "wasm-ld".clone() } else { wl },
+        if rcc == "" { "clang".clone() } else { rcc },
+        if lld == "" { "ld".clone() } else { lld },
+    ] {
+        if find_exe(name, c.project)? is .Some(p) {
+            tools.push(p)
+        }
+    }
+    for i in 16..=25u64 {
+        if find_exe("clang-$i", c.project)? is .Some(p) {
+            tools.push(p)
+        }
+        if find_exe("wasm-ld-$i", c.project)? is .Some(p) {
+            tools.push(p)
+        }
+    }
+    if is_dir_follow(std_path.clone())? {
+        tools.push(std_path)
+    }
+    for path in tools {
+        let st = match stat_follow(path.clone())? {
+            .Some(s) => s,
+            .None => fail web_error(),
+        }
+        if st.kind is .File {
+            records.push(tool_line(path, st))
+        } else if st.kind is .Dir {
+            let entries = match try std.fs_ops.walk_dir(path.clone()) {
+                .Ok(v) => v,
+                .Err(_) => fail web_error(),
+            }
+            for e in entries {
+                if !e.is_dir && is_file(e.path.clone())? {
+                    let es = match ls_opt(e.path.clone())? {
+                        .Some(s) => s,
+                        .None => continue,
+                    }
+                    records.push(tool_line(e.path.clone(), es))
+                }
+            }
+        } else {
+            fail web_error()
+        }
+    }
+    let blood_env = env("BLOOD_ENV")
+    if blood_env != "" {
+        let env_bytes = rd(blood_env.clone())?
+        records.push("${hex(std.crypto.sha256(env_bytes.view_of()))}  $blood_env")
+    }
+    let root_real = match resolve_opt(c.project.clone()) {
+        .Some(p) => p,
+        .None => fail web_error(),
+    }
+    for r in walk_project(c.project.clone(), "", [root_real])? {
+        records.push(r.clone())
+    }
+    records.sort()
+    let buf = std.bytes.Bytes.new()
+    for r in records {
+        buf.push_str(r)
+        buf.push_byte(0u8)
+    }
+    hex(std.crypto.sha256(buf.view_of()))
+}
+
+fn inputs(c: Ctx, code: str, says: str, hint: str = "") -> str needs { std.sys.Host } fails { Fail } {
+    match try inputs_raw(c) {
+        .Ok(v) => v,
+        .Err(_) => fail error_of(code, says, hint),
+    }
+}
+
+fn binary_text(c: Ctx) -> str needs { std.sys.Fs } fails { Fail } {
+    let w = rd(c.wasm.clone())?
+    let p = rd("${c.project}/build/b3d-pack")?
+    "${hex(std.crypto.sha256(w.view_of()))}  ${c.wasm}\n${hex(std.crypto.sha256(p.view_of()))}  build/b3d-pack"
+}
+
+fn binaries_of(c: Ctx, code: str, says: str, hint: str = "") -> str needs { std.sys.Fs } fails { Fail } {
+    match try binary_text(c) {
+        .Ok(v) => v,
+        .Err(_) => fail error_of(code, says, hint),
+    }
+}
+
+fn check_collisions(c: Ctx) needs { std.sys.Fs } fails { Fail } {
+    if is_link("${c.project}/build")? || is_link("${c.project}/dist")? {
+        fail error_of("collision", "Refusing a symlink at a web build output.")
+    }
+    if !(is_dir_follow("${c.project}/build")? && is_dir_follow("${c.project}/dist")?) {
+        mkdir_p("${c.project}/build")?
+        mkdir_p("${c.project}/dist")?
+    }
+    for rel in [c.wasm.clone(), c.stamp.clone(), "build/b3d-pack".clone(), "${c.out}.html"] {
+        match ls_opt("${c.project}/$rel")? {
+            .Some(st) => if !(st.kind is .File) {
+                fail error_of("collision", "Expected a regular file at a web build output.")
+            },
+            .None => {},
+        }
+    }
+    let out_path = "${c.project}/${c.out}"
+    match ls_opt(out_path.clone())? {
+        .Some(st) => if !(st.kind is .Dir) {
+            fail error_of("collision", "Expected a web bundle directory.")
+        },
+        .None => return,
+    }
+    let entries = match try std.sys.Fs.list(out_path.clone()) {
+        .Ok(v) => v,
+        .Err(_) => fail web_error(),
+    }
+    if entries.len() == 0 {
+        return
+    }
+    if !(is_file_follow("$out_path/game.wasm")? && is_file_follow("$out_path/manifest.json")?) {
+        fail error_of("collision", "The destination is not a web bundle.")
+    }
+    for e in entries {
+        let n = e.name.clone()
+        let allowed = n == "game.wasm"
+            || n == "manifest.json"
+            || n == "index.html"
+            || n == "host.js"
+            || n == "scene.json"
+            || n == "icons.png"
+            || n == "art"
+            || n == "sounds"
+        if !allowed {
+            fail error_of("collision", "The bundle directory contains unrelated files.")
+        }
+    }
+}
+
+fn make_stage(c: Ctx) -> str needs { std.sys.Fs } fails { Fail } {
+    let (_, nonce) = std.sys.Fs.temp_seed("web")
+    let attempt: u64 = 0
+    while attempt < 100 {
+        let rel = "dist/.web-${nonce}-$attempt"
+        match try std.sys.Fs.create_dir_mode("${c.project}/$rel", 0o700) {
+            .Ok(_) => return rel,
+            .Err(std.sys.IoError { kind, .. }) => if !(kind is .Exists) {
+                fail web_error()
+            },
+        }
+        attempt += 1
+    }
+    fail web_error()
+}
+
+fn restore_failed(stage: str, what: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("build-web: could not put back the previous $what; kept $stage")
+}
+
+fn publish(c: Ctx, stage: str, html: bool, digest: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Fail } {
+    let abs = "${c.project}/$stage"
+    let out = "${c.project}/${c.out}"
+    let page = "$out.html"
+    let old = "$abs/old"
+    let new_game = "$abs/game"
+    let new_page = "$abs/game.html"
+    let failed = ""
+    if c.mode == "build" && !rename_ok("$abs/stamp", "${c.project}/${c.stamp}") {
+        failed = "stamp"
+    }
+    let old_dir_moved = false
+    let new_dir_installed = false
+    if failed == "" && is_dir(out.clone())? {
+        if rename_ok(out.clone(), old.clone()) {
+            old_dir_moved = true
+        } else {
+            failed = "bundle"
+        }
+    }
+    if failed == "" {
+        if rename_ok(new_game.clone(), out.clone()) {
+            new_dir_installed = true
+        } else {
+            failed = "bundle"
+        }
+    }
+    if failed == "" && html {
+        if !rename_ok(new_page.clone(), page.clone()) {
+            failed = "page"
+        }
+    }
+    if failed != "" {
+        let restore_ok = true
+        if new_dir_installed {
+            if !rename_ok(out.clone(), new_game.clone()) {
+                restore_ok = false
+                restore_failed(stage.clone(), "web bundle")
+            } else if old_dir_moved && !rename_ok(old.clone(), out.clone()) {
+                restore_ok = false
+                restore_failed(stage.clone(), "web bundle")
+            }
+        } else if old_dir_moved {
+            let blocked = match ls_opt(out.clone())? {
+                .Some(_) => true,
+                .None => false,
+            }
+            if blocked {
+                restore_ok = false
+                restore_failed(stage.clone(), "web bundle")
+            } else if !rename_ok(old.clone(), out.clone()) {
+                restore_ok = false
+                restore_failed(stage.clone(), "web bundle")
+            }
+        }
+        let says = if failed == "page" {
+            "Could not install the offline page."
+        } else if failed == "bundle" {
+            "Could not install the web bundle."
+        } else {
+            "Could not install the build stamp."
+        }
+        fail Fail { code: "publish", says: says.clone(), hint: "", keep: !restore_ok }
+    }
+    let html_json = if html {
+        "\"${c.out}.html\""
+    } else {
+        "null".clone()
+    }
+    let digest_json = if html {
+        "\"$digest\""
+    } else {
+        "null".clone()
+    }
+    "{\"mode\":\"${c.mode}\",\"directory\":\"${c.out}\",\"html\":$html_json,\"htmlSha256\":$digest_json}"
+}
+
+fn run_staged(c: Ctx, stage: str, w: std.sys.SignalWatcher) -> str needs { std.sys.Host } fails { Fail } {
+    let abs = "${c.project}/$stage"
+    let args: Vec<str> = ["${c.project}/${c.wasm}", c.scene.clone(), "$abs/game", c.title.clone()]
+    match run_child("${c.project}/build/b3d-pack", args, c.engine.clone(), w, "capture")? {
+        .Interrupted => fail interrupted_error(),
+        .Done(o) => if !exit_ok(o) {
+            let msg = strip_nl(o.stdout.clone())
+            if msg != "" {
+                fail Fail { code: "pack", says: "", hint: "", raw: .Some(msg) }
+            }
+            fail error_of("pack", "Web packer failed.")
+        },
+    }
+    check_signal(w)?
+    let after = inputs(c.clone(), "stale_build", STALE_SAYS, STALE_HINT)?
+    let now_binaries = binaries_of(c.clone(), "stale_build", STALE_SAYS, STALE_HINT)?
+    if c.before != after || c.binaries != now_binaries {
+        fail stale_error()
+    }
+    let built_wasm = rd("${c.project}/${c.wasm}")?
+    match try std.sys.Fs.read("$abs/game/game.wasm") {
+        .Ok(stage_wasm) => if stage_wasm != built_wasm {
+            fail stale_error()
+        },
+        .Err(_) => fail stale_error(),
+    }
+    check_signal(w)?
+    let html = env("B3D_DIR_ONLY") != "1"
+    let digest = if html {
+        match try std.sys.Fs.read("$abs/game.html") {
+            .Ok(b) => hex(std.crypto.sha256(b.view_of())),
+            .Err(_) => fail web_error(),
+        }
+    } else {
+        "".clone()
+    }
+    if c.mode == "build" {
+        wr("$abs/stamp", std.bytes.of_str("${c.signature}\n"))?
+    }
+    check_signal(w)?
+    publish(c, stage, html, digest)?
+}
+
+fn valid(s: str, first_dot: bool) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let alnum = (c >= 48u8 && c <= 57u8)
+            || (c >= 65u8 && c <= 90u8)
+            || (c >= 97u8 && c <= 122u8)
+        if !(alnum || c == 95u8 || (i > 0 && (c == 45u8 || (c == 46u8 && first_dot)))) {
+            return false
+        }
+    }
+    true
+}
+
+fn script_args(prefix: Vec<str>, rest: Vec<str>) -> Vec<str> {
+    let out = prefix.clone()
+    for a in rest {
+        out.push(a.clone())
+    }
+    out
+}
+
+fn body(w: std.sys.SignalWatcher) -> str needs { std.sys.Host } fails { Fail } {
+    let engine_in = env("B3D_ENGINE")
+    if engine_in == "" {
+        fail web_error()
+    }
+    let cwd = resolve_opt(".") ?? ".".clone()
+    let args = std.os.args()
+    let i: u64 = 0
+    let project = cwd.clone()
+    if i < args.len() && args[i] == "--project" {
+        i += 1
+        let same = match (resolve_opt("$cwd/engine"), resolve_opt(engine_in.clone())) {
+            (.Some(a), .Some(b)) => a == b,
+            _ => false,
+        }
+        if !same {
+            fail error_of("workspace", "Run from the game workspace using its own engine.")
+        }
+    } else {
+        project = resolve_opt(engine_in.clone()) ?? engine_in.clone()
+    }
+    let mode = "build"
+    if i < args.len() && args[i] == "--repack" {
+        mode = "repack"
+        i += 1
+    }
+    let count = args.len() - i
+    if count < 3 || count > 4 {
+        fail error_of("usage", "usage: build-web.sh [--repack] <wasm-pkg> <scene.json> <name> [title]")
+    }
+    let pkg = args[i].clone()
+    let scene_arg = args[i + 1].clone()
+    let name = args[i + 2].clone()
+    let title = if count == 4 {
+        args[i + 3].clone()
+    } else {
+        "".clone()
+    }
+    if !(valid(pkg.clone(), true) && valid(name.clone(), false)) {
+        fail error_of("bad_name", "Expected a package and a plain output name.")
+    }
+    let scene = if scene_arg.starts_with("/") {
+        scene_arg.clone()
+    } else {
+        "$project/$scene_arg"
+    }
+    let c = Ctx {
+        project: project.clone(),
+        engine: engine_in.clone(),
+        mode: mode.clone(),
+        pkg: pkg,
+        name: name.clone(),
+        title: title,
+        scene: scene,
+        wasm: "build/$name.wasm",
+        stamp: "build/$name.wasm.sha256",
+        out: "dist/$name",
+        before: "",
+        binaries: "",
+        signature: "",
+    }
+    check_signal(w)?
+    check_collisions(c.clone())?
+    let lock = match try std.sys.Fs.try_lock_path("${project}/build/web") {
+        .Ok(.Some(l)) => l,
+        .Ok(.None) => fail error_of("busy", "Another web build is running in this workspace."),
+        .Err(_) => fail web_error(),
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    check_signal(w)?
+    if mode == "build" {
+        match run_child("blood", ["pkg", "fetch"].to_vec(), project.clone(), w, "quiet")? {
+            .Interrupted => fail interrupted_error(),
+            .Done(o) => if !exit_ok(o) {
+                fail web_error()
+            },
+        }
+        check_signal(w)?
+    }
+    let before = inputs(c.clone(), "inputs", "Could not fingerprint the web build inputs.")?
+    check_signal(w)?
+    if mode == "build" {
+        let probe = match try run_child("systemd-run", ["--user", "--scope", "-q", "true"].to_vec(), project.clone(), w, "silent") {
+            .Ok(.Interrupted) => fail interrupted_error(),
+            .Ok(.Done(o)) => exit_ok(o),
+            .Err(_) => false,
+        }
+        let first: Vec<str> = [
+            "build",
+            c.pkg.clone(),
+            "--target",
+            "wasm32-unknown-unknown",
+            "--emit",
+            "cdylib",
+            "-o",
+            c.wasm.clone(),
+        ]
+        let second: Vec<str> = ["build", "b3d_pack.main", "-o", "build/b3d-pack"]
+        for cmd_args in [first, second] {
+            let r = if probe {
+                let mem = env("BLOOD_MEMORY")
+                let limit = if mem == "" {
+                    "6G".clone()
+                } else {
+                    mem
+                }
+                let all: Vec<str> = [
+                    "--user",
+                    "--scope",
+                    "-q",
+                    "-p",
+                    "MemoryMax=${limit}",
+                    "-p",
+                    "MemorySwapMax=0",
+                    "nice",
+                    "blood",
+                ]
+                redirect("systemd-run", script_args(all, cmd_args), project.clone(), w)?
+            } else {
+                redirect("blood", cmd_args, project.clone(), w)?
+            }
+            checked(r)?
+            check_signal(w)?
+        }
+    }
+    if !is_file("${project}/${c.wasm}")? {
+        fail stale_error()
+    }
+    let executable = match ls_opt("${project}/build/b3d-pack")? {
+        .Some(st) => st.kind is .File && (st.mode.to_u32() & 0o111) != 0,
+        .None => false,
+    }
+    if !executable {
+        fail stale_error()
+    }
+    let binaries = binaries_of(c.clone(), "stale_build", STALE_SAYS, STALE_HINT)?
+    let signature = "$before\n$binaries"
+    c.before = before
+    c.binaries = binaries
+    c.signature = signature.clone()
+    if mode == "repack" {
+        if !is_file("${project}/${c.stamp}")? {
+            fail stale_error()
+        }
+        let old = match try rd_text("${project}/${c.stamp}") {
+            .Ok(s) => s,
+            .Err(_) => fail stale_error(),
+        }
+        if strip_nl(old) != signature {
+            fail stale_error()
+        }
+    }
+    let stage = make_stage(c.clone())?
+    match try run_staged(c.clone(), stage.clone(), w) {
+        .Ok(line) => {
+            let _ = remove_any("${project}/$stage")
+            line
+        },
+        .Err(f) => {
+            if !f.keep {
+                let _ = remove_any("${project}/$stage")
+            }
+            fail f
+        },
+    }
+}
+
+fn execute() -> str needs { std.sys.Host } fails { Fail } {
+    let w = open_watch()?
+    let outcome = try body(w)
+    close_watch(w)
+    match outcome {
+        .Ok(line) => line,
+        .Err(f) => fail f,
+    }
+}
+
+fn error_json(f: Fail) -> str {
+    match f.raw {
+        .Some(text) => "$text\n",
+        .None => "{\"error\":{\"code\":\"${f.code}\",\"says\":\"${f.says}\",\"hint\":\"${f.hint}\"}}\n",
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        match try execute() {
+            .Ok(line) => {
+                say_out("$line\n")
+                0
+            },
+            .Err(f) => {
+                say_out(error_json(f))
+                1
+            },
+        }
+    }
+}
