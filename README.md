@@ -1,9 +1,16 @@
 # blood-3d
 
-Blood 3D is a game engine for [Blood](https://github.com/anomalyco/blood).
-Play in a browser and replay the same moves from a terminal.
+Blood 3D is a browser game engine written in [Blood](https://github.com/anomalyco/blood).
+Write your game in Blood and build a single offline HTML file. The [starter game](docs/games.md)
+accepts keys, mouse and touch.
 
-The local MCP server lets Codex, Claude Code, Antigravity CLI or OpenCode v2 build scenes, check 3D models and playtest your game.
+The built-in [MCP server](docs/mcp.md) lets an agent play your game in Chrome,
+trace a press from the screen to the game, and replay the same moves to check a fix.
+It can also build scenes and inspect 3D models.
+
+Blood compiles the engine and game to WebAssembly. Blood handles simulation,
+render passes, audio scheduling and replay. The [browser bindings](web/src/ffi.blood)
+use [JavaScript](web/host) for WebGL 2, Web Audio, input and the DOM. Shaders run on the GPU.
 
 ## Install
 
@@ -47,6 +54,6 @@ Your agent gets every tool and runs with your permissions, so use it in projects
 
 [![A procedural scene rendered in Blood](docs/renders/blood-engine.png)](examples/blood-engine.json)
 
-[MCP setup](docs/mcp.md) · [Examples](docs/SKILL.md) · [Make a game](docs/games.md) · [Blood Studio](docs/studio.md) · [MIT](LICENSE)
+[MCP setup](docs/mcp.md) · [Examples](docs/SKILL.md) · [Make a game](docs/games.md) · [Bloodpose](https://github.com/machillef/bloodpose), a model viewer · [MIT](LICENSE)
 
 Personal project. External PRs and issues are closed.

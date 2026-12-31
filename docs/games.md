@@ -31,6 +31,8 @@ submodule is initialized.
 
 Open `dist/moonrunner.html` directly in desktop Chrome, or run
 `./build/moonrunner` in X11. Collect four gems with WASD or arrows.
+In the browser, hold a finger or the left mouse button on the ground to
+run toward that point. Drag to steer and lift to stop.
 Press R to restart. Run from the game root. To check the game in a
 terminal, use the same keys the test uses.
 
@@ -126,7 +128,9 @@ browser console, open its URL with `#manual` and call `__B3D.tell()`.
 
 ### Repack after an asset edit
 
-Run `./build.sh web` once. After editing the scene, lighting, materials,
+Run `./build.sh web` once and again after updating the engine. The Blood
+WebAssembly module and its browser bindings must come from the same revision.
+After editing the scene, lighting, materials,
 GLBs, HUD, sounds or the engine's browser files in `web/host`, run:
 
 ```sh
@@ -145,9 +149,14 @@ Run one web build at a time per workspace. All games share `build/b3d-pack`.
 Read the JSON on stdout and check the exit status. Success reports
 `mode` (`build` or `repack`), `directory`, `html` and `htmlSha256`.
 With `B3D_DIR_ONLY=1` the last two are `null` and any old HTML is untouched.
-If a rename fails or the script catches `HUP`, `INT` or `TERM` during
-publication, it restores the previous outputs. An interrupted first
-publication leaves neither a directory nor an offline page.
+Before publication, `HUP`, `INT` or `TERM` received by the Blood script
+stops the build with `interrupted` and leaves the published game untouched.
+Send signals to the process group: `blood run` only forwards `TERM` reliably.
+Once renames begin, the script finishes publication or rolls back a failed
+rename. The offline page is replaced last. If the old bundle cannot be
+restored, the script keeps the staging directory and prints its path to stderr.
+After upgrading from the shell builder, build once without `--repack` to
+write the new fingerprint.
 On failure, `error.code` describes the problem. Fix a missing asset and
 retry. For `stale_build`, run the normal web build. It always compiles
 and records the package, workspace sources (including new files), lock,

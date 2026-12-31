@@ -1,0 +1,159 @@
+/// tools/new-game.sh, run in a copy that holds only what it touches.
+/// Every test here has the tags "program" and "new_game".
+namespace b3d
+
+priv fn newgame_command(program: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    std.sys.Process.run_status(cmd)?
+}
+
+priv fn newgame_exit(o: std.sys.Output) -> u8 {
+    match o.status {
+        .Code { code } => code,
+        .Signal { .. } => 99,
+        .Unknown => 99,
+    }
+}
+
+priv fn newgame_read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+}
+
+priv fn newgame_copy_tree(src: str, dst: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(src)?
+    if st.kind is .Dir {
+        std.sys.Fs.create_dir_mode(dst, st.mode.to_u32() & 0o777)?
+        for e in std.sys.Fs.list(src)? {
+            newgame_copy_tree(std.path.join(src, e.name), std.path.join(dst, e.name))?
+        }
+    } else if st.kind is .File {
+        let _ = std.sys.Fs.copy_file_with(src, dst, std.sys.CopyOptions {})?
+    }
+}
+
+priv fn newgame_room(base: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let room = "$base/engine"
+    std.sys.Fs.make_dir_all(std.path.join(room, "tools"))?
+    std.sys.Fs.make_dir_all(std.path.join(room, "games"))?
+    for name in ["tools/new-game.sh", "tools/new-game.blood", "tools/build.sh", "tools/build.blood", "workspace.blood"] {
+        let _ = std.sys.Fs.copy_file_with(name, std.path.join(room, name), std.sys.CopyOptions {})?
+    }
+    newgame_copy_tree("games/starter", std.path.join(room, "games/starter"))?
+    room
+}
+
+priv fn newgame_make(room: str, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let words: Vec<str> = ["BLOOD_DB=$room/.blood", "$room/tools/new-game.sh"]
+    words.append_move(args.to_vec())
+    newgame_command("/usr/bin/env", words)?
+}
+
+priv fn newgame_collect(dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.lstat(dir)?
+    if st.kind is .Dir {
+        for e in std.sys.Fs.list(dir)? {
+            newgame_collect(std.path.join(dir, e.name), mut out)?
+        }
+    } else if st.kind is .File {
+        out.push(newgame_read(dir)?)
+    }
+}
+
+priv fn newgame_files(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    newgame_collect(dir, mut out)?
+    out
+}
+
+priv fn newgame_names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { out.push(e.name.clone()) }
+    out
+}
+
+priv fn newgame_js(body: str) -> std.json.Value {
+    (try std.json.Value.parse(body)).ok() ?? .Null
+}
+
+priv fn newgame_refuses(room: str, args: [str], before: str) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let result = newgame_make(room, args)?
+    std.test.assert_msg(newgame_exit(result) == 1, "exit ${newgame_exit(result)}: ${result.stderr}")
+    std.test.assert_msg(newgame_read(std.path.join(room, "workspace.blood"))? == before, "workspace changed: ${result.stderr}")
+    let names = newgame_names(std.path.join(room, "games"))?
+    std.test.assert_msg(names.len() == 1 && names[0] == "starter", std.text.join(names, " "))
+}
+
+@tag("program")
+@tag("new_game")
+test "newgame_makes_a_game_with_its_own_names" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("newgame")?
+        defer temp.close_quiet()
+        let room = newgame_room(temp.path())?
+        let title = "Moon Runner: It's a starter 2!"
+        let done = newgame_make(room, ["moonrunner", title.clone()])?
+        std.test.assert_msg(newgame_exit(done) == 0, done.stderr)
+        let game = std.path.join(room, "games/moonrunner")
+        let texts = newgame_files(game)?
+        let starter = newgame_files(std.path.join(room, "games/starter"))?
+        std.test.assert_msg(texts.len() == starter.len(), "${texts.len()} files, not ${starter.len()}")
+        for t in texts {
+            std.test.assert_msg(!std.text.ascii_lower_str(t.replace(title, "")).contains("starter"), t)
+        }
+        let scene = newgame_read(std.path.join(game, "scene.json"))?
+        std.test.assert_msg(word(newgame_js(scene), "name") == title, scene)
+        let ws = newgame_read(std.path.join(room, "workspace.blood"))?
+        std.test.assert_msg(ws.contains("\"games/starter/web\", \"games/moonrunner\", \"games/moonrunner/rules\", \"games/moonrunner/web\""), ws)
+        std.test.assert_msg(std.sys.Fs.read(std.path.join(room, "tools/build.sh"))? == std.sys.Fs.read("tools/build.sh")?, "tools/build.sh changed")
+        std.test.assert_msg(newgame_exit(newgame_make(room, ["moonrunner", "Again"])?) == 1, "a taken name was accepted")
+    }
+}
+
+@tag("program")
+@tag("new_game")
+test "newgame_external_refuses_engine_and_nonempty_projects" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("newgame")?
+        defer temp.close_quiet()
+        let room = newgame_room(temp.path())?
+        let target = "${temp.path()}/outside"
+        std.sys.Fs.create_dir(target.clone())?
+        std.sys.write_text(std.path.join(target, "notes"), "keep")?
+        for path in [std.path.join(room, "inside"), target.clone()] {
+            let result = newgame_make(room, ["--external", path.clone(), "skier", "Skier"])?
+            std.test.assert_msg(newgame_exit(result) != 0, "external was accepted in $path")
+            std.test.assert_msg(result.stderr.contains("empty directory outside"), result.stderr)
+            std.test.assert_msg(!std.sys.Fs.exists(std.path.join(path, "engine"))?, "engine exists in $path")
+        }
+        std.test.assert_msg(newgame_read(std.path.join(target, "notes"))? == "keep", "notes changed")
+        std.test.assert_msg(newgame_exit(newgame_command("git", ["init", "-q", target.clone()])?) == 0, "git init failed")
+        std.test.assert_msg(newgame_exit(newgame_command("git", ["-C", target.clone(), "add", "notes"])?) == 0, "git add failed")
+        std.sys.Fs.remove(std.path.join(target, "notes"))?
+        let result = newgame_make(room, ["--external", target.clone(), "skier", "Skier"])?
+        std.test.assert_msg(newgame_exit(result) != 0, "external was accepted with a staged file")
+        std.test.assert_msg(result.stderr.contains("empty index"), result.stderr)
+        std.test.assert_msg(!std.sys.Fs.exists(std.path.join(target, "engine"))?, "engine exists with a staged file")
+    }
+}
+
+@tag("program")
+@tag("new_game")
+test "newgame_refuses_and_changes_nothing" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("newgame")?
+        defer temp.close_quiet()
+        let room = newgame_room(temp.path())?
+        let before = newgame_read(std.path.join(room, "workspace.blood"))?
+        newgame_refuses(room, [], before)?
+        newgame_refuses(room, ["one"], before)?
+        newgame_refuses(room, ["Big", "X"], before)?
+        newgame_refuses(room, ["../up", "X"], before)?
+        newgame_refuses(room, ["std", "X"], before)?
+        newgame_refuses(room, ["core", "X"], before)?
+        newgame_refuses(room, ["match", "X"], before)?
+        newgame_refuses(room, ["starter", "X"], before)?
+        newgame_refuses(room, ["fine", "a\"b"], before)?
+        newgame_refuses(room, ["fine", "a/b"], before)?
+    }
+}

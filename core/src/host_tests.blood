@@ -1,6 +1,6 @@
 /// Plays the packed example games in a browser with real input. Every test here has the tags "program" and "host":
 /// tools/verify --host builds the pages and runs them. B3D_LDR leaves out floating-point colour. B3D_SMOKE_DIR keeps
-/// the pictures. The test with the tag "probe" needs B3D_PROBE_PAGE, which tests/verify_consumer.py builds.
+/// the pictures. The standalone "probe" test accepts B3D_PROBE_PAGE. The consumer_host test builds its own page.
 namespace b3d
 
 fn ensure(ok: bool, says: str) fails { Fault } { if !ok { fail play_failed(says) } }
@@ -66,16 +66,17 @@ fn Page.look(mut p: Page, name: str) -> Picture needs { std.sys.Host } fails { F
     match try image.decode(png, image.Caps.default()) { .Ok(i) => Picture { png: i }, .Err(_) => fail play_failed("$name: broken picture") }
 }
 
-enum Play { Starter, Sound, Walk, Turn, Live, Mixer, Lamplighter, Sunstone, Tempest, Sunfin, Mixed, SunfinLive, Probe }
+enum Play { Starter, Touch, Sound, Walk, Turn, Live, Mixer, Lamplighter, Sunstone, Tempest, Sunfin, Mixed, SunfinLive, Probe }
 /// Plays one part. The page must have had no error and no request to the network.
-priv fn in_browser(name: str, path: str, part: Play) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
-    let bench = web_bench(name)?
+priv fn in_browser(name: str, path: str, part: Play, binary: str = "") needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let bench = web_bench(name, binary)?
     let started = try page(bench.dir, path, bench.vars)
     let says = match move started {
         .Err(e) => e.says.clone()
         .Ok(p) => {
             let outcome = match part {
                 .Starter => try starter(mut p)
+                .Touch => try touch_starter(mut p)
                 .Sound => try sound_follows(mut p)
                 .Walk => try walk(mut p)
                 .Turn => try turn(mut p)
@@ -143,6 +144,45 @@ priv fn starter(mut p: Page) needs { std.sys.Host } fails { Fault } {
 
 @tag("program")
 @tag("host")
+@tag("smoke")
+test "host: touch alone wins Starter and restarts in both orientations" {
+    provide { std.sys.Host } { in_browser("touch", STARTER, .Touch)? }
+}
+priv fn touch_starter(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    let _ = p.b.call("Emulation.setTouchEmulationEnabled", quoted("{'enabled':true,'maxTouchPoints':1}"))?
+    // Follow the safe route around the crates, independent of the game's picking code.
+    let phones: [(u64, u64, [[u64; 2]; 4]); 2] = [
+        (390, 844, [[89,470],[101,328],[296,328],[311,501]]),
+        (844, 390, [[249,273],[301,73],[552,73],[624,333]])
+    ]
+    for (w, h, route) in phones {
+        let _ = p.b.call("Emulation.setDeviceMetricsOverride", quoted("{'width':$w,'height':$h,'deviceScaleFactor':2,'mobile':true}"))?
+        p.open("#manual")?
+        let _ = p.game(1)?
+        expects(p.run("const c = $('#gl'); return [c.width, c.height]")?, "[${w*3/2},${h*3/2}]")?
+        let _ = p.look("board-$w")?
+        let end = quoted("{'type':'touchEnd','touchPoints':[]}")
+        for i in 0..route.len() {
+            let kind = if i == 0 { "touchStart" } else { "touchMove" }
+            let _ = p.b.call("Input.dispatchTouchEvent", quoted("{'type':'$kind','touchPoints':[{'x':${route[i][0]},'y':${route[i][1]}}]}"))?
+            // Chrome may coalesce a move until its next animation frame.
+            let _ = p.run("await frame()")?
+            let state = p.game([61u64, 120, 127, 125][i])?
+            expects(state, "{'gems':${[1u64, 2, 2, 4][i]}}")?
+        }
+        let _ = p.b.call("Input.dispatchTouchEvent", end.clone())?
+        expects(p.game(1)?, "{'phase':'won'}")?
+        let _ = p.look("won-$w")?
+        let button = items(p.centre("#menu-items button")?)
+        let _ = p.b.call("Input.dispatchTouchEvent", quoted("{'type':'touchStart','touchPoints':[{'x':${button[0]},'y':${button[1]}}]}"))?
+        let _ = p.b.call("Input.dispatchTouchEvent", end.clone())?
+        expects(p.game(1)?, "{'phase':'play','gems':0,'at':[0,0,2.5]}")?
+    }
+}
+
+@tag("program")
+@tag("host")
+@tag("smoke")
 test "host: sound follows a hidden page and a lost graphics context" {
     provide { std.sys.Host } { in_browser("sound", STARTER, .Sound)? }
 }
@@ -289,7 +329,7 @@ priv fn walk(mut p: Page) needs { std.sys.Host } fails { Fault } {
     starter_on_high(mut p, "#manual")?
     let frames: Vec<Moment> = []
     for i in 0u64..17 {
-        if i == 1 || i == 13 { p.b.key("d", i == 1)? }
+        if i == 1 || i == 13 { p.b.key("ArrowRight", i == 1)? }
         frames.push(p.moment("walk", i)?)
     }
     grade(frames, [12, 12, 12, 12], false)?
@@ -395,24 +435,28 @@ priv fn live_walk(mut p: Page) needs { std.sys.Host } fails { Fault } {
 
 @tag("program")
 @tag("host")
+@tag("smoke")
 test "host: the mixer keeps its voices, ducks and mutes" {
-    provide { std.sys.Host } { in_browser("mixer", "web/host/index.html", .Mixer)? }
+    provide { std.sys.Host } { in_browser("mixer", STARTER, .Mixer)? }
+}
+/// A 100 ms mono pulse train, shared by the offline mixer and the external game.
+fn mixer_wave() -> Vec<u8> {
+    let pcm = std.bytes.Bytes.new()
+    pcm.push_bytes("RIFF"); pcm.push_u32_le(9636); pcm.push_bytes("WAVEfmt "); pcm.push_u32_le(16)
+    pcm.push_u16_le(1); pcm.push_u16_le(1); pcm.push_u32_le(48000); pcm.push_u32_le(96000)
+    pcm.push_u16_le(2); pcm.push_u16_le(16); pcm.push_bytes("data"); pcm.push_u32_le(9600)
+    for i in 0..4800u64 { pcm.push_u16_le(if i % 64 < 32 { 1000 } else { 64536 }) }
+    (move pcm).into_vec()
 }
 // The host imports with a synthetic bank on an offline audio clock.
 priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
-    let host = ""
-    for name in ["gl.js", "host.js"] { host.push(std.text.from_utf8_lossy(on_disk(try std.sys.Fs.read("web/host/$name"))?)) }
-    // Without its last call the host defines everything and starts nothing.
-    let page = std.text.from_utf8_lossy(p.html)
-    let at_script = page.find("<script") ?? page.len()
-    p.b.open(p.url, "", std.bytes.of_str("${page[0..at_script]}<script>${host.split("boot().catch")[0]}</script>"))?
-    let mix = p.b.evaluate(r##"async () => {
-        // 100 ms of mono PCM with distinct files so decodeAudioData can detach each input.
-        const wav = new Uint8Array(44 + 9600), view = new DataView(wav.buffer);
-        wav.set(enc.encode("RIFF....WAVEfmt ....................data"));
-        for (const [i, n] of [[4, 9636], [16, 16], [24, 48000], [28, 96000], [40, 9600]]) view.setUint32(i, n, true);
-        for (const [i, n] of [[20, 1], [22, 1], [32, 2], [34, 16]]) view.setUint16(i, n, true);
-        for (let i = 0; i < 4800; i++) view.setInt16(44 + 2*i, 1000*Math.sin(i/10), true);
+    // Use the actual offline host and its Wasm. Only replace automatic startup.
+    let page = std.text.from_utf8_lossy(p.html).replace("<script type=\"module\">", "<script>")
+    let boot = page.find("boot().catch") ?? page.len()
+    p.b.open(p.url, "", std.bytes.of_str("${page[0..boot]}</script>"))?
+    let mix = p.b.evaluate(r##"async encoded => {
+        await loadBundle();
+        const wav = b64ToBytes(encoded);
         const sounds = { low: { priority: 1 }, legacy: { polyphony: 0 }, loud: { cooldown: 0, priority: 90, polyphony: 32 },
             cue: { cooldown: 0, priority: 100, polyphony: 1, duck: 12, bus: "ui" } };
         bank = { manifest: { sounds, music: { loop: {} } }, files: {} };
@@ -420,23 +464,28 @@ priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
             entry.files = [{ file }];
             bank.files[file] = wav.slice();
         }
+        sounds.cue.files.push({ file: "other" });
+        bank.files.other = wav.slice();
         await decodeBank();
         window.AudioContext = class extends OfflineAudioContext {
             constructor() { super(2, 48000, 48000); }
             // Let the host schedule procedural effects before offline rendering begins.
             get state() { return "running"; }
         };
-        wasm = { memory: { buffer: new ArrayBuffer(16) } };
         const play = id => {
-            new Uint8Array(wasm.memory.buffer).set(enc.encode(id));
-            calls.audio_play(0, id.length, 1, 0, id === "cue" ? 0.875 : 1);
+            const bytes = enc.encode(id), ptr = allocBytes(bytes);
+            try { calls.audio_play(ptr, bytes.length, 1, 0, id === "cue" ? 0.875 : 1); }
+            finally { wasm.blood_free(ptr, Math.max(1, bytes.length)); }
         };
         wanted = "loop";
         unlockAudio();
         play("legacy"); play("legacy");
         for (let i = 0; i < 31; i++) play("loud");
-        play("low"); play("cue"); play("cue");
-        const ids = [...voices].map(v => v.id), cue = [...voices].find(v => v.id === "cue").source, rate = cue.playbackRate.value;
+        const currentCue = () => [...voices.values()].find(v => v.id === "cue").source;
+        play("low"); play("cue");
+        const first = currentCue().buffer;
+        play("cue");
+        const ids = [...voices.values()].map(v => v.id), cue = currentCue(), rate = cue.playbackRate.value;
         const ended = new Promise(resolve => cue.addEventListener("ended", resolve, { once: true }));
         calls.audio_muted(true);
         volume("master", 0.5);
@@ -455,15 +504,26 @@ priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
         await actx.resume();
         await recovered;
         const level = master.gain.value, recovery = ducking.gain.value;
-        calls.audio_tone(0, 440, 440, 0.1, 1, 0);
-        calls.audio_noise(1000, 0.1, 1, 0);
+        calls.audio_cue(0, 440, 440, 0.1, 0.12, 0.35, 0);
+        calls.audio_cue(-1, 1000, 0, 0.1, 0.12, 0.35, 0);
+        const unmuted = actx.suspend(0.7);
+        await actx.resume();
+        await unmuted;
+        volume("sfx", 1);
+        calls.audio_cue(0, 440, 440, 0.1, 0.12, 0.35, 0);
+        const noise = actx.suspend(0.85);
+        await actx.resume();
+        await noise;
+        calls.audio_cue(-1, 1000, 0, 0.1, 0.12, 0.35, 0);
         await actx.resume();
         const pcm = (await done).getChannelData(0), peak = (start, end) => Math.max(...pcm.slice(start, end).map(Math.abs));
-        return { heard, voices: ids.length, cues: ids.filter(id => id === "cue").length, legacy: ids.includes("legacy"), rate,
-            duck, recovery, level, muted: peak(0, 2200), audible: peak(3000, 4800), sfx: peak(24000, 32000) };
-    }"##, .Null, p.b.within(60))?
-    expects(mix, "{'heard':{'legacy':1,'loud':31,'cue':2},'voices':32,'cues':1,'legacy':false,'rate':0.875,'muted':0}")?
+        return { heard, voices: ids.length, cues: ids.filter(id => id === "cue").length, legacy: ids.includes("legacy"), rate, changed: cue.buffer !== first,
+            duck, recovery, level, muted: peak(0, 2200), audible: peak(3000, 4800), sfx: peak(24000, 32000),
+            tone: peak(34000, 38000), noise: peak(41000, 45000) };
+    }"##, text(std.enc.base64_str(mixer_wave(), std.enc.Base64.Standard)), p.b.within(60))?
+    expects(mix, "{'heard':{'legacy':1,'loud':31,'cue':2},'voices':32,'cues':1,'legacy':false,'rate':0.875,'muted':0,'changed':true}")?
     let of: fn(std.json.Value, str) -> f64 = { m, key => as_num(at(m, key)) }
+    ensure(of(mix, "tone") > 0.001 && of(mix, "noise") > 0.001, mix.encode())?
     ensure(at(mix, "heard").len() == 3 && of(mix, "duck") < 0.26 && of(mix, "recovery") > 0.99 && (of(mix, "level") - 0.5).abs() < 0.001 && of(mix, "audible") > 0.001 && of(mix, "sfx") < 0.00001, mix.encode())?
 }
 
@@ -748,6 +808,16 @@ priv fn probe(mut p: Page) needs { std.sys.Host } fails { Fault } {
     p.open("#manual")?
     let start = word(p.step(0)?, "hash")
     let _ = p.run("check($('#hud-stats small').innerText === 'Energy', $('#hud-stats small').innerText)")?
+    let _ = p.run(r##"
+        for (const [view, nodes, options] of [
+            ["normal", ["deck"]], ["lit", [1]], ["lit", [""]], ["lit", [], {quiet: 1}],
+            ["lit", [], {omit: Array(65).fill("deck")}]
+        ]) {
+            b.view(view);
+            try { b.inspect(nodes, options); throw Error("Accepted an invalid inspection"); }
+            catch (e) { check(e instanceof RangeError && /lit view/.test(e.message), e.message); }
+        }
+        check(b.inspect(["deck"]).rgba.length > 0, "Inspection did not recover");"##)?
     for (w, h) in [(800u64, 450u64), (1280u64, 720u64)] {
         p.resize(w, h)?
         // Ultra supersamples both sizes.
@@ -774,6 +844,7 @@ priv fn probe(mut p: Page) needs { std.sys.Host } fails { Fault } {
     p.b.click(place)?
     let pool = p.step(2)?
     expects(pool, "{'game':{'focused':false}}")?
+    expects(p.run("return b.sound()")?, "{'loaded':1,'heard':{'focus':1}}")?
     ensure(word(pool, "hash") != start, "The lens changed nothing")?
     let _ = p.run("check(!$('.wbar[data-track]'), 'A bar stayed')")?
     p.web_check("await checkWater(page)", ldr)?
@@ -796,6 +867,15 @@ priv fn probe(mut p: Page) needs { std.sys.Host } fails { Fault } {
         check(away === 0 && b.tell().game.hover === 102, `${away}, ${b.tell().game.hover}`);
         const kept = Object.keys(localStorage).filter(k => k === "blood-3d.test" || k.startsWith("blood-3d.save."));
         check(!kept.length, kept);"##)?
+    // One turn, replayed without DOM input. Moving before the tick changes the
+    // point the game sees; releasing in that tick still leaves a click.
+    p.open("#manual")?
+    let turn = quoted(r#"{"ticks":3,"tape":[[0,"key_down",102,false],[0,"key_up",102],
+        [1,"pointer_down",0.2,0.2,0],[1,"pointer_move",0.5,0.5,12,13],[1,"pointer_up",0],
+        [1,"wheel",-120],[2,"pointer_down",0.5,0.5,2],[2,"hover",102],[3,"blur"]]}"#)
+    let played = p.run("b.share.repeat(arg); return b.tell()", turn)?
+    expects(played, "{'tick':3,'game':{'hover':102,'focused':false,'clicks':1,'right':1,'scroll':-120}}")?
+    for v in items(at(at(played,"game"),"at")) { ensure(as_num(v).abs() < 0.001, played.encode())? }
     p.open("#manual&save")?
     expects(p.game(0)?, "{'restored':false}")?
     p.click(640.0, 360.0)?

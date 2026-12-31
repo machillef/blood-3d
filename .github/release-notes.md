@@ -8,8 +8,8 @@
 
 To update, install again and reconnect your agent. The scene fix needs no change to a game's pinned engine.
 
-[Install or update](https://github.com/machillef/blood-3d#install) · [MCP setup](https://github.com/machillef/blood-3d/blob/main/docs/mcp.md) · [Studio](https://github.com/machillef/blood-3d/blob/main/docs/studio.md)
+[Install or update](https://github.com/machillef/blood-3d#install) · [MCP setup](https://github.com/machillef/blood-3d/blob/main/docs/mcp.md) · [Bloodpose](https://github.com/machillef/bloodpose)
 
-Needs glibc 2.38 or later, X11 libraries and a Vulkan driver. Studio needs a WebGL2 browser.
+Needs glibc 2.38 or later, X11 libraries and a Vulkan driver.
 Your agent gets every tool and runs with your permissions, so use it in projects you trust.
 Making a game still needs Blood, Clang and LLD.

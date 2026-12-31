@@ -1,0 +1,626 @@
+/// Checks for tools/build-web. Every test here has the tags "program" and "build_web".
+namespace b3d
+
+const BW_FAKE: str = r##"#!/bin/bash
+if [[ $1 == pkg ]]; then
+  if [[ ${BW_FETCH_FAIL:-0} == 1 ]]; then
+    exit 1
+  fi
+  exit 0
+fi
+if [[ $1 == build ]]; then
+  out=
+  while (( $# )); do
+    if [[ $1 == -o ]]; then
+      out=$2
+      shift 2
+    else
+      shift
+    fi
+  done
+  mkdir -p "$(dirname "$out")"
+  if [[ ${BW_BUILD_SLEEP:-0} == 1 ]]; then
+    printf '%s\n' "$$" > "$BW_STATE/build.pid"
+    sleep 5
+  fi
+  if [[ ${BW_BUILD_FAIL:-0} == 1 ]]; then
+    exit 1
+  fi
+  if [[ $out == *b3d-pack ]]; then
+    cat > "$out" <<'PACK'
+#!/bin/bash
+set -e
+wasm=$1
+scene=$2
+out=$3
+title=$4
+if [[ ${BW_PACK_SLEEP:-0} == 1 ]]; then
+  printf '%s\n' "$$" > "$BW_STATE/pack.pid"
+  sleep 5
+fi
+if [[ ${BW_PACK_FAIL:-} == json ]]; then
+  printf '{"error":{"code":"no_file","says":"fake missing asset","hint":"fix"}}\n'
+  exit 1
+fi
+if [[ ${BW_PACK_FAIL:-} == empty ]]; then
+  exit 1
+fi
+mkdir -p "$out"
+cp "$wasm" "$out/game.wasm"
+printf manifest > "$out/manifest.json"
+printf index > "$out/index.html"
+printf scene > "$out/scene.json"
+if [[ ${B3D_DIR_ONLY:-0} != 1 ]]; then
+  printf page:%s "${BW_PAGE_TAG:-v1}" > "${out}.html"
+fi
+case ${BW_SABOTAGE:-} in
+  page_dir)
+    rm -rf "${BW_DEST}.html"
+    mkdir -p "${BW_DEST}.html"
+    printf x > "${BW_DEST}.html/x"
+    ;;
+  dest_file)
+    rm -rf "${BW_DEST}"
+    printf obstacle > "${BW_DEST}"
+    ;;
+  extra_file)
+    printf keep > "${BW_DEST}/notes.txt"
+    ;;
+  old_obstacle)
+    printf obstacle > "$(dirname "$out")/old"
+    ;;
+esac
+PACK
+    chmod +x "$out"
+  else
+    printf WASM > "$out"
+  fi
+  exit 0
+fi
+if [[ $1 == run ]]; then
+  shift
+  exec "$BW_COMPILER" run "$@"
+fi
+exit 2
+"##
+
+struct BwBench { dir: str, vars: Map<str, str> }
+
+struct BwOut { code: u8, out: str, err: str }
+
+fn bw_code(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code { code } => code,
+        .Signal { number } => 100 + number,
+        .Unknown => 255,
+    }
+}
+
+fn bw_json(s: str) -> std.json.Value {
+    (try std.json.Value.parse(s)).ok() ?? .Null
+}
+
+fn bw_code_of(o: std.json.Value) -> str {
+    word(at(o, "error"), "code")
+}
+
+fn bw_write(path: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, body)?
+}
+
+fn bw_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+}
+
+fn bw_sha(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(path)?
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+
+fn bw_tool(program: str, args: [str]) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    bw_code(std.sys.run_bytes(cmd, 1_000_000)?.status)
+}
+
+fn bw_bench() -> BwBench needs { std.sys.Host } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("b3d-bw")?.keep()
+    std.sys.Fs.make_dir_all("$dir/tools")?
+    std.sys.Fs.make_dir_all("$dir/bin")?
+    let _ = std.sys.Fs.copy_file("tools/build-web.sh", "$dir/tools/build-web.sh")?
+    let _ = std.sys.Fs.copy_file("tools/build-web.blood", "$dir/tools/build-web.blood")?
+    let real = std.sys.which("blood", .AllowScripts) ?? "blood"
+    bw_write("$dir/bin/blood", BW_FAKE)?
+    let _ = bw_tool("/bin/chmod", ["+x", "$dir/tools/build-web.sh", "$dir/bin/blood"])?
+    bw_write("$dir/scene.json", "scene\n")?
+    bw_write("$dir/x.blood", "namespace game_web\n")?
+    let vars = Map.new<str, str>()
+    for (k, v) in std.sys.Env.vars() {
+        vars.insert(k.clone(), v.clone())
+    }
+    for k in ["B3D_DIR_ONLY", "B3D_TARGET", "BLOOD_ENV"] {
+        let _ = vars.remove(k.clone())
+    }
+    vars.insert("PATH", "$dir/bin:${vars.lookup("PATH") ?? ""}")
+    vars.insert("B3D_ENGINE", dir.clone())
+    vars.insert("BW_STATE", dir.clone())
+    vars.insert("BW_COMPILER", real)
+    vars.insert("BLOOD_NO_VERDICT_CACHE", "1")
+    vars.insert("BLOOD_3D_NO_LOG", "1")
+    BwBench { dir, vars }
+}
+
+fn BwBench.clear(b: BwBench) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(b.dir)
+}
+
+fn BwBench.env(b: BwBench, changes: [(str, str)]) -> Vec<str> {
+    let vars = b.vars.clone()
+    for (k, v) in changes {
+        vars.insert(k.clone(), v.clone())
+    }
+    ["$k=$v" for (k, v) in vars.entries()]
+}
+
+fn BwBench.call(b: BwBench, args: [str], changes: [(str, str)] = [], cwd: str = "", timeout: u64 = 60) -> BwOut needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("${b.dir}/tools/build-web.sh")
+    cmd.args = args.to_vec()
+    cmd.cwd = if cwd == "" {
+        b.dir.clone()
+    } else {
+        cwd.clone()
+    }
+    cmd.env = .Some(b.env(changes))
+    cmd.timeout_ns = timeout * SECOND
+    let o = std.sys.run_bytes(cmd, 4_000_000)?
+    BwOut {
+        code: bw_code(o.status),
+        out: std.text.from_utf8_lossy(o.stdout.view_of()),
+        err: std.text.from_utf8_lossy(o.stderr.view_of()),
+    }
+}
+
+fn BwBench.bw(b: BwBench, args: [str], code: str = "", changes: [(str, str)] = []) -> BwOut needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let o = b.call(args, changes)?
+    if code == "" {
+        std.test.assert_msg(o.code == 0, "expected success, got ${o.code}: ${o.out} ${o.err}")
+    } else {
+        std.test.assert_msg(o.code == 1 && bw_code_of(bw_json(o.out)) == code, "expected $code, got ${o.code}: ${o.out} ${o.err}")
+    }
+    o
+}
+
+fn BwBench.has(b: BwBench, rel: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let ok = match try std.sys.Fs.lstat("${b.dir}/$rel") {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    std.test.assert_msg(ok, "missing $rel")
+}
+
+fn BwBench.lacks(b: BwBench, rel: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let ok = match try std.sys.Fs.lstat("${b.dir}/$rel") {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    std.test.assert_msg(!ok, "unexpected $rel")
+}
+
+fn BwBench.stages(b: BwBench) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("${b.dir}/dist")? {
+        std.test.assert_msg(!e.name.starts_with(".web-"), "left stage ${e.name}")
+    }
+}
+
+fn bw_reset_dist(b: BwBench) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for rel in ["dist/game", "dist/game.html"] {
+        let path = "${b.dir}/$rel"
+        match try std.sys.Fs.lstat(path.clone()) {
+            .Ok(st) => if st.kind is .Dir {
+                let _ = try std.sys.Fs.remove_tree(path)
+            } else {
+                let _ = try std.sys.Fs.remove(path)
+            },
+            .Err(_) => {},
+        }
+    }
+}
+
+fn bw_link(target: str, link: str) needs { std.sys.Fs, std.test.Asserts } fails { std.sys.IoError } {
+    let ok = match try std.sys.Fs.symlink(target, link.clone()) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    std.test.assert_msg(ok, "symlink $link failed")
+}
+
+fn BwBench.spawn(b: BwBench, args: [str], changes: [(str, str)]) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("${b.dir}/tools/build-web.sh")
+    cmd.args = args.to_vec()
+    cmd.cwd = b.dir.clone()
+    cmd.env = .Some(b.env(changes))
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Null,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    })?
+}
+
+fn bw_wait_text(path: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for _ in 0..300 {
+        if std.sys.Fs.exists(path)? {
+            let text = bw_text(path)?.trim().clone()
+            if text != "" {
+                return text
+            }
+        }
+        std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+    }
+    ""
+}
+
+fn bw_script_pid(wrapper: u32) -> u64 needs { std.sys.Fs } {
+    let path = "/proc/$wrapper/task/$wrapper/children"
+    let raw = match try std.sys.Fs.read(path) {
+        .Ok(b) => b,
+        .Err(_) => return 0,
+    }
+    for word in std.text.from_utf8_lossy(raw.view_of()).split(" ") {
+        let pid = std.num.parse_u64(word.trim()) ?? 0
+        if pid != 0 {
+            return pid
+        }
+    }
+    0
+}
+
+fn bw_alive(pid: u64) -> bool needs { std.sys.Process } {
+    match try std.sys.Process.kill(pid, 0) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+fn bw_signal(b: BwBench, phase: str, signal: str, signum: i32) needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
+    let changes: [(str, str)] = if phase == "build" {
+        [("BW_BUILD_SLEEP", "1")]
+    } else {
+        [("BW_PACK_SLEEP", "1"), ("BW_PAGE_TAG", "s")]
+    }
+    let args: [str] = if phase == "build" {
+        ["game_web", "scene.json", "game", "Test"]
+    } else {
+        ["--repack", "game_web", "scene.json", "game", "Test"]
+    }
+    let before = if phase == "pack" {
+        bw_text("${b.dir}/dist/game.html")?
+    } else {
+        ""
+    }
+    let pid_file = if phase == "build" {
+        "${b.dir}/build.pid"
+    } else {
+        "${b.dir}/pack.pid"
+    }
+    if std.sys.Fs.exists(pid_file.clone())? {
+        std.sys.Fs.remove(pid_file.clone())?
+    }
+    let child = b.spawn(args, changes)?
+    let child_pid = ""
+    let script = 0u64
+    let inner = try {
+        child_pid = bw_wait_text(pid_file)?
+        script = bw_script_pid(child.pid())
+        if script != 0 {
+            match try std.sys.Process.kill(script, signum) {
+                .Ok(_) => {},
+                .Err(_) => {},
+            }
+        }
+        ()
+    }
+    let o = child.close()?
+    match inner {
+        .Err(e) => fail e,
+        .Ok(_) => {},
+    }
+    std.test.assert_msg(child_pid != "" && script != 0, "$signal $phase child did not start")
+    std.test.assert_msg(bw_code(o.status) == 1, "$signal $phase exit ${bw_code(o.status)}: ${o.stdout} ${o.stderr}")
+    std.test.assert_msg(bw_code_of(bw_json(o.stdout)) == "interrupted", "$signal $phase output ${o.stdout}")
+    let kid = std.num.parse_u64(child_pid.trim()) ?? 0
+    std.test.assert_msg(!bw_alive(kid), "$signal $phase child left running")
+    b.stages()?
+    if phase == "pack" {
+        std.test.assert_msg(bw_text("${b.dir}/dist/game.html")? == before, "$signal pack changed page")
+    } else {
+        b.lacks("dist/game")?
+    }
+}
+
+@tag("program")
+@tag("build_web")
+test "bw: build, repack and directory-only" {
+    provide { std.sys.Host } {
+        let b = bw_bench()?
+        defer b.clear()
+        let built = bw_json(b.bw(["game_web", "scene.json", "game", "Test"])?.out)
+        assert(word(built, "mode") == "build")
+        assert(word(built, "directory") == "dist/game")
+        assert(word(built, "html") == "dist/game.html")
+        assert(word(built, "htmlSha256") == bw_sha("${b.dir}/dist/game.html")?)
+        for rel in [
+            "dist/game/game.wasm",
+            "dist/game/manifest.json",
+            "dist/game/index.html",
+            "dist/game/scene.json",
+            "build/game.wasm",
+            "build/b3d-pack",
+            "build/game.wasm.sha256",
+        ] {
+            b.has(rel)?
+        }
+        let page = bw_text("${b.dir}/dist/game.html")?
+        let outside = b.call(["--repack", "game_web", "scene.json", "game"], [], "${b.dir}/bin")?
+        std.test.assert_msg(outside.code == 0 && word(bw_json(outside.out), "mode") == "repack", "${outside.out}${outside.err}")
+        bw_write("${b.dir}/toolchain.env", "export B3D_DEV=1\n")?
+        let configured = b.call(["--repack", "game_web", "scene.json", "game"], [("BLOOD_ENV", "./toolchain.env")], "${b.dir}/bin")?
+        assert(bw_code_of(bw_json(configured.out)) == "stale_build")
+        let repacked = bw_json(b.bw(
+            ["--repack", "game_web", "scene.json", "game", "Test"],
+            "",
+            [("BW_PAGE_TAG", "v2")],
+        )?.out)
+        assert(word(repacked, "mode") == "repack")
+        assert(word(repacked, "htmlSha256") == bw_sha("${b.dir}/dist/game.html")?)
+        assert(bw_text("${b.dir}/dist/game.html")? == "page:v2")
+        assert(page == "page:v1")
+        bw_reset_dist(b)?
+        let dir_only = bw_json(b.bw(
+            ["--repack", "game_web", "scene.json", "game", "Test"],
+            "",
+            [("B3D_DIR_ONLY", "1")],
+        )?.out)
+        assert(at(dir_only, "html").is_null())
+        assert(at(dir_only, "htmlSha256").is_null())
+        b.has("dist/game/game.wasm")?
+        b.lacks("dist/game.html")?
+        b.stages()?
+    }
+}
+
+@tag("program")
+@tag("build_web")
+test "bw: names, collisions, busy, lock and errors" {
+    provide { std.sys.Host } {
+        let b = bw_bench()?
+        defer b.clear()
+        let none = b.call(["game_web", "scene.json", "game"], [("PATH", "/bin")])?
+        assert(none.code == 1 && bw_code_of(bw_json(none.out)) == "toolchain")
+        assert(bw_code_of(bw_json(b.call(["a", "b"])?.out)) == "usage")
+        assert(bw_code_of(bw_json(b.call(["pkg", "scene.json", "-bad"])?.out)) == "bad_name")
+        assert(bw_code_of(bw_json(b.call(["bad pkg", "scene.json", "game"])?.out)) == "bad_name")
+        assert(bw_code_of(bw_json(b.call(["1game", "scene.json", "game"])?.out)) == "bad_name")
+        assert(bw_code_of(bw_json(b.call(["--project", "game_web", "scene.json", "game"])?.out)) == "workspace")
+        let o = b.bw(["game_web", "scene.json", "game", "Test"], "web_build", [("BW_BUILD_FAIL", "1")])?
+        assert(o.code == 1)
+        let o = b.call(["--repack", "game_web", "scene.json", "game", "Test"])?
+        assert(o.code == 1 && bw_code_of(bw_json(o.out)) == "stale_build")
+        let c = bw_bench()?
+        defer c.clear()
+        let o = c.call(["game_web", "scene.json", "game", "Test"], [("BW_FETCH_FAIL", "1")])?
+        assert(o.code == 1 && bw_code_of(bw_json(o.out)) == "web_build")
+        let o = c.call(["game_web", "scene.json", "game", "Test"], [("BW_PACK_FAIL", "json")])?
+        assert(o.code == 1)
+        assert(o.out.trim() == "{\"error\":{\"code\":\"no_file\",\"says\":\"fake missing asset\",\"hint\":\"fix\"}}")
+        assert(bw_code_of(bw_json(c.call(["game_web", "scene.json", "game", "Test"], [("BW_PACK_FAIL", "empty")])?.out)) == "pack")
+        for rel in ["build", "dist"] {
+            let link = "${c.dir}/$rel"
+            if rel == "build" {
+                let _ = try std.sys.Fs.remove_tree(link.clone())
+            } else if std.sys.Fs.exists(link.clone())? {
+                let _ = try std.sys.Fs.remove_tree(link.clone())
+            }
+            std.sys.Fs.make_dir_all("${c.dir}/target_$rel")?
+            bw_link("${c.dir}/target_$rel", link)?
+            assert(bw_code_of(bw_json(c.call(["game_web", "scene.json", "game", "Test"])?.out)) == "collision")
+            std.sys.Fs.remove(link)?
+            let _ = try std.sys.Fs.remove_tree("${c.dir}/target_$rel")
+        }
+        std.sys.Fs.make_dir_all("${c.dir}/build")?
+        std.sys.Fs.make_dir_all("${c.dir}/dist")?
+        for rel in ["build/game.wasm", "build/game.wasm.sha256", "build/b3d-pack", "dist/game.html"] {
+            bw_write("${c.dir}/$rel", "x")?
+        }
+        for rel in ["build/game.wasm", "build/game.wasm.sha256", "build/b3d-pack", "dist/game.html"] {
+            let saved = "${c.dir}/saved"
+            std.sys.Fs.rename("${c.dir}/$rel", saved.clone())?
+            bw_link(saved.clone(), "${c.dir}/$rel")?
+            assert(bw_code_of(bw_json(c.call(["game_web", "scene.json", "game", "Test"])?.out)) == "collision")
+            std.sys.Fs.remove("${c.dir}/$rel")?
+            std.sys.Fs.rename(saved, "${c.dir}/$rel")?
+        }
+        for rel in ["build/game.wasm", "build/game.wasm.sha256", "build/b3d-pack", "dist/game.html"] {
+            std.sys.Fs.remove("${c.dir}/$rel")?
+        }
+        std.sys.Fs.make_dir_all("${c.dir}/dist/game")?
+        bw_write("${c.dir}/dist/game/other", "x")?
+        assert(bw_code_of(bw_json(c.call(["game_web", "scene.json", "game", "Test"])?.out)) == "collision")
+        bw_write("${c.dir}/dist/game/game.wasm", "x")?
+        bw_write("${c.dir}/dist/game/manifest.json", "x")?
+        assert(bw_code_of(bw_json(c.call(["game_web", "scene.json", "game", "Test"])?.out)) == "collision")
+        std.sys.Fs.remove_tree("${c.dir}/dist/game")?
+        std.sys.Fs.make_dir_all("${c.dir}/dist/game")?
+        for name in ["game.wasm", "manifest.json", "index.html", "host.js", "scene.json", "icons.png", "art", "sounds"] {
+            bw_write("${c.dir}/dist/game/$name", "x")?
+        }
+        assert(bw_code_of(bw_json(c.call(["game_web", "scene.json", "game", "Test"], [("BW_PACK_FAIL", "empty")])?.out)) == "pack")
+        std.sys.Fs.remove_tree("${c.dir}/dist/game")?
+        // Hold the workspace lock before launching the competing build.
+        let .Some(holder) = std.sys.Fs.try_lock_path("${c.dir}/build/web")? else {
+            std.test.fail_msg("cannot hold the fixture's web lock"); return
+        }
+        let locked = try std.sys.Fs.exists("${c.dir}/build/.web.lock")
+        let held = try c.call(["--repack", "game_web", "scene.json", "game", "Test"])
+        std.sys.Fs.Lock.release(move holder)
+        assert(locked?)
+        assert(bw_code_of(bw_json(held?.out)) == "busy")
+        let _ = bw_tool("/bin/chmod", ["000", "${c.dir}/x.blood"])?
+        assert(bw_code_of(bw_json(c.call(["game_web", "scene.json", "game", "Test"])?.out)) == "inputs")
+        let _ = bw_tool("/bin/chmod", ["644", "${c.dir}/x.blood"])?
+    }
+}
+
+@tag("program")
+@tag("build_web")
+test "bw: stale fingerprints" {
+    provide { std.sys.Host } {
+        let b = bw_bench()?
+        defer b.clear()
+        let _ = b.bw(["game_web", "scene.json", "game", "Test"])?
+        let before = bw_text("${b.dir}/x.blood")?
+        let times = std.sys.Fs.lstat("${b.dir}/x.blood")?
+        bw_write("${b.dir}/x.blood", "namespace game_weX\n")?
+        std.sys.Fs.set_times("${b.dir}/x.blood", .Omit, .At { value: times.modified })?
+        std.test.assert_msg(before.len() == bw_text("${b.dir}/x.blood")?.len(), "same size")
+        let _ = b.bw(["--repack", "game_web", "scene.json", "game", "Test"], "stale_build")?
+        bw_write("${b.dir}/x.blood", before)?
+        std.sys.Fs.set_times("${b.dir}/x.blood", .Omit, .At { value: times.modified })?
+        let _ = b.bw(["--repack", "game_web", "scene.json", "game", "Test"])?
+        bw_write("${b.dir}/y.blood", "namespace y\n")?
+        let _ = b.bw(["--repack", "game_web", "scene.json", "game", "Test"], "stale_build")?
+        std.sys.Fs.remove("${b.dir}/y.blood")?
+        let _ = b.bw(["--repack", "game_web", "scene.json", "game", "Test"], "stale_build", [("BLOOD_FOO", "1")])?
+        let o = b.call(["--repack", "game_web", "scene.json", "game", "Test"], [("BLOOD_3D_NO_LOG", "x"), ("BLOOD_MEMORY", "1G")])?
+        assert(o.code == 0)
+        std.sys.Fs.remove("${b.dir}/build/game.wasm.sha256")?
+        let _ = b.bw(["--repack", "game_web", "scene.json", "game", "Test"], "stale_build")?
+        let _ = b.bw(["game_web", "scene.json", "game", "Test"])?
+        bw_write("${b.dir}/build/game.wasm.sha256", "old format\n")?
+        let _ = b.bw(["--repack", "game_web", "scene.json", "game", "Test"], "stale_build")?
+        let _ = b.bw(["game_web", "scene.json", "game", "Test"])?
+        bw_write("${b.dir}/x.c", "int x;\n")?
+        let _ = b.bw(["--repack", "game_web", "scene.json", "game", "Test"], "stale_build")?
+        std.sys.Fs.remove("${b.dir}/x.c")?
+        let _ = b.bw(["game_web", "scene.json", "game", "Test"])?
+        let _ = bw_tool("/bin/chmod", ["644", "${b.dir}/build/b3d-pack"])?
+        let _ = b.bw(["--repack", "game_web", "scene.json", "game", "Test"], "stale_build")?
+    }
+}
+
+@tag("program")
+@tag("build_web")
+test "bw: linked directory fingerprint" {
+    provide { std.sys.Host } {
+        let b = bw_bench()?
+        defer b.clear()
+        std.sys.Fs.make_dir_all("${b.dir}/build/sources")?
+        bw_write("${b.dir}/build/sources/y.blood", "namespace y\n")?
+        bw_link("${b.dir}/build/sources", "${b.dir}/game")?
+        bw_link("${b.dir}", "${b.dir}/build/sources/loop")?
+        let _ = b.bw(["game_web", "scene.json", "game", "Test"])?
+        bw_write("${b.dir}/build/sources/y.blood", "namespace changed\n")?
+        let _ = b.bw(["--repack", "game_web", "scene.json", "game", "Test"], "stale_build")?
+    }
+}
+
+@tag("program")
+@tag("build_web")
+test "bw: signals during build and packing" {
+    provide { std.sys.Host } {
+        let b = bw_bench()?
+        defer b.clear()
+        for sig in [("TERM", 15i32), ("INT", 2), ("HUP", 1)] {
+            let _ = b.bw(["game_web", "scene.json", "game", "Test"])?
+            bw_signal(b, "pack", sig.0, sig.1)?
+            bw_reset_dist(b)?
+            bw_signal(b, "build", sig.0, sig.1)?
+        }
+    }
+}
+
+@tag("program")
+@tag("build_web")
+test "bw: signal during publication is ignored" {
+    provide { std.sys.Host } {
+        let b = bw_bench()?
+        defer b.clear()
+        let _ = b.bw(["game_web", "scene.json", "game"])?
+        // Send TERM in the disposable script just after moving the old bundle.
+        // Waiting for a filesystem event would race the next rename.
+        let path = "${b.dir}/tools/build-web.blood"
+        let script = bw_text(path)?
+        let mark = "    let installed = "
+        assert(script.split(mark).len() == 2)
+        let signal = "    if (try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)) is .Err(_) { fail build_error() }"
+        bw_write(path, script.replace(mark, "$signal\n$mark"))?
+        let o = b.bw(["game_web", "scene.json", "game"], "", [("BW_PAGE_TAG", "v2")])?
+        assert(word(bw_json(o.out), "mode") == "build")
+        assert(bw_text("${b.dir}/dist/game.html")? == "page:v2")
+        b.has("dist/game/game.wasm")?
+        b.stages()?
+    }
+}
+
+@tag("program")
+@tag("build_web")
+test "bw: publication failures restore outputs" {
+    provide { std.sys.Host } {
+        let b = bw_bench()?
+        defer b.clear()
+        let _ = b.bw(["game_web", "scene.json", "game", "Test"])?
+        bw_write("${b.dir}/dist/game/game.wasm", "oldgame")?
+        bw_write("${b.dir}/dist/game.html", "oldpage")?
+        let o = b.bw(
+            ["--repack", "game_web", "scene.json", "game", "Test"],
+            "publish",
+            [("BW_SABOTAGE", "old_obstacle"), ("BW_PAGE_TAG", "v2")],
+        )?
+        assert(word(at(bw_json(o.out), "error"), "says") == "Could not install the web bundle.")
+        assert(bw_text("${b.dir}/dist/game/game.wasm")? == "oldgame")
+        assert(bw_text("${b.dir}/dist/game.html")? == "oldpage")
+        b.stages()?
+        let _ = b.bw(
+            ["--repack", "game_web", "scene.json", "game", "Test"],
+            "collision",
+            [("BW_SABOTAGE", "extra_file"), ("BW_DEST", "${b.dir}/dist/game")],
+        )?
+        assert(bw_text("${b.dir}/dist/game/notes.txt")? == "keep")
+        assert(bw_text("${b.dir}/dist/game/game.wasm")? == "oldgame")
+        assert(bw_text("${b.dir}/dist/game.html")? == "oldpage")
+        b.stages()?
+        bw_reset_dist(b)?
+        let o = b.bw(
+            ["--repack", "game_web", "scene.json", "game", "Test"],
+            "publish",
+            [("BW_SABOTAGE", "page_dir"), ("BW_DEST", "${b.dir}/dist/game")],
+        )?
+        assert(word(at(bw_json(o.out), "error"), "says") == "Could not install the offline page.")
+        assert(bw_text("${b.dir}/dist/game.html/x")? == "x")
+        b.lacks("dist/game")?
+        b.stages()?
+        bw_reset_dist(b)?
+        let o = b.bw(
+            ["--repack", "game_web", "scene.json", "game", "Test"],
+            "publish",
+            [("BW_SABOTAGE", "dest_file"), ("BW_DEST", "${b.dir}/dist/game")],
+        )?
+        assert(word(at(bw_json(o.out), "error"), "says") == "Could not install the web bundle.")
+        assert(bw_text("${b.dir}/dist/game")? == "obstacle")
+        b.lacks("dist/game.html")?
+        b.stages()?
+        std.sys.Fs.remove("${b.dir}/dist/game")?
+        let _ = b.bw(["game_web", "scene.json", "game", "Test"])?
+        bw_write("${b.dir}/dist/game/game.wasm", "oldgame")?
+        let o = b.bw(
+            ["--repack", "game_web", "scene.json", "game", "Test"],
+            "publish",
+            [("BW_SABOTAGE", "page_dir"), ("BW_DEST", "${b.dir}/dist/game")],
+        )?
+        assert(word(at(bw_json(o.out), "error"), "says") == "Could not install the offline page.")
+        assert(bw_text("${b.dir}/dist/game/game.wasm")? == "oldgame")
+        assert(bw_text("${b.dir}/dist/game.html/x")? == "x")
+        b.stages()?
+    }
+}

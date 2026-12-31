@@ -27,7 +27,7 @@ game as `build/before.html`, build the next one and run this pair.
 ```sh
 build/blood-3d capture build/before.html build/before --keys "45 a, 15 w" --frames 8 --step 1 --quality high --no-hud
 build/blood-3d capture dist/starter.html build/after --keys "45 a, 15 w" --frames 8 --step 1 --quality high --no-hud
-python3 tools/compare-frames.py build/before build/after --view lit
+tools/compare-frames.sh build/before build/after --view lit
 ```
 
 `report.json` records `htmlSha256` and the byte count of the HTML snapshot
@@ -43,7 +43,7 @@ to compare historical reports without these digests. In that case
 `imagesChecked` is false and you must verify provenance separately.
 Use `--note "unmodified shadow filter"` to label a trial or local patch.
 
-Add `--matched` to `compare-frames.py` for a fixed-preset A/B test. It
+Add `--matched` to `compare-frames.sh` for a fixed-preset A/B test. It
 requires the same replay and input checkpoint, motion preference, browser,
 flags, renderer, colour support, HUD, viewport, DPR, canvas, per-frame
 scene target sizes and `--omit` setting (absent means no omission).
@@ -80,7 +80,7 @@ build/blood-3d capture dist/tempest.html build/pick --native build/tempest \
   --keys "1 _, 2 @0.263:0.536, 4 @0.263:0.536:left, 100" --at 3,4,7,107
 ```
 
-The optional comparison script uses NumPy and Pillow. It checks the
+The [Blood comparison tool](../core/src/compare_frames.blood) checks the
 framing, pose and game state before reporting errors in displayed RGB
 units. For new artwork use `--art` to allow pose changes. Older games
 may omit camera data. Check `cameraChecked` in the report. A larger
@@ -300,7 +300,7 @@ node explicitly; `world.color` alone can leave node lighting active.
 
 ## Choosing a WebGL preset
 
-Blood Studio and `#manual` start on Ultra. Use `--quality ultra` with
+Bloodpose and `#manual` start on Ultra. Use `--quality ultra` with
 `blood-3d capture` to request it explicitly, including on older builds.
 Normal play starts on Auto or the player's saved preset. Use the selector
 or call `__B3D.quality("ultra")` before the next draw.
@@ -948,7 +948,7 @@ view.
   trees mirror only the sky. `environment --reflections false` disables
   reflections.
 
-Measured with `tools/bench.py` on an Intel UHD Graphics 630 with the
+Measured with `tools/bench.sh` on an Intel UHD Graphics 630 with the
 155,000-triangle observatory (two lamps) unless noted:
 
 | Workload | Median |
@@ -971,7 +971,7 @@ At 64 passes, reflections add 0.8 s on the observatory (+30%) and 0.3 s on
 the yard (+15%), or 0.17 s on a single-pass observatory frame. Scenes
 without point lights skip lamp shadow passes.
 
-`tools/bench.py` prints the GPU adapter after the first sample and stops
+`tools/bench.sh` prints the GPU adapter after the first sample and stops
 on known software drivers. Pass `--allow-software` or set `B3D_SOFTWARE=1`
 to run on a CPU fallback.
 

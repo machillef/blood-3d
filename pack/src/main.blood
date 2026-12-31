@@ -22,6 +22,28 @@ priv fn basename(path: str) -> str {
     parts[parts.len() - 1].clone()
 }
 
+/// Translate KeyboardEvent.code to the same Input slots as the native window.
+priv fn browser_keys() -> std.json.Value {
+    let keys = b3d.obj().put("ArrowLeft", b3d.count(b3d.LEFT.to_u64())).put("ArrowRight", b3d.count(b3d.RIGHT.to_u64()))
+        .put("ArrowUp", b3d.count(b3d.UP.to_u64())).put("ArrowDown", b3d.count(b3d.DOWN.to_u64()))
+        .put("ShiftLeft", b3d.count(b3d.SHIFT.to_u64())).put("ShiftRight", b3d.count(b3d.SHIFT.to_u64()))
+        .put("Escape", b3d.count(27)).put("Space", b3d.count(32)).put("Enter", b3d.count(13))
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    for i in 0..letters.len() {
+        let code = std.text.ascii_upper_str(letters[i..i + 1].clone())
+        keys = (move keys).put("Key$code", b3d.count(letters.byte(i).to_u64()))
+    }
+    for i in 0..10u64 { keys = (move keys).put("Digit$i", b3d.count(48 + i)) }
+    (move keys).done()
+}
+
+test "Browser key codes address the game's Input slots" {
+    let keys = browser_keys()
+    assert(keys.len() == 45 && b3d.whole(keys, "KeyZ", 0) == 122 && b3d.whole(keys, "Digit0", 0) == 48)
+    assert(b3d.whole(keys, "ArrowUp", 0) == 3 && b3d.whole(keys, "ArrowDown", 0) == 4)
+    assert(b3d.whole(keys, "ShiftLeft", 0) == 5 && b3d.whole(keys, "ShiftRight", 0) == 5)
+}
+
 priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override: str, dir_only: bool, compress: bool) needs { std.sys.Fs, std.sys.Env } fails { b3d.Fault } {
     let scene = b3d.load(scene_path)?
     let scene_dir = b3d.folder(scene_path)
@@ -30,8 +52,8 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
     let shown = title.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
     let wasm_bytes = try { std.sys.Fs.read(wasm_path)? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read $wasm_path" } }
-    // Studio loads gl.js by itself. A game carries both files as one script.
-    let host_js = ""
+    // Bloodpose loads gl.js by itself. A game carries both files as one script.
+    let host_js = "const inputKeys = ${browser_keys().encode()};\n"
     for name in ["gl.js", "host.js"] {
         host_js.push(try { std.sys.Fs.read_text("web/host/$name")? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read web/host/$name" } })
     }

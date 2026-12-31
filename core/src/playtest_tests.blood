@@ -1,4 +1,4 @@
-/// Input, verdicts and page events of `play`. tests/verify_consumer.py runs the whole command in a browser.
+/// Input, verdicts and page events of `play`. consumer_browser_tests.blood runs the whole command in a browser.
 namespace b3d
 
 priv fn keys(at: str) -> std.json.Value { js("{\"keys\":\"3 a, 2 ad, 4\",\"at\":$at}") }
@@ -51,6 +51,26 @@ test "Replay events use input time and cannot spill into a different recording" 
         assert at(second,"events").len() == 0 && whole(second,"dropped",1) == 0
         assert on(at(at(second,"channels"),"commands"),"declared")
     }
+}
+
+test "The shared clock keeps fractions, caps stalls and forgets the previous turn" {
+    let c = TurnClock {}
+    assert c.due(100.0, 110.0) == 0
+    assert c.due(100.0, 120.0) == 1
+    assert c.due(100.0, 900.0) == 4
+    assert c.due(100.0, 910.0) == 0
+    assert c.due(2000.0, 2010.0) == 0
+}
+
+test "A missing game trace cannot look like a complete empty channel" {
+    let old = trace_report(js(r#"{"data":{"keys":[],"commands":[]}}"#))
+    assert word(old, "commands") == "unknown"
+    assert word(at(at(old, "coverage"), "keys"), "status") == "complete"
+    let unsupported = at(at(old, "coverage"), "commands")
+    assert word(unsupported, "status") == "unsupported" && unsupported.get_view("dropped").is_some() && at(unsupported, "dropped").is_null()
+    let mixed = trace_report(js(r#"{"data":{"commands":[],"damage":[]},"reports":2,"declared":{"commands":1,"damage":2}}"#))
+    assert word(at(at(mixed, "coverage"), "commands"), "status") == "partial"
+    assert word(at(at(mixed, "coverage"), "damage"), "status") == "complete"
 }
 
 test "Page steps accept known keys, button names and points in the viewport" {

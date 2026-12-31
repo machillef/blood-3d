@@ -23,7 +23,6 @@ priv const TRIANGLES: u32 = 4
 priv const FLOOR_VERTICES: i32 = 3 * 3 * 6 // FLOOR_VS, same grid in both passes
 priv const SHADOW: i32 = 1
 priv const SCENE: i32 = 2
-priv const DEPTH: i32 = 6
 priv const RAW_SHADE: i32 = 7
 priv const CONTACT: i32 = 8
 priv const BLOOM: i32 = 9
@@ -32,6 +31,7 @@ priv const PROBE: i32 = 14
 priv const HALF_DEPTH: i32 = 15
 priv const LOOK: i32 = 16
 priv const AGX_SLOT: u32 = 2147483647
+priv const SPRITE_SLOT: u32 = 2147483646
 priv const MIRROR: i32 = 17
 priv const CLOUDS: i32 = 18
 priv const HAZE: i32 = 19
@@ -39,13 +39,133 @@ priv const SUPERSAMPLED: i32 = 20
 priv const FOCUS_BASE: i32 = 21
 priv const FOCUS: i32 = 22
 priv const OVERLAY: i32 = 23
-priv const CASTERS: i32 = 24
 priv const LOCAL: i32 = 25
 priv const FACES: i32 = 26
 priv const CUBES: i32 = 27
 priv const BOTTOM: i32 = 28
 priv const LATTICE: i32 = 29
 priv const OWNERS: i32 = 30
+priv const GL_NONE: u32 = 0
+priv const GL_NEAREST: u32 = 0x2600
+priv const GL_LINEAR: u32 = 0x2601
+priv const GL_LINEAR_MIPMAP_LINEAR: u32 = 0x2703
+priv const GL_CLAMP_TO_EDGE: u32 = 0x812F
+priv const GL_REPEAT: u32 = 0x2901
+priv const GL_RGBA8: u32 = 0x8058
+priv const GL_SRGB8_ALPHA8: u32 = 0x8C43
+priv const GL_RGBA16F: u32 = 0x881A
+priv const GL_RGB10_A2: u32 = 0x8059
+priv const GL_R8: u32 = 0x8229
+priv const GL_R32F: u32 = 0x822E
+priv const GL_R11F_G11F_B10F: u32 = 0x8C3A
+priv const GL_RGBA32F: u32 = 0x8814
+priv const GL_DEPTH_COMPONENT24: u32 = 0x81A6
+priv const GL_DEPTH24_STENCIL8: u32 = 0x88F0
+priv const GL_DEPTH_ATTACHMENT: u32 = 0x8D00
+priv const GL_DEPTH_STENCIL_ATTACHMENT: u32 = 0x821A
+priv const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0
+priv const GL_COMPARE_REF_TO_TEXTURE: u32 = 0x884E
+priv const JOINT_IDENTITY: [f32; 12] = [1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0]
+priv const WHITE_PIXEL: [u8; 4] = [255,255,255,255]
+
+/// Sprites, decals, particles and distortion all stream three vec4s per quad.
+priv fn draw_quads(rows: [f32]) needs { Gl } {
+    Gl.instances(rows, 3, 6, (rows.len() / 12).to_i32())
+}
+
+priv struct TargetLayout {
+    color_format: u32 = 0
+    levels: u32 = 1
+    min_filter: u32 = GL_LINEAR
+    mag_filter: u32 = GL_LINEAR
+    wrap: u32 = GL_CLAMP_TO_EDGE
+    compare_mode: u32 = 0
+    compare_func: u32 = 0
+    primary_point: u32 = GL_COLOR_ATTACHMENT0
+    depth_format: u32 = 0
+    depth_filter: u32 = GL_NEAREST
+    depth_point: u32 = GL_DEPTH_ATTACHMENT
+    share_color: i32 = -1
+    borrow_depth: i32 = -1
+    borrow_point: u32 = GL_DEPTH_STENCIL_ATTACHMENT
+}
+
+priv fn target_layout(kind: i32, full: bool, half: bool) -> TargetLayout {
+    if kind == SHADOW || kind == CUBES {
+        return TargetLayout {
+            compare_mode: GL_COMPARE_REF_TO_TEXTURE, compare_func: LEQUAL, primary_point: GL_DEPTH_ATTACHMENT,
+            depth_format: GL_DEPTH_COMPONENT24
+        }
+    }
+    if kind == OVERLAY { return TargetLayout { share_color: SCENE } }
+    // Keep headroom with sRGB companding when neither float extension exists.
+    let has_float = full || half
+    let rgba = if has_float { GL_RGBA16F } else { GL_SRGB8_ALPHA8 }
+    let format = if kind == MIRROR || kind == FOCUS_BASE || kind == FOCUS || kind == LOCAL || kind == FACES || kind == BOTTOM { rgba }
+        else if kind == SUPERSAMPLED { GL_SRGB8_ALPHA8 }
+        else if kind == CLOUDS || kind == LATTICE { GL_R8 }
+        else if kind == HAZE { GL_RGBA16F }
+        else if kind == LOOK || kind == PROBE { GL_RGB10_A2 }
+        else if kind == DISPLAY || kind == OWNERS { GL_RGBA8 }
+        else if !has_float { GL_SRGB8_ALPHA8 }
+        else if !full { GL_RGBA16F }
+        else if kind == HALF_DEPTH { GL_R32F }
+        else if kind == RAW_SHADE || kind == CONTACT { GL_RGBA16F }
+        else { GL_R11F_G11F_B10F }
+    let filter = if kind == HALF_DEPTH { GL_NEAREST } else { GL_LINEAR }
+    let levels = if kind == FACES { 5 } else { 1 }
+    let min_filter = if levels > 1 { GL_LINEAR_MIPMAP_LINEAR } else { filter }
+    let wrap = if kind == CLOUDS || kind == LATTICE { GL_REPEAT } else { GL_CLAMP_TO_EDGE }
+    let p = TargetLayout { color_format: format, levels, min_filter, mag_filter: filter, wrap }
+    if kind == SCENE {
+        p.depth_format = GL_DEPTH24_STENCIL8
+        p.depth_point = GL_DEPTH_STENCIL_ATTACHMENT
+    } else if kind == MIRROR || kind == FACES || kind == BOTTOM {
+        p.depth_format = GL_DEPTH_COMPONENT24
+    } else if kind == OWNERS {
+        p.borrow_depth = SCENE
+    }
+    p
+}
+
+priv struct TextureLayout {
+    format: u32
+    min_filter: u32
+    mag_filter: u32
+    wrap: u32
+    aniso: u32
+}
+
+priv fn texture_layout(data: u32, levels: u32, max_aniso: u32) -> TextureLayout {
+    TextureLayout {
+        format: if data == 1 { GL_RGBA8 } else { GL_SRGB8_ALPHA8 },
+        min_filter: if levels > 1 { GL_LINEAR_MIPMAP_LINEAR } else { GL_LINEAR },
+        mag_filter: GL_LINEAR,
+        wrap: GL_REPEAT,
+        aniso: if levels > 1 && data != 2 { std.num.min(8, max_aniso) } else { 0 }
+    }
+}
+
+priv fn init_resources() needs { Gl } {
+    Gl.init_sampler(GL_NONE, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE)
+    upload_image(0, 1, 1, 1, 1, WHITE_PIXEL)
+    Gl.init_joints(GL_RGBA32F, GL_NEAREST, GL_NEAREST, GL_CLAMP_TO_EDGE, GL_CLAMP_TO_EDGE, JOINT_IDENTITY)
+}
+
+priv fn upload_image(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) needs { Gl } {
+    let p = texture_layout(data, levels, Gl.max_aniso())
+    Gl.upload_texture(slot, p.format, w, h, levels, p.min_filter, p.mag_filter, p.wrap, p.aniso, pixels)
+}
+
+priv fn upload_joints(mut progs: Progs, joints: [f32]) needs { Gl } {
+    let count = std.num.max(1, (joints.len() / 12).to_u32())
+    if count > progs.joint_capacity {
+        let next = 1u64
+        while next < count.to_u64() { next = next << 1 }
+        progs.joint_capacity = std.num.min(Gl.max_side().to_u32(), next.to_u32())
+    }
+    Gl.upload_joints(count, progs.joint_capacity, GL_RGBA32F, joints)
+}
 
 /// Compiled WebGL2 program handles, created once at startup.
 @derive(Copy)
@@ -89,6 +209,7 @@ pub struct Progs {
     decal: u32 = 0
     sprite: u32 = 0
     pub generation: u32 = 0
+    joint_capacity: u32 = 1
 }
 
 priv fn lighting() -> str {
@@ -96,6 +217,7 @@ priv fn lighting() -> str {
 }
 
 pub fn Progs.compile() -> Progs needs { Gl } {
+    init_resources()
     let light = lighting()
     Progs {
         part: Gl.program("part", PART_VS, PART_FS.replace("#include_light", light))
@@ -122,11 +244,25 @@ pub fn Progs.compile() -> Progs needs { Gl } {
 pub layer WebGlUpload: b3d.Gpu needs { Gl } {
     fn open(shader: str) -> str fails { b3d.Fault } { let _ = shader; "webgl2" }
     fn geometry(verts: [u32], index: [u32]) fails { b3d.Fault } {
-        Gl.upload_streams(verts, index)
+        // pack_live puts the five pose words first, then nine material words.
+        // Each attribute has a width, scalar type, conversion, stride and byte offset.
+        let surface = (verts.len() / b3d.STRIDE * 20).to_u32()
+        let (float, byte, unsigned) = (0x1406u32, 0x1400u32, 0x1401u32)
+        let (normalized, integer) = (1u32, 2u32)
+        Gl.upload_streams(verts, index, [
+            3, float, 0, 20, 0,
+            3, float, 0, 36, surface,
+            2, float, 0, 36, surface + 12,
+            4, unsigned, normalized, 36, surface + 20,
+            4, unsigned, integer, 20, 12,
+            4, unsigned, normalized, 20, 16,
+            4, byte, normalized, 36, surface + 24,
+            2, float, 0, 36, surface + 28
+        ])
     }
     fn forget() fails { b3d.Fault } { Gl.reset_resources() }
     fn texture(slot: u32, data: u32, w: u32, h: u32, levels: u32, pixels: [u8]) fails { b3d.Fault } {
-        Gl.upload_texture(slot, data, w, h, levels, pixels)
+        upload_image(slot, data, w, h, levels, pixels)
     }
     fn weave(words: [u32], size: u32, pixels: [u8]) fails { b3d.Fault } { let _ = (words.len(), size, pixels.len()) }
     fn begin(w: u32, h: u32, lamps: u32, floor: u32, parts: [f32], joints: [f32], draws: [u32], tree: [u32]) fails { b3d.Fault } {
@@ -237,7 +373,7 @@ priv fn contacts(progs: Progs, v: View, g: [f32]) needs { Gl } {
     Gl.uniform_int("u_footprint", v.footprint)
     lens(g)
     Gl.uniform_int("u_depth", 0)
-    Gl.bind_fbo_tex(0, DEPTH)
+    Gl.bind_depth(0, SCENE)
     Gl.draw_arrays(TRIANGLES, 0, 3)
     target(RAW_SHADE, w, h)
     Gl.use_program(progs.contact)
@@ -250,7 +386,7 @@ priv fn contacts(progs: Progs, v: View, g: [f32]) needs { Gl } {
     Gl.uniform_int("u_casters", 12)
     Gl.uniform_int("u_sun_map", 5)
     Gl.bind_fbo_tex(5, SHADOW)
-    Gl.bind_fbo_tex(12, CASTERS)
+    Gl.bind_raw(12, SHADOW)
     Gl.uniform_vec4("u_shadow", v.map.to_f64(), v.penumbra.to_f64(), 0.0, 0.0)
     lens(g)
     Gl.uniform_int("u_depth", 0)
@@ -280,7 +416,7 @@ priv fn scatter(mut progs: Progs, v: View, g: [f32], tiles: [f32]) needs { Gl } 
     }
     target(HAZE, (v.out_w+div-1)/div, (v.out_h+div-1)/div)
     Gl.use_program(progs.haze)
-    Gl.bind_fbo_tex(0, DEPTH)
+    Gl.bind_depth(0, SCENE)
     Gl.uniform_int("u_depth", 0)
     Gl.uniform_int("u_sun_map", 5)
     Gl.uniform_mat4("u_sun_vp", g[16..32])
@@ -322,7 +458,7 @@ priv fn focus(mut progs: Progs, c: b3d.Camera, v: View, g: [f32]) -> [f32; 4] ne
     Gl.uniform_int("u_scene", 0)
     Gl.bind_fbo_tex(0, SCENE)
     Gl.uniform_int("u_depth", 1)
-    Gl.bind_fbo_tex(1, DEPTH)
+    Gl.bind_depth(1, SCENE)
     Gl.draw_arrays(TRIANGLES, 0, 3)
     target(FOCUS,w,h)
     Gl.use_program(progs.focus)
@@ -432,7 +568,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     } else { Gl.release(LOCAL) }
     let g = p.globals
     let seen = b3d.visible(p.bounds,g[0..16])
-    let study = read_study(stage.scene)
+    let study = read_study(stage.scene, view)
     for k in study.omit { seen = [n for n in seen if !stage.scene.under(posed.draws[n].node,k)] }
     // A very thin buried face can leak single pixels at grazing angles.
     // Cull only in the main perspective view, with the eye over the finite
@@ -443,7 +579,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
         seen = [n for n in seen if p.bounds[n].max.y >= g[75] || (p.draws[n*b3d.DRAW_WORDS+b3d.DEPTH_CLASS] & (b3d.MARKED | b3d.PRIORITY_MARK)) != 0]
     }
 
-    if p.joints.len() > 0 { Gl.upload_joints(p.joints) }
+    if p.joints.len() > 0 { upload_joints(mut progs, p.joints) }
 
     // 1. Directional Sun Shadow Pass
     target(SHADOW, shadow_res, shadow_res)
@@ -453,7 +589,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     Gl.disable(BLEND)
     Gl.disable(CULL_FACE)
     Gl.clear(DEPTH_BIT)
-    Gl.bind_fbo_tex(6, 5)
+    Gl.bind_joints(6)
     shapes(progs, p, b3d.visible(p.bounds,g[16..32]), true)
     if quality >= 2 && (view == 0 || view == 7 || view == 9 || view == 10) {
         v.rows = lamp_maps(mut progs,p,stage,posed,quality,limit)
@@ -547,7 +683,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     if v.contact > 0.0 || v.penumbra > 0.0 { contacts(progs, v, g) } else { Gl.release(HALF_DEPTH); Gl.release(RAW_SHADE); Gl.release(CONTACT) }
 
     Gl.bind_fbo_tex(5, SHADOW)
-    Gl.bind_fbo_tex(6, 5)
+    Gl.bind_joints(6)
     Gl.bind_fbo_tex(7, CONTACT)
     Gl.bind_fbo_tex(8, PROBE)
     Gl.bind_fbo_tex(13, LOCAL)
@@ -791,7 +927,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
         lamps(g,v,tiles)
         u4("u_zenith",g,68)
         u4("u_ray_z",g,100)
-        Gl.bind_fbo_tex(6, DEPTH)
+        Gl.bind_depth(6, SCENE)
         Gl.uniform_int("u_depth", 6)
         output_gain(v)
         Gl.uniform_mat4("u_view_proj", g[0..16])
@@ -800,7 +936,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
         Gl.enable(BLEND)
         Gl.blend_func(ONE, ONE_MINUS_SRC_ALPHA)
         Gl.depth_mask(false)
-        Gl.motes(motes, (motes.len() / 12).to_i32())
+        draw_quads(motes)
         Gl.disable(BLEND)
     }
     Gl.depth_mask(true)
@@ -844,7 +980,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     if look != .Neutral && (progs.baked != look || !Gl.allocated(LOOK) || progs.contrast != air.contrast || progs.saturation != air.saturation) {
         Gl.use_program(progs.grade)
         target(LOOK, 512, 512)
-        if look == .Agx { Gl.upload_texture(AGX_SLOT, 1, 512, 512, 1, agx) }
+        if look == .Agx { upload_image(AGX_SLOT, 1, 512, 512, 1, agx) }
         Gl.uniform_int("u_agx", if look == .Agx { 1 } else { 0 })
         Gl.bind_texture(0, if look == .Agx { AGX_SLOT } else { 0 })
         Gl.uniform_int("u_atlas", 0)
@@ -871,7 +1007,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     Gl.uniform_int("u_warp", 0)
     u4("u_circle", circle, 0)
     Gl.uniform_int("u_depth", 3)
-    Gl.bind_fbo_tex(3, DEPTH)
+    Gl.bind_depth(3, SCENE)
     Gl.uniform_int("u_defocus", 4)
     Gl.bind_fbo_tex(4, FOCUS)
     Gl.uniform_int("u_output", if zoom > 1.0 { 1 } else if view == 0 && !aa { 2 } else { 0 })
@@ -889,7 +1025,7 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
         if warps.len() > 0 {
             Gl.uniform_int("u_warp", 1)
             Gl.uniform_mat4("u_view_proj", g[0..16])
-            Gl.motes(warps, (warps.len()/12).to_i32())
+            draw_quads(warps)
         }
     }
     if aa {
@@ -911,8 +1047,23 @@ pub fn render_with_atlas(mut progs: Progs, p: b3d.Packed, mut stage: b3d.Stage, 
     }
 }
 
+priv fn bind_target(kind: i32, w: i32, h: i32) needs { Gl } {
+    if kind == 0 { Gl.target_default(); return }
+    if Gl.bind_cached(kind, w, h) { return }
+    let bits = Gl.float_bits()
+    let p = target_layout(kind, bits == 32, bits == 16)
+    if p.share_color >= 0 {
+        bind_target(p.share_color, w, h)
+        Gl.overlay(kind, p.share_color)
+        return
+    }
+    Gl.target_plan(kind, w, h, [p.color_format, p.levels, p.min_filter, p.mag_filter, p.wrap,
+        p.compare_mode, p.compare_func, p.primary_point, p.depth_format, p.depth_filter,
+        p.depth_point, GL_CLAMP_TO_EDGE, p.borrow_point], p.borrow_depth)
+}
+
 priv fn target(kind: i32, w: i32, h: i32) needs { Gl } {
-    Gl.target(kind, w, h)
+    bind_target(kind, w, h)
     Gl.viewport(0, 0, w, h)
 }
 
@@ -982,7 +1133,7 @@ priv fn capture(mut progs: Progs, p: b3d.Packed, eye: math.Vec3) needs { Gl } {
     Gl.disable(BLEND)
     Gl.disable(CULL_FACE)
     Gl.clear(DEPTH_BIT)
-    Gl.bind_fbo_tex(6,5)
+    Gl.bind_joints(6)
     shapes(progs, p, b3d.visible(p.bounds,p.globals[16..32]), true)
     target(FACES,96*6,96)
     Gl.clear_color(0.0,0.0,0.0,0.0)

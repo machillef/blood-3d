@@ -1,0 +1,74 @@
+namespace b3d_web
+
+// Run on the VM in tools/verify --smoke. This package links only for Wasm.
+@tag("program")
+test "web gl target layouts keep LDR, half and full float choices" {
+    for (kind, ldr, half, full) in [
+        (SCENE, GL_SRGB8_ALPHA8, GL_RGBA16F, GL_R11F_G11F_B10F),
+        (RAW_SHADE, GL_SRGB8_ALPHA8, GL_RGBA16F, GL_RGBA16F),
+        (CONTACT, GL_SRGB8_ALPHA8, GL_RGBA16F, GL_RGBA16F),
+        (BLOOM, GL_SRGB8_ALPHA8, GL_RGBA16F, GL_R11F_G11F_B10F),
+        (BLOOM + 3, GL_SRGB8_ALPHA8, GL_RGBA16F, GL_R11F_G11F_B10F),
+        (HALF_DEPTH, GL_SRGB8_ALPHA8, GL_RGBA16F, GL_R32F),
+        (MIRROR, GL_SRGB8_ALPHA8, GL_RGBA16F, GL_RGBA16F),
+        (FACES, GL_SRGB8_ALPHA8, GL_RGBA16F, GL_RGBA16F),
+        (BOTTOM, GL_SRGB8_ALPHA8, GL_RGBA16F, GL_RGBA16F),
+        (LOOK, GL_RGB10_A2, GL_RGB10_A2, GL_RGB10_A2),
+        (DISPLAY, GL_RGBA8, GL_RGBA8, GL_RGBA8),
+        (SUPERSAMPLED, GL_SRGB8_ALPHA8, GL_SRGB8_ALPHA8, GL_SRGB8_ALPHA8),
+        (CLOUDS, GL_R8, GL_R8, GL_R8),
+        (LATTICE, GL_R8, GL_R8, GL_R8),
+        (HAZE, GL_RGBA16F, GL_RGBA16F, GL_RGBA16F),
+        (OWNERS, GL_RGBA8, GL_RGBA8, GL_RGBA8)
+    ] {
+        assert(target_layout(kind, false, false).color_format == ldr)
+        assert(target_layout(kind, false, true).color_format == half)
+        assert(target_layout(kind, true, false).color_format == full)
+    }
+}
+
+@tag("program")
+test "web gl target layouts keep filters, mips, wraps and depth attachments" {
+    for kind in [SHADOW, CUBES] {
+        let p = target_layout(kind, false, false)
+        assert(p.color_format == 0 && p.levels == 1 && p.min_filter == GL_LINEAR && p.mag_filter == GL_LINEAR)
+        assert(p.wrap == GL_CLAMP_TO_EDGE && p.compare_mode == GL_COMPARE_REF_TO_TEXTURE && p.compare_func == LEQUAL)
+        assert(p.primary_point == GL_DEPTH_ATTACHMENT && p.depth_format == GL_DEPTH_COMPONENT24)
+    }
+    let scene = target_layout(SCENE, false, false)
+    assert(scene.primary_point == GL_COLOR_ATTACHMENT0 && scene.depth_format == GL_DEPTH24_STENCIL8)
+    assert(scene.depth_filter == GL_NEAREST && scene.depth_point == GL_DEPTH_STENCIL_ATTACHMENT)
+    assert(scene.wrap == GL_CLAMP_TO_EDGE && scene.min_filter == GL_LINEAR && scene.levels == 1)
+    let faces = target_layout(FACES, false, false)
+    assert(faces.levels == 5 && faces.min_filter == GL_LINEAR_MIPMAP_LINEAR && faces.mag_filter == GL_LINEAR)
+    assert(faces.depth_format == GL_DEPTH_COMPONENT24 && faces.depth_filter == GL_NEAREST)
+    assert(faces.depth_point == GL_DEPTH_ATTACHMENT)
+    for kind in [MIRROR, BOTTOM] {
+        let p = target_layout(kind, false, false)
+        assert(p.depth_format == GL_DEPTH_COMPONENT24 && p.depth_point == GL_DEPTH_ATTACHMENT)
+    }
+    for kind in [CLOUDS, LATTICE] {
+        assert(target_layout(kind, false, false).wrap == GL_REPEAT)
+    }
+    let half_depth = target_layout(HALF_DEPTH, false, false)
+    assert(half_depth.min_filter == GL_NEAREST && half_depth.mag_filter == GL_NEAREST)
+    let owners = target_layout(OWNERS, false, false)
+    assert(owners.depth_format == 0 && owners.borrow_depth == SCENE)
+    assert(owners.borrow_point == GL_DEPTH_STENCIL_ATTACHMENT)
+    let overlay = target_layout(OVERLAY, false, false)
+    assert(overlay.share_color == SCENE && overlay.borrow_depth == -1)
+}
+
+@tag("program")
+test "web gl texture layouts keep format, mip filter and anisotropy rules" {
+    let linear = texture_layout(1, 1, 0)
+    assert(linear.format == GL_RGBA8 && linear.min_filter == GL_LINEAR && linear.mag_filter == GL_LINEAR)
+    assert(linear.wrap == GL_REPEAT && linear.aniso == 0)
+    let srgb = texture_layout(0, 1, 8)
+    assert(srgb.format == GL_SRGB8_ALPHA8 && srgb.aniso == 0)
+    let cutout = texture_layout(2, 4, 8)
+    assert(cutout.format == GL_SRGB8_ALPHA8 && cutout.min_filter == GL_LINEAR_MIPMAP_LINEAR && cutout.aniso == 0)
+    let mip = texture_layout(1, 4, 16)
+    assert(mip.format == GL_RGBA8 && mip.min_filter == GL_LINEAR_MIPMAP_LINEAR && mip.aniso == 8)
+    assert(texture_layout(1, 4, 0).aniso == 0 && texture_layout(1, 4, 4).aniso == 4)
+}

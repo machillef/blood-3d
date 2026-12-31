@@ -235,7 +235,7 @@ coordinates to hold across ticks or calls. Use `move` in between to drag.
 Release before another press or a player handoff.
 
 Send these four argument objects to `play` on one MCP connection in the
-[external Probe test](../tests/verify_consumer.py). Hold the pointer, finish
+[external Probe test](../core/src/consumer_browser_tests.blood). Hold the pointer, finish
 the gesture and press the new button, repeat from the hold, then try the
 same elapsed time without the second press.
 

@@ -1,0 +1,174 @@
+// Measure the built program on the showcase scene and print a Markdown table.
+struct Fault { says: str, code: u8 = 1 }
+struct RunInfo { seconds: f64, peak_mb: f64, value: std.json.Value }
+@derive(std.Json)
+struct RenderArgs { scene: str, out: str, passes: u64 }
+@derive(std.Json)
+struct ToolCall { name: str, arguments: RenderArgs }
+@derive(std.Json)
+struct Request { jsonrpc: str, id: u64, method: str, params: ToolCall }
+fn say(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out(std.bytes.of_str(s))? }
+fn fmt(x: f64, decimals: u64) -> str { std.text.fmt_f64_fixed_ties_even(x, decimals) }
+fn median(mut values: Vec<f64>) -> f64 {
+    values.sort()
+    std.perf.stats.median_sorted(values.view_of())
+}
+fn need(v: std.json.Value, key: str) -> std.json.Value fails { Fault } { match v.get_view(key) { .Some(x) => x.to_owned(), .None => fail Fault { says: "needs $key", code: 1 } } }
+fn entries(extra_key: str, extra_val: str) -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["BLOOD_3D_NO_LOG=1"]
+    for (k, v) in std.sys.Env.vars() {
+        if k != "BLOOD_3D_NO_LOG" && !(extra_key != "" && k == extra_key) { out.push("$k=$v") }
+    }
+    if extra_key != "" { out.push("$extra_key=$extra_val") }
+    out
+}
+fn run_proc(program: str, args: [str], extra_key: str = "", extra_val: str = "") -> RunInfo needs { std.sys.Process, std.sys.Env } fails { Fault, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    cmd.env = .Some(entries(extra_key, extra_val))
+    let start = std.perf.now_ns()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Inherit, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    defer child.abort()
+    let out = std.bytes.Bytes.new()
+    let n: u64 = 1
+    while n > 0 { n = child.read_stdout_some(mut out)? }
+    let (status, use) = std.perf.wait4_rusage(child.pid().to_i32())?
+    let seconds = (std.perf.now_ns() - start).to_f64() / 1_000_000_000.0
+    let text = out.to_str()?
+    if status != (std.sys.Exit.Code { code: 0 }) { fail Fault { says: text.clone(), code: 1 } }
+    RunInfo { seconds, peak_mb: match use.peak_rss_bytes { .Some(bytes) => bytes.to_f64() / 1048576.0, .None => 0.0 }, value: std.json.Value.parse(text)? }
+}
+fn read_line(mut child: std.sys.IoChild, mut inbox: std.bytes.Bytes) -> str fails { Fault, std.sys.IoError, std.Malformed } {
+    while std.bytes.find_byte_opt(inbox.view_of(), 10) is .None {
+        if child.read_stdout_some(mut inbox)? == 0 { fail Fault { says: "mcp closed", code: 1 } }
+    }
+    let end = std.bytes.find_byte_opt(inbox.view_of(), 10) ?? 0
+    let line = inbox.to_str_range(0, end)?
+    inbox.consume(end + 1)
+    line
+}
+fn write_line(mut child: std.sys.IoChild, line: str) fails { std.sys.IoError } { child.write_all(std.bytes.of_str("$line\n"))? }
+fn set_key(move v: std.json.Value, key: str, value: std.json.Value) -> std.json.Value fails { Fault } {
+    let .Object { keys, values } = v else { fail Fault { says: "needs object", code: 1 } }
+    for i in 0..keys.len() {
+        if keys.get(i) == key {
+            std.buf.set(mut values, i, move value.clone())
+            return .Object { keys, values }
+        }
+    }
+    keys.push(key.clone())
+    values.push(value.clone())
+    .Object { keys, values }
+}
+fn size_of(path: str) -> f64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.stat(path)?.len.to_f64() / 1_000_000.0 }
+fn summary(runs: Vec<RunInfo>) -> str {
+    let secs = runs.clone().map(|r| r.seconds)
+    let peaks = runs.map(|r| r.peak_mb)
+    peaks.sort()
+    "${fmt(median(mut secs) * 1000.0, 0)} ms, ${fmt(peaks[peaks.len() - 1], 0)} MB peak"
+}
+fn measure(program: str, args: [str], count: u64) -> str needs { std.sys.Process, std.sys.Env } fails { Fault, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+    let runs: Vec<RunInfo> = []
+    for _ in 0..count { runs.push(run_proc(program, args)?) }
+    summary(runs)
+}
+fn mcp_rows(program: str, scene: str, out: str) -> Vec<(str, str)> needs { std.sys.Process, std.sys.Env } fails { Fault, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+    let cmd = std.sys.command(program)
+    cmd.args.push("mcp".clone())
+    cmd.env = .Some(entries("", ""))
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Inherit, own_group: false, reset_sigpipe: true })?
+    defer child.abort()
+    let inbox = std.bytes.Bytes.new()
+    write_line(mut child, r##"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"bench","version":"0.1"}}}"##)?
+    let _ = need(std.json.Value.parse(read_line(mut child, mut inbox)?)?, "result")?
+    write_line(mut child, r##"{"jsonrpc":"2.0","method":"notifications/initialized"}"##)?
+    let rows: Vec<(str, str)> = []
+    for passes in [1u64, 64u64] {
+        let took: Vec<f64> = []
+        for i in 0..5u64 {
+            let start = std.perf.now_ns()
+            let args = RenderArgs { scene: scene.clone(), out: out.clone(), passes }
+            let call = ToolCall { name: "render", arguments: args }
+            write_line(mut child, std.json.encode<Request>(Request { jsonrpc: "2.0", id: i + 1, method: "tools/call", params: call }))?
+            let res = need(std.json.Value.parse(read_line(mut child, mut inbox)?)?, "result")?
+            if res.get_view("isError") is .Some(x) && x.to_owned().as_bool() == .Some(true) { fail Fault { says: "mcp render failed", code: 1 } }
+            took.push((std.perf.now_ns() - start).to_f64() / 1_000_000_000.0)
+        }
+        rows.push(("1280x720, $passes pass${if passes > 1 { "es" } else { "" }}, in a running MCP session", "${fmt(median(mut took.slice(2, took.len())) * 1000.0, 0)} ms"))
+    }
+    child.close_stdin()
+    let _ = child.wait_within(5_000_000_000)?
+    rows
+}
+fn bench() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Fault, std.sys.IoError, std.os.Errno, std.Malformed, std.json.Bad } {
+    let allow_software = false
+    for a in std.os.args() {
+        if a == "--allow-software" { allow_software = true }
+        else if a == "-h" || a == "--help" {
+            say("usage: tools/bench.sh [--allow-software]\n")?
+            fail Fault { says: "", code: 0 }
+        } else { fail Fault { says: "unrecognized argument: $a", code: 2 } }
+    }
+    let root = std.sys.Env.var("B3D_ENGINE") ?? ((try std.sys.Fs.resolve(".")).ok() ?? ".")
+    let program = "$root/build/blood-3d"
+    let scene = "$root/examples/observatory/observatory.json"
+    let rows: Vec<(str, str)> = []
+    rows.push(("Program", "${fmt(size_of(program)?, 1)} MB"))
+    rows.push(("wgpu-native library", "${fmt(size_of("$root/build/libwgpu_native.so")?, 1)} MB"))
+    let tmp = std.r#test.TempDir.with_prefix("b3d-bench")?
+    defer tmp.close_quiet()
+    let base = tmp.path()
+    let out = "$base/x.png"
+    let cold: Vec<f64> = []
+    for i in 0..3 {
+        let cache = "$base/cache-$i"
+        std.sys.Fs.create_dir(cache.clone())?
+        let result = run_proc(program, ["render", scene.clone(), "--out", out.clone(), "--passes", "1"], "MESA_SHADER_CACHE_DIR", cache)?
+        let card = need(need(result.value.clone(), "stats")?, "card")?.as_str() ?? ""
+        if i == 0 { say("Card: $card\n")? }
+        if !allow_software && std.sys.Env.var("B3D_SOFTWARE").is_none() && (std.text.ascii_lower_str(card).contains("llvmpipe") || std.text.ascii_lower_str(card).contains("lavapipe") || std.text.ascii_lower_str(card).contains("swiftshader")) { fail Fault { says: "Software rendering detected. Check GPU access or pass --allow-software.", code: 1 } }
+        cold.push(result.seconds)
+    }
+    rows.push(("First picture on a machine, 1 pass, whole process", "${fmt(median(mut cold) * 1000.0, 0)} ms"))
+    for passes in [1u64, 128u64] {
+        rows.push(("1280x720, $passes pass${if passes > 1 { "es" } else { "" }}, whole process", measure(program, ["render", scene.clone(), "--out", out.clone(), "--passes", "$passes"], 3)?))
+    }
+    for (name, path, parent) in [("The observatory", scene.clone(), "$root/examples/observatory"), ("The yard", "$root/examples/yard/yard.json", "$root/examples/yard")] {
+        let raw = std.sys.Fs.read_text(path.clone())?
+        let prefix = std.json.encode<str>("$parent/art/")
+        let doc = std.json.Value.parse(raw.replace("\"art/", prefix[0..prefix.len() - 1]))?
+        let changed = set_key(move need(doc.clone(), "environment")?, "reflections", .Bool { value: false })?
+        std.sys.write_text("$base/plain.json", set_key(move doc, "environment", changed)?.encode())?
+        let with: Vec<RunInfo> = []
+        let without: Vec<RunInfo> = []
+        for _ in 0..3 {
+            with.push(run_proc(program, ["render", path.clone(), "--out", out.clone()])?)
+            without.push(run_proc(program, ["render", "$base/plain.json", "--out", out.clone()])?)
+        }
+        rows.push(("$name with reflections, 1280x720, 64 passes, whole process", summary(with)))
+        rows.push(("$name without reflections, 1280x720, 64 passes, whole process", summary(without)))
+    }
+    rows.push(("4 views of 640x480, 64 passes, whole process", measure(program, ["turnaround", scene.clone(), "--out", out.clone()], 3)?))
+    let val: Vec<f64> = []
+    for _ in 0..5 { val.push(run_proc(program, ["validate", scene.clone()])?.seconds) }
+    rows.push(("validate, whole process", "${fmt(median(mut val) * 1000.0, 0)} ms"))
+    rows.append_cloned(mcp_rows(program, scene, out)?)
+    say("\n| What | Median |\n|---|---|\n")?
+    for (what, median) in rows { say("| $what | $median |\n")? }
+    0
+}
+fn outcome(says: str, code: u8) -> u8 needs { std.sys.Stdio } {
+    if says != "" { std.sys.Stdio.eprintln("bench: $says") }
+    code
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        bench() catch {
+            Fault { says, code } => outcome(says, code),
+            std.sys.IoError { kind, path } => outcome("$path: ${kind.message()}", 1),
+            std.os.Errno { code } => outcome("errno $code", 1),
+            std.Malformed { at } => outcome("malformed text at byte $at", 1),
+            std.json.Bad { .. } => outcome("invalid JSON", 1),
+        }
+    }
+}

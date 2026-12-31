@@ -1,0 +1,612 @@
+/// Native windows, real X11 input and Blender round trips. They need the programs of docs/verification.md, Xvfb and xdotool.
+/// Set B3D_SOFTWARE=1 to draw without a graphics card.
+namespace b3d
+
+fn win_color(c: Rgb, r: i64, g: i64, b: i64) -> bool { c.r == r && c.g == g && c.b == b }
+fn win_is(p: Picture, x: u64, y: u64, r: i64, g: i64, b: i64) -> bool { win_color(p.at(x, y), r, g, b) }
+fn win_first(v: std.json.Value) -> std.json.Value { v.at(0) ?? .Null }
+fn win_same(a: std.json.Value, b: std.json.Value) -> bool { covers(a, b) && covers(b, a) }
+fn win_words(parts: [Vec<str>]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in parts { for s in p { out.push(s.clone()) } }
+    out
+}
+
+fn win_skip_unless(names: [str], reason: str) needs { std.sys.Env, std.sys.Fs, std.test.Asserts } {
+    for n in names { if std.sys.which(n, .AllowScripts) is .None { std.test.skip(reason) } }
+}
+
+fn win_command(program: str, args: [str], env: Map<str, str>, timeout_ns: u64 = 0) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { cmd.args.push(a.clone()) }
+    cmd.env = .Some(["$k=$v" for (k, v) in env.entries()])
+    cmd.timeout_ns = timeout_ns
+    cmd
+}
+fn win_ok(cmd: std.sys.Command, code: u64 = 0) -> std.sys.Output needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    let program = cmd.program.clone()
+    let o = run_to_end(cmd)?
+    std.test.assert_msg(exit_code(o) == code, "$program exited ${exit_code(o)}: ${o.stdout}${o.stderr}")
+    o
+}
+
+fn win_child_line(mut child: std.sys.IoChild, mut inbox: std.bytes.Bytes, timeout_ns: u64) -> Option<str> needs { std.sys.Clock } {
+    let end_at = std.sys.Clock.now() + timeout_ns
+    while std.bytes.find_byte_opt(inbox.view_of(), 10).is_none() {
+        let now = std.sys.Clock.now()
+        let left = if end_at > now { end_at - now } else { 0 }
+        let got = match (try child.read_stdout_within(mut inbox, left)) { .Ok(n) => n, .Err(_) => return .None }
+        if got == 0 { return .None }
+    }
+    let end = std.bytes.find_byte_opt(inbox.view_of(), 10) ?? 0
+    let line = std.text.from_utf8_lossy(inbox.view_range(0, end))
+    inbox.consume(end + 1)
+    .Some(line)
+}
+
+fn win_stop(move c: std.sys.IoChild) needs { std.sys.Process } { c.abort() }
+
+fn win_proc_fields(pid: u32) -> Vec<str> needs { std.sys.Fs } {
+    // The process may exit between samples.
+    let stat: Option<str> = try std.sys.Fs.read_text("/proc/$pid/stat")
+    let .Some(text) = stat else { return [] }
+    match (try std.text.rsplit_once(text, ")")) {
+        .Ok(p) => std.text.split_whitespace(p.after),
+        .Err(_) => [],
+    }
+}
+fn win_proc_used(pid: u32) -> i64 needs { std.sys.Fs } {
+    let fields = win_proc_fields(pid)
+    if fields.len() <= 12 { return 0 }
+    let a = (std.text.parse_u64(fields[11].clone()) ?? 0).to_i64()
+    let b = (std.text.parse_u64(fields[12].clone()) ?? 0).to_i64()
+    a + b
+}
+fn win_proc_state(pid: u32) -> str needs { std.sys.Fs } {
+    let fields = win_proc_fields(pid)
+    if fields.len() == 0 { "" } else { fields[0].clone() }
+}
+fn win_rest(pid: u32) needs { std.sys.Fs, std.sys.Clock } {
+    let before: i64 = -100
+    while true {
+        let now = win_proc_used(pid)
+        if now - before <= 5 { break }
+        before = now
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+}
+fn win_signal(pid: u32, sig: i32) -> bool needs { std.sys.Process } {
+    match (try std.sys.Process.kill(pid.to_u64(), sig)) { .Ok(_) => true, .Err(_) => false }
+}
+
+fn win_xdotool(env: Map<str, str>, args: [str]) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    run_to_end(win_command("xdotool", args, env, 15 * SECOND))?
+}
+fn win_window_id(out: str) -> str {
+    for line in out.lines() { if line.starts_with("WINDOW=") { return line[7..].trim().clone() } }
+    ""
+}
+fn win_screen_pixel(path: str, x: u64, y: u64) -> Option<u64> needs { std.sys.Fs, std.test.Asserts } {
+    let data = match (try std.sys.Fs.read(path)) { .Ok(d) => d, .Err(_) => {
+        std.test.assert_msg(false, "the Xvfb screen file is missing: $path")
+        return .None
+    } }
+    let b = data.view_of()
+    if b.len() < 80 {
+        std.test.assert_msg(false, "the Xvfb screen file is short: $path")
+        return .None
+    }
+    let header = std.bytes.load_u32_be(b, 0).to_u64()
+    let (width, height) = (std.bytes.load_u32_be(b, 16).to_u64(), std.bytes.load_u32_be(b, 20).to_u64())
+    let order = std.bytes.load_u32_be(b, 28)
+    let bpp = std.bytes.load_u32_be(b, 44)
+    let stride = std.bytes.load_u32_be(b, 48).to_u64()
+    let colors = std.bytes.load_u32_be(b, 76).to_u64()
+    if order != 0 { std.test.assert_msg(false, "the Xvfb screen byte order is $order, not 0"); return .None }
+    if bpp != 32 { std.test.assert_msg(false, "the Xvfb screen uses $bpp bits per pixel, not 32"); return .None }
+    if x >= width || y >= height { std.test.assert_msg(false, "pixel ($x, $y) is outside the Xvfb screen ${width}x${height}"); return .None }
+    let at = header + colors * 12 + y * stride + x * 4
+    if at + 4 > b.len() { std.test.assert_msg(false, "the Xvfb screen file is short at pixel ($x, $y)"); return .None }
+    .Some((b[at + 2].to_u64() << 16) | (b[at + 1].to_u64() << 8) | b[at].to_u64())
+}
+fn win_env(b: Bench, display: str) -> Map<str, str> {
+    let vars = Map.new<str, str>()
+    for (k, v) in b.vars.entries() { vars.insert(k.clone(), v.clone()) }
+    vars.insert("DISPLAY", display.clone())
+    vars
+}
+
+struct WinX11 {
+    server: Option<std.sys.IoChild>
+    game: Option<std.sys.IoChild>
+    display: str
+    env: Map<str, str>
+    frame_path: str
+    root: str
+    window: str
+    pid: u32
+    inbox: std.bytes.Bytes
+}
+
+fn win_close(move w: WinX11) needs { std.sys.Process } {
+    let WinX11 { server, game, .. } = move w
+    match move game { .Some(c) => win_stop(move c), .None => {} }
+    match move server { .Some(c) => win_stop(move c), .None => {} }
+}
+
+fn win_x11(b: Bench, screen: str) -> WinX11 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Fault } {
+    let fbuf = "${b.dir}/fbuf"
+    std.sys.Fs.make_dir_all(fbuf)?
+    let cmd = win_command("Xvfb", ["-displayfd", "1", "-screen", "0", screen.clone(), "-nolisten", "tcp", "-fbdir", fbuf.clone()], b.vars)
+    let server = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true })?
+    let inbox = std.bytes.Bytes.new()
+    let line = match win_child_line(mut server, mut inbox, 20 * SECOND) {
+        .Some(s) => s,
+        .None => { win_stop(move server); fail bad("Xvfb did not report a display") }
+    }
+    let display = ":$line"
+    let env = win_env(b, display.clone())
+    let probe = match (try win_xdotool(env, ["getmouselocation", "--shell"])) {
+        .Ok(o) => o,
+        .Err(e) => { win_stop(move server); fail e }
+    }
+    let root = win_window_id(probe.stdout)
+    if root == "" || exit_code(probe) != 0 { win_stop(move server); fail bad("cannot read the X root window") }
+    WinX11 { server: .Some(server), game: .None, display, env, frame_path: "$fbuf/Xvfb_screen0", root, window: "", pid: 0, inbox }
+}
+
+fn WinX11.xdo(w: WinX11, args: [str]) -> str needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Fault } {
+    let o = win_xdotool(w.env, args)?
+    if exit_code(o) != 0 { fail bad("xdotool failed: ${o.stderr}") }
+    o.stdout.trim()
+}
+fn WinX11.pixel(w: WinX11, x: u64, y: u64) -> Option<u64> needs { std.sys.Fs, std.test.Asserts } {
+    win_screen_pixel(w.frame_path, x, y)
+}
+fn WinX11.lit(w: WinX11, x: u64, y: u64) -> bool needs { std.sys.Fs, std.test.Asserts } {
+    if w.pixel(x, y) is .Some(p) { p != 0 } else { false }
+}
+fn WinX11.launch(mut w: WinX11, program: str, args: [str], title: str) needs { std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Fault } {
+    let cmd = win_command(program, args, w.env)
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    let old = move w.game
+    w.pid = child.pid()
+    w.game = .Some(child)
+    match move old { .Some(c) => win_stop(move c), .None => {} }
+    let window = w.xdo(["search", "--sync", "--onlyvisible", "--name", title.clone()])?
+    w.window = window
+    let _ = w.xdo(["windowfocus", w.window.clone(), "mousemove", "20", "20"])?
+}
+fn WinX11.exited(mut w: WinX11) -> bool needs { std.sys.Process } {
+    let old = move w.game
+    let c = match move old {
+        .Some(x) => x,
+        .None => { w.game = .None; return true }
+    }
+    let gone = match (try c.try_wait()) { .Ok(.Some(_)) => true, .Ok(.None) => false, .Err(_) => true }
+    w.game = .Some(c)
+    gone
+}
+fn WinX11.expect(mut w: WinX11, x: u64, y: u64, color: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Fault } {
+    let end = std.sys.Clock.now() + 45 * SECOND
+    while true {
+        if w.exited() {
+            std.test.assert_msg(false, "the game exited while waiting for pixel ($x, $y)")
+            return
+        }
+        if w.pixel(x, y) is .Some(pixel) {
+            if pixel == color { return }
+            if std.sys.Clock.now() > end {
+                std.test.assert_msg(false, "pixel ($x, $y): expected $color, got $pixel")
+                return
+            }
+        } else if std.sys.Clock.now() > end {
+            std.test.assert_msg(false, "pixel ($x, $y): the X11 pixel helper failed")
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+fn WinX11.finish(mut w: WinX11) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Fault } {
+    let _ = w.xdo(["key", "Escape"])?
+    let old = move w.game
+    let child = match move old {
+        .Some(c) => c,
+        .None => {
+            w.game = .None
+            std.test.assert_msg(false, "the game is not running")
+            return .Null
+        }
+    }
+    let exited = match (try child.wait_within(30 * SECOND)) {
+        .Ok(x) => x,
+        .Err(e) => { win_stop(move child); w.game = .None; fail e }
+    }
+    if exited is .None {
+        win_stop(move child)
+        w.game = .None
+        std.test.assert_msg(false, "the game did not close after Escape")
+        return .Null
+    }
+    w.game = .None
+    let out = child.close()?
+    std.test.assert_msg(exit_code(out) == 0, out.stderr)
+    let state = js(out.stdout)
+    std.test.assert_msg(word(state, "phase") == "play", out.stdout)
+    state
+}
+fn win_camera(w: WinX11, mut child: std.sys.IoChild, mut inbox: std.bytes.Bytes, good: (std.json.Value) -> bool) -> std.json.Value needs { std.sys.Process, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, Fault } {
+    let end = std.sys.Clock.now() + 20 * SECOND
+    loop {
+        let _ = w.xdo(["key", "c"])?
+        let line = match win_child_line(mut child, mut inbox, 20 * SECOND) {
+            .Some(s) => s, .None => { std.test.assert_msg(false, "the view window stopped answering"); return .Null } }
+        let state = js(line)
+        if good(state) { return state }
+        if std.sys.Clock.now() > end { return state }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+}
+
+/// The Tempest scene with its long camera flight skipped, launched in a fresh 1280x720 Xvfb.
+fn win_hud_setup(b: Bench) -> (WinX11, std.json.Value) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.test.Asserts } fails { std.sys.IoError, std.Malformed, Fault } {
+    let w = win_x11(b, "1280x720x24")?
+    errdefer win_close(move w)
+    let source = js(std.sys.Fs.read_text("games/tempest/scene.json")?)
+    let origin = std.json.Value.Null
+    for node in items(at(source, "nodes")) { if word(node, "id") == "rover" { origin = at(node, "position") } }
+    if origin.is_null() { fail bad("the tempest scene has no rover") }
+    let intro = replaced(at(source, "intro"), quoted("{'ticks':1}"))
+    let changed = replaced(source, obj().put("intro", intro).done())
+    let path = "${b.dir}/scene.json"
+    std.sys.write_text(path, changed.encode())?
+    w.launch(beside(folder(b.program), "tempest"), ["--scene", path], "Tempest Ridge")?
+    let _ = w.xdo(["windowsize", w.window.clone(), "800", "450"])?
+    w.expect(520, 276, 0xffcd65)?
+    let _ = w.xdo(["windowsize", w.window.clone(), "640", "360"])?
+    w.expect(440, 232, 0xffcd65)?
+    w.expect(310, 232, 0x102034)?
+    w.expect(116, 222, 0xffcd65)?
+    (w, origin)
+}
+
+@tag("program")
+@tag("window")
+test "window: replay pictures and pointer land at the last requested tick" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let quiet = b.having("DISPLAY", "")
+        let game = beside(folder(b.program), "tempest")
+        let shot = "${b.dir}/replay.png"
+        let args = ["--keys", "209, 2 @0.6875:0.644, 1 _", "--at", "0,210"]
+        let cmd = quiet.words(game, args)
+        cmd.timeout_ns = 30 * SECOND
+        let plain = js(win_ok(cmd)?.stdout)
+        let cmd = quiet.words(game, win_words([args.to_vec(), ["--out", shot.clone(), "--hud", "640x360"].to_vec()]))
+        cmd.timeout_ns = 90 * SECOND
+        let ready = js(win_ok(cmd)?.stdout)
+        std.test.assert_msg(win_same(plain, ready), "the capture changed the replay")
+        let frames = items(ready)
+        std.test.assert_msg(frames.len() > 0 && word(at(frames[frames.len() - 1], "game"), "phase") == "ready", ready.encode())
+        let picture = Picture { png: image.decode(std.sys.Fs.read(shot)?, image.Caps.default())? }
+        std.test.assert_msg(picture.is_size(640, 360), "the capture is not 640x360")
+        std.test.assert_msg(win_is(picture, 440, 232, 255, 247, 223), picture.at(440, 232).says())
+        std.test.assert_msg(win_is(picture, 116, 222, 255, 247, 223), picture.at(116, 222).says())
+        let cmd = quiet.words(game, ["--keys", "1 _", "--out", shot.clone(), "--hud", "384x384"])
+        cmd.timeout_ns = 90 * SECOND
+        let started = js(win_ok(cmd)?.stdout)
+        std.test.assert_msg(word(at(started, "game"), "phase") == "play", started.encode())
+        std.test.assert_msg(as_num(at(at(started, "camera"), "fov")) > as_num(at(at(frames[frames.len() - 1], "camera"), "fov")), started.encode())
+        let picture = Picture { png: image.decode(std.sys.Fs.read(shot)?, image.Caps.default())? }
+        std.test.assert_msg(picture.is_size(384, 384), "the capture is not 384x384")
+        std.test.assert_msg(win_is(picture, 8, 10, 109, 228, 207), picture.at(8, 10).says())
+    }
+}
+
+@tag("program")
+@tag("window")
+test "window: an invalid capture does not replace a picture" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let quiet = b.having("DISPLAY", "")
+        let pic = "${b.dir}/existing.png"
+        let previous = std.bytes.of_str("previous")
+        std.sys.Fs.write(pic, previous.clone())?
+        let game = beside(folder(b.program), "tempest")
+        let cases: Vec<Vec<str>> = [
+            win_words([["--keys", "1"].to_vec(), ["--hud", "640x360"].to_vec()]),
+            win_words([["--out", pic.clone()].to_vec(), ["--hud", "640x360"].to_vec()]),
+            win_words([["--keys", "1"].to_vec(), ["--out", pic.clone()].to_vec(), ["--hud", "640x360"].to_vec(), ["--hud", "640x360"].to_vec()]),
+        ]
+        for v in ["", "64x", "0x48", "64x48x4", "4097x80", "4096x4096", "18446744073709551615x80"] {
+            cases.push(win_words([["--keys", "1"].to_vec(), ["--out", pic.clone()].to_vec(), ["--hud", v.clone()].to_vec()]))
+        }
+        for args in cases {
+            let cmd = quiet.words(game, args)
+            cmd.timeout_ns = 10 * SECOND
+            let o = run_to_end(cmd)?
+            std.test.assert_msg(exit_code(o) == 1, "${o.stdout}${o.stderr}")
+            std.test.assert_msg(word(at(js(o.stdout), "error"), "code") == "bad_argument", o.stdout)
+            std.test.assert_msg(std.sys.Fs.read(pic)? == previous, "the capture replaced the picture")
+        }
+    }
+}
+
+@tag("program")
+@tag("window")
+test "window: Start consumes the press and drag and capture survives a resize" {
+    provide { std.sys.Host } {
+        win_skip_unless(["Xvfb", "xdotool"], "needs Xvfb and xdotool")
+        let b = bench()?
+        defer b.clear()
+        let (w, origin) = win_hud_setup(b)?
+        defer win_close(move w)
+        let _ = w.xdo(["mousemove", "120", "162", "mousedown", "1", "mousemove", "320", "230", "mouseup", "1"])?
+        w.expect(440, 232, 0xfff7df)?
+        let _ = w.xdo(["click", "3", "mousemove", "25", "90"])?
+        w.expect(440, 232, 0xffcd65)?
+        let _ = w.xdo(["mousemove", "440", "232", "mousedown", "1", "mousemove", "560", "60"])?
+        w.expect(39, 35, 0xffdb73)?
+        w.expect(155, 35, 0x80f6e2)?
+        let _ = w.xdo(["windowsize", w.window.clone(), "384", "216", "mousemove", "263", "139"])?
+        w.expect(8, 10, 0x6de4cf)?
+        let _ = w.xdo(["mouseup", "1", "mousemove", "20", "18", "click", "1"])?
+        let state = w.finish()?
+        std.test.assert_msg(at(state, "waypoints").as_u64() == .Some(0), state.encode())
+        std.test.assert_msg(win_same(at(state, "at"), origin), state.encode())
+    }
+}
+
+@tag("program")
+@tag("window")
+test "window: space starts and the same point then moves the rover" {
+    provide { std.sys.Host } {
+        win_skip_unless(["Xvfb", "xdotool"], "needs Xvfb and xdotool")
+        let b = bench()?
+        defer b.clear()
+        let (w, origin) = win_hud_setup(b)?
+        defer win_close(move w)
+        let _ = w.xdo(["key", "space"])?
+        w.expect(39, 35, 0xffdb73)?
+        let _ = w.xdo(["mousemove", "440", "232", "click", "1", "windowsize", w.window.clone(), "384", "216"])?
+        w.expect(8, 10, 0x6de4cf)?
+        let state = w.finish()?
+        std.test.assert_msg(!at(state, "at").is_null() && !win_same(at(state, "at"), origin), state.encode())
+    }
+}
+
+@tag("program")
+@tag("window")
+test "window: focus loss cancels a pending menu press and held key" {
+    provide { std.sys.Host } {
+        win_skip_unless(["Xvfb", "xdotool"], "needs Xvfb and xdotool")
+        let b = bench()?
+        defer b.clear()
+        let (w, origin) = win_hud_setup(b)?
+        defer win_close(move w)
+        std.test.assert_msg(win_signal(w.pid, 19), "cannot stop the game")
+        let end = std.sys.Clock.now() + 10 * SECOND
+        while win_proc_state(w.pid) != "T" && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(10)) }
+        std.test.assert_msg(win_proc_state(w.pid) == "T", "the game did not stop")
+        let _ = w.xdo(["mousemove", "440", "232", "mousedown", "1", "keydown", "d",
+            "windowfocus", w.root.clone(), "keyup", "d", "mouseup", "1",
+            "windowfocus", w.window.clone(), "mousemove", "20", "20",
+            "windowsize", w.window.clone(), "800", "450"])?
+        std.test.assert_msg(win_signal(w.pid, 18), "cannot continue the game")
+        w.expect(520, 276, 0xffcd65)?
+        let _ = w.xdo(["mousemove", "520", "276", "click", "1"])?
+        w.expect(39, 35, 0xffdb73)?
+        let state = w.finish()?
+        std.test.assert_msg(win_same(at(state, "at"), origin), state.encode())
+    }
+}
+
+@tag("program")
+@tag("window")
+test "window: Sunfin resizes and catches under the HUD with the mouse" {
+    provide { std.sys.Host } {
+        win_skip_unless(["Xvfb", "xdotool"], "needs Xvfb and xdotool")
+        let b = bench()?
+        defer b.clear()
+        let w = win_x11(b, "1280x720x24")?
+        defer win_close(move w)
+        w.launch(beside(folder(b.program), "sunfin"), [], "Sunfin")?
+        w.expect(34, 24, 0xffcd65)?
+        let _ = w.xdo(["key", "r", "windowsize", w.window.clone(), "900", "360"])?
+        w.expect(129, 141, 0x0b1530)?
+        w.expect(770, 141, 0x0b1530)?
+        w.expect(237, 97, 0xffab12)?
+        let _ = w.xdo(["mousemove", "237", "97", "click", "1"])?
+        w.expect(34, 62, 0xfff7df)?
+        let state = w.finish()?
+        std.test.assert_msg(at(state, "score").as_u64() == .Some(1), state.encode())
+    }
+}
+
+fn win_sunfin(b: Bench, tick: u64, extra: [str], keys: str) -> (std.json.Value, Picture) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError, Fault, image.Error } {
+    let out = "${b.dir}/frame.png"
+    let words: Vec<str> = ["--keys", keys.clone(), "--at", "$tick", "--out", out.clone()]
+    for a in extra { words.push(a.clone()) }
+    let cmd = b.words(beside(folder(b.program), "sunfin"), words)
+    cmd.timeout_ns = 180 * SECOND
+    let o = win_ok(cmd)?
+    let frames = items(js(o.stdout))
+    if frames.len() != 1 { fail bad("sunfin wrote ${frames.len()} frames") }
+    let frame = frames[0].clone()
+    std.test.assert_msg(at(frame, "tick").as_u64() == .Some(tick), "tick is ${at(frame, "tick").encode()}, expected $tick")
+    let hash = word(frame, "sprite_hash")
+    std.test.assert_msg(hash.len() == 16 && std.enc.is_lower_hex(hash), "bad sprite hash $hash")
+    let picture = Picture { png: image.decode(std.sys.Fs.read(out)?, image.Caps.default())? }
+    (frame, picture)
+}
+
+@tag("program")
+@tag("window")
+test "window: a Sunfin catch changes the pixels without changing the 3D pose" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let (start, reef) = win_sunfin(b, 1, [], "1")?
+        std.test.assert_msg(win_is(reef, 210, 194, 255, 171, 18), reef.at(210, 194).says())
+        std.test.assert_msg(win_is(reef, 822, 202, 255, 255, 255), reef.at(822, 202).says())
+        let (caught, after) = win_sunfin(b, 1, [], "1 @0.1625:0.26667:left")?
+        std.test.assert_msg(at(at(start, "game"), "score").as_u64() == .Some(0) && at(at(caught, "game"), "score").as_u64() == .Some(1), caught.encode())
+        std.test.assert_msg(word(start, "hash") == word(caught, "hash"), "the 3D pose changed")
+        std.test.assert_msg(word(start, "sprite_hash") != word(caught, "sprite_hash"), "the sprite hash did not change")
+        std.test.assert_msg(after.at(210, 194).r < 200, after.at(210, 194).says())
+        std.test.assert_msg(after.at(822, 202).gap(reef.at(822, 202)) == 0, after.at(822, 202).says())
+    }
+}
+
+@tag("program")
+@tag("window")
+test "window: Sunfin capture composites letters above the reef" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        let (before, reef) = win_sunfin(b, 1, ["--hud", "900x360"], "1")?
+        std.test.assert_msg(reef.is_size(900, 360), "the capture is not 900x360")
+        std.test.assert_msg(win_is(reef, 34, 24, 255, 205, 101), reef.at(34, 24).says())
+        std.test.assert_msg(win_is(reef, 129, 141, 11, 21, 48), reef.at(129, 141).says())
+        std.test.assert_msg(win_is(reef, 237, 97, 255, 171, 18), reef.at(237, 97).says())
+        let (caught, after) = win_sunfin(b, 1, ["--hud", "900x360"], "1 @0.26:0.26667:left")?
+        std.test.assert_msg(at(at(before, "game"), "score").as_u64() == .Some(0) && at(at(caught, "game"), "score").as_u64() == .Some(1), caught.encode())
+        std.test.assert_msg(win_is(after, 34, 62, 255, 247, 223), after.at(34, 62).says())
+        std.test.assert_msg(after.at(237, 97).gap(reef.at(237, 97)) != 0, "the caught fish is still there")
+    }
+}
+
+@tag("program")
+@tag("window")
+test "window: a scaled clipped Sunfin fish over a textured wall" {
+    provide { std.sys.Host } {
+        let b = bench()?
+        defer b.clear()
+        light_chart(b.dir)?
+        let path = "${b.dir}/mixed.json"
+        let scene = quoted("{'blood3d':1,'name':'Sunfin','nodes':[{'id':'wall','shape':{'kind':'model','file':'wall.glb'}}],'floor':{'show':false},'sun':{'intensity':0},'camera':{'eye':[0,1,7],'target':[0,1,0],'ortho':1},'environment':{'zenith':'#000000','horizon':'#000000','ambient':0,'bloom':0,'contact':0,'haze':0,'clouds':0,'probe':1}}")
+        std.sys.write_text(path, scene.encode())?
+        let (_, picture) = win_sunfin(b, 0, ["--scene", path], "1")?
+        let red = picture.at(460, 616)
+        let green = picture.at(820, 616)
+        std.test.assert_msg((red.r - 198).abs() <= 4 && std.num.max(red.g, red.b) < 5, red.says())
+        std.test.assert_msg((green.g - 106).abs() <= 4 && std.num.max(green.r, green.b) < 5, green.says())
+        std.test.assert_msg(win_is(picture, 852, 208, 255, 171, 18), picture.at(852, 208).says())
+        let glow = picture.at(13, 170)
+        near(glow.r, 102, 2, glow.says())
+        near(glow.g, 95, 2, glow.says())
+        near(glow.b, 42, 2, glow.says())
+        std.test.assert_msg(win_is(picture, 13, 171, 69, 29, 67), picture.at(13, 171).says())
+        std.test.assert_msg(win_is(picture, 14, 213, 255, 219, 181), picture.at(14, 213).says())
+    }
+}
+
+@tag("program")
+@tag("window")
+test "window: the view window opens, plays and closes" {
+    provide { std.sys.Host } {
+        win_skip_unless(["xvfb-run"], "needs Xvfb")
+        let b = bench()?.logged()
+        defer b.clear()
+        b.start("$BALL,$LOOK")?
+        let before = std.sys.Fs.read(b.scene)?
+        let log = "${b.dir}/usage.jsonl"
+        let logged = b.having("BLOOD_3D_LOG_FILE", log.clone())
+        let cmd = logged.words("xvfb-run", ["-a", b.program.clone(), "view", b.scene.clone(), "--frames", "20"])
+        cmd.timeout_ns = 60 * SECOND
+        let o = win_ok(cmd)?
+        let lines = o.stdout.lines()
+        std.test.assert_msg(lines.len() > 0 && at(js(lines[lines.len() - 1]), "frames").as_u64() == .Some(20), o.stdout)
+        std.test.assert_msg(before == std.sys.Fs.read(b.scene)?, "the window wrote the scene")
+        let rows = [js(l) for l in std.sys.Fs.read_text(log)?.lines() if l != ""]
+        std.test.assert_msg(rows.len() == 1 && word(rows[0], "cmd") == "view" && word(rows[0], "err") == "", std.text.join([r.encode() for r in rows], "\n"))
+    }
+}
+
+@tag("program")
+@tag("window")
+test "window: a paused view follows its size and the saved lens" {
+    provide { std.sys.Host } {
+        win_skip_unless(["Xvfb", "xdotool"], "needs Xvfb and xdotool")
+        let b = bench()?
+        defer b.clear()
+        b.start("$BALL,$LOOK")?
+        let w = win_x11(b, "800x600x24")?
+        defer win_close(move w)
+        let cmd = win_command(b.program, ["view", b.scene.clone()], w.env)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+        defer win_stop(move child)
+        let pid = child.pid()
+        let inbox = std.bytes.Bytes.new()
+        match win_child_line(mut child, mut inbox, 80 * SECOND) {
+            .Some(text) => std.test.assert_msg(text.contains("Drag to turn"), text),
+            .None => std.test.assert_msg(false, "the view window did not start within 80 seconds"),
+        }
+        let _ = w.xdo(["search", "--sync", "--name", "blood-3d", "windowsize", "120", "90"])?
+        let _ = w.xdo(["mousemove", "60", "45", "mousedown", "1", "mousemove", "90", "45", "mouseup", "1"])?
+        let turned = win_camera(w, mut child, mut inbox, { c => as_num(win_first(at(c, "eye"))) < -0.5 })?
+        std.test.assert_msg(as_num(win_first(at(turned, "eye"))) < -0.5, turned.encode())
+        let _ = w.xdo(["key", "space"])?
+        win_rest(pid)
+        let _ = w.xdo(["search", "--sync", "--name", "blood-3d", "windowsize", "300", "200"])?
+        let end = std.sys.Clock.now() + 15 * SECOND
+        while !w.lit(280, 180) && std.sys.Clock.now() < end { std.sys.Clock.sleep(std.time.millis(50)) }
+        std.test.assert_msg(w.lit(280, 180), "the new corner of the window is drawn")
+        let _ = b.cli("camera --fov 60")?
+        let lens = win_camera(w, mut child, mut inbox, { c => as_num(at(c, "fov")) == 60.0 })?
+        std.test.assert_msg(win_same(lens, merged(turned, quoted("{'fov':60}"))), "the lens changes, the view stays: ${lens.encode()}")
+        let _ = w.xdo(["key", "Escape"])?
+        let exit: Option<std.sys.Exit> = match (try child.wait_within(10 * SECOND)) { .Ok(x) => x, .Err(_) => .None }
+        std.test.assert_msg(exit is .Some(.Code { code: 0 }), "the view window did not exit cleanly")
+    }
+}
+
+@tag("program")
+@tag("window")
+test "window: real keys move the player" {
+    provide { std.sys.Host } {
+        win_skip_unless(["xvfb-run", "xdotool"], "needs Xvfb and xdotool")
+        let b = bench()?
+        defer b.clear()
+        let root = folder(folder(b.program))
+        let lamplighter = beside(folder(b.program), "lamplighter")
+        let play = "\"$$@\" & p=$$!; sleep 4; xdotool keydown d; sleep 1.5; xdotool keyup d; sleep .3; xdotool key Escape; wait $$p"
+        let cmd = win_command("xvfb-run", ["-a", "bash", "-c", play, "game", lamplighter, "--scene", "$root/games/lamplighter/scene.json"], b.having("B3D_SOFTWARE", "1").vars, 60 * SECOND)
+        let o = win_ok(cmd)?
+        let state = js(o.stdout)
+        std.test.assert_msg(as_num(win_first(at(state, "at"))) > 1.4, o.stdout)
+    }
+}
+
+@tag("program")
+@tag("window")
+@tag("blender")
+test "window: Blender export round trip" {
+    provide { std.sys.Host } {
+        let named = std.sys.Env.var("BLENDER") ?? ""
+        let found = if named != "" { named } else { std.sys.which("blender", .AllowScripts) ?? "" }
+        if found == "" { std.test.skip("needs Blender (set BLENDER)") }
+        let b = bench()?
+        defer b.clear()
+        b.start("$BALL,{'do':'add','id':'arm','parent':'ball','position':[0,1,0],'shape':{'kind':'box'},'material':{'color':'#4080c0'}}")?
+        let _ = b.cli("export --out ${b.dir}/a.glb")?
+        let root = folder(folder(b.program))
+        let code = "import bpy;bpy.ops.wm.read_factory_settings(use_empty=True);bpy.ops.import_scene.gltf(filepath=r'${b.dir}/a.glb');assert bpy.data.objects['arm'].parent.name=='ball';bpy.ops.wm.save_as_mainfile(filepath=r'${b.dir}/a.blend')"
+        let runs: [Vec<str>; 2] = [
+            ["-b", "-t", "2", "--python-exit-code", "1", "--factory-startup", "--python-expr", code].to_vec(),
+            ["-b", "-t", "2", "--python-exit-code", "1", "${b.dir}/a.blend", "-P", "$root/tools/blender_export.py", "--", "${b.dir}/b.glb"].to_vec(),
+        ]
+        for args in runs {
+            let cmd = std.sys.command(found)
+            cmd.args = args.clone()
+            cmd.timeout_ns = 90 * SECOND
+            let _ = win_ok(cmd)?
+        }
+        let a = b.raw(["inspect", "${b.dir}/a.glb"])?
+        let c = b.raw(["inspect", "${b.dir}/b.glb"])?
+        std.test.assert_msg(win_same(at(a, "triangles"), at(c, "triangles")), a.encode())
+        std.test.assert_msg(win_same(at(a, "bounds"), at(c, "bounds")), a.encode())
+    }
+}

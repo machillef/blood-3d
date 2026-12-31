@@ -1,0 +1,135 @@
+/// Voice policy for the browser mixer: cooldown, priority, polyphony, cap, takes and ducking.
+namespace b3d_web
+
+priv const VOICE_CAP: u64 = 32
+
+/// Fill the one-second Web Audio noise buffer once, on the first gesture.
+@export("b3d_web_noise")
+pub fn noise(seed: u64, mut samples: [f32]) {
+    let rng = std.rand.seeded(seed)
+    for i in 0..samples.len() { samples[i] = rng.range_f32(-1.0, 1.0) }
+}
+
+priv fn play_cue(c: b3d.Cue) needs { Audio } {
+    if !c.gain.is_finite() || c.gain <= 0.0 || !c.pan.is_finite() || !c.dur.is_finite() || c.dur <= 0.0 { return }
+    if !c.freq0.is_finite() || !c.freq1.is_finite() { return }
+    let wave = if c.kind == .Noise { -1 } else { c.wave.to_i32() }
+    let hz = c.freq0.to_f64().max(if c.kind == .Noise { 80.0 } else { 20.0 })
+    let seconds = c.dur.to_f64()
+    Audio.cue(wave, hz, c.freq1.to_f64().max(20.0), seconds.max(0.01), seconds + 0.02,
+        (c.gain.to_f64() * 0.35).max(0.0001), c.pan.to_f64().max(-1.0).min(1.0))
+}
+
+priv struct SoundMeta {
+    id: str
+    polyphony: u64 = 16
+    priority: f64 = 50.0
+    cooldown: f64 = 40.0
+    duck: f64 = 0.0
+    takes: u64 = 0
+    last: i64 = -1
+    at: f64 = -1.0e30
+}
+
+priv struct MixerVoice {
+    slot: u32
+    sound: u64
+}
+
+priv struct AudioMixer {
+    rng: std.rand.Rng = std.rand.seeded(1)
+    sounds: Vec<SoundMeta> = []
+    voices: Vec<MixerVoice> = []
+}
+
+@export("b3d_web_audio_create")
+pub fn audio_create(seed: u64, manifest: [u8]) -> u64 {
+    let m = AudioMixer { rng: std.rand.seeded(seed) }
+    let doc = (try std.json.Value.parse(std.text.from_utf8_lossy(manifest))).ok() ?? .Null
+    let .Object { keys, values } = b3d.at(doc, "sounds") else { return 0 }
+    for i in 0..keys.len() {
+        let entry = values.get(i)
+        let raw = b3d.at(entry, "polyphony").as_f64() ?? 0.0
+        m.sounds.push(SoundMeta {
+            id: keys.get(i).clone(),
+            polyphony: if raw > 0.0 && raw == raw.round() { raw.min(VOICE_CAP.to_f64()).to_u64() } else { 16 },
+            priority: b3d.at(entry, "priority").as_f64() ?? 50.0,
+            cooldown: b3d.at(entry, "cooldown").as_f64() ?? 40.0,
+            duck: b3d.at(entry, "duck").as_f64() ?? 0.0,
+            takes: b3d.at(entry, "files").len(),
+        })
+    }
+    std.hot.box_new<AudioMixer>(move m)
+}
+
+priv fn drop_voice(mut m: AudioMixer, i: u64) {
+    let n = m.voices.len()
+    // Maintain insertion order: the oldest voice loses a tie.
+    for j in i..n - 1 { m.voices[j] = m.voices[j + 1].clone() }
+    m.voices.truncate(n - 1)
+}
+
+/// Return zero for silence. The low byte addresses a Web Audio slot (1..32);
+/// the remaining bits select its buffer. Stealing always reuses that slot.
+priv fn decide(mut m: AudioMixer, si: u64, now: f64) -> u64 {
+    let takes = m.sounds[si].takes
+    if takes == 0 || now - m.sounds[si].at < m.sounds[si].cooldown / 1000.0 { return 0 }
+    let used: [bool; 33] = [false; 33]
+    let same: u64 = 0
+    for v in m.voices {
+        used[v.slot.to_u64()] = true
+        if v.sound == si { same += 1 }
+    }
+    let full = same >= m.sounds[si].polyphony
+    let slot = 1u32
+    if full || m.voices.len() >= VOICE_CAP {
+        let victim = 0u64
+        let lowest = std.f64.INFINITY
+        for i in 0..m.voices.len() {
+            let sound = m.voices[i].sound
+            if full && sound != si { continue }
+            if m.sounds[sound].priority < lowest { victim = i; lowest = m.sounds[sound].priority }
+        }
+        if lowest > m.sounds[si].priority { return 0 }
+        slot = m.voices[victim].slot
+        drop_voice(mut m, victim)
+    } else {
+        while used[slot.to_u64()] { slot += 1 }
+    }
+    let take = m.rng.below(takes)
+    if m.sounds[si].last == take.to_i64() { take = (take + 1) % takes }
+    m.sounds[si].at = now
+    m.sounds[si].last = take.to_i64()
+    m.voices.push(MixerVoice { slot, sound: si })
+    slot.to_u64() | (take << 8)
+}
+
+@export("b3d_web_audio_play")
+pub fn audio_play(policy: u64, id: [u8], now: f64) -> u64 {
+    if policy == 0 { return 0 }
+    let name = std.text.from_utf8_lossy(id)
+    std.hot.with_box_mut<AudioMixer, u64>(policy, |mut m| -> u64 {
+        for i in 0..m.sounds.len() { if m.sounds[i].id == name { return decide(mut m, i, now) } }
+        0
+    })
+}
+
+@export("b3d_web_audio_end")
+pub fn audio_end(policy: u64, slot: u32) {
+    if policy == 0 { return }
+    std.hot.with_box_mut<AudioMixer, ()>(policy, |mut m| -> () {
+        for i in 0..m.voices.len() {
+            if m.voices[i].slot == slot { drop_voice(mut m, i); return }
+        }
+    })
+}
+
+@export("b3d_web_audio_duck")
+pub fn audio_duck(policy: u64) -> f64 {
+    if policy == 0 { return 1.0 }
+    std.hot.with_box<AudioMixer, f64>(policy, |m| -> f64 {
+        let most = 0.0f64
+        for v in m.voices { most = most.max(m.sounds[v.sound].duck) }
+        10.0f64.pow(-most / 20.0)
+    })
+}

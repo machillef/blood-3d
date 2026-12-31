@@ -84,7 +84,7 @@ uses text and color; icon sheets, CSS styles and guide-row notes are omitted.
 ```sh
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test app -k 'native HUD'
 B3D_TARGET=tempest tools/build.sh
-B3D_SOFTWARE=1 python3 tests/test_native_hud.py -v
+B3D_SOFTWARE=1 tools/build.sh test core/src/window_tests.blood --timeout 600
 ```
 
 The Blood tests exercise input and layout without a graphics SDK. The

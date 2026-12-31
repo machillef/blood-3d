@@ -8,22 +8,29 @@ priv struct Study {
     quiet: bool = false
 }
 
-priv fn read_study(scene: b3d.Scene) -> Study needs { Gl } {
+@derive(std.Json)
+priv struct StudyRequest { nodes: Vec<str>, omit: Vec<str>, quiet: bool }
+
+priv fn read_study(scene: b3d.Scene, view: i32) -> Study needs { Gl } {
     let bytes: Vec<u8> = []
     let size = Gl.study(mut bytes)
     if size == 0 { return Study {} }
     bytes = Vec.filled(size.to_u64(),0u8)
     let _ = Gl.study(mut bytes)
-    let request = (try std.json.Value.parse(std.text.from_utf8_lossy(bytes))).ok() ?? .Null
-    let out = Study { quiet: b3d.at(request,"quiet").as_bool() ?? false }
-    for v in b3d.items(b3d.at(request,"omit")) {
-        let name = v.as_str() ?? ""
+    let invalid = "Inspect a node list in lit view; omit at most 64 nodes"
+    let .Ok(request) = try std.json.decode<StudyRequest>(std.text.from_utf8_lossy(bytes)) else {
+        Gl.patch_error(invalid); return Study {}
+    }
+    if view != 0 || request.omit.len() > 64 || request.omit.contains("") || request.nodes.contains("") {
+        Gl.patch_error(invalid); return Study {}
+    }
+    let out = Study { quiet: request.quiet }
+    for name in request.omit {
         let .Some(k) = scene.find(name) else { Gl.patch_error("Unknown node to omit: $name"); return Study {} }
         out.omit.push(k)
     }
-    for v in b3d.items(b3d.at(request,"nodes")) {
+    for name in request.nodes {
         out.measure = true
-        let name = v.as_str() ?? ""
         if name == "@tracked" {
             for k in 0..scene.nodes.len() {
                 if scene.nodes[k].track != 0 && !out.nodes.contains(k) { out.nodes.push(k) }
@@ -81,7 +88,7 @@ priv fn coverage(mut progs: Progs, p: b3d.Packed, stage: b3d.Stage, posed: b3d.P
     Gl.clear(COLOR_BIT)
     Gl.use_program(progs.owners)
     Gl.uniform_mat4("u_view_proj",p.globals[0..16])
-    Gl.bind_fbo_tex(6,5)
+    Gl.bind_joints(6)
     Gl.uniform_int("u_joints",6)
     Gl.uniform_int("u_albedo",0)
     let submitted = Vec.filled(stage.scene.nodes.len(),0u64)

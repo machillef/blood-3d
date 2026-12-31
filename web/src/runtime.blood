@@ -27,6 +27,8 @@ pub struct App<G: b3d.Game> {
     /// Fixed-timestep accumulator and perf telemetry.
     last_ms: f64 = -1.0
     accum: f64 = 0.0
+    turn: b3d.TurnClock = b3d.TurnClock {}
+    replay_hover: Option<u8> = .None
     fps_accum: f64 = 0.0
     fps_frames: u32 = 0
     last_fps: u32 = 60
@@ -134,6 +136,12 @@ pub fn App.start<G: b3d.Game>(mut a: App<G>, scene_path: [u8]) -> u32 needs { Gl
     1
 }
 
+/// Limit supersampling cost on high-density screens, independently of the CSS HUD.
+@export("b3d_web_pixels")
+pub fn pixels(css: i32, density: f64) -> i32 {
+    (css.to_f64() * density.min(1.5)).max(1.0).floor().to_i32()
+}
+
 pub fn App.resize<G: b3d.Game>(mut a: App<G>, w: i32, h: i32) {
     a.width = if w > 1 { w.to_u32() } else { 1 }
     a.height = if h > 1 { h.to_u32() } else { 1 }
@@ -202,7 +210,7 @@ priv fn App.take_input<G: b3d.Game>(mut a: App<G>) -> b3d.Input needs { Page } {
         mouse: a.mouse
         buttons: a.buttons
         clicked: a.clicked
-        hover_key: Page.hover_key().to_u8()
+        hover_key: a.replay_hover ?? Page.hover_key().to_u8()
         wheel: a.wheel
         aspect: a.width.to_f32() / a.height.to_f32().max(1.0)
     }
@@ -230,15 +238,12 @@ priv fn App.step_one<G: b3d.Game>(mut a: App<G>) needs { Page, Audio } {
     let t1 = Page.now_ms()
     a.tick_ms_ema = if a.tick_ms_ema == 0.0 { t1 - t0 } else { a.tick_ms_ema * 0.9 + (t1 - t0) * 0.1 }
     if !a.muted {
-        for c in a.stages[0].cues {
-            match c.kind {
-                .Tone => Audio.tone(c.wave.to_i32(), c.freq0.to_f64(), c.freq1.to_f64(), c.dur.to_f64(), c.gain.to_f64(), c.pan.to_f64())
-                .Noise => Audio.noise(c.freq0.to_f64(), c.dur.to_f64(), c.gain.to_f64(), c.pan.to_f64())
-            }
-        }
+        for c in a.stages[0].cues { play_cue(c) }
     }
     a.stages[0].cues.clear()
-    for p in a.stages[0].samples { Audio.play(p.id, p.gain.to_f64(), p.pan.to_f64(), p.rate.max(0.25).min(4.0).to_f64()) }
+    for p in a.stages[0].samples {
+        Audio.play(p.id, p.gain.to_f64(), p.pan.max(-1.0).min(1.0).to_f64(), p.rate.max(0.25).min(4.0).to_f64())
+    }
     a.stages[0].samples.clear()
     if a.stages[0].music != a.music { a.music = a.stages[0].music.clone(); Audio.music(a.music) }
 }
@@ -346,6 +351,12 @@ pub fn App.advance_to<G: b3d.Game>(mut a: App<G>, now_ms: f64) -> f64 needs { Gl
 
 /// One browser animation frame.
 pub fn App.frame<G: b3d.Game>(mut a: App<G>, now_ms: f64) needs { Gl, Page, Audio } {
+    let start = Page.shared_since()
+    if start > 0.0 {
+        let ticks = a.turn.due(start, now_ms)
+        if ticks > 0 { a.advance(ticks, true) }
+        return
+    }
     let dt = a.advance_to(now_ms)
     if dt == 0.0 { return }
     a.draw_now()
@@ -390,9 +401,7 @@ priv fn replay_id(code: i32) -> str needs { Page } {
     if n > 0 && n <= 64 { std.text.from_utf8_lossy(buf[0..n.to_u64()]) } else { "" }
 }
 
-/// Deterministic test helper: advances `ticks` simulation ticks and optionally renders one frame.
-pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { Gl, Page, Audio } {
-    if !a.ready_ok { return }
+priv fn App.play_ticks<G: b3d.Game>(mut a: App<G>, ticks: u32) needs { Page, Audio } {
     let limit = Page.trace_limit() - 1
     if limit >= 0 {
         a.stages[0].trace.begin(limit.to_u64(), replay_id(-1))
@@ -406,6 +415,48 @@ pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { G
     }
     for _ in 0..ticks { a.step_one() }
     if limit >= 0 { Page.trace_events(a.stages[0].trace.finish()) }
+}
+
+/// A player's turn is timed in simulation ticks. Dispatch simultaneous inputs
+/// in delivery order and replay hover from the recording, not today's pointer.
+priv fn App.repeat_turn<G: b3d.Game>(mut a: App<G>, ticks: u32) needs { Page, Audio } {
+    let name: [u8; 16] = [0; 16]
+    let p: [f64; 5] = [0.0; 5]
+    let (index, at) = (0u32, 0u32)
+    a.replay_hover = .Some(0)
+    loop {
+        let n = Page.replay_event(index, mut name, mut p)
+        if n == 0 || n > 16 { break }
+        let tick = p[0].to_u32()
+        if tick > ticks { break }
+        if tick > at { a.play_ticks(tick - at); at = tick }
+        match std.text.from_utf8_lossy(name[0..n.to_u64()]) {
+            "hover" => { a.replay_hover = .Some(p[1].to_u8()) }
+            "key_down" => a.key_down(p[1].to_u32(), p[2] != 0.0)
+            "key_up" => a.key_up(p[1].to_u32())
+            "pointer_down" => a.pointer_down(p[1], p[2], p[3].to_u32())
+            "pointer_move" => a.pointer_move(p[1], p[2], p[3], p[4])
+            "pointer_up" => a.pointer_up(p[1].to_u32())
+            "wheel" => a.wheel_scroll(p[1])
+            "blur" => a.blur()
+            _ => {}
+        }
+        index += 1
+    }
+    if ticks > at { a.play_ticks(ticks - at) }
+    a.replay_hover = .None
+}
+
+/// Deterministic test helper: advances `ticks` simulation ticks and optionally renders one frame.
+pub fn App.advance<G: b3d.Game>(mut a: App<G>, ticks: u32, draw: bool) needs { Gl, Page, Audio } {
+    if !a.ready_ok { return }
+    if Page.replaying() {
+        a.repeat_turn(ticks)
+        a.play_ticks(0)
+    } else {
+        Page.record_ticks(ticks)
+        a.play_ticks(ticks)
+    }
     if draw {
         // Manual trials last for exactly one draw. No node copies on ordinary frames.
         let bytes: Vec<u8> = []

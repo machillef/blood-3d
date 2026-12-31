@@ -3,6 +3,21 @@ namespace b3d
 
 priv fn clashes(args: str) -> bool needs { std.sys.Fs } { (try read_capture(js(args))).is_err() }
 
+test "Frame reports keep the worst submission and missing GPU samples with their own frames" {
+    let raw = quoted(r#"{"info":{"mode":"live"},"raf":[16.7,40,33.3,10],"submit":[3,1.2348,2,4],"moving":[5],
+        "still":{"cpuMs":[1,2],"gpuMs":[]},"passes":{"depth":[1,3]},
+        "sizes":[{"scene":[80,40],"shadow":128},{"scene":[80,40],"shadow":128},null,{"scene":[80,40],"shadow":128}]}"#)
+    let p = profile_report(raw, 4)?
+    expect_json(p, "{'mode':'live','over16_7':2,'over33_3':1,'worst':{'index':1,'intervalMs':40,'submitMs':1.235}}")
+    expect_json(p, "{'animationMs':{'n':4,'mean':25,'p50':33.3,'p95':40,'p99':40},'passMs':{'depth':{'mean':2}}}")
+    let segments = items(at(p, "pacing"))
+    assert segments.len() == 2 && at(p, "gpuMs").is_null()
+    expect_json(segments[0], "{'start':0,'gpuMs':{'n':1,'mean':5},'animationMs':{'n':2}}")
+    expect_json(segments[1], "{'start':3,'cpuMs':{'mean':4}}")
+    assert at(segments[1], "gpuMs").is_null()
+    assert (try profile_report(raw, 5)).is_err()
+}
+
 test "Capture samples from the end of a script or at given offsets" {
     provide { std.sys.MemFs } {
         let (take, script) = read_capture(js(r#"{"keys":"10 a, 5","frames":3,"step":4}"#))?

@@ -1,5 +1,5 @@
 // WebGL2, WebAudio and DOM bindings for Blood games.
-// The packer puts gl.js, which holds graphics(), before this file.
+// The packer supplies inputKeys and gl.js, which holds graphics().
 const canvas = document.getElementById("gl");
 const graphicsHost = graphics(canvas, { memory: () => wasm.memory.buffer, quality: () => quality.selectedIndex, view: () => view, fault: err => showError(err) });
 if (!graphicsHost) {
@@ -8,7 +8,7 @@ if (!graphicsHost) {
 }
 const views = ["lit", "depth", "normal", "ao", "shadow", "roughness", "indirect", "bloom", "albedo", "haze", "lights"];
 const { gl, trial, fbos, progs, checkLink, createResources, restored } = graphicsHost;
-let view = 0, hovered = null, repeatedHover = null;
+let view = 0, hovered = null, tape = null, playback = null;
 const hud = document.getElementById("hud");
 hud.addEventListener("pointerover", e => { hovered = e.target.closest("button[data-key]"); });
 hud.addEventListener("pointerout", () => { hovered = null; });
@@ -58,9 +58,9 @@ canvas.addEventListener("webglcontextrestored", () => {
 
 // Made-up tones, and the sounds that the game brings. Browsers stay silent until the first press.
 let actx = null, noiseBuf = null, audioMuted = false, master = null;
-let bank = null, wanted = "", tune = null;
+let bank = null, wanted = "", tune = null, audioPolicy = 0n;
 const takes = new Map(), heard = {};
-const voices = new Set(), buses = new Map();
+const voices = new Map(), buses = new Map();
 let ducking, muteGain;
 function bus(id) {
   if (id === "master") return master;
@@ -77,8 +77,8 @@ function volume(id, value) {
   return true;
 }
 function duckMusic() {
-  const amount = Math.max(0, ...Array.from(voices, v => v.duck));
-  ducking.gain.setTargetAtTime(10 ** (-amount / 20), actx.currentTime, amount ? 0.004 : 0.05);
+  const gain = wasm.b3d_web_audio_duck(audioPolicy);
+  ducking.gain.setTargetAtTime(gain, actx.currentTime, gain < 1 ? 0.004 : 0.05);
 }
 function startMusic() {
   if (!actx || (tune?.id ?? "") === wanted) return;
@@ -105,10 +105,13 @@ async function decodeBank() {
   const reader = new OfflineAudioContext(1, 1, 48000);
   await Promise.all(Object.entries({ ...bank.manifest.sounds, ...bank.manifest.music }).map(async ([id, entry]) => {
     const buffers = await Promise.all(entry.files.map((f) => reader.decodeAudioData(bank.files[f.file].buffer)));
-    const polyphony = Number.isInteger(entry.polyphony) && entry.polyphony > 0 ? entry.polyphony : 16;
-    takes.set(id, { ...entry, polyphony, buffers, last: -1, at: -Infinity });
+    takes.set(id, { ...entry, buffers });
   }));
   bank.files = null;
+  const bytes = enc.encode(JSON.stringify(bank.manifest));
+  const ptr = allocBytes(bytes);
+  try { audioPolicy = wasm.b3d_web_audio_create(BigInt(Date.now()), ptr, bytes.length); }
+  finally { wasm.blood_free(ptr, Math.max(1, bytes.length)); }
 }
 function canPlayAudio() {
   return !document.hidden && !gl.isContextLost();
@@ -135,7 +138,11 @@ function unlockAudio() {
     startMusic();
     noiseBuf = actx.createBuffer(1, actx.sampleRate, actx.sampleRate);
     const ch = noiseBuf.getChannelData(0);
-    for (let i = 0; i < ch.length; i++) ch[i] = Math.random() * 2 - 1;
+    const ptr = wasm.blood_alloc(ch.byteLength, 8) >>> 0;
+    try {
+      wasm.b3d_web_noise(BigInt(Date.now()), ptr, ch.length);
+      ch.set(f32v(ptr, ch.length));
+    } finally { wasm.blood_free(ptr, ch.byteLength); }
   }
   if (actx.state === "suspended") actx.resume().catch(() => {});
 }
@@ -161,8 +168,24 @@ const calls = {
     try { localStorage.setItem(saveKey(np, nn), str(data, len)); return true; }
     catch { return false; }
   },
-  page_hover_key: () => repeatedHover ?? hoverKey(),
-  // Studio stubs page imports with zero. An active trace with no room still counts drops.
+  page_hover_key: hoverKey,
+  page_shared_since: () => tape?.start ?? 0,
+  page_record_ticks(ticks) {
+    if (!tape) return;
+    const key = hoverKey();
+    if (key !== tape.hover) tape.log.push([tape.ticks, "hover", tape.hover = key]);
+    tape.ticks += ticks;
+  },
+  page_replaying: () => playback !== null,
+  page_replay_event(index, name, size, dest, count) {
+    const row = playback?.[index];
+    if (!row) return 0;
+    const fields = new Float64Array(wasm.memory.buffer, dest, count);
+    fields[0] = row[0];
+    for (let i = 1; i < count; ++i) fields[i] = row[i + 1] ?? 0;
+    return enc.encodeInto(row[1], u8v(name, size)).written;
+  },
+  // Bloodpose stubs page imports with zero. An active trace with no room still counts drops.
   page_trace_limit: () => manual && window.__B3D?.replayTrace ? window.__B3D.replayTrace.remaining + 1 : 0,
   page_trace_id(code, dest, capacity) {
     const id = window.__B3D.replayTrace.origin?.(code);
@@ -287,72 +310,51 @@ const calls = {
     const sound = takes.get(id);
     // Cap rapid repeats when several ticks are submitted in one frame.
     // Right after the first press the context still wakes up, and plays what it was given then.
-    if (audioMuted || !sound || !actx || actx.currentTime - sound.at < (sound.cooldown ?? 40) / 1000) return;
-    const same = [...voices].filter(v => v.id === id);
-    const full = same.length >= sound.polyphony;
-    const priority = sound.priority ?? 50;
-    if (full || voices.size >= 32) {
-      const pool = full ? same : [...voices];
-      const victim = pool.reduce((a,b) => a.priority <= b.priority ? a : b);
-      if (victim.priority > priority) return;
+    if (audioMuted || !sound || !actx) return;
+    const hit = wasm.b3d_web_audio_play(audioPolicy, ip, in_, actx.currentTime);
+    const slot = Number(hit & 0xffn), take = Number(hit >> 8n);
+    if (!slot) return;
+    const victim = voices.get(slot);
+    if (victim) {
       victim.gain.gain.setTargetAtTime(0, actx.currentTime, 0.001);
       victim.source.stop(actx.currentTime + 0.005);
-      voices.delete(victim);
-      if (victim.duck) duckMusic();
     }
-    sound.at = actx.currentTime;
-    let take = Math.floor(Math.random() * sound.buffers.length);
-    if (take === sound.last) take = (take + 1) % sound.buffers.length;
-    sound.last = take;
     heard[id] = (heard[id] ?? 0) + 1;
     const source = new AudioBufferSourceNode(actx, { buffer: sound.buffers[take], playbackRate: rate });
-    const voice = { id, source, priority, gain: new GainNode(actx, { gain }), duck: sound.duck ?? 0 };
-    voices.add(voice);
-    if (voice.duck) duckMusic();
-    source.onended = () => { if (voices.delete(voice) && voice.duck) duckMusic(); };
-    source.connect(voice.gain).connect(new StereoPannerNode(actx, { pan: Math.max(-1, Math.min(1, pan)) })).connect(bus(sound.bus || "sfx"));
+    const voice = { id, source, gain: new GainNode(actx, { gain }) };
+    voices.set(slot, voice);
+    duckMusic();
+    source.onended = () => {
+      if (voices.get(slot) !== voice) return;
+      voices.delete(slot);
+      wasm.b3d_web_audio_end(audioPolicy, slot);
+      duckMusic();
+    };
+    source.connect(voice.gain).connect(new StereoPannerNode(actx, { pan })).connect(bus(sound.bus || "sfx"));
     source.start();
   },
-  audio_tone(wave, f0, f1, dur, gain, pan) {
+  audio_cue(wave, hz, endHz, decay, stop, gain, pan) {
     if (audioMuted || !actx || actx.state !== "running") return;
     const t = actx.currentTime;
-    const osc = actx.createOscillator(), g = actx.createGain(), p = actx.createStereoPanner();
-    osc.type = WAVES[wave] ?? "sine";
-    osc.frequency.setValueAtTime(Math.max(20, f0), t);
-    osc.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + Math.max(0.01, dur));
-    g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
-    p.pan.value = Math.max(-1, Math.min(1, pan));
-    osc.connect(g).connect(p).connect(bus("sfx"));
-    osc.start(t); osc.stop(t + dur + 0.02);
-  },
-  audio_noise(cutoff, dur, gain, pan) {
-    if (audioMuted || !actx || !noiseBuf || actx.state !== "running") return;
-    const t = actx.currentTime;
-    const src = actx.createBufferSource(), flt = actx.createBiquadFilter(), g = actx.createGain(), p = actx.createStereoPanner();
-    src.buffer = noiseBuf;
-    flt.type = "bandpass"; flt.frequency.value = Math.max(80, cutoff); flt.Q.value = 1.2;
-    g.gain.setValueAtTime(Math.max(0.0001, gain * 0.35), t);
-    g.gain.exponentialRampToValueAtTime(0.0001, t + Math.max(0.01, dur));
-    p.pan.value = Math.max(-1, Math.min(1, pan));
-    src.connect(flt).connect(g).connect(p).connect(bus("sfx"));
-    src.start(t); src.stop(t + dur + 0.02);
+    const g = new GainNode(actx, { gain });
+    let src;
+    if (wave === -1) {
+      src = new AudioBufferSourceNode(actx, { buffer: noiseBuf });
+      src.connect(new BiquadFilterNode(actx, { type: "bandpass", frequency: hz, Q: 1.2 })).connect(g);
+    } else {
+      src = new OscillatorNode(actx, { type: WAVES[wave] ?? "sine" });
+      src.frequency.setValueAtTime(hz, t);
+      src.frequency.exponentialRampToValueAtTime(endHz, t + decay);
+      src.connect(g);
+    }
+    g.gain.setValueAtTime(gain, t);
+    g.gain.exponentialRampToValueAtTime(0.0001, t + decay);
+    g.connect(new StereoPannerNode(actx, { pan })).connect(bus("sfx"));
+    src.start(t); src.stop(t + stop);
   },
 };
 
-function keyToB3d(code) {
-  if (code === "ArrowLeft") return 1;
-  if (code === "ArrowRight") return 2;
-  if (code === "ArrowUp") return 3;
-  if (code === "ArrowDown") return 4;
-  if (code === "ShiftLeft" || code === "ShiftRight") return 5;
-  if (code === "Escape") return 27;
-  if (code === "Space") return 32;
-  if (code === "Enter") return 13;
-  if (code.startsWith("Key") && code.length === 4) return code.charCodeAt(3) | 32;
-  if (code.startsWith("Digit") && code.length === 6) return code.charCodeAt(5);
-  return 0;
-}
+const keyToB3d = code => Object.hasOwn(inputKeys, code) ? inputKeys[code] : 0;
 
 function allocBytes(u8) {
   const ptr = wasm.blood_alloc(Math.max(1, u8.length), 8) >>> 0;
@@ -451,8 +453,8 @@ async function boot() {
 
   const resize = () => {
     graphicsHost.resized();
-    const dpr = Math.min(devicePixelRatio || 1, 1.5);
-    wasm.b3d_web_resize(handle, Math.max(1, Math.floor(innerWidth * dpr)), Math.max(1, Math.floor(innerHeight * dpr)));
+    const pixels = size => wasm.b3d_web_pixels(size, devicePixelRatio || 1);
+    wasm.b3d_web_resize(handle, pixels(innerWidth), pixels(innerHeight));
   };
   resize();
   addEventListener("resize", resize);
@@ -470,7 +472,7 @@ async function boot() {
   $("#loading-fill").style.width = "100%";
 
   // Every input passes here, so that a shared game can be recorded and repeated exactly.
-  let tape = null, locked = false;
+  let locked = false;
   // While an agent plays, only its own input gets in. Browser.key and Browser.mouse mark it in a way no hand does.
   for (const type of ["keydown", "keyup", "pointerdown", "pointermove", "pointerup", "pointerover", "pointerout", "pointercancel", "wheel", "blur"]) {
     addEventListener(type, (e) => {
@@ -541,9 +543,6 @@ async function boot() {
     frame: manual ? now => wasm.b3d_web_frame(handle, now) : undefined,
     inspect: manual ? (nodes, { quiet = false, omit = [] } = {}) => {
       if (typeof omit === "string") omit = omit ? [omit] : [];
-      const valid = ids => Array.isArray(ids) && ids.every(n => typeof n === "string" && n);
-      if (view !== 0 || !valid(nodes) || !valid(omit) || omit.length > 64 ||
-          typeof quiet !== "boolean") throw new RangeError("Inspect a node list in lit view; omit at most 64 nodes");
       trial.inspection = enc.encode(JSON.stringify({ nodes, quiet, omit }));
       trial.patchError = "";
       try {
@@ -562,28 +561,15 @@ async function boot() {
         if (gl.isContextLost()) throw new Error("Lost WebGL context during render trial");
       } finally { trial.lightingPatch = null; }
     } : undefined,
-    advance: (ticks, draw = true) => {
-      if (tape) {
-        const key = hoverKey();
-        if (key !== tape.hover) tape.log.push([tape.ticks, "hover", tape.hover = key]);
-        tape.ticks += ticks;
-      }
-      wasm.b3d_web_advance(handle, ticks, !!draw);
-    },
+    advance: (ticks, draw = true) => wasm.b3d_web_advance(handle, ticks, !!draw),
     // The player and an agent take turns with one game.
     share: manual ? {
       start: () => {
-        const mine = tape = { ticks: 0, hover: 0, log: [] };
-        let last = performance.now(), owed = 0;
+        const mine = tape = { start: performance.now(), ticks: 0, hover: 0, log: [] };
         locked = false;
         requestAnimationFrame(function loop(now) {
           if (tape !== mine) return;
-          // A slow machine plays slower, as in frame().
-          owed = Math.min(owed + Math.max(0, now - last) * 0.06, 4);
-          last = now;
-          const ticks = Math.floor(owed);
-          owed -= ticks;
-          if (ticks && !gl.isContextLost()) window.__B3D.advance(ticks);
+          if (!gl.isContextLost()) wasm.b3d_web_frame(handle, now);
           requestAnimationFrame(loop);
         });
       },
@@ -593,23 +579,15 @@ async function boot() {
         send("blur");
         hovered = null;
         document.activeElement?.blur();
-        const done = tape;
+        const { ticks, hover, log } = tape;
         tape = null;
         locked = true;
-        return done;
+        return { ticks, hover, log };
       },
       repeat: ({ ticks, tape: log }) => {
-        let at = 0;
-        const until = (tick) => { if (tick > at) wasm.b3d_web_advance(handle, tick - at, false); at = tick; };
-        repeatedHover = 0;
-        for (const [tick, name, ...args] of log) {
-          until(tick);
-          if (name === "hover") repeatedHover = args[0];
-          else wasm["b3d_web_" + name](handle, ...args);
-        }
-        until(ticks);
-        repeatedHover = null;
-        wasm.b3d_web_advance(handle, 0, true); // Shows the buttons of this moment.
+        playback = log;
+        try { wasm.b3d_web_advance(handle, ticks, true); }
+        finally { playback = null; }
       },
     } : undefined,
     key: (code, down) => {

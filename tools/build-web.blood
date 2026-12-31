@@ -1,0 +1,317 @@
+// Build and pack a game. Only publish a complete bundle from unchanged sources.
+struct Fail { code: str, says: str, hint: str = "", keep: bool = false, raw: str = "" }
+struct Game {
+    project: str, engine: str, mode: str, pkg: str, name: str, title: str, scene: str,
+    wasm: str, stamp: str, out: str,
+}
+
+fn error(code: str, says: str) -> Fail { Fail { code: code.clone(), says: says.clone() } }
+fn build_error() -> Fail { error("web_build", "Web build failed. See stderr.") }
+fn stale() -> Fail {
+    Fail { code: "stale_build", says: "Compiled inputs or binaries are missing or changed.", hint: "Run the web build without --repack." }
+}
+fn io<T>(move r: Result<T, std.sys.IoError>) -> T needs { std.sys.Stdio } fails { Fail } {
+    match move r {
+        .Ok(v) => v
+        .Err(e) => {
+            std.sys.Stdio.eprintln("build-web: $e")
+            fail build_error()
+        }
+    }
+}
+fn env(key: str, fallback: str = "") -> str needs { std.sys.Env } { std.sys.Env.var_non_empty(key) ?? fallback.clone() }
+fn valid(s: str, package_name: bool) -> bool {
+    if s == "" || (package_name && std.text.is_ascii_digit(s.byte(0))) { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if (c >= 65u8 && c <= 90u8) || std.text.is_ascii_lower(c) || std.text.is_ascii_digit(c) || c == 95u8 { continue }
+        if i == 0 || !(c == 45u8 || (package_name && c == 46u8)) { return false }
+    }
+    true
+}
+fn game() -> Game needs { std.sys.Host } fails { Fail } {
+    let args = std.os.args()
+    let engine = io(try std.sys.Fs.resolve(env("B3D_ENGINE")))?
+    let project = engine.clone()
+    let i: u64 = 0
+    if args.len() > 0 && args[0] == "--project" {
+        if (try std.sys.Fs.resolve("engine")).ok() != .Some(engine.clone()) {
+            fail error("workspace", "Run from the game workspace using its own engine.")
+        }
+        project = io(try std.sys.Fs.resolve("."))?
+        i += 1
+    }
+    let repack = i < args.len() && args[i] == "--repack"
+    if repack { i += 1 }
+    if args.len() - i < 3 || args.len() - i > 4 {
+        fail error("usage", "usage: build-web.sh [--repack] <wasm-pkg> <scene.json> <name> [title]")
+    }
+    let pkg = args[i].clone()
+    let file = args[i + 1].clone()
+    let name = args[i + 2].clone()
+    if !valid(pkg, true) || !valid(name, false) { fail error("bad_name", "Expected a package and a plain output name.") }
+    let title = if args.len() - i == 4 { args[i + 3].clone() } else { "".clone() }
+    let scene = if file.starts_with("/") { file } else { "$project/$file" }
+    Game { project, engine, mode: if repack { "repack" } else { "build" }, pkg, name: name.clone(), title, scene,
+           wasm: "build/$name.wasm", stamp: "build/$name.wasm.sha256", out: "dist/$name" }
+}
+
+fn stat(path: str, follow: bool = false) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { Fail } {
+    let r = if follow { try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) } else { try std.sys.Fs.lstat(path) }
+    match r {
+        .Ok(s) => .Some(s)
+        .Err(std.sys.IoError { kind, .. }) => if kind is .NotFound { .None } else { fail build_error() }
+    }
+}
+fn regular(path: str) -> bool needs { std.sys.Fs } fails { Fail } {
+    match stat(path)? { .Some(s) => s.kind is .File, .None => false }
+}
+fn check_outputs(g: Game) needs { std.sys.Host } fails { Fail } {
+    for rel in [g.wasm.clone(), g.stamp.clone(), "build/b3d-pack".clone(), "${g.out}.html"] {
+        if stat("${g.project}/$rel")? is .Some(s) && !(s.kind is .File) {
+            fail error("collision", "Expected a regular file at a web build output.")
+        }
+    }
+    check_bundle("${g.project}/${g.out}")?
+}
+fn check_bundle(out: str) needs { std.sys.Host } fails { Fail } {
+    match stat(out)? {
+        .None => return
+        .Some(s) => if !(s.kind is .Dir) { fail error("collision", "Expected a web bundle directory.") }
+    }
+    let entries = io(try std.sys.Fs.list(out))?
+    if entries.len() == 0 { return }
+    if !regular("$out/game.wasm")? || !regular("$out/manifest.json")? { fail error("collision", "The destination is not a web bundle.") }
+    for e in entries {
+        match e.name {
+            "game.wasm" | "manifest.json" | "index.html" | "host.js" | "scene.json" | "icons.png" | "art" | "sounds" => {}
+            _ => fail error("collision", "The bundle directory contains unrelated files.")
+        }
+    }
+}
+
+// Follow linked source trees, but never recurse back into an ancestor.
+fn sources(dir: str, rel: str, ancestors: Vec<str>, mut records: Vec<str>) needs { std.sys.Host } fails { Fail } {
+    for entry in io(try std.sys.Fs.list(dir))? {
+        let n = entry.name.clone()
+        let child = "$rel/$n"
+        if n == ".git" || n == ".blood" || n == "node_modules" || n == ".venv" { continue }
+        if child == "./build" || child == "./dist" || child == "./engine/build" || child == "./engine/dist" { continue }
+        let path = "$dir/$n"
+        let kind = if entry.kind is .Symlink {
+            match stat(path, true)? { .Some(s) => s.kind, .None => continue }
+        } else { entry.kind }
+        if kind is .Dir {
+            let real = io(try std.sys.Fs.resolve(path))?
+            if ancestors.contains(real) { continue }
+            let next = ancestors.clone()
+            next.push(real)
+            sources(path, child, next, mut records)?
+        } else if kind is .File && (n.ends_with(".blood") || n.ends_with(".c") || n.ends_with(".h")
+                || n == "package.lock" || n == "build-web.sh" || n == "build.sh") {
+            records.push("${digest(path)?}  $child")
+        }
+    }
+}
+fn digest(path: str) -> str needs { std.sys.Host } fails { Fail } {
+    let bytes = io(try std.sys.Fs.read(path))?
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+fn tool(path: str) -> str needs { std.sys.Host } fails { Fail } {
+    let s = io(try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)))?
+    "tool=$path ${s.dev}:${s.inode}:${s.len}:${s.changed.ns}"
+}
+fn inputs(g: Game) -> str needs { std.sys.Host } fails { Fail } {
+    let records: Vec<str> = ["project=${g.project}", "engine=${g.engine}", "package=${g.pkg}", "name=${g.name}"]
+    for (k, v) in std.sys.Env.vars() {
+        if k.starts_with("BLOOD_") && k != "BLOOD_3D_NO_LOG" && k != "BLOOD_MEMORY" && k != "BLOOD_NO_VERDICT_CACHE" { records.push("$k=$v") }
+    }
+    for k in ["B3D_DEV", "CC", "CFLAGS", "LDFLAGS"] { records.push("$k=${env(k)}") }
+    // Track installed tools by identity and change time, without hashing the whole compiler.
+    let compiler = match std.sys.which("blood", .AllowScripts) { .Some(p) => p, .None => fail build_error() }
+    let bin = std.path.parent(io(try std.sys.Fs.resolve(compiler))?) ?? "/"
+    let store = env("BLOOD_STD_STORE", "$bin/std-store")
+    let tools: Vec<str> = ["blood", env("BLOOD_CC", "clang"), env("BLOOD_WASM_LD", "wasm-ld"), env("BLOOD_RELEASE_CC", "clang"), env("BLOOD_LD", "ld")]
+    for i in 16..=25u64 {
+        tools.push("clang-$i")
+        tools.push("wasm-ld-$i")
+    }
+    for name in tools {
+        if std.sys.which(name, .AllowScripts) is .Some(path) { records.push(tool(path)?) }
+    }
+    if stat(store, true)? is .Some(s) && s.kind is .Dir {
+        for e in io(try std.fs_ops.walk_dir(store))? {
+            if !e.is_dir && regular(e.path)? { records.push(tool(e.path)?) }
+        }
+    }
+    if std.sys.Env.var_non_empty("BLOOD_ENV") is .Some(path) { records.push("${digest(path)?}  $path") }
+    sources(g.project, ".", [g.project.clone()], mut records)?
+    records.sort()
+    let bytes = std.bytes.Bytes.new()
+    for record in records {
+        bytes.push_str(record)
+        bytes.push_byte(0u8)
+    }
+    std.enc.hex_str(std.crypto.sha256(bytes.view_of()))
+}
+fn signature(g: Game, before: str) -> str needs { std.sys.Host } fails { Fail } {
+    let wasm = "${g.project}/${g.wasm}"
+    let pack = "${g.project}/build/b3d-pack"
+    if !regular(wasm)? { fail stale() }
+    match stat(pack)? {
+        .Some(s) if s.kind is .File && (s.mode & 0o111u16) != 0 => {}
+        _ => fail stale()
+    }
+    try { "$before\n${digest(wasm)?}  ${g.wasm}\n${digest(pack)?}  build/b3d-pack\n" } catch { _ => fail stale() }
+}
+
+fn check_signal(w: std.sys.SignalWatcher) needs { std.sys.Signals } fails { Fail } {
+    match try std.sys.Signals.try_recv(w) {
+        .Ok(.Some(_)) => fail error("interrupted", "Web build interrupted.")
+        .Ok(.None) => {}
+        .Err(_) => fail build_error()
+    }
+}
+fn run(w: std.sys.SignalWatcher, cwd: str, program: str, args: [str], mode: str) -> std.sys.Output needs { std.sys.Host } fails { Fail } {
+    check_signal(w)?
+    let cmd = std.sys.command(program)
+    cmd.args = args.to_vec()
+    cmd.cwd = cwd.clone()
+    let stdout: std.sys.Stream = if mode == "pack" { .Capture } else { .Null }
+    let stderr: std.sys.Stream = if mode == "probe" { .Null } else { .Inherit }
+    let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout, stderr, own_group: true, reset_sigpipe: true }
+    let child = try { std.sys.spawn_io(cmd, opts)? } catch { _ => fail build_error() }
+    loop {
+        if (try check_signal(w)) is .Err(f) {
+            child.abort()
+            fail f
+        }
+        match try child.wait_within(20_000_000u64) {
+            .Ok(.None) => continue
+            .Ok(.Some(_)) => break
+            .Err(_) => {
+                child.abort()
+                fail build_error()
+            }
+        }
+    }
+    let o = io(try child.close())?
+    check_signal(w)?
+    if mode != "probe" && !(o.status is std.sys.Exit.Code { code: 0 }) {
+        if mode == "pack" { fail Fail { code: "pack", says: "Web packer failed.", raw: o.stdout.trim().clone() } }
+        fail build_error()
+    }
+    o
+}
+fn compile(g: Game, w: std.sys.SignalWatcher) needs { std.sys.Host } fails { Fail } {
+    let scoped = match try run(w, g.project, "systemd-run", ["--user", "--scope", "-q", "true"], "probe") {
+        .Ok(o) => o.status is std.sys.Exit.Code { code: 0 }
+        .Err(f) => if f.code == "interrupted" { fail f } else { false }
+    }
+    let wasm: Vec<str> = ["build", g.pkg.clone(), "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", g.wasm.clone()]
+    let pack: Vec<str> = ["build", "b3d_pack.main", "-o", "build/b3d-pack"]
+    for target in [wasm, pack] {
+        // Keep stdout for the one JSON reply.
+        let args: Vec<str> = ["-c", "exec \"$@\" >&2", "sh"]
+        if scoped {
+            args.append_move(["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=${env("BLOOD_MEMORY", "6G")}", "-p", "MemorySwapMax=0", "nice"].to_vec())
+        }
+        args.push("blood")
+        args.append_move(target.clone())
+        let _ = run(w, g.project, "/bin/sh", args, "build")?
+    }
+}
+
+fn stage_dir(g: Game) -> str needs { std.sys.Fs } fails { Fail } {
+    let (_, nonce) = std.sys.Fs.temp_seed("web")
+    for attempt in 0..100 {
+        let stage = "${g.project}/dist/.web-$nonce-$attempt"
+        match try std.sys.Fs.create_dir_mode(stage, 0o700) {
+            .Ok(_) => return stage
+            .Err(std.sys.IoError { kind, .. }) => if !(kind is .Exists) { fail build_error() }
+        }
+    }
+    fail build_error()
+}
+// Once renames start, finish or roll back even if a signal arrives. The page
+// is replaced atomically last, so a failed rename leaves the old page intact.
+fn publish(g: Game, stage: str, html: bool, hash: str) -> str needs { std.sys.Host } fails { Fail } {
+    let out = "${g.project}/${g.out}"
+    let previous = match stat(out)? { .Some(s) => s.kind is .Dir, .None => false }
+    if g.mode == "build" && (try std.sys.Fs.rename("$stage/stamp", "${g.project}/${g.stamp}")) is .Err(_) {
+        fail error("publish", "Could not install the build stamp.")
+    }
+    if previous && (try std.sys.Fs.rename(out, "$stage/old")) is .Err(_) {
+        fail error("publish", "Could not install the web bundle.")
+    }
+    // A writer may have added files during compilation. Check what we actually
+    // moved before allowing cleanup to discard the previous directory.
+    let checked = try { if previous { check_bundle("$stage/old")? } }
+    let installed = checked is .Ok(_) && (try std.sys.Fs.rename("$stage/game", out)) is .Ok(_)
+    if !installed || (html && (try std.sys.Fs.rename("$stage/game.html", "$out.html")) is .Err(_)) {
+        let restored = !installed || (try std.sys.Fs.rename(out, "$stage/game")) is .Ok(_)
+        if previous && restored {
+            restored = (try stat(out)) is .Ok(.None) && (try std.sys.Fs.rename("$stage/old", out)) is .Ok(_)
+        }
+        if !restored { std.sys.Stdio.eprintln("build-web: could not put back the previous web bundle; kept $stage") }
+        if restored { checked? }
+        let what = if installed { "offline page" } else { "web bundle" }
+        fail Fail { code: "publish", says: "Could not install the $what.", keep: !restored }
+    }
+    let page = if html { "\"${g.out}.html\"" } else { "null".clone() }
+    let sum = if html { "\"$hash\"" } else { "null".clone() }
+    "{\"mode\":\"${g.mode}\",\"directory\":\"${g.out}\",\"html\":$page,\"htmlSha256\":$sum}"
+}
+fn pack(g: Game, stage: str, stamp: str, w: std.sys.SignalWatcher) -> str needs { std.sys.Host } fails { Fail } {
+    let wasm = "${g.project}/${g.wasm}"
+    let _ = run(w, g.engine, "${g.project}/build/b3d-pack", [wasm.clone(), g.scene.clone(), "$stage/game", g.title.clone()], "pack")?
+    let after = try { signature(g, inputs(g)?)? } catch { _ => fail stale() }
+    if after != stamp || (try std.sys.Fs.read("$stage/game/game.wasm")).ok() != .Some(io(try std.sys.Fs.read(wasm))?) { fail stale() }
+    let html = env("B3D_DIR_ONLY") != "1"
+    let hash = if html { digest("$stage/game.html")? } else { "".clone() }
+    if g.mode == "build" { io(try std.sys.write_text("$stage/stamp", stamp))? }
+    check_signal(w)?
+    publish(g, stage, html, hash)?
+}
+fn build(w: std.sys.SignalWatcher) -> str needs { std.sys.Host } fails { Fail } {
+    let g = game()?
+    for path in ["${g.project}/build", "${g.project}/dist"] {
+        if stat(path)? is .Some(s) && s.kind is .Symlink { fail error("collision", "Refusing a symlink at a web build output.") }
+        io(try std.sys.Fs.make_dir_all(path))?
+    }
+    let lock = match try std.sys.Fs.try_lock_path("${g.project}/build/web") {
+        .Ok(.Some(l)) => l
+        .Ok(.None) => fail error("busy", "Another web build is running in this workspace.")
+        .Err(_) => fail build_error()
+    }
+    defer std.sys.Fs.Lock.release(move lock)
+    check_outputs(g)?
+    if g.mode == "build" { let _ = run(w, g.project, "blood", ["pkg", "fetch"], "fetch")? }
+    let before = try { inputs(g)? } catch { _ => fail error("inputs", "Could not fingerprint the web build inputs.") }
+    if g.mode == "build" { compile(g, w)? }
+    let stamp = signature(g, before)?
+    if g.mode == "repack" && (try std.sys.Fs.read_text("${g.project}/${g.stamp}")).ok() != .Some(stamp.clone()) { fail stale() }
+    let stage = stage_dir(g)?
+    let result = try pack(g, stage, stamp, w)
+    let keep = match result { .Err(f) => f.keep, .Ok(_) => false }
+    if !keep && (try std.sys.Fs.remove_tree(stage)) is .Err(_) { std.sys.Stdio.eprintln("build-web: could not clean up $stage") }
+    result?
+}
+fn execute() -> str needs { std.sys.Host } fails { Fail } {
+    let signals = [std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup].to_vec()
+    let w = try { std.sys.Signals.open(signals)? } catch { _ => fail build_error() }
+    let result = try build(w)
+    let _ = try std.sys.Signals.close(w)
+    result?
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let result = try execute()
+        let line = match result {
+            .Ok(s) => s.clone()
+            .Err(f) => if f.raw != "" { f.raw.clone() } else { "{\"error\":{\"code\":\"${f.code}\",\"says\":\"${f.says}\",\"hint\":\"${f.hint}\"}}" }
+        }
+        let _ = try std.sys.Stdio.write_out(std.bytes.of_str("$line\n"))
+        if result is .Ok(_) { 0 } else { 1 }
+    }
+}

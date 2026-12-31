@@ -1,5 +1,73 @@
-/// JavaScript that `capture` runs inside the page to measure speed and memory.
+/// The page measures WebGL and animation callbacks. Blood builds the profile.
 namespace b3d
+
+priv fn frame_ms(x: f64) -> std.json.Value { std.json.Value.from_f64((x * 1000.0).round() / 1000.0) }
+
+priv fn timings(samples: [f64]) -> std.json.Value {
+    let n = samples.len()
+    if n == 0 { return .Null }
+    let sorted = samples.to_vec()
+    sorted.sort_by(|a,b| if a < b { .Less } else if a > b { .Greater } else { .Equal })
+    let sum = 0.0f64
+    for x in sorted { sum += x }
+    obj().put("n", count(n)).put("p50", frame_ms(sorted[n/2])).put("p95", frame_ms(sorted[n*95/100]))
+        .put("p99", frame_ms(sorted[n*99/100])).put("mean", frame_ms(sum/n.to_f64())).done()
+}
+
+priv fn samples(v: std.json.Value) -> Vec<f64> fails { Fault } {
+    let out: Vec<f64> = []
+    for x in items(v) {
+        let .Some(ms) = x.as_f64() else { fail play_failed("Invalid frame time") }
+        out.push(ms)
+    }
+    out
+}
+
+/// CPU, GPU and animation intervals share a frame index. Missing timer queries
+/// form a suffix; never attribute the last measured frame to a later preset.
+fn profile_report(raw: std.json.Value, frames: u64) -> std.json.Value fails { Fault } {
+    let raf = samples(at(raw, "raf"))?
+    let cpu = samples(at(raw, "submit"))?
+    let gpu = samples(at(raw, "moving"))?
+    if frames == 0 || raf.len() != frames || cpu.len() != frames || gpu.len() > frames {
+        fail play_failed("Incomplete browser frame sample")
+    }
+    let (worst, slow, slower) = (0u64, 0u64, 0u64)
+    for i in 0..frames {
+        if raf[i] > raf[worst] { worst = i }
+        if raf[i] > 16.7 { slow += 1 }
+        if raf[i] > 33.3 { slower += 1 }
+    }
+    let report = obj().put("over16_7", count(slow)).put("over33_3", count(slower))
+        .put("worst", obj().put("index", count(worst)).put("intervalMs", frame_ms(raf[worst])).put("submitMs", frame_ms(cpu[worst])).done())
+        .put("animationMs", timings(raf)).put("motionCpuMs", timings(cpu)).put("motionGpuMs", timings(gpu))
+    if at(raw, "still") is .Object { keys, values } {
+        for i in 0..keys.len() { report = (move report).put(keys.get(i), timings(samples(values.get(i))?)) }
+        let passes = obj()
+        if at(raw, "passes") is .Object { keys: names, values: times } {
+            for i in 0..names.len() { passes = (move passes).put(names.get(i), timings(samples(times.get(i))?)) }
+        }
+        report = (move report).put("passMs", passes.done())
+    }
+    if at(raw, "sizes").is_array() {
+        let sizes = items(at(raw, "sizes"))
+        if sizes.len() != frames { fail play_failed("Incomplete browser target sample") }
+        let segments: Vec<std.json.Value> = []
+        let start = 0u64
+        while start < frames {
+            let end = start + 1
+            while end < frames && sizes[end] == sizes[start] { end += 1 }
+            if !sizes[start].is_null() {
+                segments.push(joined(sizes[start], obj().put("start", count(start))
+                    .put("animationMs", timings(raf[start..end])).put("cpuMs", timings(cpu[start..end]))
+                    .put("gpuMs", timings(gpu[std.num.min(start,gpu.len())..std.num.min(end,gpu.len())])).done()))
+            }
+            start = end
+        }
+        report = (move report).put("pacing", list(move segments))
+    }
+    joined(at(raw, "info"), report.done())
+}
 
 // Live allocations, not total uploads. The host uses RGBA8, RGB11/11/10, RG16F, D24 and D24S8
 // (estimate 4 B/pixel each), except R8 clouds, RGBA16F and the RGBA32F joint palette.
@@ -52,17 +120,10 @@ const PROFILE: str = r##"async function profile({ count, passes, live, pace }) {
   const fence = () => gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pixel);
   let stamp;
   const next = () => new Promise(r => requestAnimationFrame(ts => { stamp = ts; r(performance.now()); }));
-  const stats = samples => {
-    if (!samples.length) return null;
-    samples.sort((a,b) => a-b);
-    const pct = p => +samples[Math.floor(samples.length * p)].toFixed(3);
-    return { n: samples.length, p50: pct(.5), p95: pct(.95), p99: pct(.99),
-      mean: +(samples.reduce((a,b) => a+b,0)/samples.length).toFixed(3) };
-  };
   b.view?.("lit");
   const mode = live ? "live" : "one-tick";
   const startTick = b.tell().tick;
-  const frozen = pace ? {} : await measureStill();
+  const { still, passSamples, ...frozen } = pace ? {} : await measureStill();
   if (pace) for (let i = 0; i < 18; ++i) { b.advance(0,true); await next(); }
 
   async function collect(queue, add) {
@@ -121,15 +182,15 @@ const PROFILE: str = r##"async function profile({ count, passes, live, pace }) {
     const disjoint = !await collect(queries, (_,ms) => gpu.push(ms));
     if (disjoint) gpu.length = 0;
     for (const q of queries) gl.deleteQuery(q);
-    const passMs = passes && timer ? await measurePasses() : {};
-    return { bytes, calls, draws, triangles, cpuMs: stats(cpu), readbackMs: stats(wall),
-      gpuMs: stats(gpu), passMs, disjoint, missedQueries: queries.length };
+    const passSamples = passes && timer ? await measurePasses() : {};
+    return { bytes, calls, draws, triangles, still: { cpuMs: cpu, readbackMs: wall, gpuMs: gpu },
+      passSamples, disjoint, missedQueries: queries.length };
   }
 
   // Time program groups on separate draws, never nesting elapsed queries.
   // Per-pass numbers include transitions and should not be summed as a frame time.
   async function measurePasses() {
-    const queue = [], samples = {}, passMs = {};
+    const queue = [], samples = {};
     const use = gl.useProgram.bind(gl), bind = gl.bindFramebuffer.bind(gl);
     let group, target, frame;
     gl.bindFramebuffer = (kind, fb) => {
@@ -165,14 +226,13 @@ const PROFILE: str = r##"async function profile({ count, passes, live, pace }) {
       samples[q.stage] ??= Array(n).fill(0);
       samples[q.stage][q.frame] += ms;
     });
-    if (valid && !queue.length) for (const [key, samplesMs] of Object.entries(samples)) passMs[key] = stats(samplesMs);
     for (const q of queue) gl.deleteQuery(q);
-    return passMs;
+    return valid && !queue.length ? samples : {};
   }
 
   // Time animation separately. The default advances one tick per draw, even
   // on a slow renderer. --live exercises real pacing, including Auto changes.
-  const targets = b.targets?.(), segments = [];
+  const targets = b.targets?.(), sizes = live ? [] : undefined;
   // Read the next set of queries only after the animation. A fence
   // between these frames would measure the stall as well as the game.
   const motion = [], moving = [], submit = [], raf = [];
@@ -195,27 +255,15 @@ const PROFILE: str = r##"async function profile({ count, passes, live, pace }) {
     const now = await next();
     if (i >= 6) {
       raf.push(now - prev);
-      if (t?.[1] && t[2]) {
-        const last = segments.at(-1);
-        if (last?.shadow !== t[1][0] || last.scene[0] !== t[2][0] || last.scene[1] !== t[2][1]) {
-          segments.push({ start: i - 6, scene: t[2], shadow: t[1][0], samples: [] });
-        }
-        segments.at(-1).samples.push(now - prev);
-      }
+      if (live) sizes.push(t?.[1] && t[2] ? { scene: t[2], shadow: t[1][0] } : null);
     }
     prev = now;
   }
   const motionDisjoint = !await collect(motion, (_,ms) => moving.push(ms));
   if (motionDisjoint) moving.length = 0;
   for (const q of motion) gl.deleteQuery(q);
-  const pacing = live ? segments.map(({ samples, ...v }) => ({ ...v, animationMs: stats(samples),
-    cpuMs: stats(submit.slice(v.start, v.start + samples.length)),
-    gpuMs: stats(moving.slice(v.start, v.start + samples.length)) })) : undefined;
   const end = b.tell();
-  const worst = raf.reduce((a,v,i) => v > raf[a] ? i : a, 0);
-  return { ...frozen, mode, queryFree: pace, targets, pacing, startTick, endTick: end.tick, tickEmaMs: end.tick_ms,
-    warmup: { still: 18, moving: 6 }, over16_7: raf.filter(n => n > 16.7).length, over33_3: raf.filter(n => n > 33.3).length,
-    worst: { index: worst, intervalMs: +raf[worst].toFixed(3), submitMs: +submit[worst].toFixed(3) },
-    motionGpuMs: stats(moving), motionCpuMs: stats(submit), motionDisjoint, missedMotionQueries: motion.length,
-    animationMs: stats(raf) };
+  return { raf, submit, moving, sizes, still, passes: passSamples, info: {
+    ...frozen, mode, queryFree: pace, targets, startTick, endTick: end.tick, tickEmaMs: end.tick_ms,
+    warmup: { still: 18, moving: 6 }, motionDisjoint, missedMotionQueries: motion.length } };
 }"##

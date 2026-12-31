@@ -34,10 +34,20 @@ pub impl b3d.Game for Play {
 
     fn tick(mut g: Play, mut s: b3d.Stage, i: b3d.Input) {
         if i.hit('r') { g.again(mut s) }
+        // Keep the four gems in view when the phone rotates.
+        let cam = g.first.camera
+        s.scene.camera.eye = if i.aspect >= 1.5 { cam.eye }
+            else { cam.target.add(cam.eye.sub(cam.target).scale(1.5 / i.aspect.max(0.1))) }
         if g.phase == .Play {
             let x: f32 = (if i.down('d') || i.down(b3d.RIGHT) { 1.0 } else { 0.0 }) - (if i.down('a') || i.down(b3d.LEFT) { 1.0 } else { 0.0 })
             let z: f32 = (if i.down('s') || i.down(b3d.DOWN) { 1.0 } else { 0.0 }) - (if i.down('w') || i.down(b3d.UP) { 1.0 } else { 0.0 })
             let way = math.Vec3.new(x, 0.0, z).normalize_or_zero()
+            if way == math.Vec3.ZERO && i.left_down() {
+                if i.ground(s.scene.camera, s.scene.floor.height) is .Some(point) {
+                    let to = point.sub(g.walker.at)
+                    if to.length() > SPEED / 60.0 { way = to.normalize_or_zero() }
+                }
+            }
             g.walker.walk(s.walls, s.scene.floor, way.scale(SPEED / 60.0))
             if way != math.Vec3.ZERO {
                 let turn = (std.f32.atan2(way.x, way.z) * 57.29578 - g.heading + 540.0) % 360.0 - 180.0
@@ -61,8 +71,9 @@ pub impl b3d.Game for Play {
         s.scene.nodes[g.hero].rotation = math.Vec3.new(0.0, g.heading, 0.0)
         s.scene.nodes[g.hero].hidden = g.phase == .Lost
         s.scene.nodes[g.hunter].position = g.chaser.at
-        s.hud = b3d.Hud { stats: [b3d.HudStat { text: "${g.got}/$GEMS" }], hint: "WASD" }
+        s.hud = b3d.Hud { stats: [b3d.HudStat { text: "${g.got}/$GEMS" }], hint: "Hold to run · WASD or arrows" }
         if g.phase != .Play {
+            s.hud.hint = ""
             s.hud.menu_title = if g.phase == .Won { "Victory" } else { "Caught" }
             s.hud.menu = [b3d.HudButton { key: 'r', label: "Play again" }]
         }

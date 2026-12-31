@@ -2,14 +2,14 @@
 
 Use Linux with [the build prerequisites](../README.md#build-from-source). Run from the
 engine checkout. Keep the compiler at the version in `workspace.blood`.
-Use a new output directory for each baseline. `tests/test_verify.py` checks
+Use a new output directory for each baseline. `verify_tests.blood` checks
 workspace membership, game targets and Blood pins. The core tool table test
 checks the shared CLI/MCP command names. See [scope rules](../AGENTS.md).
 
 ## GitHub Actions
 
 Push the branch and open a PR. The engine tests, external game build and
-CLI/MCP replay, Starter pixels, Studio smoke and lint run in parallel.
+CLI/MCP replay, Starter pixels and lint run in parallel.
 For extended checks, choose **Actions → CI → Run workflow** on the branch
 or use `gh workflow run ci.yml --ref BRANCH`. Opening a PR with a title
 starting with `[extended]` selects the same checks. This also runs the external
@@ -38,7 +38,7 @@ error; documentation-only changes print `none`.
 | --- | --- |
 | `app/` | App Blood tests and CLI/MCP replay |
 | `games/` | Example Blood tests; Starter also selects template and smoke |
-| `web/`, `pack/`, frame capture, comparison or renderer tests and their shared scenes | Starter smoke |
+| `web/`, `pack/`, web builds, frame comparison or WebGL tests | Starter smoke and web build checks |
 | `tests/quality/` | Auto model |
 | Project generator or its tests | Template tests |
 | Core, workspace or other inputs | All Blood tests, model, selection, template, replay and smoke |
@@ -59,7 +59,14 @@ driver. Every other run leaves them out with `--skip-tag program`. After a
 build, one can run alone: `tools/build.sh test core/ -k "the lens keeps"`.
 Set `B3D` to test another binary.
 
-`tools/verify --smoke` builds a fresh offline Starter and runs six
+`tools/verify --smoke` checks [WebGL attachment and texture choices](../web/src/gpu_tests.blood)
+on the Blood VM (the browser package links for Wasm), tests [web build and rollback](../core/src/build_web_tests.blood),
+builds a fresh offline Starter and plays it with [touch input](../core/src/host_tests.blood)
+in Chrome's 390×844 and 844×390 mobile emulation. The test drags across all four
+gems and taps Play again. This covers browser input and layout. Phone performance
+and compatibility need separate device tests. Smoke checks audio on page hide
+and WebGL context loss, mixes synthetic samples and procedural effects on an
+offline audio clock, and runs six
 [renderer tests](../core/src/webgl_tests.blood): one missing draw at tick 11
 with unchanged pose, matching the omitted actor across captures, and
 refusing a stale frame on failed relighting, checking one application
@@ -106,7 +113,7 @@ nonzero. To compare with a base, save its report outside both checkouts:
 
 ```sh
 # On the base revision; Blood exits 1 when it reports warnings.
-tools/build.sh lint --json core/ app/ cli/ web/ pack/ games/ studio/ > ../base-lint.json
+tools/build.sh lint --json core/ app/ cli/ web/ pack/ games/ > ../base-lint.json
 # In the candidate checkout, supply the path to that report.
 tools/verify --lint ../base-lint.json
 ```
@@ -118,7 +125,7 @@ test merge with its first parent. On main and across toolchain changes
 it reports only the current findings. Warnings do not block a merge.
 
 For audio and WebGL event ordering, see the optional
-[TLA+ model and Tear reproducer](../tests/lifecycle/README.md).
+[TLA+ model](../tests/lifecycle/README.md).
 
 ## No graphics device
 
@@ -128,19 +135,17 @@ consumer's browser checks. Run lint and the full renderer suite separately.
 
 ```sh
 tools/build.sh check
-python3 tests/test_verify.py
+tools/build.sh test core/src/verify_tests.blood
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test --skip-tag program
 tools/verify --model
-python3 tests/test_anim_studio.py
-bash -n tools/blood-studio.sh
-python3 tests/test_new_game.py
-python3 tests/verify_consumer.py
+tools/build.sh test core/src/new_game_tests.blood
+BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_tests.blood --timeout 900
 ```
 
 These are the headless CI checks. Check the number of executed tests.
 A narrow Blood selection can miss callers. The first two commands
 need no native SDK. The consumer test needs native build tools, X11
-headers, `wasm-ld`, Git, Python 3.11+ and access to the pinned downloads.
+headers, `wasm-ld`, Git and access to the pinned downloads.
 It [registers the MCP server](mcp.md) for four clients in the new game,
 upgrades an older entry and calls the registered command with full and
 read-only access. `--browser` plays the game in Chrome through `play`.
@@ -149,7 +154,8 @@ The consumer test seeds a submodule from **committed HEAD** in a new
 directory outside the checkout. Commit changes you want to exercise there.
 It checks the gitlink and lock, compiles the scene tools and both game
 hosts, and verifies CLI and MCP agreement on validation and a rejected
-edit. It creates a GLB, adds it to the game, plays a native win and
+edit. It creates a GLB, checks that saved copies of the scene still
+reference that model through relative, absolute and linked paths, plays a native win and
 decodes the offline bundle to compare the compiled Wasm, scene and asset
 with their directory counterparts. Browser execution is a
 separate check. No downstream repository participates in CI.
@@ -197,23 +203,24 @@ for target in blood-3d lamplighter sunfin tempest; do
   B3D_TARGET="$target" tools/build.sh || exit 1
 done
 tools/verify --program
-python3 -m unittest discover -s tests -v
+tools/build.sh test core/src/window_tests.blood --timeout 600
 ```
 
-`play`, `capture` and the browser tests need only Chrome or Chromium. Set
-`B3D_CHROME` to choose the executable. Use a Python environment
-with NumPy and Pillow for image comparison. Desktop Chrome can use
+`play`, `capture` and the browser tests use Chrome or Chromium. Set
+`B3D_CHROME` to choose the executable. The live and shared browser tests
+also use Xvfb and xdotool. Desktop Chrome can use
 `B3D_HEADED=1` with a display. Headless defaults to SwiftShader.
 Record the renderer from the report when comparing runs.
 
 ```sh
 tools/verify --webgl
 tools/verify --host
-python3 tests/verify_consumer.py --browser
+BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blood --tag consumer_play --timeout 900
 ```
 
-`--browser play`, `explore`, `live`, `share`, `trace` or `host` runs one part of
-the browser checks without the headless ones, as CI does. Plain `--browser` runs everything.
+Replace `consumer_play` with `consumer_explore`, `consumer_live`, `consumer_share`,
+`consumer_trace` or `consumer_host` for the other CI jobs. Each builds a fresh
+external game. `tools/verify --pre-pr --browser` runs all six plus the headless checks and smoke.
 
 For changes to sprites, also run the [Sunfin checks](sprites.md#sunfin).
 They cover a standalone 2D canvas and a mixed 3D/sprite frame, including
@@ -230,9 +237,11 @@ the first draw after a WebGL context reset.
   and the host mixer with synthetic PCM. Tempest compares a strike with
   native. The renderer suite uses small
   generated scenes and the starter Wasm to sample the displayed pixels.
-- `--browser` first compares the generated game with native at five
+- `consumer_play` compares the generated game with native at five
   offsets. It also checks that a state-only run cannot reuse old PNGs.
-  Then it uses [a small fixture](../tests/probe.blood) with the same
+  `consumer_trace` and `consumer_host` use [a small fixture](../tests/probe.blood)
+  with a generated `focus.wav` and `sounds/manifest.json` from
+  [the consumer setup](../core/src/consumer_browser_tests.blood) and the same
   public entry points. A button changes focus. A pointer projected onto
   the deck creates a shock wave and a checkpoint. The test uses the
   real scene, a generated textured GLB, lights, a silhouette and water.
@@ -253,7 +262,7 @@ the first draw after a WebGL context reset.
 The [`walk`, `turn` and `live` tests](../core/src/host_tests.blood) follow the
 walker on the screen. To review their pictures, set `B3D_SMOKE_DIR` to a fresh
 directory and inspect `walk/walk-00.png` through `walk-16.png`.
-The test holds D for 12 steps and releases for four. A walker moving 3.4 m/s
+The test holds Right Arrow for 12 steps and releases for four. A walker moving 3.4 m/s
 at 60 Hz travels 0.680 m. The opening camera projects that to about 65 pixels
 at 1280×720, High, DPR 1. The X position of the left crate should stay fixed.
 The phase, reported XZ, orange capsule in the composited PNG and its signed
