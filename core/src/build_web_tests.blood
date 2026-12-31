@@ -53,17 +53,6 @@ printf scene > "$out/scene.json"
 if [[ ${B3D_DIR_ONLY:-0} != 1 ]]; then
   printf page:%s "${BW_PAGE_TAG:-v1}" > "${out}.html"
 fi
-if [[ ${BW_PUBLISH_SIGNAL:-0} == 1 ]]; then
-  target=$PPID
-  stage=$(dirname "$out")
-  (
-    while [[ ! -e "$stage/stamp" ]]; do :; done
-    while [[ -e "$stage/stamp" ]]; do :; done
-    if kill -s TERM "$target" 2>/dev/null; then
-      printf sent > "$BW_STATE/sig.sent"
-    fi
-  ) >/dev/null 2>&1 &
-fi
 case ${BW_SABOTAGE:-} in
   page_dir)
     rm -rf "${BW_DEST}.html"
@@ -87,7 +76,7 @@ PACK
 fi
 if [[ $1 == run ]]; then
   shift
-  exec REAL_BLOOD run "$@"
+  exec "$BW_COMPILER" run "$@"
 fi
 exit 2
 "##
@@ -138,7 +127,7 @@ fn bw_bench() -> BwBench needs { std.sys.Host } fails { std.sys.IoError } {
     let _ = std.sys.Fs.copy_file("tools/build-web.sh", "$dir/tools/build-web.sh")?
     let _ = std.sys.Fs.copy_file("tools/build-web.blood", "$dir/tools/build-web.blood")?
     let real = std.sys.which("blood", .AllowScripts) ?? "blood".clone()
-    bw_write("$dir/bin/blood", BW_FAKE.replace("REAL_BLOOD", real))?
+    bw_write("$dir/bin/blood", BW_FAKE)?
     let _ = bw_tool("/bin/chmod", ["+x", "$dir/tools/build-web.sh", "$dir/bin/blood"])?
     bw_write("$dir/scene.json", "scene\n")?
     bw_write("$dir/x.blood", "namespace game_web\n")?
@@ -152,6 +141,7 @@ fn bw_bench() -> BwBench needs { std.sys.Host } fails { std.sys.IoError } {
     vars.insert("PATH", "$dir/bin:${vars.lookup("PATH") ?? ""}")
     vars.insert("B3D_ENGINE", dir.clone())
     vars.insert("BW_STATE", dir.clone())
+    vars.insert("BW_COMPILER", real)
     vars.insert("BLOOD_NO_VERDICT_CACHE", "1")
     vars.insert("BLOOD_3D_NO_LOG", "1")
     BwBench { dir, vars }
@@ -369,6 +359,8 @@ test "bw: build, repack and directory-only" {
             b.has(rel)?
         }
         let page = bw_text("${b.dir}/dist/game.html")?
+        let outside = b.call(["--repack", "game_web", "scene.json", "game"], [], "${b.dir}/bin")?
+        std.test.assert_msg(outside.code == 0 && word(bw_json(outside.out), "mode") == "repack", "${outside.out}${outside.err}")
         let repacked = bw_json(b.bw(
             ["--repack", "game_web", "scene.json", "game", "Test"],
             "",
@@ -403,6 +395,7 @@ test "bw: names, collisions, busy, lock and errors" {
         assert(bw_code_of(bw_json(b.call(["a", "b"])?.out)) == "usage")
         assert(bw_code_of(bw_json(b.call(["pkg", "scene.json", "-bad"])?.out)) == "bad_name")
         assert(bw_code_of(bw_json(b.call(["bad pkg", "scene.json", "game"])?.out)) == "bad_name")
+        assert(bw_code_of(bw_json(b.call(["1game", "scene.json", "game"])?.out)) == "bad_name")
         assert(bw_code_of(bw_json(b.call(["--project", "game_web", "scene.json", "game"])?.out)) == "workspace")
         let o = b.bw(["game_web", "scene.json", "game", "Test"], "web_build", [("BW_BUILD_FAIL", "1")])?
         assert(o.code == 1)
@@ -551,23 +544,20 @@ test "bw: signal during publication is ignored" {
     provide { std.sys.Host } {
         let b = bw_bench()?
         defer b.clear()
-        let marker = "${b.dir}/sig.sent"
-        let sent = false
-        for _ in 0..20 {
-            if std.sys.Fs.exists(marker.clone())? {
-                std.sys.Fs.remove(marker.clone())?
-            }
-            let child = b.spawn(["game_web", "scene.json", "game", "Test"], [("BW_PUBLISH_SIGNAL", "1")])?
-            let o = child.close()?
-            std.test.assert_msg(bw_code(o.status) == 0, "publication signal changed exit ${bw_code(o.status)}: ${o.stdout} ${o.stderr}")
-            let built = bw_json(o.stdout)
-            std.test.assert_msg(word(built, "mode") == "build", "publication signal changed output ${o.stdout}")
-            if std.sys.Fs.exists(marker.clone())? {
-                sent = true
-                break
-            }
-        }
-        std.test.assert_msg(sent, "signal was not delivered during publication")
+        let _ = b.bw(["game_web", "scene.json", "game"])?
+        // Send TERM in the disposable script just after moving the old bundle.
+        // Waiting for a filesystem event would race the next rename.
+        let path = "${b.dir}/tools/build-web.blood"
+        let script = bw_text(path)?
+        let mark = "    let installed = "
+        assert(script.split(mark).len() == 2)
+        let signal = "    if (try std.sys.Process.kill(std.sys.Process.pid().to_u64(), 15)) is .Err(_) { fail build_error() }"
+        bw_write(path, script.replace(mark, "$signal\n$mark"))?
+        let o = b.bw(["game_web", "scene.json", "game"], "", [("BW_PAGE_TAG", "v2")])?
+        assert(word(bw_json(o.out), "mode") == "build")
+        assert(bw_text("${b.dir}/dist/game.html")? == "page:v2")
+        b.has("dist/game/game.wasm")?
+        b.stages()?
     }
 }
 

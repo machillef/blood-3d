@@ -60,7 +60,10 @@ find_wgpu() {
 }
 if (( $# )); then
   # Native tests load the library from the package cache. A workspace without the app package has none.
-  if find_wgpu 2>/dev/null; then export LD_LIBRARY_PATH="${wgpu_lib%/*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"; fi
+  if [[ $1 == test && -f $engine/app/package.blood ]]; then
+    find_wgpu
+    export LD_LIBRARY_PATH="${wgpu_lib%/*}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
   exec "${cap[@]}" blood "$@"
 fi
 find_wgpu

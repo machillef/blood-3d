@@ -66,7 +66,7 @@ jobs:
             sudo apt-get install -y lld libx11-dev
           fi
       - name: Check CLI/MCP replay, project installation and a standalone game
-        run: python3 tests/verify_consumer.py
+        run: BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_tests.blood --timeout 900
   browser:
     if: &extended github.event_name == 'workflow_dispatch' || startsWith(github.event.pull_request.title, '[extended]')
     runs-on: ubuntu-latest
@@ -82,17 +82,13 @@ jobs:
       - *objects
       - *build-deps
       - &browser-deps
-        name: Install browser dependencies
-        run: |
-          python3 -m venv "$RUNNER_TEMP/images"
-          "$RUNNER_TEMP/images/bin/pip" install numpy==2.3.5 Pillow==12.1.1
-          echo "$RUNNER_TEMP/images/bin" >> "$GITHUB_PATH"
-          echo "B3D_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
+        name: Locate Chrome
+        run: echo "B3D_CHROME=$(command -v google-chrome)" >> "$GITHUB_ENV"
       - name: Install a virtual screen and its player
         if: matrix.part == 'live' || matrix.part == 'share'
         run: sudo apt-get install -y xvfb xdotool
       - name: Play the standalone game in Chrome on SwiftShader
-        run: python3 tests/verify_consumer.py --browser ${{ matrix.part }}
+        run: BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/consumer_browser_tests.blood --tag consumer_${{ matrix.part }} --timeout 900
   native:
     if: *extended
     runs-on: ubuntu-latest
@@ -120,7 +116,7 @@ jobs:
           done
       - name: Check the built program on Vulkan
         if: matrix.part == 'program'
-        run: BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/ app/ --tag program --skip-tag webgl --skip-tag host --skip-tag probe --skip-tag window --skip-tag verify --skip-tag new_game --skip-tag consumer --timeout 600
+        run: BLOOD_JOBS=2 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/ app/ --tag program --skip-tag webgl --skip-tag host --skip-tag probe --skip-tag window --skip-tag verify --skip-tag new_game --skip-tag consumer --skip-tag consumer_browser --skip-tag build_web --timeout 600
       - name: Check windows on X11 and Vulkan
         if: matrix.part == 'windows'
         run: BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test core/src/window_tests.blood --timeout 600

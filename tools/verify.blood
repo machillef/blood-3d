@@ -85,7 +85,8 @@ fn checks_for(path: str) -> Vec<str> {
     if path.starts_with("tests/quality/") { return ["model"] }
     match path {
         "" | "README.md" | "LICENSE" | "AGENTS.md" | "CLAUDE.md" | "GEMINI.md" => []
-        "tools/compare-frames.py" | "tools/compare-frames.sh" | "core/src/compare_frames.blood" | "pack/src/compare_frames.blood" | "tests/test_program.py" | "core/src/webgl_tests.blood" => ["smoke"]
+        "tools/compare-frames.sh" | "core/src/compare_frames.blood" | "core/src/webgl_tests.blood" => ["smoke"]
+        "tools/build-web.sh" | "tools/build-web.blood" | "core/src/build_web_tests.blood" => ["smoke"]
         "tools/new-game.sh" | "tools/new-game.blood" | "core/src/new_game_tests.blood" => ["template"]
         // Core is shared by both hosts. Be conservative for unknown inputs too.
         _ => ["blood", "model", "replay", "selection", "smoke", "template"]
@@ -271,13 +272,17 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
         let targets: Vec<str> = if checks.contains("program") { ["blood-3d", "lamplighter"] } else { ["blood-3d"] }
         for target in targets { checked("tools/build.sh", [], root, with_env(env, "B3D_TARGET", target.clone()))? }
         let _ = env.remove("B3D")
-        let tests: Vec<str> = if checks.contains("program") { ["core/", "app/", "--tag", "program", "--skip-tag", "webgl", "--skip-tag", "host", "--skip-tag", "probe", "--skip-tag", "window", "--skip-tag", "verify", "--skip-tag", "new_game", "--skip-tag", "consumer", "--timeout", "600"] } else { ["core/src/doors_tests.blood", "-k", "program: sequence"] }
+        let tests: Vec<str> = if checks.contains("program") {
+            ["core/", "app/", "--tag", "program", "--skip-tag", "webgl", "--skip-tag", "host", "--skip-tag", "probe",
+             "--skip-tag", "window", "--skip-tag", "verify", "--skip-tag", "new_game", "--skip-tag", "consumer",
+             "--skip-tag", "consumer_browser", "--skip-tag", "build_web", "--timeout", "600"]
+        } else { ["core/src/doors_tests.blood", "-k", "program: sequence"] }
         blood_tests(root, tests, env)?
     }
     if has_any(checks, ["smoke", "webgl"]) {
         let _ = env.remove("B3D_DIR_ONLY")
         let (code, raw) = run("tools/build-web.sh", ["starter_web", "games/starter/scene.json", "starter"], root, env, true)?
-        if code != 0 { fail Fail { says: "tools/build-web.sh failed (exit $code)" } }
+        if code != 0 { fail Fail { says: "tools/build-web.sh failed (exit $code): $raw" } }
         let bundle = try { std.json.decode<Bundle>(raw)? } catch { e => fail Fail { says: "invalid build-web output: $e" } }
         let bytes = try { std.sys.Fs.read("$root/dist/starter.html")? } catch { std.sys.IoError { path, .. } => fail Fail { says: "cannot read $path" } }
         let digest = std.enc.hex_str(std.crypto.sha256(bytes))
@@ -286,6 +291,7 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
         if !checks.contains("replay") { checked("tools/build.sh", [], root, with_env(env, "B3D_TARGET", "blood-3d"))? }
         if env.get_view("BLOOD_JOBS").is_none() { env.insert("BLOOD_JOBS", "2") }
         blood_tests(root, ["core/src/webgl_tests.blood", "--tag", if checks.contains("webgl") { "webgl" } else { "smoke" }, "--timeout", "600"], env)?
+        if checks.contains("smoke") { blood_tests(root, ["core/src/build_web_tests.blood", "--timeout", "600"], env)? }
     }
     if checks.contains("host") {
         let _ = env.remove("B3D_DIR_ONLY")
@@ -295,8 +301,12 @@ fn run_tool() -> u8 needs { std.sys.Host } fails { Fail } {
         blood_tests(root, ["core/src/host_tests.blood", "--tag", "host", "--timeout", "600"], env)?
     }
     if o.mode == "pre-pr" {
-        let args: Vec<str> = if o.browser { ["tests/verify_consumer.py", "--browser"] } else { ["tests/verify_consumer.py"] }
-        checked("python3", args, root, env)?
+        blood_tests(root, ["core/src/consumer_tests.blood", "--timeout", "900"], env)?
+        if o.browser {
+            for part in ["play", "explore", "live", "share", "trace", "host"] {
+                blood_tests(root, ["core/src/consumer_browser_tests.blood", "--tag", "consumer_$part", "--timeout", "900"], env)?
+            }
+        }
     }
     0
 }

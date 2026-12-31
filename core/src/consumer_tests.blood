@@ -1,5 +1,5 @@
 /// Build the current Git commit as a dependency, outside the engine tree.
-/// The browser parts of tests/verify_consumer.py live elsewhere. Every test here has the tags "program" and "consumer".
+/// See consumer_browser_tests.blood for the Chrome scenarios.
 namespace b3d
 struct ConsumerBench {
     root: str,
@@ -488,6 +488,27 @@ fn consumer_round_trip(b: ConsumerBench) -> std.json.Value needs { std.sys.Fs, s
     let _ = b.expect("${b.dir}/build.sh", ["web"])?
     won
 }
+fn consumer_save(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
+    // A different, valid GLB at the old relative path would pass validation.
+    let copy = "${b.folder}/copy"
+    let scene = "game/scene.json"
+    let _ = b.cli(["export", scene.clone(), "--out", "../copy/game/marker.glb"])?
+    std.sys.Fs.make_dir_all("$copy/deep")?
+    std.sys.Fs.symlink("$copy/deep", "${b.dir}/build/linked")?
+    let original = b.cli(["inspect", scene.clone(), "--node", "beacon"])?
+    let marker = std.sys.Fs.resolve("${b.dir}/game/marker.glb")?
+    let _ = b.cli(["save", scene.clone(), "--to", "../copy/relative.json"])?
+    let _ = b.call("save", obj().put("scene", text(scene)).put("to", text("$copy/absolute.json")).done())?
+    let _ = b.cli(["save", scene, "--to", "build/linked/linked.json"])?
+    for saved in ["$copy/relative.json", "$copy/absolute.json", "$copy/deep/linked.json"] {
+        let reopened = b.cli(["inspect", saved.clone(), "--node", "beacon"])?
+        let node = at(reopened, "nodes").at(0) ?? .Null
+        let model = word(at(node, "shape"), "file")
+        let parent = std.path.parent(saved) ?? ""
+        std.test.assert_msg(!model.starts_with("/") && std.sys.Fs.resolve("$parent/$model")? == marker, "$saved: $model")
+        assert(same_json(at(original, "bounds"), at(reopened, "bounds")) && (at(reopened, "triangles").as_u64() ?? 0) > 0)
+    }
+}
 fn consumer_bundle(b: ConsumerBench) needs { std.sys.Fs, std.sys.Process, std.test.Asserts } fails { std.sys.IoError } {
     let html = consumer_text("${b.dir}/dist/probe.html")?
     let marker = "id=\"b3d-bundle\">"
@@ -550,23 +571,7 @@ fn consumer_repack(b: ConsumerBench, lock: [u8]) needs { std.sys.Fs, std.sys.Pro
     let scene_value = js(std.text.from_utf8_lossy(source))
     let sun = merged(at(scene_value, "sun"), obj().put("intensity", std.json.Value.from_f64(4.25)).done())
     std.sys.write_text(scene_path.clone(), merged(scene_value, obj().put("sun", sun).done()).encode())?
-    let shim = "${b.dir}/build/mv"
-    std.sys.write_text(shim.clone(), "#!/bin/bash\nset -e\nif [[ $${2##*/} == \"$$STOP_AT\" && $$FAULT == fail ]]; then exit 1; fi\ncommand -p mv \"$$@\"\nif [[ $${2##*/} == \"$$STOP_AT\" ]]; then kill -s \"$$FAULT\" \"$$PPID\"; fi\n")?
-    let _ = b.expect("/bin/chmod", ["0755", shim.clone()])?
-    let shim_dir = std.path.parent(std.sys.Fs.resolve(shim.clone())?) ?? ""
-    let path = "$shim_dir:${b.vars.get("PATH") ?? ""}"
-    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "game"), ("FAULT", "TERM")])?
-    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "probe"), ("FAULT", "TERM")])?
-    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "game.html"), ("FAULT", "INT")])?
-    b.repack("publish", [("PATH", path.clone()), ("STOP_AT", "game.html"), ("FAULT", "fail")])?
-    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "game"), ("FAULT", "TERM"), ("B3D_DIR_ONLY", "1")])?
-    std.sys.Fs.rename("${b.dir}/dist/probe", "${b.dir}/dist/other")?
-    std.sys.Fs.rename(page.clone(), "${b.dir}/dist/other.html")?
-    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "game"), ("FAULT", "TERM")])?
-    b.repack("interrupted", [("PATH", path.clone()), ("STOP_AT", "game.html"), ("FAULT", "HUP")])?
-    b.repack("publish", [("PATH", path.clone()), ("STOP_AT", "game.html"), ("FAULT", "fail")])?
-    std.sys.Fs.rename("${b.dir}/dist/other", "${b.dir}/dist/probe")?
-    std.sys.Fs.rename("${b.dir}/dist/other.html", page.clone())?
+    // build_web_tests.blood covers cancellation and failed renames.
     b.repack("", [("B3D_DIR_ONLY", "1")])?
     let scene_json = js(consumer_text("${b.dir}/dist/probe/scene.json")?)
     let packed_marker = std.sys.Fs.read("${b.dir}/dist/probe/art/marker.glb")?
@@ -602,6 +607,7 @@ test "consumer: external game, installer, upgrade, replay and repack" {
         consumer_protocol(b)?
         consumer_guide_play(b, head, lock)?
         let _ = consumer_round_trip(b)?
+        consumer_save(b)?
         consumer_bundle(b)?
         consumer_repack(b, lock)?
     }
