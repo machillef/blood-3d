@@ -66,7 +66,7 @@ fn Page.look(mut p: Page, name: str) -> Picture needs { std.sys.Host } fails { F
     match try image.decode(png, image.Caps.default()) { .Ok(i) => Picture { png: i }, .Err(_) => fail play_failed("$name: broken picture") }
 }
 
-enum Play { Starter, Sound, Walk, Turn, Live, Mixer, Lamplighter, Sunstone, Tempest, Sunfin, Mixed, SunfinLive, Probe }
+enum Play { Starter, Touch, Sound, Walk, Turn, Live, Mixer, Lamplighter, Sunstone, Tempest, Sunfin, Mixed, SunfinLive, Probe }
 /// Plays one part. The page must have had no error and no request to the network.
 priv fn in_browser(name: str, path: str, part: Play, binary: str = "") needs { std.sys.Host, std.test.Asserts } fails { std.sys.IoError } {
     let bench = web_bench(name, binary)?
@@ -76,6 +76,7 @@ priv fn in_browser(name: str, path: str, part: Play, binary: str = "") needs { s
         .Ok(p) => {
             let outcome = match part {
                 .Starter => try starter(mut p)
+                .Touch => try touch_starter(mut p)
                 .Sound => try sound_follows(mut p)
                 .Walk => try walk(mut p)
                 .Turn => try turn(mut p)
@@ -139,6 +140,43 @@ priv fn starter(mut p: Page) needs { std.sys.Host } fails { Fault } {
         b.advance(0);
         const after = b.tell(), same = pixels().every((c, i) => c === before[i]);
         check(changed > 80 && rejected && same && state.hash === after.hash && state.tick === after.tick && !gl.getError(), { changed, rejected, same });"##)?
+}
+
+@tag("program")
+@tag("host")
+@tag("smoke")
+test "host: touch alone wins Starter and restarts in both orientations" {
+    provide { std.sys.Host } { in_browser("touch", STARTER, .Touch)? }
+}
+priv fn touch_starter(mut p: Page) needs { std.sys.Host } fails { Fault } {
+    let _ = p.b.call("Emulation.setTouchEmulationEnabled", quoted("{'enabled':true,'maxTouchPoints':1}"))?
+    // Follow the safe route around the crates, independent of the game's picking code.
+    let phones: [(u64, u64, [[u64; 2]; 4]); 2] = [
+        (390, 844, [[89,470],[101,328],[296,328],[311,501]]),
+        (844, 390, [[249,273],[301,73],[552,73],[624,333]])
+    ]
+    for (w, h, route) in phones {
+        let _ = p.b.call("Emulation.setDeviceMetricsOverride", quoted("{'width':$w,'height':$h,'deviceScaleFactor':2,'mobile':true}"))?
+        p.open("#manual")?
+        let _ = p.game(1)?
+        let _ = p.look("board-$w")?
+        let end = quoted("{'type':'touchEnd','touchPoints':[]}")
+        for i in 0..route.len() {
+            let kind = if i == 0 { "touchStart" } else { "touchMove" }
+            let _ = p.b.call("Input.dispatchTouchEvent", quoted("{'type':'$kind','touchPoints':[{'x':${route[i][0]},'y':${route[i][1]}}]}"))?
+            // Chrome may coalesce a move until its next animation frame.
+            let _ = p.run("await frame()")?
+            let state = p.game([61u64, 120, 127, 125][i])?
+            expects(state, "{'gems':${[1u64, 2, 2, 4][i]}}")?
+        }
+        let _ = p.b.call("Input.dispatchTouchEvent", end.clone())?
+        expects(p.game(1)?, "{'phase':'won'}")?
+        let _ = p.look("won-$w")?
+        let button = items(p.centre("#menu-items button")?)
+        let _ = p.b.call("Input.dispatchTouchEvent", quoted("{'type':'touchStart','touchPoints':[{'x':${button[0]},'y':${button[1]}}]}"))?
+        let _ = p.b.call("Input.dispatchTouchEvent", end.clone())?
+        expects(p.game(1)?, "{'phase':'play','gems':0,'at':[0,0,2.5]}")?
+    }
 }
 
 @tag("program")

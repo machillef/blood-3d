@@ -31,6 +31,8 @@ submodule is initialized.
 
 Open `dist/moonrunner.html` directly in desktop Chrome, or run
 `./build/moonrunner` in X11. Collect four gems with WASD or arrows.
+In the browser, hold a finger or the left mouse button on the ground to
+run toward that point. Drag to steer and lift to stop.
 Press R to restart. Run from the game root. To check the game in a
 terminal, use the same keys the test uses.
 

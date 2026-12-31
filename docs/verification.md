@@ -60,7 +60,10 @@ build, one can run alone: `tools/build.sh test core/ -k "the lens keeps"`.
 Set `B3D` to test another binary.
 
 `tools/verify --smoke` tests [web build and rollback](../core/src/build_web_tests.blood),
-builds a fresh offline Starter and runs six
+builds a fresh offline Starter and plays it with [touch input](../core/src/host_tests.blood)
+in Chrome's 390×844 and 844×390 mobile emulation. The test drags across all four
+gems and taps Play again. This covers browser input and layout, not hardware
+performance or compatibility with a specific phone. Smoke also runs six
 [renderer tests](../core/src/webgl_tests.blood): one missing draw at tick 11
 with unchanged pose, matching the omitted actor across captures, and
 refusing a stale frame on failed relighting, checking one application
