@@ -17,9 +17,35 @@ priv fn embed(bytes: [u8], compress: bool) -> str fails { b3d.Fault } {
     base64_bytes(data)?
 }
 
-priv fn basename(path: str) -> str {
+priv struct Asset { source: str, mount: str, bytes: Vec<u8> }
+
+/// Both bundles must use the same mount for every instance of a model.
+priv fn mount_model(mut assets: Vec<Asset>, path: str) -> str needs { std.sys.Fs } fails { b3d.Fault } {
+    for a in assets { if a.source == path { return a.mount.clone() } }
     let parts = path.split("/")
-    parts[parts.len() - 1].clone()
+    let base = parts[parts.len() - 1]
+    let mount = "art/$base"
+    let n: u64 = 1
+    while (for a in assets { if a.mount == mount { break true } } else { false }) {
+        mount = "art/${n}_$base"
+        n += 1
+    }
+    let bytes = try { std.sys.Fs.read(path)? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read model $path" } }
+    assets.push(Asset { source: path.clone(), mount: mount.clone(), bytes })
+    mount
+}
+
+test "a reused model keeps its mount when another folder has the same basename" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/other")?
+        std.sys.Fs.write("/tree.glb", [1u8])?
+        std.sys.Fs.write("/other/tree.glb", [2u8])?
+        let assets: Vec<Asset> = []
+        assert mount_model(mut assets, "/tree.glb")? == "art/tree.glb"
+        assert mount_model(mut assets, "/other/tree.glb")? == "art/1_tree.glb"
+        assert mount_model(mut assets, "/other/tree.glb")? == "art/1_tree.glb"
+        assert assets.len() == 2 && assets[0].bytes == [1u8] && assets[1].bytes == [2u8]
+    }
 }
 
 /// Translate KeyboardEvent.code to the same Input slots as the native window.
@@ -65,41 +91,19 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
     let index_tpl = template.replace("/* GAME HUD */", css.replace("<", "\\3c "))
 
     // Deduplicate all referenced .glb files and rewrite node shape paths to art/<name>.glb
-    let copied_src: Vec<str> = []
-    let copied_mount: Vec<str> = []
-    let copied_bytes: Vec<Vec<u8>> = []
+    let assets: Vec<Asset> = []
     // Opt in independently of the initial view, e.g. for manual relighting.
     let atlas = std.sys.Env.var("B3D_AGX") ?? ""
     if atlas != "" {
         let raw = try { std.sys.Fs.read(atlas)? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read B3D_AGX atlas" } }
         let _ = b3d.agx_pixels(raw)?
-        copied_src.push(atlas.clone())
-        copied_mount.push("art/agx-srgb.png")
-        copied_bytes.push(move raw)
+        assets.push(Asset { source: atlas.clone(), mount: "art/agx-srgb.png", bytes: raw })
     } else if scene.air.look == .Agx {
         fail b3d.Fault { code: "no_file", says: "set B3D_AGX to the Blender display atlas before packing" }
     }
     for i in 0..scene.nodes.len() {
         if scene.nodes[i].shape is .Model { file, clip, speed, blend_clip, blend } {
-            let full = b3d.beside(scene_dir, file)
-            let mount = ""
-            for k in 0..copied_src.len() {
-                if copied_src[k] == full { mount = copied_mount[k].clone(); break }
-            }
-            if mount == "" {
-                let base = basename(full)
-                let candidate = "art/$base"
-                let n: u64 = 1
-                while copied_mount.contains(candidate) {
-                    candidate = "art/${n}_$base"
-                    n += 1
-                }
-                let raw = try { std.sys.Fs.read(full)? } catch { _ => fail b3d.Fault { code: "no_file", says: "cannot read model $full" } }
-                copied_src.push(full)
-                copied_mount.push(candidate.clone())
-                copied_bytes.push(raw)
-                mount = candidate
-            }
+            let mount = mount_model(mut assets, b3d.beside(scene_dir, file))?
             scene.nodes[i].shape = .Model { file: mount, clip: clip.clone(), speed, blend_clip: blend_clip.clone(), blend }
         }
     }
@@ -131,9 +135,9 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
     b3d.write_file("$out_dir/host.js", std.bytes.of_str(host_js))?
     b3d.write_file("$out_dir/scene.json", scene_bytes)?
     let manifest_files: Vec<std.json.Value> = [b3d.obj().put("mount", b3d.text("scene.json")).put("url", b3d.text("./scene.json")).done()]
-    for k in 0..copied_mount.len() {
-        let m = copied_mount[k]
-        b3d.write_file("$out_dir/$m", copied_bytes[k])?
+    for a in assets {
+        let m = a.mount
+        b3d.write_file("$out_dir/$m", a.bytes)?
         manifest_files.push(b3d.obj().put("mount", b3d.text(m)).put("url", b3d.text("./$m")).done())
     }
     let manifest = b3d.obj()
@@ -158,8 +162,8 @@ priv fn pack_game(wasm_path: str, scene_path: str, out_dir: str, title_override:
 
     // 2. Write single self-contained offline HTML (<out_dir>.html)
     let files_obj = b3d.obj().put("scene.json", b3d.text(embed(scene_bytes, compress)?))
-    for k in 0..copied_mount.len() {
-        files_obj = (move files_obj).put(copied_mount[k], b3d.text(embed(copied_bytes[k], compress)?))
+    for a in assets {
+        files_obj = (move files_obj).put(a.mount, b3d.text(embed(a.bytes, compress)?))
     }
     let sound_files = b3d.obj()
     for (name, bytes) in sounds { sound_files = (move sound_files).put(name, b3d.text(embed(bytes, compress)?)) }
