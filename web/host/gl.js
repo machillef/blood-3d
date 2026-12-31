@@ -1,6 +1,6 @@
-// WebGL2 bindings for `b3d_web.Gl`, shared by every game and by Blood Studio.
+// WebGL2 bindings for `b3d_web.Gl`, shared by every game and by Bloodpose.
 // Blood chooses what to draw. This file only turns its calls into WebGL objects.
-// It is a plain script without exports: the packer puts it before host.js and Studio loads it by itself.
+// It is a plain script without exports: the packer puts it before host.js and Bloodpose loads it by itself.
 function graphics(canvas, { memory, quality, view = () => 0, fault }) {
   const gl = canvas.getContext("webgl2", { antialias: false, alpha: false, depth: false, preserveDrawingBuffer: false });
   if (!gl) return null;

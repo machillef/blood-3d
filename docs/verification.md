@@ -9,7 +9,7 @@ checks the shared CLI/MCP command names. See [scope rules](../AGENTS.md).
 ## GitHub Actions
 
 Push the branch and open a PR. The engine tests, external game build and
-CLI/MCP replay, Starter pixels, Studio smoke and lint run in parallel.
+CLI/MCP replay, Starter pixels and lint run in parallel.
 For extended checks, choose **Actions → CI → Run workflow** on the branch
 or use `gh workflow run ci.yml --ref BRANCH`. Opening a PR with a title
 starting with `[extended]` selects the same checks. This also runs the external
@@ -106,7 +106,7 @@ nonzero. To compare with a base, save its report outside both checkouts:
 
 ```sh
 # On the base revision; Blood exits 1 when it reports warnings.
-tools/build.sh lint --json core/ app/ cli/ web/ pack/ games/ studio/ > ../base-lint.json
+tools/build.sh lint --json core/ app/ cli/ web/ pack/ games/ > ../base-lint.json
 # In the candidate checkout, supply the path to that report.
 tools/verify --lint ../base-lint.json
 ```
@@ -131,7 +131,6 @@ tools/build.sh check
 python3 tests/test_verify.py
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test --skip-tag program
 tools/verify --model
-bash -n tools/blood-studio.sh
 python3 tests/test_new_game.py
 python3 tests/verify_consumer.py
 ```

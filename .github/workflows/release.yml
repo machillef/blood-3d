@@ -7,7 +7,7 @@ on:
     branches: [main]
   workflow_dispatch:
   pull_request:
-    paths: [.github/workflows/release.yml, .github/release-notes.md, core/src/cli.blood, studio/launch.sh, studio/stage.sh]
+    paths: [.github/workflows/release.yml, .github/release-notes.md, core/src/cli.blood]
 concurrency:
   group: release-${{ github.event_name }}-${{ github.ref }}
 permissions:
@@ -66,37 +66,28 @@ jobs:
       # No object cache: published programs come only from this commit.
       - name: Build the CLI
         run: tools/build.sh
-      - name: Build Studio
-        run: |
-          blood build b3d_studio.main -o build/b3d-studio
-          blood build studio_web --target wasm32-unknown-unknown --emit cdylib -o build/studio.wasm
       - name: Package
         run: |
           mkdir -p release/blood-3d/{docs,licenses}
           cp build/blood-3d build/libwgpu_native.so README.md LICENSE release/blood-3d/
           cp docs/SKILL.md docs/mcp.md release/blood-3d/docs/
-          bash studio/stage.sh release/blood-studio
           curl -fsSL --retry 3 https://raw.githubusercontent.com/gfx-rs/wgpu-native/v29.0.1.1/LICENSE.MIT -o release/blood-3d/licenses/wgpu-native.txt
           echo "c7fea58d1cfe49634cd92e54fc10a9d871f4b275321a4cd8c09e449122caaeb4  release/blood-3d/licenses/wgpu-native.txt" | sha256sum -c
-          for dir in blood-3d blood-studio; do
-            cp "$RUNNER_TEMP/blood/LICENSE" "release/$dir/licenses/Blood.txt"
-            cp "$RUNNER_TEMP/blood/THIRD-PARTY-NOTICES.md" "release/$dir/licenses/Blood-third-party.md"
-            # The names stay the same so releases/latest/download always works.
-            tar -C release --owner=0 --group=0 -czf "release/$dir-linux-x86_64.tar.gz" "$dir"
-          done
+          cp "$RUNNER_TEMP/blood/LICENSE" "release/blood-3d/licenses/Blood.txt"
+          cp "$RUNNER_TEMP/blood/THIRD-PARTY-NOTICES.md" "release/blood-3d/licenses/Blood-third-party.md"
+          # The names stay the same so releases/latest/download always works.
+          tar -C release --owner=0 --group=0 -czf "release/blood-3d-linux-x86_64.tar.gz" "blood-3d"
           cd release && sha256sum -- *.tar.gz | tee SHA256SUMS.txt
       - name: Start the packages without Blood
         run: |
           mkdir "$RUNNER_TEMP/home" "$RUNNER_TEMP/a project"
           cd "$RUNNER_TEMP/a project"
-          for name in blood-3d blood-studio; do tar -xzf "$GITHUB_WORKSPACE/release/$name-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/home"; done
+          tar -xzf "$GITHUB_WORKSPACE/release/blood-3d-linux-x86_64.tar.gz" -C "$RUNNER_TEMP/home"
           clean=(env -i PATH=/usr/bin:/bin HOME="$RUNNER_TEMP/home")
           setup=("${clean[@]}" "$RUNNER_TEMP/home/blood-3d/blood-3d" install-mcp)
           "${setup[@]}" --clients codex claude agy opencode
           "${setup[@]}" --check
           "${setup[@]}" --uninstall
-          "${clean[@]}" timeout 5 "$RUNNER_TEMP/home/blood-studio/blood-studio" --port 0 --no-vault --no-open > studio.log || test $? = 124
-          grep http://127.0.0.1: studio.log
           objdump -T "$RUNNER_TEMP/home/blood-3d/blood-3d" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

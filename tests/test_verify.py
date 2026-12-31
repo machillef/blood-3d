@@ -13,8 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 class Scope(unittest.TestCase):
     def test_engine_and_example_packages(self):
         # New games normally live in external workspaces. See AGENTS.md for exceptions.
-        games = "starter lamplighter sunstone sunfin tempest studio".split()
-        packages = {"core", "app", "cli", "web", "pack", "studio"}
+        games = "starter lamplighter sunstone sunfin tempest".split()
+        packages = {"core", "app", "cli", "web", "pack"}
         packages.update(f"games/{game}{part}" for game in games for part in ("", "/rules", "/web"))
         workspace = (ROOT / "workspace.blood").read_text()
         self.assertCountEqual(re.findall(r'"([^"]+)"', workspace.split("members:", 1)[1]), packages)
@@ -92,22 +92,6 @@ class Selection(unittest.TestCase):
         build.chmod(0o755)
         subprocess.run(["tools/verify", "--fast", "core/"], cwd=self.root, capture_output=True)
         self.assertEqual((self.root / "words").read_text(), "test --json core/ --skip-tag program\n")
-
-    def test_studio_paths_select_studio_check(self):
-        (self.root / "studio/ui").mkdir(parents=True)
-        (self.root / "studio/src").mkdir()
-        (self.root / "tests").mkdir(exist_ok=True)
-        studio_paths = (
-            "studio/ui/studio.js",
-            "tools/blood-studio.sh",
-            "studio/src/browser_tests.blood",
-        )
-        for rel in studio_paths:
-            path = self.root / rel
-            path.write_text("x\n")
-            self.assertEqual(self.plan(), "Selected: studio", f"Wrong selection for {rel}")
-            path.unlink()
-
 
 if __name__ == "__main__":
     unittest.main()
