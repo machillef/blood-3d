@@ -72,7 +72,9 @@ fn check_outputs(g: Game) needs { std.sys.Host } fails { Fail } {
             fail error("collision", "Expected a regular file at a web build output.")
         }
     }
-    let out = "${g.project}/${g.out}"
+    check_bundle("${g.project}/${g.out}")?
+}
+fn check_bundle(out: str) needs { std.sys.Host } fails { Fail } {
     match stat(out)? {
         .None => return
         .Some(s) => if !(s.kind is .Dir) { fail error("collision", "Expected a web bundle directory.") }
@@ -242,13 +244,17 @@ fn publish(g: Game, stage: str, html: bool, hash: str) -> str needs { std.sys.Ho
     if previous && (try std.sys.Fs.rename(out, "$stage/old")) is .Err(_) {
         fail error("publish", "Could not install the web bundle.")
     }
-    let installed = (try std.sys.Fs.rename("$stage/game", out)) is .Ok(_)
+    // A writer may have added files during compilation. Check what we actually
+    // moved before allowing cleanup to discard the previous directory.
+    let checked = try { if previous { check_bundle("$stage/old")? } }
+    let installed = checked is .Ok(_) && (try std.sys.Fs.rename("$stage/game", out)) is .Ok(_)
     if !installed || (html && (try std.sys.Fs.rename("$stage/game.html", "$out.html")) is .Err(_)) {
         let restored = !installed || (try std.sys.Fs.rename(out, "$stage/game")) is .Ok(_)
         if previous && restored {
             restored = (try stat(out)) is .Ok(.None) && (try std.sys.Fs.rename("$stage/old", out)) is .Ok(_)
         }
         if !restored { std.sys.Stdio.eprintln("build-web: could not put back the previous web bundle; kept $stage") }
+        if restored { checked? }
         let what = if installed { "offline page" } else { "web bundle" }
         fail Fail { code: "publish", says: "Could not install the $what.", keep: !restored }
     }
