@@ -59,7 +59,8 @@ driver. Every other run leaves them out with `--skip-tag program`. After a
 build, one can run alone: `tools/build.sh test core/ -k "the lens keeps"`.
 Set `B3D` to test another binary.
 
-`tools/verify --smoke` tests [web build and rollback](../core/src/build_web_tests.blood),
+`tools/verify --smoke` checks [WebGL attachment and texture choices](../web/src/gpu_tests.blood)
+on the Blood VM (the browser package links for Wasm), tests [web build and rollback](../core/src/build_web_tests.blood),
 builds a fresh offline Starter and plays it with [touch input](../core/src/host_tests.blood)
 in Chrome's 390×844 and 844×390 mobile emulation. The test drags across all four
 gems and taps Play again. This covers browser input and layout, not hardware

@@ -1,0 +1,140 @@
+/// Native builds, compiler commands and external game dispatch.
+namespace build
+
+struct Fail { says: str }
+
+fn env(name: str, fallback: str = "") -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty(name) ?? fallback.clone()
+}
+
+/// Leave compiler and test streams connected, including JSON and interactive tests.
+fn run(words: [str], quiet: bool = false, probe: bool = false) -> u8 needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(words[0])
+    cmd.args = words[1..].to_vec()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: if quiet { .Null } else { .Inherit },
+        stderr: if probe { .Null } else { .Inherit }, own_group: false, reset_sigpipe: true
+    })?
+    match child.close_exit()? {
+        .Code { code } => code
+        .Signal { number } => if number <= 127 { 128 + number } else { 255 }
+        .Unknown => 255
+    }
+}
+
+/// Read the same archive pin Blood fetched. Never choose a library by cache order.
+fn wgpu(engine: str) -> str needs { std.sys.Env, std.sys.Fs } fails { Fail, std.sys.IoError } {
+    let target = match std.os.uname_arch() {
+        .Some(.X86_64) => "linux-x64"
+        .Some(.Aarch64) => "linux-arm64"
+        .None => fail Fail { says: "wgpu-native: unsupported machine" }
+    }
+    let path = "$engine/app/package.blood"
+    let manifest = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+    let sha = ""
+    for block in manifest.split("}") {
+        let fields = block.split("\"")
+        let matched = false
+        for i in 1..fields.len() {
+            if i % 2 == 0 { continue }
+            if fields[i-1].trim().ends_with("target:") { matched = fields[i] == target }
+            if matched && fields[i-1].trim().ends_with("sha256:") { sha = fields[i].clone(); break }
+        }
+        if sha != "" { break }
+    }
+    if sha.len() != 64 || (for i in 0..sha.len() {
+        let c = sha.byte(i)
+        if !std.text.is_ascii_digit(c) && !(c >= 'a' && c <= 'f') { break true }
+    } else { false }) { fail Fail { says: "wgpu-native: missing sha256 for $target in $path" } }
+    let cache = env("XDG_CACHE_HOME", "${env("HOME")}/.cache")
+    let lib = "${env("BLOOD_PKG_CACHE", "$cache/blood/v1/pkgs")}/native/$sha/lib/libwgpu_native.so"
+    if !std.sys.Fs.exists(lib)? { fail Fail { says: "wgpu-native: missing $lib" } }
+    lib
+}
+
+fn build() -> u8 needs { std.sys.Host } fails { Fail, std.sys.IoError } {
+    let engine = std.sys.Fs.resolve(env("B3D_ENGINE", "."))?
+    let args = std.os.args()
+    let targets: Vec<(str,str)> = [("b3d_cli","blood-3d")]
+    let filter = env("B3D_TARGET")
+    if args.len() > 0 && args[0] == "--game" {
+        if args.len() < 2 || args[1] == "" { fail Fail { says: "expected a game package name" } }
+        let name = args[1].clone()
+        for i in 0..name.len() {
+            let c = name.byte(i)
+            if !std.text.is_ascii_lower(c) && !(i > 0 && (std.text.is_ascii_digit(c) || c == '_')) {
+                fail Fail { says: "Run --game NAME from the game workspace." }
+            }
+        }
+        if !std.sys.Fs.exists("game/package.blood")? || !std.sys.Fs.exists("workspace.blood")? {
+            fail Fail { says: "Run --game NAME from the game workspace." }
+        }
+        if (try std.sys.Fs.resolve("engine")).ok() != .Some(engine.clone()) {
+            fail Fail { says: "Use the build script in this workspace's engine directory." }
+        }
+        args = args[2..].to_vec()
+        let mode = if args.len() == 0 { "" } else { args[0].clone() }
+        if args.len() > 1 && (mode == "cli" || mode == "restore") { fail Fail { says: "$mode takes no extra arguments" } }
+        if mode == "web" {
+            if args.len() > 2 || (args.len() == 2 && args[1] != "--repack") { fail Fail { says: "usage: ./build.sh web [--repack]" } }
+            let web: Vec<str> = ["blood", "run", "$engine/tools/build-web.blood", "--", "--project"]
+            if args.len() == 2 { web.push("--repack") }
+            web.append_move(["${name}_web", "game/scene.json", name.clone()].to_vec())
+            return run(web)?
+        }
+        if mode == "cli" { args.clear() }
+        else if mode == "test" {
+            let rest = args[1..].to_vec()
+            args = ["test", "game/"]
+            args.append_move(rest)
+        } else { targets = [(name.clone(), name.clone())] }
+    } else if filter != "" && args.len() == 0 && std.sys.Fs.exists("games")? {
+        let names = [e.name.clone() for e in std.sys.Fs.list("games")? if e.kind is .Dir]
+        names.sort()
+        for name in names {
+            if std.sys.Fs.exists("games/$name/package.blood")? { targets.push((name.clone(), name.clone())) }
+        }
+    }
+    let fetched = run(["blood","pkg","fetch"], true)?
+    if fetched != 0 || (args.len() > 0 && args[0] == "restore") { return fetched }
+    let command: Vec<str> = []
+    if (try run(["systemd-run", "--user", "--scope", "-q", "true"], true, true)).ok() == .Some(0) {
+        command = ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=${env("BLOOD_MEMORY", "6G")}", "-p", "MemorySwapMax=0", "nice"]
+    }
+    if args.len() > 0 {
+        if args[0] == "test" && std.sys.Fs.exists("$engine/app/package.blood")? {
+            let dir = std.path.parent(wgpu(engine)?) ?? ""
+            let old = env("LD_LIBRARY_PATH")
+            command.push("env")
+            command.push(if old == "" { "LD_LIBRARY_PATH=$dir" } else { "LD_LIBRARY_PATH=$dir:$old" })
+        }
+        command.push("blood")
+        command.append_move(args)
+        return run(command)?
+    }
+    let library = wgpu(engine)?
+    std.sys.Fs.make_dir_all("build")?
+    let built = false
+    for (pkg, name) in targets {
+        if filter != "" && filter != "all" && filter != name { continue }
+        let cmd = command.clone()
+        cmd.append_move(["env", "B3D_CC=${env("BLOOD_CC", "clang")}", "BLOOD_CC=$engine/tools/cc", "blood", "build", "$pkg.main"].to_vec())
+        if env("B3D_DEV") != "" { cmd.push("--dev") }
+        cmd.push("-o")
+        cmd.push("build/$name")
+        let code = run(cmd)?
+        if code != 0 { return code }
+        built = true
+    }
+    if !built { fail Fail { says: "Unknown native target: $filter" } }
+    run(["cp", "-f", library, "build/"])?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        build() catch {
+            Fail { says } => { std.sys.Stdio.eprintln(says); 1 }
+            std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("$path: ${kind.message()}"); 1 }
+        }
+    }
+}

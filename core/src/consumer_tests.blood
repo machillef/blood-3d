@@ -598,6 +598,14 @@ test "consumer: external game, installer, upgrade, replay and repack" {
         defer b.clear()
         let head = consumer_project(b)?
         let lock = std.sys.Fs.read("${b.dir}/package.lock")?
+        let other = b.expect("${b.root}/tools/build.sh", ["--game", "probe", "cli"], 1)?
+        assert other.stderr.contains("this workspace's engine directory")
+        for (mode, why) in [("restore","takes no extra arguments"), ("cli","takes no extra arguments"), ("web","usage: ./build.sh web")] {
+            let bad = b.expect("${b.dir}/engine/tools/build.sh", ["--game", "probe", mode.clone(), "--extra"], 1)?
+            std.test.assert_msg(bad.stderr.contains(why), bad.stderr)
+        }
+        let unknown = b.expect("${b.dir}/build.sh", [], 1, "", [("B3D_TARGET", "missing")])?
+        assert unknown.stderr.contains("Unknown native target: missing")
         let _ = b.expect("${b.dir}/build.sh", ["check"])?
         let _ = b.expect("${b.dir}/build.sh", ["test"])?
         // Blood probes the compiler before deciding whether it can reuse native objects.
