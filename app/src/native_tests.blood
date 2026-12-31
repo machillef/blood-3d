@@ -1,0 +1,927 @@
+/// Native checks that run as their own processes: the wgpu ABI against the C headers, the card's
+/// exported functions, and sound through ALSA's file device. Run them with the "native" tag.
+namespace b3d_app
+
+struct NtFault { says: str }
+
+extern service NtDl {
+    fn open(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn close(lib: u64) -> i32 = "dlclose"
+}
+
+fn nt_read_text(path: str) -> str needs { std.sys.Fs } fails { NtFault } {
+    try { std.sys.Fs.read_text(path)? } catch { _ => fail NtFault { says: "cannot read $path" } }
+}
+fn nt_read(path: str) -> Vec<u8> needs { std.sys.Fs } fails { NtFault } {
+    try { std.sys.Fs.read(path)? } catch { _ => fail NtFault { says: "cannot read $path" } }
+}
+fn nt_write_text(path: str, body: str) needs { std.sys.Fs } fails { NtFault } {
+    try { std.sys.write_text(path, body)? } catch { _ => fail NtFault { says: "cannot write $path" } }
+}
+fn nt_exists(path: str) -> bool needs { std.sys.Fs } fails { NtFault } {
+    try { std.sys.Fs.exists(path)? } catch { _ => fail NtFault { says: "cannot inspect $path" } }
+}
+fn nt_done(label: str, r: Result<(), NtFault>) needs { std.test.Asserts } {
+    match r {
+        .Ok(_) => (),
+        .Err(e) => std.test.assert_msg(false, "$label: ${e.says}"),
+    }
+}
+
+fn nt_root() -> str needs { std.sys.Fs } fails { NtFault } {
+    let start = try { std.path.resolve(".")? } catch { _ => fail NtFault { says: "cannot resolve the working directory" } }
+    let p = start.clone()
+    while true {
+        if nt_exists(std.path.join(p, "app/package.blood"))? { return p }
+        let .Some(up) = std.path.parent_view(p) else { return p }
+        p = up.to_owned()
+    }
+    p
+}
+
+struct NtDir { path: str }
+fn nt_dir() -> NtDir needs { std.sys.Env, std.sys.Fs } fails { NtFault } {
+    let td = try { std.r#test.TempDir.with_prefix("b3d-native")? } catch { _ => fail NtFault { says: "cannot create a temporary directory" } }
+    NtDir { path: td.keep() }
+}
+fn nt_clear(d: NtDir) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove_tree(d.path) }
+
+fn nt_find(s: str, needle: str) -> Option<u64> {
+    match try { s.find(needle)? } {
+        .Ok(i) => .Some(i),
+        .Err(_) => .None,
+    }
+}
+fn nt_rfind(s: str, needle: str) -> Option<u64> {
+    match try { s.rfind(needle)? } {
+        .Ok(i) => .Some(i),
+        .Err(_) => .None,
+    }
+}
+
+fn nt_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+fn nt_space(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 11 || b == 12
+}
+
+fn nt_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 0
+    while i < s.len() {
+        while i < s.len() && nt_space(s.byte(i)) { i += 1 }
+        let start = i
+        while i < s.len() && !nt_space(s.byte(i)) { i += 1 }
+        if i > start { out.push(s[start..i].clone()) }
+    }
+    out
+}
+
+fn nt_first_word(s: str) -> str {
+    let i = 0
+    while i < s.len() && nt_word(s.byte(i)) { i += 1 }
+    s[0..i].clone()
+}
+
+fn nt_split_top(s: str, sep: u8) -> Vec<str> {
+    let out: Vec<str> = []
+    let start = 0
+    let depth = 0i64
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '[' || b == '<' || b == '{' { depth += 1 }
+        else if b == ']' || b == '>' || b == '}' { if depth > 0 { depth -= 1 } }
+        if b == sep && depth == 0 {
+            let part = s[start..i].trim().clone()
+            if part.len() > 0 { out.push(part) }
+            start = i + 1
+        }
+    }
+    let last = s[start..].trim().clone()
+    if last.len() > 0 { out.push(last) }
+    out
+}
+
+fn nt_strip_comments(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0
+    while i < text.len() {
+        if i + 1 < text.len() && text.byte(i) == '/' && text.byte(i + 1) == '*' {
+            i += 2
+            while i + 1 < text.len() && !(text.byte(i) == '*' && text.byte(i + 1) == '/') { i += 1 }
+            if i + 1 < text.len() { i += 2 } else { i = text.len() }
+        } else if i + 1 < text.len() && text.byte(i) == '/' && text.byte(i + 1) == '/' {
+            i += 2
+            while i < text.len() && text.byte(i) != '\n' { i += 1 }
+        } else {
+            out.push_byte(text.byte(i))
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn nt_c_type(kind: str) -> str {
+    if kind == "u16" { "uint16_t" }
+    else if kind == "u32" { "uint32_t" }
+    else if kind == "i32" { "int32_t" }
+    else if kind == "f32" { "float" }
+    else if kind == "u64" { "uint64_t" }
+    else if kind == "f64" { "double" }
+    else { kind.clone() }
+}
+
+fn nt_size(kind: str) -> Option<u64> {
+    if kind == "u16" { .Some(2) }
+    else if kind == "u32" || kind == "i32" || kind == "f32" { .Some(4) }
+    else if kind == "u64" || kind == "f64" { .Some(8) }
+    else { .None }
+}
+fn nt_is_float(kind: str) -> bool { kind == "f32" || kind == "f64" }
+
+struct NtAbiField { name: str, kind: str }
+struct NtAbiStruct { name: str, names: Vec<str>, fields: Vec<NtAbiField> }
+struct NtAbiServiceFn { args: str, back: str, symbol: str }
+struct NtAbiHeaderFn { name: str, result: str, params: str }
+struct NtAbi { code: str, seen: [u64; 3] }
+
+fn nt_source_structs(source: str) -> Vec<NtAbiStruct> fails { NtFault } {
+    let out: Vec<NtAbiStruct> = []
+    let lines = source.split("\n")
+    let i: u64 = 0
+    while i + 2 < lines.len() {
+        let line = lines[i]
+        if line.starts_with("/// WGPU") && lines[i + 1].starts_with("@repr(C)") {
+            let decl = lines[i + 2]
+            if decl.starts_with("priv struct ") && decl.ends_with(" }") {
+                match nt_find(decl, " { ") {
+                    .Some(brace) => {
+                        let name = decl["priv struct ".len()..brace].clone()
+                        let body = decl[brace + 3..decl.len() - 2].clone()
+                        let fields: Vec<NtAbiField> = []
+                        for part in nt_split_top(body, ',') {
+                            match nt_find(part, ": ") {
+                                .Some(c) => {
+                                    let fname = part[..c].clone()
+                                    let kind = nt_first_word(part[c + 2..])
+                                    if fname.len() == 0 || kind.len() == 0 { fail NtFault { says: "bad field: $part" } }
+                                    fields.push(NtAbiField { name: fname, kind })
+                                }
+                                .None => fail NtFault { says: "bad field: $part" },
+                            }
+                        }
+                        out.push(NtAbiStruct { name, names: nt_words(line["/// ".len()..]), fields })
+                    }
+                    .None => {},
+                }
+            }
+        }
+        i += 1
+    }
+    out
+}
+
+fn nt_header_body(headers: str, real: str) -> Option<str> {
+    let needle = "typedef struct $real {"
+    match nt_find(headers, needle) {
+        .None => .None,
+        .Some(at) => {
+            let from = at + needle.len()
+            let tail = headers[from..]
+            match nt_find(tail, "\n}") {
+                .None => .None,
+                .Some(end) => .Some(tail[..end].clone()),
+            }
+        },
+    }
+}
+
+fn nt_c_field_names(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw in body.split(";") {
+        let chunk = raw.trim()
+        if chunk.len() == 0 { continue }
+        let end = chunk.len()
+        let start = end
+        while start > 0 && nt_word(chunk.byte(start - 1)) { start -= 1 }
+        if start == end { continue }
+        out.push(chunk[start..end].clone())
+    }
+    out
+}
+
+fn nt_param_kind(param: str) -> str {
+    let s = param.replace("WGPU_NULLABLE", "")
+    let end = s.len()
+    let i = end
+    while i > 0 && nt_word(s.byte(i - 1)) { i -= 1 }
+    s[0..i].trim().clone()
+}
+
+fn nt_last_type(kind: str) -> Option<str> {
+    let end = kind.len()
+    let mut_end = end
+    while mut_end > 0 && !nt_word(kind.byte(mut_end - 1)) { mut_end -= 1 }
+    if mut_end == 0 { return .None }
+    let start = mut_end
+    let mut_start = start
+    while mut_start > 0 && nt_word(kind.byte(mut_start - 1)) { mut_start -= 1 }
+    let word = kind[mut_start..mut_end]
+    if word.len() >= 2 && word.byte(0) >= 'A' && word.byte(0) <= 'Z' { .Some(word.clone()) } else { .None }
+}
+
+fn nt_first_wgpu(kind: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 4 < kind.len() {
+        if kind.byte(i) == 'W' && kind.byte(i + 1) == 'G' && kind.byte(i + 2) == 'P' && kind.byte(i + 3) == 'U' && nt_word(kind.byte(i + 4)) {
+            let end = i + 4
+            let j = end
+            let mut_j = j
+            while mut_j < kind.len() && nt_word(kind.byte(mut_j)) { mut_j += 1 }
+            return .Some(kind[i..mut_j].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+fn nt_source_service(source: str) -> Vec<NtAbiServiceFn> fails { NtFault } {
+    let out: Vec<NtAbiServiceFn> = []
+    let marker = "extern service Native {\n"
+    let .Some(at) = nt_find(source, marker) else { fail NtFault { says: "missing extern service Native" } }
+    let from = at + marker.len()
+    let tail = source[from..]
+    let .Some(end) = nt_find(tail, "\n}") else { fail NtFault { says: "unterminated Native service" } }
+    let block = tail[..end].clone()
+    for raw in block.split("\n") {
+        let line = raw.trim().clone()
+        if !line.starts_with("fn ") { continue }
+        let .Some(paren) = nt_find(line, "(") else { continue }
+        let .Some(eq) = nt_find(line, " = \"") else { continue }
+        let .Some(q) = nt_find(line[eq + 4..], "\"") else { continue }
+        let symbol = line[eq + 4..eq + 4 + q].clone()
+        let left = line[paren + 1..eq]
+        let .Some(close) = nt_rfind(left, ")") else { fail NtFault { says: "bad service function: $line" } }
+        let args = left[..close].clone()
+        let tail_ret = left[close + 1..].trim().clone()
+        let back = if tail_ret.starts_with("-> ") { tail_ret[3..].trim().clone() } else { "" }
+        out.push(NtAbiServiceFn { args, back, symbol })
+    }
+    out
+}
+
+fn nt_header_functions(headers: str) -> Vec<NtAbiHeaderFn> {
+    let out: Vec<NtAbiHeaderFn> = []
+    let clean = nt_strip_comments(headers)
+    for raw in clean.split("\n") {
+        let line = raw.clone()
+        let start: u64 = 0
+        while start < line.len() && line.byte(start) == ' ' { start += 1 }
+        if start >= line.len() { continue }
+        let pos = start
+        let mut_pos = pos
+        let found = false
+        while mut_pos + 4 < line.len() && !found {
+            if line.byte(mut_pos) == 'w' && line.byte(mut_pos + 1) == 'g' && line.byte(mut_pos + 2) == 'p' && line.byte(mut_pos + 3) == 'u'
+                && line.byte(mut_pos + 4) >= 'A' && line.byte(mut_pos + 4) <= 'Z' && mut_pos > start {
+                let allowed = true
+                for k in start..mut_pos {
+                    let b = line.byte(k)
+                    if !(nt_word(b) || b == ' ' || b == '*') { allowed = false }
+                }
+                if allowed && !nt_word(line.byte(mut_pos - 1)) {
+                    found = true
+                    break
+                }
+            }
+            mut_pos += 1
+        }
+        if !found { continue }
+        let name_start = mut_pos
+        let p = mut_pos + 4
+        let mut_p = p
+        while mut_p < line.len() && nt_word(line.byte(mut_p)) { mut_p += 1 }
+        if mut_p >= line.len() || line.byte(mut_p) != '(' { continue }
+        let name = line[name_start..mut_p].clone()
+        let pstart = mut_p + 1
+        let mut_q = pstart
+        let close: Option<u64> = .None
+        while mut_q < line.len() {
+            let b = line.byte(mut_q)
+            if b == '(' || b == ';' { break }
+            if b == ')' { close = .Some(mut_q); break }
+            mut_q += 1
+        }
+        let .Some(cend) = close else { continue }
+        let after = cend + 1
+        let mut_r = after
+        let semi: Option<u64> = .None
+        while mut_r < line.len() {
+            let b = line.byte(mut_r)
+            if b == ';' { semi = .Some(mut_r); break }
+            if b == '(' || b == ')' { break }
+            mut_r += 1
+        }
+        let .Some(_) = semi else { continue }
+        let params = line[pstart..cend].clone()
+        let prefix = line[start..mut_pos].clone()
+        let result = prefix.replace("WGPU_EXPORT", "").replace("WGPU_NULLABLE", "").trim().clone()
+        let entry = NtAbiHeaderFn { name, result, params }
+        let index = nt_header_fn_index(out, entry.name)
+        if index is .Some(i) { out[i] = entry } else { out.push(entry) }
+    }
+    out
+}
+
+fn nt_header_fn_index(fns: Vec<NtAbiHeaderFn>, name: str) -> Option<u64> {
+    for i in 0..fns.len() {
+        if fns[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn nt_struct_names(structs: Vec<NtAbiStruct>, name: str) -> Vec<str> {
+    for item in structs {
+        if item.name == name { return item.names.clone() }
+    }
+    []
+}
+
+fn nt_has_struct(structs: Vec<NtAbiStruct>, name: str) -> bool {
+    for item in structs {
+        if item.name == name { return true }
+    }
+    false
+}
+
+fn nt_header_fn(fns: Vec<NtAbiHeaderFn>, name: str) -> Option<NtAbiHeaderFn> {
+    for i in 0..fns.len() {
+        if fns[i].name == name {
+            return .Some(NtAbiHeaderFn { name: fns[i].name.clone(), result: fns[i].result.clone(), params: fns[i].params.clone() })
+        }
+    }
+    .None
+}
+
+fn nt_abi_make(source: str, headers: str) -> NtAbi fails { NtFault } {
+    let clean = nt_strip_comments(headers)
+    let structs = nt_source_structs(source)?
+    let lines: Vec<str> = ["#include \"webgpu/wgpu.h\"", "#include <stddef.h>"]
+    let seen: [u64; 3] = [0, 0, 0]
+    for item in structs {
+        let decls = ""
+        for f in item.fields {
+            if decls.len() > 0 { decls.push(" ") }
+            decls.push("${nt_c_type(f.kind)} ${f.name};")
+        }
+        lines.push("typedef struct { $decls } ${item.name};")
+        for real in item.names {
+            let body = match nt_header_body(clean, real) {
+                .Some(b) => b,
+                .None => fail NtFault { says: "missing struct $real in headers" },
+            }
+            let c_fields = nt_c_field_names(body)
+            if c_fields.len() != item.fields.len() {
+                fail NtFault { says: "${item.name} has ${item.fields.len()} fields, $real has ${c_fields.len()}" }
+            }
+            lines.push("_Static_assert(sizeof(${item.name}) == sizeof($real), \"${item.name}: size of $real\");")
+            let j: u64 = 0
+            for f in item.fields {
+                let cf = c_fields[j]
+                let a = "(((${item.name}*)0)->${f.name})"
+                let b = "((($real*)0)->$cf)"
+                let same = "offsetof(${item.name}, ${f.name}) == offsetof($real, $cf) && sizeof($a) == sizeof($b)"
+                if nt_size(f.kind) is .Some(_) {
+                    let flag: u64 = if nt_is_float(f.kind) { 1 } else { 0 }
+                    same.push(" && $flag == _Generic($b, float: 1, double: 1, default: 0)")
+                }
+                lines.push("_Static_assert($same, \"${item.name}.${f.name}: $real.$cf\");")
+                seen[0] += 1
+                j += 1
+            }
+        }
+    }
+    for raw in source.split("\n") {
+        let line = raw.trim()
+        if !line.starts_with("priv const ") { continue }
+        let rest = line["priv const ".len()..].clone()
+        let .Some(colon) = nt_find(rest, ":") else { continue }
+        let name = rest[..colon].clone()
+        let after_name = rest[colon + 1..]
+        let .Some(eq) = nt_find(after_name, " = ") else { continue }
+        let after_eq = after_name[eq + 3..]
+        let .Some(comment) = nt_find(after_eq, " // ") else { continue }
+        let value = after_eq[..comment].clone()
+        let real = after_eq[comment + 4..].trim().clone()
+        let suffix = if value.len() > 10 { "ull" } else { "" }
+        lines.push("_Static_assert($real == $value$suffix, \"$name: $real\");")
+        seen[1] += 1
+    }
+    let service = nt_source_service(source)?
+    let functions = nt_header_functions(clean)
+    for sf in service {
+        let parts = nt_split_top(sf.args, ',')
+        let given: Vec<str> = []
+        let owners: Vec<(u64, str)> = []
+        for arg in parts {
+            let .Some(ci) = nt_find(arg, ": ") else { fail NtFault { says: "bad argument: $arg" } }
+            let kind = arg[ci + 2..].clone()
+            if nt_last_type(kind) is .Some(st) {
+                if nt_has_struct(structs, st) { owners.push((given.len(), st.clone())) }
+            }
+            if kind.contains("[") {
+                given.push("pointer")
+                if !arg.starts_with("@ptr") { given.push("8") }
+            } else if nt_size(kind) is .Some(sz) && !arg.starts_with("mut ") {
+                given.push("${sz}")
+            } else if arg.starts_with("move ") {
+                given.push("sizeof($kind)")
+            } else {
+                given.push("pointer")
+            }
+        }
+        let hf = match nt_header_fn(functions, sf.symbol) {
+            .Some(f) => f,
+            .None => fail NtFault { says: "missing C function ${sf.symbol}" },
+        }
+        let wanted = nt_split_top(hf.params, ',')
+        if wanted.len() != given.len() {
+            fail NtFault { says: "${sf.symbol} takes ${wanted.len()} arguments, not ${given.len()}" }
+        }
+        for i in 0..given.len() {
+            let g = given[i]
+            let kind = nt_param_kind(wanted[i])
+            let size = if g == "pointer" { "8" } else { g }
+            if g == "pointer" && !kind.contains("*") {
+                fail NtFault { says: "${sf.symbol}: argument $i is no pointer in C" }
+            }
+            let owner: Option<str> = .None
+            for (index, st) in owners { if index == i { owner = .Some(st.clone()) } }
+            if owner is .Some(st) {
+                let names = nt_struct_names(structs, st)
+                match nt_first_wgpu(kind) {
+                    .Some(w) => if !names.contains(w) { fail NtFault { says: "${sf.symbol}: argument $i is $kind in C" } },
+                    .None => fail NtFault { says: "${sf.symbol}: argument $i is $kind in C" },
+                }
+            }
+            lines.push("_Static_assert(sizeof($kind) == $size, \"${sf.symbol}: argument $i\");")
+        }
+        if (hf.result == "void") != (sf.back == "") {
+            fail NtFault { says: "${sf.symbol} returns ${hf.result}" }
+        }
+        if sf.back != "" {
+            let size = match nt_size(sf.back) {
+                .Some(s) => s,
+                .None => fail NtFault { says: "unknown return type ${sf.back}" },
+            }
+            lines.push("_Static_assert(sizeof(${hf.result}) == $size, \"${sf.symbol}: result\");")
+        }
+        seen[2] += 1
+    }
+    let code = std.text.join(lines, "\n")
+    code.push("\n")
+    NtAbi { code, seen }
+}
+
+fn nt_abi_checks(source: str, headers: str) -> Result<NtAbi, NtFault> {
+    try { nt_abi_make(source, headers)? }
+}
+
+fn nt_exec(program: str, args: [str], cwd: str, move env: Option<Vec<str>>, input: str) -> std.sys.Output needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd.cwd = cwd.clone()
+    cmd.env = env
+    cmd.timeout_ns = 120_000_000_000u64
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    if input.len() > 0 { let _ = try child.write_all(std.bytes.of_str(input)) }
+    child.close_stdin()
+    child.close()?
+}
+
+fn nt_code(o: std.sys.Output) -> u64 { if o.status is .Code { code } { code.to_u64() } else { 999 } }
+
+fn nt_run(program: str, args: [str], cwd: str, move env: Option<Vec<str>>, input: str) -> std.sys.Output needs { std.sys.Process } fails { NtFault } {
+    match try { nt_exec(program, args, cwd, move env, input)? } {
+        .Ok(o) => o,
+        .Err(_) => fail NtFault { says: "cannot run $program" },
+    }
+}
+
+fn nt_env(overrides: [(str, str)]) -> Vec<str> needs { std.sys.Env } {
+    let vars = Map.new<str, str>()
+    for (k, v) in std.sys.Env.vars() { vars.insert(k.clone(), v.clone()) }
+    for (k, v) in overrides { vars.insert(k.clone(), v.clone()) }
+    let out: Vec<str> = []
+    for (k, v) in vars.into_entries() { out.push("$k=$v") }
+    out
+}
+
+fn nt_clang(code: str, archive: str, root: str) -> std.sys.Output needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { NtFault } {
+    let clang = std.r#test.find_clang()
+    let include = "-I${std.path.join(archive, "include")}"
+    let args = ["-std=c11", "-fsyntax-only", include, "-xc", "-"]
+    nt_run(clang, args, root, .None, code)?
+}
+
+fn nt_sha_for(manifest: str, target: str) -> Option<str> {
+    let hit = false
+    for raw in manifest.split("\n") {
+        let line = raw.trim().clone()
+        if line.starts_with("target:") {
+            hit = line.contains("\"$target\"")
+        } else if line.starts_with("}") {
+            hit = false
+        } else if hit && line.starts_with("sha256:") {
+            let rest = line["sha256:".len()..].clone().replace("\"", "")
+            return .Some(rest.trim().clone())
+        }
+    }
+    .None
+}
+
+fn nt_wgpu_archive(root: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { NtFault } {
+    let target = match std.os.uname_arch() {
+        .Some(.X86_64) => "linux-x64",
+        .Some(.Aarch64) => "linux-arm64",
+        .None => fail NtFault { says: "wgpu-native: unsupported machine" },
+    }
+    let manifest = nt_read_text(std.path.join(root, "app/package.blood"))?
+    let sha = match nt_sha_for(manifest, target) {
+        .Some(s) => s,
+        .None => fail NtFault { says: "wgpu-native: missing sha256 for $target in app/package.blood" },
+    }
+    let cache = match std.sys.Env.var("BLOOD_PKG_CACHE") {
+        .Some(v) if v.len() > 0 => v,
+        _ => match std.sys.Env.var("XDG_CACHE_HOME") {
+            .Some(v) if v.len() > 0 => std.path.join(std.path.join(std.path.join(v, "blood"), "v1"), "pkgs"),
+            _ => {
+                let home = std.sys.Env.var("HOME") ?? ""
+                std.path.join(std.path.join(std.path.join(std.path.join(home, ".cache"), "blood"), "v1"), "pkgs")
+            },
+        },
+    }
+    let archive = std.path.join(std.path.join(cache, "native"), sha)
+    if !nt_exists(archive)? {
+        let o = nt_run("blood", ["pkg", "fetch"], root, .None, "")?
+        if nt_code(o) != 0 { fail NtFault { says: "wgpu-native: blood pkg fetch failed: ${o.stderr}" } }
+    }
+    if !nt_exists(archive)? { fail NtFault { says: "wgpu-native: missing $archive" } }
+    archive
+}
+
+fn nt_have_libasound() -> bool needs { NtDl } {
+    let lib = NtDl.open(c"libasound.so.2", 2)
+    if lib == 0 { false } else { let _ = NtDl.close(lib); true }
+}
+
+fn nt_prepare(root: str, dir: str, package: str, main: str, lib: str) needs { std.sys.Fs, std.sys.Process } fails { NtFault } {
+    nt_write_text(std.path.join(dir, "package.blood"), package)?
+    nt_write_text(std.path.join(dir, "main.blood"), main)?
+    let built = nt_run("blood", ["build", "main", "-o", "helper"], dir, .None, "")?
+    if nt_code(built) != 0 { fail NtFault { says: "blood build helper failed:\n${built.stderr}" } }
+    let args = ["build", "b3d_app", "--emit", "cdylib", "-o", lib.clone()]
+    let cdylib = nt_run("blood", args, root, .None, "")?
+    if nt_code(cdylib) != 0 { fail NtFault { says: "blood build cdylib failed:\n${cdylib.stderr}" } }
+}
+
+const NT_CARD_SAID: str = "0 invalid screen batch\nTrue True\n0 True ''\n1 ''\n0 True\nTrue ''\n0 0 0 ''\n"
+
+const NT_CARD_PACKAGE: str = r##"Package {
+    name: "nt_card_helper"
+    ffi: Ffi { symbols: ["dlopen", "dlsym", "@indirect"] }
+}
+"##
+
+const NT_CARD_MAIN: str = r##"@repr(C) @derive(Copy)
+struct NtCard { id: u64 = 0 }
+
+@repr(C) @derive(Copy)
+struct NtQuad { a: u32 = 0, b: u32 = 0, c: u32 = 0, d: u32 = 0, e: u32 = 0, f: u32 = 0, g: u32 = 0 }
+
+extern service NtDyn {
+    fn open(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn find(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+}
+
+extern service NtCardC {
+    @indirect fn new(fp: u64) -> u64
+    @indirect fn open(fp: u64, card: NtCard, display: u64, window: u64, shader: [u8], mut name: [u8]) -> u32
+    @indirect fn error(fp: u64, card: NtCard, mut out: [u8]) -> u32
+    @indirect fn overlay(fp: u64, card: NtCard, shader: [u8], quads: [NtQuad]) -> u32
+    @indirect fn finish(fp: u64, card: NtCard, bloom: u32, mut pixels: [u8]) -> u32
+    @indirect fn close(fp: u64, card: NtCard)
+}
+
+const QUAD: str = "@vertex fn overlay_vs(@location(0) a: vec4f, @location(1) b: vec3u) -> @builtin(position) vec4f { return a; } @fragment fn overlay_fs() -> @location(0) vec4f { return vec4f(1); }"
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? {} }
+fn yesno(b: bool) -> str { if b { "True" } else { "False" } }
+fn quoted(s: str) -> str { "'$s'" }
+
+fn card_open(card: NtCard, fp: u64, shader: str) -> u32 needs { NtCardC } {
+    let name: [u8; 200] = [0; 200]
+    NtCardC.open(fp, card, 0, 0, shader, mut name)
+}
+fn card_overlay(card: NtCard, fp: u64, shader: str) -> u32 needs { NtCardC } {
+    let quads = [NtQuad {}]
+    NtCardC.overlay(fp, card, shader, quads)
+}
+fn card_error(card: NtCard, fp: u64) -> str needs { NtCardC } {
+    let room: [u8; 600] = [0; 600]
+    let n = NtCardC.error(fp, card, mut room)
+    std.text.from_utf8_lossy(room[0..n.to_u64()])
+}
+
+fn body(newf: u64, outf: u64, errf: u64, overf: u64, finf: u64, closef: u64) needs { NtCardC, std.sys.Stdio } {
+    for _ in 0..3u64 {
+        let raw = NtCardC.new(newf)
+        let card = NtCard { id: raw }
+        let copy = NtCard { id: raw }
+        let a = card_overlay(card, overf, QUAD)
+        let e = card_error(card, errf)
+        say("$a $e\n")
+        let o1 = card_open(card, outf, "")
+        let o2 = card_open(card, outf, "")
+        say("${yesno(o1 > 0)} ${yesno(o2 > 0)}\n")
+        let bad = card_overlay(card, overf, "nonsense")
+        let e1 = card_error(card, errf)
+        let has = e1.contains("parsing")
+        let e2 = card_error(card, errf)
+        say("$bad ${yesno(has)} ${quoted(e2)}\n")
+        let ok = card_overlay(card, overf, QUAD)
+        let e3 = card_error(card, errf)
+        say("$ok ${quoted(e3)}\n")
+        let unused = card_open(card, outf, "fn unused() {}")
+        let e4 = card_error(card, errf)
+        say("$unused ${yesno(e4.contains("sun_vs"))}\n")
+        let again = card_open(card, outf, "")
+        let e5 = card_error(card, errf)
+        say("${yesno(again > 0)} ${quoted(e5)}\n")
+        NtCardC.close(closef, card)
+        let closed_open = card_open(copy, outf, "")
+        let closed_overlay = card_overlay(copy, overf, QUAD)
+        let none: [u8; 0] = []
+        let closed_finish = NtCardC.finish(finf, copy, 0, mut none)
+        let e6 = card_error(copy, errf)
+        say("$closed_open $closed_overlay $closed_finish ${quoted(e6)}\n")
+        NtCardC.close(closef, copy)
+    }
+}
+
+fn probe(newf: u64, outf: u64, errf: u64) needs { NtCardC, std.sys.Stdio } {
+    let raw = NtCardC.new(newf)
+    let card = NtCard { id: raw }
+    let opened = card_open(card, outf, "")
+    let e = card_error(card, errf)
+    say("$opened $e\n")
+}
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, NtDyn, NtCardC } {
+        let lib = NtDyn.open(c"./libcard.so", 2)
+        let nf = NtDyn.find(lib, c"b3d_new")
+        let outf = NtDyn.find(lib, c"b3d_open")
+        let errf = NtDyn.find(lib, c"b3d_error")
+        let overf = NtDyn.find(lib, c"b3d_overlay")
+        let finf = NtDyn.find(lib, c"b3d_finish")
+        let closef = NtDyn.find(lib, c"b3d_close")
+        let args = std.os.args()
+        if args.len() > 0 && args[0] == "probe" { probe(nf, outf, errf) } else { body(nf, outf, errf, overf, finf, closef) }
+    }
+    0
+}
+"##
+
+const NT_SOUND_PACKAGE: str = r##"Package {
+    name: "nt_sound_helper"
+    ffi: Ffi { symbols: ["dlopen", "dlsym", "@indirect"] }
+}
+"##
+
+const NT_SOUND_MAIN: str = r##"@repr(C) @derive(Copy)
+struct NtSound { id: u64 = 0 }
+
+extern service NtDyn {
+    fn open(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn find(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+}
+
+extern service NtSoundC {
+    @indirect fn open(fp: u64, mut d: NtSound) -> u32
+    @indirect fn write(fp: u64, d: NtSound, pcm: [i16]) -> i32
+    @indirect fn close(fp: u64, mut d: NtSound)
+}
+
+fn say(s: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out(std.bytes.of_str(s)) ?? {} }
+fn yesno(b: bool) -> str { if b { "True" } else { "False" } }
+
+fn main() -> u8 {
+    provide { std.sys.Host, std.Unsafe, NtDyn, NtSoundC } {
+        let lib = NtDyn.open(c"./libsound.so", 2)
+        let openf = NtDyn.find(lib, c"b3d_sound_open")
+        let writef = NtDyn.find(lib, c"b3d_sound_write")
+        let closef = NtDyn.find(lib, c"b3d_sound_close")
+        let device = NtSound {}
+        let block: [i16; 1600] = [0; 1600]
+        for i in 0..1600u64 { block[i] = (i.to_i64() - 800).to_i16() }
+        let opened = NtSoundC.open(openf, mut device)
+        let opened_again = NtSoundC.open(openf, mut device)
+        let written = NtSoundC.write(writef, device, block)
+        let odd = NtSoundC.write(writef, device, block[0..3])
+        say("$opened $opened_again $written $odd\n")
+        let copy = NtSound { id: device.id }
+        NtSoundC.close(closef, mut device)
+        let closed_write = NtSoundC.write(writef, device, block[0..2])
+        say("${yesno(device.id != 0)} $closed_write\n")
+        NtSoundC.close(closef, mut device)
+        let again = NtSoundC.open(openf, mut device)
+        let copy_write = NtSoundC.write(writef, copy, block[0..2])
+        say("$copy_write\n")
+        NtSoundC.close(closef, mut copy)
+        let final_write = NtSoundC.write(writef, device, block)
+        say("$again $final_write\n")
+        NtSoundC.close(closef, mut device)
+    }
+    0
+}
+"##
+
+@tag("program")
+@tag("native")
+test "webgpu declarations match the native C headers" {
+    provide { std.sys.Host } {
+        let outcome: Result<(), NtFault> = try {
+            let root = nt_root()?
+            let archive = nt_wgpu_archive(root)?
+            let source = nt_read_text(std.path.join(root, "app/src/webgpu.blood"))?
+            let include = std.path.join(archive, "include/webgpu")
+            let headers = nt_read_text(std.path.join(include, "webgpu.h"))?
+            headers.push(nt_read_text(std.path.join(include, "wgpu.h"))?)
+            let abi = nt_abi_make(source, headers)?
+            let compiled = nt_clang(abi.code, archive, root)?
+            std.test.assert_msg(nt_code(compiled) == 0, compiled.stderr)
+            std.test.assert_eq("repr(C) structs", std.text.count(source, "@repr(C)"), std.text.count(source, "/// WGPU"))
+            std.test.assert_eq("constants", abi.seen[1], std.text.count(source, "priv const "))
+            std.test.assert_eq("service functions", abi.seen[2], std.text.count(source, "= \"wgpu"))
+            std.test.assert_msg(abi.seen[0] > 200, "only ${abi.seen[0]} fields compared")
+            ()
+        }
+        nt_done("webgpu declarations", outcome)
+    }
+}
+
+@tag("program")
+@tag("native")
+test "webgpu ABI check catches a wrong declaration" {
+    provide { std.sys.Host } {
+        let outcome: Result<(), NtFault> = try {
+            let root = nt_root()?
+            let archive = nt_wgpu_archive(root)?
+            let source = nt_read_text(std.path.join(root, "app/src/webgpu.blood"))?
+            let include = std.path.join(archive, "include/webgpu")
+            let headers = nt_read_text(std.path.join(include, "webgpu.h"))?
+            headers.push(nt_read_text(std.path.join(include, "wgpu.h"))?)
+            let pairs = [
+                ("offset: u64 = 0, row: u32", "offset: u32 = 0, row: u32"),
+                ("minify: u32 = 0, between: u32 = 0, least_level: f32", "minify: u32 = 0, between: f32 = 0.0, least_level: f32"),
+                ("LOAD_CLEAR: u32 = 0x2", "LOAD_CLEAR: u32 = 0x1"),
+                ("fn set_stencil(pass: u64, value: u32)", "fn set_stencil(pass: u64, value: u64)"),
+            ]
+            for (right, wrong) in pairs {
+                std.test.assert_msg(source.contains(right), "missing $right")
+                let changed = source.replace(right, wrong)
+                match nt_abi_checks(changed, headers) {
+                    .Err(_) => std.test.assert_msg(false, wrong),
+                    .Ok(abi) => {
+                        let compiled = nt_clang(abi.code, archive, root)?
+                        std.test.assert_msg(nt_code(compiled) != 0, wrong)
+                    },
+                }
+            }
+            match nt_abi_checks(source.replace("desc: BufferDesc)", "desc: TextureDesc)"), headers) {
+                .Ok(_) => std.test.assert_msg(false, "wgpuDeviceCreateBuffer: argument 1 was not refused"),
+                .Err(e) => std.test.assert_msg(e.says.contains("wgpuDeviceCreateBuffer: argument 1"), e.says),
+            }
+            ()
+        }
+        nt_done("webgpu ABI wrong declaration", outcome)
+    }
+}
+
+@tag("program")
+@tag("native")
+test "Native card errors are words and a closed card stays closed" {
+    provide { std.sys.Host } {
+        let outcome: Result<(), NtFault> = try {
+            let root = nt_root()?
+            let archive = nt_wgpu_archive(root)?
+            let d = nt_dir()?
+            defer nt_clear(d)
+            nt_prepare(root, d.path, NT_CARD_PACKAGE, NT_CARD_MAIN, std.path.join(d.path, "libcard.so"))?
+            let libdir = std.path.join(archive, "lib")
+            let env = nt_env([("LD_LIBRARY_PATH", libdir)])
+            let o = nt_run(std.path.join(d.path, "helper"), [], d.path, .Some(env), "")?
+            std.test.assert_msg(nt_code(o) == 0, "card helper exited ${nt_code(o)}: ${o.stderr}")
+            let want = ""
+            for _ in 0..3 { want.push(NT_CARD_SAID) }
+            std.test.assert_msg(o.stdout == want, "card output differed:\n${o.stdout}want:\n$want")
+            ()
+        }
+        nt_done("card", outcome)
+    }
+}
+
+@tag("program")
+@tag("native")
+test "A machine without a card is told so" {
+    provide { std.sys.Host } {
+        let outcome: Result<(), NtFault> = try {
+            let root = nt_root()?
+            let archive = nt_wgpu_archive(root)?
+            let d = nt_dir()?
+            defer nt_clear(d)
+            nt_prepare(root, d.path, NT_CARD_PACKAGE, NT_CARD_MAIN, std.path.join(d.path, "libcard.so"))?
+            let libdir = std.path.join(archive, "lib")
+            let env = nt_env([
+                ("LD_LIBRARY_PATH", libdir),
+                ("VK_DRIVER_FILES", "/nonexistent.json"),
+                ("VK_ICD_FILENAMES", "/nonexistent.json"),
+            ])
+            let o = nt_run(std.path.join(d.path, "helper"), ["probe"], d.path, .Some(env), "")?
+            std.test.assert_msg(nt_code(o) == 0, "card helper exited ${nt_code(o)}: ${o.stderr}")
+            std.test.assert_msg(o.stdout.starts_with("0 no Vulkan graphics card: "), o.stdout)
+            ()
+        }
+        nt_done("card missing", outcome)
+    }
+}
+
+fn nt_sound_run(root: str, archive: str, config: str) -> (NtDir, std.sys.Output) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { NtFault } {
+    let d = nt_dir()?
+    nt_prepare(root, d.path, NT_SOUND_PACKAGE, NT_SOUND_MAIN, std.path.join(d.path, "libsound.so"))?
+    let conf = std.path.join(d.path, "asound.conf")
+    nt_write_text(conf, config)?
+    let env = nt_env([("ALSA_CONFIG_PATH", conf), ("LD_LIBRARY_PATH", std.path.join(archive, "lib"))])
+    let o = nt_run(std.path.join(d.path, "helper"), [], d.path, .Some(env), "")?
+    (d, o)
+}
+
+fn nt_expect_words(o: std.sys.Output, expected: [str]) fails { NtFault } {
+    if nt_code(o) != 0 { fail NtFault { says: "sound helper exited ${nt_code(o)}: ${o.stderr}" } }
+    if o.stderr != "" { fail NtFault { says: "sound helper stderr: ${o.stderr}" } }
+    let got = nt_words(o.stdout)
+    if got.len() != expected.len() { fail NtFault { says: "sound words ${got.len()} != ${expected.len()}: ${o.stdout}" } }
+    for i in 0..expected.len() {
+        if got[i] != expected[i] { fail NtFault { says: "sound word $i is ${got[i]}, want ${expected[i]}" } }
+    }
+}
+
+@tag("program")
+@tag("native")
+test "Native sound samples reach the device unchanged" {
+    provide { std.sys.Host, NtDl } {
+        if !nt_have_libasound() { std.test.skip("needs libasound.so.2"); return }
+        let outcome: Result<(), NtFault> = try {
+            let root = nt_root()?
+            let archive = nt_wgpu_archive(root)?
+            let d = nt_dir()?
+            defer nt_clear(d)
+            let out = std.path.join(d.path, "out.raw")
+            nt_prepare(root, d.path, NT_SOUND_PACKAGE, NT_SOUND_MAIN, std.path.join(d.path, "libsound.so"))?
+            let conf = std.path.join(d.path, "asound.conf")
+            nt_write_text(conf, "pcm.!default { type file slave.pcm { type null } file \"$out\" format raw }\n")?
+            let env = nt_env([("ALSA_CONFIG_PATH", conf), ("LD_LIBRARY_PATH", std.path.join(archive, "lib"))])
+            let o = nt_run(std.path.join(d.path, "helper"), [], d.path, .Some(env), "")?
+            nt_expect_words(o, ["1", "1", "800", "-1", "False", "-1", "-1", "1", "800"])?
+            let bytes = nt_read(out)?
+            let want_bytes = std.bytes.Bytes.new()
+            for i in 0..1600u64 {
+                let v = (i.to_i64() - 800).to_i16()
+                want_bytes.push_u16_le(v.to_u16())
+            }
+            let want = (move want_bytes).into_vec()
+            std.test.assert_msg(bytes == want, "written samples differ: ${bytes.len()} bytes")
+            ()
+        }
+        nt_done("sound samples", outcome)
+    }
+}
+
+@tag("program")
+@tag("native")
+test "A missing sound device stays off quietly" {
+    provide { std.sys.Host, NtDl } {
+        if !nt_have_libasound() { std.test.skip("needs libasound.so.2"); return }
+        let outcome: Result<(), NtFault> = try {
+            let root = nt_root()?
+            let archive = nt_wgpu_archive(root)?
+            let (d, o) = nt_sound_run(root, archive, "pcm.!default { type hw card 77 }\n")?
+            defer nt_clear(d)
+            nt_expect_words(o, ["0", "0", "-1", "-1", "False", "-1", "-1", "0", "-1"])?
+            ()
+        }
+        nt_done("sound missing", outcome)
+    }
+}
