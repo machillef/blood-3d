@@ -440,6 +440,22 @@ with tempfile.TemporaryDirectory() as folder:
     added = program.cli("add", scene, "--id", "beacon", "--position", "[-6,0,0]",
                         "--shape", '{"kind":"model","file":"marker.glb"}')
     assert added["errors"] == added["warnings"] == 0, added
+    if headless:
+        # A different, valid GLB at the old relative path would pass validation.
+        copy = Path("../copy")
+        program.cli("export", scene, "--out", copy / "game/marker.glb")
+        (copy / "deep").mkdir()
+        link = Path("build/linked")
+        link.symlink_to((copy / "deep").resolve())
+        original = program.cli("inspect", scene, "--node", "beacon")
+        program.cli("save", scene, "--to", copy / "relative.json")
+        call("save", scene=scene, to=str(copy.resolve() / "absolute.json"))
+        program.cli("save", scene, "--to", link / "linked.json")
+        for saved in (copy / "relative.json", copy / "absolute.json", copy / "deep/linked.json"):
+            reopened = program.cli("inspect", saved, "--node", "beacon")
+            model = Path(reopened["nodes"][0]["shape"]["file"])
+            assert not model.is_absolute() and (saved.parent / model).samefile("game/marker.glb"), model
+            assert reopened["bounds"] == original["bounds"] and reopened["triangles"] > 0, reopened
     run("./build.sh")
     keys = "60 a, 125 w, 125 d, 125 s"
     won = json.loads(subprocess.check_output(["build/probe", "--keys", keys]))
