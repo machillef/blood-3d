@@ -131,7 +131,6 @@ tools/build.sh check
 python3 tests/test_verify.py
 BLOOD_NO_VERDICT_CACHE=1 tools/build.sh test --skip-tag program
 tools/verify --model
-python3 tests/test_anim_studio.py
 bash -n tools/blood-studio.sh
 python3 tests/test_new_game.py
 python3 tests/verify_consumer.py

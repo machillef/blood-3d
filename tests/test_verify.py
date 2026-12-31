@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parents[1]
 class Scope(unittest.TestCase):
     def test_engine_and_example_packages(self):
         # New games normally live in external workspaces. See AGENTS.md for exceptions.
-        games = "starter lamplighter sunstone sunfin tempest studio anim_sandbox".split()
+        games = "starter lamplighter sunstone sunfin tempest studio".split()
         packages = {"core", "app", "cli", "web", "pack", "studio"}
         packages.update(f"games/{game}{part}" for game in games for part in ("", "/rules", "/web"))
         workspace = (ROOT / "workspace.blood").read_text()
@@ -101,8 +101,6 @@ class Selection(unittest.TestCase):
             "studio/ui/studio.js",
             "tools/blood-studio.sh",
             "studio/src/browser_tests.blood",
-            "tools/anim-studio.sh",
-            "tests/test_anim_studio.py",
         )
         for rel in studio_paths:
             path = self.root / rel
