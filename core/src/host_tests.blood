@@ -460,17 +460,9 @@ priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
             entry.files = [{ file }];
             bank.files[file] = wav.slice();
         }
-        const bytes = Uint8Array.from(atob(window.__mixerWasm), c => c.charCodeAt(0));
-        const mod = await WebAssembly.compile(bytes), env = {};
-        for (const { name } of WebAssembly.Module.imports(mod)) {
-            const op = name.slice(3);
-            if (Object.hasOwn(calls, name)) env[name] = calls[name];
-            else if (name.startsWith("gl_") && typeof gl[op] === "function") env[name] = (...args) => gl[op](...args);
-            else throw new Error(`Unknown game import ${name}`);
-        }
-        wasm = (await WebAssembly.instantiate(mod, { env })).exports;
-        wasm.__wasm_call_ctors?.();
-        audioPolicy = wasm.b3d_web_audio_create(1n);
+        sounds.cue.files.push({ file: "other" });
+        bank.files.other = wav.slice();
+        await loadWasm(b64ToBytes(window.__mixerWasm));
         await decodeBank();
         window.AudioContext = class extends OfflineAudioContext {
             constructor() { super(2, 48000, 48000); }
@@ -486,8 +478,11 @@ priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
         unlockAudio();
         play("legacy"); play("legacy");
         for (let i = 0; i < 31; i++) play("loud");
-        play("low"); play("cue"); play("cue");
-        const ids = [...voices].map(v => v.id), cue = [...voices].find(v => v.id === "cue").source, rate = cue.playbackRate.value;
+        const currentCue = () => [...voices.values()].find(v => v.id === "cue").source;
+        play("low"); play("cue");
+        const first = currentCue().buffer;
+        play("cue");
+        const ids = [...voices.values()].map(v => v.id), cue = currentCue(), rate = cue.playbackRate.value;
         const ended = new Promise(resolve => cue.addEventListener("ended", resolve, { once: true }));
         calls.audio_muted(true);
         volume("master", 0.5);
@@ -510,10 +505,10 @@ priv fn mixer(mut p: Page) needs { std.sys.Host } fails { Fault } {
         calls.audio_noise(1000, 0.1, 1, 0);
         await actx.resume();
         const pcm = (await done).getChannelData(0), peak = (start, end) => Math.max(...pcm.slice(start, end).map(Math.abs));
-        return { heard, voices: ids.length, cues: ids.filter(id => id === "cue").length, legacy: ids.includes("legacy"), rate,
+        return { heard, voices: ids.length, cues: ids.filter(id => id === "cue").length, legacy: ids.includes("legacy"), rate, changed: cue.buffer !== first,
             duck, recovery, level, muted: peak(0, 2200), audible: peak(3000, 4800), sfx: peak(24000, 32000) };
     }"##, .Null, p.b.within(60))?
-    expects(mix, "{'heard':{'legacy':1,'loud':31,'cue':2},'voices':32,'cues':1,'legacy':false,'rate':0.875,'muted':0}")?
+    expects(mix, "{'heard':{'legacy':1,'loud':31,'cue':2},'voices':32,'cues':1,'legacy':false,'rate':0.875,'muted':0,'changed':true}")?
     let of: fn(std.json.Value, str) -> f64 = { m, key => as_num(at(m, key)) }
     ensure(at(mix, "heard").len() == 3 && of(mix, "duck") < 0.26 && of(mix, "recovery") > 0.99 && (of(mix, "level") - 0.5).abs() < 0.001 && of(mix, "audible") > 0.001 && of(mix, "sfx") < 0.00001, mix.encode())?
 }
