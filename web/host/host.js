@@ -1,5 +1,5 @@
 // WebGL2, WebAudio and DOM bindings for Blood games.
-// The packer puts gl.js, which holds graphics(), before this file.
+// The packer supplies inputKeys and gl.js, which holds graphics().
 const canvas = document.getElementById("gl");
 const graphicsHost = graphics(canvas, { memory: () => wasm.memory.buffer, quality: () => quality.selectedIndex, view: () => view, fault: err => showError(err) });
 if (!graphicsHost) {
@@ -340,19 +340,7 @@ const calls = {
   },
 };
 
-function keyToB3d(code) {
-  if (code === "ArrowLeft") return 1;
-  if (code === "ArrowRight") return 2;
-  if (code === "ArrowUp") return 3;
-  if (code === "ArrowDown") return 4;
-  if (code === "ShiftLeft" || code === "ShiftRight") return 5;
-  if (code === "Escape") return 27;
-  if (code === "Space") return 32;
-  if (code === "Enter") return 13;
-  if (code.startsWith("Key") && code.length === 4) return code.charCodeAt(3) | 32;
-  if (code.startsWith("Digit") && code.length === 6) return code.charCodeAt(5);
-  return 0;
-}
+const keyToB3d = code => Object.hasOwn(inputKeys, code) ? inputKeys[code] : 0;
 
 function allocBytes(u8) {
   const ptr = wasm.blood_alloc(Math.max(1, u8.length), 8) >>> 0;

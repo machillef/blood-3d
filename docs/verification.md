@@ -254,7 +254,7 @@ the first draw after a WebGL context reset.
 The [`walk`, `turn` and `live` tests](../core/src/host_tests.blood) follow the
 walker on the screen. To review their pictures, set `B3D_SMOKE_DIR` to a fresh
 directory and inspect `walk/walk-00.png` through `walk-16.png`.
-The test holds D for 12 steps and releases for four. A walker moving 3.4 m/s
+The test holds Right Arrow for 12 steps and releases for four. A walker moving 3.4 m/s
 at 60 Hz travels 0.680 m. The opening camera projects that to about 65 pixels
 at 1280×720, High, DPR 1. The X position of the left crate should stay fixed.
 The phase, reported XZ, orange capsule in the composited PNG and its signed
