@@ -124,9 +124,22 @@ pub fn run(mut s: Session, name: str, args: std.json.Value) -> Reply needs { std
         n if n == "save" => {
             let to = word(args, "to")
             replaceable(to, "blood3d")?
+            let dest = folder(to)
+            let (source, target) = ("", "")
             for i in 0..scene.nodes.len() {
                 if scene.nodes[i].shape is .Model { file, clip, speed, blend_clip, blend } && !file.starts_with("/") {
-                    let relative = std.path.relative(folder(to), beside(dir, file))
+                    let relative = try {
+                        if target == "" {
+                            source = std.sys.Fs.resolve(if dir == "" { "." } else { dir })?
+                            target = std.sys.Fs.resolve(if dest == "" { "." } else { dest })?
+                        }
+                        // Resolve through the last link/.. before comparing paths. Keep the model symlink itself.
+                        let model = if (try std.text.rsplit_once(file, "/../")) is .Ok(parts) {
+                            beside(std.sys.Fs.resolve(beside(source, "${parts.before}/.."))?, parts.after)
+                        } else { beside(source, file) }
+                        std.path.relative(target, model)
+                    } catch { std.sys.IoError { .. } => fail bad("save: cannot resolve the path to $file from $to") }
+                    if relative == "" { fail bad("save: cannot make $file relative to $to") }
                     scene.nodes[i].shape = .Model { file: relative, clip: clip.clone(), speed, blend_clip: blend_clip.clone(), blend }
                 }
             }
