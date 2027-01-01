@@ -34,7 +34,7 @@ catch-up ticks. The next tick clears both queues.
   Use a positive gain (capped at 4). Pan attenuates the opposite channel:
   −1 is left, 0 preserves both channels, +1 is right.
 
-Place the Blood Audio export in `sounds/` next to the scene. The loader reads
+Place the manifest and WAV files in `sounds/` next to the scene. The loader reads
 `sounds/manifest.json` once, for example:
 
 ```json
